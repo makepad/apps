@@ -20,6 +20,7 @@ mod motion_link;
 mod head;
 mod img2mesh;
 pub mod journal;
+mod kernel_pool;
 mod code_edit;
 mod demo_part;
 mod dirs;
@@ -10441,6 +10442,7 @@ impl AppMain for App {
                 self.started = true;
                 // The mechanics engine's warnings, and the sim's, go to the app log.
                 makepad_dynamics::util_errmem::set_log_handler(Some(log_mechanics));
+                kernel_pool::install(cx.task_pool());
                 self.register_loaders();
                 let driven = std::env::args().any(|a| a == "--remote");
                 // a driven run (tests) starts from no preference unless one is named

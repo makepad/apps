@@ -32,10 +32,10 @@ pub fn parse_skips(input: &str) -> Result<Vec<Skip>, String> {
             (words.next(), words.next(), words.next(), words.next()) else {
             return Err(format!("skip.txt:{}: expected crate, item, kind and reason", i + 1));
         };
-        if !matches!(kind, "slow" | "rustc" | "platform" | "relax-bug" | "module" | "feature" | "subset" | "fixture")
+        if !matches!(kind, "slow" | "rustc" | "platform" | "relax-bug" | "module" | "feature" | "subset" | "fixture" | "trimmed")
             || !seen.insert((krate, item)) { return Err(format!("skip.txt:{}: unknown kind or duplicate item", i + 1)); }
         if kind == "fixture" && (!first.ends_with(':') || first.len() == 1 || words.clone().next().is_none()) {
-            return Err(format!("skip.txt:{}: expected fixture <denied token>: <reason>", i + 1));
+            return Err(format!("skip.txt:{}: expected fixture <denied token>[+<denied token>..]: <reason>", i + 1));
         }
         let reason = std::iter::once(first).chain(words).collect::<Vec<_>>().join(" ");
         let platform = if kind == "platform" {
@@ -379,11 +379,12 @@ fn analyze_crate(tree: &Tree, table: &Table, spec: &CrateSpec, skips: &[Skip], r
                 let parent = qualify(m, parent_path(&item.path));
                 if fixture_name {
                     let key = qualify(m, &item.path);
-                    if let Some(&token) = fixtures.get(key.as_str()) {
+                    if let Some(&tokens) = fixtures.get(key.as_str()) {
                         if file.modules.len() != 1 || !matched_fixtures.insert(key.clone()) || item.test
                             || !in_test_module(&parent) || file.source.kind(item.keyword) != relax_lex::lexer::T::KwFn
-                            || hits.is_empty() || hits.iter().any(|&(_, kind)| kind != token) {
-                            return Err(format!("S1 fixture {key}: expected one test-only helper using only the denied token {token}"));
+                            || tokens.split('+').any(|token| !hits.iter().any(|&(_, kind)| kind == token))
+                            || hits.iter().any(|&(_, kind)| !tokens.split('+').any(|token| kind == token)) {
+                            return Err(format!("S1 fixture {key}: expected one test-only helper using only the denied tokens {tokens}"));
                         }
                         continue;
                     }
@@ -1192,6 +1193,13 @@ mod tests {
             format!("{original}\nfn read() {{ std::fs::read(\"other\"); }}")] {
             tree.insert(path.into(), changed.into_bytes());
             assert!(stops(&tree, &rules).iter().any(|stop| stop.fix.is_none() && stop.message.contains("S1 fixture tests::read")));
+        }
+        // Several tokens: exactly the listed ones.
+        tree.insert(path.into(), original.replace("\"data\"", "env!(\"CARGO_MANIFEST_DIR\")").into_bytes());
+        for (tokens, clean) in [("std::fs+CARGO_MANIFEST_DIR", true), ("std::fs", false), ("std::fs+CARGO_MANIFEST_DIR+flate2", false)] {
+            rules.skips = format!("sample tests::read fixture {tokens}: reads external data");
+            let refused = prepare_with_manifests(&tree, &rules.table, &parse_skips(&rules.skips).unwrap(), Tree::new()).err();
+            assert_eq!(refused.is_none_or(|stops| !messages(&stops).contains("S1 fixture tests::read")), clean, "{tokens}");
         }
         tree.insert(path.into(), original.as_bytes().to_vec());
         tree.insert("sample/src/lib.rs".into(), b"mod tests;".to_vec());

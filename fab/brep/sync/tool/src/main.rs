@@ -296,7 +296,6 @@ fn derive(upstream: &Upstream, pin: &str, dest: &Path, rules: &mut Rules, accept
         }
         println!("{} kept: {files} files, {lines} lines, {bytes} bytes", spec.upstream);
         let inv = &prepared.summaries[&spec.upstream].inventory;
-        *counts.entry("F1".into()).or_default() += inv.forbid;
         for (kind, n) in &inv.i1 {
             *inventory.entry(format!("I1 {kind}")).or_default() += n;
             *counts.entry("I1".into()).or_default() += n;
@@ -305,8 +304,6 @@ fn derive(upstream: &Upstream, pin: &str, dest: &Path, rules: &mut Rules, accept
             *inventory.entry(format!("I2 {kind}")).or_default() += sites.len();
             *counts.entry("I2".into()).or_default() += sites.len();
         }
-        if inv.forbid != 1 { issues.push(format!("F1 {}/src/lib.rs: expected exactly 1, found {}", spec.upstream, inv.forbid)); }
-        println!("F1 {}/src/lib.rs: {} forbid(unsafe_code)", spec.upstream, inv.forbid);
         println!("I1 {} (production and tests)", spec.upstream);
         for (kind, n) in &inv.i1 { println!("  {kind}: {n}"); }
         for helper in &inv.shim_helpers { println!("  kept test helper outside serde shim: {helper}"); }
@@ -354,6 +351,15 @@ fn derive(upstream: &Upstream, pin: &str, dest: &Path, rules: &mut Rules, accept
     }
     round.record_queue(&dir, &applied)?;
     applied.ensure_clean().map_err(|message| Failure { message, stops: patch_stops })?;
+    let mut issues = Vec::new();
+    for spec in &table.crates {
+        let path = format!("{}/src/lib.rs", spec.dest);
+        let count = inventory::forbids(&path, files.get(&path).ok_or_else(|| format!("F1: missing {path}"))?)?;
+        *counts.entry("F1".into()).or_default() += count;
+        if count != 1 { issues.push(format!("F1 {path}: expected exactly 1 after the queue, found {count}")); }
+        println!("F1 {path}: {count} forbid(unsafe_code)");
+    }
+    check_issues(issues)?;
     let inventory_patched = inventory::after_queue(&files, table, &inventory, previous, &raw, &prepared.summaries)
         .map_err(|s| Failure { message: format!("{}: {}", s.class, s.message), stops: vec![s] })?;
     let hoisted = makepad_solidsync::hoist::apply(&mut files, table, &mut changes)?;

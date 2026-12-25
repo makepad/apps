@@ -1,18 +1,18 @@
 Solidsync-Patch: 0016 step-schema-variants
 Crate: upstream/step
 What: Adds `StepSchema` (`Ap242`, `Ap214`, `Ap203Ed2`) and `Header::schema`, AP242 by default. The product writer takes its `FILE_SCHEMA`, application context and protocol definition from it, and writes no colours or layers for AP203 edition 2.
-Refreshed-At: 643b185a3f785f4c4a860adfb9b38850d3d722bc
+Refreshed-At: 0db854caa3cfd1ff76abb815bbcfdec08e13965e
 Why: Fab exports exact assemblies for CAD systems that read AP214 or AP203 edition 2 and not AP242.
 Guard: makepad-csg-brep-step/lib::schema_variants_write_their_headers; makepad-csg-brep-model/lib::step_export_round_trip_ap242_ap214_ap203
 Upstreamable: yes: the header picks the application protocol; the default output is unchanged byte for byte.
-Files: src/write.rs base=106093f277c63360406220d8771c49229d9234f9da229f54906f7216ce513e6f result=5393a42e1d405f3b24a7e43a21cd1353ece0c110a41f6c826debacccde5d35fd
-Files: src/write/product.rs base=30a83bcdc2e65336e5628ea1568a48b4d5c17b164dc3ac1aa4df3e335d28099c result=ccfbbb906780079dbc9fd43474e8f74c1f2fa332d8b28d766caa693177eae8e4
+Files: src/write.rs base=ae2952288157907828dac069b689396211107945d04bb5469c2149e0bd01b67f result=7838f87eb4c21978d00df9c04548f1ffe06467f0263dfb7fa1d9cfec04e26aa6
+Files: src/write/product.rs base=086757e62b2a5cffcfa5e60d342850ea50bb38d4ab91ea96ac37000a740d624c result=82a782dd69231b9d5d5c0e5da1b66b2b2f0b3ac6711d2d23664fc7d7abc61113
 ---
 diff --git a/src/write.rs b/src/write.rs
-index 15afe54398..07034e72ae 100644
+index 3b3f1b9..e3b67c9 100644
 --- a/src/write.rs
 +++ b/src/write.rs
-@@ -15,6 +15,8 @@ use crate::p21::Param;
+@@ -17,6 +17,8 @@ use crate::p21::Param;
  pub mod product;
  pub mod topology;
  
@@ -22,12 +22,12 @@ index 15afe54398..07034e72ae 100644
  /// and three exponent digits (24 in all).
  const REAL_MAX: usize = 32;
 diff --git a/src/write/product.rs b/src/write/product.rs
-index 0803e3403c..e3d0387a56 100644
+index 3a1fa0d..d61ef1d 100644
 --- a/src/write/product.rs
 +++ b/src/write/product.rs
-@@ -75,9 +75,61 @@ pub struct Exported {
-     pub face_ids: Vec<Vec<Vec<u64>>>,
- }
+@@ -117,9 +117,61 @@ pub struct Exported {
+ /// (`crate::topology`), where in another system's file it is taken as the solid it encloses.
+ pub const PREPROCESSOR: &str = "SolidCraft";
  
 +/// The application protocol the exchange declares: its `FILE_SCHEMA`, its application context
 +/// and its protocol definition.
@@ -46,12 +46,12 @@ index 0803e3403c..e3d0387a56 100644
 +}
 +
 +impl StepSchema {
-+    /// The `FILE_SCHEMA` name with its object identifier.
-+    pub fn file_schema(self) -> &'static str {
++    /// The `FILE_SCHEMA` name with its object identifier; `edition` is AP242's.
++    pub fn file_schema(self, edition: Ap242Edition) -> String {
 +        match self {
-+            Self::Ap242 => "AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF { 1 0 10303 442 1 1 4 }",
-+            Self::Ap214 => "AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }",
-+            Self::Ap203Ed2 => "AP203_CONFIGURATION_CONTROLLED_3D_DESIGN_OF_MECHANICAL_PARTS_AND_ASSEMBLIES_MIM_LF { 1 0 10303 403 1 1 4 }",
++            Self::Ap242 => edition.schema(),
++            Self::Ap214 => "AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }".to_owned(),
++            Self::Ap203Ed2 => "AP203_CONFIGURATION_CONTROLLED_3D_DESIGN_OF_MECHANICAL_PARTS_AND_ASSEMBLIES_MIM_LF { 1 0 10303 403 1 1 4 }".to_owned(),
 +        }
 +    }
 +
@@ -64,10 +64,10 @@ index 0803e3403c..e3d0387a56 100644
 +        }
 +    }
 +
-+    /// `APPLICATION_PROTOCOL_DEFINITION`'s schema name and year.
-+    fn protocol(self) -> (&'static str, i64) {
++    /// `APPLICATION_PROTOCOL_DEFINITION`'s schema name and year; `edition` is AP242's.
++    fn protocol(self, edition: Ap242Edition) -> (&'static str, i64) {
 +        match self {
-+            Self::Ap242 => ("ap242_managed_model_based_3d_engineering", 2014),
++            Self::Ap242 => ("ap242_managed_model_based_3d_engineering", edition.year()),
 +            Self::Ap214 => ("automotive_design", 2000),
 +            Self::Ap203Ed2 => ("ap203_configuration_controlled_3d_design_of_mechanical_parts_and_assemblies", 2011),
 +        }
@@ -84,10 +84,19 @@ index 0803e3403c..e3d0387a56 100644
  pub struct Header {
 +    /// The application protocol the file is written as; AP242 by default.
 +    pub schema: StepSchema,
-     /// FILE_NAME name (the file's own name).
-     pub file_name: String,
-     /// FILE_NAME time stamp (ISO 8601), empty when unknown.
-@@ -197,7 +249,8 @@ fn rigid_frame(m: &[[f64; 4]; 4]) -> Result<([f64; 3], [f64; 3], [f64; 3])> {
+     /// Part number for a single-part export; empty means unspecified.
+     pub part_number: String,
+     /// Revision in `PRODUCT_DEFINITION_FORMATION.id` for a single-part export; empty means unspecified.
+@@ -138,7 +190,7 @@ pub struct Header {
+     pub preprocessor_version: String,
+     /// FILE_NAME originating system: the system the model comes from.
+     pub originating_system: String,
+-    /// The AP242 edition the file declares. It changes the header and the protocol's year alone:
++    /// The AP242 edition an [`StepSchema::Ap242`] file declares. It changes the header and the protocol's year alone:
+     /// every record written here is one Edition 1 has and the later editions keep.
+     pub edition: Ap242Edition,
+ }
+@@ -252,7 +304,8 @@ fn rigid_frame(m: &[[f64; 4]; 4]) -> Result<([f64; 3], [f64; 3], [f64; 3])> {
      Ok(([m[3][0], m[3][1], m[3][2]], [z.x, z.y, z.z], [x.x, x.y, x.z]))
  }
  
@@ -97,27 +106,27 @@ index 0803e3403c..e3d0387a56 100644
  ///
  /// # Errors
  ///
-@@ -277,11 +330,11 @@ pub fn products_with_face_names(
+@@ -348,11 +401,11 @@ fn products_naming(
      let uncertainty = reached.iter().flat_map(|(_, p)| &p.bodies).map(|b| accuracy(b.record)).fold(MIN_UNCERTAINTY, f64::max);
  
-     let mut w = Writer::new();
+     let mut w = Writer::after(head(header));
 -    let app = w.add_distinct("APPLICATION_CONTEXT", &[s("managed model based 3d engineering")]);
 -    w.add_distinct(
 -        "APPLICATION_PROTOCOL_DEFINITION",
--        &[s("international standard"), s("ap242_managed_model_based_3d_engineering"), Param::Int(2014), r(app)],
+-        &[s("international standard"), s("ap242_managed_model_based_3d_engineering"), Param::Int(header.edition.year()), r(app)],
 -    );
 +    let app = w.add_distinct("APPLICATION_CONTEXT", &[s(header.schema.application())]);
-+    let (protocol, year) = header.schema.protocol();
++    let (protocol, year) = header.schema.protocol(header.edition);
 +    w.add_distinct("APPLICATION_PROTOCOL_DEFINITION", &[s("international standard"), s(protocol), Param::Int(year), r(app)]);
 +    // AP203 edition 2 has no presentation: colours and layers are left out of it.
 +    let presentation = header.schema.presentation();
      let pctx = w.add_distinct("PRODUCT_CONTEXT", &[s(""), r(app), s("mechanical")]);
      let pdctx = w.add_distinct("PRODUCT_DEFINITION_CONTEXT", &[s("part definition"), r(app), s("design")]);
      let mm = w.add_complex(&[
-@@ -360,20 +413,20 @@ pub fn products_with_face_names(
+@@ -449,20 +502,20 @@ fn products_naming(
                  return Err(ExportError::NotFinite { name: b.name.clone() });
              }
-             let items: Vec<u64> = written.solids.iter().copied().chain(written.sheets).collect();
+             let items: Vec<u64> = written.solids.iter().copied().chain(written.sheets).chain(written.closed_sheets).collect();
 -            if let Some(c) = &b.color {
 +            if let Some(c) = b.color.as_ref().filter(|_| presentation) {
                  for item in &items {
@@ -138,16 +147,16 @@ index 0803e3403c..e3d0387a56 100644
                  if let Some(&face) = written.faces.get(*index).filter(|id| **id != 0) {
                      styled.push(style(&mut w, face, c));
                  }
-@@ -459,7 +512,7 @@ pub fn products_with_face_names(
+@@ -581,7 +634,7 @@ fn head(header: &Header) -> String {
          string(&header.preprocessor_version),
          string(&header.originating_system)
      );
--    text.push_str("FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF { 1 0 10303 442 1 1 4 }'));\nENDSEC;\nDATA;\n");
-+    let _ = writeln!(text, "FILE_SCHEMA(({}));\nENDSEC;\nDATA;", string(header.schema.file_schema()));
-     text.push_str(&w.data());
-     text.push_str("ENDSEC;\nEND-ISO-10303-21;\n");
-     Ok(Exported { text, face_ids })
-@@ -655,6 +708,54 @@ mod tests {
+-    let _ = write!(text, "FILE_SCHEMA(('{}'));\nENDSEC;\nDATA;\n", header.edition.schema());
++    let _ = write!(text, "FILE_SCHEMA(({}));\nENDSEC;\nDATA;\n", string(&header.schema.file_schema(header.edition)));
+     text
+ }
+ 
+@@ -829,6 +882,54 @@ mod tests {
          }
      }
  
@@ -159,7 +168,7 @@ index 0803e3403c..e3d0387a56 100644
 +        let (record, _) = bx.to_record().unwrap();
 +        let write = |schema: StepSchema| {
 +            let colour = Colour { rgb: [1.0, 0.5, 0.0], opacity: 1.0, name: "Orange".into() };
-+            let body = ExportBody { name: "Block".into(), record: &record, color: Some(colour.clone()), faces: vec![(0, colour)], layer: "Shell".into() };
++            let body = ExportBody { name: "Block".into(), record: &record, color: Some(colour.clone()), faces: vec![(0, colour)], layer: "Shell".into(), material: None };
 +            bodies(vec![body], &Header { file_name: "block.step".into(), schema, ..Default::default() }).unwrap()
 +        };
 +        let expected = [
@@ -195,17 +204,17 @@ index 0803e3403c..e3d0387a56 100644
 +            }
 +        }
 +        assert_eq!(Header::default().schema, StepSchema::Ap242);
-+        let default = bodies(vec![ExportBody { name: "Block".into(), record: &record, color: None, faces: Vec::new(), layer: String::new() }], &Header::default()).unwrap();
++        let default = bodies(vec![ExportBody { name: "Block".into(), record: &record, color: None, faces: Vec::new(), layer: String::new(), material: None }], &Header::default()).unwrap();
 +        assert!(default.contains("FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF { 1 0 10303 442 1 1 4 }'));\nENDSEC;\nDATA;\n"));
 +    }
 +
      /// A solidcore box and a cut cylinder written in one call: one part with two named solids,
      /// AP242, and the errors for nothing to write.
      #[test]
-@@ -754,6 +855,7 @@ mod tests {
-             description: "d".into(),
+@@ -973,6 +1074,7 @@ mod tests {
              preprocessor_version: "p".into(),
              originating_system: "s".into(),
+             edition: Ap242Edition::First,
 +            schema: StepSchema::Ap242,
          };
          let text = solidcore_bodies(&[("Block", &bx)], &header).unwrap();

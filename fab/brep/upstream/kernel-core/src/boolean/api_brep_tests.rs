@@ -866,4 +866,66 @@
         assert_eq!(edge_tags, expected_edges);
     }
 
+    #[test]
+    fn split_end_joins_single_and_multi_scale_match_exact_pairs() {
+        use crate::math::Vec3;
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::vertex;
+
+        let mut k = Kernel::default();
+        // Two boxes touching along the shared edge (x=10, y=10, z in [0,10]):
+        // vertices along that edge coincide while living on separate shells.
+        let a = create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let b = create_box(&mut k, Vec3::new(10.0, 10.0, 0.0), 10.0, 10.0, 10.0).unwrap();
+        let combined = combine_disjoint_breps(&mut k, vec![a, b]).unwrap();
+
+        // Case 1: Single tolerance scale across all vertices (exercises the 14-cell half grid).
+        let single = split_end_joins(&k, &combined).unwrap();
+        assert_eq!(single.vertices.len(), 2);
+        assert_eq!(single.edges.len(), 1);
+        for &(keep, drop) in &single.vertices {
+            let p = combined.vertex(keep).unwrap().point;
+            let q = combined.vertex(drop).unwrap().point;
+            assert!((p - q).length() <= 1e-6);
+        }
+
+        // Case 2: Perturb one shared vertex slightly across a cell boundary within tol and mix
+        // tolerances (zero, tight 1e-6, and coarse 1e-2) so multi-scale grid runs.
+        let mut multi_b = combined;
+        let v_list = multi_b.vertex_list().to_vec();
+        let (keep0, drop0) = single.vertices[0];
+        multi_b.vertex_mut(drop0).unwrap().point += Vec3::new(2.0e-7, -2.0e-7, 1.0e-7);
+        for (idx, &v) in v_list.iter().enumerate() {
+            if v == keep0 || v == drop0 {
+                continue;
+            }
+            if idx % 3 == 0 {
+                multi_b.vertex_mut(v).unwrap().tolerance = 1.0e-2;
+            } else if idx % 3 == 1 && !single.vertices.iter().any(|&(a, b)| a == v || b == v) {
+                multi_b.vertex_mut(v).unwrap().tolerance = 0.0;
+            }
+        }
+        let multi = split_end_joins(&k, &multi_b).unwrap();
+        assert_eq!(multi.vertices, single.vertices);
+        assert_eq!(multi.edges, single.edges);
+        // Sanity check: every joined vertex pair still has live incident edges.
+        for &(keep, drop) in &multi.vertices {
+            assert!(!vertex::edges(&multi_b, keep, None).unwrap().is_empty());
+            assert!(!vertex::edges(&multi_b, drop, None).unwrap().is_empty());
+        }
+
+        // Case 3: Singleton vertex polls cancellation / fuel once before returning no joins,
+        // while an empty B-rep stays poll-free.
+        let empty_b = Brep::default();
+        let mut one_v_b = Brep::default();
+        let _ = one_v_b.add_vertex(Vec3::ZERO);
+        let mut k_zero_fuel = Kernel::default();
+        k_zero_fuel.set_cancel_token(crate::kernel::CancelToken::with_fuel(0));
+        assert!(split_end_joins(&k_zero_fuel, &empty_b).is_ok());
+        assert!(matches!(
+            split_end_joins(&k_zero_fuel, &one_v_b),
+            Err(SolidError::OutOfFuel { .. })
+        ));
+    }
+
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

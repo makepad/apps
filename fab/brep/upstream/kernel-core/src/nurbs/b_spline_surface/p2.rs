@@ -107,7 +107,7 @@ use crate::geom::geom_utility::p1::line_closest_point;
 use crate::geom::object::NotifyOperation;
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::{Point3, Vec3};
-use crate::kernel::Kernel;
+use crate::kernel::{Kernel, WorkCounters};
 use crate::math::{EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve::{
     BSplineCurve, ControlPointForm, CurveCanonical, NurbCircleParam,
@@ -276,6 +276,94 @@ fn curve_is_arc(k: &Kernel, c: &SmCurve, num_samples: u64, tol: f64) -> Result<O
         start_deg,
         end_deg,
     }))
+}
+
+/// (not upstream) How far from the pole `pole` (on the sphere about `centre`) the side
+/// `far` of a three-arc sphere reaches, in degrees, where that is farther than the
+/// generator's other end `other` lies from the pole: `None` where the generator, revolved,
+/// reaches every point of `far` already.
+///
+/// `CreateSphereFromArcs` revolves the generator, a meridian from the pole, so the sphere
+/// it makes holds the points no farther from the pole than the generator's length. The
+/// side opposite the pole joins the two meridians' far ends, and on a small triangle (a
+/// fillet's corner) it lies nearer the pole than those ends. On a triangle whose sides
+/// pass a quarter turn it does not: on a regular tetrahedron's corner ball (each side
+/// `acos(-1/3)`, 109.47 degrees) its middle lies `acos(-1/sqrt 3)`, 125.26 degrees, from the
+/// opposite corner, so a sphere revolved from a 109.47 degree meridian misses it, and the
+/// side's trim drops onto the sphere about 0.28 of the radius off (the edge's tolerance
+/// grows to cover it).
+///
+/// On the side's circle (frame `x`, `y` at the centre, angles in degrees) the cosine of
+/// the angle from the pole is `a cos t + b sin t`, smallest at `t = atan2(b, a) + 180`
+/// where that lies on the side, else at an end.
+fn far_side_reach(
+    k: &Kernel,
+    centre: Point3,
+    pole: Point3,
+    other: Point3,
+    far: &SmCurve,
+    tol_3d: f64,
+) -> Result<Option<f64>> {
+    use crate::geom::vector3d::acos;
+    use crate::math::det;
+    let Some(side) = curve_is_arc(k, far, 5, tol_3d)? else {
+        return Ok(None);
+    };
+    let to_pole = pole - centre;
+    let r2 = to_pole.dot(to_pole);
+    if !r2.is_finite() || r2 <= 0.0 {
+        return Ok(None);
+    }
+    let unit = |cosine: f64| cosine / r2;
+    let generator = acos(unit(to_pole.dot(other - centre))).to_degrees();
+    let r = side.radius;
+    let (x, y) = (side.frame.x_axis(), side.frame.y_axis());
+    let (a, b) = (r * to_pole.dot(x), r * to_pole.dot(y));
+    let at = |t: f64| {
+        let t = t.to_radians();
+        unit(a * det::cos(t) + b * det::sin(t))
+    };
+    let mut least = at(side.start_deg).min(at(side.end_deg));
+    let lowest = det::atan2(b, a).to_degrees() + 180.0;
+    for turn in [-360.0, 0.0, 360.0] {
+        let t = lowest + turn;
+        if t > side.start_deg && t < side.end_deg {
+            least = least.min(at(t));
+        }
+    }
+    let reach = acos(least).to_degrees();
+    // (a hair past the generator's own end is the trim's own noise, not a side it misses)
+    let slack = (tol_3d / det::sqrt(r2)).to_degrees();
+    Ok((reach > generator + slack).then_some(reach))
+}
+
+/// (not upstream) The generator of a three-arc sphere run on along its great circle, from
+/// the pole `pole` past its other end `other` to `reach` degrees from the pole and 10% on
+/// (as the sweep's angle takes 10% on), short of the antipode, in the generator's own
+/// direction: from the pole where `from_pole`, else towards it ([`far_side_reach`]).
+fn run_on_generator(
+    centre: Point3,
+    radius: f64,
+    pole: Point3,
+    other: Point3,
+    from_pole: bool,
+    reach: f64,
+) -> Result<BSplineCurve> {
+    use crate::math::det;
+    let x = (pole - centre).unitize()?;
+    let along = other - centre;
+    let y = (along - x * along.dot(x)).unitize()?;
+    let run = (reach * 1.1).min(179.0).max(reach);
+    let mut frame = Axis2Placement::IDENTITY;
+    if from_pole {
+        frame.set_canonical(centre, x, y)?;
+    } else {
+        // from the far end back to the pole: the far end's direction, turning towards x
+        let t = run.to_radians();
+        let far = x * det::cos(t) + y * det::sin(t);
+        frame.set_canonical(centre, far, x)?;
+    }
+    BSplineCurve::create_circle_segment(3, &frame, radius, 0.0, run, NurbCircleParam::Quadratic)
 }
 
 /// `pOptSweepCurve->SmBSplineCurve::GetCanonical(..)` and `GetNaturalInterval()` of
@@ -847,6 +935,33 @@ impl BSplineSurface {
                 ))
             }
         };
+        // not upstream: the generator runs on where the side opposite its pole reaches
+        // farther from the pole than the generator does ([`far_side_reach`])
+        let from_pole = non_common_pnt.distance(st1) < tol_3d;
+        let other_end = if from_pole { end1 } else { st1 };
+        let reach = far_side_reach(
+            k,
+            ref_frame.origin(),
+            non_common_pnt,
+            other_end,
+            arc(second_largest),
+            tol_3d,
+        )?;
+        let longer;
+        let gen_nurb = match reach {
+            Some(reach) => {
+                longer = run_on_generator(
+                    ref_frame.origin(),
+                    rad,
+                    non_common_pnt,
+                    other_end,
+                    from_pole,
+                    reach,
+                )?;
+                &longer
+            }
+            None => gen_nurb,
+        };
         let sphere = Self::create_surf_of_revolution(
             k,
             gen_nurb,
@@ -867,6 +982,8 @@ impl BSplineSurface {
     /// loop (not upstream, WR-502): the whole
     /// sphere, a half-meridian revolved a turn about an axis square to the way the four arcs
     /// face, its seam on the far side, so the poles and the seam stay clear of the loop.
+    /// The arcs come back as one loop ([`Self::four_arc_loop`]), counter-clockwise about the
+    /// direction from the centre out to them.
     fn sphere_from_four_arcs(k: &Kernel, arcs: &[SmCurve], tol_3d: f64) -> Result<SphereFromArcs> {
         let mut centre = Point3::ZERO;
         let mut radius = 0.0;
@@ -953,11 +1070,76 @@ impl BSplineSurface {
         )?;
         let sphere =
             Self::create_surf_of_revolution(k, &meridian, centre, axis, 360.0, false, None)?;
+        let (ccw_arcs, orients) = Self::four_arc_loop(&ends, centre, m, tol_3d)?;
         Ok(SphereFromArcs {
-            ccw_arcs: (0..4).collect(),
-            orients: vec![OrientType::Same; 4],
+            ccw_arcs,
+            orients,
             sphere,
         })
+    }
+
+    /// The four arcs of [`Self::sphere_from_four_arcs`] as one loop (#33152): `ends` are each
+    /// arc's start and end, `m` the unit direction from the centre out to the loop. The loop
+    /// starts at arc 0; each next arc is the unused one with an end at the loop's end
+    /// (within `tol_3d`), [`OrientType::Same`] when it runs from that end on, else
+    /// [`OrientType::Opposite`]. The loop runs counter-clockwise about `m`: the sum of
+    /// `((p_i - centre) x (p_(i+1) - centre)) . m` over its corners `p_i` in order is
+    /// positive, or the loop is reversed (its order turned round, every direction flipped).
+    ///
+    /// # Errors
+    ///
+    /// `SM_ERR` when no unused arc continues the loop.
+    fn four_arc_loop(
+        ends: &[(Point3, Point3)],
+        centre: Point3,
+        m: Vec3,
+        tol_3d: f64,
+    ) -> Result<(Vec<usize>, Vec<OrientType>)> {
+        let do_not_meet = || SolidError::b_spline(OP_SPHERE, BSplineFailure::ArcsDoNotMeet);
+        let &(first_start, first_end) = ends.first().ok_or_else(do_not_meet)?;
+        let mut order = vec![0usize];
+        let mut orients = vec![OrientType::Same];
+        // the loop's corners: where each arc of the loop starts, as it is run
+        let mut corners = vec![first_start];
+        let mut at = first_end;
+        while order.len() < ends.len() {
+            let next = ends.iter().enumerate().find_map(|(j, &(s, e))| {
+                if order.contains(&j) {
+                    None
+                } else if at.distance(s) < tol_3d {
+                    Some((j, OrientType::Same, e))
+                } else if at.distance(e) < tol_3d {
+                    Some((j, OrientType::Opposite, s))
+                } else {
+                    None
+                }
+            });
+            let (j, orient, far) = next.ok_or_else(do_not_meet)?;
+            order.push(j);
+            orients.push(orient);
+            corners.push(at);
+            at = far;
+        }
+        let mut winding = 0.0;
+        for (i, &p) in corners.iter().enumerate() {
+            let q = corners
+                .get(i + 1)
+                .or_else(|| corners.first())
+                .copied()
+                .ok_or_else(do_not_meet)?;
+            winding += (p - centre).cross(q - centre).dot(m);
+        }
+        if winding < 0.0 {
+            order.reverse();
+            orients.reverse();
+            for o in &mut orients {
+                *o = match *o {
+                    OrientType::Same => OrientType::Opposite,
+                    _ => OrientType::Same,
+                };
+            }
+        }
+        Ok((order, orients))
     }
 
     /// The surface of revolution of `gen_curve` about the axis through `origin` along
@@ -1035,6 +1217,26 @@ impl BSplineSurface {
         let mut num_cir_ctrl_pts = 0usize;
         let mut knot_type = gen.knot_type;
 
+        // A generator control point on the revolution axis can still carry O(eps * max_radius)
+        // radial rounding (for example a semicircle of radius 10000 has |cos(270 deg)| * R ~=
+        // 1.84e-12 even when its south pole sits at the world origin). Scaling by only
+        // `pnt.max_dimension()` shrinks the on-axis threshold to 1e-12 there, turning the pole
+        // into an inverted micro-circle (#30032). Using the IEEE-754 construction/projection
+        // rounding bound `8 * eps * max_radius` (Higham 2002 §3.1, Theorem 3.1) rather than
+        // `EFF_ZERO * max_radius` keeps the threshold identical to upstream up to R ~= 562 and
+        // ~560x tighter above it, preserving genuine small off-axis rows in mixed-radius
+        // generators (e.g. r = 5e-5 alongside r = 1e8).
+        let max_radius = crv_ctrl_pts.iter().fold(0.0_f64, |acc, &p| {
+            let v = p - origin;
+            let radial = (v - v.dot(axis_dir) * axis_dir).length();
+            if radial.is_finite() {
+                acc.max(radial)
+            } else {
+                acc
+            }
+        });
+        let pole_round_tol = 8.0 * f64::EPSILON * max_radius;
+
         // when given an option SweepCurve
         if let Some(sweep) = opt_sweep_curve {
             // use it to specify the sweep curve parameters
@@ -1050,7 +1252,7 @@ impl BSplineSurface {
             // Rotate each control point about the axis to get a circle: find the first
             // non-degenerate one to size the circles' control points and knots
             for &pnt in crv_ctrl_pts {
-                let scaled_zero = EFF_ZERO * (1.0 + pnt.max_dimension());
+                let scaled_zero = (EFF_ZERO * (1.0 + pnt.max_dimension())).max(pole_round_tol);
 
                 // Get sPnt/RotationAxis Distance
                 let mut x_vec = pnt - origin;
@@ -1069,13 +1271,14 @@ impl BSplineSurface {
                 let x_unit = x_vec / radius;
                 let y_vec = axis_dir.cross(x_unit);
                 let ref_frame = Axis2Placement::new(center, x_unit, y_vec);
-                let mut cir = BSplineCurve::create_circle_segment(
+                let mut cir = BSplineCurve::create_circle_segment_tol(
                     3,
                     &ref_frame,
                     radius,
                     0.0,
                     angle_span_deg,
                     NurbCircleParam::Quadratic,
+                    crate::nurbs::crv_basic::CONIC_ANGLE_TOL_DEG,
                 )?;
 
                 // If we have a cylinder, reparametrize it with arc length
@@ -1112,7 +1315,7 @@ impl BSplineSurface {
         let mut ctrl_pts: Vec<Point3> = Vec::new();
         let mut weights: Vec<f64> = Vec::new();
         for (j, &pnt) in crv_ctrl_pts.iter().enumerate() {
-            let scaled_zero = EFF_ZERO * (1.0 + pnt.max_dimension());
+            let scaled_zero = (EFF_ZERO * (1.0 + pnt.max_dimension())).max(pole_round_tol);
 
             // Calculate this sweep circles new controlPoint weights
             for ii in 0..num_cir_ctrl_pts {
@@ -1187,13 +1390,14 @@ impl BSplineSurface {
                     .unitize()
                     .map_err(|_| unitize_status())?;
                 let ref_frame = Axis2Placement::new(center, x_vec, y_vec);
-                let cir = BSplineCurve::create_circle_segment(
+                let cir = BSplineCurve::create_circle_segment_tol(
                     3,
                     &ref_frame,
                     radius,
                     0.0,
                     angle_span_deg,
                     NurbCircleParam::Quadratic,
+                    crate::nurbs::crv_basic::CONIC_ANGLE_TOL_DEG,
                 )?;
                 cir.polygon(&cir.natural_interval())?
             };
@@ -1650,10 +1854,58 @@ impl BSplineSurface {
         control_point: Point3,
         weight: f64,
     ) -> Result<()> {
+        self.edit_control_points(None).set_control_point(
+            form,
+            u_index,
+            v_index,
+            control_point,
+            weight,
+        )
+    }
+
+    /// Holds the net for a sequence of point edits, remembering when it has weights.
+    pub(crate) fn edit_control_points<'a>(
+        &'a mut self,
+        work_counters: Option<&'a WorkCounters>,
+    ) -> ControlPointEdit<'a> {
+        ControlPointEdit {
+            surface: self,
+            all_weights_present: false,
+            work_counters,
+        }
+    }
+}
+
+/// A point edit that holds the sole mutable borrow of its surface between writes.
+pub(crate) struct ControlPointEdit<'a> {
+    surface: &'a mut BSplineSurface,
+    all_weights_present: bool,
+    work_counters: Option<&'a WorkCounters>,
+}
+
+impl ControlPointEdit<'_> {
+    pub(crate) fn control_point(
+        &self,
+        form: ControlPointForm,
+        u_index: usize,
+        v_index: usize,
+    ) -> Result<(Point3, f64)> {
+        self.surface.control_point(form, u_index, v_index)
+    }
+
+    pub(crate) fn set_control_point(
+        &mut self,
+        form: ControlPointForm,
+        u_index: usize,
+        v_index: usize,
+        control_point: Point3,
+        weight: f64,
+    ) -> Result<()> {
         // (analytic surfaces refuse control point moves: never here)
         let mut control_point = control_point;
         let mut weight = weight;
         let sur = self
+            .surface
             .nurb
             .as_mut()
             .ok_or_else(|| SolidError::b_spline(OP_SET_CP, BSplineFailure::NoNurbsForm))?;
@@ -1677,14 +1929,19 @@ impl BSplineSurface {
             control_point.y *= weight;
             control_point.z *= weight;
 
-            // make sure all the other control points are also rational
-            for i in 0..=sur.n() {
-                for j in 0..=sur.m() {
-                    let cpti = sur.cpt_mut(i, j)?;
-                    if cpti.w == NOW {
-                        cpti.w = 1.0;
+            if !self.all_weights_present {
+                if let Some(counters) = self.work_counters {
+                    counters.add_surface_control_net_weight_pass();
+                }
+                for i in 0..=sur.n() {
+                    for j in 0..=sur.m() {
+                        let cpti = sur.cpt_mut(i, j)?;
+                        if cpti.w == NOW {
+                            cpti.w = 1.0;
+                        }
                     }
                 }
+                self.all_weights_present = true;
             }
         } else if form == ControlPointForm::NonRational {
             weight = 1.0;
@@ -1700,10 +1957,14 @@ impl BSplineSurface {
         }
         if is_rational {
             cpt.w = weight;
+            // A write may put the missing-weight marker back into the net.
+            self.all_weights_present &= weight != NOW;
         }
         Ok(())
     }
+}
 
+impl BSplineSurface {
     /// The part of the surface over `uv_domain` intersected with the natural domain
     /// (`CopySubPatch`, through `N_SrfExtractPatch`, which snaps the bounds to knots
     /// within `1e-8`).

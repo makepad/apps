@@ -1,6 +1,176 @@
 
     use super::*;
 
+    /// A result's widest tolerance is covered, by a thousandth of it, where the coarser operand's
+    /// tolerance allows it, whichever operand that is; between operands as fine as the result, or
+    /// past what the coarser allows, it stays for the check to refuse.
+    #[test]
+    fn a_tolerance_the_coarser_operand_allows_is_covered() {
+        use crate::primitive::api_primitives::create_box;
+
+        let mut k = Kernel::default();
+        let plain = create_box(&mut k, Point3::ZERO, 1.0, 1.0, 1.0).unwrap();
+        let mut coarse = brep_copy(&mut k, &plain).unwrap();
+        crate::topology::brep::p2::set_tolerance(&k, &mut coarse, 1e-3, true, true).unwrap();
+        let mut wide = brep_copy(&mut k, &plain).unwrap();
+        let e = wide.edges().ids().next().unwrap();
+        edge::set_tolerance(&mut wide, e, 0.04, true, true).unwrap();
+        let before = wide.tolerance();
+        CoarserTolerance::of([&plain, &plain])
+            .cover(&k, &mut wide)
+            .unwrap();
+        CoarserTolerance(3.9e-5).cover(&k, &mut wide).unwrap();
+        assert_eq!(wide.tolerance().to_bits(), before.to_bits());
+        // A vertex past the limit whose ball reaches nothing else is not refused: left as it is.
+        let mut excused = brep_copy(&mut k, &plain).unwrap();
+        let v = excused.vertices().ids().next().unwrap();
+        vertex::set_tolerance(&mut excused, v, 0.015, true, false).unwrap();
+        CoarserTolerance::of([&plain, &coarse])
+            .cover(&k, &mut excused)
+            .unwrap();
+        assert_eq!(excused.tolerance().to_bits(), before.to_bits());
+        for operands in [[&plain, &coarse], [&coarse, &plain]] {
+            let mut r = brep_copy(&mut k, &wide).unwrap();
+            CoarserTolerance::of(operands).cover(&k, &mut r).unwrap();
+            assert!(
+                r.tolerance() > 4e-5 && r.tolerance() < 5e-5,
+                "{}",
+                r.tolerance()
+            );
+        }
+        // An edge that came in just under its own body's limit, and is a hair past it once its
+        // trims are made: covered, though neither operand is coarser than the result.
+        let mut raised = brep_copy(&mut k, &wide).unwrap();
+        CoarserTolerance(4e-5 / (1.0 + 2e-5))
+            .cover(&k, &mut raised)
+            .unwrap();
+        assert!(raised.tolerance() > 4e-5, "{}", raised.tolerance());
+        let mut own = brep_copy(&mut k, &plain).unwrap();
+        let limit = LARGE_SMALL_SIZE_RATIO * own.tolerance();
+        edge::set_tolerance(&mut own, e, limit * (1.0 + 2e-5), true, true).unwrap();
+        CoarserTolerance::of([&plain, &plain])
+            .cover(&k, &mut own)
+            .unwrap();
+        assert!(own.tolerance() > before, "{}", own.tolerance());
+    }
+
+    /// Parallel supports inside the native coincidence reach must not shrink
+    /// an operand's tolerance. A gap past that reach still resolves a thin cut.
+    #[test]
+    fn parallel_support_features_respect_native_coincidence() {
+        let mut k = Kernel::default();
+        for gap in [-1.5e-9, -5e-10, 0.0, 5e-10, 1.5e-9, 5e-9, 2e-5] {
+            let mut a =
+                crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 0.6, 0.4, 0.25)
+                    .unwrap();
+            let mut b = crate::primitive::api_primitives::create_box(
+                &mut k,
+                Point3::new(0.0, gap, 0.0),
+                0.6,
+                0.4,
+                0.25,
+            )
+            .unwrap();
+            let separation = distinct_parallel_planes(&k, &a, &b).unwrap();
+            if gap == 2e-5 {
+                assert!((separation - gap).abs() < gamma(64));
+            } else {
+                // Remaining distinct support pairs are separated by at least
+                // the box height, not the tolerated displacement of its sides.
+                assert!(separation > 0.2);
+                let before = (a.tolerance(), b.tolerance());
+                matched_tolerances(&mut k, &mut a, &mut b).unwrap();
+                assert_eq!((a.tolerance(), b.tolerance()), before);
+            }
+        }
+    }
+
+    #[test]
+    fn a_fine_tool_does_not_prevent_refining_the_stock_rim() {
+        use crate::primitive::api_primitives::create_cylinder;
+
+        let mut k = Kernel::default();
+        let at = Point3::new(100_000.0, -200_000.0, 50_000.0);
+        let gap = 1.0 / 131_072.0;
+        let fine_zone = 1e-7;
+        let mut stock = create_cylinder(&mut k, at, 10_000.0, 30_000.0).unwrap();
+        let mut tool =
+            create_cylinder(&mut k, at + 15_000.0 * Point3::Z, 10_000.0 - gap, 15_000.0).unwrap();
+        tightened(&mut k, &mut tool, fine_zone).unwrap();
+        assert!(shortest_edge(&tool).unwrap() * FEATURE_MARGIN > stock.tolerance());
+
+        matched_tolerances(&mut k, &mut stock, &mut tool).unwrap();
+        // The rim rule budgets one quarter of the radial gap for the
+        // intersection tolerance. The body zone is half of that.
+        assert!(
+            stock.tolerance() <= gap / 8.0,
+            "stock zone {}, radial gap {gap}",
+            stock.tolerance()
+        );
+        assert_eq!(tool.tolerance(), fine_zone);
+    }
+
+    /// #36208: 3 m from the origin two evaluations of a point can differ by 2^11 units in the
+    /// last place of its largest coordinate, 2^11 * 2^-41 = 9.3e-10. Rims 1.07e-12 apart are one
+    /// contact there, so no finer zone is tried: the match costs the polls of equal rims. Rims
+    /// 1e-8 apart are two, as are rims 1.07e-12 apart about the origin, where the bound is
+    /// 2^11 * 2^-51 = 9.1e-13.
+    #[test]
+    fn rims_closer_than_their_coordinates_resolve_are_one_contact() {
+        use crate::kernel::CancelToken;
+        use crate::primitive::api_primitives::create_cylinder;
+
+        let filled = 2.500_000_000_001_071_6;
+        let far = Point3::new(3028.95, 3251.2, 2392.875);
+        let clearance = |at, radius| {
+            let mut k = Kernel::default();
+            let a = create_cylinder(&mut k, at, radius, 12.7).unwrap();
+            let b = create_cylinder(&mut k, at, 2.5, 12.7).unwrap();
+            distinct_circular_rims(&k, &a, &b).unwrap()
+        };
+        assert!(clearance(far, filled).is_infinite());
+        assert!(clearance(far, 2.5).is_infinite());
+        let wide = clearance(far, 2.5 + 1e-8);
+        assert!((wide - 1e-8).abs() < 1e-11, "{wide:e}");
+        let near = clearance(Point3::ZERO, filled);
+        assert!((near - (filled - 2.5)).abs() < 1e-13, "{near:e}");
+
+        let polls = |radius| {
+            let mut k = Kernel::default();
+            let mut a = create_cylinder(&mut k, far, radius, 12.7).unwrap();
+            let mut b = create_cylinder(&mut k, far, 2.5, 12.7).unwrap();
+            let zones = (a.tolerance(), b.tolerance());
+            let counted = CancelToken::after_polls(u64::MAX);
+            k.set_cancel_token(counted.clone());
+            matched_tolerances(&mut k, &mut a, &mut b).unwrap();
+            assert_eq!((a.tolerance(), b.tolerance()), zones);
+            counted.polls().unwrap()
+        };
+        assert_eq!(polls(filled), polls(2.5));
+    }
+
+    #[test]
+    fn the_rim_search_polls_even_when_the_centres_are_all_distinct() {
+        use crate::error::SolidError;
+        use crate::kernel::CancelToken;
+        use crate::primitive::api_primitives::create_cylinder;
+
+        let mut k = Kernel::default();
+        let a = create_cylinder(&mut k, Point3::ZERO, 2.0, 3.0).unwrap();
+        let b = create_cylinder(&mut k, Point3::new(1.0, 0.0, 0.0), 2.0, 3.0).unwrap();
+        // The build of the two lookups consumes one poll per edge. The next poll
+        // must come from the search, even though no centre has a partner.
+        let edges = a.edges().ids().count() + b.edges().ids().count();
+        k.set_cancel_token(CancelToken::with_fuel(u64::try_from(edges).unwrap()));
+        assert!(matches!(
+            distinct_circular_rims(&k, &a, &b),
+            Err(SolidError::OutOfFuel {
+                operation: OP_DISTINCT_RIMS,
+                ..
+            })
+        ));
+    }
+
     /// Only the displaced diagonal corner has two distinct interior feet within
     /// the wide search band. A point on a single edge or its end keeps that contact.
     #[test]
@@ -196,6 +366,50 @@
         let near: Vec<f64> = balls.near(9.9999).iter().map(|b| b.0.x).collect();
         assert_eq!(near, vec![9.9998, 10.0, 10.0001]);
         assert!(balls.near(5.0).is_empty());
+    }
+
+    /// On the first try, `matched_tolerances` keeps `main`'s edge-length budget and leaves a
+    /// default peer untouched when the sub-default operand has long edges; the `FaceLoopsTouch`
+    /// retry helper `tighten_coarse_to_sub_default_finer` tightens the default peer to the
+    /// finer operand's zone tolerance in both operand orders.
+    #[test]
+    fn matched_tolerances_keeps_default_peer_until_finer_retry_both_orders() {
+        let mut k = Kernel::default();
+        let make_pair = |k: &mut Kernel| {
+            let mut fine = crate::primitive::api_primitives::create_box(
+                k,
+                Point3::new(0.0, 0.0, 0.0),
+                0.1,
+                0.1,
+                0.3,
+            )
+            .unwrap();
+            tightened(k, &mut fine, 1e-6).unwrap();
+            let coarse = crate::primitive::api_primitives::create_box(
+                k,
+                Point3::new(-2.0, -2.0, 0.0),
+                4.0,
+                4.0,
+                1.0,
+            )
+            .unwrap();
+            (fine, coarse)
+        };
+        let (mut fine, mut coarse) = make_pair(&mut k);
+        matched_tolerances(&mut k, &mut fine, &mut coarse).unwrap();
+        assert_eq!(fine.tolerance(), 1e-6);
+        assert_eq!(coarse.tolerance(), ZONE_TOL_3D);
+        assert!(tighten_coarse_to_sub_default_finer(&mut k, &mut fine, &mut coarse).unwrap());
+        assert_eq!(fine.tolerance(), 1e-6);
+        assert_eq!(coarse.tolerance(), 1e-6);
+
+        let (mut fine, mut coarse) = make_pair(&mut k);
+        matched_tolerances(&mut k, &mut coarse, &mut fine).unwrap();
+        assert_eq!(fine.tolerance(), 1e-6);
+        assert_eq!(coarse.tolerance(), ZONE_TOL_3D);
+        assert!(tighten_coarse_to_sub_default_finer(&mut k, &mut coarse, &mut fine).unwrap());
+        assert_eq!(fine.tolerance(), 1e-6);
+        assert_eq!(coarse.tolerance(), 1e-6);
     }
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

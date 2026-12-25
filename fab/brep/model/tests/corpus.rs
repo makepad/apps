@@ -720,10 +720,9 @@ fn give_way_then_real_cancel() {
 #[test]
 fn upstream_fixes_at_the_pin() {
     use makepad_csg_brep::kernel::UpstreamFixes;
-    // The pin's nine flags plus Fab's tangent open-face bridge from patch 0003.
+    // The pin's eight flags plus Fab's tangent open-face bridge from patch 0003.
     assert_eq!(UpstreamFixes::NAMES, [
         "closed_smooth_pole_tangent_limit",
-        "edgeuse_convexity_propagates_step_off_failure",
         "fillet_chamfer_cone_on_arc",
         "fillet_exact_round_classes",
         "fillet_knife_edge_rounds",
@@ -1056,10 +1055,15 @@ fn fast_matches_exact(part: &str, exact: &Body, fast: &Body, chord: f64) -> Resu
     Ok(reference)
 }
 
+/// The costly trim proofs. A trim bound that a closed form answers at once is not one.
+fn trim_bisections(k: &Kernel) -> u64 {
+    k.work_counters.fitted_trim_bisections() + k.work_counters.same_parameter_bisections()
+}
+
 fn exact_work(name: &str, k: &Kernel) {
     let counts = makepad_csg_brep::makepad_fast::hits(k);
     let trims = k.work_counters.trim_deviation_bounds();
-    eprintln!("{name} Exact: {counts:?}, trim bounds {trims}");
+    eprintln!("{name} Exact: {counts:?}, trim bounds {trims}, bisected {}", trim_bisections(k));
     assert_eq!(counts, [0; 4], "{name} engaged: Exact skipped a proof");
     assert!(trims > 0, "{name} engaged: Exact must run the trim bound");
 }
@@ -1075,10 +1079,11 @@ fn built_direct(
     let counts = hits(&k);
     let leaves = k.work_counters.line_leaves_finished();
     let trims = k.work_counters.trim_deviation_bounds();
-    eprintln!("{name} {mode:?}: {counts:?}, finished leaves {leaves}, trim bounds {trims}, build {:.3}s", start.elapsed().as_secs_f64());
+    let bisected = trim_bisections(&k);
+    eprintln!("{name} {mode:?}: {counts:?}, finished leaves {leaves}, trim bounds {trims}, bisected {bisected}, build {:.3}s", start.elapsed().as_secs_f64());
     if mode == Modelling::Fast {
         assert_eq!(leaves, 0, "{name} engaged: S1 left finished certified leaves");
-        assert!(trims <= counts[3], "{name} engaged: Fast proves no trim deviation bound ({trims} calls, {} S5 hits)", counts[3]);
+        assert_eq!(bisected, 0, "{name} engaged: Fast bisects no trim deviation bound ({trims} calls, {} S5 hits)", counts[3]);
     } else {
         exact_work(name, &k);
     }
@@ -1124,6 +1129,13 @@ fn compare_bench_part(
     fast_matches_exact(name, &exact, &fast, 0.05)?;
     eprintln!("{name} all checks {:.3}s", start.elapsed().as_secs_f64());
     Ok(exact)
+}
+
+fn crossed_cylinders(k: &mut Kernel) -> Result<Body, BrepError> {
+    let base = ops::make_cylinder(k, 2.0, 6.0)?;
+    let mut tool = ops::make_cylinder(k, 1.5, 6.0)?;
+    ops::place(k, &mut tool, [0.0; 3], [0.0, 0.0, 90.0])?;
+    ops::boolean(k, ops::BoolMode::Difference, base, tool)
 }
 
 fn closed_triangular_loft_shell(k: &mut Kernel) -> Result<Body, BrepError> {
@@ -1303,12 +1315,7 @@ fn fast_matches_exact_on_seams_poles_and_trims() {
     use ops::BoolMode::{Difference, Union};
     let handle = std::thread::Builder::new().stack_size(stack_size()).spawn(|| {
         guard::guarded(stack_size(), &CancelToken::new(), None, || {
-            compare_bench_part("crossed cylinders", [false, false, true, false], |k| {
-                let base = ops::make_cylinder(k, 2.0, 6.0)?;
-                let mut tool = ops::make_cylinder(k, 1.5, 6.0)?;
-                ops::place(k, &mut tool, [0.0; 3], [0.0, 0.0, 90.0])?;
-                ops::boolean(k, Difference, base, tool)
-            })?;
+            compare_bench_part("crossed cylinders", [true; 4], crossed_cylinders)?;
             compare_bench_part("sphere pole cut", [false, false, true, false], |k| {
                 let sphere = ops::make_sphere(k, 2.0)?;
                 let mut tool = ops::make_box(k, [2.0, 2.0, 3.0])?;
@@ -1353,7 +1360,8 @@ fn fast_gates_fire_and_exact_never_does() {
                 ops::boolean(k, ops::BoolMode::Difference, block, cutter)
             };
             let parts = [
-                ("cylinder seam cut", [true, true, true, false], seam),
+                ("cylinder seam cut", [false, true, true, true], seam),
+                ("crossed cylinders", [true; 4], crossed_cylinders),
                 ("closed triangular loft shell", [true, true, false, true], closed_triangular_loft_shell),
             ];
             for gate in 0..4 {
@@ -1404,10 +1412,9 @@ fn a_rounded_box_shells_open_with_walls_that_follow_its_rounds() {
             let mut s = ops::shell(&mut k, &b, 2.0, &top)?;
             let on_hits = makepad_seam_memo::hits() - before_on;
             assert!(on_hits > 0, "rounded shell did not reuse any seam answers with memos on");
-            // Only the 2 mm shell saves same-parameter bisections on a face-copy memo hit.
+            // Closed forms bound every trim this shell's Booleans copy, with memos on or off.
             let on_bisections = k.work_counters.same_parameter_bisections();
-            eprintln!("2 mm wall same-parameter bisections: memo off {off_bisections}, on {on_bisections}");
-            assert!(on_bisections < off_bisections, "the face-copy memo must save a bisection: {on_bisections} on, {off_bisections} off");
+            assert_eq!([off_bisections, on_bisections], [0, 0], "2 mm wall same-parameter bisections, memos off and on");
             let (on_body, on_trim) = body_and_trim_digests(&s)?;
             assert_eq!(off_body, on_body, "curve memos changed the rounded shell body");
             assert_eq!(off_trim, on_trim, "curve memos changed the rounded shell trims");

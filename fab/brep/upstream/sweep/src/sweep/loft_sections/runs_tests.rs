@@ -709,4 +709,95 @@
         assert!(disagreement(2, 4) < 1e-9, "{}", disagreement(2, 4));
     }
 
+    /// #32854: a loft between two exact circles tapering to a tiny tip circle (radius 2e-5)
+    /// far from the origin (where `y = -200_000` introduces ~1.5e-6 relative `f64` rounding
+    /// between the seam's two tangent legs) keeps both circles as degree-2 runs (`Joint::Kept`)
+    /// rather than spuriously degree-doubling them at the seam.
+    #[test]
+    fn tiny_circle_far_from_origin_is_kept_without_recomposition() {
+        let circle = |o: [f64; 3], r: f64| -> RunSection {
+            let c = std::f64::consts::FRAC_1_SQRT_2;
+            let pts = [
+                (1.0, 0.0, 1.0),
+                (1.0, 1.0, c),
+                (0.0, 1.0, 1.0),
+                (-1.0, 1.0, c),
+                (-1.0, 0.0, 1.0),
+                (-1.0, -1.0, c),
+                (0.0, -1.0, 1.0),
+                (1.0, -1.0, c),
+                (1.0, 0.0, 1.0),
+            ];
+            let points = pts
+                .iter()
+                .map(|&(dx, dy, w)| [(o[0] + r * dx) * w, (o[1] + r * dy) * w, o[2] * w, w])
+                .collect();
+            let knots = vec![
+                0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+            ];
+            RunSection {
+                pieces: vec![SectionCurve {
+                    degree: 2,
+                    knots,
+                    points,
+                }],
+                joins: vec![false],
+            }
+        };
+        for o in [
+            [0.0, -200_000.0, 0.0],
+            [100_000.0, -200_000.0, 50_000.0],
+            [0.0, -400_000.0, 0.0],
+        ] {
+            let sections = [circle(o, 15.00002), circle([o[0], o[1], o[2] + 20.0], 2e-5)];
+            let runs = loft_runs(&sections, true, true).unwrap();
+            assert_eq!(runs, as_given(&sections), "origin {o:?}");
+        }
+    }
+
+    /// A single high-uncertainty section (short legs far from the origin) must not relax the
+    /// agreement test between the other sections in a multi-section loft.
+    #[test]
+    fn uncertain_section_does_not_mask_mismatch_between_other_sections() {
+        let two_cubics = |z: f64, l_leg: f64, r_leg: f64| -> RunSection {
+            let cubic = |pts: [[f64; 3]; 4]| SectionCurve {
+                degree: 3,
+                knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                points: pts.into_iter().map(|[x, y, z]| [x, y, z, 1.0]).collect(),
+            };
+            let left = cubic([
+                [-3.0 * l_leg, 0.0, z],
+                [-2.0 * l_leg, 0.0, z],
+                [-l_leg, 0.0, z],
+                [0.0, 0.0, z],
+            ]);
+            let right = cubic([
+                [0.0, 0.0, z],
+                [r_leg, 0.0, z],
+                [2.0 * r_leg, 0.0, z],
+                [3.0 * r_leg, 0.0, z],
+            ]);
+            RunSection {
+                pieces: vec![left, right],
+                joins: vec![false, false],
+            }
+        };
+        // Sections 0 and 1 disagree by 1% (rho = 1.0 vs 1.01) at well-conditioned coordinates;
+        // section 2 has tiny legs at z = 1e9 (huge rel_err ~ 0.018). The joint must still be
+        // matched (not kept), resolving the 1% mismatch.
+        let sections = [
+            two_cubics(0.0, 10.0, 10.0),
+            two_cubics(10.0, 10.0, 10.1),
+            two_cubics(1.0e9, 1.0e-4, 1.0e-4),
+        ];
+        let chains: Vec<Vec<Chain>> = sections
+            .iter()
+            .map(|s| section_chains(s, false).unwrap().0)
+            .collect();
+        assert!(
+            matches!(joint_kind(&chains, (0, 1)), Joint::Matched(_)),
+            "uncertain third section must not hide 1% speed-ratio mismatch"
+        );
+    }
+
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

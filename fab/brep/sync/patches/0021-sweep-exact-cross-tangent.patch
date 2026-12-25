@@ -1,25 +1,26 @@
 Solidsync-Patch: 0021 sweep-exact-cross-tangent
 Crate: upstream/kernel-core
 What: The sweep's cross-tangent curve is the affine image of the section's control points on the section's own knots and weights, in place of a least-squares fit through samples.
-Refreshed-At: 643b185a3f785f4c4a860adfb9b38850d3d722bc
+Refreshed-At: 0db854caa3cfd1ff76abb815bbcfdec08e13965e
 Why: The fit kinks a rational section's wall by about 7e-8 across its closed seam next to both caps. The map is affine, so its image of the control points is exact.
 Guard: makepad-csg-brep-model/lib::sweep_caps_fillet_chamfer_and_g2_watertight
 Upstreamable: yes: exact for polynomial and rational sections, and less work than the fit
-Files: src/nurbs/srf_adv/p4.rs base=725fe941c055e5c736c9753c6ea00afa19ebb808fbe923337565c57b361d3f9c result=f4cd0d970e36f10c886fc38085238427d54d3640a4012977bdd8aed694a95790
+Files: src/nurbs/srf_adv/p4.rs base=ac7afea711591256b36d07ab0bf9b80330c58d789166568e37c2472561d9620a result=eec664d0a2052262921273b7cebe62d2b91a8552779ec14c05da2a07f1fa2d95
 ---
 diff --git a/src/nurbs/srf_adv/p4.rs b/src/nurbs/srf_adv/p4.rs
-index babdf5c..242b66c 100644
+index 1f2218b..43827c0 100644
 --- a/src/nurbs/srf_adv/p4.rs
 +++ b/src/nurbs/srf_adv/p4.rs
-@@ -71,7 +71,6 @@ use crate::nurbs::bezier::{srf_extend_4d, ExtendAt};
+@@ -71,7 +71,7 @@ use crate::nurbs::bezier::{srf_extend_4d, ExtendAt};
  use crate::nurbs::crv_adv::p1::BARE_FLAG_REASON;
  use crate::nurbs::crv_adv::p2::SumDiff;
  use crate::nurbs::crv_basic::{curves_are_compatible, Boundary, Curve};
--use crate::nurbs::crv_fit::p1::approx_knots;
+-use crate::nurbs::crv_fit::p1::{approx_knots, DataDir, Homogeneous, ParamMethod};
++use crate::nurbs::crv_fit::p1::{DataDir, Homogeneous, ParamMethod};
  use crate::nurbs::crv_tool::p2::make_compatible;
  use crate::nurbs::funcs_basic::CurveFunction;
  use crate::nurbs::geom::{
-@@ -79,7 +78,7 @@ use crate::nurbs::geom::{
+@@ -79,7 +79,7 @@ use crate::nurbs::geom::{
  };
  use crate::nurbs::index::{at, at2, oob, put, put2};
  use crate::nurbs::knots::{KnotVector, Side};
@@ -27,8 +28,25 @@ index babdf5c..242b66c 100644
 +use crate::nurbs::math::{combine2_pts, float_op_is_bad, CPoint, FloatOp, MODEL_TOL, NOW};
  use crate::nurbs::srf_basic::{Direction, Surface, WEIGHT_TOL};
  use crate::nurbs::srf_common::{corner_pts, extrude_crv, ruled_srf};
- use crate::nurbs::srf_tool::p4::make_compatible_uv;
-@@ -700,7 +699,6 @@ pub fn sweep_cross_tangent_crv(
+ use crate::nurbs::srf_fit::interp_params;
+@@ -682,13 +682,12 @@ pub fn rotation_rate_of_change(traj: &Curve, u: f64, zsrc: ZSource<'_>) -> Resul
+ 
+ /// Cross-tangent curve of a sweep surface `S(u, v) = T(v) + M(v) C(u)` at one
+ /// trajectory parameter (upstream `N_SweepCrossTangentCrv`): `Sv = T' + M' C(u)` with
+-/// `M' = [scale_j * drma[.][j] + dscale_j * rma[.][j]]`, sampled `p` times per
+-/// knot span of the cross section (`p + 1` on the last span) and fitted by least
+-/// squares on the cross section's knot vector and degree.
++/// `M' = [scale_j * drma[.][j] + dscale_j * rma[.][j]]`, the affine
++/// image of the cross section's control points on its own knots and weights.
+ ///
+ /// # Errors
+ ///
+-/// Errors of [`Curve::eval`] and [`approx_knots`]; `InvalidInput` for a cross
++/// Errors of [`Curve::new`]; `InvalidInput` for a cross
+ /// section of degree zero or without a span longer than `NL_PTOL`.
+ pub fn sweep_cross_tangent_crv(
+     dtrajectory: Vec3,
+@@ -701,7 +700,6 @@ pub fn sweep_cross_tangent_crv(
      const OP: &str = OP_SWEEP_CT;
      let pc = super::degree(cross_section.degree(), OP)?;
      let (nc, mc) = cross_section.array_sizes();
@@ -36,7 +54,7 @@ index babdf5c..242b66c 100644
      let uk = cross_section.knots();
      if pc == 0 {
          return Err(SolidError::InvalidInput {
-@@ -709,7 +707,7 @@ pub fn sweep_cross_tangent_crv(
+@@ -710,7 +708,7 @@ pub fn sweep_cross_tangent_crv(
          });
      }
  
@@ -45,7 +63,7 @@ index babdf5c..242b66c 100644
      let mut segment_count = 0usize;
      for i1 in 1..=mc {
          if at(uk, i1, OP)? - at(uk, i1 - 1, OP)? > PTOL {
-@@ -722,53 +720,31 @@ pub fn sweep_cross_tangent_crv(
+@@ -723,53 +721,31 @@ pub fn sweep_cross_tangent_crv(
              reason: "cross section without a knot span",
          });
      }

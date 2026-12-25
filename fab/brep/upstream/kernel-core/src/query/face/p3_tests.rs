@@ -192,6 +192,291 @@
         assert!((bx.min().y + 10.0).abs() <= 1e-9 && (bx.max().y - 10.0).abs() <= 1e-9);
     }
 
+    /// A face on `surface` over `dom` made by `MakeFaceWithCurves` from one UV loop through
+    /// `corners` (counter-clockwise), each side a line.
+    fn face_from_uv_polygon(
+        k: &mut Kernel,
+        surface: Surface,
+        dom: &Extent2d,
+        corners: &[(f64, f64)],
+    ) -> (Brep, FaceId) {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::topology::brep::p2::ArenaNotifyState;
+        use crate::topology::brep::p7::{make_face_with_curves, FaceCurvesInput};
+        use crate::topology::brep_cache::{arena_identity, CacheObject};
+        let at = |(u, v): (f64, f64)| Point3::new(u, v, 0.0);
+        let n = corners.len();
+        let uv = (0..n)
+            .map(|i| {
+                Curve::from(
+                    BSplineCurve::create_line_segment(2, at(corners[i]), at(corners[(i + 1) % n]))
+                        .unwrap(),
+                )
+            })
+            .collect();
+        let input = FaceCurvesInput {
+            loops: vec![n],
+            curves_3d: None,
+            uv_curves: Some(uv),
+            orientations: vec![OrientType::Same; n],
+            loop_points: Vec::new(),
+        };
+        let mut b = Brep::new_with_infinite_region().unwrap();
+        let region = b.infinite_region();
+        let made = {
+            let mut state = ArenaNotifyState::new(&b);
+            let this_face = |face| arena_identity(CacheObject::Face(face));
+            let mut env = state.env(None);
+            make_face_with_curves(
+                k,
+                &mut b,
+                region,
+                input,
+                surface,
+                dom,
+                OrientType::Same,
+                None,
+                &this_face,
+                &mut env,
+            )
+            .unwrap()
+        };
+        (b, made.face.unwrap())
+    }
+
+    /// The height field `z = t(u) g(v)` over the unit square (`x = u`, `y = v`) of #16356's
+    /// tests: a tent `t` (degree 1, 0 at u = 0 and 1, 1 at the C0 knot u = 1/2) and a quintic
+    /// `g` with control values `g`, trimmed to the polygon `corners` (counter-clockwise).
+    /// Returns the box top of the face.
+    fn ridge_face_top(g: [f64; 6], corners: &[(f64, f64)]) -> f64 {
+        let tent = [0.0, 1.0, 0.0];
+        let net: Vec<Vec<CPoint>> = (0..3)
+            .map(|i| {
+                (0..6)
+                    .map(|j| {
+                        let (x, y) = (0.5 * f64::from(i as u8), f64::from(j as u8) / 5.0);
+                        CPoint::new(x, y, tent[i] * g[j], NOW)
+                    })
+                    .collect()
+            })
+            .collect();
+        let knots_u = vec![0.0, 0.0, 0.5, 1.0, 1.0];
+        let knots_v = vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+        let nurb = NurbSurface::new(net, 1, 5, knots_u, knots_v).unwrap();
+        let surface = Surface::from(BSplineSurface::from_nurb(nurb, false));
+        let mut k = Kernel::default();
+        let dom = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let (b, f) = face_from_uv_polygon(&mut k, surface, &dom, corners);
+        calculate_tight_bounding_box(&k, &b, f).unwrap().max().z
+    }
+
+    /// #37200: a face that touches a plane along slanted trims is boxed to that plane. Over the
+    /// triangle with barycentric coordinates `a, b, c` the height field is
+    /// `27 (27 a b c)^2`: 27 at the triangle's centre, where `a b c` is greatest (1/27), and zero
+    /// with its slope along every side, never below. Its control points pass the plane in
+    /// every cell on a side, so the search reaches its cell limit, and the cells it had left
+    /// counted with bounds far below the plane.
+    #[test]
+    fn a_face_that_touches_a_plane_along_slanted_trims_is_boxed_to_it() {
+        const N: usize = 6;
+        // Polynomials in u and v, `[i][j]` the factor of `u^i v^j`.
+        type Poly = [[f64; N + 1]; N + 1];
+        let corners = [(0.1, 0.1), (0.9, 0.2), (0.4, 0.9)];
+        let times = |a: &Poly, b: &Poly| {
+            let mut out: Poly = [[0.0; N + 1]; N + 1];
+            for (i, j, k, l) in
+                (0..=N)
+                    .flat_map(|i| (0..=N).map(move |j| (i, j)))
+                    .flat_map(|(i, j)| {
+                        (0..=N - i).flat_map(move |k| (0..=N - j).map(move |l| (i, j, k, l)))
+                    })
+            {
+                out[i + k][j + l] += a[i][j] * b[k][l];
+            }
+            out
+        };
+        let mut root: Poly = [[0.0; N + 1]; N + 1];
+        root[0][0] = 27.0;
+        for i in 0..3 {
+            let ((x0, y0), (x1, y1), (x2, y2)) =
+                (corners[i], corners[(i + 1) % 3], corners[(i + 2) % 3]);
+            // zero along the side from corner 0 to corner 1, one at corner 2
+            let at = |x: f64, y: f64| (x1 - x0) * (y - y0) - (y1 - y0) * (x - x0);
+            let mut side: Poly = [[0.0; N + 1]; N + 1];
+            side[0][0] = at(0.0, 0.0) / at(x2, y2);
+            side[1][0] = -(y1 - y0) / at(x2, y2);
+            side[0][1] = (x1 - x0) / at(x2, y2);
+            root = times(&root, &side);
+        }
+        let height = times(&root, &root);
+        // Bernstein's coefficients of `u^a` over degree N are `C(i, a) / C(N, a)`.
+        let choose = |n: usize, k: usize| {
+            (0..k).fold(1.0, |c, t| c * (n as f64 - t as f64) / (t as f64 + 1.0))
+        };
+        let net: Vec<Vec<CPoint>> = (0..=N)
+            .map(|i| {
+                (0..=N)
+                    .map(|j| {
+                        let mut z = 0.0;
+                        for (a, row) in height.iter().enumerate() {
+                            for (b, c) in row.iter().enumerate() {
+                                z += c * choose(i, a) / choose(N, a) * choose(j, b) / choose(N, b);
+                            }
+                        }
+                        let (x, y) = (20.0 * i as f64 / N as f64, 20.0 * j as f64 / N as f64);
+                        CPoint::new(x, y, 27.0 * z, NOW)
+                    })
+                    .collect()
+            })
+            .collect();
+        let knots: Vec<f64> = [0.0, 1.0].into_iter().flat_map(|t| [t; N + 1]).collect();
+        let nurb = NurbSurface::new(net, N, N, knots.clone(), knots).unwrap();
+        let surface = Surface::from(BSplineSurface::from_nurb(nurb, false));
+        let mut k = Kernel::default();
+        let dom = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let (b, f) = face_from_uv_polygon(&mut k, surface, &dom, &corners);
+        let bx = calculate_tight_bounding_box(&k, &b, f).unwrap();
+        // The search ends within the zone tolerance.
+        let tol = zone_tol3d(&k, b.face(f).unwrap().tolerance);
+        assert!(tol <= 1e-4, "the face's tolerance {tol}");
+        assert!(
+            bx.min().z <= 1e-9 && bx.min().z >= -tol - 1e-6,
+            "z min {}",
+            bx.min().z
+        );
+        assert!((bx.max().z - 27.0).abs() <= 1e-6, "z max {}", bx.max().z);
+    }
+
+    /// #16356's ridge: `g` rises to 1.2791354208441552 at v = 0.20863 (exact in rationals),
+    /// dips and rises to 1.45 near v = 0.89.
+    const RIDGE: [f64; 6] = [0.2, 2.8, 0.2, 0.2, 2.2, 1.2];
+
+    /// #16356: a cell set aside as monotone (4.) leaves its rising side to the cell beyond
+    /// it, which may have been set aside rising toward the same side. On [`RIDGE`] the face is
+    /// the square `[0.05, 0.95]^2` with a notch from its top side down to (0.5, 0.62) that
+    /// takes the higher peak out, so its own highest point is the lower one, inside it: its
+    /// edges reach only 1.0214. Both cells beside the ridge rise toward it in u and their
+    /// greatest is in the notch, so both were set aside and the box ended at the edges'.
+    /// Mirrored in v (the notch from the bottom side), the ridge outside the face is searched
+    /// from its other end, and its points there, up to 1.45, must not count.
+    #[test]
+    fn tight_box_finds_a_peak_on_a_ridge_between_two_monotone_cells() {
+        let peak = 1.279_135_420_844_155;
+        // (the bottom or top side has a vertex on the ridge, so that no edge crosses the crease)
+        let notched_top = [
+            (0.05, 0.05),
+            (0.5, 0.05),
+            (0.95, 0.05),
+            (0.95, 0.95),
+            (0.75, 0.95),
+            (0.5, 0.62),
+            (0.25, 0.95),
+            (0.05, 0.95),
+        ];
+        let mut mirrored = RIDGE;
+        mirrored.reverse();
+        let notched_bottom = [
+            (0.05, 0.05),
+            (0.25, 0.05),
+            (0.5, 0.38),
+            (0.75, 0.05),
+            (0.95, 0.05),
+            (0.95, 0.95),
+            (0.5, 0.95),
+            (0.05, 0.95),
+        ];
+        for (g, corners) in [(RIDGE, &notched_top), (mirrored, &notched_bottom)] {
+            let top = ridge_face_top(g, corners);
+            // (a piece is set aside within EFF_ZERO_SQRT of `best`, as a cell is)
+            assert!(
+                top >= peak - EFF_ZERO_SQRT,
+                "{g:?}: box top {top} below the face's peak {peak}"
+            );
+            assert!(
+                top <= peak + EFF_ZERO_SQRT,
+                "{g:?}: box top {top} above the face's peak {peak}"
+            );
+        }
+    }
+
+    /// #16356: the face of [`RIDGE`] cut to `v >= 0.45` below the notch holds the ridge only
+    /// from v = 0.45 (0.979) down through its dip and up to the notch's tip at v = 0.62
+    /// (1.0212): its highest point is on the notch's side, 1.0213745651426607 (exact in
+    /// rationals) at a quarter of the way up it, which its fitted edge takes to 1.02137397.
+    /// The ridge rises on in the notch to 1.45, outside the face: searched, it adds nothing,
+    /// and the box is the edges' as before.
+    #[test]
+    fn a_ridge_that_rises_on_outside_the_face_adds_nothing() {
+        let corners = [
+            (0.05, 0.45),
+            (0.5, 0.45),
+            (0.95, 0.45),
+            (0.95, 0.95),
+            (0.75, 0.95),
+            (0.5, 0.62),
+            (0.25, 0.95),
+            (0.05, 0.95),
+        ];
+        let top = ridge_face_top(RIDGE, &corners);
+        let side = 1.021_374_565_142_660_7;
+        // (its fitted edge holds the side to within 1e-6; the trims' boxes clear the ridge in
+        // the notch, so no piece of it counts)
+        assert!(
+            top >= side - 1e-6,
+            "box top {top} below the notch's side {side}"
+        );
+        assert!(
+            top <= side + EFF_ZERO_SQRT,
+            "box top {top} above the notch's side {side}"
+        );
+    }
+
+    /// #16356: four cells set aside round a corner, each rising toward the next one's side
+    /// across it (left to right below, then up, then right to left above, then down), pass
+    /// their highest points on round the corner and back: only the corner holds them. The
+    /// crowned face peaks at 4 there, at the middle of its square; the four cells are its
+    /// quarters, and the corner counts. Rising away from the sides instead (each toward the
+    /// outside), the cells hold their own points and nothing is searched.
+    #[test]
+    fn cells_that_pass_their_sides_round_a_corner_hold_it() {
+        let (k, b, f) = crowned_trimmed_face(0.0);
+        let surface = b.face(f).unwrap().surface.clone().unwrap();
+        let mut lb: LazyBrep<'_> = (&b).into();
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let limits = SearchLimits {
+            max_depth: FACE_EXTREME_MAX_DEPTH,
+            max_cells: FACE_EXTREME_MAX_CELLS,
+        };
+        let quarter = |u0: f64, v0: f64| Extent2d::from_bounds(u0, v0, u0 + 10.0, v0 + 10.0);
+        let rise = |along_v: bool, up: bool| vec![Rise { along_v, up }];
+        let set_aside = |cells: Vec<(Extent2d, Vec<Rise>)>| SetAside {
+            cells,
+            trims: None,
+            knots_u: &[],
+            knots_v: &[],
+            wrap_u: None,
+            wrap_v: None,
+        };
+        let round = set_aside(vec![
+            (quarter(-10.0, -10.0), rise(false, true)),
+            (quarter(0.0, -10.0), rise(true, true)),
+            (quarter(0.0, 0.0), rise(false, false)),
+            (quarter(-10.0, 0.0), rise(true, false)),
+        ]);
+        let top =
+            hold_set_aside_sides(&k, &mut lb, f, &surface, 1e-6, up, 0.0, limits, &round).unwrap();
+        assert!((top - 4.0).abs() <= 1e-9, "z max {top}");
+        let outward = set_aside(vec![
+            (quarter(-10.0, -10.0), rise(false, false)),
+            (quarter(0.0, -10.0), rise(false, true)),
+            (quarter(0.0, 0.0), rise(true, true)),
+            (quarter(-10.0, 0.0), rise(true, true)),
+        ]);
+        let top = hold_set_aside_sides(&k, &mut lb, f, &surface, 1e-6, up, 0.0, limits, &outward)
+            .unwrap();
+        assert_eq!(top, 0.0);
+    }
+
     /// A rational single-span patch (degree 2 in u, 1 in v) of the quarter cylinder of
     /// radius 1 about the z axis (z = v): control points `(1, 0)`, `(mid_x, mid_y)`, `(0, 1)`
     /// along u with weights `[1, sqrt(2)/2, 1]` (homogeneous `(w x, w y, w z, w)`).
@@ -214,23 +499,27 @@
     }
 
     /// The cylinder's rational patch is monotone along its axis (`S . z = v` rises over
-    /// the whole cell), so [`cell_monotone`] settles a cell there.
+    /// the whole cell), so [`cell_rises`] settles a cell there.
     #[test]
     fn rational_cylinder_patch_is_monotone_along_its_axis() {
         let k = Kernel::default();
         let patch = quarter_cylinder_patch(1.0, 1.0);
         let cell = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
-        assert!(cell_monotone(&k, &patch, &cell, Vec3::new(0.0, 0.0, 1.0)).unwrap());
+        assert!(!cell_rises(&k, &patch, &cell, Vec3::new(0.0, 0.0, 1.0))
+            .unwrap()
+            .is_empty());
     }
 
     /// With the middle control point raised to `(2, 2)`, `S . x` rises then falls along u
-    /// (control values 1, 2, 0): no cell of it is settled by [`cell_monotone`].
+    /// (control values 1, 2, 0): no cell of it is settled by [`cell_rises`].
     #[test]
     fn rational_patch_with_raised_middle_is_not_monotone_along_x() {
         let k = Kernel::default();
         let patch = quarter_cylinder_patch(2.0, 2.0);
         let cell = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
-        assert!(!cell_monotone(&k, &patch, &cell, Vec3::new(1.0, 0.0, 0.0)).unwrap());
+        assert!(cell_rises(&k, &patch, &cell, Vec3::new(1.0, 0.0, 0.0))
+            .unwrap()
+            .is_empty());
     }
 
     /// The face of the offset by `0.5` of [`quarter_cylinder_patch`] (an offset surface: a
@@ -466,7 +755,11 @@
         // B-spline base of the cone-kind surface (rule 4 of the search).
         let face = brep.face(side).unwrap();
         let surface = face.surface.as_ref().unwrap();
-        assert!(cell_monotone(&k, surface, &face.uv_domain, Vec3::new(0.0, 0.0, 1.0)).unwrap());
+        assert!(
+            !cell_rises(&k, surface, &face.uv_domain, Vec3::new(0.0, 0.0, 1.0))
+                .unwrap()
+                .is_empty()
+        );
         let bx = calculate_tight_bounding_box(&k, &brep, side).unwrap();
         let (lo, hi) = (bx.min(), bx.max());
         for (got, want) in [
@@ -1473,6 +1766,94 @@
             },
         )
         .unwrap()
+    }
+
+    /// [`sector_classify_curve_on`] at the corner (1, 0) of the square for a curve of the
+    /// default tolerance over `interval`, the square's bottom and right
+    /// edges, the ones that meet there, on `edges` where given, over their intervals.
+    fn classify_at_corner(
+        curve: &Curve,
+        interval: Extent1d,
+        orientation: OrientType,
+        edges: Option<[(Curve, Extent1d); 2]>,
+    ) -> SectorClass {
+        let k = Kernel::default();
+        let mut b = Brep::new();
+        let f = square_with_vertexuses(&mut b);
+        let (mut bottom_param, mut right_param) = (1.0, 0.0);
+        if let Some(edges) = edges {
+            (bottom_param, right_param) = (edges[0].1.max(), edges[1].1.min());
+            for (i, (edge_curve, interval)) in (0..).zip(edges) {
+                let edge = eu_edge(&b, EdgeuseId::from_index(i), OP_SECTOR).unwrap();
+                let edge = b.edge_mut(edge).unwrap();
+                edge.curve = Some(edge_curve);
+                edge.interval = interval;
+            }
+        }
+        let input = SectorClassifyInput {
+            eu1: SectorEdgeuse {
+                edgeuse: EdgeuseId::from_index(1),
+                param: right_param,
+                zone_tol_3d: 1e-5,
+                orientation: OrientType::Same,
+            },
+            eu2: SectorEdgeuse {
+                edgeuse: EdgeuseId::from_index(0),
+                param: bottom_param,
+                zone_tol_3d: 1e-5,
+                orientation: OrientType::Opposite,
+            },
+            curve,
+            curve_interval: interval,
+            curve_orientation: orientation,
+            curve_zone_tol_3d: 1e-5,
+            on_singularity: false,
+            singularity_uv: Point2::new(0.0, 0.0),
+            uv_space_okay: true,
+        };
+        sector_classify_curve_on(&k, &mut b, f, &input).unwrap()
+    }
+
+    /// #29866: a curve with a corner at the crossing has two directions there, and the span
+    /// that counts is the one its interval runs along. The curve goes through the square's
+    /// corner (1, 0): one leg runs up and left into the square (3, 4 and 5 long), the other
+    /// comes from below left, so that its direction runs up and right, out of the square.
+    #[test]
+    fn a_curve_that_turns_at_the_crossing_is_classified_by_its_own_span() {
+        let (into, away, at) = ((0.7, 0.4), (0.7, -0.4), (1.0, 0.0));
+        // (points, whether the leg into the square is the first span)
+        for (points, first) in [([away, at, into], false), ([into, at, away], true)] {
+            let curve = polyline(&points);
+            for (span, inside) in [(first, true), (!first, false)] {
+                let (interval, orientation) = if span {
+                    (Extent1d::from_raw(0.0, 0.5), OrientType::Opposite)
+                } else {
+                    (Extent1d::from_raw(0.5, 1.0), OrientType::Same)
+                };
+                let r = classify_at_corner(&curve, interval, orientation, None);
+                assert_eq!(r.inside, inside, "{points:?}, first span: {span}");
+            }
+        }
+    }
+
+    /// The same for an edge that turns at the crossing. The face's corner at (1, 0) opens
+    /// 233 degrees, from the second edge, down and right, to the first, which comes along the
+    /// bottom; the first edge's curve goes on straight down. Read from there, that edge would
+    /// leave the corner straight up, and the curve, at 127 degrees, would lie past it.
+    #[test]
+    fn an_edge_that_turns_at_the_crossing_bounds_the_sector_by_its_own_span() {
+        let first = polyline(&[(0.0, 0.0), (1.0, 0.0), (1.0, -1.0)]);
+        let second = polyline(&[(1.0, 0.0), (1.6, -0.8)]);
+        let curve = polyline(&[(1.0, 0.0), (0.4, 0.8)]);
+        let unit = Extent1d::from_raw(0.0, 1.0);
+        let edges = [(first, unit), (second, unit)];
+        let r = classify_at_corner(
+            &curve,
+            curve.natural_interval(),
+            OrientType::Same,
+            Some(edges),
+        );
+        assert!(r.inside, "{r:?}");
     }
 
     /// A curve that runs 2.5e-5 inside the bottom edge and then leaves the face: outside, with no
@@ -2539,6 +2920,44 @@
     /// #24861: `face_directed_max` on a tilted sphere (bypassing `sphere_tight_box_complete`)
     /// also finds the exact maximum `5.0`, because `Signed3dDirectedMaximize` steps off the
     /// singular north pole instead of returning it unconverged.
+    #[test]
+    fn directed_maxes_beside_are_the_searches_one_after_another() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::primitive::api_primitives::create_sphere;
+        use crate::topology::brep::p1::faces;
+        use crate::topology::brep::p5::transform;
+
+        let mut k = Kernel::default();
+        let rad = 20.0_f64.to_radians();
+        let z = Vec3::new(0.0, det::sin(rad), det::cos(rad));
+        let y = z.cross(Vec3::X);
+        let mut frame = Axis2Placement::default();
+        frame.set_canonical(Point3::ZERO, Vec3::X, y).unwrap();
+        let mut b = create_sphere(&mut k, Point3::ZERO, 5.0).unwrap();
+        transform(&mut k, &mut b, &frame, None, false).unwrap();
+        let f = faces(&b, None).unwrap()[0];
+        let surface = b.face(f).unwrap().surface.clone().unwrap();
+        let dom = b.face(f).unwrap().uv_domain;
+        let tol = zone_tol3d(&k, b.face(f).unwrap().tolerance);
+        let starts = [
+            (Vec3::X, 0.0),
+            (-Vec3::X, 0.0),
+            (Vec3::Y, 0.0),
+            (-Vec3::Y, 0.0),
+            (Vec3::Z, 0.0),
+            (-Vec3::Z, 0.0),
+        ];
+        let Some(beside) = directed_maxes_beside(&k, &b, f, &dom, tol, &starts) else {
+            // (one core, or another test's call holds the workers)
+            return;
+        };
+        let mut lb = LazyBrep::from(&b);
+        for (got, &(dir, best)) in beside.iter().zip(&starts) {
+            let here = face_directed_max(&k, &mut lb, f, &surface, &dom, tol, dir, best).unwrap();
+            assert_eq!(got.to_bits(), here.to_bits(), "{dir:?}");
+        }
+    }
+
     #[test]
     fn face_directed_max_on_tilted_sphere_escapes_pole_to_find_maximum() {
         use crate::geom::axis2_placement::Axis2Placement;

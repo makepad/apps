@@ -1,0 +1,232 @@
+//! Where a B-spline curve goes through a plane, read from its control points (not upstream,
+//! #36862).
+//!
+//! The general curve/surface solve takes one answer from each pair of tree leaves, the one
+//! Newton's method reaches from the middle of the leaf. A curve that touches a plane and goes
+//! through it further on in the same span (a side that runs flush with a face, rises off it by
+//! 1.6e-4 and then dips through it) has two, and where the solve reached the contact, the
+//! crossing was lost: the faces that meet there were never split. The height of the curve over
+//! the plane is a polynomial in each span, so its crossings are known without a search; the
+//! solve is then asked again beside each one it left out.
+
+use crate::curve::curve::Curve;
+use crate::error::Result;
+use crate::geom::extent1d::Extent1d;
+use crate::geom::revolve_plane::bernstein_roots;
+use crate::kernel::{Dip, Kernel};
+use crate::math::{Point3, Vec3};
+use crate::nurbs::crv_basic::Curve as NlCurve;
+
+/// Points at which the height is read between two crossings.
+const SAMPLES: u32 = 16;
+
+/// A parameter where a curve goes through a plane, and how far it is to the nearest other
+/// place where the curve meets the plane (or the end of the interval looked at).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Crossing {
+    /// The curve parameter.
+    pub t: f64,
+    /// The parameter distance to the nearest other one, or to an end.
+    pub alone: f64,
+}
+
+/// The parameters inside `interval` where `curve`, whose control points are `nurb`'s, is on the
+/// plane through `origin` with unit normal `normal`, in order. `None` where they cannot be read
+/// (weights that are not positive, or a height that is no number).
+fn meetings(nurb: &NlCurve, interval: &Extent1d, origin: Point3, normal: Vec3) -> Option<Vec<f64>> {
+    let (p, cpts, knots) = (nurb.degree(), nurb.cpts(), nurb.knots());
+    let rational = nurb.is_rational();
+    let mut heights = Vec::new();
+    for q in cpts {
+        let w = if rational { q.w } else { 1.0 };
+        // the height times the weight: the numerator, whose zeros are the height's
+        let height = normal.x * (q.x - w * origin.x)
+            + normal.y * (q.y - w * origin.y)
+            + normal.z * (q.z - w * origin.z);
+        if !(w > 0.0 && height.is_finite()) {
+            return None;
+        }
+        heights.push(height);
+    }
+    let mut at = Vec::new();
+    for s in p..cpts.len() {
+        let (lo, hi) = (*knots.get(s)?, *knots.get(s + 1)?);
+        let (lo, hi) = (lo.max(interval.min()), hi.min(interval.max()));
+        if hi.partial_cmp(&lo) != Some(std::cmp::Ordering::Greater) {
+            continue;
+        }
+        let first = s.checked_sub(p)?;
+        let own = heights.get(first..=s)?;
+        // the span lies in the hull of its control points: on one side of the plane, or on it
+        if own.iter().all(|&h| h > 0.0) || own.iter().all(|&h| h < 0.0) {
+            continue;
+        }
+        if own.iter().all(|&h| h == 0.0) {
+            continue;
+        }
+        let coefficients = bernstein_over(own, knots.get(first + 1..=s + p)?, lo, hi)?;
+        at.extend(
+            bernstein_roots(&coefficients)
+                .into_iter()
+                .map(|u| lo + (hi - lo) * u),
+        );
+    }
+    at.sort_by(f64::total_cmp);
+    at.dedup();
+    Some(at)
+}
+
+/// The Bernstein coefficients over `[lo, hi]` of the polynomial piece of a B-spline with the
+/// `p + 1` coefficients `own` and the `2 p` knots `knots` about its span: its polar form at `lo`
+/// and `hi` (de Boor's algorithm with an argument of its own at each step).
+fn bernstein_over(own: &[f64], knots: &[f64], lo: f64, hi: f64) -> Option<Vec<f64>> {
+    let p = own.len().checked_sub(1)?;
+    (0..=p)
+        .map(|j| {
+            let mut d = own.to_vec();
+            for r in 1..=p {
+                let u = if r <= j { hi } else { lo };
+                for i in (r..=p).rev() {
+                    let (left, right) = (*knots.get(i - 1)?, *knots.get(p + i - r)?);
+                    let a = (u - left) / (right - left);
+                    let before = *d.get(i - 1)?;
+                    let slot = d.get_mut(i)?;
+                    *slot = (1.0 - a) * before + a * *slot;
+                }
+            }
+            d.last().copied().filter(|c| c.is_finite())
+        })
+        .collect()
+}
+
+/// A stretch of a curve between two places where it meets a plane, on one side of it and farther
+/// from it than the tolerance somewhere.
+struct Excursion {
+    /// The parameters of the two places (or an end of the interval looked at).
+    between: [f64; 2],
+    /// The height farthest from the plane, above 0 on the side its normal points to.
+    far: f64,
+    /// The point of the curve at that height.
+    at: Point3,
+}
+
+/// Where `curve`, whose control points are `nurb`'s, goes through the plane through `origin`
+/// with unit normal `normal` inside `interval`, and is farther than four times `tolerance` from it
+/// on both sides before it meets the plane again: at each of these there is a crossing, whatever
+/// else is near. A side that rises less than that lies on the plane as far as the bodies' own
+/// tolerances tell, and the vertices and faces such a crossing makes are too close to its
+/// neighbours to stand. `known` tells which crossings are already found; those are left out.
+///
+/// None at all where one that is not `known`, at a place `on_face` accepts, stays within a hundred
+/// times `tolerance` of the plane on both sides. Beside a contact, the faces' pieces there are too
+/// thin to be told apart by the side they lie on, and a body made without the crossing is off by no
+/// more than that height.
+///
+/// None at all where the curve changes sides along a stretch that lies on the plane, at a place
+/// `on_face` accepts (it is given the ends of the stretch). The faces are not split along such a
+/// stretch, so their pieces lie on both sides of each other there; that is refused while the split
+/// is not made anywhere, and with the other crossings made it could pass for a sound body.
+///
+/// With them, where the curve is farthest from the plane between each two of its crossings, for the
+/// body made to be held against.
+///
+/// # Errors
+///
+/// Those of the curve's evaluation.
+#[allow(clippy::too_many_arguments)] // the solve's own values, each used once
+pub(super) fn crossings_left_out(
+    k: &Kernel,
+    curve: &Curve,
+    nurb: &NlCurve,
+    interval: &Extent1d,
+    (origin, normal): (Point3, Vec3),
+    tolerance: f64,
+    on_face: impl Fn(Point3) -> bool,
+    known: impl Fn(&Crossing) -> bool,
+) -> Result<(Vec<Crossing>, Vec<Dip>)> {
+    let none = (Vec::new(), Vec::new());
+    let Ok(normal) = normal.unitize() else {
+        return Ok(none);
+    };
+    let Some(at) = meetings(nurb, interval, origin, normal) else {
+        return Ok(none);
+    };
+    // nothing to look at where the solve has an answer at every place
+    let place = |t: f64, before: Option<f64>, after: Option<f64>| Crossing {
+        t,
+        alone: (t - before.unwrap_or_else(|| interval.min()))
+            .min(after.unwrap_or_else(|| interval.max()) - t),
+    };
+    if at.iter().enumerate().all(|(i, &t)| {
+        let before = i.checked_sub(1).and_then(|i| at.get(i).copied());
+        known(&place(t, before, at.get(i + 1).copied()))
+    }) {
+        return Ok(none);
+    }
+    let mut ends = vec![interval.min()];
+    ends.extend(at);
+    ends.push(interval.max());
+    let mut excursions = Vec::new();
+    for pair in ends.windows(2) {
+        let &[a, b] = pair else { continue };
+        // the height farthest from the plane between the two
+        let (mut far, mut farthest) = (0.0_f64, origin);
+        for i in 1..SAMPLES {
+            let s = f64::from(i) / f64::from(SAMPLES);
+            let p = curve.evaluate_point(k, a + (b - a) * s)?;
+            let h = normal.dot(p - origin);
+            if h.abs() > far.abs() {
+                (far, farthest) = (h, p);
+            }
+        }
+        if far.abs() > 4.0 * tolerance {
+            excursions.push(Excursion {
+                between: [a, b],
+                far,
+                at: farthest,
+            });
+        }
+    }
+    let mut left_out = Vec::new();
+    for pair in excursions.windows(2) {
+        let [before, after] = pair else { continue };
+        if (before.far > 0.0) == (after.far > 0.0) {
+            continue;
+        }
+        let ([start, from], [to, end]) = (before.between, after.between);
+        if to > from {
+            let (p, q) = (curve.evaluate_point(k, from)?, curve.evaluate_point(k, to)?);
+            // (a crossing at a knot is a root of both its spans, a rounding apart)
+            if p.distance(q) > tolerance {
+                if on_face(p) || on_face(q) {
+                    return Ok(none);
+                }
+                continue;
+            }
+        }
+        let crossing = place(from, Some(start), Some(end));
+        if known(&crossing) {
+            continue;
+        }
+        if before.far.abs().max(after.far.abs()) <= 100.0 * tolerance {
+            if on_face(curve.evaluate_point(k, from)?) {
+                return Ok(none);
+            }
+            continue;
+        }
+        left_out.push(crossing);
+    }
+    let dips = excursions
+        .iter()
+        .map(|e| Dip {
+            at: [e.at.x, e.at.y, e.at.z],
+            tolerances: e.far.abs() / tolerance,
+        })
+        .collect();
+    Ok((left_out, dips))
+}
+
+#[cfg(test)]
+#[path = "plane_crossings_tests.rs"]
+mod tests;
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

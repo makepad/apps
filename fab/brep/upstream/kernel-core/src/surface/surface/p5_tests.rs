@@ -18,6 +18,53 @@
         Surface::from(Plane::from_normal(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0)))
     }
 
+    /// A curve/surface solution `[t, u, v]`.
+    fn csi_single(t: f64, u: f64, v: f64) -> Solution<Obj> {
+        let mut s = Solution::new();
+        s.solution_type = SolutionType::SingleValue;
+        s.num_variables = 3;
+        s.start.parameters[0] = t;
+        s.start.parameters[1] = u;
+        s.start.parameters[2] = v;
+        s
+    }
+
+    /// Two hits the parent's band merged are one contact only where the curve stays on the
+    /// surface between them (tangency-labs/solidcraft#29889). Against the plane z = 0, with
+    /// the hits at t = 0.25 and 0.75 of a line from x = 0 to x = 2 and their plane points
+    /// 1 apart (the plane's unit scales):
+    /// - the line in the plane stays on it at t = 0.375, 0.5, 0.625 (gap 0): one contact;
+    /// - the same line raised to z = 1e-3 is 1e-3 off the plane there, more than the
+    ///   tolerance 5e-6: two points;
+    /// - two hits whose plane points lie 1e-7 apart are one point however the curve runs;
+    /// - a solve without a curve parameter (`uv_at` 0) keeps the parent's verdict.
+    #[test]
+    fn hits_the_band_merged_stay_one_only_where_the_curve_stays_on_the_surface() {
+        let k = Kernel::default();
+        let plane = xy_plane();
+        let mut base: GlobalSolver<'_, Obj> = GlobalSolver::new();
+        base.set_3d_tolerance(5e-6);
+        let line = |z: f64| {
+            Curve::from(Line::from_points(
+                Vec3::new(0.0, 0.0, z),
+                Vec3::new(2.0, 0.0, z),
+                3,
+            ))
+        };
+        let (on, off) = (line(0.0), line(1e-3));
+        let (a, b) = (csi_single(0.25, 0.0, 0.0), csi_single(0.75, 1.0, 0.0));
+        let leaves = |curve: &Curve, s1: &Solution<Obj>, s2: &Solution<Obj>, uv_at: usize| {
+            curve_leaves_surface_between(&k, &base, &plane, curve, s1, s2, uv_at).unwrap()
+        };
+        assert!(!leaves(&on, &a, &b, 1));
+        assert!(leaves(&off, &a, &b, 1));
+        assert!(leaves(&off, &b, &a, 1));
+        let near = csi_single(0.75, 1e-7, 0.0);
+        assert!(!leaves(&off, &a, &near, 1));
+        let uv_only = (csi_single(0.0, 0.0, 0.0), csi_single(1.0, 0.0, 0.0));
+        assert!(!leaves(&off, &uv_only.0, &uv_only.1, 0));
+    }
+
     #[test]
     fn iso_curve_outside_requested_region_is_refused_at_a_singularity() {
         let k = Kernel::default();
@@ -369,7 +416,7 @@
             surface: &Surface,
             handle: Option<NoObject>,
         ) -> Result<crate::surface::surface_cache::p1::SurfaceCache<NoObject>> {
-            get_surface_cache(k, surface, handle)
+            super::super::p1::get_surface_cache(k, surface, handle)
         }
 
         fn face_queries(
@@ -492,6 +539,62 @@
             assert_eq!(typed.is_port_failure(), before.is_port_failure());
             assert_eq!(typed.is_status_answer(), before.is_status_answer());
             assert_eq!(typed.surface_failure(), Some(&failure));
+        }
+    }
+
+    #[test]
+    fn local_surface_surface_intersect_xyz_accepts_face_owned_surfaces() {
+        use crate::geom::assert_array::labels::FACE_TYPE;
+        use crate::geom::attribute::ObjectKey;
+        use crate::geom::object::ObjectRef;
+        use crate::surface::plane::Plane;
+
+        let dom = Extent2d::from_bounds(-10.0, -10.0, 10.0, 10.0);
+        let owned_plane = |origin: Vec3, u: Vec3, v: Vec3, key: u64| {
+            let mut s = Surface::from(Plane::new(origin, u, v, Vec2::new(1.0, 1.0), &dom));
+            s.set_owner(Some(ObjectRef {
+                type_code: FACE_TYPE,
+                key: ObjectKey(key),
+            }));
+            s.set_owner_zone_tol_3d(Some(1e-5));
+            s
+        };
+        let s1 = owned_plane(
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            1,
+        );
+        let s2 = owned_plane(
+            Vec3::new(0.0, 2.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            2,
+        );
+        let s3 = owned_plane(
+            Vec3::new(0.0, 0.0, 3.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            3,
+        );
+
+        let guess = Point3::new(1.0, 2.0, 3.0);
+        for doing_boolean in [false, true] {
+            let mut k = Kernel::default();
+            k.context.set_doing_boolean(doing_boolean);
+            let (found, sol) = s1
+                .local_surface_surface_intersect_xyz::<NoObject>(
+                    &k, &dom, &s2, &dom, &s3, &dom, guess, None,
+                )
+                .expect("face-owned 3-surface local intersection must not require SmFace");
+            assert!(found);
+            let p = s1
+                .evaluate_point(
+                    &k,
+                    Point2::new(sol.start.param(0).unwrap(), sol.start.param(1).unwrap()),
+                )
+                .unwrap();
+            assert!(p.distance(guess) < 1e-12, "got {p:?}");
         }
     }
 

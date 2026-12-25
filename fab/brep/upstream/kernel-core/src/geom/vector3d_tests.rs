@@ -1,5 +1,27 @@
 
     #[test]
+    fn the_plain_value_vector_round_trips_bit_for_bit() {
+        for v in [
+            Vec3::new(1.0, -2.5, 3e-300),
+            Vec3::new(-0.0, f64::INFINITY, f64::NAN),
+            Vec3::UNDEF,
+        ] {
+            let plain: cad_values::Vec3 = v.into();
+            let back = Vec3::from(plain);
+            for (a, b) in [
+                (v.x, back.x),
+                (v.y, back.y),
+                (v.z, back.z),
+                (v.x, plain.x),
+                (v.y, plain.y),
+                (v.z, plain.z),
+            ] {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
+    }
+
+    #[test]
     fn signed_unit_angles_keep_orientation_and_choose_positive_half_turns() {
         for (normal, start, quarter) in [
             (Vec3::Z, Vec3::X, Vec3::Y),

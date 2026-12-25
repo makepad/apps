@@ -83,4 +83,73 @@
         assert!(edge::start_end_vertices(&b, edges[0]).unwrap().0.is_some());
     }
 
+    #[test]
+    fn equal_radius_convex_corner_overflowing_short_upright_plans_two_passes() {
+        let mut k = Kernel::new(&KernelOptions::default());
+        let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 10.0, 3.0).unwrap();
+        let top_corner = b
+            .vertex_list()
+            .iter()
+            .copied()
+            .find(|&v| {
+                let p = b.vertex(v).unwrap().point;
+                p.x.abs() < 1e-9 && p.y.abs() < 1e-9 && (p.z - 3.0).abs() < 1e-9
+            })
+            .unwrap();
+        let inc = crate::topology::vertex::edges(&b, top_corner, None).unwrap();
+        assert_eq!(inc.len(), 3);
+        let upright = inc
+            .iter()
+            .copied()
+            .find(|&e| {
+                let (Some(s), Some(t)) = edge::start_end_vertices(&b, e).unwrap() else {
+                    return false;
+                };
+                (b.vertex(s).unwrap().point.z - b.vertex(t).unwrap().point.z).abs() > 1.0
+            })
+            .unwrap();
+
+        // Below thickness (r = 2.9 < 3.0): stays on single-pass Ball.
+        let below = mixed_saddle_plan(&k, &mut b, &inc, &[2.9, 2.9, 2.9]).unwrap();
+        assert!(matches!(below, MixedSaddlePlan::NotApplicable));
+
+        // At and past thickness (r = 3.0, 3.5, 5.0): upright runs in pass 1, top pair in pass 2.
+        for r in [3.0, 3.5, 5.0] {
+            let plan = mixed_saddle_plan(&k, &mut b, &inc, &[r, r, r]).unwrap();
+            let MixedSaddlePlan::Passes(passes) = plan else {
+                panic!("expected two passes for r={r}");
+            };
+            let (first, first_sizes) = passes.first_pass();
+            assert_eq!(first, vec![upright]);
+            assert_eq!(first_sizes, vec![r]);
+        }
+
+        // Top and bottom corners sharing the same upright edge at r = 3.5 must stay NotApplicable.
+        let bot_corner = b
+            .vertex_list()
+            .iter()
+            .copied()
+            .find(|&v| {
+                let p = b.vertex(v).unwrap().point;
+                p.x.abs() < 1e-9 && p.y.abs() < 1e-9 && p.z.abs() < 1e-9
+            })
+            .unwrap();
+        let mut both_ends = inc.clone();
+        for e in crate::topology::vertex::edges(&b, bot_corner, None).unwrap() {
+            if !both_ends.contains(&e) {
+                both_ends.push(e);
+            }
+        }
+        let both_sizes = vec![3.5; both_ends.len()];
+        let both = mixed_saddle_plan(&k, &mut b, &both_ends, &both_sizes).unwrap();
+        assert!(matches!(both, MixedSaddlePlan::NotApplicable));
+
+        // A non-finite endpoint on the upright edge must return a typed refusal naming that edge.
+        b.vertex_mut(bot_corner).unwrap().point.z = f64::NAN;
+        let err = mixed_saddle_plan(&k, &mut b, &inc, &[3.5, 3.5, 3.5])
+            .err()
+            .expect("non-finite edge length must be refused");
+        assert_eq!(err.entity(), Some(crate::error::EntityRef::Edge(upright)));
+    }
+
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

@@ -59,6 +59,7 @@ use crate::curve::curve::Curve;
 use crate::error::blend::trace::defect;
 use crate::error::blend::{SolverFailure, TraceFailure};
 use crate::error::{Result, SolidError};
+use crate::eval::vec::VecExt;
 use crate::geom::vector2d::Point2;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3, EFF_ZERO, EFF_ZERO_SQRT};
@@ -340,9 +341,11 @@ pub fn has_built_law_corners(kept: &[LawCornerPieces]) -> bool {
 ///
 /// # Errors
 ///
-/// `SM_ERR` where `one` and `two` coincide, an arc point inverts onto `Q`, the wedge is a
-/// half turn or more, or a weight is not positive; those of `CreateCanonical` and
-/// [`BallPatch::create`] (a centre not finite or a radius not positive).
+/// `SM_ERR` where a point is not finite (an invalid-input cause), `one` and `two` coincide,
+/// an arc point is at either pole (it inverts onto `Q`, or it is `one` and has no image),
+/// the wedge is a half turn or more, or a weight is not positive; those of
+/// `CreateCanonical` and [`BallPatch::create`] (a centre not finite or a radius not
+/// positive).
 pub fn sphere_zone(
     centre: Point3,
     radius: f64,
@@ -352,6 +355,14 @@ pub fn sphere_zone(
     on_second: Point3,
 ) -> Result<BallPatch> {
     let k2 = (two - one).dot(two - one);
+    // A NaN passes every `<=` refusal below and builds a NaN net, so a point that is not
+    // finite is refused here. `k2` finite means `one` and `two` are.
+    if !(k2.is_finite() && on_first.is_finite() && on_second.is_finite()) {
+        return Err(SolidError::blend_trace(
+            OP_ZONE,
+            TraceFailure::ZonePointNotFinite,
+        ));
+    }
     if k2 <= EFF_ZERO {
         return Err(SolidError::blend_trace(
             OP_ZONE,
@@ -360,13 +371,18 @@ pub fn sphere_zone(
             },
         ));
     }
+    // `None` for a point at `one`, the pole of the inversion: `|x - one|` is 0 (or so
+    // small that `k2` over its square overflows) and the point has no image.
     let invert = |x: Point3| {
         let d = x - one;
-        one + d * (k2 / d.dot(d))
+        let image = one + d * (k2 / d.dot(d));
+        image.is_finite().then_some(image)
     };
-    let q = invert(two);
-    let mut first = invert(on_first) - q;
-    let mut second = invert(on_second) - q;
+    let foot_at_pole = || SolidError::blend_trace(OP_ZONE, TraceFailure::ZoneFootAtPole);
+    // `two` is more than the effective zero from `one`, so its image is finite
+    let q = invert(two).ok_or_else(foot_at_pole)?;
+    let mut first = invert(on_first).ok_or_else(foot_at_pole)? - q;
+    let mut second = invert(on_second).ok_or_else(foot_at_pole)? - q;
     if first.length() <= EFF_ZERO || second.length() <= EFF_ZERO {
         return Err(SolidError::blend_trace(
             OP_ZONE,

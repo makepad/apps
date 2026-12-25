@@ -96,6 +96,57 @@
         );
     }
 
+    /// solidcraft#32354: a large-radius arc (`r = 12000`) far from the origin
+    /// `(100000, -200000, 50000)`, both as a single rational Bézier span and with an
+    /// interior knot requiring Bézier extraction, is proved on its circle at `tol = 1e-6`,
+    /// while a real radial bulge (`1e-4`) is still refuted as `OnCircle::Outside`.
+    #[test]
+    fn issue_32354_large_arc_far_from_origin_is_proved_and_bulge_refuted() {
+        let far = Point3::new(100_000.0, -200_000.0, 50_000.0);
+        let r = 12_000.0_f64;
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let make_arc = |bulge: f64| -> NurbCurve {
+            let pts = vec![
+                CPoint::new(far.x + r, far.y, far.z, 1.0),
+                CPoint::new(
+                    (far.x + r + bulge) * w,
+                    (far.y + r + bulge) * w,
+                    far.z * w,
+                    w,
+                ),
+                CPoint::new(far.x, far.y + r, far.z, 1.0),
+            ];
+            NurbCurve::new(pts, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap()
+        };
+
+        // Single-span large arc far from origin: proved within 1e-6.
+        let single = make_arc(0.0);
+        assert_eq!(
+            on_circle(&kernel(), &single, far, Z, r, 1e-6).unwrap(),
+            OnCircle::Within
+        );
+
+        // Multi-span (interior knot of multiplicity 1 < degree 2) large arc far from origin:
+        // knot insertion on the translated curve keeps the bound tight instead of O(gamma*far^2).
+        let refined = single.insert_knot(0.5, 1).unwrap();
+        assert_eq!(
+            on_circle(&kernel(), &refined, far, Z, r, 1e-6).unwrap(),
+            OnCircle::Within
+        );
+
+        // Negative controls: real radial bulges (both single-span and refined) are refuted.
+        let bulged = make_arc(1e-3);
+        assert!(matches!(
+            on_circle(&kernel(), &bulged, far, Z, r, 1e-5).unwrap(),
+            OnCircle::Outside(_)
+        ));
+        let bulged_refined = bulged.insert_knot(0.5, 1).unwrap();
+        assert!(matches!(
+            on_circle(&kernel(), &bulged_refined, far, Z, r, 1e-5).unwrap(),
+            OnCircle::Outside(_)
+        ));
+    }
+
     /// Non-finite or degenerate circles and tolerances are refused, not answered.
     #[test]
     fn a_circle_that_is_not_finite_is_refused() {

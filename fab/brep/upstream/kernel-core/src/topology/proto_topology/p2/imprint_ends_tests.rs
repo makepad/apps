@@ -297,4 +297,272 @@
         assert_eq!(ieee_remainder(-0.0, 360.0).to_bits(), (-0.0_f64).to_bits());
     }
 
+    #[test]
+    fn curve_with_end_point_tapered_avoids_cusp_and_bounds_move() {
+        use crate::geom::assert_array::{AssertArray, ObjectKey};
+        let k = Kernel::default();
+        // Chord-length-spaced knots matching an SSI curve (unit speed along y) with fine
+        // spans near y = 0 followed by longer spans up to y = 10: shifting only `pts[0]`
+        // perpendicular by 2e-5 bends the first leg sideways into a cusp (#29959).
+        let span_ends = [
+            0.0, 4.5e-5, 1.2e-4, 3.0e-4, 8.0e-4, 2.0e-3, 5.0e-3, 1.5e-2, 0.05, 0.2, 1.0, 3.0, 6.0,
+            10.0,
+        ];
+        let degree = 3usize;
+        let mut knots = Vec::with_capacity(span_ends.len());
+        let mut mults = Vec::with_capacity(span_ends.len());
+        for (i, &t) in span_ends.iter().enumerate() {
+            knots.push(t);
+            mults.push(if i == 0 || i + 1 == span_ends.len() {
+                degree + 1
+            } else {
+                1
+            });
+        }
+        // Build the expanded knot vector to place control points at their Greville
+        // abscissae so the source curve is an exact unit-speed straight line y(t) = t.
+        let mut full_knots = Vec::new();
+        for (&kv, &m) in knots.iter().zip(&mults) {
+            for _ in 0..m {
+                full_knots.push(kv);
+            }
+        }
+        let n = full_knots.len() - degree - 1;
+        let pts: Vec<Vec3> = (0..n)
+            .map(|i| {
+                let g: f64 = full_knots[i + 1..=i + degree].iter().sum::<f64>() / degree as f64;
+                Vec3::new(2e-5, g, 10.0)
+            })
+            .collect();
+        let src = BSplineCurve::create_canonical(&CanonicalData {
+            dim: 3,
+            degree,
+            control_points: &pts,
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: &mults,
+            knots: &knots,
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            trim: None,
+        })
+        .unwrap();
+        let mut src_asserts = AssertArray::new();
+        assert!(
+            src.assert_valid(&k, Some(&mut src_asserts), true, ObjectKey(0))
+                .unwrap(),
+            "source curve must start valid: {src_asserts:?}"
+        );
+        let curve = Curve::from(src);
+        let target = Vec3::new(0.0, 0.0, 10.0);
+        let gap = target.distance(pts[0]);
+
+        let tapered = curve_with_end_point_tapered(&curve, false, target).unwrap();
+        let CurveKind::BSpline(bs) = tapered.kind() else {
+            panic!("expected BSplineCurve");
+        };
+        let (tapered_pts, _) = bs.control_polygon().unwrap();
+        assert_eq!(tapered_pts[0], target);
+        assert_eq!(tapered_pts[n - 1], pts[n - 1]);
+        assert_eq!(tapered_pts[n - 2], pts[n - 2]);
+
+        // Partition-of-unity bound: every point moves by at most `gap`.
+        for step in 0..=200 {
+            let t = 10.0 * (f64::from(step) / 200.0);
+            let a = curve.evaluate_point(&k, t).unwrap();
+            let b = tapered.evaluate_point(&k, t).unwrap();
+            assert!(
+                a.distance(b) <= gap + 1e-15,
+                "t={t}: move {} exceeded gap {gap}",
+                a.distance(b)
+            );
+        }
+
+        // Tapered curve passes BSplineCurve::assert_valid (Test #14 Bad CurveCusp),
+        // whereas moving only the end control point fails it.
+        let mut tapered_asserts = AssertArray::new();
+        assert!(
+            bs.assert_valid(&k, Some(&mut tapered_asserts), true, ObjectKey(1))
+                .unwrap(),
+            "tapered curve failed assert_valid: {tapered_asserts:?}"
+        );
+
+        let mut single_pts = pts;
+        single_pts[0] = target;
+        let single = BSplineCurve::create_canonical(&CanonicalData {
+            dim: 3,
+            degree,
+            control_points: &single_pts,
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: &mults,
+            knots: &knots,
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            trim: None,
+        })
+        .unwrap();
+        let mut single_asserts = AssertArray::new();
+        assert!(
+            !single
+                .assert_valid(&k, Some(&mut single_asserts), true, ObjectKey(2))
+                .unwrap(),
+            "single-point shift should fail assert_valid with Bad CurveCusp"
+        );
+    }
+
+    #[test]
+    fn uv_curve_with_end_point_straightens_pole_dog_leg() {
+        let mut k = Kernel::default();
+        let ball =
+            crate::primitive::api_primitives::create_sphere(&mut k, Point3::ZERO, 10.0).unwrap();
+        let sphere = ball
+            .faces()
+            .ids()
+            .find_map(|f| ball.face(f).ok()?.surface.clone())
+            .unwrap();
+        let dom = sphere.natural_uv_domain_with_nurb(&k).unwrap();
+        // Exact intersector-form Hermite span with a pole dog-leg at v = 0 (#29959, g = +1e-6).
+        let pts = [
+            Vec3::new(0.249_998_574, 3.5e-8, 0.0),
+            Vec3::new(0.249_998_596, 3.758e-5, 0.0),
+            Vec3::new(0.249_888_589, 7.530e-5, 0.0),
+            Vec3::new(0.249_888_205, 1.130e-4, 0.0),
+            Vec3::new(0.249_887_800, 1.500e-4, 0.0),
+            Vec3::new(0.249_887_400, 1.900e-4, 0.0),
+            Vec3::new(0.249_887_000, 2.300e-4, 0.0),
+        ];
+        let uv_src = BSplineCurve::create_canonical(&CanonicalData {
+            dim: 2,
+            degree: 3,
+            control_points: &pts,
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: &[4, 3, 4],
+            knots: &[0.0, 0.5, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            trim: None,
+        })
+        .unwrap();
+        let uv_curve = Curve::from(uv_src);
+        let interval = uv_curve.natural_interval();
+        // Matching 3D curve on the sphere with its start snapped to the pole.
+        let sample_ts: Vec<f64> = (0..=16).map(|i| f64::from(i) / 16.0).collect();
+        let mut sample_3d: Vec<Point3> = sample_ts
+            .iter()
+            .map(|&t| {
+                let uv = uv_curve.evaluate_point(&k, t).unwrap();
+                sphere.evaluate_point(&k, Point2::new(uv.x, uv.y)).unwrap()
+            })
+            .collect();
+        sample_3d[0] = sphere
+            .evaluate_point(&k, Point2::new(pts[0].x, dom.min().y))
+            .unwrap();
+        let curve_3d = Curve::from(
+            BSplineCurve::interpolate_points(
+                &sample_3d,
+                Some(&sample_ts),
+                3,
+                None,
+                None,
+                false,
+                crate::nurbs::crv_fit::p1::ParamMethod::ChordLength,
+            )
+            .unwrap(),
+        );
+        let moved = uv_curve_with_end_point(
+            &k,
+            &sphere,
+            &dom,
+            &curve_3d,
+            interval,
+            &uv_curve,
+            false,
+            Vec3::new(pts[0].x, dom.min().y, 0.0),
+            Some(SS_VMIN),
+            1e-5,
+        )
+        .unwrap()
+        .unwrap();
+        let CurveKind::BSpline(bs) = moved.kind() else {
+            panic!("expected BSplineCurve");
+        };
+        let (out_pts, _) = bs.control_polygon().unwrap();
+        assert_eq!(out_pts[0].y, dom.min().y);
+        assert!(!crate::geom::geom_utility::p1::is_dog_leg(
+            Point2::new(out_pts[0].x, out_pts[0].y),
+            Point2::new(out_pts[1].x, out_pts[1].y),
+            Point2::new(out_pts[2].x, out_pts[2].y),
+            Point2::new(out_pts[3].x, out_pts[3].y),
+            35.0,
+            45.0,
+        ));
+
+        // Counterexample where the two pole-adjacent controls have a tiny 3D chord (well
+        // inside tolerance), yet straightening shifts the mid-span longitude off the 3D
+        // curve by far more than `edge_tol`. The whole-span check must refuse straightening
+        // and leave the interior control untouched.
+        let bad_pts = [
+            Vec3::new(0.25, dom.min().y + 1e-9, 0.0),
+            Vec3::new(0.25, dom.min().y + 2e-9, 0.0),
+            Vec3::new(0.75, dom.min().y + 0.15, 0.0),
+            Vec3::new(0.75, dom.min().y + 0.30, 0.0),
+        ];
+        let bad_uv = Curve::from(
+            BSplineCurve::create_canonical(&CanonicalData {
+                dim: 2,
+                degree: 3,
+                control_points: &bad_pts,
+                form: BSplineCurveForm::Unspecified,
+                knot_multiplicities: &[4, 4],
+                knots: &[0.0, 1.0],
+                knot_type: KnotType::Unspecified,
+                weights: None,
+                trim: None,
+            })
+            .unwrap(),
+        );
+        let bad_3d_pts: Vec<Point3> = sample_ts
+            .iter()
+            .map(|&t| {
+                let uv = bad_uv.evaluate_point(&k, t).unwrap();
+                sphere.evaluate_point(&k, Point2::new(uv.x, uv.y)).unwrap()
+            })
+            .collect();
+        let bad_3d = Curve::from(
+            BSplineCurve::interpolate_points(
+                &bad_3d_pts,
+                Some(&sample_ts),
+                3,
+                None,
+                None,
+                false,
+                crate::nurbs::crv_fit::p1::ParamMethod::ChordLength,
+            )
+            .unwrap(),
+        );
+        let kept = uv_curve_with_end_point(
+            &k,
+            &sphere,
+            &dom,
+            &bad_3d,
+            bad_uv.natural_interval(),
+            &bad_uv,
+            false,
+            Vec3::new(bad_pts[0].x, dom.min().y, 0.0),
+            Some(SS_VMIN),
+            1e-5,
+        )
+        .unwrap()
+        .unwrap();
+        let CurveKind::BSpline(kept_bs) = kept.kind() else {
+            panic!("expected BSplineCurve");
+        };
+        let (kept_pts, _) = kept_bs.control_polygon().unwrap();
+        assert_eq!(kept_pts[0].y, dom.min().y);
+        assert!(
+            (kept_pts[1].x - 0.25).abs() < 1e-12,
+            "straightening that drifts mid-span off 3D curve must be refused; got u1={}",
+            kept_pts[1].x
+        );
+    }
+
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

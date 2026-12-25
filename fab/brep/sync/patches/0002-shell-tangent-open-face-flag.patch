@@ -1,7 +1,7 @@
 Solidsync-Patch: 0002 shell-tangent-open-face-flag
 Crate: upstream/kernel-core
 What: Adds the kernel fix flag used by patch 0003 to close a shell along its tangent open face.
-Refreshed-At: 643b185a3f785f4c4a860adfb9b38850d3d722bc
+Refreshed-At: 0db854caa3cfd1ff76abb815bbcfdec08e13965e
 Why: Pair an inset round with the mapped use of the copied open face so the shell closes along its tangent rim.
 Guard: makepad-csg-brep-model/corpus::a_rounded_box_shells_open_with_walls_that_follow_its_rounds
 Upstreamable: yes: pairs an inset shell's offset and copied face uses across a tangent open-face edge

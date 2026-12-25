@@ -97,6 +97,147 @@
         assert!(!nurb_offset_unfolded(&k, &nurb, 12.0 * inward, uv_box).unwrap());
     }
 
+    /// The fold bound's boxes halved one by one and by batches on the kernel's workers are the
+    /// same boxes, and give the same answer: for offsets toward the centre of a radius 5 sphere
+    /// (the nearer to it, the more boxes, until the bound no longer closes), at it and past it,
+    /// where the offset folds and nothing may be proved. An answer asked again is read from the
+    /// kernel's certificates, not proved again.
+    #[test]
+    fn the_fold_bound_is_the_same_in_batches_and_is_proved_once() {
+        let mut k = Kernel::default();
+        let (nurb, uv_box, inward) = sphere_net(&mut k);
+        let mut most = 0;
+        for depth in [2.0, 3.0, 3.5, 4.0, 4.5, 4.9, 5.0, 5.5] {
+            let d = depth * inward;
+            let one = nurb_offset_unfolded_counted(&k, &nurb, d, uv_box, usize::MAX).unwrap();
+            let batches = nurb_offset_unfolded_counted(&k, &nurb, d, uv_box, 0).unwrap();
+            assert_eq!(one, batches, "{d}");
+            let unfolded = one.is_some();
+            assert!(unfolded || depth > 2.0, "{d}");
+            assert!(!unfolded || depth < 5.0, "{d}");
+            most = most.max(one.unwrap_or(0));
+            let proofs = |k: &Kernel| k.certificates.lock().unwrap().counts();
+            let (hits, proved) = proofs(&k);
+            for _ in 0..3 {
+                let once = nurb_offset_unfolded_once(&k, &nurb, d, uv_box).unwrap();
+                assert_eq!(once, unfolded, "{d}");
+            }
+            assert_eq!(proofs(&k), (hits + 2, proved + 1), "{d}");
+        }
+        assert!(most > 4 * FOLD_BATCH, "{most} boxes: no batch was full");
+    }
+
+    /// A torus of ring radius 10 and tube radius 1 offset by `t` out of its tube is the torus of
+    /// tube `1 + t`, which folds at the tube's centre line (`t = -1`) and at the axis (`t = 9`)
+    /// only. Neither one meridian nor the boxes prove those two or an offset past them.
+    #[test]
+    fn a_torus_s_offset_is_proved_regular_by_its_radii() {
+        let mut k = Kernel::default();
+        let b = crate::primitive::api_primitives::create_torus(
+            &mut k,
+            Point3::new(3.0, -4.0, 5.0),
+            10.0,
+            1.0,
+        )
+        .unwrap();
+        let face = b
+            .faces()
+            .ids()
+            .find(|&f| {
+                matches!(
+                    crate::topology::face::p2::surface(&b, f)
+                        .unwrap()
+                        .unwrap()
+                        .kind(),
+                    SurfaceKind::Torus(_)
+                )
+            })
+            .unwrap();
+        let domain = crate::topology::face::p2::uv_domain(&b, face).unwrap();
+        let at = Point2::new(
+            0.4 * domain.min.x + 0.6 * domain.max.x,
+            0.4 * domain.min.y + 0.6 * domain.max.y,
+        );
+        let surface = crate::topology::face::p2::surface(&b, face)
+            .unwrap()
+            .unwrap();
+        // the way out of the tube at that point, against the surface's normal
+        let p = surface.evaluate_point(&k, at).unwrap() - Point3::new(3.0, -4.0, 5.0);
+        let radial = (p.x * p.x + p.y * p.y).sqrt();
+        let n = surface
+            .evaluate_normal(&k, at, KnotSide::Left, KnotSide::Left)
+            .unwrap();
+        let away = (p.x * n.x + p.y * n.y) * (1.0 - 10.0 / radial) + p.z * n.z;
+        let out = away.signum();
+        for t in [-0.99, -0.5, 1.0, 5.0, 8.99] {
+            assert!(
+                offset_proved_regular(&k, &b, face, t * out, at).unwrap(),
+                "{t}"
+            );
+        }
+        for t in [-3.0, -1.0, 9.0, 12.0, f64::NAN] {
+            assert!(
+                !offset_proved_regular(&k, &b, face, t * out, at).unwrap(),
+                "{t}"
+            );
+        }
+    }
+
+    /// The round of radius 0.6 on the top edge of a 1 high cylinder of radius 10 is a torus of
+    /// ring 9.4 and tube 0.6, kept as a surface of revolution. One meridian proves its offset by
+    /// 0.3 either way, and by 0.6 out of the tube only: 0.6 into it folds at the tube's centre
+    /// line. Asked of the meridian itself, so that the boxes over the whole cannot answer for it.
+    #[test]
+    fn a_round_s_torus_is_proved_on_one_meridian() {
+        let mut k = Kernel::default();
+        let mut b = crate::primitive::api_primitives::create_cylinder(
+            &mut k,
+            Point3::new(0.0, 0.0, 0.0),
+            10.0,
+            1.0,
+        )
+        .unwrap();
+        let rim = b
+            .edges()
+            .ids()
+            .find(|&e| {
+                edge::evaluation_curve(&b, e)
+                    .unwrap()
+                    .and_then(|curve| circle_of(&curve))
+                    .is_some_and(|(centre, _, _)| (centre.z - 1.0).abs() < 1e-9)
+            })
+            .unwrap();
+        crate::blend::fillet_executive::api::fillet_edges(&mut k, &mut b, &[rim], 0.6, 1, 1, 1.0)
+            .unwrap();
+        let face = b
+            .faces()
+            .ids()
+            .find(|&f| {
+                matches!(
+                    crate::topology::face::p2::surface(&b, f)
+                        .unwrap()
+                        .unwrap()
+                        .kind(),
+                    SurfaceKind::SurfOfRevolution(_)
+                        | SurfaceKind::Torus(_)
+                        | SurfaceKind::BSpline(_)
+                )
+            })
+            .unwrap();
+        let surface = crate::topology::face::p2::surface(&b, face)
+            .unwrap()
+            .unwrap();
+        let with = crate::topology::brep::p3::with_nurb(&k, surface)
+            .unwrap()
+            .unwrap();
+        let nurb = with.gw_nurb().unwrap();
+        let domain = crate::topology::face::p2::uv_domain(&b, face).unwrap();
+        let uv_box = [domain.min.x, domain.max.x, domain.min.y, domain.max.y];
+        let proved = |d: f64| offset_proved_on_meridian(&k, surface, nurb, d, uv_box).unwrap();
+        assert!(proved(0.3) && proved(-0.3));
+        assert_ne!(proved(0.6), proved(-0.6));
+    }
+
     /// A non-finite offset, control point or knot is not proved (the enclosures' folds would
     /// drop a NaN).
     #[test]
@@ -117,6 +258,33 @@
         )
         .unwrap();
         assert!(!nurb_offset_unfolded(&k, &broken, 2.0 * inward, uv_box).unwrap());
+    }
+
+    /// y = t(t - 0.2) leaves the face y >= 0 at the seam but is back
+    /// inside at every old stub sample. Check both parameter directions.
+    #[test]
+    fn a_transferred_stub_cannot_double_back_between_face_samples() {
+        let ends = [Point3::new(0., 0., 0.), Point3::new(1., 0., 0.)];
+        let inward = Vec3::new(0., 1., 0.);
+        let mut piece = RailPiece {
+            h: vec![[0., 0., 0., 1.], [0.5, -0.1, 0., 1.], [1., 0.8, 0., 1.]],
+            err: 0.,
+            depth: 0,
+        };
+        for t in [0.25, 0.5, 0.75, 1.] {
+            assert!(t * (t - 0.2) > 0.);
+        }
+        for _ in 0..2 {
+            assert!(!stub_on_inward_side(
+                std::slice::from_ref(&piece),
+                ends,
+                inward,
+                1e-4
+            ));
+            piece.h.reverse();
+        }
+        piece.h[1][1] = 0.1;
+        assert!(stub_on_inward_side(&[piece], ends, inward, 1e-4));
     }
 
     /// A rail with a NaN control point gives no pieces, and a piece with one no ball: the

@@ -3,6 +3,122 @@
     use crate::math::det;
 
     #[test]
+    fn two_sum_error_stays_finite_when_s_minus_a_rounds_past_max() {
+        let pow2 = |k: i32| f64::from_bits(((1023 + k) as u64) << 52);
+        let a = -3.0 * pow2(970);
+        let b = f64::MAX;
+        // `s` rounds up to the even neighbour, `(2^53 - 2) 2^971`, so the exact error is
+        // `-2^970`; Knuth's `s - a` alone would be the tie `f64::MAX + 2^970`, which is infinite.
+        let s = f64::MAX - pow2(971);
+        assert_eq!(two_sum(a, b), (s, -pow2(970)));
+        assert_eq!(two_sum(b, a), (s, -pow2(970)));
+        // `grow_into` calls `two_sum(new, existing)`, the order that used to fail.
+        let sum = add(&[b], &[a]);
+        assert!(sum.iter().all(|c| c.is_finite()));
+        assert_eq!(sum, vec![-pow2(970), s]);
+        assert_eq!(sign(&sum), 1);
+    }
+
+    #[test]
+    fn two_product_keeps_positive_and_negative_exact_residuals() {
+        let pow2 = |k| f64::from_bits(((1023_i32 + k) as u64) << 52);
+        let x = 1.0 + pow2(-30);
+        let rounded = 1.0 + pow2(-29);
+        let residual = pow2(-60);
+        assert_eq!(two_product(x, x), Some((rounded, residual)));
+        assert_eq!(two_product(x, -x), Some((-rounded, -residual)));
+        let (rounded, residual) = two_product(2.0, -3.0).unwrap();
+        assert_eq!(rounded, -6.0);
+        assert_eq!(residual.to_bits(), 0.0_f64.to_bits());
+
+        // The differing low bit cannot be represented before scaling.
+        let b = pow2(-500);
+        let a = b * (1.0 + f64::EPSILON);
+        let c = b * (1.0 + 2.0 * f64::EPSILON);
+        assert_eq!(two_product(a, a), None);
+        assert_eq!(two_product(b, c), None);
+        let scale = pow2(50);
+        let ax = a * scale;
+        assert_eq!(two_product(ax, ax), Some((ax * ax, pow2(-1004))));
+        let bx = b * scale;
+        let cx = c * scale;
+        assert_eq!(two_product(bx, cx), Some((bx * cx, 0.0)));
+
+        // Both products are admitted, on opposite sides of the splitter limit.
+        for k in [995, 996] {
+            let a = pow2(k) * (1.0 + pow2(-30));
+            let b = pow2(-k) * (1.0 + pow2(-30));
+            assert_eq!(two_product(a, b), Some((1.0 + pow2(-29), pow2(-60))));
+        }
+    }
+
+    #[test]
+    fn two_product_certified_bounds_enclose_exact_dyadic_products() {
+        use crate::geom::certified::{next_down, next_up, product_bounds};
+
+        let pow2 = |k: i32| {
+            if k < -1022 {
+                f64::from_bits(1 << (k + 1074))
+            } else {
+                f64::from_bits(((1023 + k) as u64) << 52)
+            }
+        };
+        let x = 1.0 + pow2(-30);
+        // (2^i*x)(2^j*x) = 2^(i+j) + 2^(i+j-29) + 2^(i+j-60).
+        // The last positive term is less than one ulp of the first two.
+        // These inputs straddle the splitter's low, high and per-factor limits.
+        for (i, j) in [
+            (0, 0),
+            (-485, -484),
+            (-484, -484),
+            (500, 519),
+            (500, 520),
+            (995, -995),
+            (996, -996),
+        ] {
+            // Just below the split range, a larger significand keeps the
+            // rounded product above the public admission floor of 2^-968.
+            let (sig, hi) = if i + j == -969 {
+                (1.5 + pow2(-30), pow2(i + j) * (2.25 + 3.0 * pow2(-30)))
+            } else {
+                (x, pow2(i + j) + pow2(i + j - 29))
+            };
+            let a = pow2(i) * sig;
+            let b = pow2(j) * sig;
+            let lo = pow2(i + j - 60);
+            let (p, e) = two_product(a, b).unwrap();
+            assert_eq!((p, e), (hi, lo));
+            let (lower, upper) = product_bounds(a, b);
+            assert!(lower <= hi && upper >= next_up(hi));
+
+            let (p, e) = two_product(-a, b).unwrap();
+            assert_eq!((p, e), (-hi, -lo));
+            let (lower, upper) = product_bounds(-a, b);
+            assert!(lower <= next_down(-hi) && upper >= -hi);
+        }
+
+        assert_eq!(two_product(pow2(-485) * x, pow2(-484) * x), None);
+
+        // 2^-1200 is positive but below the least subnormal binary64.
+        let tiny = pow2(-600);
+        let min_subnormal = f64::from_bits(1);
+        assert_eq!(two_product(tiny, tiny), None);
+        assert_eq!(two_product(-tiny, tiny), None);
+        assert_eq!(product_bounds(tiny, tiny), (0.0, min_subnormal));
+        assert_eq!(product_bounds(-tiny, tiny), (-min_subnormal, 0.0));
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            assert!(!split_product_is_safe(pow2(-485), pow2(-484)));
+            assert!(split_product_is_safe(pow2(-484), pow2(-484)));
+            assert!(split_product_is_safe(pow2(500), pow2(519)));
+            assert!(!split_product_is_safe(pow2(500), pow2(520)));
+            assert!(split_product_is_safe(pow2(995), pow2(-995)));
+            assert!(!split_product_is_safe(pow2(996), pow2(-996)));
+        }
+    }
+
+    #[test]
     fn product_difference_sign_covers_underflow_subnormals_and_overflow() {
         let tiny = f64::from_bits(1);
         assert_eq!(diff_products_sign(1.0, 1.0, 1.0, 1e-300), Some(1));

@@ -63,6 +63,33 @@
         }
     }
 
+    /// y = 60 t²(t - 1/2)²(t - 1)² vanishes with its derivative at all three
+    /// line samples. The seam bows more than 0.13 away at the quarter point.
+    #[test]
+    fn a_seam_tangent_to_its_chord_at_all_three_samples_is_still_curved() {
+        let k = Kernel::default();
+        let seam = |h: f64| {
+            let points = [0., 0., h, -1.5 * h, h, 0., 0.]
+                .into_iter()
+                .enumerate()
+                .map(|(i, y)| CPoint::new(i as f64, y, 0., NOW))
+                .collect();
+            let knots = [vec![0.; 7], vec![1.; 7]].concat();
+            Curve::from(BSplineCurve::from_nurb(
+                NlCurve::new(points, 6, knots).unwrap(),
+                3,
+                false,
+            ))
+        };
+        let bowed = seam(1.);
+        let interval = bowed.natural_interval();
+        assert!(bowed.evaluate_point(&k, 0.25).unwrap().y > 0.13);
+        assert!(straight_seam(&k, &bowed, &interval, TOL).unwrap().is_none());
+        assert!(straight_seam(&k, &seam(0.), &interval, TOL)
+            .unwrap()
+            .is_some());
+    }
+
     /// A cubic S through (0, 0, 0) and (3, 0, 0) that crosses its chord at its middle:
     /// its ends and midpoint lie on the line, its quarter points `0.2887 h` off it.
     fn s_curve(h: f64) -> Curve {
@@ -760,6 +787,210 @@
             ),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn narrow_end_cap_section_caps_oblique_bevel_step() {
+        use crate::boolean::api_brep::boolean_union;
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::brep::p2::is_manifold_solid;
+
+        let find_edge = |k: &Kernel, b: &Brep, mid: Point3| -> EdgeId {
+            b.edges()
+                .ids()
+                .find(|&e| {
+                    let c = edge::curve(b, e).unwrap().unwrap();
+                    let ivl = edge::interval(b, e).unwrap();
+                    c.evaluate_point(k, ivl.evaluate(0.5))
+                        .unwrap()
+                        .distance(mid)
+                        < 1e-4
+                })
+                .unwrap()
+        };
+        let measure_volume = |k: &Kernel, b: &mut Brep| -> f64 {
+            let store = crate::geom::attribute::AttributeStore::default();
+            let attrs = crate::mass::integrator::properties::PropertyAttributes {
+                store: &store,
+                key_of: &|_| crate::geom::attribute::ObjectKey(0),
+            };
+            b.refresh_cached_topology();
+            crate::mass::integrator::properties::brep_volume(k, b, 1e-8, &attrs).unwrap()
+        };
+
+        // Oblique 45-degree bevel (w = 3) meeting a narrower shank at a concave vertical edge:
+        // d = 2 stays inside the bevel (2 * 60 * 2 + 2 * 8/6 = 242.6667), while d = 5 overflows
+        // it and must cap at x = -63 (2 * 60 * 12.5 + 2 * 19.5 = 1539.0) without gouging x < -63.
+        for (d, want_removed) in [(2.0_f64, 240.0 + 8.0 / 3.0), (5.0_f64, 1539.0)] {
+            let mut k = Kernel {
+                fixes: crate::kernel::UpstreamFixes::all(),
+                ..Kernel::default()
+            };
+            let mut main_block =
+                create_box(&mut k, Point3::new(-63.0, -10.0, 0.0), 63.0, 20.0, 20.0).unwrap();
+            let e1 = find_edge(&k, &main_block, Point3::new(-63.0, -10.0, 10.0));
+            let e2 = find_edge(&k, &main_block, Point3::new(-63.0, 10.0, 10.0));
+            {
+                let mut s = FilletSession::new(&mut k, &mut main_block).unwrap();
+                s.prepare_constant_radius_edges(&mut k, &[e1, e2], 3.0, 0, 1, 1.0)
+                    .unwrap();
+                s.do_fillet(&mut k).unwrap();
+            }
+            let shank =
+                create_box(&mut k, Point3::new(-73.0, -7.0, 0.0), 13.0, 14.0, 20.0).unwrap();
+            let mut body = boolean_union(&mut k, main_block, shank).unwrap();
+            let v0 = measure_volume(&k, &mut body);
+            let c1 = find_edge(&k, &body, Point3::new(-30.0, -10.0, 0.0));
+            let c2 = find_edge(&k, &body, Point3::new(-30.0, 10.0, 0.0));
+            {
+                let mut s = FilletSession::new(&mut k, &mut body).unwrap();
+                s.prepare_constant_radius_edges(&mut k, &[c1, c2], d, 0, 1, 1.0)
+                    .unwrap();
+                s.do_fillet(&mut k).unwrap();
+            }
+            assert!(is_manifold_solid(&body).unwrap(), "d={d} not manifold");
+            let removed = v0 - measure_volume(&k, &mut body);
+            assert!(
+                (removed - want_removed).abs() < 1e-4,
+                "d={d}: removed={removed} want={want_removed}"
+            );
+        }
+
+        // Circular round (code 1, r = 5 > w = 3) on the same oblique bevel step must also cap
+        // at x = -63 instead of extending the bevel plane into the shank: per side, the removed
+        // volume is 60 * r^2 * (1 - pi/4) + r^3 * (5/6 - pi/4) - sliver(r, r - w).
+        {
+            let mut k = Kernel {
+                fixes: crate::kernel::UpstreamFixes::all(),
+                ..Kernel::default()
+            };
+            let mut main_block =
+                create_box(&mut k, Point3::new(-63.0, -10.0, 0.0), 63.0, 20.0, 20.0).unwrap();
+            let e1 = find_edge(&k, &main_block, Point3::new(-63.0, -10.0, 10.0));
+            let e2 = find_edge(&k, &main_block, Point3::new(-63.0, 10.0, 10.0));
+            {
+                let mut s = FilletSession::new(&mut k, &mut main_block).unwrap();
+                s.prepare_constant_radius_edges(&mut k, &[e1, e2], 3.0, 0, 1, 1.0)
+                    .unwrap();
+                s.do_fillet(&mut k).unwrap();
+            }
+            let shank =
+                create_box(&mut k, Point3::new(-73.0, -7.0, 0.0), 13.0, 14.0, 20.0).unwrap();
+            let mut body = boolean_union(&mut k, main_block, shank).unwrap();
+            let v0 = measure_volume(&k, &mut body);
+            let c1 = find_edge(&k, &body, Point3::new(-30.0, -10.0, 0.0));
+            let c2 = find_edge(&k, &body, Point3::new(-30.0, 10.0, 0.0));
+            let r = 5.0_f64;
+            let h = r - 3.0;
+            {
+                let mut s = FilletSession::new(&mut k, &mut body).unwrap();
+                s.prepare_constant_radius_edges(&mut k, &[c1, c2], r, 1, 1, 1.0)
+                    .unwrap();
+                s.do_fillet(&mut k).unwrap();
+            }
+            assert!(
+                is_manifold_solid(&body).unwrap(),
+                "round r={r} not manifold"
+            );
+            let s = (r * r - h * h).sqrt();
+            let sliver = 0.5 * r * h * h
+                - h * (0.5 * h * s + 0.5 * r * r * crate::math::det::asin(h / r))
+                + (r * r * r - s * s * s) / 3.0;
+            let want_removed = 2.0
+                * (60.0 * r * r * (1.0 - std::f64::consts::FRAC_PI_4)
+                    + r * r * r * (5.0 / 6.0 - std::f64::consts::FRAC_PI_4)
+                    - sliver);
+            let removed = v0 - measure_volume(&k, &mut body);
+            assert!(
+                (removed - want_removed).abs() < 1e-4,
+                "round r={r}: removed={removed} want={want_removed}"
+            );
+        }
+
+        // Square 90-degree step (advance == 0): stays on the existing planar end-face cut,
+        // removing 2 * 60 * 12.5 = 1500.0 at d = 5.
+        {
+            let mut k = Kernel {
+                fixes: crate::kernel::UpstreamFixes::all(),
+                ..Kernel::default()
+            };
+            let main_block =
+                create_box(&mut k, Point3::new(-60.0, -10.0, 0.0), 60.0, 20.0, 20.0).unwrap();
+            let shank =
+                create_box(&mut k, Point3::new(-73.0, -7.0, 0.0), 13.0, 14.0, 20.0).unwrap();
+            let mut body = boolean_union(&mut k, main_block, shank).unwrap();
+            let v0 = measure_volume(&k, &mut body);
+            let c1 = find_edge(&k, &body, Point3::new(-30.0, -10.0, 0.0));
+            let c2 = find_edge(&k, &body, Point3::new(-30.0, 10.0, 0.0));
+            {
+                let mut s = FilletSession::new(&mut k, &mut body).unwrap();
+                s.prepare_constant_radius_edges(&mut k, &[c1, c2], 5.0, 0, 1, 1.0)
+                    .unwrap();
+                s.do_fillet(&mut k).unwrap();
+            }
+            assert!(is_manifold_solid(&body).unwrap());
+            let removed = v0 - measure_volume(&k, &mut body);
+            assert!(
+                (removed - 1500.0).abs() < 1e-4,
+                "square step: removed={removed} want=1500"
+            );
+        }
+
+        // Mirrored short steep bevel (PR #34279 review): chamfering d = 8 on y = -10 vs y = +10
+        // of the symmetric extruded polygon must produce the identical closed-form volume 22958.5.
+        {
+            use crate::primitive::api_curves::create_line_segment;
+            use crate::primitive::primitive_creation::p1::PrimitiveCreation;
+            use crate::topology::brep::p3::new_brep;
+            let pts = [
+                [-63.0, -7.0],
+                [-61.0, -7.0],
+                [-60.0, -10.0],
+                [0.0, -10.0],
+                [0.0, 10.0],
+                [-60.0, 10.0],
+                [-61.0, 7.0],
+                [-63.0, 7.0],
+            ];
+            for (label, y_pick) in [("y=-10", -10.0_f64), ("y=+10", 10.0_f64)] {
+                let mut k = Kernel {
+                    fixes: crate::kernel::UpstreamFixes::all(),
+                    ..Kernel::default()
+                };
+                let curves: Vec<Curve> = (0..pts.len())
+                    .map(|i| {
+                        let [x0, y0] = pts[i];
+                        let [x1, y1] = pts[(i + 1) % pts.len()];
+                        Curve::from(
+                            create_line_segment(Point3::new(x0, y0, 0.0), Point3::new(x1, y1, 0.0))
+                                .unwrap(),
+                        )
+                    })
+                    .collect();
+                let mut body = new_brep(
+                    &mut k,
+                    crate::geom::tol::USE_DEFAULT,
+                    crate::geom::tol::USE_DEFAULT,
+                )
+                .unwrap();
+                PrimitiveCreation::new(body.infinite_region(), 0, true)
+                    .create_linear_sweep(&mut k, &mut body, curves, Point3::Z, 20.0, true)
+                    .unwrap();
+                body.refresh_cached_topology();
+                let e = find_edge(&k, &body, Point3::new(-30.0, y_pick, 0.0));
+                {
+                    let mut s = FilletSession::new(&mut k, &mut body).unwrap();
+                    s.prepare_constant_radius_edges(&mut k, &[e], 8.0, 0, 1, 1.0)
+                        .unwrap();
+                    s.do_fillet(&mut k).unwrap();
+                }
+                let vol = measure_volume(&k, &mut body);
+                assert!(
+                    (vol - 22958.5).abs() < 1e-4,
+                    "{label}: vol={vol:.6} != 22958.5"
+                );
+            }
+        }
     }
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

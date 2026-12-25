@@ -3,8 +3,130 @@
     use crate::{make_box, session};
     use solidcore::surface::surface::SurfaceKind;
 
+    /// A diagonal starts at the top corner. Its perpendicular run goes toward
+    /// negative X, where a second plate can support the end of the run.
+    #[test]
+    fn a_run_leaves_a_plate_corner_unless_another_solid_supports_it() {
+        use cad_geom::plane_geom::EdgeRunProbes;
+        use solidcore_record::{Plane, Vec2, Vec3 as Point};
+
+        let plate = make_box([0.0; 3], [8.0, 8.0, 1.0]).unwrap();
+        let beside = make_box([-1.0, 0.0, 0.0], [1.0, 8.0, 1.0]).unwrap();
+        let plane = Plane {
+            origin: Point::Z,
+            x: Point::Y,
+            y: -Point::X,
+        };
+        let probes = EdgeRunProbes::new(
+            &plane,
+            Vec2::ZERO,
+            Vec2::new(3.0, -4.0),
+            Vec2::new(0.8, 0.6),
+            0.5,
+            0.125,
+        );
+        let class = |body: &Body, p: Point| body.classify_point(p.into());
+        assert!(leaves_support_edge([&plate], probes, class).unwrap());
+        for solids in [[&plate, &beside], [&beside, &plate]] {
+            assert!(!leaves_support_edge(solids, probes, class).unwrap());
+        }
+    }
+
+    /// The points' farthest reach to the plane x = 2 (normal 3 long) and to the box [0, 1]³
+    /// reaches the kernel: 5 each; a normal of no length or a coordinate not finite is refused.
+    #[test]
+    fn reach_to_a_plane_or_a_box_is_the_farthest_point() {
+        let pts = [[0.0, 0.0, 0.0], [7.0, 1.0, 1.0], [3.0, 9.0, -9.0]];
+        let plane = Toward::Plane {
+            origin: [2.0, 4.0, 4.0],
+            normal: [3.0, 0.0, 0.0],
+        };
+        assert_eq!(reach_to(&pts, plane), Ok(5.0));
+        let cube = Toward::Box {
+            lo: [0.0; 3],
+            hi: [1.0; 3],
+        };
+        assert_eq!(reach_to(&[[0.5; 3], [4.0, 5.0, 1.0]], cube), Ok(5.0));
+        assert!(reach_to(
+            &pts,
+            Toward::Plane {
+                origin: [0.0; 3],
+                normal: [0.0; 3]
+            }
+        )
+        .is_err());
+        assert_eq!(
+            reach_to(&[[f64::NAN, 0.0, 0.0]], cube),
+            Err(Error::Argument)
+        );
+    }
+
     fn all_fixes() {
         session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
+    }
+
+    #[test]
+    fn short_curve_is_on_a_trimmed_open_edge() {
+        use solidcore_record::brep::Curve;
+
+        all_fixes();
+        let body = make_box([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]).unwrap();
+        let order = kernel_order(&body);
+        let edge = (0..order.edges.len())
+            .find(|&i| body.edge_middle(&order, i).unwrap() == [0.5, 0.0, 1.0])
+            .expect("open unit edge along x at y = 0, z = 1");
+        let tol = 1e-5;
+        let interval = [0.25, 0.250_005];
+        for (start, end) in [
+            ([0.0, 2e-5, 1.0], [1.0, 2e-5, 1.0]),
+            ([1.0, 0.0, 1.0], [2.0, 0.0, 1.0]),
+        ] {
+            let curve = Curve::Line { start, end };
+            assert_eq!(
+                body.curve_on_edges(&order, &[edge], &curve, interval, tol),
+                Ok(false)
+            );
+        }
+        // The quadratic's ends lie on the edge, but at t = 0.5 its y is 2e-5 mm.
+        let bowed = Curve::Spline {
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            points: vec![
+                [interval[0], 0.0, 1.0],
+                [0.250_002_5, 4e-5, 1.0],
+                [interval[1], 0.0, 1.0],
+            ],
+        };
+        assert_eq!(
+            body.curve_on_edges(&order, &[edge], &bowed, [0.0, 1.0], tol),
+            Ok(false)
+        );
+        let on_edge = Curve::Line {
+            start: [0.0, 0.0, 1.0],
+            end: [1.0, 0.0, 1.0],
+        };
+        // Every point of the 5e-6 mm trim lies on the box edge, with both ends inside it.
+        assert_eq!(
+            body.curve_on_edges(&order, &[edge], &on_edge, interval, tol),
+            Ok(true)
+        );
+
+        // Both ends drop onto x = 0, and the farthest point is 8e-6 mm from it.
+        let start = [-8e-6, 0.0, 1.0];
+        let end = [-3e-6, 0.0, 1.0];
+        let near_vertex = Curve::Line { start, end };
+        assert_eq!(
+            body.curve_on_edges(&order, &[edge], &near_vertex, [0.0, 1.0], tol),
+            Ok(true)
+        );
+        // The same ends do not cover the quadratic, whose midpoint is 2e-5 mm off the line.
+        let bowed_away = Curve::Spline {
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            points: vec![start, [-5.5e-6, 4e-5, 1.0], end],
+        };
+        assert_eq!(
+            body.curve_on_edges(&order, &[edge], &bowed_away, [0.0, 1.0], tol),
+            Ok(false)
+        );
     }
 
     /// Two stretches of one line overlap by their common length, whichever way each axis runs;
@@ -352,6 +474,64 @@
         assert_eq!(located[3], Err(LocateFailure::NotFinite));
     }
 
+    /// A 20 x 20 x 10 block with a hole r 3 through it at (6, 6) and a boss r 2, 5 high, on its
+    /// top at (14, 14): a pick on a rim or at its centre takes that rim, and its axis points out
+    /// of the block's top or bottom there (up at the hole's top and on the boss's top, down at
+    /// the hole's bottom); a point far from every circle, or a box's edge, takes none.
+    #[test]
+    fn a_rim_is_picked_on_it_or_at_its_centre_and_points_out_of_its_cap() {
+        all_fixes();
+        let block = make_box([0.0, 0.0, 0.0], [20.0, 20.0, 10.0]).unwrap();
+        let hole = crate::make_cylinder([6.0, 6.0, -1.0], 3.0, 12.0).unwrap();
+        let boss = crate::make_cylinder([14.0, 14.0, 10.0], 2.0, 5.0).unwrap();
+        let b = crate::boolean::boolean(block, hole, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let b = crate::boolean::boolean(b, boss, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let o = kernel_order(&b);
+        let rim = |p: [f64; 3]| {
+            let (e, d) = b.circle_edge_at(&o, p, 0.1, &[]).unwrap().expect("a rim");
+            (b.rim_circle(&o, e).unwrap().expect("faces a way"), d)
+        };
+        let near = |a: [f64; 3], b: [f64; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-7);
+        for (pick, centre, up, gap) in [
+            ([9.0, 6.0, 10.0], [6.0, 6.0, 10.0], 1.0, 0.0),
+            ([6.0, 6.0, 10.05], [6.0, 6.0, 10.0], 1.0, 0.05),
+            ([6.0, 3.0, 0.0], [6.0, 6.0, 0.0], -1.0, 0.0),
+            ([14.0, 14.0, 15.0], [14.0, 14.0, 15.0], 1.0, 0.0),
+            ([14.0, 16.0, 10.0], [14.0, 14.0, 10.0], 1.0, 0.0),
+        ] {
+            let (c, d) = rim(pick);
+            assert!(near(c.center, centre), "{pick:?}: {c:?}");
+            assert!(near(c.axis, [0.0, 0.0, up]), "{pick:?}: {c:?}");
+            assert!((d - gap).abs() < 1e-7, "{pick:?}: {d}");
+        }
+        assert_eq!(
+            b.circle_edge_at(&o, [10.0, 0.0, 0.0], 0.1, &[]).unwrap(),
+            None
+        );
+        assert_eq!(
+            b.circle_edge_at(&o, [6.0, 6.0, 5.0], 0.1, &[]).unwrap(),
+            None
+        );
+        // among some edges only: the nearer of the hole's two rims to a point on its wall
+        let rims: Vec<usize> = [[9.0, 6.0, 10.0], [9.0, 6.0, 0.0]]
+            .iter()
+            .map(|&p| b.circle_edge_at(&o, p, 0.1, &[]).unwrap().unwrap().0)
+            .collect();
+        let (e, d) = b
+            .circle_edge_at(&o, [9.0, 6.0, 2.0], 100.0, &rims)
+            .unwrap()
+            .unwrap();
+        assert_eq!((e, (d - 2.0).abs() < 1e-7), (rims[1], true));
+        assert_eq!(
+            b.circle_edge_at(&o, [0.0; 3], 0.1, &[o.edges.len()]),
+            Err(Error::Argument)
+        );
+    }
+
     /// Two 10 mm cubes and the cube [3, 7]^3 inside the first, its faces turned
     /// (`SwapUV`: each surface's normal reversed, the face's other use made upward) so that
     /// they point into the cavity, as an import or `OrientTrimmedSurfaces` may leave them.
@@ -443,6 +623,138 @@
                 .face_normal_at_point(&order, 0, [f64::NAN, 0., 0.])
                 .is_err());
         }
+    }
+
+    /// [`Body::faces_cross_at`]: the top of the cube [0, 10]^3 (z = 10, normal +Z) and the side
+    /// x = 5 of the box [5, 15] x [0, 10] x [5, 15] (normal -X) meet along x = 5, z = 10 at a
+    /// right angle: at (5, 5, 10) they cross, the cube's point being that one. The bottom of the
+    /// box [0, 10] x [0, 10] x [10, 20] (z = 10, normal -Z) lies on the cube's top: there they
+    /// touch, no crossing. A point off either face is no crossing, a cosine past 1 a refused
+    /// argument. A flat face's box has a least side of about nothing.
+    #[test]
+    fn faces_cross_where_they_meet_at_an_angle_not_where_they_touch() {
+        all_fixes();
+        let face_with = |b: &Body, o: &Order, p: [f64; 3], want: [f64; 3]| {
+            (0..o.faces.len())
+                .find(|f| {
+                    b.face_normal_at_point(o, *f, p)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|n| {
+                            n.value.iter().zip(want).all(|(v, w)| (v - w).abs() < 1e-9)
+                        })
+                })
+                .unwrap()
+        };
+        let cube = make_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]).unwrap();
+        let wall = make_box([5.0, 0.0, 5.0], [10.0, 10.0, 10.0]).unwrap();
+        let lid = make_box([0.0, 0.0, 10.0], [10.0, 10.0, 10.0]).unwrap();
+        let (co, wo, lo) = (kernel_order(&cube), kernel_order(&wall), kernel_order(&lid));
+        let p = [5.0, 5.0, 10.0];
+        let top = FaceIn {
+            body: &cube,
+            order: &co,
+            face: face_with(&cube, &co, p, [0.0, 0.0, 1.0]),
+        };
+        let side = FaceIn {
+            body: &wall,
+            order: &wo,
+            face: face_with(&wall, &wo, p, [-1.0, 0.0, 0.0]),
+        };
+        let under = FaceIn {
+            body: &lid,
+            order: &lo,
+            face: face_with(&lid, &lo, p, [0.0, 0.0, -1.0]),
+        };
+        let cos = 0.999_847_695_156_391;
+        let at = Body::faces_cross_at(top, side, p, 1e-6, cos)
+            .unwrap()
+            .unwrap();
+        assert!(
+            at.iter().zip(p).all(|(a, b)| (a - b).abs() < 1e-9),
+            "{at:?}"
+        );
+        assert_eq!(
+            Body::faces_cross_at(top, under, p, 1e-6, cos).unwrap(),
+            None
+        );
+        assert_eq!(
+            Body::faces_cross_at(top, side, [5.0, 5.0, 12.0], 1e-6, cos).unwrap(),
+            None
+        );
+        assert!(Body::faces_cross_at(top, side, p, 1e-6, 1.5).is_err());
+        // The top's loose box is flat but for the tolerance it is grown by; the side's is 10 x 10.
+        let least = cube.face_box_least_side(&co, top.face).unwrap();
+        assert!(
+            (0.0..1e-3).contains(&least),
+            "a flat face's least side: {least}"
+        );
+        let least = wall.face_box_least_side(&wo, side.face).unwrap();
+        assert!(least < 1e-3, "the side x = 5 is flat in x: {least}");
+        assert!(cube.face_box_least_side(&co, usize::MAX).is_err());
+    }
+
+    /// [`Body::edge_crosses_face_at_middle`]: the cube [0, 10]^3's top (normal +Z) along its
+    /// edge x = 10, z = 10 (middle (10, 5, 10)). The side x = 10 of the box [10, 20] x [0, 10] x
+    /// [5, 15] (normal -X) passes through that middle at a right angle: a crossing, at the
+    /// middle. The bottom of the box [0, 10] x [0, 10] x [10, 20] lies on the top there: no
+    /// crossing. An edge that does not bound the top, and a cosine past 1, are refused arguments.
+    #[test]
+    fn an_edge_crosses_a_face_at_its_middle_read_along_the_edge() {
+        all_fixes();
+        let face_with = |b: &Body, o: &Order, p: [f64; 3], want: [f64; 3]| {
+            (0..o.faces.len())
+                .find(|f| {
+                    b.face_normal_at_point(o, *f, p)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|n| {
+                            n.value.iter().zip(want).all(|(v, w)| (v - w).abs() < 1e-9)
+                        })
+                })
+                .unwrap()
+        };
+        let near = |a: [f64; 3], b: [f64; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-9);
+        let cube = make_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]).unwrap();
+        let wall = make_box([10.0, 0.0, 5.0], [10.0, 10.0, 10.0]).unwrap();
+        let lid = make_box([0.0, 0.0, 10.0], [10.0, 10.0, 10.0]).unwrap();
+        let (co, wo, lo) = (kernel_order(&cube), kernel_order(&wall), kernel_order(&lid));
+        let p = [10.0, 5.0, 10.0];
+        let top = FaceIn {
+            body: &cube,
+            order: &co,
+            face: face_with(&cube, &co, [5.0, 5.0, 10.0], [0.0, 0.0, 1.0]),
+        };
+        let side = FaceIn {
+            body: &wall,
+            order: &wo,
+            face: face_with(&wall, &wo, p, [-1.0, 0.0, 0.0]),
+        };
+        let under = FaceIn {
+            body: &lid,
+            order: &lo,
+            face: face_with(&lid, &lo, [5.0, 5.0, 10.0], [0.0, 0.0, -1.0]),
+        };
+        let edge = (0..co.edges.len())
+            .find(|e| cube.edge_middle(&co, *e).is_ok_and(|m| near(m, p)))
+            .unwrap();
+        let other = (0..co.edges.len())
+            .find(|e| {
+                cube.edge_middle(&co, *e)
+                    .is_ok_and(|m| near(m, [10.0, 5.0, 0.0]))
+            })
+            .unwrap();
+        let cos = 0.999_847_695_156_391;
+        let at = Body::edge_crosses_face_at_middle(top, edge, side, 1e-6, cos)
+            .unwrap()
+            .unwrap();
+        assert!(near(at, p), "{at:?}");
+        assert_eq!(
+            Body::edge_crosses_face_at_middle(top, edge, under, 1e-6, cos).unwrap(),
+            None
+        );
+        assert!(Body::edge_crosses_face_at_middle(top, other, side, 1e-6, cos).is_err());
+        assert!(Body::edge_crosses_face_at_middle(top, edge, side, 1e-6, 1.5).is_err());
     }
 
     /// Principal curvatures are signed convex positive against the outward normal: a
@@ -1071,6 +1383,23 @@
     /// A box's reach along a plane's normal, from the plane: away from the origin, and on a
     /// plane whose normal is not a world axis's direction (its world box would overstate it).
     /// The box itself does not move; axes that make no plane are refused.
+    /// A box faces out by a ray from outside its loose box, which holds it.
+    #[test]
+    fn a_box_faces_out_by_a_ray() {
+        all_fixes();
+        let b = make_box([1.0, 2.0, 3.0], [10.0, 20.0, 30.0]).unwrap();
+        let (lo, hi) = b.loose_bounds().unwrap();
+        assert!(
+            lo.iter().zip([1.0, 2.0, 3.0]).all(|(l, c)| *l <= c),
+            "{lo:?}"
+        );
+        assert!(
+            hi.iter().zip([11.0, 22.0, 33.0]).all(|(h, c)| *h >= c),
+            "{hi:?}"
+        );
+        assert_eq!(b.faces_out_by_ray(&b.own_order()).unwrap(), Some(true));
+    }
+
     #[test]
     fn levels_along_a_plane_are_the_bodys_own() {
         all_fixes();
@@ -1185,6 +1514,44 @@
         .unwrap();
     }
 
+    /// The boxes are the kernel's (`face_reach_box`, tested there), one per record face in record
+    /// order: each holds the point the kernel finds nearest on its own face, and the hole's wall
+    /// is boxed on its own, not as the plate (#28826).
+    #[test]
+    fn face_boxes_forward_the_kernels_box_of_each_record_face() {
+        all_fixes();
+        let plate = make_box([-5.0, -5.0, 0.0], [10.0, 10.0, 1.0]).unwrap();
+        let hole = crate::make_cylinder([0.0, 0.0, -1.0], 2.0, 3.0).unwrap();
+        let body = crate::boolean::boolean(plate, hole, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let order = kernel_order(&body);
+        let boxes = body.face_boxes(&order).unwrap();
+        assert_eq!(boxes.len(), order.faces.len());
+        let holds =
+            |[lo, hi]: [[f64; 3]; 2], p: [f64; 3]| (0..3).all(|i| lo[i] <= p[i] && p[i] <= hi[i]);
+        let mut walls = 0;
+        for (f, &b) in boxes.iter().enumerate() {
+            for p in [
+                [0.0, 0.0, 0.5],
+                [3.0, 1.0, 1.0],
+                [-7.0, 2.0, 4.0],
+                [0.5, -9.0, -2.0],
+            ] {
+                let d = body
+                    .closest_to_point(&order, &[f], &[], p)
+                    .unwrap()
+                    .unwrap();
+                assert!(holds(b, d.to), "face {f} {b:?} {p:?}: {d:?}");
+            }
+            if body.face_plane_normal(&order, f).unwrap().is_none() {
+                walls += 1;
+                assert!(b[0][0] > -2.001 && b[1][0] < 2.001, "{b:?}");
+            }
+        }
+        assert!(walls > 0);
+    }
+
     #[test]
     fn trimmed_face_samples_curvature_and_outward_normal_on_a_cylinder() {
         all_fixes();
@@ -1212,6 +1579,233 @@
         })
         .unwrap()
         .unwrap();
+    }
+
+    /// Each face's points of a 2 × 3 × 4 box, 0.45 apart: a face a × b is cut into
+    /// ⌈a / 0.45⌉ × ⌈b / 0.45⌉ pieces (the sides 2, 3 and 4 into 5, 7 and 9), so the box has
+    /// 2 (5·7 + 5·9 + 7·9) = 286 points with an area, face by face in record order. Each lies
+    /// inside its face, a side of the box (one coordinate at 0 or at the box's size, the other two
+    /// strictly between), and a face's points stand for its area a·b and centre exactly: the
+    /// midpoint rule on a plane (constant area element) with equal pieces gives both. The points
+    /// of its edges stand for no area, lie on the face's sides and take in its four corners.
+    #[test]
+    fn area_samples_cover_each_face_of_a_box_with_its_area() {
+        all_fixes();
+        let size = [2.0, 3.0, 4.0];
+        let b = make_box([0.0; 3], size).unwrap();
+        let o = kernel_order(&b);
+        let s = b.area_samples(&o, 0.45, 1_000_000).unwrap();
+        assert_eq!(s.spacing, 0.45);
+        assert!(s.unsampled.is_empty(), "{:?}", s.unsampled);
+        assert_eq!(s.points.iter().filter(|p| p.area > 0.0).count(), 286);
+        assert!(s.points.windows(2).all(|w| w[0].face <= w[1].face));
+        for f in 0..o.faces.len() {
+            let (on, edge): (Vec<&AreaSample>, Vec<&AreaSample>) = s
+                .points
+                .iter()
+                .filter(|p| p.face == f)
+                .partition(|p| p.area > 0.0);
+            let first = on[0].point;
+            let k = (0..3)
+                .find(|&i| first[i].abs() < 1e-12 || (first[i] - size[i]).abs() < 1e-12)
+                .unwrap();
+            let (side, level) = (k, first[k]);
+            let [i, j] = [(k + 1) % 3, (k + 2) % 3];
+            for p in &on {
+                assert!((p.point[side] - level).abs() < 1e-12, "face {f}: {p:?}");
+                for m in [i, j] {
+                    assert!(p.point[m] > 0.0 && p.point[m] < size[m], "face {f}: {p:?}");
+                }
+            }
+            for p in &edge {
+                assert!((p.point[side] - level).abs() < 1e-12, "face {f}: {p:?}");
+                let at_side =
+                    |m: usize| p.point[m].abs() < 1e-12 || (p.point[m] - size[m]).abs() < 1e-12;
+                assert!(at_side(i) || at_side(j), "face {f}: {p:?}");
+            }
+            for corner in [
+                [0.0, 0.0],
+                [size[i], 0.0],
+                [0.0, size[j]],
+                [size[i], size[j]],
+            ] {
+                let found = edge.iter().any(|p| {
+                    (p.point[i] - corner[0]).abs() < 1e-12 && (p.point[j] - corner[1]).abs() < 1e-12
+                });
+                assert!(found, "face {f}: no point at its corner {corner:?}");
+            }
+            let area: f64 = on.iter().map(|p| p.area).sum();
+            let want = size[i] * size[j];
+            assert!(
+                (area - want).abs() <= 1e-12 * want,
+                "face {f}: {area} against {want}"
+            );
+            for m in [i, j] {
+                let moment: f64 = on.iter().map(|p| p.area * p.point[m]).sum();
+                let centre = moment / area;
+                assert!((centre - size[m] / 2.0).abs() < 1e-12, "face {f}: {centre}");
+            }
+        }
+    }
+
+    /// A spacing that is not a length above zero, or room for no point, is refused.
+    #[test]
+    fn area_samples_refuse_a_spacing_or_count_that_is_no_size() {
+        all_fixes();
+        let b = make_box([0.0; 3], [2.0, 3.0, 4.0]).unwrap();
+        let o = kernel_order(&b);
+        for spacing in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(b.area_samples(&o, spacing, 1000).is_err(), "{spacing}");
+        }
+        assert!(b.area_samples(&o, 0.5, 0).is_err());
+        // The smallest spacing there is starts at the one the points asked for allow.
+        let s = b.area_samples(&o, f64::MIN_POSITIVE, 1000).unwrap();
+        assert!(
+            s.points.iter().filter(|p| p.area > 0.0).count() <= 1000 && s.spacing > 0.1,
+            "{} at {}",
+            s.points.len(),
+            s.spacing
+        );
+    }
+
+    /// An order that does not list one of the body's faces is refused: the answer would leave
+    /// that face out without saying so.
+    #[test]
+    fn area_samples_refuse_an_order_that_misses_a_face() {
+        all_fixes();
+        let b = make_box([0.0; 3], [2.0, 3.0, 4.0]).unwrap();
+        let mut o = kernel_order(&b);
+        o.faces.pop();
+        assert!(matches!(
+            b.area_samples(&o, 0.5, 1000),
+            Err(Error::Argument)
+        ));
+    }
+
+    /// The sampling asks whether it is cancelled at least once a point, so a stop is heard
+    /// within one point's work however long a line across a face is.
+    #[test]
+    fn area_samples_poll_for_a_stop_at_every_point() {
+        all_fixes();
+        let b = make_box([0.0; 3], [2.0, 3.0, 4.0]).unwrap();
+        let o = kernel_order(&b);
+        let token = crate::cancel::CancelToken::after_polls(u64::MAX);
+        let s = crate::cancel::within(&token, || b.area_samples(&o, 0.1, 1_000_000)).unwrap();
+        // a × b into ⌈a / 0.1⌉ × ⌈b / 0.1⌉ pieces, give or take one a side by rounding
+        let inside = s.points.iter().filter(|p| p.area > 0.0).count();
+        assert!(inside >= 2 * (20 * 30 + 20 * 40 + 30 * 40), "{inside}");
+        let polls = token.polls().unwrap();
+        assert!(
+            polls >= s.points.len() as u64,
+            "{polls} polls for {} points",
+            s.points.len()
+        );
+    }
+
+    /// A cylinder of radius 6 and height 4: its wall's points lie on it and stand for its
+    /// area 2π·6·4 = 48π up to the midpoint rule's error, which is of second order in the
+    /// spacing (its wall's area element varies along the arcs of its rational parametrisation): at
+    /// half the spacing the error is at most half the error at the spacing (a quarter, by the
+    /// rule's order). Each end's points lie in its disc and stand for its area 36π up to what the
+    /// midpoint rule across the strips misses, at most a strip's width (the spacing) times the
+    /// total change of the chord's length across the disc (twice the diameter, 24).
+    #[test]
+    fn area_samples_of_a_cylinder_lie_on_its_wall_and_ends() {
+        all_fixes();
+        let body = crate::make_cylinder([0.0; 3], 6.0, 4.0).unwrap();
+        let o = kernel_order(&body);
+        let pi = std::f64::consts::PI;
+        let wall_at = |h: f64| -> f64 {
+            let s = body.area_samples(&o, h, 1_000_000).unwrap();
+            s.points
+                .iter()
+                .filter(|p| body.face_plane_normal(&o, p.face).unwrap().is_none())
+                .map(|p| p.area)
+                .sum()
+        };
+        let (coarse, fine) = (
+            (wall_at(0.9) - 48.0 * pi).abs(),
+            (wall_at(0.45) - 48.0 * pi).abs(),
+        );
+        assert!(fine <= 0.5 * coarse, "{coarse} at 0.9, {fine} at 0.45");
+        let h = 0.45;
+        let s = body.area_samples(&o, h, 1_000_000).unwrap();
+        assert!(s.unsampled.is_empty(), "{:?}", s.unsampled);
+        let mut ends = [0.0; 2];
+        for p in &s.points {
+            let [x, y, z] = p.point;
+            let r2 = x * x + y * y;
+            if body.face_plane_normal(&o, p.face).unwrap().is_none() {
+                assert!(
+                    (r2 - 36.0).abs() < 1e-9 && (0.0..=4.0).contains(&z),
+                    "{p:?}"
+                );
+            } else {
+                assert!(
+                    r2 < 36.0 + 1e-9 && (z.abs() < 1e-12 || (z - 4.0).abs() < 1e-12),
+                    "{p:?}"
+                );
+                ends[usize::from(z > 2.0)] += p.area;
+            }
+        }
+        for end in ends {
+            assert!((end - 36.0 * pi).abs() <= h * 24.0, "{end}");
+        }
+    }
+
+    /// A 10 × 10 plate 1 thick with a hole of radius 2 through it: no point of its top lies in the
+    /// hole, and the top's points stand for 100 − 4π up to the midpoint rule's miss across the
+    /// strips (the spacing times the hole's chord's total change, 8). Asked for at most 60 points,
+    /// the spacing grows until the faces' pieces number 60 at most; a line gives at most one
+    /// piece more than its share for each span it has, two where it crosses the hole, so there
+    /// are at most twice 60 points. They still stand for each flat side's area.
+    #[test]
+    fn area_samples_skip_a_hole_and_coarsen_to_the_most_asked_for() {
+        all_fixes();
+        let plate = make_box([-5.0, -5.0, 0.0], [10.0, 10.0, 1.0]).unwrap();
+        let hole = crate::make_cylinder([0.0, 0.0, -1.0], 2.0, 3.0).unwrap();
+        let body = crate::boolean::boolean(plate, hole, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let o = kernel_order(&body);
+        let h = 0.3;
+        let s = body.area_samples(&o, h, 1_000_000).unwrap();
+        assert!(s.unsampled.is_empty(), "{:?}", s.unsampled);
+        let top: Vec<_> = s
+            .points
+            .iter()
+            .filter(|p| (p.point[2] - 1.0).abs() < 1e-12)
+            .collect();
+        assert!(
+            top.iter()
+                .all(|p| p.point[0] * p.point[0] + p.point[1] * p.point[1] > 4.0 - 1e-9),
+            "{top:?}"
+        );
+        let area: f64 = top.iter().map(|p| p.area).sum();
+        let want = 100.0 - 4.0 * std::f64::consts::PI;
+        assert!((area - want).abs() <= h * 8.0, "{area} against {want}");
+
+        let few = body.area_samples(&o, h, 60).unwrap();
+        assert!(few.spacing > h, "{}", few.spacing);
+        let pieces = few.points.iter().filter(|p| p.area > 0.0).count();
+        assert!(pieces <= 120, "{pieces}");
+        let sides: Vec<usize> = (0..o.faces.len())
+            .filter(|&f| {
+                body.face_plane_normal(&o, f)
+                    .unwrap()
+                    .is_some_and(|n| n.value[2].abs() < 1e-12)
+            })
+            .collect();
+        assert_eq!(sides.len(), 4);
+        for f in sides {
+            let area: f64 = few
+                .points
+                .iter()
+                .filter(|p| p.face == f)
+                .map(|p| p.area)
+                .sum();
+            assert!((area - 10.0).abs() < 1e-12, "face {f}: {area}");
+        }
     }
 
     /// The partition of two merged boxes: its plane normal refused (no side faces out), as

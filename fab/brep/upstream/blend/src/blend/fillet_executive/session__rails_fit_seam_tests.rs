@@ -137,6 +137,7 @@
             let mut context = SessionRollOver {
                 corners: &mut objects.corners,
                 executive: &s.executive,
+                extended: None,
             };
             let (fit, crossings) = FilletSolver::rails_fit_their_faces_with_crossings_with_ops(
                 live_solver_ops(live),

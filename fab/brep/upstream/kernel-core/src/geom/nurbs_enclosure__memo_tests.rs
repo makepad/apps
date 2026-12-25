@@ -71,4 +71,48 @@
         }
     }
 
+    #[test]
+    fn control_about_stays_narrow_far_from_origin() {
+        let mut n = net();
+        let shift = [100_000.0, -200_000.0, 50_000.0];
+        for c in n.pw.chunks_exact_mut(4) {
+            let w = c[3];
+            c[0] += shift[0] * w;
+            c[1] += shift[1] * w;
+            c[2] += shift[2] * w;
+        }
+        let (u, v) = (0.37, 0.61);
+        let ku = span(&n.u, n.p, n.nu, u);
+        let kv = span(&n.v, n.q, n.nv, v);
+        let unshifted = partials_over_piece(&n, ku, kv, u, u, v, v, 0, None, Shift::None).unwrap();
+        let pt = unshifted.at(0, 0);
+        let about = [pt.x.mid(), pt.y.mid(), pt.z.mid()];
+        let post =
+            partials_over_piece(&n, ku, kv, u, u, v, v, 0, None, Shift::About(about)).unwrap();
+        let pre = partials_over_piece(&n, ku, kv, u, u, v, v, 0, None, Shift::ControlAbout(about))
+            .unwrap();
+        let pre_p = pre.at(0, 0);
+        let post_p = post.at(0, 0);
+        let pre_w = (pre_p.x.hi - pre_p.x.lo)
+            .max(pre_p.y.hi - pre_p.y.lo)
+            .max(pre_p.z.hi - pre_p.z.lo);
+        let post_w = (post_p.x.hi - post_p.x.lo)
+            .max(post_p.y.hi - post_p.y.lo)
+            .max(post_p.z.hi - post_p.z.lo);
+        assert!(
+            pre_w < 1e-10 && pre_w < post_w * 0.05,
+            "ControlAbout width {pre_w:e} should be much narrower than post-shift {post_w:e}"
+        );
+        for (a, b) in [
+            (pre_p.x, post_p.x),
+            (pre_p.y, post_p.y),
+            (pre_p.z, post_p.z),
+        ] {
+            assert!(
+                a.lo <= b.hi && b.lo <= a.hi,
+                "intervals must overlap: {a:?} vs {b:?}"
+            );
+        }
+    }
+
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

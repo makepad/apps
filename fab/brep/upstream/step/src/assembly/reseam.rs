@@ -9,30 +9,58 @@
 //! there, and its two pieces joined the other way round at the old seam. It is the same surface,
 //! one period further on past the new start, so the face lies on it once.
 
+use crate::kernel::SurfaceEval;
 use solidcore_record::brep::Surface as BSurface;
 
 use super::extend::{self, Lines};
 
 /// `surface` with its seam along `d` (0 for u, 1 for v) moved to `at`, inside its knot range;
-/// `None` where the surface is no spline, does not close exactly along `d` (each control line's
-/// two ends the same point and weight: a patch whose ends meet within the tolerance has had them
-/// made one when its face was added, `topology::closed_within`), has knots that are not clamped,
-/// or `at` is not inside its range. The result is the same surface: nothing is moved.
+/// `None` where the surface is no spline, does not close along `d` as the evaluator takes it (each
+/// control line's two ends the same point and weight to rounding: a patch whose ends meet within
+/// the tolerance has had them made one when its face was added, `topology::closed_within`), has
+/// knots that are not clamped, or `at` is not inside its range. The result is the same surface:
+/// nothing is moved but two ends a rounding apart, which become their mean.
 pub(crate) fn reseamed(surface: &BSurface, d: usize, at: f64) -> Option<BSurface> {
     let (rational, u_knots, v_knots, grid) = extend::grid(surface)?;
+    // Closed as the periods the face's trims are lifted by say it is: a file writes the two ends
+    // of a ring as separate points, which come out of its own arithmetic a rounding apart.
+    let closed = SurfaceEval::new(surface).ok()?.domain().period.get(d).copied().flatten().is_some();
+    if !closed {
+        return None;
+    }
     match d {
         // Along u the lines are the grid's columns (one per v index); along v its rows.
         0 => {
             let mut columns = extend::transpose(&grid)?;
+            join_ends(&mut columns);
             let u = reseam_direction(u_knots, &mut columns, at)?;
             extend::from_grid(rational, u, v_knots.clone(), extend::transpose(&columns)?)
         }
         1 => {
             let mut rows = grid;
+            join_ends(&mut rows);
             let v = reseam_direction(v_knots, &mut rows, at)?;
             extend::from_grid(rational, u_knots.clone(), v, rows)
         }
         _ => None,
+    }
+}
+
+/// Each closed line's two ends made one, their mean (themselves where they are the same).
+fn join_ends(lines: &mut Lines) {
+    for line in lines {
+        let (Some(&a), Some(&b)) = (line.first(), line.last()) else { continue };
+        let joint = std::array::from_fn(|i| match (a.get(i), b.get(i)) {
+            (Some(x), Some(y)) if x != y => 0.5 * (x + y),
+            (Some(x), _) => *x,
+            (None, _) => 0.0,
+        });
+        if let Some(x) = line.first_mut() {
+            *x = joint;
+        }
+        if let Some(x) = line.last_mut() {
+            *x = joint;
+        }
     }
 }
 
@@ -91,6 +119,11 @@ pub(crate) fn gap_middle_of(spans: &[[f64; 2]], [a, b]: [f64; 2]) -> Option<f64>
 }
 
 /// Clamped `knots` and closed `lines` started at `at`: the new knots, the lines rewritten.
+/// `items` without the one at `index` (all of them when `index` is past the end).
+fn without_index<T: Copy>(items: &[T], index: usize) -> Vec<T> {
+    items.iter().enumerate().filter(|(i, _)| *i != index).map(|(_, t)| *t).collect()
+}
+
 fn reseam_direction(knots: &[f64], lines: &mut Lines, at: f64) -> Option<Vec<f64>> {
     let n = lines.first()?.len();
     let p = knots.len().checked_sub(n)?.checked_sub(1)?;
@@ -98,6 +131,15 @@ fn reseam_direction(knots: &[f64], lines: &mut Lines, at: f64) -> Option<Vec<f64
         return None;
     }
     let (a, b) = (*knots.get(p)?, *knots.get(n)?);
+    // A start within rounding of an interior knot is that knot (the middle of a gap placed
+    // symmetrically about one comes out a rounding off it): raised beside it, the two leave a
+    // span with no width to speak of, which reads as one knot repeated past the degree + 1.
+    let at = knots
+        .iter()
+        .copied()
+        .filter(|&k| a < k && k < b && (k - at).abs() <= 1e-9 * (b - a))
+        .min_by(|x, y| (x - at).abs().total_cmp(&(y - at).abs()))
+        .unwrap_or(at);
     if !(a < at && at < b) {
         return None;
     }
@@ -110,8 +152,22 @@ fn reseam_direction(knots: &[f64], lines: &mut Lines, at: f64) -> Option<Vec<f64
     }
     // `at` raised to the degree (Boehm's insertion, one at a time).
     let mut knots = knots.to_vec();
-    let given = knots.iter().filter(|t| **t == at).count();
-    if given > p {
+    let mut given = knots.iter().filter(|t| **t == at).count();
+    if given == p + 1 {
+        // A full interior run splits the patch. If its two endpoint control lines agree
+        // exactly (including weights), one knot and the duplicate point on every line
+        // are redundant: removing them joins the same two polynomial pieces at degree p.
+        let s = knots.iter().position(|t| *t == at)?;
+        let left = s.checked_sub(1)?;
+        if !lines.iter().all(|line| matches!((line.get(left), line.get(s)), (Some(a), Some(b)) if a == b)) {
+            return None;
+        }
+        knots = without_index(&knots, s);
+        for line in lines.iter_mut() {
+            *line = without_index(line, s);
+        }
+        given -= 1;
+    } else if given > p {
         return None;
     }
     for _ in given..p {
@@ -135,6 +191,11 @@ fn reseam_direction(knots: &[f64], lines: &mut Lines, at: f64) -> Option<Vec<f64
         .chain(inner_left.iter().map(|t| t + period))
         .chain(std::iter::repeat_n(at + period, p + 1))
         .collect();
+    // Period translation can round a distinct inner knot onto the end clamp. Never
+    // publish that collapsed span as an over-multiple knot (nor any other invalid run).
+    if new_knots.iter().zip(new_knots.iter().skip(p + 1)).any(|(lo, hi)| lo == hi) {
+        return None;
+    }
     for line in lines.iter_mut() {
         // The old seam, one point of the line now: its two ends are the same point.
         let joint = *line.first()?;
@@ -147,3 +208,8 @@ fn reseam_direction(knots: &[f64], lines: &mut Lines, at: f64) -> Option<Vec<f64
     }
     (new_knots.len() == lines.first()?.len() + p + 1).then_some(new_knots)
 }
+
+#[cfg(test)]
+#[path = "reseam_tests.rs"]
+mod tests;
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

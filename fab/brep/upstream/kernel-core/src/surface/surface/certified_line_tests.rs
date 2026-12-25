@@ -76,6 +76,49 @@
         (Vec3::new(-1.0, y, 0.5), Vec3::new(2.0, 0.0, 0.0))
     }
 
+    /// A solve's leaves searched beside each other ([`isolated_ahead`]) find what they find
+    /// one after another, leaf for leaf, and count the same work: the unit cylinder's domain
+    /// in four leaves along u, crossed twice by a line (a kernel whose cancel token counts
+    /// its polls searches every leaf itself, [`crate::beside::declines`]).
+    #[test]
+    fn leaves_searched_beside_each_other_find_what_they_find_one_by_one() {
+        let k = Kernel::default();
+        let s = cylinder(&k);
+        let domain = s.natural_uv_domain_with_nurb(&k).unwrap();
+        let (lo, hi) = (domain.min(), domain.max());
+        let (p, d) = across(0.3);
+        let line = PassLine {
+            point: p,
+            vector: d,
+            span: [0.0, 1.0],
+            solve_domain: domain,
+            tol: TOL,
+        };
+        let leaves: Vec<SolvedLeaf> = (0..4)
+            .map(|i| {
+                let at = |j: u32| lo.x + (hi.x - lo.x) * f64::from(j) / 4.0;
+                SolvedLeaf {
+                    domain: Extent2d::from_bounds(at(i), lo.y, at(i + 1), hi.y),
+                    interval: Extent1d::from_min_max(0.0, 1.0),
+                    inside: true,
+                }
+            })
+            .collect();
+        let searched = |k: &Kernel| {
+            let net = LineNet::of(k, &s).unwrap().unwrap();
+            let _ = k.work_counters.take_counted();
+            let found = search(k, &net, &line, &leaves, &[], None, &k.work_counters).unwrap();
+            (found, format!("{:?}", k.work_counters.take_counted()))
+        };
+        let mut alone = Kernel::default();
+        alone.set_cancel_token(CancelToken::after_polls(u64::MAX));
+        assert!(crate::beside::declines(&alone));
+        let one_by_one = searched(&alone);
+        let roots: usize = one_by_one.0.leaves.iter().map(|l| l.roots.len()).sum();
+        assert_eq!(roots, 2, "{:?}", one_by_one.0.leaves);
+        assert_eq!(searched(&k), one_by_one);
+    }
+
     /// The tolerance and the step of upstream's `my_test_csi_tangency`.
     const TOL: f64 = 1.0001e-3;
     const STEP: f64 = 2.0e-3 / 22.0;
@@ -167,6 +210,42 @@
         assert_eq!(found.stop, Stop::Finished);
         assert!(found.roots.is_empty());
         assert_eq!(found.left, 0);
+    }
+
+    /// A surface that runs along the line a little more than the tolerance away is excluded
+    /// whole ([`ScratchLine::farther_by_slopes`], #13766): lines along generators of the unit
+    /// cylinder, 1.05, 1.2 and 2 tolerances outside it, on a knot line of its net and midway
+    /// between two, hold no root and leave no box at the floor. With the box test alone, the
+    /// boxes beside the nearest generator reach the floor before their enclosures clear the
+    /// tolerance, and are left there. A line half a tolerance outside passes within the
+    /// tolerance of the surface and keeps its boxes: the slope test never drops a box the
+    /// line passes within the tolerance of.
+    #[test]
+    fn a_surface_along_the_line_just_past_the_tolerance_is_excluded() {
+        let k = Kernel::default();
+        let s = cylinder(&k);
+        let tol = 1.0e-5;
+        let along = Vec3::new(0.0, 0.0, 3.0);
+        for gap in [1.05, 1.2, 2.0] {
+            let r = 1.0 + gap * tol;
+            let h = r * std::f64::consts::FRAC_1_SQRT_2;
+            for (x, y) in [(r, 0.0), (h, h)] {
+                let found = pass(&k, &s, Vec3::new(x, y, -1.0), along, [0.0, 1.0], tol);
+                let at = format!("gap {gap} tol at ({x}, {y})");
+                assert_eq!(found.stop, Stop::Finished, "{at}");
+                assert!(found.roots.is_empty(), "{at}: {:?}", found.roots);
+                assert_eq!(
+                    found.left, 0,
+                    "{at}: {} left of {} boxes",
+                    found.left, found.boxes
+                );
+                assert!(found.boxes < 10_000, "{at}: {} boxes", found.boxes);
+            }
+        }
+        // half a tolerance out: the line passes within the tolerance, its boxes are kept
+        let h = (1.0 + 0.5 * tol) * std::f64::consts::FRAC_1_SQRT_2;
+        let found = pass(&k, &s, Vec3::new(h, h, -1.0), along, [0.0, 1.0], tol);
+        assert!(found.left > 0, "{} boxes", found.boxes);
     }
 
     /// A line along a generator of the cylinder is left to the floor without being cut
@@ -1495,6 +1574,93 @@
             side_record(&leaves, &c, &[], false, [0.0, 1.0]),
             SideRecord::Complete
         );
+    }
+
+    /// A culled strip whose control points all lie farther from the line than the
+    /// tolerance is excluded by their hull with no enclosure (tangency-labs/solidcraft#25084:
+    /// an enclosure costs a piece per pair of knot spans its box crosses, and the strips a
+    /// ray's traversal culls on one large face cross most of them). The whole torus, 4 by 4
+    /// spans, whose control points lie within 5 of z = 0, and a line along x at z = 6: the
+    /// strip finishes with no record and no enclosure, as one excluded by its enclosure
+    /// finishes with no record.
+    #[test]
+    fn a_strip_whose_control_points_lie_far_is_excluded_with_no_enclosure() {
+        let k = Kernel::default();
+        let s = torus(&k);
+        let net = LineNet::of(&k, &s).unwrap().unwrap();
+        let whole = s.natural_uv_domain_with_nurb(&k).unwrap();
+        let line = PassLine {
+            point: Vec3::new(-40.0, 0.0, 6.0),
+            vector: Vec3::new(80.0, 0.0, 0.0),
+            span: [0.0, 1.0],
+            solve_domain: whole,
+            tol: TOL,
+        };
+        let found = enclose_strip(&net, &line, &whole, None).unwrap();
+        assert_eq!(found.stop, Stop::Finished);
+        assert!(found.floor.is_empty(), "{:?}", found.floor);
+        assert_eq!(found.boxes, 0);
+    }
+
+    /// The hull of the control points that reach a box ([`LineNet::control_hull`]) holds
+    /// the surface over the box, each box sampled on a grid of 9 by 9 points, every point
+    /// inside, about the origin and about a point off it: on the torus, boxes on its knot
+    /// lines and between them and one across all of it; and on a rational net whose corner
+    /// `(−4, 0, 0)`, the least x, has weight ½ (the surface passes through it, where the hull
+    /// of the homogeneous points, `(−2, 0, 0)` there, would leave it out) and whose middle row
+    /// has weight 2.
+    #[test]
+    fn the_control_hull_holds_the_surface_over_its_box() {
+        use crate::nurbs::math::CPoint;
+        let k = Kernel::default();
+        let rows = [
+            ([-4.0, 0.0, 0.0], 0.5),
+            ([1.0, 0.0, 3.0], 2.0),
+            ([2.0, 0.0, 0.0], 1.0),
+        ]
+        .iter()
+        .map(|&([x, y, z], w)| {
+            (0..2)
+                .map(|j| CPoint::weighted(Vec3::new(x, y + f64::from(j), z), w))
+                .collect()
+        })
+        .collect();
+        let knots = |n: usize| [vec![0.0; n], vec![1.0; n]].concat();
+        let rational = Surface::from(crate::nurbs::b_spline_surface::BSplineSurface::from_nurb(
+            crate::nurbs::srf_basic::Surface::new(rows, 2, 1, knots(3), knots(2)).unwrap(),
+            false,
+        ));
+        let at = |f: f64, a: f64, b: f64| a + f * (b - a);
+        let boxes = [
+            ([0.0, 1.0], [0.0, 1.0]),
+            ([0.25, 0.5], [0.5, 0.75]),
+            ([0.1, 0.3], [0.6, 0.95]),
+            ([0.0, 0.05], [0.97, 1.0]),
+        ];
+        for s in [torus(&k), rational] {
+            let net = LineNet::of(&k, &s).unwrap().unwrap();
+            let [[u0, u1], [v0, v1]] = net.range;
+            for about in [[0.0; 3], [12.0, -7.0, 3.0]] {
+                for ([fu0, fu1], [fv0, fv1]) in boxes {
+                    let u = Ivl::new(at(fu0, u0, u1), at(fu1, u0, u1));
+                    let v = Ivl::new(at(fv0, v0, v1), at(fv1, v0, v1));
+                    let hull = net.control_hull(u, v, about).unwrap();
+                    for i in 0..=8_u32 {
+                        for j in 0..=8_u32 {
+                            let (fi, fj) = (f64::from(i) / 8.0, f64::from(j) / 8.0);
+                            let (pu, pv) = (at(fi, u.lo, u.hi), at(fj, v.lo, v.hi));
+                            let point = net.at(pu, pv, about).unwrap();
+                            for (x, h) in point.iter().zip(&hull) {
+                                assert!(
+                                    h.lo <= x.mid() && x.mid() <= h.hi,
+                                    "({pu}, {pv}) {point:?} {hull:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// A culled strip that runs out of its budget keeps what it left undecided with its line

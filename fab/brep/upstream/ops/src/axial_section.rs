@@ -170,6 +170,37 @@ pub fn line_plane_deviation(
     )
 }
 
+/// Gives the ends of section `pieces` within `gap` of each other one shared point, in place
+/// (the kernel's [`k::weld_piece_ends`]): an arc's end when one is there, else where the first
+/// two lines there that are not parallel meet, else the first end. Nothing moves for a `gap`
+/// that is not finite and positive.
+pub fn weld_piece_ends(pieces: &mut [AxialPiece], gap: f64) {
+    let mut made: Vec<KPiece> = pieces.iter().map(|p| kpiece(*p)).collect();
+    k::weld_piece_ends(&mut made, gap);
+    for (out, p) in pieces.iter_mut().zip(made) {
+        *out = piece(p);
+    }
+}
+
+/// A section piece in the kernel's numbers.
+fn kpiece(p: AxialPiece) -> KPiece {
+    match p {
+        AxialPiece::Line { start, end } => KPiece::Line {
+            start: vec(start),
+            end: vec(end),
+        },
+        AxialPiece::Arc { centre, start, end } => KPiece::Arc {
+            centre: vec(centre),
+            start: vec(start),
+            end: vec(end),
+        },
+        AxialPiece::Circle { centre, radius } => KPiece::Circle {
+            centre: vec(centre),
+            radius,
+        },
+    }
+}
+
 /// The range `(lowest, highest)` of the speed across the plane spanned by `plane_x` and
 /// `plane_y` of `points` on it, under the screw motion about the line through `axis_point` along
 /// `axis_dir` rising `pitch` per turn (the kernel's [`k::screw_speed_range`]): a section on the
@@ -352,3 +383,33 @@ pub fn common_axis(faces: &[(Option<Revolved>, Vec<[f64; 3]>)], tol: f64) -> Com
         KCommonAxis::NotAbout { surface } => CommonAxis::NotAbout { face: surface },
     }
 }
+
+/// The axis a body is a whole solid of revolution about, as a point on it and its unit
+/// direction: the [`common_axis`] of all of its `faces`, when they close (`closed`: no edge
+/// bounds a face on one side only). Every face then lies on a surface turned about that axis or
+/// on a plane square to it, and two such surfaces meet only in circles about it, so a closed
+/// shell of them is whole about it: turning the body about that axis leaves the space it fills
+/// as it was. `None` for a body turned only part of the way round (a half cylinder: the cut's
+/// face is no surface about the axis), for an open sheet (it can stop short of a whole turn), and
+/// for a body none of whose faces gives an axis.
+#[must_use]
+pub fn whole_revolution(
+    faces: &[(Option<Revolved>, Vec<[f64; 3]>)],
+    closed: bool,
+    tol: f64,
+) -> Option<([f64; 3], [f64; 3])> {
+    if !closed || faces.is_empty() {
+        return None;
+    }
+    match common_axis(faces, tol) {
+        CommonAxis::About { origin, axis, .. } => Some((origin, axis)),
+        CommonAxis::Undetermined | CommonAxis::NotAbout { .. } | CommonAxis::Unproved { .. } => {
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "axial_section_tests.rs"]
+mod tests;
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

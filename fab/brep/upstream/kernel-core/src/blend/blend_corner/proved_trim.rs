@@ -27,9 +27,10 @@ use crate::error::{Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::kernel::Kernel;
-use crate::math::Point3;
+use crate::math::{Point2, Point3};
 use crate::nurbs::b_spline_curve::p2::ControlPointForm;
 use crate::nurbs::b_spline_curve::BSplineCurve;
+use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::crv_fit::p1::ParamMethod;
 use crate::surface::surface::exact_pieces::certified_lift;
 use crate::surface::surface::p4::NoObject;
@@ -126,7 +127,7 @@ pub fn lifted_trim(
     if !dropped.success || dropped.gap > tol {
         return Ok(None);
     }
-    let mut count = 8;
+    let mut count: usize = 8;
     loop {
         k.check_cancelled(OP)?;
         let mut params = Vec::new();
@@ -145,6 +146,14 @@ pub fn lifted_trim(
             guess = foot;
             params.push(t);
             feet.push(Point3::new(foot.x, foot.y, 0.0));
+        }
+        // a foot at an end of the edge on a pole of the round takes the free parameter the
+        // trim arrives at it with
+        for (end, near, next) in [
+            (0, 1, 2),
+            (count, count.saturating_sub(1), count.saturating_sub(2)),
+        ] {
+            on_pole_as_arrived(k, surface, &domain, &mut feet, [end, near, next], tol)?;
         }
         let mut fitted = BSplineCurve::create_interpolating_curve_with_params(
             ParamMethod::ChordLength,
@@ -166,6 +175,61 @@ pub fn lifted_trim(
         }
         count *= 2;
     }
+}
+
+/// Where `feet[end]` lies on a pole of `surface` (a side of `domain` the surface collapses
+/// along to one point, [`Surface::is_singularity`] at `tol`), its free parameter along that
+/// side as the trim arrives at it: carried on in a line from the feet `near` and `next`
+/// beside it (the feet are at even steps of the edge's parameter). Every value of the free
+/// parameter names the pole's one point, so the foot's own is whatever the solve drifted
+/// to, and the trim fitted through it turned along the pole to reach it: a dog leg the body
+/// check refuses (`Bad UVTrimCurve Near Pole`), and only proved within `tol` once cut into
+/// [`MOST`] intervals (SolidCraft #28481: a ball's end section from its rim to its pole, the
+/// pole's foot at u = 0.74 where the section runs at u = 0). The foot keeps its point, the
+/// pole; the trim is proved against the edge after this as before. The value is held in
+/// `domain`. A foot off every pole is left as it is.
+///
+/// # Errors
+///
+/// Those of the singularity test.
+fn on_pole_as_arrived(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &Extent2d,
+    feet: &mut [Point3],
+    [end, near, next]: [usize; 3],
+    tol: f64,
+) -> Result<()> {
+    let (Some(&at), Some(&a), Some(&b)) = (feet.get(end), feet.get(near), feet.get(next)) else {
+        return Ok(());
+    };
+    let sing = surface.is_singularity(k, Point2::new(at.x, at.y), tol, false)?;
+    if !sing.singular {
+        return Ok(());
+    }
+    let (lo, hi) = (domain.min(), domain.max());
+    let side = |x: f64, lo: f64, hi: f64| {
+        let reach = 1e-9 * (1.0 + (hi - lo).abs());
+        (x - lo).abs() <= reach || (x - hi).abs() <= reach
+    };
+    let carried = |a: f64, b: f64, lo: f64, hi: f64| (2.0 * a - b).max(lo).min(hi);
+    let held = match sing.direction {
+        // a pole of constant v: u runs along it
+        SurfParamType::U if side(at.y, lo.y, hi.y) => {
+            Point3::new(carried(a.x, b.x, lo.x, hi.x), at.y, 0.0)
+        }
+        SurfParamType::V if side(at.x, lo.x, hi.x) => {
+            Point3::new(at.x, carried(a.y, b.y, lo.y, hi.y), 0.0)
+        }
+        _ => return Ok(()),
+    };
+    if !(held.x.is_finite() && held.y.is_finite()) {
+        return Ok(());
+    }
+    if let Some(slot) = feet.get_mut(end) {
+        *slot = held;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

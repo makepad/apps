@@ -615,6 +615,109 @@
         }
     }
 
+    #[test]
+    fn a_cylinder_and_torus_with_matching_second_order_contact_are_distinct() {
+        use crate::surface::cone::Cone;
+        use crate::surface::torus::{Torus, TorusOptions};
+
+        let k = Kernel::default();
+        let mut cylinder = Cone::new_cylinder_bounded(
+            Vec3::new(0.0, 0.0, 200.0),
+            Vec3::Y,
+            Vec3::Z,
+            30.0,
+            0.0,
+            360.0,
+            300.0,
+            false,
+            false,
+            true,
+        );
+        cylinder.make_nurb(&k).unwrap();
+        let cylinder = Surface::from(cylinder);
+        let mut torus = Torus::new(
+            &k,
+            Vec3::ZERO,
+            Vec3::Z,
+            Vec3::X,
+            Extent2d::from_bounds(0.0, 90.0, 360.0, 450.0),
+            200.0,
+            30.0,
+            TorusOptions::default(),
+        )
+        .unwrap();
+        torus.make_nurb(&k).unwrap();
+        let torus = Surface::from(torus);
+
+        // At (0, 30, 200) both curvatures agree. The cylinder's straight ruling
+        // y = 30, z = 200 meets the torus only at x = 0.
+        for (a, b) in [(&cylinder, &torus), (&torus, &cylinder)] {
+            let result = a.base_coincidence_check(&k, b, 1e-5, false).unwrap();
+            assert!(!result.are_coincident, "{result:?}");
+        }
+    }
+
+    #[test]
+    fn linked_tori_with_matching_second_order_contact_are_distinct() {
+        use crate::surface::torus::{Torus, TorusOptions};
+
+        let k = Kernel::default();
+        let mut torus_a = Torus::new(
+            &k,
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            Extent2d::from_bounds(0.0, 0.0, 360.0, 360.0),
+            30.0,
+            15.0,
+            TorusOptions::default(),
+        )
+        .unwrap();
+        torus_a.make_nurb(&k).unwrap();
+        let torus_a = Surface::from(torus_a);
+
+        // Second torus about Y through (30, 0, 0): at (15, 0, 0) both surfaces share the
+        // tangent plane and principal curvatures (-1/15 in XY, +1/15 in XZ) with opposite
+        // normals, yet their axes are perpendicular.
+        let mut torus_b = Torus::new(
+            &k,
+            Vec3::new(30.0, 0.0, 0.0),
+            Vec3::X,
+            -Vec3::Z,
+            Extent2d::from_bounds(0.0, 0.0, 360.0, 360.0),
+            30.0,
+            15.0,
+            TorusOptions::default(),
+        )
+        .unwrap();
+        torus_b.make_nurb(&k).unwrap();
+        let torus_b = Surface::from(torus_b);
+
+        for (a, b) in [(&torus_a, &torus_b), (&torus_b, &torus_a)] {
+            let result = a.base_coincidence_check(&k, b, 1e-5, false).unwrap();
+            assert!(!result.are_coincident, "{result:?}");
+        }
+
+        // Control: an overlapping patch on the same torus still reports coincidence.
+        let mut patch = Torus::new(
+            &k,
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            Extent2d::from_bounds(45.0, 30.0, 180.0, 210.0),
+            30.0,
+            15.0,
+            TorusOptions::default(),
+        )
+        .unwrap();
+        patch.make_nurb(&k).unwrap();
+        let patch = Surface::from(patch);
+        for (a, b) in [(&torus_a, &patch), (&patch, &torus_a)] {
+            let result = a.base_coincidence_check(&k, b, 1e-5, false).unwrap();
+            assert!(result.are_coincident, "{result:?}");
+        }
+    }
+
     /// The control of the case above: the same saddle with its parameters swapped (the
     /// corners given in the other order) is one surface with the first, and the overlap
     /// check, which compares the shapes in the first surface's directions, still finds it.
@@ -1122,20 +1225,30 @@
         }
     }
 
-    /// Two overlapping bilinear patches in the same plane, the second one shifted.
+    /// Two non-coincident bilinear patches with overlapping bounding boxes so
+    /// `base_coincidence_check(..., false)` reaches `boundary_curves` and populates
+    /// both surfaces' boundary memos (exact coincident B-spline pairs return earlier
+    /// without building boundary curves).
     fn overlapping_pair() -> (Surface, Surface) {
-        let patch = |x: f64| {
-            Surface::from(
-                BSplineSurface::create_bilinear_surface(
-                    Vec3::new(x, 0.0, 0.0),
-                    Vec3::new(x + 2.0, 0.0, 0.0),
-                    Vec3::new(x, 3.0, 0.0),
-                    Vec3::new(x + 2.0, 3.0, 0.0),
-                )
-                .unwrap(),
+        let a = Surface::from(
+            BSplineSurface::create_bilinear_surface(
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(2.0, 0.0, 0.0),
+                Vec3::new(0.0, 3.0, 0.0),
+                Vec3::new(2.0, 3.0, 0.0),
             )
-        };
-        (patch(0.0), patch(1.0))
+            .unwrap(),
+        );
+        let b = Surface::from(
+            BSplineSurface::create_bilinear_surface(
+                Vec3::new(1.0, 0.0, -0.5),
+                Vec3::new(3.0, 0.0, 0.5),
+                Vec3::new(1.0, 3.0, -0.5),
+                Vec3::new(3.0, 3.0, 0.5),
+            )
+            .unwrap(),
+        );
+        (a, b)
     }
 
     #[test]

@@ -22,7 +22,10 @@
 //! returned.
 
 use super::graph::faces_common_point;
-use super::{el, fill_hole_probe, smax, smin, Edge, Face, FillStats, Probe, Refusal, Round};
+use super::{
+    el, fill_hole_probe, smax, smin, with_attempt_stop, Edge, Face, FillStats, Probe, Refusal,
+    Round,
+};
 use crate::error::Result;
 use crate::geom::vector3d::sqrt;
 use crate::kernel::Kernel;
@@ -33,6 +36,8 @@ use crate::nurbs::b_spline_surface::{
 };
 use crate::surface::surface::Surface;
 use core::cmp::Ordering;
+use core::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// What [`certified_scale`] finds.
 #[derive(Debug, Clone, PartialEq)]
@@ -214,8 +219,8 @@ impl Model<'_> {
         Ok(out)
     }
 
-    /// `model`: the model's fill at scale k, its probe at degree 9 (`probe`), or the fill
-    /// itself (taken certified: `true`).
+    /// `model`: the model's fill at scale k, its probe at degree 9 (`probe`), or whether the
+    /// fill itself is certified at some degree (`true`; [`Probe::certify_only`]).
     fn run(
         &self,
         k: f64,
@@ -228,6 +233,7 @@ impl Model<'_> {
         let tol = 1.0e-9 * (1.0 + k * self.size);
         let mut as_fill = Probe {
             fill: true,
+            certify_only: true,
             ..Probe::default()
         };
         let is_probe = probe.is_some();
@@ -271,6 +277,30 @@ pub fn certified_scale(
     setbacks: &[f64],
     most: Option<&[f64]>,
 ) -> core::result::Result<CertifiedScale, Refusal> {
+    certified_scale_on(kernel, faces, edges, setbacks, most, round_depth())
+}
+
+/// How many steps of the search a round looks ahead: 1 (one attempt at a time) with fewer
+/// than three threads ([`solidcore_par::threads`]; the browser build without its worker pool), else the most whose attempts (`2^depth - 1`) the threads
+/// hold, at most [`MOST_ROUND_DEPTH`].
+fn round_depth() -> usize {
+    let threads = solidcore_par::threads();
+    let mut depth = 1;
+    while depth < MOST_ROUND_DEPTH && (1_usize << (depth + 1)) - 1 <= threads {
+        depth += 1;
+    }
+    depth
+}
+
+/// [`certified_scale`], its rounds looking `depth` steps ahead (the same result for any).
+fn certified_scale_on(
+    kernel: &Kernel,
+    faces: &[Face],
+    edges: &[Edge],
+    setbacks: &[f64],
+    most: Option<&[f64]>,
+    depth: usize,
+) -> core::result::Result<CertifiedScale, Refusal> {
     let mut work = FillStats::default();
     let mut size = 0.0;
     for &x in setbacks {
@@ -289,47 +319,261 @@ pub fn certified_scale(
         most,
         size,
     };
+    // The search's attempts in rounds of `depth` steps: every index the next steps could ask,
+    // whatever the verdicts, side by side, then the path the verdicts take (solidcore#3574).
+    // An attempt reads only its index, so the path's attempts are the same on any number of
+    // threads, and only theirs are counted.
+    let mut search = Search::First;
     let mut attempts = 0;
-    let mut certified = |i: i32| {
-        attempts += 1;
-        ctx.run(f64::from(i) / 1000.0, None, &mut work)
-    };
-    if certified(1000)? {
-        return Ok(CertifiedScale {
-            scale: 1.0,
-            solves: work.solves,
-            attempts,
-            qp_rows_built: work.qp_rows_built,
-            qp_peak_rows_held: work.qp_peak_rows_held,
-            qp_steps: work.qp_steps,
-            reason: None,
-        });
+    while search.index().is_some() {
+        let (path, next) = ctx.round(search, depth)?;
+        for attempt in &path {
+            attempts += 1;
+            work.add(&attempt.work);
+        }
+        search = next;
     }
-    if !certified(2000)? {
-        return Ok(CertifiedScale {
-            scale: 0.0,
-            solves: work.solves,
-            attempts,
-            qp_rows_built: work.qp_rows_built,
-            qp_peak_rows_held: work.qp_peak_rows_held,
-            qp_steps: work.qp_steps,
-            reason: Some(
+    let (scale, reason) = match search {
+        Search::Done(1000) => (1.0, None),
+        Search::Done(0) => (
+            0.0,
+            Some(
                 "SmBlendSetback: no G1 fill is certified convex at the corner's setbacks up to twice them",
             ),
-        });
-    }
-    // The smallest certifying scale on the grid whose neighbour below fails;
-    // monotonicity checked, not proved. Both ends of the final bracket were tested.
-    let hi = bisect_thousandths(1000, 2000, &mut certified)?;
+        ),
+        Search::Done(hi) => (f64::from(hi) / 1000.0, None),
+        _ => return Err(scale_search_ended()),
+    };
     Ok(CertifiedScale {
-        scale: f64::from(hi) / 1000.0,
+        scale,
         solves: work.solves,
         attempts,
         qp_rows_built: work.qp_rows_built,
         qp_peak_rows_held: work.qp_peak_rows_held,
         qp_steps: work.qp_steps,
-        reason: None,
+        reason,
     })
+}
+
+/// Where [`certified_scale`]'s search stands: the grid index it asks next, or its answer.
+/// From the setbacks themselves (1000) it returns 1 if they certify; else from twice them
+/// (2000) 0 if that fails; else it bisects as [`bisect_thousandths`] does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Search {
+    /// At the setbacks themselves.
+    First,
+    /// At twice them, the setbacks having failed.
+    Second,
+    /// Between `lo`, which fails, and `hi`, which certifies.
+    Bisect { lo: i32, hi: i32 },
+    /// The answer's index: 1000, 0 (none up to twice), or the bisection's `hi`.
+    Done(i32),
+}
+
+impl Search {
+    /// The index asked next; `None` once done.
+    fn index(self) -> Option<i32> {
+        match self {
+            Search::First => Some(1000),
+            Search::Second => Some(2000),
+            Search::Bisect { lo, hi } => Some((lo + hi) / 2),
+            Search::Done(_) => None,
+        }
+    }
+
+    /// The search after the index asked gave `certified`.
+    fn next(self, certified: bool) -> Search {
+        let (lo, hi) = match (self, certified) {
+            (Search::First, true) => return Search::Done(1000),
+            (Search::First, false) => return Search::Second,
+            (Search::Second, false) => return Search::Done(0),
+            (Search::Second, true) => (1000, 2000),
+            (Search::Bisect { lo, hi }, true) => (lo, (lo + hi) / 2),
+            (Search::Bisect { lo, hi }, false) => ((lo + hi) / 2, hi),
+            (Search::Done(i), _) => return Search::Done(i),
+        };
+        if hi - lo > 1 {
+            Search::Bisect { lo, hi }
+        } else {
+            Search::Done(hi)
+        }
+    }
+}
+
+/// One fill of the search: its verdict and its work.
+struct Attempt {
+    certified: bool,
+    work: FillStats,
+}
+
+impl FillStats {
+    /// Adds an attempt's work to the search's.
+    fn add(&mut self, other: &FillStats) {
+        self.solves = self.solves.saturating_add(other.solves);
+        self.qp_rows_built = self.qp_rows_built.saturating_add(other.qp_rows_built);
+        self.qp_peak_rows_held = self.qp_peak_rows_held.max(other.qp_peak_rows_held);
+        self.qp_steps = self.qp_steps.saturating_add(other.qp_steps);
+    }
+}
+
+/// The most steps a round of the search looks ahead: 15 attempts side by side.
+const MOST_ROUND_DEPTH: usize = 4;
+
+impl Model<'_> {
+    /// The fill at index `i` of the grid.
+    fn attempt(&self, i: i32) -> core::result::Result<Attempt, Refusal> {
+        let mut work = FillStats::default();
+        let certified = self.run(f64::from(i) / 1000.0, None, &mut work)?;
+        Ok(Attempt { certified, work })
+    }
+
+    /// A round of the search from `search`: up to `depth` steps of it, and where it stands
+    /// after them. With `depth` above 1 (never on wasm), every index the steps could ask is
+    /// tried side by side first, each on its own thread with its own kernel
+    /// ([`Kernel::metadata_view`]) but the first, and the verdicts pick the path; the rest are
+    /// dropped. Each attempt reads only its index, so the path is the same as one step at a
+    /// time.
+    fn round(
+        &self,
+        search: Search,
+        depth: usize,
+    ) -> core::result::Result<(Vec<Attempt>, Search), Refusal> {
+        // the steps' tree, breadth first: node k's verdicts lead to 2k + 1 (fails) and
+        // 2k + 2 (certifies)
+        let nodes = (1_usize << depth.max(1)) - 1;
+        let mut tree: Vec<Search> = Vec::new();
+        tree.push(search);
+        while tree.len() < nodes {
+            let parent = *tree
+                .get((tree.len() - 1) / 2)
+                .ok_or_else(scale_search_ended)?;
+            tree.push(parent.next(tree.len() % 2 == 0));
+        }
+        let mut done: Vec<Option<core::result::Result<Attempt, Refusal>>> =
+            (0..nodes).map(|_| None).collect();
+        if nodes > 1 {
+            self.try_beside(&tree, &mut done);
+        }
+        // the path, its attempts made here where no worker made them
+        let mut path = Vec::new();
+        let mut k = 0;
+        let mut at = search;
+        while let (Some(i), Some(slot)) = (at.index(), done.get_mut(k)) {
+            let attempt = match slot.take() {
+                Some(made) => made?,
+                None => self.attempt(i)?,
+            };
+            at = at.next(attempt.certified);
+            k = 2 * k + 1 + usize::from(attempt.certified);
+            path.push(attempt);
+        }
+        Ok((path, at))
+    }
+
+    /// The attempts of `tree` (but its first, made on the path) on worker threads, into
+    /// `done`; a worker that did not start or finish leaves its slot empty.
+    fn try_beside(
+        &self,
+        tree: &[Search],
+        done: &mut [Option<core::result::Result<Attempt, Refusal>>],
+    ) {
+        let (faces, edges, setbacks, most, size) =
+            (self.faces, self.edges, self.setbacks, self.most, self.size);
+        let rest = tree.get(1..).unwrap_or(&[]);
+        let slots: Vec<Mutex<Option<core::result::Result<Attempt, Refusal>>>> =
+            rest.iter().map(|_| Mutex::new(None)).collect();
+        let kernels: Vec<Mutex<Option<Kernel>>> = rest
+            .iter()
+            .map(|_| Mutex::new(Some(self.kernel.worker_view())))
+            .collect();
+        // Each node's verdict as it comes in, and its stop flag: a node whose ancestors'
+        // verdicts turn the path away from it is told to stop (`with_attempt_stop`). Its
+        // answer, if any, is never read: the path reads only the nodes the verdicts lead to,
+        // and those are never stopped.
+        let verdicts: Vec<Mutex<Option<bool>>> = tree.iter().map(|_| Mutex::new(None)).collect();
+        let stops: Vec<Arc<AtomicBool>> = tree
+            .iter()
+            .map(|_| Arc::new(AtomicBool::new(false)))
+            .collect();
+        let off_path = |node: usize| -> bool {
+            let mut c = node;
+            while c > 0 {
+                let p = (c - 1) / 2;
+                let certifies_child = c == 2 * p + 2;
+                let verdict = verdicts
+                    .get(p)
+                    .and_then(|v| *v.lock().unwrap_or_else(PoisonError::into_inner));
+                if verdict.is_some_and(|v| v != certifies_child) {
+                    return true;
+                }
+                c = p;
+            }
+            false
+        };
+        let settle = |node: usize, answer: &core::result::Result<Attempt, Refusal>| {
+            let Ok(attempt) = answer else { return };
+            if let Some(v) = verdicts.get(node) {
+                *v.lock().unwrap_or_else(PoisonError::into_inner) = Some(attempt.certified);
+            }
+            for (j, stop) in stops.iter().enumerate().skip(1) {
+                if off_path(j) {
+                    stop.store(true, AtomicOrdering::Relaxed);
+                }
+            }
+        };
+        // (each attempt but the first a copy of solidcore_par: a thread of its own where there
+        // are threads, the browser's worker pool included)
+        let one = |copy: usize| {
+            let Some(i) = rest.get(copy).copied().and_then(Search::index) else {
+                return;
+            };
+            let Some(stop) = stops.get(copy + 1) else {
+                return;
+            };
+            if stop.load(AtomicOrdering::Relaxed) {
+                return;
+            }
+            let Some(kernel) = kernels
+                .get(copy)
+                .and_then(|k| k.lock().unwrap_or_else(PoisonError::into_inner).take())
+            else {
+                return;
+            };
+            let model = Model {
+                kernel: &kernel,
+                faces,
+                edges,
+                setbacks,
+                most,
+                size,
+            };
+            let answer = with_attempt_stop(Arc::clone(stop), || model.attempt(i));
+            settle(copy + 1, &answer);
+            if let Some(slot) = slots.get(copy) {
+                *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(answer);
+            }
+        };
+        // the first on this thread meanwhile
+        let (first, _) = solidcore_par::run_beside("solidcore-setback", rest.len(), &one, || {
+            tree.first().and_then(|s| s.index()).map(|i| {
+                let answer = self.attempt(i);
+                settle(0, &answer);
+                answer
+            })
+        });
+        if let (Some(first), Some(slot)) = (first, done.first_mut()) {
+            *slot = Some(first);
+        }
+        // every copy finished here (a panic in one stays its own: its slot left empty)
+        for (slot, made) in done.iter_mut().skip(1).zip(slots) {
+            *slot = made.into_inner().unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+/// The search left in a state it cannot be in.
+fn scale_search_ended() -> Refusal {
+    Refusal::invalid("SmBlendSetback: the scale search did not end")
 }
 
 /// The bisection of [`certified_scale`]'s search on the grid of thousandths, shared by the
@@ -357,4 +601,4 @@ pub fn bisect_thousandths<E>(
 #[cfg(test)]
 #[path = "scale_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): S1, T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): S1, patch 0033, T1.

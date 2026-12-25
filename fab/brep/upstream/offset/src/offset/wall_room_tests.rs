@@ -42,6 +42,173 @@
         }
     }
 
+    /// Climbs worked out side by side on copies of the body are the climbs made one after
+    /// another on the body itself, bit for bit, and in the samples' order.
+    #[test]
+    fn climbs_side_by_side_are_the_climbs_one_after_another() {
+        let mut k = Kernel::default();
+        let block = create_box(&mut k, Point3::ZERO, 20.0, 16.0, 12.0).unwrap();
+        let pin = crate::primitive::api_primitives::create_cylinder(
+            &mut k,
+            Point3::new(5.0, 5.0, -5.0),
+            2.0,
+            30.0,
+        )
+        .unwrap();
+        let mut b = crate::boolean::api_brep::boolean_difference(&mut k, block, pin).unwrap();
+        let mut all = FaceSet::new();
+        for f in brep_p1::faces(&b, None).unwrap() {
+            assert!(all.add(&mut k, &b, f).unwrap());
+        }
+        let samples: Vec<_> = (0..50)
+            .map(|i| {
+                let t = f64::from(i);
+                (
+                    Point3::new(1.0 + 0.37 * t, 15.0 - 0.21 * t, 0.0),
+                    Vec3::Z,
+                    0,
+                )
+            })
+            .collect();
+        let query = BrepQuery::of_brep(&b);
+        let identity = query.effective_identity();
+        let live = LiveBrepObjects::new(&mut b, &identity, None).unwrap();
+        all.ask_each(&k, &live).unwrap();
+        let climbs = Climbs {
+            all: &all,
+            walls: &all,
+            all_offset: true,
+            planar: false,
+            initial_seed: 1e-3,
+            min_seed: 1e-3,
+            found: 5.5,
+            tol: 1e-6,
+        };
+        let one: Vec<_> = samples
+            .iter()
+            .map(|&(s, n, _)| format!("{:?}", climbs.first(&k, &live, s, n).unwrap()))
+            .collect();
+        assert!(one.iter().any(|c| c != "None"));
+        let beside = live
+            .with_brep(|b| Ok(climbs.beside(&k, b, &samples)))
+            .unwrap();
+        // (another test's call may hold the workers: then there is nothing to compare)
+        if let Some(beside) = beside {
+            let beside: Vec<_> = beside
+                .into_iter()
+                .map(|c| format!("{:?}", c.take(&k).unwrap()))
+                .collect();
+            assert_eq!(beside, one);
+        }
+    }
+
+    /// The nearest face solved nearest box first is the one a solve of every face in the set's
+    /// order gives, bit for bit, inside and outside a block with a hole, at its centre too,
+    /// where several faces are as near as each other.
+    #[test]
+    fn the_nearest_face_is_the_one_every_face_solved_in_order_gives() {
+        let mut k = Kernel::default();
+        let block = create_box(&mut k, Point3::ZERO, 20.0, 20.0, 20.0).unwrap();
+        let pin = crate::primitive::api_primitives::create_cylinder(
+            &mut k,
+            Point3::new(5.0, 5.0, -5.0),
+            2.0,
+            30.0,
+        )
+        .unwrap();
+        let mut b = crate::boolean::api_brep::boolean_difference(&mut k, block, pin).unwrap();
+        let mut set = FaceSet::new();
+        for f in brep_p1::faces(&b, None).unwrap() {
+            assert!(set.add(&mut k, &b, f).unwrap());
+        }
+        assert!(set.faces.len() >= 7);
+        let query = BrepQuery::of_brep(&b);
+        let identity = query.effective_identity();
+        let live = LiveBrepObjects::new(&mut b, &identity, None).unwrap();
+        let grid = [-3.0, 1.0, 5.0, 10.0, 14.5, 20.0, 26.0];
+        for x in grid {
+            for y in grid {
+                for z in [2.0, 10.0, 19.0, 23.0] {
+                    let p = Point3::new(x, y, z);
+                    let (mut best, mut at) = (f64::INFINITY, None);
+                    for (&f, shape) in set.faces.iter().zip(&set.shapes) {
+                        let c = face_closest_point_in_shape(&k, shape, &live, (ONE, f), p).unwrap();
+                        if c.distance < best {
+                            (best, at) = (c.distance, Some(c.point));
+                        }
+                    }
+                    assert_eq!(set.nearest(&k, &live, p).unwrap(), (best, at), "{p:?}");
+                }
+            }
+        }
+    }
+
+    /// A face quadratic in U and linear in V with a knot at 0.5 there, its 3 x 3 net flat at
+    /// `z = 0` but for the middle point at `z = 2`, reaches `z = 1` at (0.5, 0.5) (the quadratic
+    /// weights 1/4, 1/2, 1/4 of 0, 2, 0) while its edges stay at `z = 0`. Beside a flat face at
+    /// `z = 1.25` it is the nearest to a point 0.05 above that top: its edges' box is 1 away and
+    /// the flat face 0.2, so a search stopped by that box took the flat face.
+    #[test]
+    fn a_face_that_bulges_between_its_edges_is_still_the_nearest() {
+        use crate::geom::tol::USE_DEFAULT;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        use crate::topology::brep::p2::ArenaNotifyState;
+        use crate::topology::brep::p3::new_brep;
+        use crate::topology::brep::p8::{create_face_from_surface, FaceBuildEnv};
+        use crate::topology::brep_cache::{arena_identity, CacheObject};
+        use crate::topology::topology_traverser::Marks;
+
+        let mut k = Kernel::default();
+        let mut b = new_brep(&mut k, USE_DEFAULT, USE_DEFAULT).unwrap();
+        let mut set = FaceSet::new();
+        for (height, middle) in [(1.25, 1.25), (0.0, 2.0)] {
+            let rows: Vec<Vec<CPoint>> = (0..3u32)
+                .map(|i| {
+                    (0..3u32)
+                        .map(|j| {
+                            let z = if i == 1 && j == 1 { middle } else { height };
+                            CPoint::new(f64::from(i) / 2.0, f64::from(j) / 2.0, z, 1.0)
+                        })
+                        .collect()
+                })
+                .collect();
+            let net = NlSurface::new(
+                rows,
+                2,
+                1,
+                vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                vec![0.0, 0.0, 0.5, 1.0, 1.0],
+            )
+            .unwrap();
+            let surface = Surface::from(BSplineSurface::from_nurb(net, false));
+            let mut state = ArenaNotifyState::new(&b);
+            let mut env = state.env(None);
+            let mut marks = Marks::default();
+            let keys = |f| arena_identity(CacheObject::Face(f));
+            let mut face_env = FaceBuildEnv {
+                env: &mut env,
+                marks: &mut marks,
+                this_face: &keys,
+            };
+            let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+            let f = create_face_from_surface(&mut k, &mut b, Some(surface), &domain, &mut face_env)
+                .unwrap();
+            assert!(set.add(&mut k, &b, f).unwrap());
+        }
+        let loose = face_bounding_box(&k, &b, set.faces[1], false).unwrap();
+        assert!(loose.max().z < 0.5, "its edges' box: {loose:?}");
+        let query = BrepQuery::of_brep(&b);
+        let identity = query.effective_identity();
+        let live = LiveBrepObjects::new(&mut b, &identity, None).unwrap();
+        let above = Point3::new(0.5, 0.5, 1.05);
+        let (distance, _) = set.nearest(&k, &live, above).unwrap();
+        // (0.05 straight down; the crease of the top slopes, so the nearest point can be nearer)
+        assert!(distance <= 0.05 + 1e-9, "{distance}");
+        assert!(!set.clear_of(&k, &live, above, 0.1, 0).unwrap());
+    }
+
     /// The 20 mm block's top face (`z = 20`).
     fn top(k: &Kernel, b: &Brep) -> FaceId {
         brep_p1::faces(b, None)
@@ -52,6 +219,18 @@
                 (bx.min().z - 20.0).abs() < 1e-9 && (bx.max().z - 20.0).abs() < 1e-9
             })
             .unwrap()
+    }
+
+    #[test]
+    fn a_tolerance_that_overflows_the_first_climbing_step_is_refused() {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 20.0, 20.0, 20.0).unwrap();
+        let picked = top(&k, &b);
+        b.set_tolerance(1e306);
+        assert!(matches!(
+            face_offset_room_of_proved(&mut k, &mut b, &[picked], 0.02),
+            Err(SolidError::InvalidInput { .. })
+        ));
     }
 
     fn room(r: WallRoom) -> (Point3, f64) {
@@ -325,7 +504,7 @@
         let base = b.face(f).unwrap().surface.clone().unwrap();
         let off =
             crate::surface::offset_surface::OffsetSurface::new(&k, 0.0, base, true, 0).unwrap();
-        b.face_mut(f).unwrap().surface = Some(crate::surface::surface::Surface::from(off));
+        b.face_mut(f).unwrap().surface = Some(Surface::from(off));
         assert_eq!(
             shell_wall_room(&mut k, &mut b, &[], 5.0).unwrap(),
             WallRoom::Unmeasurable { face: f }
@@ -355,7 +534,17 @@
         // a step of 15 from a ball 1 from the bottom
         let far = Point3::new(10.0, 10.0, 16.0);
         assert_eq!(
-            certified(&k, &b, &all, &all, s, &[c0, far], asked(2.0, 2.1)).unwrap(),
+            certified(
+                &k,
+                &b,
+                &mut Patches::default(),
+                &all,
+                &all,
+                s,
+                &[c0, far],
+                asked(2.0, 2.1)
+            )
+            .unwrap(),
             None
         );
         // in the middle, 10 from every face, but asked for a wall of 10
@@ -363,20 +552,38 @@
         // a ball 7 from the bottom, the step of 3 to the middle inside it
         let up = Point3::new(10.0, 10.0, 7.0);
         assert_eq!(
-            certified(&k, &b, &all, &all, s, &[up, mid], asked(10.0, 10.01)).unwrap(),
+            certified(
+                &k,
+                &b,
+                &mut Patches::default(),
+                &all,
+                &all,
+                s,
+                &[up, mid],
+                asked(10.0, 10.01)
+            )
+            .unwrap(),
             None
         );
         // and a good one
-        assert!(
-            certified(&k, &b, &all, &all, s, &[up, mid], asked(9.0, 9.01))
-                .unwrap()
-                .is_some()
-        );
+        assert!(certified(
+            &k,
+            &b,
+            &mut Patches::default(),
+            &all,
+            &all,
+            s,
+            &[up, mid],
+            asked(9.0, 9.01)
+        )
+        .unwrap()
+        .is_some());
         let tol = b.tolerance();
         let shell = |wall| {
             certified(
                 &k,
                 &b,
+                &mut Patches::default(),
                 &all,
                 &all,
                 s,
@@ -400,9 +607,9 @@
         let b = create_sphere(&mut k, Point3::ZERO, 10.0).unwrap();
         let f = brep_p1::faces(&b, None).unwrap()[0];
         let p = Point3::new(0.0, 0.0, 5.0);
-        let exact = face_least(&k, &b, f, p, 4.0).unwrap();
+        let exact = face_least(&k, &b, &mut Patches::default(), f, p, 4.0).unwrap();
         assert!(exact <= 5.0 && exact > 5.0 - 1e-13, "{exact}");
-        let short = face_least(&k, &b, f, p, 6.0).unwrap();
+        let short = face_least(&k, &b, &mut Patches::default(), f, p, 6.0).unwrap();
         assert!(short >= exact && short <= 5.0, "{short} {exact}");
     }
 
@@ -433,9 +640,17 @@
         let all = brep_p1::faces(&b, None).unwrap();
         let s = Point3::new(10.0, 10.0, 0.0);
         let c0 = Point3::new(10.0, 10.0, 8.0);
-        let Some(WallRoom::Room { gap, .. }) =
-            certified(&k, &b, &all, &all, s, &[c0], asked(7.0, 7.5)).unwrap()
-        else {
+        let Some(WallRoom::Room { gap, .. }) = certified(
+            &k,
+            &b,
+            &mut Patches::default(),
+            &all,
+            &all,
+            s,
+            &[c0],
+            asked(7.0, 7.5),
+        )
+        .unwrap() else {
             panic!("the witness certifies");
         };
         // (above 0 though the plane is exact: the bound carries its form's rounding)

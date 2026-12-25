@@ -2784,6 +2784,20 @@ mod tests {
         ]
     }
 
+    /// Replaces the unchecked Fast body of `key` by one with a vertex moved off its edges.
+    fn spoil(w: &mut Worker, key: Key) -> Result<(), BrepError> {
+        let kept = w.bodies.get_mut(&(key, Modelling::Fast)).expect("the body to spoil is kept");
+        let mut bad = ops::copy_body(&mut ops::new_kernel(Modelling::Exact), &kept.body, 1)?;
+        let v = bad.vertex_list()[0];
+        // Far enough that the check cannot take the gap into the vertex tolerance.
+        bad.vertex_mut(v)?.point.x += 0.5;
+        kept.body = Rc::new(bad);
+        kept.trust = Trust::Unchecked;
+        let invalid = ops::check_valid(&mut ops::new_kernel(Modelling::Exact), &kept.body, "spoiled body");
+        assert!(matches!(invalid, Err(BrepError::Kernel(_))), "the moved vertex must fail the full check: {invalid:?}");
+        Ok(())
+    }
+
     #[test]
     fn fast_or_exact_retries_exact_once() {
         on_kernel_stack(|| {
@@ -2841,10 +2855,11 @@ mod tests {
         });
     }
 
-    fn filleted_box_steps() -> [BrepStep; 2] {
+    /// Its rim takes a Fast shortcut, so its Fast body starts unchecked.
+    fn filleted_disc_steps() -> [BrepStep; 2] {
         let top = EdgeSel { any: vec![EdgeFilter { top: true, ..EdgeFilter::default() }], ..EdgeSel::default() };
         [
-            BrepStep { key: [1; 32], op: BrepOp::Box { size: [40.0, 20.0, 30.0] }, inputs: vec![] },
+            BrepStep { key: [1; 32], op: BrepOp::Cylinder { radius: 10.0, top_radius: 10.0, height: 30.0 }, inputs: vec![] },
             BrepStep { key: [2; 32], op: BrepOp::Fillet { radius: 2.0, edges: top, mode: makepad_csg_graph::FilletMode::Round, tension: None }, inputs: vec![[1; 32]] },
         ]
     }
@@ -2886,11 +2901,10 @@ mod tests {
             w.full_check((cut, Exact), "proved micro torus")?;
             let proved = w.clean.len();
             assert!(proved > 0, "the valid cut must warm the memo");
-            w.fast.trim_floor = 0;
             w.build_steps(&steps, &Want::Body, &cancel, Fast)?;
-            let result = w.full_check((cut, Fast), "zero-floor micro torus");
-            assert!(matches!(result, Err(BrepError::Kernel(ref why)) if why.contains("Bad CurveKink")),
-                "the zero-floor cut must fail the full check with its kink: {result:?}");
+            spoil(&mut w, cut)?;
+            let result = w.full_check((cut, Fast), "spoiled micro torus");
+            assert!(matches!(result, Err(BrepError::Kernel(_))), "the spoiled cut must fail the warm check: {result:?}");
             assert_eq!(w.clean.len(), proved, "the failed check keeps only the earlier proofs");
             Ok(())
         });
@@ -2900,16 +2914,16 @@ mod tests {
     fn a_later_body_reuses_what_an_earlier_one_proved() {
         on_kernel_stack(|| {
             let mut w = Worker::new(Arc::default());
-            let mut steps = filleted_box_steps().to_vec();
+            let mut steps = filleted_disc_steps().to_vec();
             let round = steps[1].key;
             let cancel = CancelToken::new();
             w.build_steps(&steps, &Want::Body, &cancel, Modelling::Fast)?;
-            w.full_check((round, Modelling::Fast), "filleted box")?;
+            w.full_check((round, Modelling::Fast), "filleted disc")?;
             let [bore, cut] = through_bore_steps(round);
             let key = (cut.key, Modelling::Fast);
             steps.extend([bore, cut]);
             w.build_steps(&steps, &Want::Body, &cancel, key.1)?;
-            w.full_check(key, "bored filleted box")?;
+            w.full_check(key, "bored filleted disc")?;
             let clean = w.clean.last_clean();
             assert!(clean[0] > 0, "the bore preserves previously proved face neighbourhoods: {clean:?}");
             Ok(())
@@ -2922,11 +2936,11 @@ mod tests {
             use Modelling::{Exact, Fast};
             let mut w = Worker::new(Arc::default());
             let cancel = CancelToken::new();
-            let steps = filleted_box_steps();
+            let steps = filleted_disc_steps();
             let round = steps[1].key;
             let checks = w.hand_out_checks;
             let Answer::Bounds(min, max) = w.run(&steps, &Want::Bounds, &cancel, Fast)? else { unreachable!() };
-            assert_eq!(w.hand_out_checks, checks, "reading the filleted box's bounds must leave hand_out_checks unchanged");
+            assert_eq!(w.hand_out_checks, checks, "reading the filleted disc's bounds must leave hand_out_checks unchanged");
             assert!(w.bodies[&(round, Fast)].trust == Trust::Unchecked, "the fillet stays unchecked after the bounds read");
             let Answer::Measure(reference) = w.run(&steps, &Want::Measure, &cancel, Exact)? else { unreachable!() };
             for axis in 0..3 {
@@ -2937,8 +2951,9 @@ mod tests {
             assert_eq!(w.hand_out_checks, checks + 1, "displaying the fillet checks it once");
             assert!(w.bodies[&(round, Fast)].trust == Trust::Checked, "the fillet passed its display check");
 
-            w.fast.trim_floor = 0;
             let cut = micro_torus_steps();
+            w.build_steps(&cut, &Want::Body, &cancel, Fast)?;
+            spoil(&mut w, cut.last().unwrap().key)?;
             let fallbacks = w.shared.fallbacks.load(Ordering::Relaxed);
             w.run(&cut, &Want::Bounds, &cancel, Fast)?;
             assert_eq!(w.shared.fallbacks.load(Ordering::Relaxed), fallbacks, "the invalid cut can be boxed without a rebuild");
@@ -2952,7 +2967,7 @@ mod tests {
     fn a_body_that_fails_with_proofs_on_is_handed_out_once_with_a_note() {
         on_kernel_stack(|| {
             use Modelling::{Exact, Fast};
-            let steps = filleted_box_steps();
+            let steps = filleted_disc_steps();
             let (block, round) = (steps[0].key, steps[1].key);
             let cancel = CancelToken::new();
             let mesh = Want::Mesh(0.05);
@@ -3011,25 +3026,24 @@ mod tests {
         on_kernel_stack(|| {
             use Modelling::{Exact, Fast};
             let mut w = Worker::new(Arc::default());
-            w.fast.trim_floor = 0;
             let cancel = CancelToken::new();
             let mut steps = micro_torus_steps();
             let cut = steps.last().unwrap().key;
             let moved = [145; 32];
             let translation = BrepOp::Place { at: [MICRO_TUBE, 0.0, 0.0], rotate: [0.0; 3], scale: [1.0; 3] };
             steps.push(BrepStep { key: moved, op: translation.clone(), inputs: vec![cut] });
+            w.build_steps(&steps[..steps.len() - 1], &Want::Body, &cancel, Fast)?;
+            spoil(&mut w, cut)?;
             w.build_steps(&steps, &Want::Body, &cancel, Fast)?;
             let mut proof = ops::new_kernel(Exact);
-            let invalid = ops::check_valid(&mut proof, &w.bodies[&(cut, Fast)].body, "unchecked cut");
-            assert!(matches!(invalid, Err(BrepError::Kernel(ref why)) if why.contains("CurveKink")), "the intermediate cut still has its kink: {invalid:?}");
-            // A second branch holds the very same kinked cut through an identity placement.
+            // A second branch holds the very same spoiled cut through an identity placement.
             // It stays unchecked when the first branch is handed out.
             let identity = BrepOp::Place { at: [0.0; 3], rotate: [0.0; 3], scale: [1.0; 3] };
             let alias = [146; 32];
             let mut branch = steps[..steps.len() - 1].to_vec();
             branch.push(BrepStep { key: alias, op: identity.clone(), inputs: vec![cut] });
             w.build_steps(&branch, &Want::Body, &cancel, Fast)?;
-            assert!(Rc::ptr_eq(&w.bodies[&(alias, Fast)].body, &w.bodies[&(cut, Fast)].body), "the branch holds the kinked cut");
+            assert!(Rc::ptr_eq(&w.bodies[&(alias, Fast)].body, &w.bodies[&(cut, Fast)].body), "the branch holds the spoiled cut");
             assert_eq!((w.hand_out_checks, w.shared.fallbacks.load(Ordering::Relaxed)), (0, 0), "building steps did not check the cut");
             let Answer::Body(body) = w.run(&steps, &Want::Body, &cancel, Fast)? else { unreachable!() };
             ops::check_valid(&mut proof, &body, "rebuilt answer")?;
@@ -3060,13 +3074,12 @@ mod tests {
             assert!(Rc::ptr_eq(&w.bodies[&(alias, Fast)].body, &w.bodies[&(alias, Exact)].body), "the prefix retry replaced its input");
             w.audit();
 
-            // Make a fresh cut at the normal floor, reusing the already-built tool and torus.
-            w.fast = Shortcuts::FAST;
+            // Make a fresh cut, reusing the already-built tool and torus.
             steps.pop();
             let checked_cut = [148; 32];
             steps.last_mut().unwrap().key = checked_cut;
             w.run(&steps, &Want::Body, &cancel, Fast)?;
-            assert!(w.bodies[&(checked_cut, Fast)].trust == Trust::Checked, "the default-floor cut passed Level 2");
+            assert!(w.bodies[&(checked_cut, Fast)].trust == Trust::Checked, "the fresh cut passed Level 2");
             let placed = [149; 32];
             steps.push(BrepStep { key: placed, op: identity, inputs: vec![checked_cut] });
             w.build_steps(&steps, &Want::Body, &cancel, Fast)?;
@@ -3440,7 +3453,7 @@ mod tests {
     fn an_exact_retry_above_an_evicted_ancestor_aliases_what_it_holds() {
         on_kernel_stack(|| {
             use Modelling::{Exact, Fast};
-            let mut steps = filleted_box_steps().to_vec();
+            let mut steps = filleted_disc_steps().to_vec();
             let (a, b, c) = (steps[0].key, steps[1].key, [3; 32]);
             steps.push(BrepStep { key: c, op: BrepOp::Place { at: [1.0, 0.0, 0.0], rotate: [0.0; 3], scale: [1.0; 3] }, inputs: vec![b] });
             let cancel = CancelToken::new();
@@ -3549,7 +3562,7 @@ mod tests {
     #[test]
     fn draft_mesh_skips_hand_out_and_subsequent_mesh_validates_and_evicts_stale_draft() {
         on_kernel_stack(|| {
-            let steps = filleted_box_steps();
+            let steps = filleted_disc_steps();
             let key = steps[1].key;
             let chord = 0.2;
             let cancel = CancelToken::new();
@@ -3660,7 +3673,7 @@ mod tests {
             let cancel = CancelToken::new();
             let boxed = BrepStep { key: [1; 32], op: BrepOp::Box { size: [40.0, 30.0, 20.0] }, inputs: vec![] };
             let shelled = BrepStep { key: [3; 32], op: BrepOp::Shell { thickness: 2.0, open: Open::Top }, inputs: vec![[1; 32]] };
-            let parts: [(&str, Vec<BrepStep>); 3] = [("box", vec![boxed.clone()]), ("filleted box", filleted_box_steps().to_vec()), ("shelled box", vec![boxed, shelled])];
+            let parts: [(&str, Vec<BrepStep>); 3] = [("box", vec![boxed.clone()]), ("filleted disc", filleted_disc_steps().to_vec()), ("shelled box", vec![boxed, shelled])];
             for (part, steps) in parts {
                 let mut w = Worker::new(Arc::default());
                 let body = evaluated(&mut w, &steps, Modelling::Exact)?;

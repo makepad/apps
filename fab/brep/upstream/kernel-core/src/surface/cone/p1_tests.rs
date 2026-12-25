@@ -20,6 +20,48 @@
         a.distance(b) < 1e-12
     }
 
+    /// Cylinders of radius 3 about the z axis, their form 10 or 1000 high, against written ones
+    /// off by hand-picked amounts either side of 1e-12: an axis tilted by 5e-14 is 5e-13 away at
+    /// a height of 10 and 5e-11 at 1000. The same amounts count 100 m from the origin, where a
+    /// coordinate's last digit is 1.5e-11.
+    #[test]
+    fn a_cylinder_is_the_written_one_to_the_kernels_zero_over_its_form() {
+        let along = |origin: Vec3, z: Vec3| Axis2Placement::new(origin, Vec3::X, z.cross(Vec3::X));
+        let tilted_at = |origin: Vec3, by: f64| {
+            let x = Vec3::new(1.0, 0.0, -by);
+            Axis2Placement::new(origin, x, Vec3::Y)
+        };
+        let tilted = |by: f64| tilted_at(Vec3::ZERO, by);
+        let up = along(Vec3::ZERO, Vec3::Z);
+        let raised = along(Vec3::new(0.0, 0.0, 7.0), Vec3::Z);
+        let moved = along(Vec3::new(2e-12, 0.0, 0.0), Vec3::Z);
+        let far = Vec3::new(100_000.0, -200_000.0, 50_000.0);
+        let up_far = along(far, Vec3::Z);
+        for (height, own, written, radius, same) in [
+            (10.0, up, up, 3.0, true),
+            (10.0, up, along(Vec3::ZERO, -Vec3::Z), 3.0, true),
+            (10.0, up, raised, 3.0, true),
+            (10.0, up, up, 3.0 + 5e-13, true),
+            (10.0, up, up, 3.0 + 2e-12, false),
+            (10.0, up, moved, 3.0, false),
+            (10.0, up, tilted(5e-14), 3.0, true),
+            (1000.0, up, tilted(5e-14), 3.0, false),
+            (10.0, up_far, up_far, 3.0, true),
+            (10.0, up_far, tilted_at(far, 5e-14), 3.0, true),
+            (10.0, up_far, tilted_at(far, 2e-13), 3.0, false),
+        ] {
+            let made = Cone::create_canonical_bounded_cylinder(&k(), &own, 3.0, 0.0, 360.0, height)
+                .unwrap();
+            let form = made.rev().base();
+            let got = made.is_cylinder_over(&written, radius, form);
+            assert_eq!(
+                got, same,
+                "height {height}, radius {radius}, {own:?}, {written:?}"
+            );
+        }
+        assert!(!cone123().is_cylinder_over(&up, 1.0, cone123().rev().base()));
+    }
+
     #[test]
     fn canonical_cone_shape() {
         let c = cone123();
@@ -227,6 +269,30 @@
     }
 
     #[test]
+    fn a_written_cylinder_uses_one_scale_for_both_radial_axes() {
+        let center = Vec3::new(0.0, 0.0, 40.0);
+        let x = Vec3::new(0.8178681931579773, 0.5754056122601737, 0.0);
+        let y = Vec3::new(-0.5754056122601736, 0.8178681931579772, 0.0);
+        let placement = Axis2Placement::from_stored(center, x, y);
+        let ordinary = Cone::create_canonical_cylinder(&k(), &placement, 5.0).unwrap();
+        assert_ne!(ordinary.canonical().origin.y_axis(), Vec3::Z.cross(x));
+
+        let cylinder =
+            Cone::create_canonical_cylinder_from_written_frame(&k(), &placement, 5.0).unwrap();
+        let frame = cylinder.canonical().origin;
+        assert_eq!(frame.origin(), center);
+        assert_eq!(frame.x_axis(), x);
+        assert_eq!(frame.y_axis(), Vec3::Z.cross(x));
+        assert_eq!(cylinder.canonical().radius, 5.0);
+
+        let tilted = Axis2Placement::new(center, Vec3::Y, Vec3::new(1.0, 0.0, 1.0));
+        let ordinary = Cone::create_canonical_cylinder(&k(), &tilted, 5.0).unwrap();
+        let written =
+            Cone::create_canonical_cylinder_from_written_frame(&k(), &tilted, 5.0).unwrap();
+        assert_eq!(written.canonical(), ordinary.canonical());
+    }
+
+    #[test]
     fn cylinders() {
         let e = Cone::create_canonical_cylinder(&k(), &std_placement(), 0.0).unwrap_err();
         assert_eq!(e.upstream_status(), Some(SM_ERR));
@@ -304,7 +370,7 @@
         assert_eq!(e.operation(), OP_TO_STEP);
         // the degenerate sweep iso curve left no polar converter after a successful make
         assert_eq!(e.surface_failure(), Some(&SurfaceFailure::NoPolarConverter));
-        assert_eq!(e.kind(), crate::error::ErrorKind::Failed);
+        assert_eq!(e.kind(), crate::error::ErrorKind::Unsupported);
     }
 
     #[test]
@@ -900,6 +966,206 @@
             assert_eq!(typed.is_status_answer(), before.is_status_answer());
             assert_eq!(typed.surface_failure(), Some(&failure));
         }
+    }
+
+    /// tangency-labs/solidcore#3689: `new_bounded` keeps its semi-angle in degrees, and a top
+    /// radius of 0 on a nearly flat cone came out below zero (a radius of 100 falling over
+    /// 0.1: about -7e-12, past the cone check's -1e-12). The top is not below zero now, and
+    /// within the module's end-radius tolerance of 0. Where no double angle gives the
+    /// requested top (a radius of 1e6 falling to 1e-6 over 1e-6, one step of the angle
+    /// moving the top by hundreds), the angle stays as `atan2` gives it, whether the
+    /// stepped top lands above or below the requested one.
+    #[test]
+    fn issue_3689_a_top_on_the_axis_is_not_below_zero_and_an_unreachable_top_keeps_its_angle() {
+        let o = Point3::new(0.0, 0.0, 0.0);
+        let (x, y) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        let cone = |bot: f64, top: f64, h: f64| {
+            Cone::new_bounded(o, x, y, bot, top, 0.0, 360.0, h, false, false, false)
+        };
+        for h in [0.1, 1.0] {
+            let top = cone(100.0, 0.0, h).top_radius();
+            assert!(
+                (0.0..=EFF_ZERO_SQRT * 101.0).contains(&top),
+                "height {h}: top radius {top}"
+            );
+        }
+        // The stepped top is refused on either side of the requested one: above it for
+        // 1e6 falling to 1e-6 over 1e-6, below it for 1e6 falling to 57569.84... over
+        // 2.0e-9 (one step from a top below zero lands near 20011).
+        for (bot, top, h) in [
+            (1e6, 1e-6, 1e-6),
+            (1e6, 57_569.841_370_447_29, 2.018_417_581_734_393e-9),
+        ] {
+            let atan2 = det::atan2(top - bot, h) * 180.0 / PI;
+            let kept = cone(bot, top, h).semi_angle_deg();
+            assert_eq!(kept.to_bits(), atan2.to_bits(), "{bot} to {top} over {h}");
+        }
+    }
+
+    #[test]
+    fn evaluate_upper_into_and_step_point_match_evaluate_rows_bit_for_bit() {
+        use crate::geom::geom_utility::p1::directional_derivs;
+        use crate::geom::vector2d::Vec2;
+        use crate::nurbs::knots::Side;
+        use crate::surface::surface::p1::{
+            evaluate_1st_derivatives, evaluate_2nd_derivatives, evaluate_directional_derivs,
+        };
+        use crate::surface::surface::Surface;
+
+        let k = k();
+        let bits3 = |v: Vec3| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
+        for (bot, top) in [(2.0, 2.0), (2.0, 0.0), (0.5, 3.0)] {
+            for (a0, a1) in [(0.0, 360.0), (30.0, 210.0)] {
+                for swap in [false, true] {
+                    for inside_out in [false, true] {
+                        let mut c = Cone::new_bounded(
+                            Point3::new(12.5, -7.25, 3.0),
+                            Vec3::X,
+                            Vec3::Y,
+                            bot,
+                            top,
+                            a0,
+                            a1,
+                            4.0,
+                            swap,
+                            inside_out,
+                            true,
+                        );
+                        c.make_nurb(&k).unwrap();
+                        let s = Surface::from(c.clone());
+                        let dom = c.rev.base.natural_uv_domain();
+                        let samples = [
+                            Point2::new(dom.min().x, dom.min().y),
+                            Point2::new(dom.max().x, dom.max().y),
+                            dom.evaluate(0.25, 0.5),
+                            dom.evaluate(0.73, 0.19),
+                            // Also out-of-bounds clamping and near-seam points.
+                            Point2::new(dom.min().x - 0.1, dom.max().y + 0.2),
+                            Point2::new(dom.max().x - 1.0e-13, dom.evaluate(0.5, 0.5).y),
+                        ];
+                        for uv in samples {
+                            let step_pt = c.evaluate_step_point(uv).unwrap();
+                            let step_ref = c.evaluate_step(uv, 0, 0).unwrap()[0];
+                            assert_eq!(bits3(step_pt), bits3(step_ref));
+                            for order in 0..=3 {
+                                for nzt in [false, true] {
+                                    let flags = EvaluateFlags {
+                                        u_side: Side::Left,
+                                        v_side: Side::Left,
+                                        only_upper_half: true,
+                                        non_zero_tangents: nzt,
+                                    };
+                                    let rows = c.evaluate_rows(&k, uv, order, order, flags);
+                                    let mut out = [[Vec3::ZERO; 4]; 4];
+                                    let fast =
+                                        c.evaluate_upper_into(&k, uv, order, flags, &mut out);
+                                    assert_eq!(rows.is_ok(), fast.is_ok());
+                                    if let Ok(rows) = rows {
+                                        for i in 0..=order {
+                                            for j in 0..=(order - i) {
+                                                assert_eq!(bits3(out[i][j]), bits3(rows[i][j]));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Ok((p, du, dv)) =
+                                evaluate_1st_derivatives(&k, &s, uv, Side::Left, Side::Left)
+                            {
+                                let rows = s
+                                    .evaluate(
+                                        &k,
+                                        uv,
+                                        1,
+                                        1,
+                                        EvaluateFlags {
+                                            u_side: Side::Left,
+                                            v_side: Side::Left,
+                                            only_upper_half: true,
+                                            non_zero_tangents: true,
+                                        },
+                                    )
+                                    .unwrap();
+                                assert_eq!(bits3(p), bits3(rows[0][0]));
+                                assert_eq!(bits3(du), bits3(rows[1][0]));
+                                assert_eq!(bits3(dv), bits3(rows[0][1]));
+                            }
+                            if let Ok(d2) =
+                                evaluate_2nd_derivatives(&k, &s, uv, Side::Left, Side::Left)
+                            {
+                                let rows = s
+                                    .evaluate(
+                                        &k,
+                                        uv,
+                                        2,
+                                        2,
+                                        EvaluateFlags {
+                                            u_side: Side::Left,
+                                            v_side: Side::Left,
+                                            only_upper_half: true,
+                                            non_zero_tangents: true,
+                                        },
+                                    )
+                                    .unwrap();
+                                assert_eq!(bits3(d2.point), bits3(rows[0][0]));
+                                assert_eq!(bits3(d2.du), bits3(rows[1][0]));
+                                assert_eq!(bits3(d2.dv), bits3(rows[0][1]));
+                                assert_eq!(bits3(d2.duv), bits3(rows[1][1]));
+                                assert_eq!(bits3(d2.duu), bits3(rows[2][0]));
+                                assert_eq!(bits3(d2.dvv), bits3(rows[0][2]));
+                            }
+                            let dir = Vec2::new(0.6, -0.8);
+                            for order in 0..=3 {
+                                let got = evaluate_directional_derivs(
+                                    &k,
+                                    &s,
+                                    uv,
+                                    dir,
+                                    order,
+                                    Side::Left,
+                                    Side::Left,
+                                )
+                                .unwrap();
+                                let rows = s
+                                    .evaluate(
+                                        &k,
+                                        uv,
+                                        order,
+                                        order,
+                                        EvaluateFlags {
+                                            u_side: Side::Left,
+                                            v_side: Side::Left,
+                                            only_upper_half: true,
+                                            non_zero_tangents: false,
+                                        },
+                                    )
+                                    .unwrap();
+                                let flat: Vec<Vec3> = rows.into_iter().flatten().collect();
+                                let expected =
+                                    directional_derivs(dir, order, order, &flat).unwrap();
+                                assert_eq!(got.len(), expected.len());
+                                for (a, b) in got.iter().zip(&expected) {
+                                    assert_eq!(bits3(*a), bits3(*b));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn radius_preserves_signed_zero_semi_angle() {
+        let k = Kernel::default();
+        let neg_zero =
+            Cone::new_unbounded(&k, Point3::ZERO, Vec3::X, Vec3::Y, -0.0, -0.0, false, false)
+                .unwrap();
+        assert_eq!(neg_zero.radius(1.0).to_bits(), (-0.0_f64).to_bits());
+        let pos_zero =
+            Cone::new_unbounded(&k, Point3::ZERO, Vec3::X, Vec3::Y, 0.0, 0.0, false, false)
+                .unwrap();
+        assert_eq!(pos_zero.radius(1.0).to_bits(), 0.0_f64.to_bits());
     }
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

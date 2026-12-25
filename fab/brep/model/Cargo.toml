@@ -8,6 +8,7 @@ description = "Builder operations over the exact B-rep kernel: bodies from sketc
 [dependencies]
 makepad-csg-brep-import = { path = "../upstream/import" }
 makepad-csg-brep = { path = "../upstream/kernel" }
+makepad-csg-brep-par = { path = "../upstream/par" }
 makepad-csg-brep-step = { path = "../upstream/step" }
 makepad-csg-boolean = { path = "../../../../../libs/csg/csg_boolean" }
 makepad-csg-cad = { path = "../../../../../libs/csg/csg_cad" }

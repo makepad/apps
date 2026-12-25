@@ -17,6 +17,29 @@
         .unwrap()
     }
 
+    #[test]
+    fn evaluation_content_tracks_edits_to_a_shared_or_unique_nurb() {
+        use crate::geom::content::Digest;
+
+        let evaluation_id = |s: &BSplineSurface| {
+            let mut d = Digest::new();
+            s.write_evaluation_content(&mut d).unwrap();
+            d.finish()
+        };
+        let original = bilinear();
+        let mut edited = original.copy();
+        let before = evaluation_id(&original);
+        assert_eq!(evaluation_id(&edited), before);
+        assert!(edited.nurb.is_cell(&original.nurb.cell()));
+
+        edited.nurb.as_mut().unwrap().swap_uv();
+        assert_eq!(evaluation_id(&original), before);
+        assert_ne!(evaluation_id(&edited), before);
+
+        edited.nurb.as_mut().unwrap().swap_uv();
+        assert_eq!(evaluation_id(&edited), before);
+    }
+
     /// A point 10 off the plane has no foot within the tolerance: the inversion names
     /// the tolerance it searched within, class not within tolerance, status `SM_ERR`.
     #[test]
@@ -113,6 +136,59 @@
         assert!(s.approx_eq(&BSplineSurface::new()));
     }
 
+    /// Two distinct cubic breakpoints must not be snapped into a sixfold knot.
+    /// Greville control coordinates reproduce the plane (u, v, 0) exactly by
+    /// linear precision, regardless of the widths of its parameter spans.
+    #[test]
+    fn canonical_preserves_refined_chamfer_knots() {
+        let knots = [
+            0.0,
+            0.9999999674885643,
+            0.9999999751022175,
+            0.9999999812582779,
+            0.9999999874143383,
+            0.9999999995343383,
+        ];
+        let mult = [4, 3, 3, 3, 3, 4];
+        let full: Vec<f64> = knots
+            .iter()
+            .zip(mult)
+            .flat_map(|(&u, m)| std::iter::repeat_n(u, m))
+            .collect();
+        let mut points = Vec::new();
+        for i in 0..full.len() - 4 {
+            let u = (full[i + 1] + full[i + 2] + full[i + 3]) / 3.0;
+            points.push(Point3::new(u, 0.0, 0.0));
+            points.push(Point3::new(u, 1.0, 0.0));
+        }
+        let surface = BSplineSurface::create_canonical(&CanonicalSurfaceData {
+            u_degree: 3,
+            v_degree: 1,
+            control_points: &points,
+            form: BSplineSurfaceForm::Unspecified,
+            u_multiplicities: &mult,
+            v_multiplicities: &[2, 2],
+            u_knots: &knots,
+            v_knots: &[0.0, 1.0],
+            knot_type: KnotType::PiecewiseBezierKnots,
+            weights: None,
+            uv_domain: None,
+        })
+        .unwrap();
+        let net = surface.gw_nurb().unwrap();
+        assert_eq!(net.u_knots(), full.as_slice());
+        let pieces = crate::nurbs::srf_tool::p1::decompose_to_bez(net).unwrap();
+        assert!(!pieces.is_empty());
+        let canonical = surface.canonical().unwrap();
+        assert_eq!(canonical.u_multiplicities, mult.to_vec());
+        assert_eq!(canonical.control_points, points);
+        // A copy is the same surface: the offset, mirror and inversion all work on one.
+        let copied = surface.copy().canonical().unwrap();
+        assert_eq!(copied.u_knots, canonical.u_knots);
+        assert_eq!(copied.u_multiplicities, canonical.u_multiplicities);
+        assert_eq!(copied.control_points, canonical.control_points);
+    }
+
     #[test]
     fn canonical_round_trip() {
         let pts: Vec<Point3> = (0..6)
@@ -148,6 +224,46 @@
             BSplineSurface::create_canonical(&bad),
             Err(SolidError::InvalidInput { .. })
         ));
+    }
+
+    /// NaN weights are refused, not replaced by 1.0 (#35667). The all-ones test
+    /// `(w - 1).abs() > EFF_ZERO` is false for NaN, so weights of 1.0 and NaN used to
+    /// build a non-rational surface as if every weight were 1.0. The refusal is the
+    /// NLib routine's failure with the weight check as its cause.
+    #[test]
+    fn canonical_refuses_nan_weights() {
+        let pts: Vec<Point3> = (0..4)
+            .map(|k| Point3::new(f64::from(k / 2), f64::from(k % 2), 0.0))
+            .collect();
+        let data = |weights: &'static [f64]| CanonicalSurfaceData {
+            u_degree: 1,
+            v_degree: 1,
+            control_points: &pts,
+            form: BSplineSurfaceForm::Unspecified,
+            u_multiplicities: &[2, 2],
+            v_multiplicities: &[2, 2],
+            u_knots: &[0.0, 1.0],
+            v_knots: &[0.0, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: Some(weights),
+            uv_domain: None,
+        };
+        let ones = BSplineSurface::create_canonical(&data(&[1.0; 4])).unwrap();
+        assert!(!ones.is_rational());
+        for weights in [&[1.0, f64::NAN, 1.0, 1.0][..], &[f64::NAN; 4][..]] {
+            let e = BSplineSurface::create_canonical(&data(weights)).unwrap_err();
+            assert_eq!(
+                e.nurbs_failure(),
+                Some(&NurbsFailure::BSpline(BSplineFailure::RoutineFailed)),
+                "{weights:?}: {e:?}"
+            );
+            assert_eq!(e.operation(), OP_CANON, "{e:?}");
+            assert_eq!(
+                e.cause().and_then(SolidError::nurbs_failure),
+                Some(&NurbsFailure::Weight),
+                "{weights:?}: {e:?}"
+            );
+        }
     }
 
     #[test]

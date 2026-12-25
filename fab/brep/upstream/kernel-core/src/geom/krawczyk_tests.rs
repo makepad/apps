@@ -118,4 +118,21 @@
         assert!(r[0] < 1.0e-3 * plain_r[0] * 1.01, "{r:?} {plain_r:?}");
     }
 
+    /// [`radii_in`] bounds nothing from a gap that is not positive or a NaN input: a
+    /// negative gap would give negative radii, and the maximum drops a NaN magnitude.
+    #[test]
+    fn radii_from_a_gap_not_positive_or_a_nan_are_infinite() {
+        let inf = [f64::INFINITY; 2];
+        assert_eq!(radii_in(&[1.0, 1.0], -1.0, None), inf);
+        assert_eq!(radii_in(&[1.0, 1.0], 0.0, None), inf);
+        assert_eq!(radii_in(&[1.0, 1.0], f64::NAN, None), inf);
+        assert_eq!(radii_in(&[1.0, f64::NAN], 1.0, None), inf);
+        assert_eq!(radii_in(&[1.0, 1.0], 0.5, Some(&[1.0, f64::NAN])), inf);
+        let r = radii_in(&[1.0, 1.0], 0.5, Some(&[1.0, 1.0]));
+        assert!(
+            r.iter().all(|&x| (2.0..2.0 + 1.0e-12).contains(&x)),
+            "{r:?}"
+        );
+    }
+
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

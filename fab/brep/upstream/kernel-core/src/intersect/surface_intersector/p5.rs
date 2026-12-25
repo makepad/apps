@@ -56,6 +56,9 @@
 //! - **Bounded loops.** The start point loop pops one start point per pass; no pass
 //!   adds start points (`TraceCurve` adds none), so it ends after at most as many
 //!   passes as `FindBoundaryStartPoints` made points.
+//! - **Grazing cylinder boundaries.** For a cylinder pair, trace crossings that graze
+//!   multiple domain sides first ([`prioritize_grazing_cylinder_starts`]).
+//!   Starting at the other end can leave the curve short of the grazing boundaries.
 //! - **Touching points left for a start point** (not upstream). After the interior
 //!   curves and the removal of degenerate curves that lie on other curves, a touching
 //!   point `FindBoundaryStartPoints` dropped because a start point lies on it is
@@ -119,13 +122,95 @@ use crate::surface::surface::p1::SurfaceSolveContext;
 use crate::surface::surface::p2::{surface_cache, SurfaceIntersection, TsectCurveType};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::surface::surface_cache::face_context::FaceQueries;
-use crate::surface::surface_cache::p1::{PatchBoundaryBoundingPlanes, SolveModes, SurfaceCache};
+use crate::surface::surface_cache::p1::{
+    CacheReader, PatchBoundaryBoundingPlanes, SolveModes, SurfaceCache,
+};
 
-use super::p1::{SrfIndex, SurfaceIntersector, TsectPnt};
+use super::p1::{IntersectionPointType, SrfIndex, SurfaceIntersector, TsectPnt};
 use super::p2::{BoundaryPlaneTestResult, TsectCurves};
 
 const OP_DI: &str = "intersect::surface_intersector::p5::AdvSurfaceIntersector::do_intersection";
 const OP_CACHES: &str = "intersect::surface_intersector::p5::intersection_surface_caches";
+
+/// A cylinder crossing can reach one domain side while grazing others, even
+/// when those sides belong to different surfaces. A corner that grazes two sides
+/// needs a correction in two grazing coordinates when approached from the far
+/// end. Trace the starts with multiple grazing sides first.
+fn prioritize_grazing_cylinder_starts(
+    k: &Kernel,
+    intersector: &mut SurfaceIntersector<'_>,
+) -> Result<()> {
+    let first = intersector.surface(SrfIndex::First);
+    let second = intersector.surface(SrfIndex::Second);
+    if !matches!((first.kind(), second.kind()), (SurfaceKind::Cone(a), SurfaceKind::Cone(b))
+        if a.is_cylinder() && b.is_cylinder())
+    {
+        return Ok(());
+    }
+
+    // The march pops from the end. Preserve discovery order within each group.
+    let memory = |_| SolidError::invalid_input(OP_DI, "cannot allocate the cylinder start order");
+    let mut starts = Vec::new();
+    starts
+        .try_reserve_exact(intersector.start_points.len())
+        .map_err(memory)?;
+    let mut grazing = Vec::new();
+    for &id in &intersector.start_points {
+        k.check_cancelled(OP_DI)?;
+        if grazes_multiple_sides(intersector.point(id)?) {
+            grazing.try_reserve(1).map_err(memory)?;
+            grazing.push(id);
+        } else {
+            starts.push(id);
+        }
+    }
+    if !grazing.is_empty() {
+        starts.append(&mut grazing);
+        intersector.start_points = starts;
+    }
+    Ok(())
+}
+
+fn grazes_multiple_sides(point: &TsectPnt) -> bool {
+    if point.point_type != IntersectionPointType::Crossing {
+        return false;
+    }
+    let a = point.srf_pos(SrfIndex::First);
+    let b = point.srf_pos(SrfIndex::Second);
+    // Starting a trace clears its seed's deviation. Only promote a seed
+    // whose residual is within rounding of the position comparison.
+    let rounding = gamma(16) * a.max_dimension().max(b.max_dimension());
+    if !(rounding.is_finite() && point.deviation <= rounding && a.distance(b) <= rounding) {
+        return false;
+    }
+    let Ok(tangent) = point.crv_deriv().unitize() else {
+        return false;
+    };
+    let mut grazes = 0;
+    let mut crosses = false;
+    for side in [SrfIndex::First, SrfIndex::Second] {
+        for (kind, direction) in [
+            (point.u_param_type(side), point.srf_dv(side)),
+            (point.v_param_type(side), point.srf_du(side)),
+        ] {
+            if matches!(kind, ExtentPointType::Start | ExtentPointType::End) {
+                let Ok(direction) = direction.unitize() else {
+                    return false;
+                };
+                let sine = tangent.cross(direction).length();
+                if !sine.is_finite() {
+                    return false;
+                }
+                // Compare unit directions in model space. The two normalizations,
+                // cross product and norm can round a zero sine by at most gamma(32).
+                let along = sine <= gamma(32);
+                grazes += usize::from(along);
+                crosses |= !along;
+            }
+        }
+    }
+    grazes >= 2 && crosses
+}
 
 /// The point intersection [`SurfaceIntersector::grazing_box_process`] found: a
 /// degenerate 3D curve, a degenerate UV curve on each surface (all degree 1, both
@@ -891,13 +976,23 @@ impl<'t, O: SolutionObject + Copy + PartialEq + 't> AdvSurfaceIntersector<'_, 't
         }
 
         // get StartPoints = Surf1->NaturalBoundaryCurve/Surf2 Intersections and
-        // Surf1/Surf2->NaturalBoundaryCurve Intersections (on copies of the caches:
-        // exact ones, since upstream searches its own caches)
+        // Surf1/Surf2->NaturalBoundaryCurve Intersections (what exact copies of the
+        // caches give, since upstream searches its own caches)
         if !self.base.doing_self_intersection {
-            let mut boundary_caches = core::iter::once(first)
-                .chain(rest)
-                .map(SurfaceCache::clone_for_evaluation)
-                .collect::<Result<Vec<_>>>()?;
+            // (the caches themselves where a read leaves them as they are: a dense
+            // surface's copy is hundreds of megabytes)
+            let caches = || core::iter::once(first).chain(rest);
+            let copies;
+            let readers = caches().map(CacheReader::in_place_of_a_copy);
+            let mut boundary_caches: Vec<_> =
+                if let Some(readers) = readers.collect::<Result<Option<Vec<_>>>>()? {
+                    readers
+                } else {
+                    copies = caches()
+                        .map(SurfaceCache::clone_for_evaluation)
+                        .collect::<Result<Vec<_>>>()?;
+                    copies.iter().map(CacheReader::of).collect()
+                };
             // Point testing off so GlobalPointSolve() keeps all point solutions;
             // boundary curve processing on so LocalSolve looks for drop points on
             // boundary curves (upstream sets both on its caches before the first
@@ -919,6 +1014,8 @@ impl<'t, O: SolutionObject + Copy + PartialEq + 't> AdvSurfaceIntersector<'_, 't
         // while there are boundaryCurve/Surface xsect startPoints, use them to trace
         // out intersection curves (each pass pops one; none adds any)
         // (not upstream: one bound on the trace steps of all the start points, HANG-52)
+        self.base.put_starts_on_knot_lines(k)?;
+        prioritize_grazing_cylinder_starts(k, &mut self.base)?;
         self.base.set_trace_budget(true);
         while let Some(&start) = self.base.start_points.last() {
             k.check_cancelled(OP_DI)?;
@@ -934,9 +1031,19 @@ impl<'t, O: SolutionObject + Copy + PartialEq + 't> AdvSurfaceIntersector<'_, 't
 
             // Trace an intersection curve onto m_vCurvePoints.
             let input_trace_direction = self.base.curve_trace_direction;
-            let traced_ok = ignored(self.base.trace_curve(k, start, &out.curves_3d))?;
+            self.base.boundary_start = Some(start);
+            let traced = self.base.trace_curve(k, start, &out.curves_3d);
+            self.base.boundary_start = None;
+            let traced_ok = ignored(traced)?;
             // (the bound is no status upstream ignores)
             self.base.check_trace_budget()?;
+            if traced_ok.is_none() {
+                // Not upstream: a failed trace flushes no curve, so its points are dropped
+                // here. Left in the curve, the next trace went on from its last point, and
+                // the curve it flushed began with all of them.
+                self.base.curve_points.clear();
+                self.base.lone_start_on_found_curve = None;
+            }
             if traced_ok.is_some() {
                 // StartPoint's UVTangent is tangent to the Surface domain boundary:
                 // trace the curve in both directions
@@ -963,6 +1070,7 @@ impl<'t, O: SolutionObject + Copy + PartialEq + 't> AdvSurfaceIntersector<'_, 't
 
                 // create the curves from the points in m_vCurvePoints
                 self.base.flush_curve(k, &mut out)?;
+                self.base.drop_found_knot_line_starts(k, &out.curves_3d)?;
             }
 
             // when an intersection curve was not generated from this startPoint
@@ -1099,6 +1207,23 @@ impl<'t, O: SolutionObject + Copy + PartialEq + 't> AdvSurfaceIntersector<'_, 't
                 &mut surface1_uv_curves,
                 &mut surface2_uv_curves,
                 &mut curve_types,
+                &mut deviations,
+            )?;
+        }
+
+        // not upstream (solidcore#3774): a crossing curve ending where crossing curves meet
+        // ends on one span from its last station clear of that node, not the marcher's crawl
+        if !self.base.doing_self_intersection {
+            super::node_ends::end_at_nodes(
+                k,
+                self.base.surface(SrfIndex::First),
+                self.base.surface(SrfIndex::Second),
+                self.base.this_approx_tol_3d,
+                self.base.uv_domains,
+                &mut curves_3d,
+                &mut surface1_uv_curves,
+                &mut surface2_uv_curves,
+                &curve_types,
                 &mut deviations,
             )?;
         }

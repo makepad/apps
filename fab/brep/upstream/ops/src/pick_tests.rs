@@ -190,6 +190,22 @@
         assert_eq!(stored_tolerance(&body, 1e-6).unwrap(), 1e-3);
         assert_eq!(stored_tolerance(&body, 0.02).unwrap(), 0.02);
         assert_eq!(stored_tolerance(&body, f64::INFINITY), Err(Error::Argument));
+        // The same allowance from a box alone, as a body another kernel holds gives it.
+        assert_eq!(stored_allowance([0.0; 3], [0.1; 3], 1e-6).unwrap(), 1e-3);
+        assert!(
+            (stored_allowance([0.0; 3], [3000.0, 4000.0, 0.0], 1e-6).unwrap() - 5.0).abs() < 1e-12
+        );
+        assert_eq!(
+            stored_allowance([0.0; 3], [f64::NAN, 0.0, 0.0], 1e-6),
+            Err(Error::Argument)
+        );
+        for tolerance in [f64::NAN, f64::NEG_INFINITY, f64::INFINITY, -1e-3] {
+            assert_eq!(
+                stored_allowance([0.0; 3], [3.0, 4.0, 12.0], tolerance),
+                Err(Error::Argument),
+                "{tolerance}"
+            );
+        }
     }
 
     #[test]

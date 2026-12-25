@@ -13,6 +13,15 @@
     /// recorded with (#21871).
     #[test]
     fn curve_causes_have_their_class_whatever_their_status() {
+        crate::error::tests::assert_reviewed_class(&[(
+            CurveFailure::PieceOutsideSpan {
+                a: 0.0,
+                b: 2.0,
+                span_start: 0.0,
+                span_end: 1.0,
+            },
+            ErrorKind::StageFailed,
+        )]);
         crate::error::tests::assert_kind_of_cause(&[
             (CurveFailure::Failed("x"), ErrorKind::Failed),
             (CurveFailure::InfiniteTangent { t: 0.25 }, ErrorKind::Failed),
@@ -171,6 +180,19 @@
             assert_eq!(e.to_string(), text);
             assert_eq!(e.curve_failure(), Some(&refusal));
         }
+        // solidcore-side port failure, and it replaced no status either
+        let piece = CurveFailure::PieceOutsideSpan {
+            a: 0.0,
+            b: 2.0,
+            span_start: 0.0,
+            span_end: 1.0,
+        };
+        let e = Failure::new("curve::length_bound", piece).into_error();
+        assert_eq!(e.sm_status(), Some(SM_ERR));
+        assert_eq!(e.kind(), ErrorKind::StageFailed);
+        assert!(!piece.replaces_upstream_status());
+        assert!(e.is_defect() && !e.is_refusal());
+        assert!(!e.is_port_failure());
     }
 
     /// The named causes keep the status of the phrase they replace, and `upstream_status`
@@ -544,6 +566,50 @@
             .to_string(),
             "curve::op: 4 derivatives were asked, more than the 3 the routine evaluates"
         );
+    }
+
+    /// Solidcore's own join-input guards report typed `InvalidInput` records with
+    /// `SM_ERR_INVALID_INPUT` and no upstream status (they replaced none).
+    #[test]
+    fn join_validation_causes_report_typed_invalid_input() {
+        let cases = [
+            CurveFailure::JoinToleranceInvalid { tolerance: -1.0 },
+            CurveFailure::JoinEndpointNonFinite,
+            CurveFailure::JoinChordDegenerate { length: 0.0 },
+            CurveFailure::JoinSegmentLengthInvalid {
+                this_len: 0.0,
+                other_len: 1.0,
+                step_len: 1.0,
+            },
+            CurveFailure::JoinIntervalInvalid {
+                delta_param: f64::INFINITY,
+                domain_len: f64::INFINITY,
+            },
+            CurveFailure::JoinScaleInvalid { scale: 0.0 },
+        ];
+        for cause in cases {
+            let e = SolidError::curve("curve::line::join_with", cause);
+            assert_eq!(e.sm_status(), Some(SM_ERR_INVALID_INPUT), "{cause:?}");
+            assert_eq!(e.upstream_status(), None, "{cause:?}");
+            assert_eq!(super::super::upstream_status(&e), None, "{cause:?}");
+            assert_eq!(e.kind(), ErrorKind::InvalidInput, "{cause:?}");
+            assert!(!cause.replaces_upstream_status(), "{cause:?}");
+            assert!(!e.is_defect(), "{cause:?}");
+            assert!(e.is_status_answer(), "{cause:?}");
+            assert_eq!(e.curve_failure(), Some(&cause));
+            assert!(!e.to_string().is_empty(), "{cause:?}");
+        }
+        let nan_err = SolidError::curve(
+            "curve::line::join_with",
+            CurveFailure::JoinToleranceInvalid {
+                tolerance: f64::NAN,
+            },
+        );
+        assert_eq!(nan_err.sm_status(), Some(SM_ERR_INVALID_INPUT));
+        assert!(matches!(
+            nan_err.curve_failure(),
+            Some(CurveFailure::JoinToleranceInvalid { tolerance }) if tolerance.is_nan()
+        ));
     }
 
     

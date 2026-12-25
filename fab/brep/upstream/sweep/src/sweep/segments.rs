@@ -464,8 +464,9 @@ pub fn sweep_along_segments(
 ///
 /// # Errors
 ///
-/// `InvalidInput` for segments not proved to make one closed path; those of the sweeps,
-/// the face copies and the stitch.
+/// `InvalidInput` for segments not proved to make one closed path, or round which the
+/// carried frame does not come back to its start ([`frame_comes_back`]); those of the
+/// sweeps, the face copies and the stitch.
 pub fn sweep_round_closed_segments(
     k: &mut Kernel,
     profile: &[Curve],
@@ -479,6 +480,12 @@ pub fn sweep_round_closed_segments(
             "segments not proved to make one closed path",
         ));
     }
+    if !frame_comes_back(segments, tol) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "the frame carried round the closed path does not come back to its start",
+        ));
+    }
     walls_along(
         k,
         profile,
@@ -489,6 +496,26 @@ pub fn sweep_round_closed_segments(
             Ends::ClosedSheet
         },
     )
+}
+
+/// How far each axis of the frame carried round a closed path may end from where it
+/// started: the closure the procedural sweep asks of a closed path's transported tangent
+/// and normal (`docs/procedural-sweep.md` §3.1).
+const FRAME_BACK: f64 = 1e-8;
+
+/// Whether the frame carried round the closed `segments` (moved along each line, turned
+/// about each arc's axis) comes back to where it starts: its origin within `tol.gap` and
+/// each axis within [`FRAME_BACK`]. Round a flat loop it does, its turns adding up to a
+/// whole turn about one axis; round a loop that is not flat it can come back turned about
+/// the path, and then the last walls would end on a section turned from the one the first
+/// start from, which no stitch closes (an open profile's sheet would keep the slit).
+fn frame_comes_back(segments: &[Segment], tol: &PathTolerances) -> bool {
+    let start = Axis2Placement::IDENTITY;
+    let end = segments.iter().fold(start, |m, g| carry(g, &m, 1.0));
+    end.origin().distance(start.origin()) <= tol.gap
+        && (end.x_axis() - start.x_axis()).length() <= FRAME_BACK
+        && (end.y_axis() - start.y_axis()).length() <= FRAME_BACK
+        && (end.z_axis() - start.z_axis()).length() <= FRAME_BACK
 }
 
 /// What the walls' ends are.

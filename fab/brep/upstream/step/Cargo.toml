@@ -14,6 +14,7 @@ doctest = false
 [dependencies]
 solidcore = { package = "makepad-csg-brep", path = "../kernel" }
 solidcore-convert = { package = "makepad-csg-brep-convert", path = "../convert" }
+solidcore-nurbs = { package = "makepad-csg-brep-nurbs", path = "../nurbs" }
 solidcore-ops = { package = "makepad-csg-brep-ops", path = "../ops" }
 solidcore-record = { package = "makepad-csg-brep-record", path = "../record" }
 
@@ -21,6 +22,6 @@ solidcore-record = { package = "makepad-csg-brep-record", path = "../record" }
 app-scope = false
 
 [package.metadata.source]
-pin = "643b185a3f785f4c4a860adfb9b38850d3d722bc"
+pin = "0db854caa3cfd1ff76abb815bbcfdec08e13965e"
 path = "solidcore/crates/solidcore-step"
 # Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): M1.

@@ -1,6 +1,163 @@
 
     use super::*;
 
+    /// Parts worked out ahead ([`LiftAhead`]) are taken as the lift would work each out
+    /// itself, bit for bit, in the lift's own order, while halves are pushed as it goes; on a
+    /// kernel that does not decline, parts are worked out on other threads too.
+    #[test]
+    fn lift_parts_worked_out_ahead_are_the_parts_one_by_one() {
+        use std::collections::HashSet;
+        use std::sync::Mutex;
+        let threads = Mutex::new(HashSet::new());
+        let eval = |a: f64, b: f64| -> Result<LiftPart> {
+            threads.lock().unwrap().insert(std::thread::current().id());
+            // (long enough that the workers take parts)
+            std::thread::sleep(std::time::Duration::from_micros(200));
+            if a.to_bits() == 0.5_f64.to_bits() {
+                return Err(lift_too_far());
+            }
+            Ok(LiftPart {
+                bound: ((a * 7.3 + b * 13.1) * 64.0).fract(),
+                at_middle: b - a,
+            })
+        };
+        let run = |k: &Kernel| {
+            let mut todo: Vec<(f64, f64, usize)> = (0..64)
+                .rev()
+                .map(|i| (f64::from(i) / 64.0, f64::from(i + 1) / 64.0, 0))
+                .collect();
+            let mut ahead = LiftAhead::new(k);
+            let mut taken = Vec::new();
+            while let Some((a, b, depth)) = todo.pop() {
+                let part = ahead.take(a, b, &todo, &eval);
+                let want = eval(a, b);
+                match (&part, &want) {
+                    (Ok(p), Ok(w)) => {
+                        assert_eq!(p.bound.to_bits(), w.bound.to_bits(), "[{a}, {b}]");
+                        assert_eq!(p.at_middle.to_bits(), w.at_middle.to_bits(), "[{a}, {b}]");
+                    }
+                    (Err(p), Err(w)) => assert_eq!(format!("{p:?}"), format!("{w:?}")),
+                    _ => panic!("[{a}, {b}]: {} vs {}", part.is_ok(), want.is_ok()),
+                }
+                taken.push((a.to_bits(), b.to_bits(), part.is_ok()));
+                if depth < 3 && part.as_ref().is_ok_and(|p| p.bound > 0.3) {
+                    let m = 0.5 * (a + b);
+                    todo.push((m, b, depth + 1));
+                    todo.push((a, m, depth + 1));
+                }
+            }
+            taken
+        };
+        let mut alone = Kernel::default();
+        alone.set_cancel_token(crate::kernel::CancelToken::after_polls(u64::MAX));
+        assert!(crate::beside::declines(&alone));
+        let one_by_one = run(&alone);
+        assert!(one_by_one.len() > 64, "{} parts", one_by_one.len());
+        let k = Kernel::default();
+        if crate::beside::declines(&k) {
+            return;
+        }
+        // (again while other tests' calls hold the workers or every helper thread of the
+        // process, which leaves a lift's parts one by one)
+        let mut seen = 0;
+        for _ in 0..1000 {
+            threads.lock().unwrap().clear();
+            let worked_ahead = run(&k);
+            assert_eq!(worked_ahead, one_by_one);
+            seen = threads.lock().unwrap().len();
+            if seen > 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(seen > 1, "parts worked out on {seen} thread(s)");
+    }
+
+    /// A lift of many parts (a UV curve of 48 spans on a curved net) gives the same bound
+    /// with its parts worked out ahead as one by one, and the same refusal.
+    #[test]
+    fn a_lift_of_many_parts_is_the_same_worked_out_ahead() {
+        use crate::nurbs::crv_basic::Curve as NlCurve;
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        let spans = 48_u32;
+        let srf = NlSurface::new(
+            vec![
+                vec![
+                    CPoint::new(0.0, 0.0, 0.0, NOW),
+                    CPoint::new(0.0, 1.0, 0.0, NOW),
+                ],
+                vec![
+                    CPoint::new(0.5, 0.0, 0.0, NOW),
+                    CPoint::new(0.5, 1.0, 0.0, NOW),
+                ],
+                vec![
+                    CPoint::new(1.0, 0.0, 0.5, NOW),
+                    CPoint::new(1.0, 1.0, 0.5, NOW),
+                ],
+            ],
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let surface = Surface::from(BSplineSurface::from_nurb(srf, false));
+        // (a degree-1 UV curve along u = v = t at 49 points, and the 3D curve through the
+        // surface's points there, bowed off it by up to `bow`)
+        let knots = |n: u32| -> Vec<f64> {
+            let mut kv = vec![0.0, 0.0];
+            kv.extend((1..n).map(|i| f64::from(i) / f64::from(n)));
+            kv.extend([1.0, 1.0]);
+            kv
+        };
+        let uv_pts: Vec<CPoint> = (0..=spans)
+            .map(|i| {
+                let t = f64::from(i) / f64::from(spans);
+                CPoint::new(t, t, NOZ, NOW)
+            })
+            .collect();
+        let uv = Curve::from(BSplineCurve::from_nurb(
+            NlCurve::new(uv_pts, 1, knots(spans)).unwrap(),
+            2,
+            false,
+        ));
+        let lifted = |bow: f64| -> Curve {
+            let pts: Vec<CPoint> = (0..=spans)
+                .map(|i| {
+                    let t = f64::from(i) / f64::from(spans);
+                    let lift = if i % 2 == 1 { bow } else { 0.0 };
+                    CPoint::new(t, t, 0.5 * t * t + lift, NOW)
+                })
+                .collect();
+            Curve::from(BSplineCurve::from_nurb(
+                NlCurve::new(pts, 1, knots(spans)).unwrap(),
+                3,
+                false,
+            ))
+        };
+        let ivl = Extent1d::from_min_max(0.0, 1.0);
+        let tol = 1e-3;
+        let mut alone = Kernel::default();
+        alone.set_cancel_token(crate::kernel::CancelToken::after_polls(u64::MAX));
+        let k = Kernel::default();
+        for bow in [1e-4, 5e-4, 2e-3] {
+            let c3 = lifted(bow);
+            let one_by_one = certified_lift(&alone, &surface, &uv, &c3, ivl, tol);
+            let worked_ahead = certified_lift(&k, &surface, &uv, &c3, ivl, tol);
+            match (&one_by_one, &worked_ahead) {
+                (Ok(a), Ok(b)) => assert_eq!(a.to_bits(), b.to_bits(), "bow {bow}"),
+                (Err(a), Err(b)) => assert_eq!(format!("{a:?}"), format!("{b:?}"), "bow {bow}"),
+                _ => panic!("bow {bow}: {one_by_one:?} vs {worked_ahead:?}"),
+            }
+            if bow < tol {
+                assert!(one_by_one.is_ok(), "bow {bow}: {one_by_one:?}");
+            } else {
+                assert!(one_by_one.is_err(), "bow {bow}: {one_by_one:?}");
+            }
+        }
+    }
+
     #[test]
     fn a_unit_weight_ruling_stays_on_the_exact_periodic_seam() {
         use crate::nurbs::crv_basic::Curve as NlCurve;

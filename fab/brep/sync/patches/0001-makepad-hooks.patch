@@ -1,19 +1,19 @@
 Solidsync-Patch: 0001 makepad-hooks
 Crate: upstream/kernel-core
 What: a poll observer on `CancelToken`
-Refreshed-At: 643b185a3f785f4c4a860adfb9b38850d3d722bc
+Refreshed-At: 0db854caa3cfd1ff76abb815bbcfdec08e13965e
 Why: Fab checks the guarded worker stack and gives way to previews at kernel cancellation polls.
 Guard: makepad-csg-brep-model/corpus::stack_limit_and_cancel_are_errors; makepad-csg-brep-kernel-core/lib::poll_observer_runs_once_per_public_poll
 Upstreamable: yes: a poll observer on CancelToken
-Files: src/kernel.rs base=48bed8f3ae6f4c860d822e95e7de90e14abe589f76db06b948710ee06da737fa result=cf85cffe7512c9103d7a168cb24b554b354ac7537c3c045b4da90c3905edbb7e
-Files: src/lib.rs base=ba831a345c54dada8dfcc7cb0f329dafc99a305888ddea689bf285a254370978 result=d0fbcf1ac28ea66f1751f0a53561371eeae5a4cc50d49732008cff6dc4184f88
+Files: src/kernel.rs base=d74e77a591bd1d76f1cd6f3c48ab331f4cd1ea192e455719ed22fd734d54847c result=49b559e910205e93eeb21ac25f541427e4d2366c8cc11f476c082d271abac2e8
+Files: src/lib.rs base=6a6ed0f9caeb825cbda8b4edac9c453a8edb7cfd3924d47592193407e0c807bd result=d88a24e423efd009514244950343d0487c4fc59f3b5b8f26b49810a24c6f8fab
 Files: src/makepad_hooks.rs base=- result=b1fc5ef5c0f81b8e8364e55de6cce82adc8e59a6b9b370a78a9c7c3f8a5303eb
 ---
 diff --git a/src/kernel.rs b/src/kernel.rs
-index ba0ff09718..f4d2e7ba67 100644
+index ad61e24..8a3bb01 100644
 --- a/src/kernel.rs
 +++ b/src/kernel.rs
-@@ -1639,11 +1639,17 @@ impl CancelToken {
+@@ -2777,11 +2777,17 @@ impl CancelToken {
      #[must_use]
      #[inline]
      pub fn is_cancelled(&self) -> bool {
@@ -23,7 +23,7 @@ index ba0ff09718..f4d2e7ba67 100644
 +
 +    #[inline]
 +    fn poll_chain(&self) -> bool {
-         if self.proof_observer.is_some() {
+         if self.observer.is_some() {
              return self.observed_stop("kernel::optional_proof_poll").is_some();
          }
          let counted = self.polls.as_deref().is_some_and(PollCount::poll);
@@ -32,16 +32,16 @@ index ba0ff09718..f4d2e7ba67 100644
          counted || also || self.flag.load(Ordering::Relaxed)
      }
  
-@@ -1658,6 +1664,7 @@ impl CancelToken {
+@@ -2796,6 +2802,7 @@ impl CancelToken {
      #[inline]
      pub fn check(&self, operation: &'static str) -> crate::Result<()> {
-         if self.proof_observer.is_some() {
+         if self.observer.is_some() {
 +            crate::makepad_hooks::observe_poll();
              return self.observed_stop(operation).map_or(Ok(()), Err);
          }
          if self.is_cancelled() {
 diff --git a/src/lib.rs b/src/lib.rs
-index b7f23516be..4b05f3d4a4 100644
+index afa6f87..04c045e 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -42,6 +42,7 @@
@@ -54,7 +54,7 @@ index b7f23516be..4b05f3d4a4 100644
  
 diff --git b/src/makepad_hooks.rs b/src/makepad_hooks.rs
 new file mode 100644
-index 0000000000..fd08d0b2ca
+index 0000000..fd08d0b
 --- /dev/null
 +++ b/src/makepad_hooks.rs
 @@ -0,0 +1,56 @@

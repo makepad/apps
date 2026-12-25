@@ -229,7 +229,15 @@ impl Piece {
                 b,
                 w1,
                 kappa,
-            } => ok(a) && ok(p1) && ok(b) && *w1 > 0.0 && *kappa > 0.0 && kappa.is_finite(),
+            } => {
+                ok(a)
+                    && ok(p1)
+                    && ok(b)
+                    && *w1 > 0.0
+                    && w1.is_finite()
+                    && *kappa > 0.0
+                    && kappa.is_finite()
+            }
         }
     }
 

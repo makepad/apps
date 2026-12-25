@@ -1,5 +1,6 @@
 
     use super::*;
+    use crate::curve::curve::CurveKind;
     use crate::error::EntityRef;
     use crate::geom::tree::{
         AuxDataType, NodeGeomType, SplitDir, SurfaceAux, Tree, TreeNode, TreeOwner,
@@ -208,6 +209,92 @@
             assert!(c.base().aux(NodeId(node)).unwrap().edgeuse_list.is_empty());
         }
         assert!(ext.is_init());
+    }
+
+    fn arc_2d(a: [f64; 2], m: [f64; 2], b: [f64; 2]) -> BSplineCurve {
+        let pw = vec![
+            CPoint::new(a[0], a[1], NOZ, NOW),
+            CPoint::new(m[0], m[1], NOZ, NOW),
+            CPoint::new(b[0], b[1], NOZ, NOW),
+        ];
+        BSplineCurve::from_nurb(
+            NlCurve::new(pw, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).expect("curve"),
+            2,
+            false,
+        )
+    }
+
+    /// A curved edge use implanted with subdivision through the memo of the curve it
+    /// comes from: the second build takes the first build's tessellation from the memo
+    /// and builds the same tree as a build with the memo off; another off-axis tolerance
+    /// (a cache over another domain) misses.
+    #[test]
+    fn a_memoised_trim_tessellation_builds_the_same_tree() {
+        let source = Curve::from(arc_2d([0.25, 0.3], [0.5, 0.75], [0.75, 0.3]));
+        let memo = TrimCurveMemo::of(&source);
+        let implanted = |k: &Kernel, memo: Option<&TrimCurveMemo>| {
+            let mut c = cache();
+            let mut ext = Extent2d::new();
+            let CurveKind::BSpline(curve) = source.kind() else {
+                unreachable!()
+            };
+            c.implant_edgeuse_with_memo(
+                k,
+                EdgeuseInput {
+                    edgeuse: 7,
+                    uv_trim_curve: Some(curve.clone_exact()),
+                    owner_zone_tol_3d: None,
+                },
+                true,
+                &mut ext,
+                None,
+                memo,
+            )
+            .unwrap();
+            c
+        };
+        let k = Kernel::default();
+        let first = implanted(&k, Some(&memo));
+        let stored = memo.0.trim_tessellation_for_tests().expect("stored");
+        let second = implanted(&k, Some(&memo));
+        assert!(Arc::ptr_eq(
+            &stored,
+            &memo.0.trim_tessellation_for_tests().expect("kept")
+        ));
+        let memo_off = Kernel {
+            memoize_curve_caches: false,
+            ..Kernel::default()
+        };
+        let fresh = implanted(&memo_off, None);
+        assert!(first.base().tree().map_or(0, |t| t.nodes().len()) > 3);
+        assert_eq!(format!("{first:?}"), format!("{fresh:?}"));
+        assert_eq!(format!("{second:?}"), format!("{fresh:?}"));
+        // the same curve tessellated for a cache over another domain is another build
+        let mut other = cache();
+        other
+            .base_mut()
+            .set_uv_domain(Extent2d::from_bounds(0.2, 0.2, 0.9, 0.9));
+        let CurveKind::BSpline(curve) = source.kind() else {
+            unreachable!()
+        };
+        other
+            .implant_edgeuse_with_memo(
+                &k,
+                EdgeuseInput {
+                    edgeuse: 7,
+                    uv_trim_curve: Some(curve.clone_exact()),
+                    owner_zone_tol_3d: None,
+                },
+                true,
+                &mut Extent2d::new(),
+                None,
+                Some(&memo),
+            )
+            .unwrap();
+        assert!(!Arc::ptr_eq(
+            &stored,
+            &memo.0.trim_tessellation_for_tests().expect("replaced")
+        ));
     }
 
     #[test]

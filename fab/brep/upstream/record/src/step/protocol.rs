@@ -35,9 +35,10 @@ const AP203: [&str; 3] = [
 const AP214: [&str; 2] = ["AUTOMOTIVE_DESIGN", "AUTOMOTIVE_DESIGN_CC2"];
 
 /// An edition of AP242.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Ap242Edition {
-    /// Edition 1: `{ 1 0 10303 442 1 1 4 }`.
+    /// Edition 1: `{ 1 0 10303 442 1 1 4 }`. What a written file declares unless asked otherwise.
+    #[default]
     First,
     /// Edition 2: `{ 1 0 10303 442 3 1 4 }`.
     Second,
@@ -56,6 +57,30 @@ impl Ap242Edition {
             Ap242Edition::Third => 3,
             Ap242Edition::Fourth => 4,
         }
+    }
+
+    /// The year ISO published the edition of ISO 10303-242, which a written file states as its
+    /// application protocol's year.
+    pub fn year(self) -> i64 {
+        match self {
+            Ap242Edition::First => 2014,
+            Ap242Edition::Second => 2020,
+            Ap242Edition::Third => 2022,
+            Ap242Edition::Fourth => 2025,
+        }
+    }
+
+    /// The `FILE_SCHEMA` name a written file declares the edition with. Edition 4 is written as
+    /// `442 7 1 4`, the identifier MBx-IF's table gives and NIST's STEP File Analyzer asks for;
+    /// `442 5 1 4` is only read.
+    pub fn schema(self) -> String {
+        let version = match self {
+            Ap242Edition::First => 1,
+            Ap242Edition::Second => 3,
+            Ap242Edition::Third => 4,
+            Ap242Edition::Fourth => 7,
+        };
+        format!("{AP242} {{ 1 0 10303 442 {version} 1 4 }}")
     }
 }
 

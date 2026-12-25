@@ -168,6 +168,36 @@
         }
     }
 
+    /// #27461 (a review finding on #27932): the start points go unsolved only for two surfaces whose
+    /// met leaf pairs are all proved apart, never in a self intersection. There the pairs
+    /// whose domains overlap, touch or neighbour across the closure are rejected before the
+    /// hull test, so "every tested pair apart" does not cover the surface, and a start may
+    /// still lead Newton to a crossing among the rejected pairs. Before, a self intersection
+    /// skipped its starts on the same flag.
+    #[test]
+    fn only_two_surfaces_proved_apart_skip_their_start_points() {
+        let k = &Kernel::default();
+        let s = plane();
+        let other = plane();
+        let d = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let mut itself: AdvSurfaceIntersector<'_, '_, H> =
+            AdvSurfaceIntersector::new(k, &s, &d, &s, &d, false).unwrap();
+        let mut two: AdvSurfaceIntersector<'_, '_, H> =
+            AdvSurfaceIntersector::new(k, &s, &d, &other, &d, false).unwrap();
+        assert!(itself.base.doing_self_intersection && !two.base.doing_self_intersection);
+        for si in [&mut itself, &mut two] {
+            si.all_pairs_apart = false;
+            assert!(!si.skips_start_points());
+        }
+        itself.all_pairs_apart = true;
+        two.all_pairs_apart = true;
+        assert!(
+            !itself.skips_start_points(),
+            "a self intersection skipped its start points"
+        );
+        assert!(two.skips_start_points());
+    }
+
     #[test]
     fn construct_defaults() {
         let k = &Kernel::default();

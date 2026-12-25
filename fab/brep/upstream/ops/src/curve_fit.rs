@@ -10,12 +10,14 @@
 //! same bounds ([`fit_spline_bounds`]).
 
 use solidcore::curve::from_parameters::{from_parameters, record_of as kernel_record, EdgeCurve};
+use solidcore::error::nurbs::NurbsFailure;
 use solidcore::geom::tol::{context_zone_tol_3d, SmallTopoType};
 use solidcore::kernel::Kernel;
 use solidcore::nurbs::crv_deviation::{certified_distance, interpolation_bound};
 use solidcore::nurbs::crv_fit::end_directions::{interp_end_directions, square_to_plane};
 use solidcore::nurbs::crv_fit::p1::{approx_knots, param_values, DerivEnd, ParamMethod};
 use solidcore::nurbs::crv_fit::p2::interp;
+use solidcore::nurbs::crv_fit::p3::{approx_closed_conditions, interp_high_derivs};
 use solidcore::nurbs::crv_fit::within::refit_within;
 use solidcore::nurbs::geom::Interval;
 use solidcore::nurbs::knots::{clamped_uniform, periodic_uniform, KnotVector, Side, MAX_DEGREE};
@@ -29,6 +31,13 @@ use crate::order::{self, Order};
 use crate::session::{read_body, run, Answer};
 use crate::sweep::{coord_ok, CURVE_MAX_POINTS};
 use crate::{Error, Result};
+
+/// Test a centre-relative point against a circle's radius and plane within `tol`.
+/// `axes` is an orthonormal frame with the circle's normal last.
+#[must_use]
+pub fn point_on_circle(q: [f64; 3], axes: [[f64; 3]; 3], radius: f64, tol: f64) -> bool {
+    solidcore::eval::sphere::point_on_circle(q, axes, radius, tol)
+}
 
 /// Refine a circle fitted on one knot span with a wider fit certified over the trimmed arc.
 #[must_use]
@@ -67,6 +76,32 @@ pub fn ep_curve(points: &[[f64; 3]], degree: usize) -> Result<(Curve, f64)> {
     run("curve_fit::ep_curve", |_| {
         let params = param_values(&data, ParamMethod::ChordLength)?;
         let fit = interp(&data, degree, ParamMethod::ChordLength)?;
+        let bound = interpolation_bound(&fit, &params, &data)?;
+        Ok(record_of(&fit).map(|c| (c, bound)))
+    })?
+}
+
+/// As [`ep_curve`], the points taken at evenly spaced parameters instead of by their chord
+/// lengths: for points sampled evenly along a smooth parameter of their own (a curve's image
+/// under a smooth map), which a fit on that spacing follows with far fewer points where the
+/// image turns sharply.
+///
+/// # Errors
+/// As [`ep_curve`].
+pub fn ep_curve_uniform(points: &[[f64; 3]], degree: usize) -> Result<(Curve, f64)> {
+    if points.len() < 2 || points.len() > CURVE_MAX_POINTS || !points.iter().all(|p| coord_ok(p)) {
+        return Err(Error::Argument);
+    }
+    if points.windows(2).any(|w| w.first() == w.get(1)) {
+        return Err(Error::Argument);
+    }
+    if degree == 0 || degree >= points.len() || degree > MAX_DEGREE {
+        return Err(Error::Argument);
+    }
+    let data: Vec<Vec3> = points.iter().map(|&[x, y, z]| Vec3::new(x, y, z)).collect();
+    run("curve_fit::ep_curve_uniform", |_| {
+        let params = param_values(&data, ParamMethod::Uniform)?;
+        let fit = interp(&data, degree, ParamMethod::Uniform)?;
         let bound = interpolation_bound(&fit, &params, &data)?;
         Ok(record_of(&fit).map(|c| (c, bound)))
     })?
@@ -114,6 +149,108 @@ pub fn ep_curve_with_ends(
         let fit = match interp_end_directions(&data, degree, start, end, ParamMethod::ChordLength) {
             Ok(fit) => fit,
             Err(SolidError::InvalidInput { .. }) => return Ok(Err(Error::Argument)),
+            Err(e) => return Err(e),
+        };
+        let bound = interpolation_bound(&fit, &params, &data)?;
+        Ok(record_of(&fit).map(|c| (c, bound)))
+    })?
+}
+
+/// As [`ep_curve_with_ends`], taking each given vector as the exact end first derivative with
+/// respect to the chord-length parameter on `[0, 1]` — both its direction and its length are
+/// preserved ([`interp_high_derivs`]). With neither given it is [`ep_curve`].
+///
+/// # Errors
+/// As [`ep_curve`]; [`Error::Argument`] also for a derivative with a non-finite coordinate,
+/// a degree below 2 when a derivative is given, a degree above `(points.len() - 1)` plus the
+/// number of given end derivatives, or a resulting control polygon past the record's bounds.
+pub fn ep_curve_with_end_derivatives(
+    points: &[[f64; 3]],
+    degree: usize,
+    start: Option<[f64; 3]>,
+    end: Option<[f64; 3]>,
+) -> Result<(Curve, f64)> {
+    if start.is_none() && end.is_none() {
+        return ep_curve(points, degree);
+    }
+    if points.len() < 2 || points.len() > CURVE_MAX_POINTS || !points.iter().all(|p| coord_ok(p)) {
+        return Err(Error::Argument);
+    }
+    if points.windows(2).any(|w| w.first() == w.get(1)) {
+        return Err(Error::Argument);
+    }
+    let given = usize::from(start.is_some()) + usize::from(end.is_some());
+    if !(2..=MAX_DEGREE).contains(&degree) || degree > (points.len() - 1) + given {
+        return Err(Error::Argument);
+    }
+    let deriv_vec = |d: Option<[f64; 3]>| -> Result<Vec<Vec3>> {
+        match d {
+            Some([x, y, z]) if [x, y, z].iter().all(|c| c.is_finite()) => {
+                Ok(vec![Vec3::new(x, y, z)])
+            }
+            Some(_) => Err(Error::Argument),
+            None => Ok(Vec::new()),
+        }
+    };
+    let (ds, de) = (deriv_vec(start)?, deriv_vec(end)?);
+    let data: Vec<Vec3> = points.iter().map(|&[x, y, z]| Vec3::new(x, y, z)).collect();
+    run("curve_fit::ep_curve_with_end_derivatives", |_| {
+        let params = param_values(&data, ParamMethod::ChordLength)?;
+        let fit = match interp_high_derivs(&data, degree, &ds, &de, ParamMethod::ChordLength) {
+            Ok(fit) => fit,
+            Err(SolidError::InvalidInput { .. }) => return Ok(Err(Error::Argument)),
+            Err(e) if matches!(e.nurbs_failure(), Some(NurbsFailure::Input)) => {
+                return Ok(Err(Error::Argument));
+            }
+            Err(e) => return Err(e),
+        };
+        let bound = interpolation_bound(&fit, &params, &data)?;
+        Ok(record_of(&fit).map(|c| (c, bound)))
+    })?
+}
+
+/// The clamped closed B-spline of `degree` through `points` in cyclic order (closing from the
+/// last point back to the first), on `[0, 1]` with chord-length parameters, joining smoothly
+/// with continuity `degree - 1` across the seam ([`approx_closed_conditions`] for `degree >= 2`,
+/// [`interp`] for `degree == 1`), and the kernel's certified bound of how far the curve misses a
+/// point at its parameter ([`interpolation_bound`]).
+///
+/// Unlike [`closed_cv_curve`], which builds an unclamped periodic control-polygon spline, this
+/// returns a clamped closed spline on `[0, 1]` so clamped-only operations such as [`rebuild`]
+/// and [`refit_within`] accept it directly.
+///
+/// # Errors
+/// [`Error::Argument`] for fewer than three points, more than `CURVE_MAX_POINTS - 1` points
+/// (or a fitted polygon past the record's cap), a coordinate that is not finite or past the
+/// coordinate bound, any equal adjacent pair (including last back to first), or a degree of 0,
+/// above `points.len()`, or past the kernel's most; the kernel's status otherwise.
+pub fn closed_ep_curve(points: &[[f64; 3]], degree: usize) -> Result<(Curve, f64)> {
+    if points.len() < 3 || points.len() >= CURVE_MAX_POINTS || !points.iter().all(|p| coord_ok(p)) {
+        return Err(Error::Argument);
+    }
+    if points.windows(2).any(|w| w.first() == w.get(1)) || points.first() == points.last() {
+        return Err(Error::Argument);
+    }
+    if degree == 0 || degree > points.len() || degree > MAX_DEGREE {
+        return Err(Error::Argument);
+    }
+    let mut data: Vec<Vec3> = points.iter().map(|&[x, y, z]| Vec3::new(x, y, z)).collect();
+    if let Some(&first) = data.first() {
+        data.push(first);
+    }
+    run("curve_fit::closed_ep_curve", |_| {
+        let params = param_values(&data, ParamMethod::ChordLength)?;
+        let fit_res = if degree == 1 {
+            interp(&data, 1, ParamMethod::ChordLength)
+        } else {
+            approx_closed_conditions(&data, degree, None, degree - 1, ParamMethod::ChordLength)
+        };
+        let fit = match fit_res {
+            Ok(fit) => fit,
+            Err(SolidError::InvalidInput { .. }) => return Ok(Err(Error::Argument)),
+            Err(e) if matches!(e.nurbs_failure(), Some(NurbsFailure::Input)) => {
+                return Ok(Err(Error::Argument));
+            }
             Err(e) => return Err(e),
         };
         let bound = interpolation_bound(&fit, &params, &data)?;

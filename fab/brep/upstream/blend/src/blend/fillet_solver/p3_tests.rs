@@ -76,6 +76,9 @@
         ty: FilletSolverType,
         /// `SetupOffsetValues` fails (a law that cannot be evaluated), before it sets anything.
         setup_fails: bool,
+        /// `PointOnPlaneSolve` fails after the assisted path clears the surface offsets.
+        plane_solve_fails: bool,
+        plane_solve_called: bool,
     }
 
     impl TestSolver {
@@ -99,6 +102,8 @@
                 base,
                 ty,
                 setup_fails: false,
+                plane_solve_fails: false,
+                plane_solve_called: false,
             }
         }
     }
@@ -188,6 +193,37 @@
             *ne += 3;
             *np += 2;
             Ok(d.length() < 1e-12)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn point_on_plane_solve(
+            &mut self,
+            k: &Kernel,
+            brep: Option<&mut Brep>,
+            plane_origin: Point3,
+            plane_normal: Vec3,
+            uv_domain1: &Extent2d,
+            uv_domain2: &Extent2d,
+            uv1: Point2,
+            uv2: Point2,
+            point: &mut TsectPnt,
+        ) -> Result<bool> {
+            self.plane_solve_called = true;
+            if self.plane_solve_fails {
+                return Err(SolidError::sm_err("test: plane solve failed"));
+            }
+            FilletSolver::point_on_plane_solve(
+                self,
+                k,
+                brep,
+                plane_origin,
+                plane_normal,
+                uv_domain1,
+                uv_domain2,
+                uv1,
+                uv2,
+                point,
+            )
         }
     }
 
@@ -309,6 +345,34 @@
         );
     }
 
+    #[test]
+    fn step_solve_restores_assisted_offsets_when_plane_solve_fails() {
+        let mut fs = TestSolver::new(FilletSolverType::ConstRadiusAssisted);
+        fs.plane_solve_fails = true;
+        let k = Kernel::default();
+        let mut next = TsectPnt::new();
+        let mut out = StepSolveOutcome::default();
+        let mut step = 0.5;
+
+        let result = FilletSolver::step_solve(
+            &mut fs,
+            &k,
+            None,
+            &centre_point(1.8),
+            &mut step,
+            &unit_domain(),
+            &unit_domain(),
+            &mut next,
+            &mut out,
+        );
+
+        assert!(result.is_err());
+        assert!(fs.plane_solve_called);
+        for surface in fs.base.surfaces.iter().flatten() {
+            assert_eq!(surface.surface.surface.offset_distance(), R);
+        }
+    }
+
     /// UB-252: a radius that `SetupOffsetValues` could not set is not stepped on. Upstream ignores
     /// the status (`SmFilletSolver.cpp:5254`) and goes on with the radius unset; the fork returns
     /// the failure (tangency-labs/smlib@9a12ad7, tangency-labs/solidcore#458), and so does the
@@ -379,6 +443,40 @@
         // stored after it
         assert!(r.is_ok(), "{r:?}");
         assert_eq!(t.crv_deriv(), Vec3::new(0.0, 1.0, 0.0));
+    }
+
+    #[test]
+    fn find_fillet_tsect_pnt_accepts_face_owned_surfaces() {
+        use solidcore_kernel::geom::assert_array::labels::FACE_TYPE;
+        use solidcore_kernel::geom::attribute::ObjectKey;
+        use solidcore_kernel::geom::object::ObjectRef;
+
+        let (mut s0, mut s1) = floor_and_wall();
+        for (i, s) in [&mut s0, &mut s1].into_iter().enumerate() {
+            s.set_owner(Some(ObjectRef {
+                type_code: FACE_TYPE,
+                key: ObjectKey(i as u64 + 1),
+            }));
+            s.set_owner_zone_tol_3d(Some(1e-5));
+        }
+        for doing_boolean in [false, true] {
+            let mut k = Kernel::default();
+            k.context.set_doing_boolean(doing_boolean);
+            let mut fs = TestSolver::new(FilletSolverType::ConstRadius);
+            let mut t = TsectPnt::new();
+            let r = find_fillet_tsect_pnt(
+                &mut fs,
+                &k,
+                None,
+                &s0,
+                &s1,
+                Vec3::new(R, 1.0, R),
+                Vec3::new(0.0, 1.0, 0.0),
+                &mut t,
+            );
+            assert!(r.is_ok(), "doing_boolean={doing_boolean}: {r:?}");
+            assert_eq!(t.crv_deriv(), Vec3::new(0.0, 1.0, 0.0));
+        }
     }
 
     #[test]
@@ -631,6 +729,37 @@
         let mut target = Brep::new();
         let r = fs.process_full_roll_over(&k, &mut target, &mut fb, g, 0, &mut NoOwnership);
         assert!(matches!(r, Err(SolidError::InvalidInput { .. })), "{r:?}");
+    }
+
+    /// tangency-labs/solidcore#3486: the law's station of a point past an edge's end runs on
+    /// along the end's tangent, as upstream's `LoadInitialValues` takes it, instead of stopping
+    /// at the end with the foot a B-spline's point solve finds there. A foot inside the edge
+    /// stands. The edge is the segment from the origin to (0, 0, 10) as a B-spline, so the
+    /// station of a point at height z is where z lies along the segment's parameter interval.
+    #[test]
+    fn law_station_runs_on_along_the_end_tangent_past_a_b_spline_edge() {
+        let k = Kernel::default();
+        let edge = Curve::from(
+            BSplineCurve::create_line_segment(
+                3,
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(0.0, 0.0, 10.0),
+            )
+            .unwrap(),
+        );
+        let ivl = edge.natural_interval();
+        let (lo, hi) = (ivl.min(), ivl.max());
+        let at_height = |z: f64| lo + z / 10.0 * (hi - lo);
+        // a point past each end, given the foot at that end, and a point beside the edge,
+        // given its own foot
+        for (z, foot) in [(15.0, hi), (-5.0, lo), (5.0, at_height(5.0))] {
+            let station = law_station(&k, &edge, foot, Point3::new(1.0, 0.0, z)).unwrap();
+            assert!(
+                (station - at_height(z)).abs() < 1e-9,
+                "z {z}: station {station}, not {}",
+                at_height(z)
+            );
+        }
     }
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

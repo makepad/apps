@@ -260,6 +260,19 @@ impl<'a> Source<'a> {
                 item = next + 1;
             }
         }
+        // The complement of a predicate that holds in every test build is production code.
+        if cfg == "cfg" && self.word(first) == "not" && self.kind(first + 1) == T::OpenParen
+            && self.after(first + 1) == close && self.word(first + 2) == "any"
+            && self.kind(first + 3) == T::OpenParen && self.after(first + 3) + 1 == close {
+            let end = self.mate[first + 3];
+            let mut item = first + 4;
+            while item < end {
+                let mut next = item;
+                while next < end && self.kind(next) != T::Comma { next = self.after(next); }
+                if next == item + 1 && self.word(item) == "test" { return Ok(false); }
+                item = next + 1;
+            }
+        }
         if self.word(first) == "not" && self.kind(first + 1) == T::OpenParen
             && self.word(first + 2) == "test" && self.mate[first + 1] == first + 3
         {
@@ -388,6 +401,7 @@ impl<'a> Source<'a> {
                 // Commas in a where clause separate bounds in the same item header.
                 T::Comma => past_comma = true,
                 T::KwWhere => past_comma = false,
+                T::Eq if self.let_condition(i, first) => return Context::Block,
                 T::Eq | T::Semi | T::FatArrow | T::KwLet => break,
                 _ if past_comma => {}
                 T::RArrow if i > first && matches!(self.kind(i - 1), T::Or | T::OrOr) => return Context::Block,
@@ -408,6 +422,21 @@ impl<'a> Source<'a> {
         if start < open && self.expression_position(start) { return Context::Literal; }
         if start == open && self.expression_position(self.attr_start(open)) { return Context::Block; }
         Context::Other
+    }
+
+    // Whether the `=` at `eq` initialises the `let` of an `if` or `while` condition, whose
+    // scrutinee cannot be a struct literal: the brace after it opens the body.
+    fn let_condition(&self, eq: usize, first: usize) -> bool {
+        let mut i = eq;
+        while i > first {
+            i = self.before(i);
+            match self.kind(i) {
+                T::KwLet => return i > first && matches!(self.kind(i - 1), T::KwIf | T::KwWhile | T::AndAnd),
+                T::Semi | T::FatArrow | T::Eq => return false,
+                _ => {}
+            }
+        }
+        false
     }
 
     // Anchor a literal to an expression slot. A path followed by braces
@@ -511,7 +540,7 @@ impl<'a> Source<'a> {
     }
 
     fn after_block(&self, end: usize, limit: usize) -> bool {
-        end == limit || name(self.kind(end)) || matches!(self.kind(end),
+        end == limit || self.path_name(end) || matches!(self.kind(end),
             T::KwLet | T::KwReturn | T::KwIf | T::KwMatch | T::KwLoop | T::KwWhile | T::KwFor |
             T::KwBreak | T::KwContinue | T::KwPub | T::KwFn | T::KwUse | T::KwMod | T::KwImpl |
             T::KwStruct | T::KwEnum | T::KwConst | T::Pound | T::DocComment)
@@ -1076,6 +1105,22 @@ mod tests {
         assert_eq!(tree["sample/src/lib.rs"], shared.replace("#[test] fn fixture() { serde_json::Value; }", "").as_bytes());
         let (_, tree) = sample(&shared.replace("fn shared() {}", "fn shared() { serde_json::Value; }"));
         assert!(prepare(&tree, &table, &[]).err().unwrap().contains("serde_json"));
+    }
+
+    #[test]
+    fn test_statements_are_found_in_let_conditions_and_before_self() {
+        for body in ["if let Some(x) = self.next(y) { #[cfg(test)] SEEN.with(|s| s.set(1)); return x; }",
+            "while let Some(cur) = eu { #[cfg(test)] tests::SEEN.with(|s| s.set(1)); eu = None; }",
+            "if a && let Some(cur) = eu { #[cfg(test)] tests::SEEN.with(|s| s.set(1)); }",
+            "#[cfg(test)] { self.seen = true; } self.go();",
+            "#[cfg(any(test, feature = \"support\"))] { 1 } #[cfg(not(any(test, feature = \"support\")))] { 2 }"] {
+            let lib = format!("fn f() {{ {body} }}");
+            Source::parse("src/lib.rs", lib.as_bytes(), 2021).unwrap().scan().unwrap_or_else(|e| panic!("{body}: {e}"));
+        }
+        for bad in ["#[cfg(not(any(feature = \"a\", all(test, unix))))] { 2 }", "let s = S { #[cfg(test)] SEEN.with(1); };"] {
+            let lib = format!("fn f() {{ {bad} }}");
+            assert!(Source::parse("src/lib.rs", lib.as_bytes(), 2021).unwrap().scan().is_err(), "accepted {bad}");
+        }
     }
 
     #[test]

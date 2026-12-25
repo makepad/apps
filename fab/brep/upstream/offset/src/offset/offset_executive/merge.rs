@@ -26,14 +26,19 @@ use crate::boolean::merge::p4::KernelManifoldIntersector;
 use crate::curve::curve::Curve;
 use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::attribute::{AttributeStore, ObjectKey};
+use crate::geom::certified::gamma;
+use crate::geom::extent1d::Extent1d;
+use crate::geom::extent3d::Extent3d;
 use crate::geom::object::ObjectRef;
 use crate::geom::tol::Relation;
 use crate::kernel::Kernel;
-use crate::math::PI;
+use crate::math::{Point3, PI};
+use crate::query::edge::closest_point;
 use crate::sweep::topology_sweep::access::SweepAccess;
 use crate::sweep::topology_sweep::store::{SweepIdentities, SweepStore};
+use crate::topology::brep::p1 as bp1;
 use crate::topology::brep::p2 as bp2;
-use crate::topology::{Brep, BrepId, EdgeId, FaceId, RegionId};
+use crate::topology::{edge, vertex, Brep, BrepId, EdgeId, FaceId, RegionId, VertexId};
 
 use super::p2::OffsetNotifications;
 
@@ -96,7 +101,8 @@ impl SweepIdentities for OffsetMergeIdentities<'_> {
 /// The merge path's tail (cpp:2453–2474): a new merge B-rep with `tolerance` (the
 /// original's) and editing enabled, then `SmMerge(ctx, merge, offset, tolerance,
 /// 20°)` and `PiecewiseMerge(&no_ssi, TRUE, TRUE)`. `no_ssi` relates faces of
-/// `offset` whose surfaces need no intersection. Returns the merged B-rep and hands
+/// `offset` whose surfaces need no intersection, and the faces `first` merge before the others.
+/// Returns the merged B-rep and hands
 /// `offset` back (upstream keeps `m_pOffsetBrep` for its caller to delete), also
 /// when the merge fails.
 ///
@@ -110,7 +116,30 @@ pub(crate) fn merge_offset(
     offset: Brep,
     tolerance: f64,
     no_ssi: &Relation<FaceId, FaceId>,
+    first: &[FaceId],
     notifications: &mut OffsetNotifications<'_>,
+) -> (Result<Brep>, Option<Brep>) {
+    merge_offset_after(
+        kernel,
+        offset,
+        tolerance,
+        no_ssi,
+        first,
+        notifications,
+        unify_coincident_vertex_tolerances,
+    )
+}
+
+/// [`merge_offset`] with `unify` as the step that evens out the corner tolerances before the
+/// faces merge.
+fn merge_offset_after(
+    kernel: &mut Kernel,
+    mut offset: Brep,
+    tolerance: f64,
+    no_ssi: &Relation<FaceId, FaceId>,
+    first: &[FaceId],
+    notifications: &mut OffsetNotifications<'_>,
+    unify: impl FnOnce(&Kernel, &mut Brep) -> Result<()>,
 ) -> (Result<Brep>, Option<Brep>) {
     let Some(bodies) = notifications.merge_identities else {
         return (
@@ -131,11 +160,15 @@ pub(crate) fn merge_offset(
                 skip.relate_pair(sa, sb)?;
             }
         }
-        Ok(())
+        first
+            .iter()
+            .map(|&face| KernelManifoldIntersector::surface_identity(&offset, face))
+            .collect::<Result<Vec<ObjectRef>>>()
     })();
-    if let Err(error) = related {
-        return (Err(error), Some(offset));
-    }
+    let first = match related {
+        Ok(first) => first,
+        Err(error) => return (Err(error), Some(offset)),
+    };
 
     let identities = OffsetMergeIdentities {
         result_brep: notifications.result_brep,
@@ -154,6 +187,12 @@ pub(crate) fn merge_offset(
             )),
             Some(offset),
         );
+    }
+    // the step only prepares the merge: where it cannot answer, the faces merge with the
+    // tolerances they came with; a stop the caller asked for still stops the offset
+    match unify(kernel, &mut offset) {
+        Err(error) if error.is_cancelled() => return (Err(error), Some(offset)),
+        Ok(()) | Err(_) => {}
     }
     let mut next_handle = 0;
     let mut store = SweepStore::new(
@@ -185,7 +224,7 @@ pub(crate) fn merge_offset(
         let angle_tol = 20.0 * PI / 180.0;
         let result =
             store.with_merge(merged, merged, offset_id, merge_tol, angle_tol, |s, id| {
-                s.piecewise_merge_skipping(id, Some(&skip), true, true)
+                s.piecewise_merge_skipping(id, Some(&skip), &first, true, true)
             })?;
         Ok((result, store.take_brep(result)?))
     })();
@@ -203,6 +242,40 @@ pub(crate) fn merge_offset(
         Ok(merged)
     });
     (result, offset)
+}
+
+/// (not upstream, solidcraft#32440) Whether the merge left two edges of `result` in one place:
+/// both run between the same two points, and the middle of one lies on the other, all within
+/// `tol`. The faces on the two edges are then not joined to each other there, so a region they
+/// should bound together is open.
+///
+/// # Errors
+///
+/// Those of the topology queries, the evaluations and the point solves, and the cancel token.
+pub(super) fn leaves_doubled_edge(kernel: &Kernel, result: &Brep, tol: f64) -> Result<bool> {
+    let mut seen: Vec<(EdgeId, [Point3; 2])> = Vec::new();
+    for e in bp1::edges(result, None)? {
+        kernel.check_cancelled(OP)?;
+        let record = result.edge(e)?;
+        let Some(curve) = record.curve.as_ref() else {
+            continue;
+        };
+        let span = record.interval;
+        let start = curve.evaluate_point(kernel, span.min())?;
+        let end = curve.evaluate_point(kernel, span.max())?;
+        let middle = curve.evaluate_point(kernel, span.evaluate(0.5))?;
+        for &(other, [a, b]) in &seen {
+            let same_ends = (start.distance(a) <= tol && end.distance(b) <= tol)
+                || (start.distance(b) <= tol && end.distance(a) <= tol);
+            if same_ends
+                && closest_point(kernel, result, other, middle)?.is_some_and(|p| p.distance <= tol)
+            {
+                return Ok(true);
+            }
+        }
+        seen.push((e, [start, end]));
+    }
+    Ok(false)
 }
 
 /// (not upstream: upstream's attributes stay on the objects.) The merged B-rep takes
@@ -234,3 +307,274 @@ fn rename_merged_attributes(
         None => Some(key),
     })
 }
+
+/// Whether raising a vertex to `want` keeps its ball clear of a far entity at `other_tol`
+/// across a distance lower bound `apart` (NaN returns `false`).
+fn stays_clear(want: f64, other_tol: f64, apart: f64) -> bool {
+    want + other_tol < apart
+}
+
+/// Grid cell index for coordinate `coord` at cell width `cell`, or `None` if `coord / cell`
+/// is not finite or lies outside a safe integer range for neighbour offsets.
+fn cell_coord(coord: f64, cell: f64) -> Option<i64> {
+    // Guard against i64 overflow (including +/-1 neighbour steps); 2^52 stays exact in f64.
+    const LIMIT: f64 = 4_503_599_627_370_496.0;
+    let q = (coord / cell).floor();
+    if q.is_finite() && (-LIMIT..=LIMIT).contains(&q) {
+        Some(q as i64)
+    } else {
+        None
+    }
+}
+
+/// Certified lower bound on the distance from `p` to the axis-aligned box `bx`.
+fn point_to_box_lower_bound(p: Point3, bx: &Extent3d) -> f64 {
+    let mn = bx.min;
+    let mx = bx.max;
+    let clamped = Point3::new(
+        p.x.max(mn.x).min(mx.x),
+        p.y.max(mn.y).min(mx.y),
+        p.z.max(mn.z).min(mx.z),
+    );
+    p.distance(clamped) - gamma(8) * (p.length() + clamped.length())
+}
+
+/// Proves by box subdivision over `interval` that every point of `curve` lies strictly farther
+/// than `reach` from `p`. Returns `false` if any piece cannot be proved clear within the box
+/// budget.
+fn point_clears_curve(
+    kernel: &Kernel,
+    p: Point3,
+    curve: &Curve,
+    interval: Extent1d,
+    reach: f64,
+) -> Result<bool> {
+    const MAX_BOXES: usize = 64;
+    let mut stack = vec![interval];
+    let mut boxes = 0usize;
+    while let Some(ivl) = stack.pop() {
+        kernel.check_cancelled(OP)?;
+        let Some(bx) = curve.certified_bounding_box(kernel, &ivl)? else {
+            return Ok(false);
+        };
+        if !bx.is_defined() {
+            return Ok(false);
+        }
+        if point_to_box_lower_bound(p, &bx) > reach {
+            continue;
+        }
+        boxes += 1;
+        let mid = 0.5 * (ivl.min() + ivl.max());
+        if boxes >= MAX_BOXES || !(mid > ivl.min() && mid < ivl.max()) {
+            return Ok(false);
+        }
+        stack.push(Extent1d::from_min_max(ivl.min(), mid));
+        stack.push(Extent1d::from_min_max(mid, ivl.max()));
+    }
+    Ok(true)
+}
+
+/// Checks that raising `vid` to `want` keeps its ball clear of every other vertex and every
+/// non-incident edge on each face `vid` bounds, using `applied` tolerances for vertices already
+/// accepted and stored tolerances for the rest.
+fn vertex_raise_stays_clear(
+    kernel: &Kernel,
+    offset: &Brep,
+    vid: VertexId,
+    want: f64,
+    faces: &BTreeSet<FaceId>,
+    applied: &BTreeMap<VertexId, f64>,
+) -> Result<bool> {
+    let v = offset.vertex(vid)?;
+    let mut checked_verts = BTreeSet::new();
+    let mut checked_edges = BTreeSet::new();
+    for &fid in faces {
+        kernel.check_cancelled(OP)?;
+        let face = offset.face(fid)?;
+        for &lid in &face.loops {
+            let lp = offset.loop_(lid)?;
+            for &eu in &lp.edges {
+                let eid = eu.edge;
+                if !checked_edges.insert(eid) {
+                    continue;
+                }
+                let start = edge::start_vertex(offset, eid)?;
+                let end = edge::end_vertex(offset, eid)?;
+                let incident = start == Some(vid) || end == Some(vid);
+                for other_id in [start, end].into_iter().flatten() {
+                    if other_id == vid || !checked_verts.insert(other_id) {
+                        continue;
+                    }
+                    let other_v = offset.vertex(other_id)?;
+                    let apart = v.point.distance(other_v.point)
+                        - gamma(8) * (v.point.length() + other_v.point.length());
+                    let other_tol = applied.get(&other_id).copied().unwrap_or(other_v.tolerance);
+                    if !stays_clear(want, other_tol, apart) {
+                        return Ok(false);
+                    }
+                }
+                if !incident {
+                    let ed = offset.edge(eid)?;
+                    let Some(curve) = ed.curve.as_ref() else {
+                        return Ok(false);
+                    };
+                    if !point_clears_curve(
+                        kernel,
+                        v.point,
+                        curve,
+                        ed.interval,
+                        want + ed.tolerance,
+                    )? {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// (Not upstream, solidcraft#35124.) Before [`piecewise_merge_skipping`] merges the
+/// unmerged faces of `offset` one at a time, faces meeting at the same offset corner
+/// carry separate copies of that vertex, which can hold different tolerances (for
+/// example when an extended wall face's edges took a wider drop tolerance while a
+/// neighbouring planar floor kept the body's). Merging in arbitrary face order then
+/// makes whether that corner absorbs a nearby tangent crossing depend on which face
+/// is merged first. Raising each copy to the largest tolerance held at that corner
+/// (without chaining across corners and only when clear of every other vertex and
+/// non-incident edge on its own faces at the applied tolerances) gives every face
+/// meeting the corner the same tolerance before any merge runs.
+fn unify_coincident_vertex_tolerances(kernel: &Kernel, offset: &mut Brep) -> Result<()> {
+    let body_tol = offset.tolerance();
+    if !(body_tol.is_finite() && body_tol > 0.0) {
+        return Ok(());
+    }
+    let mut entries = Vec::new();
+    let mut min_tol = f64::INFINITY;
+    let mut max_tol = 0.0_f64;
+    for &vid in offset.vertex_list() {
+        kernel.check_cancelled(OP)?;
+        let Ok(v) = offset.vertex(vid) else {
+            continue;
+        };
+        if !(v.point.x.is_finite()
+            && v.point.y.is_finite()
+            && v.point.z.is_finite()
+            && v.tolerance.is_finite()
+            && v.tolerance > 0.0)
+        {
+            continue;
+        }
+        let faces: BTreeSet<FaceId> = vertex::faces(offset, vid)?.into_iter().collect();
+        if faces.is_empty() {
+            continue;
+        }
+        min_tol = min_tol.min(v.tolerance);
+        max_tol = max_tol.max(v.tolerance);
+        entries.push((vid, v.point, v.tolerance, faces));
+    }
+    // Equal tolerances everywhere: no vertex can take a larger tolerance from a neighbour.
+    if entries.len() < 2 || max_tol <= min_tol {
+        return Ok(());
+    }
+
+    let mut grid: BTreeMap<(i64, i64, i64), Vec<usize>> = BTreeMap::new();
+    let mut ungridded = Vec::new();
+    for (idx, (_, p, _, _)) in entries.iter().enumerate() {
+        kernel.check_cancelled(OP)?;
+        if let (Some(cx), Some(cy), Some(cz)) = (
+            cell_coord(p.x, body_tol),
+            cell_coord(p.y, body_tol),
+            cell_coord(p.z, body_tol),
+        ) {
+            grid.entry((cx, cy, cz)).or_default().push(idx);
+        } else {
+            ungridded.push(idx);
+        }
+    }
+
+    let mut target: BTreeMap<VertexId, f64> = BTreeMap::new();
+    let mut record_pair = |i: usize, j: usize| {
+        let (Some((vi, pi, ti, fi)), Some((vj, pj, tj, fj))) = (entries.get(i), entries.get(j))
+        else {
+            return;
+        };
+        if !fi.is_disjoint(fj) {
+            return;
+        }
+        if pi.distance(*pj) <= body_tol {
+            if *tj > *ti {
+                let entry = target.entry(*vi).or_insert(*ti);
+                *entry = entry.max(*tj);
+            }
+            if *ti > *tj {
+                let entry = target.entry(*vj).or_insert(*tj);
+                *entry = entry.max(*ti);
+            }
+        }
+    };
+
+    for (&(cx, cy, cz), bucket) in &grid {
+        kernel.check_cancelled(OP)?;
+        for &i in bucket {
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        let Some(neighbours) = grid.get(&(cx + dx, cy + dy, cz + dz)) else {
+                            continue;
+                        };
+                        for &j in neighbours {
+                            kernel.check_cancelled(OP)?;
+                            if j > i {
+                                record_pair(i, j);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for &i in &ungridded {
+        kernel.check_cancelled(OP)?;
+        for j in 0..entries.len() {
+            kernel.check_cancelled(OP)?;
+            if j != i && (j > i || !ungridded.contains(&j)) {
+                record_pair(i, j);
+            }
+        }
+    }
+    if target.is_empty() {
+        return Ok(());
+    }
+
+    let face_map: BTreeMap<VertexId, BTreeSet<FaceId>> = entries
+        .into_iter()
+        .map(|(vid, _, _, faces)| (vid, faces))
+        .collect();
+    // Accept raises in deterministic VertexId order against already-accepted tolerances so every
+    // accepted vertex stays clear of every other vertex and non-incident edge at the tolerances
+    // that are actually applied, without a rejected vertex blocking a valid neighbour raise.
+    let mut applied: BTreeMap<VertexId, f64> = BTreeMap::new();
+    for (vid, want) in target {
+        kernel.check_cancelled(OP)?;
+        let v = offset.vertex(vid)?;
+        if !(want > v.tolerance && want.is_finite()) {
+            continue;
+        }
+        let Some(faces) = face_map.get(&vid) else {
+            continue;
+        };
+        if vertex_raise_stays_clear(kernel, offset, vid, want, faces, &applied)? {
+            applied.insert(vid, want);
+        }
+    }
+    for (vid, want) in applied {
+        vertex::set_tolerance(offset, vid, want, true, false)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "merge_tests.rs"]
+mod tests;
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

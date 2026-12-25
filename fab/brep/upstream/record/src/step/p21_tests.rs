@@ -215,6 +215,66 @@ FILE_NAME('a');junk').;ENDSEC;DATA;ENDSEC;END-ISO-10303-21;"
         assert_eq!(name(3).as_deref(), Some("SOME_SHRT"));
     }
 
+    /// The table is ISO's short-names file in short-name order, each short and each long name
+    /// once, which the binary search in [`long_name`] needs.
+    #[test]
+    fn the_short_names_are_sorted_and_each_name_is_once() {
+        assert!(
+            SHORT_NAMES.windows(2).all(|w| w[0].0 < w[1].0),
+            "sorted by short name, no repeats"
+        );
+        let longs: std::collections::BTreeSet<_> =
+            SHORT_NAMES.iter().map(|(_, long)| *long).collect();
+        assert_eq!(
+            longs.len(),
+            SHORT_NAMES.len(),
+            "a long name given two short names"
+        );
+        for (short, long) in SHORT_NAMES {
+            assert_eq!(long_name(short.to_string()), long);
+        }
+    }
+
+    /// #36579's names: the representation, the units of a complex instance and a cylinder's
+    /// surface, written short, read as their long names.
+    #[test]
+    fn the_short_names_of_an_nx_ap203_file_read_as_their_long_names() {
+        let ex = parse(&data(
+            "#1=ABSR('',(#2),#3);#2=CYLSRF('',#4,5.);#3=(GMRPCN(3)GUAC((#5))RPRCNT('',''));\
+             #5=(LNGUNT()NMDUNT(*)SUNT(.MILLI.,.METRE.));",
+        ))
+        .unwrap();
+        let name = |id: u64| ex.get(id).map(|e| e.name().to_string());
+        assert_eq!(
+            name(1).as_deref(),
+            Some("ADVANCED_BREP_SHAPE_REPRESENTATION")
+        );
+        assert_eq!(name(2).as_deref(), Some("CYLINDRICAL_SURFACE"));
+        let parts = |id: u64| {
+            let e = ex.get(id).unwrap();
+            [
+                "GEOMETRIC_REPRESENTATION_CONTEXT",
+                "GLOBAL_UNIT_ASSIGNED_CONTEXT",
+                "REPRESENTATION_CONTEXT",
+                "LENGTH_UNIT",
+                "NAMED_UNIT",
+                "SI_UNIT",
+            ]
+            .into_iter()
+            .filter(|n| e.has(n))
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            parts(3),
+            [
+                "GEOMETRIC_REPRESENTATION_CONTEXT",
+                "GLOBAL_UNIT_ASSIGNED_CONTEXT",
+                "REPRESENTATION_CONTEXT"
+            ]
+        );
+        assert_eq!(parts(5), ["LENGTH_UNIT", "NAMED_UNIT", "SI_UNIT"]);
+    }
+
     #[test]
     fn an_apostrophe_the_writer_did_not_double_stays_in_the_text() {
         // Some writers put names like `Brut d'usinage` in strings without doubling the quote

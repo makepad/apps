@@ -191,6 +191,13 @@ fn up(x: f64, n: usize) -> f64 {
     x * (1.0 + gamma(n))
 }
 
+/// At least `num / (den den)`, for a non-negative `num` and a positive `den`: the square, the
+/// quotient and the multiplication in [`up`] are three roundings. The denominator is never
+/// rounded up on its own, as that would shrink the quotient below the exact one (#35678).
+fn over_square(num: f64, den: f64) -> f64 {
+    up(num / (den * den), 3)
+}
+
 /// At least the curvature of a rail offset `reach` in the plane from an edge whose
 /// curvature is at most `curvature`: `curvature / (1 - reach curvature)`, rounded up. `None`
 /// where `reach curvature >= 1` (the offset may fold: no bound), or for a non-finite or
@@ -408,7 +415,7 @@ fn spline_curvature(
         most = most.max(up(r.length(), 5) + e);
     }
     let far = if at_start { hi } else { lo };
-    Ok(Some((up(most / up(lead * lead, 1), 1), far)))
+    Ok(Some((over_square(most, lead), far)))
 }
 
 /// The edge `curve`'s [`EdgeBend`] next to its end at `param` (`at_start`: its interval's
@@ -430,7 +437,7 @@ fn edge_bend(
             if !above(small, EFF_ZERO) {
                 return Ok(None);
             }
-            (up(big / up(small * small, 1), 1), other)
+            (over_square(big, small), other)
         }
         CurveKind::BSpline(c) => {
             let Some((curvature, end)) = spline_curvature(c, param, at_start, tangent)? else {

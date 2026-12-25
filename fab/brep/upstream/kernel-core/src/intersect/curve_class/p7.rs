@@ -155,6 +155,7 @@ use crate::nurbs::knots::Side;
 use crate::query::face::p1 as qf1;
 use crate::query::face::p2 as qf2;
 use crate::surface::surface::{Surface, SurfaceKind};
+use crate::topology::proto_topology::p2::VD_TOL_FACTOR;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
 
 use super::p1::{
@@ -170,6 +171,15 @@ const OP_FACE: &str = "intersect::curve_class::p7::classify_face_interval";
 const OP_PARTIAL: &str = "intersect::curve_class::p7::test_for_partial_coincident_edges";
 const OP_FILLET: &str = "intersect::curve_class::p7::set_do_filleting_geometry";
 const OP_GEOM: &str = "intersect::curve_class::p7";
+
+/// How many roundings of a solve onto a seam a vertex may lie off the seam and still be
+/// on it, for [`CurveClassification::has_near_misses`]: the surface intersector solves a
+/// seam crossing to `SM_EFF_ZERO * (1 + size)` (`root_beside_seam`), and a vertex placed
+/// so lies off the seam by that rounding times the crossing's conditioning. Two crossing
+/// cylinders of radius 2000 to 5000 at a sine of 0.8 put their vertices 1.12 roundings
+/// off; 16 leaves a margin of 14 over that, and keeps a real offset of a part's size
+/// (a cut 2e-5 beside a seam 2e5 from the origin) a near miss.
+const SOLVED_SEAM_ROUNDINGS: f64 = 16.0;
 
 /// `SM_UNDEF_ULONG`: the loop index of a touch found without a target list.
 pub const UNDEF_LOOP_INDEX: u64 = 123_456_789;
@@ -734,7 +744,9 @@ impl<O: ClassObject> CurveClassification<O> {
     /// `in_surface_gaps` and a surface 1 (see [`PointClassification::gap_3d`]). A vertex
     /// end that far off is measured again across the curve within surface 1, when the
     /// classification has a surface 1 and a UV curve 1 on it ([`Self::gap_across_curve`]),
-    /// and is a near miss only when that gap reaches the threshold too: an offset along
+    /// and is a near miss only when that gap reaches the threshold too, at least the
+    /// rounding of a solve onto the seam at the vertex's size (`SOLVED_SEAM_ROUNDINGS`,
+    /// within the vertex's zone tolerance): an offset along
     /// the curve or off the surface leaves no sliver beside the curve (deviation, see the
     /// file header). A coincident edge's gap is counted as upstream.
     ///
@@ -773,7 +785,23 @@ impl<O: ClassObject> CurveClassification<O> {
                 Some(s) => self.gap_across_curve(k, geometry, pc, t, end, s)?,
                 None => None,
             };
-            if across.is_some_and(|gap| gap < near_miss_dist_3d) {
+            // a vertex the surface intersector solved onto the seam is off it by its
+            // solve's rounding, `SM_EFF_ZERO` times `1 + size`, times the crossing's
+            // conditioning; a large part's vertex is no nearer a miss for that. Past the
+            // fixed floor the floor is `SOLVED_SEAM_ROUNDINGS` of those roundings at the
+            // vertex's size (`max(1, size)`: nothing changes below unit size), never past
+            // the vertex's zone tolerance
+            let mut floor = near_miss_dist_3d;
+            if let Some((_, size)) = across {
+                let solved = SOLVED_SEAM_ROUNDINGS * EFF_ZERO * max2(1.0, size);
+                if solved > floor {
+                    floor = max2(
+                        floor,
+                        min2(solved, object_zone_tol_3d(k, geometry, pc.object())?),
+                    );
+                }
+            }
+            if across.is_some_and(|(gap, _)| gap < floor) {
                 return Ok(false);
             }
             // A shared classification boundary is the same vertex from
@@ -818,14 +846,11 @@ impl<O: ClassObject> CurveClassification<O> {
                 }
             }
             let threshold = if on_curve && !self.edge_runs_beside(k, geometry, pc)? {
-                max2(
-                    near_miss_dist_3d,
-                    object_zone_tol_3d(k, geometry, pc.object())?,
-                )
+                max2(floor, object_zone_tol_3d(k, geometry, pc.object())?)
             } else {
-                near_miss_dist_3d
+                floor
             };
-            Ok(across.is_none_or(|gap| gap >= threshold))
+            Ok(across.is_none_or(|(gap, _)| gap >= threshold))
         };
 
         for ivl in self.intervals() {
@@ -1108,7 +1133,8 @@ impl<O: ClassObject> CurveClassification<O> {
     /// `end`, its start without) across the curve within `surface`: the component of the
     /// vertex's offset from `C(t)` along `n × C'(t)`, `n` the surface normal at the UV
     /// curve 1's point, which shares the curve's parameter (the seam's `CrvOnSurf` and
-    /// its UV curve). The tangent is the interval's own, from its side of `t`. `None`
+    /// its UV curve), with the vertex's size (its largest coordinate). The tangent is the
+    /// interval's own, from its side of `t`. `None`
     /// where that direction is not available: no curve or UV curve 1, a vanishing
     /// tangent or normal, or an evaluation that fails.
     ///
@@ -1125,7 +1151,7 @@ impl<O: ClassObject> CurveClassification<O> {
         t: f64,
         end: bool,
         surface: &Surface,
-    ) -> Result<Option<f64>> {
+    ) -> Result<Option<(f64, f64)>> {
         let (Some(curve), Some(uv_curve)) = (
             self.curve().and_then(|c| geometry.curve(c)),
             self.uv_curve1().and_then(|c| geometry.curve(c)),
@@ -1151,7 +1177,10 @@ impl<O: ClassObject> CurveClassification<O> {
         let Some(vertex) = ignored(pc.find_obj_point_3d(k, geometry))? else {
             return Ok(None);
         };
-        Ok(Some((vertex - point).dot(across).abs()))
+        Ok(Some((
+            (vertex - point).dot(across).abs(),
+            vertex.max_dimension(),
+        )))
     }
 
     /// Whether interval `index` of `self` or of its partner `other` (`self` again to
@@ -1363,6 +1392,34 @@ impl<O: ClassObject> CurveClassification<O> {
                 let near_vertex = tgt_end.gap_3d(k, geometry, None)? > scaled_zero() * 100.0;
                 let tight_crv_xsect = tgt_beg.gap_3d(k, geometry, None)? < scaled_zero() * 100.0;
 
+                // Not upstream (tangency-labs/solidcraft#35136): the case-2 heuristic takes a
+                // short run that crosses the edge at one end and ends near a vertex for a
+                // mislabel, and removes its vertex end, which joins the run to its neighbour
+                // past the vertex. A run proved to lie within the intersection tolerance of the
+                // edge over its whole length, by enclosure ([`Curve::proved_near`], as #3339
+                // proves a run along a seam), is no mislabel: it is coincident with the edge, as
+                // a straight run on a straight edge is by certificate (#15718), and the vertex
+                // end is a real event. Joined across it, the run took the neighbour's class:
+                // where a tool's end face cut a face that the tool's corner grazed within the
+                // tolerance, the run along one corner edge was labelled as on the other corner
+                // edge beyond their common vertex, its edge definition found no vertex on that
+                // edge at its start, and the cut was left open there. As for a seam (#3339)
+                // the run must also lie inside the other face (its mate's middle on a face):
+                // a run along an edge of each operand is two edges a hair less than tangent,
+                // which touch at one point (docs/booleans.md §6), and the heuristic still
+                // shortens it towards that point. And the vertex must stay a vertex of its own
+                // (`run_vertex_is_crowded`): where the curve's next point on either side of it
+                // lies within the imprint's combine radius, the heuristic removes the run. And the
+                // curve must go on past the vertex: a run the curve ends with has no neighbour
+                // there to be joined to and take the class of, and the heuristic removes it as
+                // before (a block's bottom plane over the end of a curvature-continuous round of
+                // a slab's top edge: the whole curve is such a run, 5e-4 to 8e-3 long, and with
+                // it kept the union merged a solid into the outside).
+                let ends_at_vertex = if ii < 2 {
+                    index.checked_add(1).is_none_or(|next| next >= self.size())
+                } else {
+                    index == 0
+                };
                 if !rtn
                     && tgt_end.point_class() == PointClassType::Vertex
                     && near_vertex
@@ -1370,6 +1427,28 @@ impl<O: ClassObject> CurveClassification<O> {
                     && (cm_len < edge_len / 10.0
                         || cm_len < total_cc_len / 10.0
                         || cm_len < EFF_ZERO_SQRT)
+                    && (on_surface
+                        || ends_at_vertex
+                        || mate_mid.point_class() != PointClassType::Face
+                        || tgt_class.run_vertex_is_crowded(
+                            k,
+                            geometry,
+                            tgt_curve_3d,
+                            mate_owner,
+                            index,
+                            ii < 2,
+                        )?
+                        || !SeamProofs::proved_near(
+                            proofs.as_deref_mut(),
+                            k,
+                            SeamRun {
+                                curve: tgt_class.curve(),
+                                edge: edge_obj,
+                                tolerance: xsect_tol_3d,
+                            },
+                            (tgt_curve_3d, &tgt_ivl.interval),
+                            (edge_curve, &edge_ivl),
+                        )?)
                 {
                     // remove the non-vertex end of the interval
                     position = end_end;
@@ -1400,6 +1479,72 @@ impl<O: ClassObject> CurveClassification<O> {
 
         // arrive here when no removable coincident-maybe segments were found
         Ok((CoincidentMaybe::No, position))
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#35136): whether the vertex that ends interval
+    /// `index` of this classification of the 3D curve `curve`, a run along an edge (at the
+    /// interval's max when `at_max`, else its min), is crowded: the curve's boundary before
+    /// it (the run's other end) or after it (the far end of the next interval) lies within
+    /// the radius the imprint combines two vertex definitions in, `VD_TOL_FACTOR` times
+    /// their summed tolerances. `mate` is the other classification of the curve.
+    ///
+    /// A run kept there needs a vertex of its own between two points the imprint does not
+    /// hold apart from it. A tool corner 1e-7 above the face its end face cuts, whose wall
+    /// crosses that face 5e-5 from the corner, was made one vertex with the crossing, had to
+    /// cover the whole run and reached the next vertex (`MergedVertexReaches`); one whose
+    /// other wall crosses the face 2.5e-5 past the corner gave a body that was not closed.
+    /// Both cuts build with the run removed. The factor for exactly placed definitions
+    /// (`EXACT_TOL_FACTOR`) is not taken: the second cut's two points are exactly placed.
+    ///
+    /// A run within the intersection tolerance is a speck, one point, and `false` here:
+    /// `CleanupAndValidate`'s degenerate rule collapses it onto its vertex, where removing
+    /// its vertex end would lose the vertex.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::InvalidInput`] for `index` past either classification; those of the
+    /// curve evaluations and of the objects' zone tolerances.
+    fn run_vertex_is_crowded(
+        &self,
+        k: &Kernel,
+        geometry: &impl ClassGeometry<O>,
+        curve: &Curve,
+        mate: &Self,
+        index: usize,
+        at_max: bool,
+    ) -> Result<bool> {
+        let zone = self.src_zone_tol_3d();
+        let speck_tol = xsect_tol_3d_from_zones(k, zone, zone);
+        if curve_is_degenerate(k, Some(curve), &self.at(index)?.interval, speck_tol)? {
+            return Ok(false);
+        }
+        let next = if at_max {
+            index.checked_add(1).filter(|&i| i < self.size())
+        } else {
+            index.checked_sub(1)
+        };
+        for i in [Some(index), next].into_iter().flatten() {
+            let (piece, mate_piece) = (self.at(i)?, mate.at(i)?);
+            let mut summed = 0.0;
+            for end in [
+                [&piece.start, &mate_piece.start],
+                [&piece.end, &mate_piece.end],
+            ] {
+                let mut tolerance: f64 = 0.0;
+                for pc in end {
+                    tolerance = tolerance
+                        .max(pc.src_zone_tol_3d())
+                        .max(pc.obj_zone_tol_3d(k, geometry)?);
+                }
+                summed += tolerance;
+            }
+            let start = curve.evaluate_point(k, piece.interval.min())?;
+            let end = curve.evaluate_point(k, piece.interval.max())?;
+            if start.distance(end) <= VD_TOL_FACTOR * summed {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Classifies interval `index`, known to lie on `face`, against it
@@ -1847,7 +1992,22 @@ fn set_do_filleting_geometry_with<O: ClassObject>(
         let end_end_close = this_end[0].closer_than(xsect_tol_3d, other_end[0]);
 
         // ThisStartPoint drop to OtherEdge->Curve
-        let start_guess = if start_start_close {
+        // At a closed seam the same point has two parameters. Choose the
+        // representative from the direction into this arc, not endpoint order:
+        // reversed traversal starts at the other curve's upper end and ends at
+        // its lower end. Choosing the opposite representative trims the
+        // complementary arc even though both endpoints still agree.
+        // A perpendicular tie (dot exactly zero) tells nothing about direction. It goes to
+        // the end representative because the reversal test below, which also sees such a
+        // tie when both ends sit on the seam, reads `<= 0.0` as reversed: the guess and
+        // the reversal then agree about one and the same arc.
+        let start_guess = if start_start_close && start_end_close {
+            Some(if this_start[1].dot(other_start[1]) <= 0.0 {
+                other_end_guess
+            } else {
+                other_start_guess
+            })
+        } else if start_start_close {
             Some(other_start_guess)
         } else if start_end_close {
             Some(other_end_guess)
@@ -1865,7 +2025,13 @@ fn set_do_filleting_geometry_with<O: ClassObject>(
         );
 
         // ThisEndPoint drop to OtherEdge->Curve
-        let end_guess = if end_end_close {
+        let end_guess = if end_start_close && end_end_close {
+            Some(if this_end[1].dot(other_end[1]) <= 0.0 {
+                other_start_guess
+            } else {
+                other_end_guess
+            })
+        } else if end_end_close {
             Some(other_end_guess)
         } else if end_start_close {
             Some(other_start_guess)
@@ -1889,8 +2055,49 @@ fn set_do_filleting_geometry_with<O: ClassObject>(
         if !start_drop.success || !end_drop.success {
             return Ok(());
         }
-        let other_start_param = start_drop.parameter;
-        let other_end_param = end_drop.parameter;
+        let mut other_start_param = start_drop.parameter;
+        let mut other_end_param = end_drop.parameter;
+
+        // Not upstream (#3683): an end of this edge on a closed other edge's seam (within
+        // the tolerance of either of its ends) drops to either end of the other's interval,
+        // and the guess picks one. This edge runs along the piece of the other edge that
+        // holds its own midpoint: where the midpoint lies on the other edge, within the
+        // tolerance, outside the drops' range, the end on the seam is taken at the
+        // interval's other end. Elsewhere the drops stand as upstream has them.
+        let other_closed = other_start[0].closer_than(xsect_tol_3d, other_end[0]);
+        let start_on_seam = other_closed && (start_start_close || start_end_close);
+        let end_on_seam = other_closed && (end_start_close || end_end_close);
+        if start_on_seam != end_on_seam {
+            let mid = sample(this_edge_curve, this_edge_ivl.evaluate(0.5))?[0];
+            let mid_drop = ignored(other_edge_curve.drop_point(
+                k,
+                &other_edge_ivl,
+                mid,
+                None,
+                xsect_tol_3d,
+                None,
+                SolverOperation::Minimize,
+            ))?;
+            if let Some(t) = mid_drop.filter(|d| d.success).map(|d| d.parameter) {
+                let on_other = sample(other_edge_curve, t)?[0].closer_than(xsect_tol_3d, mid);
+                let lo = min2(other_start_param, other_end_param);
+                let hi = max2(other_start_param, other_end_param);
+                if on_other && (t < lo || t > hi) {
+                    let across = |u: f64| {
+                        if u - other_edge_ivl.min() < other_edge_ivl.max() - u {
+                            other_edge_ivl.max()
+                        } else {
+                            other_edge_ivl.min()
+                        }
+                    };
+                    if start_on_seam {
+                        other_start_param = across(other_start_param);
+                    } else {
+                        other_end_param = across(other_end_param);
+                    }
+                }
+            }
+        }
 
         // copy pOtherEdgeCurve
         let mut copy = other_edge_curve.copy(k)?;
@@ -1908,11 +2115,12 @@ fn set_do_filleting_geometry_with<O: ClassObject>(
         // were left outside the copy's natural interval)
         ignored(copy.edit_parameterization_exactly(k, &this_edge_ivl))?;
 
-        // when needed reverse parameterization
-        if (((start_start_close && start_end_close) || (end_start_close && end_end_close))
-            && this_start[1].dot(other_start[1]) <= 0.0)
-            || (((!start_start_close || !start_end_close) && (!end_start_close || !end_end_close))
-                && other_start_param > other_end_param)
+        // when needed reverse parameterization: by the tangents at the seam when both ends
+        // are on it, else by the order of the drops (not upstream, #3683: upstream took the
+        // tangents with one end on the seam too, this edge's at its start against the other
+        // edge's at the seam, which are not at one point when only the end is on it)
+        if (start_on_seam && end_on_seam && this_start[1].dot(other_start[1]) <= 0.0)
+            || (!(start_on_seam && end_on_seam) && other_start_param > other_end_param)
         {
             ignored(copy.reverse_parameterization(k, &this_edge_ivl))?;
         }
@@ -2664,11 +2872,14 @@ trait FaceQueries<O: ClassObject> {
     ) -> Result<()>;
 }
 
-/// Not upstream (#21421): `point`, the fillet's vertex position that
+/// Not upstream (#21421, #31120): `point`, the fillet's vertex position that
 /// [`set_do_filleting_geometry_with`] gives the body's vertex `v`, put on a seam of a face of
 /// `v` when its point on that seam lies within the vertex's tolerance of `point` and
-/// `1000 * EFF_ZERO` or more from it; otherwise `point` as it is. A `point` nearer the seam
-/// than that is on it as the seam check sees it, and keeps upstream's bits.
+/// `1000 * EFF_ZERO` or more from it; otherwise `point` as it is. When `v` already sits on a
+/// singular pole of a closed incident face (`vertex::poles_at`) and `point` leaves any of
+/// those poles, `v`'s current pole position is kept unchanged instead of snapping off the pole
+/// along the seam (which would expose an unedged seam stub). A `point` nearer the seam
+/// than `1000 * EFF_ZERO` is on it as the seam check sees it, and keeps the incoming bits.
 ///
 /// The seams are those `v` is on now (its point within `1000 * EFF_ZERO` of the face's seam,
 /// `IsOnSeam`), so that taking the fillet's position does not move the vertex off a seam it
@@ -2706,6 +2917,17 @@ fn onto_seam(k: &Kernel, b: &Brep, v: VertexId, point: Point3) -> Result<Point3>
     let near_miss = 1000.0 * EFF_ZERO;
     let tolerance = vertex::tolerance(b, v)?;
     let old = b.vertex(v)?.point;
+    // Keep a vertex that already sits on a closed face's singular pole on that pole:
+    // pulling it off along the seam exposes an unedged seam stub (`Face missing SeamEdge`).
+    let on_poles = vertex::poles_at(k, b, v, old)?;
+    if !on_poles.is_empty() {
+        let after_poles = vertex::poles_at(k, b, v, point)?;
+        return Ok(if on_poles.iter().any(|pole| !after_poles.contains(pole)) {
+            old
+        } else {
+            point
+        });
+    }
     // The seams, as (face, constant direction).
     let mut seams: Vec<(FaceId, SurfParamType)> = Vec::new();
     for f in vertex::faces(b, v)? {
@@ -3945,36 +4167,23 @@ fn ruling_frame(
     domain: Extent1d,
 ) -> Result<Option<([Ivl; 3], [Ivl; 3])>> {
     const MARGIN: f64 = 1e-12;
-    let swap_uv = matches!(surface.kind(), SurfaceKind::Cone(cone) if cone.rev.swap_uv());
-    if !(matches!(seam.kind(), CurveKind::Line(_)) || constant_angle_uv_line(uv_seam, swap_uv)) {
+    let SurfaceKind::Cone(cone) = surface.kind() else {
+        return Ok(None);
+    };
+    let swap_uv = cone.rev.swap_uv();
+    let const_angle = constant_angle_uv_line(uv_seam, swap_uv);
+    if !(matches!(seam.kind(), CurveKind::Line(_)) || const_angle) {
         return Ok(None);
     }
     let stations = [domain.min(), domain.mid(), domain.max()];
     let mut points = Vec::with_capacity(3);
-    let mut normals = Vec::with_capacity(3);
     for t in stations {
         let Some(point) = ignored(seam.evaluate_point(k, t))? else {
             return Ok(None);
         };
-        let Some(uv) = ignored(uv_seam.evaluate_point(k, t))? else {
-            return Ok(None);
-        };
-        let Some(normal) =
-            ignored(surface.evaluate_normal(k, Point2::new(uv.x, uv.y), Side::Left, Side::Left))?
-        else {
-            return Ok(None);
-        };
         points.push(point);
-        normals.push(normal);
     }
-    let (Some(&p0), Some(&p1), Some(&p2), Some(&n0), Some(&n1), Some(&n2)) = (
-        points.first(),
-        points.get(1),
-        points.get(2),
-        normals.first(),
-        normals.get(1),
-        normals.get(2),
-    ) else {
+    let (Some(&p0), Some(&p1), Some(&p2)) = (points.first(), points.get(1), points.get(2)) else {
         return Ok(None);
     };
     let line = p2 - p0;
@@ -3983,14 +4192,41 @@ fn ruling_frame(
         return Ok(None);
     }
     let direction = line / length;
-    let scale = 1.0 + length;
-    let straight = (p1 - p0).cross(direction).length() <= MARGIN * scale;
+    let scale = 1.0 + length.max(p0.max_dimension()).max(p2.max_dimension());
+    let straight_err = (p1 - p0).cross(direction).length();
+    if !straight_err.is_finite() || straight_err > MARGIN * scale {
+        return Ok(None);
+    }
+    // Derive the meridian plane directly from the cone's analytic placement when the
+    // seam is a constant-angle ruling, before sampling NURB normals: on a small-radius
+    // cylinder or cone far from the origin (`|origin| / radius >> 1`), NURB derivative
+    // cancellation makes `evaluate_normal` vary by > `1e-12` across stations even though
+    // the analytic meridian plane `(P - O) · (Z × R(u)) = 0` is exact, and the fallback's
+    // `MARGIN * (1 + |p0|)` bloat swamps `near_miss_dist_3d` (1e-9).
+    if const_angle {
+        if let Some(frame) = analytic_cone_meridian_frame(k, cone, uv_seam, domain, p0, p2)? {
+            return Ok(Some(frame));
+        }
+    }
+    let mut normals = Vec::with_capacity(3);
+    for t in stations {
+        let Some(uv) = ignored(uv_seam.evaluate_point(k, t))? else {
+            return Ok(None);
+        };
+        let Some(normal) =
+            ignored(surface.evaluate_normal(k, Point2::new(uv.x, uv.y), Side::Left, Side::Left))?
+        else {
+            return Ok(None);
+        };
+        normals.push(normal);
+    }
+    let (Some(&n0), Some(&n1), Some(&n2)) = (normals.first(), normals.get(1), normals.get(2))
+    else {
+        return Ok(None);
+    };
     let same_normal = (n1 - n0).length() <= MARGIN && (n2 - n0).length() <= MARGIN;
     let normal_length = n0.length();
-    if !(straight
-        && same_normal
-        && normal_length > 0.0
-        && (n0 / normal_length).dot(direction).abs() <= MARGIN)
+    if !(same_normal && normal_length > 0.0 && (n0 / normal_length).dot(direction).abs() <= MARGIN)
     {
         return Ok(None);
     }
@@ -4000,6 +4236,104 @@ fn ruling_frame(
         [p0.x, p0.y, p0.z].map(widen),
         [across.x, across.y, across.z].map(widen),
     )))
+}
+
+/// Exact interval enclosure of the meridian plane `(P - O) · (Z × R(u)) = 0` for a
+/// constant-angle ruling on `cone` over `domain`, where `O, X, Y, Z` come from the cone's
+/// stored analytic placement and `R(u) = cos(u) X + sin(u) Y`.
+fn analytic_cone_meridian_frame(
+    k: &Kernel,
+    cone: &crate::surface::cone::Cone,
+    uv_seam: &Curve,
+    domain: Extent1d,
+    p0: Point3,
+    p2: Point3,
+) -> Result<Option<([Ivl; 3], [Ivl; 3])>> {
+    const MARGIN: f64 = 1e-12;
+    let pos = cone.rev.position();
+    let (r_o, r_x, r_y, s_z) = (pos.origin(), pos.x_axis(), pos.y_axis(), pos.z_axis());
+    let finite_vec = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+    if !(finite_vec(r_o) && finite_vec(r_x) && finite_vec(r_y) && finite_vec(s_z)) {
+        return Ok(None);
+    }
+    let mut step_angles = [0.0_f64; 3];
+    for (slot, t) in step_angles
+        .iter_mut()
+        .zip([domain.min(), domain.mid(), domain.max()])
+    {
+        let Some(uv) = ignored(uv_seam.evaluate_point(k, t))? else {
+            return Ok(None);
+        };
+        let Some(step_uv) =
+            ignored(cone.convert_uv_from_nurbs_to_step(k, Point2::new(uv.x, uv.y)))?
+        else {
+            return Ok(None);
+        };
+        if !step_uv.x.is_finite() {
+            return Ok(None);
+        }
+        *slot = step_uv.x;
+    }
+    let u_deg = step_angles[0];
+    if step_angles[1] != u_deg || step_angles[2] != u_deg {
+        return Ok(None);
+    }
+    // Exact quadrant multiples avoid trig rounding completely (natural seams sit at 0° / 360°).
+    let rem = u_deg.rem_euclid(360.0);
+    let radial = if rem == 0.0 || rem == 360.0 {
+        interval_point(r_x)
+    } else if rem == 90.0 {
+        interval_point(r_y)
+    } else if rem == 180.0 {
+        interval_point(-r_x)
+    } else if rem == 270.0 {
+        interval_point(-r_y)
+    } else {
+        let rad = rem * (std::f64::consts::PI / 180.0);
+        let eps = 16.0 * f64::EPSILON;
+        let c = crate::math::det::cos(rad);
+        let s = crate::math::det::sin(rad);
+        if !(c.is_finite() && s.is_finite()) {
+            return Ok(None);
+        }
+        let ci = Ivl::new(c - eps, c + eps);
+        let si = Ivl::new(s - eps, s + eps);
+        let [rx_x, rx_y, rx_z] = interval_point(r_x);
+        let [ry_x, ry_y, ry_z] = interval_point(r_y);
+        [
+            ci * rx_x + si * ry_x,
+            ci * rx_y + si * ry_y,
+            ci * rx_z + si * ry_z,
+        ]
+    };
+    let origin = interval_point(r_o);
+    let across = interval_cross(interval_point(s_z), radial);
+    let across_len = interval_dot(across, across).sqrt();
+    if !(across_len.lo > 0.0 && across_len.hi.is_finite()) {
+        return Ok(None);
+    }
+    let mut seam_off = 0.0_f64;
+    for p in [p0, p2] {
+        let [px, py, pz] = interval_point(p);
+        let [ox, oy, oz] = origin;
+        let off = [px - ox, py - oy, pz - oz];
+        let dist = interval_dot(off, across) / across_len;
+        let bound = MARGIN * (1.0 + (p - r_o).length().max(p.max_dimension()));
+        if !dist.lo.is_finite() || !dist.hi.is_finite() || dist.mig() > bound {
+            return Ok(None);
+        }
+        seam_off = seam_off.max(dist.lo.abs().max(dist.hi.abs()));
+    }
+    // The strip is the analytic plane and the seam (a line, so its ends bound it) lies up
+    // to seam_off from it: widen the origin with outward-rounded interval addition so
+    // small seam offsets below half an ulp of `r_o` are never lost to nearest rounding.
+    let origin = if seam_off > 0.0 {
+        let pad = Ivl::new(-seam_off, seam_off);
+        origin.map(|c| c + pad)
+    } else {
+        origin
+    };
+    Ok(Some((origin, across)))
 }
 
 /// Convex-hull strip bound. For `Q(t) = sum alpha_i(t) Q_i`, `alpha_i >= 0`,
@@ -4103,7 +4437,7 @@ pub(crate) struct SeamRun<O> {
     /// The handle of the classification's curve (`None` only for a classification with no
     /// curve, which `AreCoincidentMaybe` refuses before it asks).
     pub(crate) curve: Option<O>,
-    /// The seam edge.
+    /// The seam edge (#3339), or the edge a case-2 run ends along (#35136).
     pub(crate) edge: O,
     /// The radius the run is proved within.
     pub(crate) tolerance: f64,

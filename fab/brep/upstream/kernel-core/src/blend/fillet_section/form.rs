@@ -32,9 +32,16 @@ pub fn bern_mul<Z: Ring>(a: &[Z], b: &[Z]) -> Vec<Z> {
         return Vec::new();
     };
     let mut r = vec![Z::lift(0.0); p + q + 1];
-    for (i, &ai) in a.iter().enumerate() {
-        for (j, &bj) in b.iter().enumerate() {
-            let c = Z::lift(binom(p, i) * binom(q, j)) / Z::lift(binom(p + q, i + j));
+    // (each binomial once: the same doubles as taking them term by term)
+    let cp: Vec<f64> = (0..=p).map(|i| binom(p, i)).collect();
+    let cq: Vec<f64> = (0..=q).map(|j| binom(q, j)).collect();
+    let cpq: Vec<f64> = (0..=p + q).map(|m| binom(p + q, m)).collect();
+    for ((i, &ai), &ci) in a.iter().enumerate().zip(&cp) {
+        for ((j, &bj), &cj) in b.iter().enumerate().zip(&cq) {
+            let Some(&cij) = cpq.get(i + j) else {
+                continue;
+            };
+            let c = Z::lift(ci * cj) / Z::lift(cij);
             if let Some(x) = r.get_mut(i + j) {
                 *x = *x + c * ai * bj;
             }
@@ -49,6 +56,22 @@ pub fn bern_pow<Z: Ring>(a: &[Z], n: usize) -> Vec<Z> {
     let mut r = vec![Z::lift(1.0)];
     for _ in 0..n {
         r = bern_mul(&r, a);
+    }
+    r
+}
+
+/// Power `k` of a table [`bern_powers`] built (empty past its end).
+fn nth<Z>(p: &[Vec<Z>], k: usize) -> &[Z] {
+    p.get(k).map_or(&[], Vec::as_slice)
+}
+
+/// `a^0 .. a^n`, each as [`bern_pow`] multiplies it up (the same products in the same
+/// order, so the same values).
+fn bern_powers<Z: Ring>(a: &[Z], n: usize) -> Vec<Vec<Z>> {
+    let mut r = vec![vec![Z::lift(1.0)]];
+    for _ in 0..n {
+        let next = r.last().map_or_else(Vec::new, |p| bern_mul(p, a));
+        r.push(next);
     }
     r
 }
@@ -88,20 +111,24 @@ pub fn gn_form_t<Z: Ring>(n: usize, w: Z) -> GnSectionFormT<Z> {
     let minus_t = [zero, Z::lift(-1.0)]; // -t
     let t_minus_1 = [Z::lift(-1.0), zero]; // t - 1
     let ab: Vec<Z> = a.iter().zip(&b).map(|(&x, &y)| x + y).collect();
-    let weights = bern_mul(
-        &bern_mul(&ab, &bern_pow(&one_minus_w_p_wt, n)),
-        &bern_pow(&one_minus_wt, n),
-    );
+    // (each power and product built once: the same values as building them per term)
+    let p_wt = bern_powers(&one_minus_wt, n);
+    let p_w_p_wt = bern_powers(&one_minus_w_p_wt, n);
+    let p_minus_t = bern_powers(&minus_t, n);
+    let p_t_minus_1 = bern_powers(&t_minus_1, n);
+    let weights = bern_mul(&bern_mul(&ab, nth(&p_w_p_wt, n)), nth(&p_wt, n));
+    let a_wt = bern_mul(&a, nth(&p_wt, n));
+    let b_w_p_wt = bern_mul(&b, nth(&p_w_p_wt, n));
     let mut g0 = Vec::new();
     let mut g1 = Vec::new();
     for k in 0..=n {
         g0.push(bern_mul(
-            &bern_mul(&a, &bern_pow(&one_minus_wt, n)),
-            &bern_mul(&bern_pow(&minus_t, k), &bern_pow(&one_minus_w_p_wt, n - k)),
+            &a_wt,
+            &bern_mul(nth(&p_minus_t, k), nth(&p_w_p_wt, n - k)),
         ));
         g1.push(bern_mul(
-            &bern_mul(&b, &bern_pow(&one_minus_w_p_wt, n)),
-            &bern_mul(&bern_pow(&t_minus_1, k), &bern_pow(&one_minus_wt, n - k)),
+            &b_w_p_wt,
+            &bern_mul(nth(&p_t_minus_1, k), nth(&p_wt, n - k)),
         ));
     }
     GnSectionFormT {
@@ -177,6 +204,74 @@ pub fn hermite_knots(s: &[f64]) -> (Vec<f64>, Vec<usize>) {
         .map(|j| if j == 0 || j == last { 4 } else { 3 })
         .collect();
     (s.to_vec(), mult)
+}
+
+/// [`hermite_knots`] with the inner stations `double` marks held twice (#30754): there the
+/// curves are C1 ([`c1_at`]), and their row at the station is the one a third knot would
+/// insert, so the curves are the same with one row fewer ([`without_double`]).
+#[must_use]
+pub(crate) fn hermite_knots_held(s: &[f64], double: &[bool]) -> (Vec<f64>, Vec<usize>) {
+    let (knots, mut mult) = hermite_knots(s);
+    let last = s.len().saturating_sub(1);
+    for (j, m) in mult.iter_mut().enumerate() {
+        if j > 0 && j < last && double.get(j).copied().unwrap_or(false) {
+            *m = 2;
+        }
+    }
+    (knots, mult)
+}
+
+/// The Hermite control points `cps` (`3 (N - 1) + 1` rows of `width`, as
+/// [`hermite_points_sided`] lays them out) without the row of each inner station `double`
+/// marks: the control points of the same curves on [`hermite_knots_held`].
+#[must_use]
+pub(crate) fn without_double<T: Copy>(cps: &[T], width: usize, double: &[bool]) -> Vec<T> {
+    // (the last station's row is the last row; a row of no width holds no point)
+    let row_of = |k: usize| k.checked_div(width).unwrap_or(0);
+    let last = row_of(cps.len()).saturating_sub(1) / 3;
+    cps.iter()
+        .enumerate()
+        .filter(|&(k, _)| {
+            let i = row_of(k);
+            let j = i / 3;
+            i % 3 != 0 || j == 0 || j >= last || !double.get(j).copied().unwrap_or(false)
+        })
+        .map(|(_, &p)| p)
+        .collect()
+}
+
+/// Whether piecewise cubic Hermite rows are C1 at the inner station `j` of `s` to their
+/// rounding (#30754): `row(i)` is control point `i` along s of one row, as coordinates.
+/// The points either side of the station were each made as `v -+ d h / 3`
+/// ([`hermite_points_sided`]); with one derivative `d` on both sides they lie on a line
+/// with the station's `v`, in the ratio of the spans `h1 : h2`, and `v` is
+/// `(h2 P- + h1 P+) / (h1 + h2)`. Rounded, each side is off by a few ulps of its size
+/// (`v` and `d h / 3` each rounded, then their sum) and the ratio by a few more: within
+/// 8 epsilon of `|v| + |P-| + |P+|`, coordinate by coordinate. A station where the two
+/// derivatives differ (a face's knot line under a foot, a corner of the leader) is off by
+/// `h1 h2 / (3 (h1 + h2))` times the difference, past that unless the difference is itself
+/// rounding. Whatever a rail drops, its gap measures: the net's bound plus the edge's proved
+/// distance from the net's row ([`crate::surface::procedural_blend::ProceduralBlend::rail_distance`]).
+#[must_use]
+pub(crate) fn c1_at(s: &[f64], j: usize, row: &dyn Fn(usize) -> Option<[f64; 4]>) -> bool {
+    let (Some(&s0), Some(&s1), Some(&s2)) = (
+        j.checked_sub(1).and_then(|i| s.get(i)),
+        s.get(j),
+        s.get(j + 1),
+    ) else {
+        return false;
+    };
+    let (h1, h2) = (s1 - s0, s2 - s1);
+    if !(h1 > 0.0 && h2 > 0.0) {
+        return false;
+    }
+    let (Some(a), Some(v), Some(b)) = (row(3 * j - 1), row(3 * j), row(3 * j + 1)) else {
+        return false;
+    };
+    a.iter().zip(&v).zip(&b).all(|((&a, &v), &b)| {
+        let x = (h2 * a + h1 * b) / (h1 + h2);
+        (x - v).abs() <= 8.0 * f64::EPSILON * (v.abs() + a.abs() + b.abs())
+    })
 }
 
 #[cfg(test)]

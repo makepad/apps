@@ -1,6 +1,141 @@
 
     use super::*;
 
+    /// #27212: the hull points of a piece, read from the control points about it alone, are
+    /// those of the whole curve split at the piece's ends, to the last bit: at degrees 1 to 5,
+    /// rational and not, with knots repeated up to the degree and once past it, for pieces
+    /// between, at and across knots, at either end of the domain and over all of it. Pieces of
+    /// no length and pieces past the domain are refused by both.
+    #[test]
+    fn a_pieces_hull_is_the_whole_curves_split_at_its_ends() {
+        // the whole curve split at the piece's ends, wherever they lie
+        fn whole(cur: &Curve, lo: f64, hi: f64) -> Option<Vec<Vec3>> {
+            let (first, last) = cur.param_bounds();
+            if lo < first || hi > last {
+                return None;
+            }
+            let mut piece = cur.clone();
+            if lo > first {
+                piece = crv_split(&piece, lo).ok()?.1;
+            }
+            if hi < last {
+                piece = crv_split(&piece, hi).ok()?.0;
+            }
+            if !is_clamped(piece.knots(), piece.degree()) {
+                return None;
+            }
+            piece.cpts().iter().map(|&c| hull_point(c)).collect()
+        }
+        let (mut certain, mut refused) = (0, 0);
+        for p in 1..=5_usize {
+            for rational in [false, true] {
+                let mut knots = vec![0.0; p + 1];
+                for i in 1..=12_u32 {
+                    // multiplicities 1 to p + 1 in turn, uneven spans
+                    let m = 1 + (i as usize) % (p + 1);
+                    let u = f64::from(i) + 0.1 * f64::from(i * i % 7);
+                    knots.extend(std::iter::repeat_n(u, m));
+                }
+                knots.extend(vec![14.0; p + 1]);
+                let points = (0..knots.len() - p - 1)
+                    .map(|i| {
+                        let i = i as f64;
+                        let w = if rational { 1.0 + 0.3 * (i % 3.0) } else { NOW };
+                        CPoint::new(i * 1.7, (i * i) % 11.0 - 5.3, 0.3 * (i % 5.0), w)
+                    })
+                    .collect();
+                let cur = Curve::new(points, p, knots.clone()).unwrap();
+                let mut at = vec![-0.5, 14.5, 0.05, 13.99];
+                at.extend(knots.iter().copied());
+                at.extend(knots.windows(2).map(|w| 0.7 * w[0] + 0.3 * w[1]));
+                at.sort_by(f64::total_cmp);
+                at.dedup();
+                let pieces = CrvPieces::new(&cur).unwrap();
+                for (i, &lo) in at.iter().enumerate() {
+                    for &hi in &at[i..] {
+                        let want = whole(&cur, lo, hi);
+                        let got = pieces.hull_points(&Extent1d::from_min_max(lo, hi));
+                        let got = got.map(|g| g.into_iter().map(|(q, _)| q).collect::<Vec<_>>());
+                        assert_eq!(got, want, "degree {p}, [{lo}, {hi}]");
+                        if want.is_some() {
+                            certain += 1;
+                        } else {
+                            refused += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(certain > 2000 && refused > 200, "{certain}, {refused}");
+    }
+
+    /// #27212: a piece of a curve of many control points is read from those about it: a cubic
+    /// of 20000 points gives a piece inside one span its 4 points from a part of the curve of
+    /// at most 3 p + 2 points, wherever it lies.
+    #[test]
+    fn a_piece_reads_only_the_points_about_it() {
+        let (p, n) = (3_usize, 20_000_u32);
+        let mut knots = vec![0.0; p];
+        knots.extend((0..=n - 3).map(f64::from));
+        knots.extend(vec![f64::from(n - 3); p]);
+        let points = (0..n)
+            .map(|i| CPoint::new(f64::from(i), f64::from(i % 2), 0.0, NOW))
+            .collect();
+        let cur = Curve::new(points, p, knots).unwrap();
+        let pieces = CrvPieces::new(&cur).unwrap();
+        for lo in [0.25, 7.5, 9_999.5, f64::from(n - 4) + 0.25] {
+            let part = pieces.about(lo, lo + 0.25).unwrap();
+            assert!(part.cpts().len() <= 3 * p + 2, "{}", part.cpts().len());
+            let hull = pieces
+                .hull_points(&Extent1d::from_min_max(lo, lo + 0.25))
+                .unwrap();
+            assert_eq!(hull.len(), p + 1);
+        }
+    }
+
+    /// Knots the constructors' fix-up would move are named, the first pair first: knots closer
+    /// than the scaled zero that differ in their bits (merged), distinct knots closer than the
+    /// parameter tolerance (spread); knots it keeps, a repeated knot and knots exactly the
+    /// tolerance apart, are not.
+    #[test]
+    fn knots_the_fix_up_would_move_are_named() {
+        let tol = crate::math::EFF_ZERO_PARAM;
+        assert_eq!(
+            knots_fixup_would_move(&[0.0, 0.0, 0.5, 0.5, 1.0, 1.0], tol),
+            None
+        );
+        assert_eq!(
+            knots_fixup_would_move(&[0.0, 0.0, 0.5, 0.5 + 2e-8, 1.0, 1.0], tol),
+            None
+        );
+        assert_eq!(
+            knots_fixup_would_move(&[0.0, 0.0, 0.5, 0.5 + 1e-9, 1.0, 1.0], tol),
+            Some([0.5, 0.5 + 1e-9])
+        );
+        assert_eq!(
+            knots_fixup_would_move(&[0.0, 0.0, 0.5, 0.5 + 1e-14, 1.0, 1.0], tol),
+            Some([0.5, 0.5 + 1e-14])
+        );
+        assert_eq!(
+            knots_fixup_would_move(&[-0.0, 0.0, 1.0, 1.0], tol),
+            Some([-0.0, 0.0])
+        );
+        assert_eq!(knots_fixup_would_move(&[], tol), None);
+        let bits = |k: &[f64]| k.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        for knots in [
+            vec![0.0, 0.0, 0.5, 0.5 + 2e-8, 1.0, 1.0],
+            vec![0.0, 0.0, 0.3, 0.3, 0.3, 1.0, 1.0],
+        ] {
+            let mut fixed = knots.clone();
+            fixup_knot_vector(&mut fixed, tol);
+            assert_eq!(bits(&fixed), bits(&knots), "{knots:?}");
+        }
+        let close = vec![0.0, 0.0, 0.5, 0.5 + 1e-9, 1.0, 1.0];
+        let mut moved = close.clone();
+        fixup_knot_vector(&mut moved, tol);
+        assert_ne!(moved, close, "the fix-up spreads knots 1e-9 apart");
+    }
+
     fn line(p: usize) -> Curve {
         // Degree p Bezier along x from 0 to p.
         let pw = (0..=p)
@@ -62,6 +197,143 @@
         let (k, mlt) = get_knots(&c.knot_vector().unwrap(), Some(&ivl));
         assert_eq!(k, vec![0.3, 0.6]);
         assert_eq!(mlt, vec![1, 1]);
+    }
+
+    #[test]
+    fn fixup_skip_matches_the_full_pass() {
+        // knot vectors near every branch of the fix-up: equal knots (and -0.0 against
+        // 0.0), pairs under the scaled zero, pairs under and over the spread tolerance,
+        // NaN, reversed knots, one knot; then each vector the full pass made, which the
+        // skip must leave exactly as a second full pass leaves it
+        let tol = 1e-6;
+        let mut cases: Vec<Vec<f64>> = vec![
+            vec![],
+            vec![0.5],
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![-0.0, 0.0, 0.5, 1.0, 1.0],
+            vec![0.0, 0.0, 0.5, 0.5 + 1e-13, 0.5 + 1e-9, 1.0, 1.0],
+            vec![0.0, 0.0, 0.5, 0.5 + 0.9e-6, 1.0, 1.0],
+            vec![0.0, 0.0, 0.5, 0.5 + 1.01e-6, 1.0, 1.0],
+            vec![0.0, 0.0, 1e-7, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0 - 1e-7, 1.0, 1.0],
+            vec![0.0, f64::NAN, 1.0],
+            vec![1.0, 0.5, 0.0],
+            vec![1e12, 1e12, 1e12 + 1e-4, 2e12],
+        ];
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        for _ in 0..2000 {
+            let mut k = vec![0.0; 4];
+            let n = 4 + (seed % 8) as usize;
+            let mut u = 0.0;
+            for _ in 0..n {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                // steps of 0, ~1e-17, ~1e-7, ~1e-6 and ~0.1
+                let step = [0.0, 1e-17, 1e-7, 1.005e-6, 0.1][(seed % 5) as usize];
+                u += step * (1.0 + (seed >> 40) as f64 / (1u64 << 24) as f64);
+                k.push(u);
+            }
+            k.extend([u; 3]);
+            cases.push(k);
+        }
+        let fixed: Vec<Vec<f64>> = cases
+            .iter()
+            .map(|k| {
+                let mut f = k.clone();
+                fixup_knot_vector_full(&mut f, tol, false);
+                f
+            })
+            .collect();
+        cases.extend(fixed);
+        let bits = |k: &[f64]| k.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let mut skipped = 0;
+        for k in &cases {
+            let (mut full, mut fast) = (k.clone(), k.clone());
+            let full_same = fixup_knot_vector_full(&mut full, tol, true);
+            let fast_same = fixup_knot_vector_impl(&mut fast, tol, true);
+            assert_eq!(bits(&full), bits(&fast), "{k:?}");
+            assert_eq!(full_same, fast_same, "{k:?}");
+            if let (Some(a), Some(b)) = (k.first(), k.last()) {
+                if knots_already_fixed(k, tol, scaled_zero2(a, b)) {
+                    skipped += 1;
+                    assert_eq!(bits(&full), bits(k), "skipped but changed: {k:?}");
+                }
+            }
+        }
+        assert!(skipped > 500, "{skipped}");
+    }
+
+    #[test]
+    fn a_curve_fixed_up_in_place_matches_the_slice_fix_up_and_keeps_shared_knots() {
+        // degree 2 curves over knot vectors with interior pairs under the scaled zero,
+        // under the spread tolerance and over it: the curve fix-up gives the slice
+        // fix-up's knots and answer bit for bit, and a copy whose knots it leaves alone
+        // keeps the source's knot storage (the slice fix-up copies it first)
+        let p = 2;
+        let interiors: [&[f64]; 5] = [
+            &[],
+            &[0.5],
+            &[0.25, 0.5, 0.75],
+            &[0.5, 0.5 + 1e-13],
+            &[0.3, 0.5, 0.5 + 1e-9, 0.7],
+        ];
+        let bits = |k: &[f64]| k.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let (mut kept_count, mut copied_count) = (0, 0);
+        for interior in interiors {
+            let mut u = vec![0.0; p + 1];
+            u.extend_from_slice(interior);
+            u.extend(vec![1.0; p + 1]);
+            let pw = (0..u.len() - p - 1)
+                .map(|i| CPoint::new(i as f64, (i % 2) as f64, 0.0, NOW))
+                .collect();
+            let src = Curve::new(pw, p, u).unwrap();
+            for tol in [EFF_ZERO, 1e-6] {
+                for collect_source in [false, true] {
+                    let mut old = copy_nurb_curve(&src);
+                    let old_same = fixup_knot_vector_impl(old.knots_mut(), tol, collect_source);
+                    let mut new = copy_nurb_curve(&src);
+                    let new_same = fixup_curve_knots(&mut new, tol, collect_source);
+                    assert_eq!(bits(old.knots()), bits(new.knots()), "{interior:?} {tol}");
+                    assert_eq!(old_same, new_same, "{interior:?} {tol}");
+                    assert_eq!(old.cpts(), new.cpts(), "{interior:?} {tol}");
+                    let kept = core::ptr::eq(src.knots().as_ptr(), new.knots().as_ptr());
+                    if kept {
+                        kept_count += 1;
+                    } else {
+                        assert_ne!(bits(src.knots()), bits(new.knots()), "{interior:?} {tol}");
+                        copied_count += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            kept_count >= 10 && copied_count >= 4,
+            "{kept_count} {copied_count}"
+        );
+    }
+
+    /// Breaks closer together than the spread is wide: spreading them a pair at a time moves
+    /// a knot past the next one or past the end, so they stay as they are.
+    #[test]
+    fn fixup_never_makes_knots_step_back() {
+        // Degree 2: two double breaks 1.67e-9 apart, the second 1.67e-9 before the end.
+        let (a, b) = (0.999_999_996_664_107_5, 0.999_999_998_332_053_8);
+        let quadratic = vec![0.0, 0.0, 0.0, a, a, b, b, 1.0, 1.0, 1.0];
+        // Degree 3: five triple breaks 2.2e-9 apart at each end.
+        let mut cubic = vec![0.0; 4];
+        for i in 1..=5 {
+            cubic.extend([f64::from(i) * 2.2e-9; 3]);
+        }
+        for i in (1..=5).rev() {
+            cubic.extend([1.0 - f64::from(i) * 2.2e-9; 3]);
+        }
+        cubic.extend([1.0; 4]);
+        for knots in [quadratic, cubic] {
+            let mut fixed = knots.clone();
+            fixup_knot_vector(&mut fixed, 1.2e-8);
+            assert_eq!(fixed, knots);
+        }
     }
 
     #[test]

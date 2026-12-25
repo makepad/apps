@@ -471,4 +471,194 @@
         );
     }
 
+    /// The square sheet [0, 10]^2 in z = 0 (one face, four edges, four vertices), each edge
+    /// `split` (by its index in the kernel's list) cut at the middle of its interval: a vertex
+    /// put there, on the edge's own line. With the record indices of those vertices.
+    fn square(split: &[usize]) -> (Body, Vec<usize>) {
+        square_edited(split, |_, _| {})
+    }
+
+    /// [`square`], its B-rep then edited by `edit` before it is made a body.
+    fn square_edited(
+        split: &[usize],
+        edit: impl FnOnce(&mut Kernel, &mut Brep),
+    ) -> (Body, Vec<usize>) {
+        let mut k = Kernel::default();
+        let p = Plane::new(
+            Point3::new(0.0, 0.0, 0.0),
+            solidcore::Vec3::new(1.0, 0.0, 0.0),
+            solidcore::Vec3::new(0.0, 1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(0.0, 0.0, 10.0, 10.0),
+        );
+        let (mut b, _) =
+            solidcore::topology::brep::sheet::sheet_on(&mut k, Surface::from(p), 1e-6).unwrap();
+        let edges = b.edge_list().to_vec();
+        let corners = b.vertex_list().to_vec();
+        for &i in split {
+            let e = edges[i];
+            let t = b.edge(e).unwrap().interval.mid();
+            b.set_editing_enabled(true);
+            with_kernel_callbacks(&mut k, &mut b, |k, b, env| {
+                solidcore::topology::brep::p9::make_vertex_split_edge(
+                    k,
+                    b,
+                    e,
+                    t,
+                    env,
+                    &crate::split::curve_ref,
+                )
+            })
+            .unwrap();
+            b.set_editing_enabled(false);
+            b.refresh_cached_topology();
+        }
+        edit(&mut k, &mut b);
+        b.refresh_cached_topology();
+        let sheet = Body::new(b);
+        let cut = sheet
+            .own_order()
+            .vertices
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| !corners.contains(v))
+            .map(|(i, _)| i)
+            .collect();
+        (sheet, cut)
+    }
+
+    /// A corner of the square, where its two edges turn, is no join: refused, the sheet as it
+    /// was. No vertex, or one past the list, is a bad ask.
+    #[test]
+    fn a_corner_where_the_edges_turn_is_not_joined() {
+        all_fixes();
+        let (sheet, _) = square(&[]);
+        let order = sheet.own_order();
+        assert_eq!(sheet.counts().unwrap(), [1, 4, 4]);
+        assert!(matches!(
+            join_edges_at(&sheet, &order, &[0]),
+            Err(Error::Unsupported(_))
+        ));
+        assert_eq!(
+            join_edges_at(&sheet, &order, &[]).err(),
+            Some(Error::Argument)
+        );
+        assert_eq!(
+            join_edges_at(&sheet, &order, &[99]).err(),
+            Some(Error::Argument)
+        );
+        assert_eq!(sheet.counts().unwrap(), [1, 4, 4]);
+    }
+
+    /// A vertex that only marks a point inside the square (a vertex loop) has no two edges to
+    /// join: refused, the loop kept. (The kernel's join deletes such a vertex with its loop, and
+    /// the vertex gone read as a join.)
+    #[test]
+    fn a_point_on_the_face_is_no_join() {
+        use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
+        all_fixes();
+        let (sheet, point) = square_edited(&[], |k, b| {
+            let face = b.face_list()[0];
+            b.set_editing_enabled(true);
+            with_kernel_callbacks(k, b, |_, b, env| {
+                solidcore::topology::brep::p9::make_vertex_loop(
+                    b,
+                    face,
+                    Point3::new(5.0, 5.0, 0.0),
+                    OrientType::Opposite,
+                    env,
+                )
+            })
+            .unwrap();
+            b.set_editing_enabled(false);
+        });
+        assert_eq!(sheet.counts().unwrap(), [1, 4, 5]);
+        assert_eq!(point.len(), 1);
+        let order = sheet.own_order();
+        assert!(matches!(
+            join_edges_at(&sheet, &order, &point),
+            Err(Error::Unsupported(_))
+        ));
+        assert_eq!(sheet.counts().unwrap(), [1, 4, 5]);
+    }
+
+    /// A square cut on one side, another side (two corners its ends) without its UV trims and its
+    /// line lifted 1e-5 off the plane, the sheet's tolerance 1e-6: joining the cut side again
+    /// touches no other edge, but writing the result out builds the lifted side's trims and
+    /// raises it. Refused: every edge and vertex keeps its tolerance.
+    #[test]
+    fn a_join_whose_written_result_widens_another_edge_is_refused() {
+        use solidcore::curve::curve::Curve;
+        use solidcore::curve::line::Line;
+        all_fixes();
+        let corners = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(10.0, 0.0, 0.0),
+            Point3::new(10.0, 10.0, 0.0),
+            Point3::new(0.0, 10.0, 0.0),
+        ];
+        let (sheet, cut) = square_edited(&[0], |k, b| {
+            let ends = |b: &Brep, e: EdgeId| {
+                let [a, z] = b.edge(e).unwrap().vertices;
+                [b.vertex(a).unwrap().point, b.vertex(z).unwrap().point]
+            };
+            let side = b
+                .edge_list()
+                .iter()
+                .copied()
+                .find(|&e| ends(b, e).iter().all(|p| corners.contains(p)))
+                .unwrap();
+            let [a, z] = ends(b, side);
+            let line = Curve::from(Line::from_points(
+                Point3::new(a.x, a.y, 1e-5),
+                Point3::new(z.x, z.y, 1e-5),
+                3,
+            ));
+            // its old curve and, through the change notification, its uses' UV trims deleted
+            b.set_editing_enabled(true);
+            with_kernel_callbacks(k, b, |_, b, env| {
+                edge::replace_3d_curve(b, side, Some(line), env)
+            })
+            .unwrap();
+            b.set_editing_enabled(false);
+            for eu in b.edge(side).unwrap().edgeuses.clone() {
+                b.edgeuse_mut(eu).unwrap().uv_trim_curve = None;
+            }
+        });
+        assert_eq!(sheet.counts().unwrap(), [1, 5, 5]);
+        let order = sheet.own_order();
+        assert!(matches!(
+            join_edges_at(&sheet, &order, &cut),
+            Err(Error::Unsupported(_))
+        ));
+        assert_eq!(sheet.counts().unwrap(), [1, 5, 5]);
+    }
+
+    /// A straight edge cut in two is joined back where it was cut: one face (kept, the sheet's
+    /// own), four edges, four vertices; the joined edge comes from both pieces, every other
+    /// edge from itself. Two cut edges are joined in one call. The sheet itself is unchanged.
+    #[test]
+    fn a_straight_edge_cut_in_two_is_joined_again() {
+        all_fixes();
+        let (sheet, cut) = square(&[0]);
+        assert_eq!(sheet.counts().unwrap(), [1, 5, 5]);
+        let order = sheet.own_order();
+        assert_eq!(cut.len(), 1);
+        let (joined, history) = join_edges_at(&sheet, &order, &cut).unwrap();
+        assert_eq!(joined.counts().unwrap(), [1, 4, 4]);
+        assert_eq!(sheet.counts().unwrap(), [1, 5, 5]);
+        assert_eq!(history.faces.len(), 1);
+        assert_eq!(history.faces[0].origins, vec![history::FaceOrigin::Face(0)]);
+        let mut from: Vec<usize> = history.edges.iter().map(Vec::len).collect();
+        from.sort_unstable();
+        assert_eq!(from, vec![1, 1, 1, 2], "{:?}", history.edges);
+
+        let (two, cut) = square(&[0, 2]);
+        assert_eq!(two.counts().unwrap(), [1, 6, 6]);
+        let order = two.own_order();
+        assert_eq!(cut.len(), 2);
+        let (joined, _) = join_edges_at(&two, &order, &cut).unwrap();
+        assert_eq!(joined.counts().unwrap(), [1, 4, 4]);
+    }
+
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

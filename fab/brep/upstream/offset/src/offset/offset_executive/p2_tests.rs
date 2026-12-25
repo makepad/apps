@@ -9,6 +9,65 @@
     use crate::topology::brep::validation::{check_brep, CheckLevel};
     use crate::topology::{Faceuse, FaceuseId, Region, Shell};
 
+    /// check-once: the fold test of a face's offset is proved once. A cylinder's side offset by
+    /// 0.5 passes; asked again for the same face, base and distance it reads the kept pass
+    /// (one more hit, no new proof); another distance is proved anew. A kernel that keeps no
+    /// memo proves every time and gives the same answer.
+    #[test]
+    fn a_faces_fold_test_is_proved_once_for_its_content() {
+        use crate::surface::offset_surface::OffsetSurface;
+        use crate::surface::surface::p2::SurfaceKind;
+        let mut k = Kernel::default();
+        let brep = crate::primitive::api_primitives::create_cylinder(
+            &mut k,
+            crate::math::Point3::new(0.0, 0.0, 0.0),
+            2.0,
+            3.0,
+        )
+        .unwrap();
+        let side = bp1::faces(&brep, None)
+            .unwrap()
+            .into_iter()
+            .find(|&f| {
+                !matches!(
+                    face::surface(&brep, f).unwrap().unwrap().kind(),
+                    SurfaceKind::Plane(_)
+                )
+            })
+            .expect("a cylinder has a curved side");
+        let base = face::surface(&brep, side).unwrap().unwrap().clone();
+        let offset = |d: f64| OffsetSurface::new(&k, d, base.clone(), true, 0).unwrap();
+        let counts = |k: &Kernel| {
+            k.certificates
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .counts()
+        };
+        let (hits, proofs) = counts(&k);
+        refuse_singular_or_folding_offset(&k, &brep, side, &offset(0.5), "test").unwrap();
+        assert_eq!(counts(&k), (hits, proofs + 1), "the first ask proves");
+        refuse_singular_or_folding_offset(&k, &brep, side, &offset(0.5), "test").unwrap();
+        assert_eq!(
+            counts(&k),
+            (hits + 1, proofs + 1),
+            "the same ask reads the pass"
+        );
+        refuse_singular_or_folding_offset(&k, &brep, side, &offset(0.75), "test").unwrap();
+        assert_eq!(
+            counts(&k),
+            (hits + 1, proofs + 2),
+            "another distance proves anew"
+        );
+        let off = Kernel {
+            memoize_curve_caches: false,
+            ..Kernel::default()
+        };
+        for _ in 0..2 {
+            refuse_singular_or_folding_offset(&off, &brep, side, &offset(0.5), "test").unwrap();
+        }
+        assert_eq!(counts(&off), (0, 0), "no memo: nothing kept or read");
+    }
+
     /// `faceuse_offset` offsets a box face's plane: a plane parallel to it, `distance` away.
     #[test]
     fn faceuse_offset_of_a_box_face_is_a_plane_at_the_distance() {
@@ -78,13 +137,37 @@
         settle_planar_trims(&mut k, &mut part, OP_EXTENDED).unwrap();
         let (settled, settled_trims) = (faces(&part), trims(&part));
         assert_ne!(settled, fresh, "settling built no trim cache");
-        let meeting = meeting_planar_insets(&mut k, &mut part, &[], 1.0, OP_EXTENDED).unwrap();
+        let meeting =
+            meeting_planar_insets(&mut k, &mut part, &[], 1.0, true, OP_EXTENDED).unwrap();
         assert!(!meeting.pairs.is_empty() && meeting.cavity);
         assert!(faces(&part) == settled, "the check changed a settled face");
         assert!(
             trims(&part) == settled_trims,
             "the check changed an edge use's UV trim curve"
         );
+    }
+
+    #[test]
+    fn meeting_walls_find_the_thin_cavity_beside_them() {
+        use crate::boolean::api_brep::boolean_union;
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::create_box;
+
+        let mut k = Kernel::default();
+        // The pad's two side insets meet. The block keeps a cavity 0.00002 thick.
+        let height = 2.00002;
+        let block = create_box(&mut k, Point3::ZERO, 20.0, 20.0, height).unwrap();
+        let pad = create_box(&mut k, Point3::new(20.0, 9.0, 0.0), 2.0, 2.0, height).unwrap();
+        let mut body = boolean_union(&mut k, block, pad).unwrap();
+        settle_planar_trims(&mut k, &mut body, OP_EXTENDED).unwrap();
+        let shell = meeting_planar_insets(&mut k, &mut body, &[], 1.0, true, OP_EXTENDED).unwrap();
+        let offset =
+            meeting_planar_insets(&mut k, &mut body, &[], 1.0, false, OP_EXTENDED).unwrap();
+        assert_eq!(shell.pairs.len(), 1);
+        assert_eq!(shell.pairs[0].2, 2.0);
+        assert_eq!(shell.pairs, offset.pairs);
+        assert!(shell.cavity);
+        assert!(!offset.cavity);
     }
 
     /// `sm_OrderEdgeusesByBrep`: the B-rep's edge uses come from the end of its
@@ -912,6 +995,7 @@
                     },
                     &[],
                     &mut notifications.context(),
+                    OpenSplits::Joined,
                 )
             },
             SM_ERR_NULL_POINTER,
@@ -3475,6 +3559,29 @@
             "an operand of the shell's difference is not there",
         );
         defect(difference(Some(source_brep()), true), "which holds none");
+        let unassigned = {
+            let original = source_brep();
+            let mut fixture = NotificationFixture::new(&original);
+            let mut input = Some(original);
+            let shell = Brep::new();
+            let mut kernel = Kernel::default();
+            shell_difference_with(
+                &mut kernel,
+                &mut input,
+                shell,
+                0.25,
+                1.0e-6,
+                &mut fixture.context(),
+                |_, _, _, _, _| Ok(false),
+            )
+            .unwrap_err()
+        };
+        assert!(unassigned.is_defect(), "{unassigned}");
+        assert_eq!(unassigned.sm_status(), Some(SM_ERR));
+        assert!(
+            unassigned.to_string().contains("assigned no result"),
+            "{unassigned}"
+        );
         // squeezing a collapsed face's end edge out of an offset B-rep that is not there
         let mut kernel = Kernel::default();
         let original = source_brep();

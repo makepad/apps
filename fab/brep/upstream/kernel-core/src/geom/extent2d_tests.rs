@@ -6,6 +6,38 @@
         Vec2::new(x, y)
     }
 
+    /// SCX catalogue 152: a point is on the boundary of [0,1]^2 only where it is on a side,
+    /// not merely on a side's line. (100, 0) lies on the line y = 0, 100 past the box, so
+    /// it is not on the boundary and inversion refuses it. (1, 0) is a corner, (0.5, 1 +
+    /// 1e-10) is on the top side within the tolerance, and (1 + 1e-10, -1e-10) is a corner
+    /// within the tolerance on both axes.
+    #[test]
+    fn a_point_on_a_sides_line_past_the_side_is_not_on_the_boundary() {
+        let e = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let tol = 1e-9;
+        for q in [p(100.0, 0.0), p(-3.0, 1.0), p(0.0, 7.0), p(1.0, -0.5)] {
+            assert_eq!(
+                e.is_point_on_boundary(q, tol),
+                (false, p(0.0, 0.0)),
+                "{q:?}"
+            );
+            assert!(e.inversion(q, tol).is_err(), "{q:?}");
+        }
+        assert_eq!(
+            e.is_point_on_boundary(p(1.0, 0.0), tol),
+            (true, p(-1.0, 1.0))
+        );
+        assert_eq!(
+            e.is_point_on_boundary(p(0.5, 1.0 + 1e-10), tol),
+            (true, p(0.0, -1.0))
+        );
+        assert_eq!(
+            e.is_point_on_boundary(p(1.0 + 1e-10, -1e-10), tol),
+            (true, p(-1.0, 1.0))
+        );
+        assert_eq!(e.inversion(p(0.5, 1.0 + 1e-10), tol).unwrap(), p(0.5, 1.0));
+    }
+
     /// `Scale` (#1765): bounded ends scale, by the V factor in y when given; an unbounded
     /// end stays, and the call chains.
     #[test]

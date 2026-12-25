@@ -632,8 +632,9 @@ impl ProjectedCurve {
     // ---- evaluation -----------------------------------------------------------------
 
     /// Position and derivatives `0..=num_derivs` of the base curve at `t`, projected
-    /// (`Evaluate`). A perspective projection of the derivatives uses the projected
-    /// position, as upstream.
+    /// (`Evaluate`). A perspective projection's derivatives are those of the projected
+    /// curve (not upstream: upstream projected each derivative as a vector at the
+    /// projected position).
     ///
     /// # Errors
     ///
@@ -665,25 +666,43 @@ impl ProjectedCurve {
                 }
             }
             ProjectionType::Perspective => {
-                let mut it = pd.iter_mut();
-                // position point
-                let mut base = Vec3::UNDEF;
-                if let Some(p) = it.next() {
-                    *p = p.perspective_project_point_to_plane(
-                        self.proj_point,
-                        self.proj_vec,
-                        self.aux_data,
-                    );
-                    base = *p;
+                // Not upstream (SCX catalogue 126): the derivatives of the projected curve.
+                // Upstream projected each derivative as a vector at the projected position,
+                // which is not the derivative of the projection (for P(t) = (t, 0, 1 + t) seen
+                // from the origin on z = 1 it gave 1/3 for Q'(0.5), not 4/9, and 0 for Q'').
+                // With the eye E, D = P - E, g = n . D and a = n . (O - E), the projection
+                // is Q = E + a f with f = D / g, and f g = D gives, by Leibniz,
+                // f^(k) = (D^(k) - sum_{j=1..k} C(k, j) g^(j) f^(k-j)) / g, g^(j) = n . P^(j).
+                let n = self.proj_vec;
+                let eye = self.aux_data;
+                let a = n.dot(self.proj_point - eye);
+                let count = pd.len().min(num_derivs + 1);
+                let d: Vec<Vec3> = pd
+                    .iter()
+                    .take(count)
+                    .enumerate()
+                    .map(|(i, &v)| if i == 0 { v - eye } else { v })
+                    .collect();
+                let g: Vec<f64> = d.iter().map(|&v| n.dot(v)).collect();
+                let g0 = g.first().copied().unwrap_or(f64::NAN);
+                let mut f: Vec<Vec3> = Vec::new();
+                let mut order = 0.0_f64;
+                for &dk in &d {
+                    // f^(k) from the f^(k-j) already found (stored in order), C(k, j) built
+                    // up as C(k, j-1) (k + 1 - j) / j
+                    let mut num = dk;
+                    let mut binom = 1.0;
+                    let mut j = 1.0_f64;
+                    for (&gj, &fkj) in g.iter().skip(1).zip(f.iter().rev()) {
+                        binom *= (order + 1.0 - j) / j;
+                        num -= fkj * (binom * gj);
+                        j += 1.0;
+                    }
+                    f.push(num / g0);
+                    order += 1.0;
                 }
-                // derivative vectors
-                for d in it.take(num_derivs) {
-                    *d = d.perspective_project_to_plane(
-                        base,
-                        self.proj_point,
-                        self.proj_vec,
-                        self.aux_data,
-                    );
+                for (i, (out, fi)) in pd.iter_mut().zip(f).enumerate() {
+                    *out = if i == 0 { eye + fi * a } else { fi * a };
                 }
             }
             ProjectionType::Rotation => {

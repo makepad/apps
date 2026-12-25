@@ -43,4 +43,64 @@
         );
     }
 
+    #[test]
+    fn cone_seam_in_vertex_gap_places_seam_opposite_clustered_vertices() {
+        use super::{cone_seam_in_vertex_gap, Surface, SurfaceKind};
+        use crate::kernel::Kernel;
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::create_cylinder;
+
+        let mut k = Kernel::default();
+        let b = create_cylinder(&mut k, Point3::ZERO, 5.0, 10.0).unwrap();
+        let cyl_face = b
+            .face_list()
+            .iter()
+            .copied()
+            .find(|&f| {
+                matches!(
+                    b.face(f).unwrap().surface.as_ref().map(Surface::kind),
+                    Some(SurfaceKind::Cone(_))
+                )
+            })
+            .unwrap();
+        let surface = b.face(cyl_face).unwrap().surface.clone().unwrap();
+        let turned = cone_seam_in_vertex_gap(&k, &b, &[cyl_face], &surface)
+            .unwrap()
+            .expect("cylinder with vertices only on seam must turn by pi");
+        let SurfaceKind::Cone(old_c) = surface.kind() else {
+            panic!("expected cone");
+        };
+        let SurfaceKind::Cone(new_c) = turned.kind() else {
+            panic!("expected cone");
+        };
+        let dot = old_c
+            .rev()
+            .position()
+            .x_axis()
+            .dot(new_c.rev().position().x_axis());
+        assert!(
+            (dot + 1.0).abs() < 1e-12,
+            "seam must rotate by pi opposite the seam vertices, got dot={dot}"
+        );
+
+        let plane_face = b
+            .face_list()
+            .iter()
+            .copied()
+            .find(|&f| {
+                matches!(
+                    b.face(f).unwrap().surface.as_ref().map(Surface::kind),
+                    Some(SurfaceKind::Plane(_))
+                )
+            })
+            .unwrap();
+        let plane_surf = b.face(plane_face).unwrap().surface.clone().unwrap();
+        assert!(
+            cone_seam_in_vertex_gap(&k, &b, &[plane_face], &plane_surf)
+                .unwrap()
+                .is_none(),
+            "non-cone surface must return None"
+        );
+    }
+
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

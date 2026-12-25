@@ -3,13 +3,14 @@
 From the repository root, run the tool against a pack of upstream solidcore pins.
 <!-- solidsync pin: begin -->
 
-The kernel pin is `643b185a3f785f4c4a860adfb9b38850d3d722bc` (2026-12-07). The first was `88c4e8eb9e548034e1af2a76f120a5727f2ef5ee`.
+The kernel pin is `0db854caa3cfd1ff76abb815bbcfdec08e13965e` (2026-12-24). The first was `88c4e8eb9e548034e1af2a76f120a5727f2ef5ee`.
 
 <!-- solidsync pin: end -->
 The public `solidcore` facade lives in `upstream/kernel`. It re-exports the
 implementation from `upstream/kernel-core` and the sweep, blend and offset layers.
-Their local path dependencies include the failure types and the CAD values,
-geometry and NURBS crates. The same pin supplies record, convert, ops, STEP and
+Their local path dependencies include the failure types, the CAD values, refusals,
+geometry and mesh crates, the numerics, NURBS, weld-value, local-operation and
+development layers, and `solidcore-par`, which shares work out over threads. The same pin supplies record, convert, ops, STEP and
 the IGES reader from `crates/kernel-solidcore`.
 
 ```sh
@@ -36,14 +37,13 @@ original location. The run also stops if a denied token survives under `src/`.
 
 When a test module mixes portable helpers with fixture I/O, a `fixture` entry in
 `skip.txt` can name one helper and the denied token in its body. The helper must
-resolve uniquely in test-only code. Record its callers and unused imports with
-the normal removal and orphan checks. For the screw-thread tests this preserves
-the in-memory comparisons while excluding calls that read the upstream CSVs.
+resolve uniquely in test-only code. Join several tokens with `+`; the body must use each
+of them and no other. Record its callers and unused imports with the normal removal and
+orphan checks.
 
 A literal with `before_strip = true` applies only to a Rust file reached entirely
 through test modules. S1 then checks the rewritten source. At this pin these
-rules remove the thread oracle's optional coverage-file write from the comparison
-and route ops tests through the same all-fixes preset as the upstream rig.
+rules route ops tests through the same all-fixes preset as the upstream rig.
 The watched functions in the rules record the source of that equivalence.
 
 S2 follows module declarations, including literal `#[path]` and inline module directories.
@@ -81,14 +81,15 @@ Each line of `sync/skip.txt` names the upstream crate, qualified item, kind and 
 Use `module` for a whole test module and name its import or helper, source line and denied token.
 Use `slow` with the measured time and profile, `rustc` with the implicated shim or patch,
 `platform` with the affected OS or architecture, or `relax-bug` with the pin for a JIT-only
-failure. For `feature`, start the reason with the Cargo feature name. The test or an
+failure. Use `trimmed` for a test of a crate or module D1 leaves out. For `feature`, start the reason with the Cargo feature name. The test or an
 enclosing module must require it through `cfg`, and the generated manifest must leave
 it off by default. These test skips and `#[ignore]` each remove one test. Every skip entry must match
 once. Each named caller removal in `rules.toml` must also give the removed test or helper
 path in `uses`. A stale entry stops the sync. An upstream rustc failure on the unpatched
 source calls for another pin.
 
-D1 drops the declared native module when the record crate is enabled. S3 keeps the build
+D1 drops the declared modules that Fab leaves out: the record crate's native format and the
+wrappers of the trimmed crates (below). Each is public, or a `#[cfg(test)]` module. S3 keeps the build
 script's Markdown inputs. B1 checks those inputs, the script's SHA-256, the output basename
 and the generated include in the consumer. For a changed script, read the diff against the
 installed script, or inspect the entire pinned script on a first sync. Review any additional
@@ -109,13 +110,34 @@ via dev-dependencies. M1 validates these feature requests separately from the
 production dependency on the same crate. S1 checks helpers reachable through
 `cfg(any(test, feature = "test-support"))` as production code.
 
-F1 requires exactly one crate-level `#![forbid(unsafe_code)]`. I1 counts the serde helpers and
+F1 requires exactly one crate-level `#![forbid(unsafe_code)]` once the patch queue has run. I1 counts the serde helpers and
 thiserror forms in all kept library code, including the tests. I2 counts capability sites in
 production library code. The summary shows up to ten original source locations per kind and
 writes every site to `target/solidsync/<full-commit>/i2.txt`. A newly observed kind stops the
 run for review. After the queue the tool scans the patched sources again. The pin records
 both inventories. An increase in the number of sites the queue adds for any I2 kind stops
 the sync and lists the sites for review. The dry run builds the transformed source and manifest in memory.
+
+## Trimmed crates
+
+Fab does not take these upstream crates. Nothing in its model layer reaches them, and each
+kept crate builds without them:
+
+- `solidcore-forms`, `solidcore-deform`, `solidcore-hlr`, `solidcore-meshfit`,
+  `solidcore-faceted` and `solidcore-threads`;
+- the ops modules that wrap them: `faceted_exchange`, `form_cage`, `form_clearance`,
+  `form_curves`, `form_match`, `form_pipe`, `form_subdivision`, `hlr`, `mesh_fit`, `morph`,
+  `threads` and `wall_scan`, with the re-exports `form_symmetry` and `reduce_mesh`;
+- the `threads` module of convert.
+
+The install keeps the directory of a crate that has left `rules.toml`. Delete it by hand in
+the same change (at `0db854caa3`, `upstream/cad-nurbs`, now `numerics` and `nurbs`).
+
+To take one back, add its `[[crate]]` row, drop its `[[drop_module]]` rows and the `trimmed`
+skips, and run a dry run.
+
+Rayon is not taken either. All shared work goes through `solidcore-par`, whose workers the app
+installs (patches 0031 to 0033).
 
 ## Install and verify
 
@@ -238,9 +260,9 @@ db12878e8b then moved the copy into this repository, beside Fab, and the sync re
 
 <!-- solidsync watch: begin -->
 
-When updating solidcore from `643b185a3f785f4c4a860adfb9b38850d3d722bc`, compare `model/src/tess.rs` with `solidcore/crates/solidcore-tess/src/mesher/mod.rs::split_thin_loops` and `solidcore/crates/solidcore-tess/src/mesher/edges.rs::split_segments`. From `5bc7fcb3fd` to `643b185a3f` `split_thin_loops` is unchanged and `split_segments` is unchanged.
+When updating solidcore from `0db854caa3cfd1ff76abb815bbcfdec08e13965e`, compare `model/src/tess.rs` with `solidcore/crates/solidcore-tess/src/mesher/mod.rs::split_thin_loops` and `solidcore/crates/solidcore-tess/src/mesher/edges.rs::split_segments`. From `643b185a3f` to `0db854caa3` `split_thin_loops` is unchanged and `split_segments` is unchanged.
 
-When updating solidcore from `643b185a3f785f4c4a860adfb9b38850d3d722bc`, compare `sync/rules.toml` with `solidcore/crates/solidcore/tests/support/solidcraft_fixes.rs::solidcraft_fixes`, `solidcore/crates/solidcore/tests/support/solidcraft_fixes.rs::solidcraft_fix_names`, `solidcore/crates/solidcore-ops/src/test_corpus.rs::rig_fixes` and `solidcore/crates/solidcore-ops/src/offset/tests.rs::all_fixes`. From `5bc7fcb3fd` to `643b185a3f` `solidcraft_fixes` is unchanged, `solidcraft_fix_names` is unchanged, `rig_fixes` is unchanged and `all_fixes` is unchanged.
+When updating solidcore from `0db854caa3cfd1ff76abb815bbcfdec08e13965e`, compare `sync/rules.toml` with `solidcore/crates/solidcore/tests/support/solidcraft_fixes.rs::solidcraft_fixes`, `solidcore/crates/solidcore/tests/support/solidcraft_fixes.rs::solidcraft_fix_names`, `solidcore/crates/solidcore-ops/src/test_corpus.rs::rig_fixes` and `solidcore/crates/solidcore-ops/src/offset/tests.rs::all_fixes`. From `643b185a3f` to `0db854caa3` `solidcraft_fixes` is unchanged, `solidcraft_fix_names` is unchanged, `rig_fixes` is unchanged and `all_fixes` is unchanged.
 
 <!-- solidsync watch: end -->
 
@@ -262,11 +284,10 @@ omits the node cap, and fails tessellation with the face ID if its loop still ca
 | 0009 `fast-line-solve-keeps-guesses` | S1 lets the line solver keep its guesses when Fast skips certification. | When Fast skips the line certificate, the existing line solver keeps its leaf guesses. | no: this opt-in modelling mode trades proofs for speed. | makepad-csg-brep-model/corpus::fast_gates_fire_and_exact_never_does |
 | 0010 `fast-trim-carry-unproved` | S2 lets the merge carry the trim when Fast skips the same-parameter deviation bound. | When Fast skips the deviation bound, the merge carries the trim on its existing unproved path. | no: this opt-in modelling mode trades proofs for speed. | makepad-csg-brep-model/corpus::fast_gates_fire_and_exact_never_does |
 | 0011 `fast-seam-reach-unbounded` | S3 returns an unproved intersection reach. Callers use their unbounded reach and the summed tolerance band. | When Fast skips the normal-cone reach enclosure, callers use their existing unbounded reach. | no: this opt-in modelling mode trades proofs for speed. | makepad-csg-brep-model/corpus::fast_gates_fire_and_exact_never_does |
-| 0012 `fast-trim-image-unbounded` | S5 skips the fitted trim-image gap bound in Fast only when the 3D edge spans the trim floor, at both entries of the bound: `trim_image_gap_bound_within` and, since `faa0d7aaf1`, `trim_image_gap_bound_within_any`, which the trim-deviation callers now use. An edited trim keeps its tolerance, a raised trim adds no bound to the maximum, and the curve-class calculation makes no tube. | Fast may skip the fitted trim-image gap bound on a trim spanning the modelling floor. Smaller trims retain the fit proof. | no: this opt-in modelling mode trades proofs for speed. | makepad-csg-brep-model/corpus::fast_gates_fire_and_exact_never_does |
+| 0012 `fast-trim-image-unbounded` | S5 skips the fitted trim-image gap bound in Fast only when the 3D edge spans the trim floor, at every entry of the bound: `trim_image_gap_bound_within`, `trim_image_gap_bound_within_any` and, since `0db854caa3`, the yes-or-no `trim_image_gap_within`, which then answers no. An edited trim keeps its tolerance, a raised trim adds no bound to the maximum, and the curve-class calculation makes no tube. | Fast may skip the fitted trim-image gap bound on a trim spanning the modelling floor. Smaller trims retain the fit proof. | no: this opt-in modelling mode trades proofs for speed. | makepad-csg-brep-model/corpus::fast_gates_fire_and_exact_never_does |
 | 0014 `line-solve-seam-memo` | `LsiGlobalSolver::new` in `surface/surface/p1.rs` creates a memo for one line/surface walk. Exact and Fast reuse a seam answer only for identical UV bits and equal kernel inputs. | Performance only. The line solver in surface/surface/p1.rs keeps repeated seam answers. Bodies, trims and meshes are bit for bit unchanged. | yes: a per-solve memo of a pure predicate, off with memoize_curve_caches | makepad-csg-brep-model/corpus::a_rounded_box_shells_open_with_walls_that_follow_its_rounds; makepad-csg-brep-model/corpus::a_rounded_shell_matches_with_the_seam_memo_verified |
 | 0015 `read-only-face-point-class` | The read-only adapter resolves the face in its owning B-rep and runs `sm_ComputeFacePointClass` using prepared classification. It builds no cache or UV trim. | WR-647 reaches the read-only face point classification while shelling a box cut by a three-circle loft. Resolve the face and classify on its prepared B-rep. | yes: a read-only twin of sm_ComputeFacePointClass on upstream's prepared classification; the head's diff does not touch the lines it edits | makepad-csg-brep-model/corpus::a_box_less_a_three_circle_loft_shells_open_at_its_floor |
 | 0016 `step-schema-variants` | Adds `StepSchema` (`Ap242`, `Ap214`, `Ap203Ed2`) and `Header::schema`, AP242 by default. The product writer takes its `FILE_SCHEMA`, application context and protocol definition from it, and writes no colours or layers for AP203 edition 2. | Fab exports exact assemblies for CAD systems that read AP214 or AP203 edition 2 and not AP242. | yes: the header picks the application protocol; the default output is unchanged byte for byte. | makepad-csg-brep-step/lib::schema_variants_write_their_headers; makepad-csg-brep-model/lib::step_export_round_trip_ap242_ap214_ap203 |
-| 0017 `thread-oracle-coverage` | Checks thread catalogue and limits table coverage in memory and removes test helpers used only by the omitted CSV comparisons. | The thread families' upstream comparisons pin row counts and unique keys independently of their external CSV data. Keep those guarantees and check that every catalogue key has a tap drill row. | no: Fab keeps the in-memory coverage checks when its sync omits the upstream CSV fixtures. | makepad-csg-brep-kernel-core/lib::generated_thread_tables_cover_the_registered_rows |
 | 0018 `sweep-profile-macros` | Call the kernel's exported profiling macros directly in the sweep layer. | The layer uses the profile module alias only in macro paths. Relax reports that import as unused after expansion. | yes: the kernel exports the macros at its crate root with either profile setting. | makepad-csg-brep-sweep/lib::consuming_sweeps_copy_then_run_or_defer |
 | 0019 `blend-profile-macros` | Call the kernel's exported profiling macros directly in the blend layer. | The layer uses the profile module alias only in macro paths. Relax reports that import as unused after expansion. | yes: the kernel exports the macros at its crate root with either profile setting. | makepad-csg-brep-blend/lib::single_box_edge_fillet_is_a_closed_manifold_solid |
 | 0020 `offset-profile-macros` | Call the kernel's exported profiling macros directly in the offset layer. | The layer uses the profile module alias only in macro paths. Relax reports that import as unused after expansion. | yes: the kernel exports the macros at its crate root with either profile setting. | makepad-csg-brep-offset/lib::shell_manifold_query_precedes_strict_distance_guard_and_retains_input |
@@ -280,12 +301,16 @@ omits the node cap, and fails tessellation with the face ID if its loop still ca
 | 0028 `chamfer-wall-plane` | The traced chamfer tries the closed form of patch 0023 before it solves a chord at every station, as the round already does. | A traced chamfer that patch 0029 does not take still gets the compact net. | yes: the chamfer's counterpart of the round's existing call | makepad-csg-brep-model/lib::ellipse_and_circle_extrude_top_bevel_fast_and_watertight; makepad-csg-brep-model/lib::ellipse_near_curvature_limit_builds_compact_and_overflow_refuses_instantly |
 | 0029 `solver-wall-plane-direct` | The solver builds a constant round or chamfer on a closed edge between a plane and its extruded wall with patch 0024 before it traces. | The trace is most of the cost of bevelling a spline rim, and the closed form then discards its curves (performance; the shape is the closed form's either way). | yes: anything the closed form declines goes to the trace as before | makepad-csg-brep-model/lib::ellipse_and_circle_extrude_top_bevel_fast_and_watertight |
 | 0030 `ball-regular-wall-plane` | `ball_is_regular` judges a constant ball on a closed edge between a plane and its extruded wall by the wall's least inward radius from patch 0026. | The scan and its dip pass solve 148 ball sections to answer what the profile's curvature settles (performance). | yes: the exact answer for this pair; every other pair is scanned as before | makepad-csg-brep-model/lib::ellipse_and_circle_extrude_top_bevel_fast_and_watertight; makepad-csg-brep-model/lib::ellipse_near_curvature_limit_builds_compact_and_overflow_refuses_instantly |
+| 0031 `par-bounded-helpers` | Forbids unsafe code, and bounds the threads `run` starts on the desktop to one fewer than the cores over the whole process. A copy past the bound runs on the calling thread after its own. | Every synced crate forbids unsafe code. Patch 0032 lets shared items share items of their own, and each such call would start a thread per core without a bound. | yes: run already gives a copy whose thread cannot start to the calling thread | makepad-csg-brep-par/lib::helpers_stay_within_the_cores |
+| 0032 `beside-through-par` | Work shared out beside the caller runs through `solidcore_par::run` on every target, in place of a kept Rayon pool on the desktop. | Fab takes no Rayon. Its app installs Makepad's task pool in solidcore_par, so kernel work shares the app's workers and CPU budget. Without that pool the copies are scoped threads. | yes: one thread provider for all targets | makepad-csg-brep-kernel-core/lib::a_nesting_calls_items_share_their_own_items_once; makepad-csg-brep-kernel-core/lib::shared_items_run_on_several_threads_within_the_cores |
+| 0033 `worker-views-keep-shortcuts` | The kernels of work shared out over threads keep the caller's Fast modelling flags. | A metadata view starts Exact (patch 0008), so in Fast an item worked out on a worker took other proofs than one the caller worked out, and the answer depended on the threads free. | no: the flags are Fab's | makepad-csg-brep-kernel-core/lib::shared_items_keep_the_callers_shortcuts |
+| 0034 `boundary-refusal-names-fit` | A round refused because its piece past the faces lies on the body's boundary names the largest size whose rails stay on their faces. | Since 0db854caa3 this refusal takes over from one that named the size (a 3.5 mm fillet of two crossed cylinders, which fits up to 2.9 mm). Fab shows that size and caps its size handle at it. | yes: the fork's other overflow refusals note the same size | makepad-csg-brep-model/lib::union_seam_blends_equal_chamfer_fallback_fit_hint_and_cone_names |
 
 <!-- solidsync patches: end -->
 
 #### Notes on the patches
 
-- **0006** — performance: a shelled rounded box repeats 56 of its 172 face-copy bounds on identical inputs across its Booleans. The native A/B on one bench box: the shell 1,230 to 976 ms (-21%), the motor mount 1,686 to 1,673 ms, the housing build 241 to 238 ms, and a boolean with no repeats 241 to 244 ms (its keys' cost). Bodies, trims and meshes are unchanged bit for bit. The guards are `a_rounded_box_shells_open_with_walls_that_follow_its_rounds` (memos off vs on: equal body, trim and mesh digests) and `face_copy_bound_reuses_only_identical_inputs`.
+- **0006** — performance: a shelled rounded box repeats 56 of its 172 face-copy bounds on identical inputs across its Booleans. The native A/B on one bench box: the shell 1,230 to 976 ms (-21%), the motor mount 1,686 to 1,673 ms, the housing build 241 to 238 ms, and a boolean with no repeats 241 to 244 ms (its keys' cost). Bodies, trims and meshes are unchanged bit for bit. The guards are `a_rounded_box_shells_open_with_walls_that_follow_its_rounds` (memos off vs on: equal body, trim and mesh digests) and `face_copy_bound_reuses_only_identical_inputs`. At `0db854caa3` upstream's closed forms and certificate store cover these bounds: the model corpus took 4.9 s with the memo and with it off. The patch is a candidate to retire.
 - **0007** — An import can release the worker while decoding a large solid. The guard is `step_read_stops_when_cancelled`.
 - **0008** — Cache clears preserve the mode and boolean cache kernels count hits for the same operation.
 - **0009** — Line certification used 11.92% of Exact time on the motor mount. The leave-one-out saving is pending the F3 benchmark.
@@ -297,6 +322,9 @@ omits the node cap, and fails tessellation with the face ID if its loop still ca
 
 - **0021–0030** — These came from three Fab commits (`d3ef7946`, `100bd9ea`, `14ca8997`) that edited the installed kernel by hand. Edit a patch, never `upstream/`: the next sync stops on a file that differs from the manifest. Each guard was run with its patch taken out. 0021, 0025, 0029 and 0030 each fail their model guard alone. Two pairs cover for each other there, and only fail with both out: 0022 with 0027 (either closes the leader), and 0028 with 0029 (either builds the compact chamfer). 0022 also has a kernel guard of its own; 0027 and 0028 have none. The model and 0030 do not build without 0026, nor 0029 without 0024.
 - **0025** — The floor picks the build; it is not the accuracy proof. Under it the blend is traced: still valid, with about 12 times the control points. The 15 mm guard sits at a speed ratio of 0.055, so it needs a floor under that. Fab offers sizes up to the least radius rounded down to 0.1 mm (15.8 of 15.88 mm in the guard, a ratio of 0.005), which a floor of 0.05 would still trace. The offset is short near the floor, where a fit close to it in position could turn back, so the fit is also proved to run forward.
+
+- **0031–0033** — `makepad-fab` installs its task pool in `solidcore_par` at startup (`app/src/kernel_pool.rs`). Copies run in a `TaskPool::scope`, on helper threads with the model layer's stack and stack limit. On the UI thread, or with the pool closed, the kernel works alone. A process that installs no pool (the tests, tools) gets scoped threads, at most one fewer than the cores over the process. The Fast flags follow the work (0033), so an answer does not depend on which thread worked it out.
+- **0034** — since `0db854caa3` a 3.5 mm fillet of two crossed cylinders is refused where its round lies on the boundary past the faces, a refusal that named no size. It names 2.9 mm again, and the guard builds that size.
 
 A patch's guard proves the patched code runs. Where a passing build does not prove that, the
 patch carries a work counter and the guard asserts it is above zero. When that assert fails
@@ -376,26 +404,100 @@ Run `makepad run --unattended makepad-solidsync -- doc` after changing the rules
 
 | Rule | Operation | Expectation |
 |---|---|---|
-| C1 | Archive the configured root files and crate copy sets. Reject symlinks and compare archive paths to the pinned tree. | At least 1 file per copy path across 14 configured crate(s) |
+| C1 | Archive the configured root files and crate copy sets. Reject symlinks and compare archive paths to the pinned tree. | At least 1 file per copy path across 21 configured crate(s) |
 | C2 | Reject the configured directory names, paths and media extensions. | 0 denied paths |
 | C3 | Resolve the crate license and require the legal files in the stage. | Apache-2.0 or MIT OR Apache-2.0 |
 | B1 | Check the build script, its inputs and its generated include. | One consumer of `upstream_fixes.rs` and the reviewed script hash `03d5f435fc971cd42b3917bfba3aa7df82d0249380c25eec014fca6699911949` |
-| D1 | Remove the configured module declaration in a copied crate. | 1 × `pub mod native;` when `solidcore/crates/solidcore-record` is copied |
-| S1 | Strip test items that use excluded capabilities, ignored tests and named callers. Check the surviving references. | Default minimum of 1 cut(s) per crate, overridable with `[[crate]].s1_min`. 153 configured caller(s) each matched once, zero surviving denied tokens |
-| O1 | Remove reviewed items and import names left unused by earlier removals. | 184 configured orphan(s), each matched once with zero surviving uses in scope. A configured `shadowed` count must match the kept local let bindings exactly. A named `trait_impl` must match one implementation for the test struct. |
+| D1 | Remove the configured module declaration in a copied crate. | 1 × `pub mod native;` when `solidcore/crates/solidcore-record` is copied, 1 × `pub mod faceted_exchange;` when `solidcore/crates/solidcore-ops` is copied, 1 × `pub mod form_cage;` when `solidcore/crates/solidcore-ops` is copied, 1 × `pub mod form_clearance;` when `solidcore/crates/solidcore-ops` is copied, 1 × `pub mod form_curves;` when `solidcore/crates/solidcore-ops` is copied, 1 × `pub mod form_match;` when `solidcore/crates/solidcore-ops` is copied, 1 × `pub mod form_pipe;` when `solidcore/crates/solidcore-ops` is copied, 1 × `pub mod form_subdivision;` when `solidcore/crates/solidcore-ops` is copied, 1 × `pub mod hlr;` when `solidcore/crates/solidcore-ops` is copied, 1 × `pub mod mesh_fit;` when `solidcore/crates/solidcore-ops` is copied, 1 × `pub mod morph;` when `solidcore/crates/solidcore-ops` is copied, 1 × `pub mod threads;` when `solidcore/crates/solidcore-ops` is copied, 1 × `pub mod wall_scan;` when `solidcore/crates/solidcore-ops` is copied, 1 × `#[cfg(test)]
+mod wall_scan_tests;` when `solidcore/crates/solidcore-ops` is copied, 1 × `pub mod threads;` when `solidcore/crates/solidcore-convert` is copied |
+| S1 | Strip test items that use excluded capabilities, ignored tests and named callers. Check the surviving references. | Default minimum of 1 cut(s) per crate, overridable with `[[crate]].s1_min`. 70 configured caller(s) each matched once, zero surviving denied tokens |
+| O1 | Remove reviewed items and import names left unused by earlier removals. | 54 configured orphan(s), each matched once with zero surviving uses in scope. A configured `shadowed` count must match the kept local let bindings exactly. A named `trait_impl` must match one implementation for the test struct. |
 | S2 | Remove files whose module or include edges were all removed. | At least 0 deleted files per crate |
 | S3 | Preserve files matching the explicit keep patterns. | At least 1 file per pattern |
 | S4 | Remove tests named in the skip list for a reviewed runtime, test failure or default-off feature, and gate a `platform` entry's test off its platform. | Each entry matches once |
+| D3 | Replace literal text in `solidcore/crates/solidcore/src/lib.rs` after the source cuts. | Exactly 1 match(es) of ``pub use solidcore_deform::deform;
+`` → ```` |
+| D3 | Replace literal text in `solidcore/crates/solidcore/src/lib.rs` after the source cuts. | Exactly 1 match(es) of ``pub use solidcore_faceted::{faceted_exchange, mesh_reduce};
+`` → ```` |
+| D3 | Replace literal text in `solidcore/crates/solidcore/src/lib.rs` after the source cuts. | Exactly 1 match(es) of ``pub use solidcore_forms::{
+    form_cage, form_clearance, form_curves, form_limit, form_match, form_pipe, form_subdivision,
+    form_symmetry,
+};
+`` → ```` |
+| D3 | Replace literal text in `solidcore/crates/solidcore/src/lib.rs` after the source cuts. | Exactly 1 match(es) of ``pub use solidcore_hlr::hlr;
+`` → ```` |
+| D3 | Replace literal text in `solidcore/crates/solidcore/src/lib.rs` after the source cuts. | Exactly 1 match(es) of ``pub use solidcore_meshfit::mesh_reconstruction;
+`` → ```` |
+| D3 | Replace literal text in `solidcore/crates/solidcore/src/lib.rs` after the source cuts. | Exactly 1 match(es) of ``pub use solidcore_threads::threads;
+`` → ```` |
+| D3 | Replace literal text in `solidcore/crates/solidcore-ops/src/lib.rs` after the source cuts. | Exactly 1 match(es) of ``/// The controls of a cage made symmetric, on the record's points.
+pub use solidcore::form_symmetry;
+`` → ```` |
+| D3 | Replace literal text in `solidcore/crates/solidcore-ops/src/lib.rs` after the source cuts. | Exactly 1 match(es) of ``pub use solidcore::mesh_reduce::ReducedMesh;
+`` → ```` |
+| D3 | Replace literal text in `solidcore/crates/solidcore-ops/src/body.rs` after the source cuts. | Exactly 1 match(es) of ``    /// [`Expect::of`] under `contract`, for an input that holds no proof (one made from a
+    /// record). [`Contract::Proved`]: [`Expect::of`]'s. [`Contract::Closed`]: a solid's when
+    /// `input` is a closed manifold solid, by the topology test alone; a solid input still gets
+    /// its missing trims, as [`Expect::of`] gives them before its proof, so the B-rep an edit
+    /// then works on is the one it would be under [`Contract::Proved`].
+    ///
+    /// # Errors
+    /// As [`Expect::of`].
+    pub(crate) fn of_under(
+        k: &mut Kernel,
+        input: &mut Brep,
+        contract: Contract,
+    ) -> solidcore::Result<Expect> {
+        match contract {
+            Contract::Proved => Expect::of(k, input),
+            Contract::Closed => {
+                let solid = is_manifold_solid(input)?;
+                if solid {
+                    give_missing_trims(k, input)?;
+                }
+                Ok(Expect {
+                    solid,
+                    touching: false,
+                    valid: false,
+                    judge: None,
+                })
+            }
+        }
+    }
+
+`` → ```` |
+| D3 | Replace literal text in `solidcore/crates/solidcore-ops/src/lib.rs` after the source cuts. | Exactly 1 match(es) of ``/// Reduce a mesh under the current cooperative cancellation context.
+pub fn reduce_mesh(
+    positions: &[[f64; 3]],
+    indices: &[u32],
+    corner_normals: Option<&[[f64; 3]]>,
+    target_triangles: usize,
+) -> Result<ReducedMesh> {
+    solidcore::mesh_reduce::reduce_mesh_normalized_outward_with_cancel(
+        positions,
+        indices,
+        corner_normals,
+        target_triangles,
+        cancel::is_cancelled,
+    )
+    .map_err(error::status)
+}
+
+`` → ```` |
 | D3 | Replace literal text in `solidcore/crates/solidcore-record/src/lib.rs` after the source cuts. | Exactly 1 match(es) of ``([`native`])`` → ``(`native`)`` |
-| D3 | Replace literal text in `solidcore/crates/solidcore-kernel/src/hlr/tests.rs` after the source cuts. | Exactly 1 match(es) of ``cube and a box`` → ``cube and a second cuboid`` |
-| D3 | Replace literal text in `solidcore/crates/solidcore-kernel/src/threads/tests/tap_drills.rs` after the source cuts. | Exactly 1 match(es) of ``drill #7 (.`` → ``drill #7 (0.`` |
-| D3 | Replace literal text in `solidcore/crates/solidcore-kernel/src/threads/trapezoidal.rs` after the source cuts. | Exactly 1 match(es) of ``(229.88, 231.11), the others as they are; no test can tell a value inside from`` → ``(229.88, 231.11), with the other constants fixed; no test distinguishes an interior value from the nominal`` |
-| S1 | Replace literal text in `solidcore/crates/solidcore-kernel/src/threads/tests/common.rs` in a test-only file before the source cuts. | Exactly 1 match(es) of ``note_coverage(table, produced, &by_key, how);`` → ```` |
-| S1 | Replace literal text in `solidcore/crates/solidcore-ops/src/offset/tests.rs` in a test-only file before the source cuts. | Exactly 12 match(es) of ``crate::test_corpus::rig_fixes();`` → ``all_fixes();`` |
-| S1 | Replace literal text in `solidcore/crates/solidcore-ops/src/noisy_round_tests.rs` in a test-only file before the source cuts. | Exactly 1 match(es) of ``crate::test_corpus::solidcraft_fixes::solidcraft_fix_names()`` → ``solidcore::kernel::UpstreamFixes::NAMES.iter().copied()`` |
-| M1 | Generate the local manifest from the crate and workspace manifests. Check sections, local lint settings, rust-version presence and dependency mappings. | One manifest per crate, 18 dependency mappings |
-| F1 | Check the crate-level prohibition on unsafe code. | Exactly one per library |
-| I1 | Count serde helpers and thiserror forms across kept production and test code. | Only the 22 reviewed kinds |
+| S1 | Replace literal text in `solidcore/crates/cad-geom/src/space_section_tests.rs` after the source cuts. | Exactly 1 match(es) of ``(its arc from `` → ``(its arc starting at `` |
+| S1 | Replace literal text in `solidcore/crates/solidcore-kernel/src/blend/fillet_section/section.rs` after the source cuts. | Exactly 1 match(es) of ``How many the first round leaves says nothing: on `` → ``How many the first round leaves says nothing: over `` |
+| S1 | Replace literal text in `solidcore/crates/solidcore-kernel/src/blend/fillet_section/section.rs` after the source cuts. | Exactly 1 match(es) of ``&[10, 0, 0, 0`` → ``&[10, 0, 0, 0,`` |
+| S1 | Replace literal text in `solidcore/crates/solidcore-kernel/src/blend/blend_corner/mixed/algebra.rs` after the source cuts. | Exactly 1 match(es) of ``a quarter circle's rational quadratic, weights 1, sqrt(1/2), 1 scaled by 2`` → ``a quarter circle's rational quadratic: weights 1, sqrt(1/2) and 1, scaled by 2`` |
+| S1 | Replace literal text in `solidcore/crates/solidcore-ops/src/offset/tests.rs` in a test-only file before the source cuts. | Exactly 13 match(es) of ``crate::test_corpus::rig_fixes();`` → ``all_fixes();`` |
+| S1 | Replace literal text in `solidcore/crates/solidcore-ops/src/tspline_attach/tests.rs` in a test-only file before the source cuts. | Exactly 26 match(es) of ``crate::test_corpus::rig_fixes();`` → ``crate::session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();`` |
+| S1 | Replace literal text in `solidcore/crates/solidcore-ops/src/tspline_fill/tests.rs` in a test-only file before the source cuts. | Exactly 25 match(es) of ``crate::test_corpus::rig_fixes();`` → ``crate::session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();`` |
+| S1 | Replace literal text in `solidcore/crates/solidcore-ops/src/tspline_fill/replace/tests.rs` in a test-only file before the source cuts. | Exactly 4 match(es) of ``crate::test_corpus::rig_fixes();`` → ``crate::session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();`` |
+| S1 | Replace literal text in `solidcore/crates/solidcore-ops/src/noisy_round_tests.rs` in a test-only file before the source cuts. | Exactly 1 match(es) of ``session::set_fixes(crate::test_corpus::solidcraft_fixes::solidcraft_fix_names())`` → ``session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())`` |
+| S1 | Replace literal text in `solidcore/crates/solidcore-ops/src/terminals_tests.rs` in a test-only file before the source cuts. | Exactly 1 match(es) of ``session::set_fixes(crate::test_corpus::solidcraft_fixes::solidcraft_fix_names())`` → ``session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())`` |
+| M1 | Generate the local manifest from the crate and workspace manifests. Check sections, local lint settings, rust-version presence and dependency mappings. | One manifest per crate, 33 dependency mappings |
+| F1 | Check the crate-level prohibition on unsafe code in the patched sources. | Exactly one per library |
+| I1 | Count serde helpers and thiserror forms across kept production and test code. | Only the 25 reviewed kinds |
 | I2 | Count production capability sites before and after the queue. Check the patches' increase against the installed pin. | Only the 4 reviewed kinds |
 | A1 | Append the attribution section. Refuse a heading already present upstream. | 1 section per crate from `sync/attribution.md` |
 | T1 | After patches and I2, replace top-level inline `#[cfg(test)]` modules with `#[path]` declarations. Keep local roots, existing path attributes, nonstandard brace spacing and bodies with outlined children, path attributes, location macros or includes inline. | One collision-checked `<stem>_tests.rs` or `<stem>__<name>.rs` sibling per hoist. Patch refresh restores the exact inline bytes before checking its result hash. |

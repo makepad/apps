@@ -89,6 +89,40 @@
         assert_eq!(strip_result(Ok(7_u8)).ok(), Some(Some(7)));
     }
 
+    /// #32075 (review): the polish of a loop contact never fails the contact it polishes. A
+    /// cancellation and a spent work budget pass through; an evaluation or solver failure, a
+    /// defect among them, keeps the contact found, as does a polish that finds nothing
+    /// nearer; a polish that finds one gives it.
+    #[test]
+    fn a_failed_polish_keeps_the_contact_found_and_a_cancellation_passes() {
+        let found = [0.25, 0.75];
+        let cancelled = SolidError::cancelled(OP);
+        assert_eq!(
+            polished_or_found(Err(cancelled.clone()), found),
+            Err(cancelled)
+        );
+        let spent = SolidError::OutOfFuel {
+            operation: OP,
+            spent: 2,
+            limit: 1,
+        };
+        assert_eq!(polished_or_found(Err(spent.clone()), found), Err(spent));
+        let failures = [
+            SolidError::invalid_input(OP, "no step found"),
+            at(&[0_u8], 1).unwrap_err(),
+            present(None::<u8>, EVAL_1ST).unwrap_err(),
+        ];
+        for failure in failures {
+            assert!(!failure.is_cancelled(), "{failure:?}");
+            assert_eq!(polished_or_found(Err(failure), found), Ok((0.25, 0.75)));
+        }
+        assert_eq!(polished_or_found(Ok(None), found), Ok((0.25, 0.75)));
+        assert_eq!(
+            polished_or_found(Ok(Some((0.25 + 1e-6, 0.75 - 1e-6))), found),
+            Ok((0.25 + 1e-6, 0.75 - 1e-6))
+        );
+    }
+
     /// #22806, #27064: in a local operation, `resolve_crossing_loops` passes over a kept
     /// offset face (its loops are the input's own, and `extend_result_faces_prefix` leaves it
     /// as it is until `restore_kept_edges` restores the original edges and trims) and reads a
@@ -157,6 +191,40 @@
                 &mut notifications,
             )
             .is_err());
+    }
+
+    #[test]
+    fn capped_strip_step_stays_inside_natural_domain_with_rounding() {
+        use crate::geom::extent2d::Extent2d;
+
+        // Plane-like huge domain does not clamp an ordinary strip step.
+        let plane_nat = Extent2d::from_bounds(-1.0e100, -1.0e100, 1.0e100, 1.0e100);
+        let along = Extent2d::from_bounds(0.0, 0.0, 1.0, 0.0);
+        let plane_cap = capped_strip_step(&along, &plane_nat, 0.0, -1.0).unwrap();
+        assert!(plane_cap > 1.0e50, "plane_cap={plane_cap}");
+
+        // Cylinder-like bounded domain caps the step cleanly inside [-0.75, 1.75].
+        let cyl_nat = Extent2d::from_bounds(-0.75, -2.0, 1.75, 12.0);
+        let cyl_along = Extent2d::from_bounds(0.0, 0.0, 0.0, 8.0);
+        let cyl_cap = capped_strip_step(&cyl_along, &cyl_nat, -1.0, 0.0).unwrap();
+        assert!(cyl_cap > 0.74 && cyl_cap <= 0.75, "cyl_cap={cyl_cap}");
+        assert!(cyl_along.min().x - cyl_cap >= cyl_nat.min().x);
+
+        // Large UV coordinates still stay strictly inside `nat` after rounding.
+        let large_nat = Extent2d::from_bounds(1.0e6, 0.0, 1.0e6 + 0.5, 10.0);
+        let large_along = Extent2d::from_bounds(1.0e6 + 0.5, 0.0, 1.0e6 + 0.5, 5.0);
+        let large_cap = capped_strip_step(&large_along, &large_nat, -1.0, 0.0).unwrap();
+        assert!(large_cap > 0.49 && large_cap < 0.5, "large_cap={large_cap}");
+        assert!(large_along.min().x - large_cap >= large_nat.min().x);
+
+        // Already on or beyond the domain boundary returns None.
+        let at_edge = Extent2d::from_bounds(-0.75, 0.0, -0.75, 8.0);
+        assert_eq!(capped_strip_step(&at_edge, &cyl_nat, -1.0, 0.0), None);
+        let past_edge = Extent2d::from_bounds(-0.8, 0.0, -0.8, 8.0);
+        assert_eq!(capped_strip_step(&past_edge, &cyl_nat, -1.0, 0.0), None);
+
+        // Non-finite direction returns None.
+        assert_eq!(capped_strip_step(&cyl_along, &cyl_nat, f64::NAN, 0.0), None);
     }
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

@@ -14,13 +14,18 @@ doctest = false
 
 [dependencies]
 cad-geom = { package = "makepad-csg-brep-cad-geom", path = "../cad-geom" }
-cad-nurbs = { package = "makepad-csg-brep-cad-nurbs", path = "../cad-nurbs" }
+cad-refusals = { package = "makepad-csg-brep-cad-refusals", path = "../cad-refusals" }
+cad-values = { package = "makepad-csg-brep-cad-values", path = "../cad-values" }
 serde = { package = "makepad-solidsync-serde", path = "../../sync/shims/serde" }
 solidcore-failure = { package = "makepad-csg-brep-failure", path = "../failure" }
+solidcore-nurbs = { package = "makepad-csg-brep-nurbs", path = "../nurbs" }
+solidcore-par = { package = "makepad-csg-brep-par", path = "../par" }
+solidcore-weld-values = { package = "makepad-csg-brep-weld-values", path = "../weld-values" }
 spade = { package = "makepad-solidsync-spade", path = "../../sync/shims/spade" }
 thiserror = { package = "makepad-solidsync-thiserror", path = "../../sync/shims/thiserror" }
 
 [features]
+attempts = []
 profile = []
 test-support = []
 
@@ -28,6 +33,6 @@ test-support = []
 app-scope = false
 
 [package.metadata.source]
-pin = "643b185a3f785f4c4a860adfb9b38850d3d722bc"
+pin = "0db854caa3cfd1ff76abb815bbcfdec08e13965e"
 path = "solidcore/crates/solidcore-kernel"
 # Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): M1.

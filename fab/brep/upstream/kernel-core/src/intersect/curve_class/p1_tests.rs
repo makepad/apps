@@ -166,4 +166,40 @@
         assert!(gaps.curve_surface_gap > 1.0);
     }
 
+    #[test]
+    fn get_cci_surface_gaps_accepts_face_owned_surface() {
+        use crate::geom::assert_array::labels::FACE_TYPE;
+        use crate::geom::attribute::ObjectKey;
+        use crate::geom::extent2d::Extent2d;
+        use crate::geom::object::ObjectRef;
+        use crate::surface::plane::Plane;
+
+        let mut surface = Surface::from(Plane::new(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(-10.0, -10.0, 10.0, 10.0),
+        ));
+        surface.set_owner(Some(ObjectRef {
+            type_code: FACE_TYPE,
+            key: ObjectKey(1),
+        }));
+        surface.set_owner_zone_tol_3d(Some(1e-5));
+
+        let point = Point3::new(2.0, 3.0, 0.5);
+        let solution: Solution<()> = Solution::new();
+        for doing_boolean in [false, true] {
+            let mut k = Kernel::default();
+            k.context.set_doing_boolean(doing_boolean);
+            let gaps = get_cci_surface_gaps(&k, point, point, &solution, &[&surface], &[None], 0)
+                .expect("face-owned untrimmed gap drop must not require SmFace");
+            assert!(gaps.success);
+            assert_eq!(gaps.uv_points.len(), 1);
+            assert!((gaps.uv_points[0].x - 2.0).abs() < 1e-12);
+            assert!((gaps.uv_points[0].y - 3.0).abs() < 1e-12);
+            assert!((gaps.curve_surface_gap - 0.5).abs() < 1e-12);
+        }
+    }
+
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

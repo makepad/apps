@@ -21,7 +21,9 @@
 //! made by this kernel build (the build's own stamp, as a model cache is), since a kernel whose
 //! proofs changed may prove another answer for the same numbers.
 //!
-//! Only a proof that finished is kept, never a refusal or a cancel, and [`Kernel::memoize_curve_caches`]
+//! Only a proof that finished is kept as an answer, never a refusal or a cancel. That a proof ran to
+//! its end and did not prove its numbers is kept apart ([`Certificates::refuse`]), so that it is not
+//! run again on them. [`Kernel::memoize_curve_caches`]
 //! off (the full, uncached verify mode) neither reads nor keeps anything.
 //!
 //! Two different contents of at most `n` four-byte coefficients share a digest with probability
@@ -30,7 +32,7 @@
 //!
 //! Upstream: none (solidcore's own).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::error::Result;
@@ -93,12 +95,29 @@ pub enum Proof {
     /// the same pair. Was its own memo, of move pairs only, holding 4,096 pairs of at most 8,192
     /// numbers each.
     TrimImageGap = 4,
+    /// A cone's (or cylinder's) net enclosed against the cone as it evaluates its points, over
+    /// an optional window of the net's parameters (`query::curve_surface_gap`'s
+    /// `cone_net_residual_within`): the residual every trim-image gap on the face adds, asked
+    /// again for each trim a face move carries, kept or not (#21609).
+    ConeNetResidual = 5,
+    /// A face's offset by a distance proved neither to collapse nor to fold over the face (the
+    /// shell's fold test, `refuse_singular_or_folding_offset` in solidcore-offset, keyed by
+    /// `query::face::key_of_face`): only a pass
+    /// is kept. A shell the body check refuses is built again certified, and that build asked
+    /// the same faces the same test.
+    OffsetFold = 6,
+    /// Whether a NURB surface's offset by a distance is proved regular and not inside out over a
+    /// box of its parameters (`nurb_offset_unfolded` in solidcore-blend: a round's roll-over onto
+    /// the face beyond), as a verdict. A round is asked several times over, with each way its
+    /// overflow is handled and with its edge split at a seam, and met the same face each time.
+    OffsetUnfolded = 7,
 }
 
 /// The kernel's store of answers (see the module documentation).
 #[derive(Debug, Default)]
 pub struct Certificates {
     kept: HashMap<ContentId, Certificate>,
+    refused: HashSet<ContentId>,
     hits: u64,
     proofs: u64,
 }
@@ -149,6 +168,23 @@ impl Certificates {
         self.kept.insert(key, cert);
     }
 
+    /// Whether a certifying proof of `key` ran to its end and did not prove it
+    /// ([`Self::refuse`]). An answer kept for `key` ([`Self::get`]) is asked first.
+    #[must_use]
+    pub fn refuses(&self, key: ContentId) -> bool {
+        self.refused.contains(&key)
+    }
+
+    /// Keeps that a certifying proof of `key` ran to its end and did not prove it: the same
+    /// numbers under the same kernel inputs would only fail again. Not for a cancel or a budget
+    /// spent, which say nothing of the numbers. Not written out ([`Self::entries`]).
+    pub fn refuse(&mut self, key: ContentId) {
+        if self.refused.len() >= MOST_ENTRIES {
+            self.refused.clear();
+        }
+        self.refused.insert(key);
+    }
+
     /// Every answer kept, to write out beside a model ([`Self::adopt`] reads them back).
     pub fn entries(&self) -> impl Iterator<Item = (ContentId, Certificate)> + '_ {
         self.kept.iter().map(|(&k, &c)| (k, c))
@@ -192,6 +228,18 @@ pub(crate) fn key(
     kernel_inputs: bool,
     write: impl FnOnce(&mut Digest) -> Option<()>,
 ) -> Option<ContentId> {
+    key_digest(k, proof, kernel_inputs, write).map(|d| d.finish())
+}
+
+/// [`key`]'s digest before it is finished, for a proof with several answers over the same
+/// content (each part of it): the caller writes what tells the parts apart and finishes each,
+/// so the content is digested once.
+pub(crate) fn key_digest(
+    k: &Kernel,
+    proof: Proof,
+    kernel_inputs: bool,
+    write: impl FnOnce(&mut Digest) -> Option<()>,
+) -> Option<Digest> {
     if !k.memoize_curve_caches {
         return None;
     }
@@ -206,7 +254,7 @@ pub(crate) fn key(
         }
     }
     write(&mut d)?;
-    Some(d.finish())
+    Some(d)
 }
 
 /// The key of `proof` on the debug text of `record` (which writes every double so that it reads
@@ -224,7 +272,7 @@ pub(crate) fn key_of_record(
 
 /// The key of `proof` on the contents `parts` (each [`Content`]; `None` when one has no digest)
 /// and the numbers `numbers`, read by no kernel input ([`key`]).
-pub(crate) fn key_of_content(
+pub fn key_of_content(
     k: &Kernel,
     proof: Proof,
     parts: &[&dyn Content],
@@ -266,6 +314,20 @@ pub fn proved_once(
     store.proofs += 1;
     store.keep(key, Certificate { value, rigor });
     Ok(value)
+}
+
+/// Keeps `value` under `key` as proved now, counted with the proofs ([`Certificates::counts`]):
+/// for a proof that may find no answer, which [`proved_once`] cannot keep.
+pub(crate) fn keep_proved(k: &Kernel, key: ContentId, value: f64) {
+    let mut store = lock(k);
+    store.proofs += 1;
+    store.keep(
+        key,
+        Certificate {
+            value,
+            rigor: Rigor::Proved,
+        },
+    );
 }
 
 /// Keeps `value` under `key` as reached by `k` (its rigor), for an answer a stage reached

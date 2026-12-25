@@ -1,16 +1,86 @@
 
     use super::{
-        leaves_off_e, rolled_rail_turns_back, tangent_leaving, turns_back, Cylinder, TurnedBack,
+        constant_trim_coordinates, leaves_off_e, rolled_rail_turns_back, tangent_leaving,
+        turns_back, Cylinder, TurnedBack,
     };
     use crate::blend::fillet_solver::p1::test_manifold_tangent_rollover;
     use crate::boolean::api_brep::boolean_union;
     use crate::curve::curve::Curve;
+    use crate::curve::line::Line;
     use crate::kernel::Kernel;
     use crate::math::det;
     use crate::math::{Point3, Vec3};
     use crate::primitive::api_curves::create_line_segment;
     use crate::sweep::api_brep::create_linear_sweep;
     use crate::topology::{edge, Brep, EdgeId, VertexId};
+
+    #[test]
+    fn recognition_error_falls_back_to_tangent_and_round_builds() {
+        use crate::blend::fillet_executive::api::fillet_edges;
+        use crate::error::SolidError;
+        use crate::surface::extend::Continuity;
+
+        let recognised = super::optional_cylinder_proof(Err(SolidError::invalid_input(
+            "recognition test",
+            "injected recognition failure",
+        )))
+        .unwrap();
+        assert!(!recognised);
+        let extension = if recognised {
+            Continuity::Natural
+        } else {
+            Continuity::Tangent
+        };
+        assert_eq!(extension, Continuity::Tangent);
+        let mut k = Kernel {
+            fixes: crate::kernel::UpstreamFixes::all(),
+            ..Kernel::default()
+        };
+        let mut body =
+            crate::primitive::api_primitives::create_box(&mut k, Vec3::ZERO, 10.0, 20.0, 30.0)
+                .unwrap();
+        // Keep the original supports and their curve associations intact. The
+        // executive owns temporary end-face extensions; replacing the body's
+        // surfaces here would leave its intersection curves on orphan supports.
+        // A plane is not a cylinder, so this box's end walls take exactly the
+        // Tangent continuation selected above after the injected proof error.
+        for face in body.face_list() {
+            let surface = body.face(*face).unwrap().surface.as_ref().unwrap();
+            assert!(!super::cylindrical_end_wall(&k, surface).unwrap());
+        }
+        let edge = body.edge_list()[0];
+        fillet_edges(&mut k, &mut body, &[edge], 1.0, 1, 1, 1.0).unwrap();
+        crate::topology::integrity::check(&body).unwrap();
+        assert!(crate::topology::brep::p2::is_manifold_solid(&body).unwrap());
+        for error in [
+            SolidError::cancelled("recognition test"),
+            SolidError::OutOfFuel {
+                operation: "recognition test",
+                spent: 1,
+                limit: 1,
+            },
+        ] {
+            assert!(super::optional_cylinder_proof(Err(error))
+                .unwrap_err()
+                .is_cancelled());
+        }
+    }
+
+    #[test]
+    fn a_sloped_trim_does_not_become_constant_when_its_endpoints_round() {
+        let origin = Point3::new(0.0, 1.0, 0.0);
+        let horizontal = Line::infinite(origin, Vec3::X, 2, false);
+        let sloped = Line::infinite(origin, Vec3::new(1.0, -f64::EPSILON / 8.0, 0.0), 2, false);
+        assert_eq!(sloped.evaluate_point(0.0).y, sloped.evaluate_point(1.0).y);
+        assert_eq!(
+            constant_trim_coordinates(&Curve::from(sloped)).unwrap(),
+            (None, None)
+        );
+        assert_eq!(
+            constant_trim_coordinates(&Curve::from(horizontal)).unwrap(),
+            (None, Some(1.0))
+        );
+    }
 
     /// The prism `height` tall along z on the closed polygon `pts` (in z = 0).
     fn prism(k: &mut Kernel, pts: &[(f64, f64)], height: f64) -> Brep {
@@ -213,6 +283,43 @@
     /// inside it, do. A chord with its ends and midpoint within the tolerance but farther off
     /// between them does not (the unit cylinder along z: W on it, R and the midpoint 0.01 off,
     /// more than 0.0104 off at five-twelfths), nor a ruling just past the tolerance, nor NaN.
+    /// A fitted edge tangent to the segment's line at W. The control points of the span at W are
+    /// `(0, 0)`, `(0.473, -8.7e-5)`, `(1.231, 0.039)`, `(2.328, 0.25)` along and across: the second
+    /// lies 8.7e-5 past the line, and the curve itself, `h = -2.61e-4 t + 0.1175 t^2 + ...`, at most
+    /// `(2.61e-4)^2 / (4 * 0.1175) = 1.45e-7`. So it keeps to the side it rises on within 1e-5 and
+    /// not within 1e-8, and never to the other. A net 1e-6 off the line keeps to both.
+    #[test]
+    fn a_fitted_edge_tangent_at_w_keeps_to_the_side_its_curve_is_on() {
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::CPoint;
+
+        let edge = |h: [f64; 4]| {
+            let points = [0.0, 0.473, 1.231, 2.328]
+                .iter()
+                .zip(h)
+                .map(|(&a, h)| CPoint::new(a, h, 0.0, 1.0))
+                .collect();
+            let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+            NurbCurve::new(points, 3, knots).expect("curve")
+        };
+        let keeps = |curve: &NurbCurve, tol: f64, side: f64| {
+            let frame = super::SegmentFrame {
+                w: Point3::new(0.0, 0.0, 0.0),
+                along: Vec3::new(1.0, 0.0, 0.0),
+                across: Vec3::new(0.0, 1.0, 0.0),
+                length: 0.01,
+                tol,
+            };
+            super::keeps_to_side(curve, 0.0, 1.0, &frame, side).expect("proof")
+        };
+        let rising = edge([0.0, -8.7e-5, 0.039, 0.25]);
+        assert!(keeps(&rising, 1e-5, 1.0));
+        assert!(!keeps(&rising, 1e-8, 1.0));
+        assert!(!keeps(&rising, 1e-5, -1.0));
+        let along = edge([0.0, 1e-6, -1e-6, 0.0]);
+        assert!(keeps(&along, 1e-5, 1.0) && keeps(&along, 1e-5, -1.0));
+    }
+
     #[test]
     fn a_cylinder_holds_a_segment_only_within_the_tolerance_all_along_it() {
         let cylinder = Cylinder {

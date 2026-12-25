@@ -532,6 +532,61 @@
     }
 
     #[test]
+    fn insertion_matches_a_plain_list() {
+        let mut a: SolutionArray<Obj> = SolutionArray::new();
+        let mut plain: Vec<f64> = Vec::new();
+        // front, back, middle, two copies, none
+        for (v, at, count) in [
+            (1.0, 0, 1),
+            (2.0, 0, 1),
+            (3.0, 2, 1),
+            (4.0, 1, 2),
+            (5.0, 0, 1),
+            (6.0, 6, 1),
+            (7.0, 3, 0),
+        ] {
+            a.insert_at(at, &single(v, &[]), count);
+            for _ in 0..count {
+                plain.insert(at, v);
+            }
+            let held: Vec<_> = a
+                .as_slice()
+                .iter()
+                .map(|s| s.start.solution_value)
+                .collect();
+            assert_eq!(held, plain);
+        }
+
+        // by first parameter: a repeat of a held (value, parameter) is dropped,
+        // and another value at a held parameter goes after the one held
+        let mut b: SolutionArray<Obj> = SolutionArray::new();
+        for (v, p, want) in [
+            (0.0, 5.0, Some(0)),
+            (0.0, 1.0, Some(0)),
+            (0.0, 9.0, Some(2)),
+            (0.0, 1.0, None),
+            (0.0, 3.0, Some(1)),
+            (0.0, 9.0, None),
+            (1.0, 3.0, Some(2)),
+        ] {
+            assert_eq!(
+                b.add_sorted_solution(&single(v, &[p]), SortKey::ByFirstParameter)
+                    .unwrap(),
+                want
+            );
+        }
+        let held: Vec<_> = b
+            .as_slice()
+            .iter()
+            .map(|s| (s.start.parameters[0], s.start.solution_value))
+            .collect();
+        assert_eq!(
+            held,
+            [(1.0, 0.0), (3.0, 0.0), (3.0, 1.0), (5.0, 0.0), (9.0, 0.0)]
+        );
+    }
+
+    #[test]
     fn sorted_insertion() {
         let mut a: SolutionArray<Obj> = SolutionArray::new();
         for (v, want) in [(3.0, 0), (1.0, 0), (2.0, 1), (5.0, 3)] {

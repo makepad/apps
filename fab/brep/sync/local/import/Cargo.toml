@@ -12,4 +12,7 @@ app-scope = false
 doctest = false
 
 [dependencies]
+cad-geom = { package = "makepad-csg-brep-cad-geom", path = "../cad-geom" }
+solidcore-ops = { package = "makepad-csg-brep-ops", path = "../ops" }
+solidcore-record = { package = "makepad-csg-brep-record", path = "../record" }
 solidcraft-profile = { package = "makepad-solidcraft-profile-shim", path = "../../sync/shims/solidcraft-profile" }

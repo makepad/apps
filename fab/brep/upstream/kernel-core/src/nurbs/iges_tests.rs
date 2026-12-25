@@ -167,6 +167,45 @@
         assert_eq!(sur.indices().n, 2);
     }
 
+    /// A NaN weight is outside `[WEIGHT_MIN, WEIGHT_MAX]` like any other bad weight
+    /// (#35667): `w < MIN || w > MAX` is false for NaN, so it used to build a NaN net.
+    #[test]
+    fn surface_128_refuses_a_nan_weight() {
+        let s = [0.0, 0.0, 1.0, 1.0];
+        let pts: Vec<Vec<Vec3>> = (0..2)
+            .map(|i| {
+                (0..2)
+                    .map(|j| Vec3::new(f64::from(i), f64::from(j), 0.0))
+                    .collect()
+            })
+            .collect();
+        let build = |w: &[Vec<f64>]| {
+            iges_128_surface(&Entity128 {
+                k1: 1,
+                k2: 1,
+                m1: 1,
+                m2: 1,
+                s: &s,
+                t: &s,
+                w,
+                pts: &pts,
+                u: [0.0, 1.0],
+                v: [0.0, 1.0],
+            })
+        };
+        assert!(build(&[vec![1.0, 2.0], vec![1.0, 1.0]]).is_ok());
+        for w in [
+            vec![vec![1.0, f64::NAN], vec![1.0, 1.0]],
+            vec![vec![f64::NAN; 2]; 2],
+        ] {
+            assert_eq!(
+                build(&w).err().and_then(|e| e.nurbs_failure().copied()),
+                Some(NurbsFailure::Weight),
+                "{w:?}"
+            );
+        }
+    }
+
     #[test]
     fn correct_surface_reduces_v() {
         let u = vec![0.0, 0.0, 1.0, 1.0];

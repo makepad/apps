@@ -1,20 +1,20 @@
 Solidsync-Patch: 0006 face-copy-trim-bound-memo
 Crate: upstream/kernel-core
 What: Memoizes the face-copy trim deviation bound in a per-kernel CopyTrimMemo keyed by the exact input words and entry evaluation flags. The trim-move path uses upstream’s certificate store.
-Refreshed-At: 643b185a3f785f4c4a860adfb9b38850d3d722bc
+Refreshed-At: 0db854caa3cfd1ff76abb815bbcfdec08e13965e
 Why: Memoize the face-copy trim deviation bound by its exact inputs and entry evaluation flags, so a shell's successive Booleans stop recomputing it on identical inputs (performance only: bodies, trims and meshes are bit-for-bit unchanged).
 Guard: makepad-csg-brep-model/corpus::a_rounded_box_shells_open_with_walls_that_follow_its_rounds; makepad-csg-brep-kernel-core/lib::face_copy_bound_reuses_only_identical_inputs
 Upstreamable: yes: the WR-450 face-copy bound reuses identical inputs and honors memoize_curve_caches.
-Files: src/kernel.rs base=cf85cffe7512c9103d7a168cb24b554b354ac7537c3c045b4da90c3905edbb7e result=c536d9579fc066bdb3eba1b5e62ff8b66871df1d2868719e66127426fc2ae3b2
-Files: src/query/curve_surface_gap.rs base=106356c58bbd86df74958ab574ad898a599109ca3f0eb14e7810c9c12b6ae511 result=b8d01fdcf2edf6a86b230361e87174bcadcbaebe6949f4e2ee0a18952d819c22
-Files: src/surface/surface/p2.rs base=baa1ff7eb1d956e59ea178dc3ded03243daa65bf85947655b43d1a8cd2a1db31 result=bbb8556786ab6f990e21ac543ce6702669f76e12794d23b43bc774b38159b120
-Files: src/topology/edgeuse/p3.rs base=c4170e8e3d9fd7c9b18caa8358aecbf45ea53343897917583b2478144caa3b4f result=c94cf37c124835e9e1b8256a0e3e8c47a02cedff9e39c76ccaa4a20b472635a6
+Files: src/kernel.rs base=49b559e910205e93eeb21ac25f541427e4d2366c8cc11f476c082d271abac2e8 result=1a4c8afa60cada0115b10ddad6479034317ca34cfa2b3035d878979d7d1fced2
+Files: src/query/curve_surface_gap.rs base=ac8f9ab315f3044289b3a7c7d47d26b3d51bdf8415d847a02fc6b3880191714c result=dec74a6e9847257b2daead1c2c96c58590209e8bc16671a3cd9bee200ed84806
+Files: src/surface/surface/p2.rs base=011a24f9a23bf7fe16c65afa7253f2c7ad54128485c985e11547c01c652739be result=c752091febccd9ebfdec0ce72a03f945c6d71f65e37b98d5b29a5f8332faa6d3
+Files: src/topology/edgeuse/p3.rs base=8a64a079ebdac2c4da3418b83c79e930cb32377cd7bf277732395aab8a8545e6 result=5d46eb943a38c31b292108977dcd55cc3af2186ddc5228b7c54cd57f6be3d4b0
 ---
 diff --git a/src/kernel.rs b/src/kernel.rs
-index f4d2e7ba67..9f7a151131 100644
+index 8a3bb01..e3810f8 100644
 --- a/src/kernel.rs
 +++ b/src/kernel.rs
-@@ -140,6 +140,13 @@ pub struct Caches {
+@@ -412,6 +412,13 @@ pub struct Caches {
      /// `&Kernel` it takes, and in an [`Arc`] so kernels may share it ([`SharedMemos`]): a
      /// hit is what the analysis computes, on any kernel.
      pub(crate) curve_analysis: Arc<Mutex<crate::nurbs::b_spline_curve::analysis::AnalysisMemo>>,
@@ -28,7 +28,7 @@ index f4d2e7ba67..9f7a151131 100644
      /// Not upstream (#20158): content-keyed memo of [`crate::topology::edgeuse::p3::fit_tolerance`]'s
      /// uncached edge/face gap measurements (`topology::edgeuse::p3::FitGapMemo`). Shared through
      /// an [`Arc`] so boolean worker cache kernels reuse gaps already measured by their parent
-@@ -217,6 +224,7 @@ impl Default for Caches {
+@@ -518,6 +525,7 @@ impl Default for Caches {
      fn default() -> Self {
          Self {
              curve_analysis: Arc::default(),
@@ -37,12 +37,12 @@ index f4d2e7ba67..9f7a151131 100644
              uv_drop_memo: Arc::default(),
              face_box_memo: Arc::default(),
 diff --git a/src/query/curve_surface_gap.rs b/src/query/curve_surface_gap.rs
-index 21b4c64498..e82ffbb25f 100644
+index 0a45d5b..1a125a9 100644
 --- a/src/query/curve_surface_gap.rs
 +++ b/src/query/curve_surface_gap.rs
-@@ -31,7 +31,8 @@
- 
+@@ -32,7 +32,8 @@
  use crate::math::det;
+ use cad_geom::interval::{next_down, next_up};
  use core::cell::{Cell, RefCell};
 -use std::collections::{btree_map::Entry, BTreeMap};
 +use std::collections::{btree_map::Entry, BTreeMap, VecDeque};
@@ -50,7 +50,7 @@ index 21b4c64498..e82ffbb25f 100644
  
  use crate::blend::fillet_section::certificate::{
      below_continuity, curve_derivs_over, curve_derivs_over_about, curve_derivs_over_centred,
-@@ -169,6 +170,296 @@ fn pure_nurbs_flags(surface: &Surface, curve: &Curve, uv: &Curve) -> Option<u64>
+@@ -198,6 +199,296 @@ fn pure_nurbs_flags(surface: &Surface, curve: &Curve, uv: &Curve) -> Option<u64>
      )
  }
  
@@ -347,7 +347,7 @@ index 21b4c64498..e82ffbb25f 100644
  /// What decides how a [`bound_trim_pair`] call evaluates its surface, curve and trim, besides
  /// the [`TrimPair`] data its key holds bit for bit ([`trim_bound_key`]).
  #[derive(Clone, Copy)]
-@@ -7295,6 +7586,41 @@ pub fn trim_same_parameter_gap_bound_within(
+@@ -8940,6 +9231,41 @@ pub fn trim_same_parameter_gap_bound_within(
      )
  }
  
@@ -386,10 +386,10 @@ index 21b4c64498..e82ffbb25f 100644
 +    Ok(bound)
 +}
 +
- /// How [`trim_gap_bound_with`] pairs the curve's parameter with the trim's.
- #[derive(Clone, Copy, PartialEq, Eq)]
- enum Correspondence {
-@@ -13408,6 +13734,57 @@ mod tests {
+ /// Not upstream (#17740): the most parts [`refined_ratio_bound`] cuts one piece of
+ /// [`trim_same_parameter_gap_bound_near`]'s composition into.
+ const NEAR_RATIO_PIECES: usize = 64;
+@@ -17220,6 +17546,57 @@ mod tests {
          assert!(about <= h * h, "{about:e} at h {h:e}");
      }
  
@@ -448,10 +448,10 @@ index 21b4c64498..e82ffbb25f 100644
      /// (such as a canonical sphere's equator at `v = 0.5`) as well as clamped end rows, while
      /// refusing simple interior knots where the surface does not interpolate a single row.
 diff --git a/src/surface/surface/p2.rs b/src/surface/surface/p2.rs
-index cf4c9b8c3d..3bd10375c5 100644
+index f95e5f8..c0b9e24 100644
 --- a/src/surface/surface/p2.rs
 +++ b/src/surface/surface/p2.rs
-@@ -1888,8 +1888,7 @@ impl Surface {
+@@ -2153,8 +2153,7 @@ impl Surface {
          s.base_with_nurb(k)
      }
  
@@ -462,11 +462,11 @@ index cf4c9b8c3d..3bd10375c5 100644
          self.made_kind.get().is_some()
      }
 diff --git a/src/topology/edgeuse/p3.rs b/src/topology/edgeuse/p3.rs
-index 5c2e4f0195..7c831472b5 100644
+index 64dabe6..2ac6be2 100644
 --- a/src/topology/edgeuse/p3.rs
 +++ b/src/topology/edgeuse/p3.rs
-@@ -4476,12 +4476,13 @@ pub(crate) fn trim_same_parameter_deviation_bound(
-     let ivl = edge_rec.interval;
+@@ -5481,12 +5481,13 @@ pub(crate) fn trim_same_parameter_deviation_bound(
+     }
      let floor = TRIM_BOUND_FLOOR * fit;
      k.work_counters.add_trim_deviation_bound();
 -    crate::query::curve_surface_gap::trim_same_parameter_gap_bound_within(

@@ -254,17 +254,24 @@ impl ClosestPoints {
 /// Signed area of the closed polygon `points` projected to the plane with unit normal
 /// `unit_normal` (`smgu_PolygonArea`); a non-unit normal scales the result.
 ///
+/// Coordinates are shifted to the first point before taking cross products (not upstream):
+/// subtracting a constant origin leaves the closed-polygon sum unchanged in exact
+/// arithmetic while keeping intermediate products at the polygon's own size instead of its
+/// distance from the world origin, avoiding catastrophic cancellation on small loops far
+/// from the origin (#31749).
+///
 /// Errors: `InvalidInput` for an empty point list (upstream reads `sPoints[-1]`).
 pub fn polygon_area(points: &[Point3], unit_normal: Vec3) -> Result<f64> {
-    let Some(&first_last) = points.last() else {
+    let (Some(&origin), Some(&first_last)) = (points.first(), points.last()) else {
         return Err(invalid("geom::geom_utility::p1::polygon_area", "no points"));
     };
-    let mut last = first_last;
+    let mut last = first_last - origin;
     let mut total_area = 0.0;
     for &curr in points {
-        let cross = last.cross(curr);
+        let rel = curr - origin;
+        let cross = last.cross(rel);
         total_area += cross.dot(unit_normal);
-        last = curr;
+        last = rel;
     }
     total_area /= 2.0;
     Ok(total_area)
@@ -1412,6 +1419,13 @@ pub fn transform_point_to_start_plane(
     let contained = sweep_ivl_deg.contains_periodic_value(angle_deg, 360.0, -1.0);
     let inside = contained.contained;
     let mut angle_deg = contained.periodic_value;
+    // The start-plane solve needs a representative inside the exact sweep,
+    // even when containment accepts an angle just outside it within tolerance.
+    // Keep this local: analytic trims must retain their near-seam endpoints.
+    if sweep_ivl_deg.length() >= 360.0 && !sweep_ivl_deg.contains_value(angle_deg, 0.0) {
+        angle_deg = Extent1d::from_min_max(sweep_ivl_deg.min(), sweep_ivl_deg.min() + 360.0)
+            .periodic_wrap(angle_deg);
+    }
 
     // watchout for periodicity
     if !inside && angle_deg < 0.0 {

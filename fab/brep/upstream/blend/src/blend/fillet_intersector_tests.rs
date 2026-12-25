@@ -1220,7 +1220,10 @@
     }
 
     /// A skin that stays off its balls whatever the stations (the mock builds the same flat
-    /// chord every round) reaches the cap and is refused with the numbers.
+    /// chord every round) reaches the cap and is refused with the numbers. Its worst
+    /// distance is the same every round, but finite: the check goes on to the cap, as a
+    /// variable round whose worst distance stalls for a round and then drops is kept
+    /// (#27335).
     #[test]
     fn a_skin_still_off_its_balls_at_the_cap_is_refused_with_its_numbers() {
         let e = flush_with(SkinMock::new(1.0, 0.0, Some(chord_skin(1.0, 0.0)))).unwrap_err();
@@ -1250,6 +1253,28 @@
             other => panic!("{other:?}"),
         }
         assert_eq!(e.kind(), crate::error::ErrorKind::NotWithinTolerance);
+    }
+
+    /// A skin whose spans' sections stay off it (the mock's chord runs 5 past the balls, as
+    /// in `a_section_off_its_skin_splits_the_span_at_its_knot`) measures no span in round 0
+    /// nor in round 1: its worst distance is infinite twice, so it is refused after round 1
+    /// with the numbers, not after `SKIN_ROUNDS` rounds of stations (#27335).
+    #[test]
+    fn a_skin_whose_sections_stay_off_it_is_refused_after_round_1() {
+        let e = flush_with(SkinMock::new(1.0, 0.0, Some(chord_skin(1.0, 5.0)))).unwrap_err();
+        match e.blend_failure() {
+            Some(&BlendFailure::SkinPastStationCap {
+                asked,
+                reached,
+                rounds,
+                ..
+            }) => {
+                assert_eq!(asked, mock_tol());
+                assert!(reached.is_infinite(), "{reached}");
+                assert_eq!(rounds, 1, "{e}");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     /// The tolerance of the mock's intersector.

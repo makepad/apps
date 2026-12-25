@@ -101,10 +101,10 @@
             offset: Vec3::new(-1.0, 0.0, 0.0),
             ..Wall::default()
         };
-        let x = crossing(&a, &b, 1.0, n, b.start);
+        let x = crossing(&a, &b, 1.0, n, b.start, None);
         assert_eq!(x, Some(Point3::new(9.0, 1.0, 0.0)));
         // parallel lines do not cross
-        assert_eq!(crossing(&a, &a, 1.0, n, b.start), None);
+        assert_eq!(crossing(&a, &a, 1.0, n, b.start, None), None);
     }
 
     /// Two circles touching inside each other, as the arcs of a crescent at its tip: these
@@ -122,10 +122,10 @@
         let a = circle(-477.68, 591.6);
         let b = circle(-414.08, 528.0);
         let tip = Point3::new(113.92, 0.0, 0.0);
-        let x = crossing(&a, &b, 0.0, Vec3::Z, tip);
+        let x = crossing(&a, &b, 0.0, Vec3::Z, tip, None);
         assert!(x.is_some_and(|x| x.distance(tip) < 1e-9), "{x:?}");
         let c = circle(-414.081, 528.0);
-        assert_eq!(crossing(&a, &c, 0.0, Vec3::Z, tip), None);
+        assert_eq!(crossing(&a, &c, 0.0, Vec3::Z, tip, None), None);
     }
 
     /// Two large circles touching inside each other, radii 1e8 and 1e8 - 1 with centres 1
@@ -146,6 +146,7 @@
             0.0,
             Vec3::Z,
             tip,
+            None,
         );
         assert!(x.is_some_and(|x| x.distance(tip) < 1e-6), "{x:?}");
     }
@@ -167,7 +168,7 @@
             ..Wall::default()
         };
         assert_eq!(
-            crossing(&line(2.0), &circle, 0.0, Vec3::Z, Point3::ZERO),
+            crossing(&line(2.0), &circle, 0.0, Vec3::Z, Point3::ZERO, None),
             None
         );
     }
@@ -200,9 +201,12 @@
                 ..Wall::default()
             }
         };
-        let x = crossing(&line(406.0), &circle, 0.0, Vec3::Z, t);
+        let x = crossing(&line(406.0), &circle, 0.0, Vec3::Z, t, None);
         assert!(x.is_some_and(|x| x.distance(t) < 1e-7), "{x:?}");
-        assert_eq!(crossing(&line(406.001), &circle, 0.0, Vec3::Z, t), None);
+        assert_eq!(
+            crossing(&line(406.001), &circle, 0.0, Vec3::Z, t, None),
+            None
+        );
     }
 
     #[test]

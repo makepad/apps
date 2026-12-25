@@ -126,8 +126,8 @@
         use crate::eval::pcurve::find_span;
         use crate::eval::vec::VecExt as _;
         use crate::Vec3;
-        use cad_nurbs::basis::{binomial, local_basis, Side};
-        use cad_nurbs::parameter_line::{basis_bezier, check_knots, Error};
+        use solidcore_nurbs::basis::{binomial, local_basis, Side};
+        use solidcore_nurbs::parameter_line::{basis_bezier, check_knots, Error};
 
         const MAX_SPLINE_DEGREE: usize = crate::eval::plan::MAX_SPLINE_DEGREE;
         const MAX_SURFACE_POINTS: usize = 1 << 20;

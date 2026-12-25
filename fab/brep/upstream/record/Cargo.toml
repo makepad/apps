@@ -21,6 +21,6 @@ thiserror = { package = "makepad-solidsync-thiserror", path = "../../sync/shims/
 app-scope = false
 
 [package.metadata.source]
-pin = "643b185a3f785f4c4a860adfb9b38850d3d722bc"
+pin = "0db854caa3cfd1ff76abb815bbcfdec08e13965e"
 path = "solidcore/crates/solidcore-record"
 # Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): M1.

@@ -14,13 +14,13 @@ use crate::error::{Result, SolidError};
 use crate::geom::certified::{dot, unit, unit_error, Bounded};
 use crate::geom::vector3d::Vec3;
 use crate::kernel::Kernel;
-use crate::sweep::api_brep::{create_linear_sweep, create_taper_extrude_with_corner, TaperExtrude};
+use crate::sweep::api_brep::{create_linear_sweep, create_taper_extrude_along, TaperExtrude};
 
 /// The operation name of every refusal of [`extrude`]'s own checks.
 pub const OP: &str = "sweep::extrude::extrude";
 
 /// A draft: its angle (degrees; the sign picks the side, as
-/// [`create_taper_extrude_with_corner`] takes it) and its corner rule.
+/// [`create_taper_extrude_with_corner`](crate::sweep::api_brep::create_taper_extrude_with_corner) takes it) and its corner rule.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Draft {
     /// The angle in degrees.
@@ -54,7 +54,7 @@ pub struct ExtrudeTolerances {
 /// `InvalidInput` (operation [`OP`]) for a direction without a usable length, a
 /// distance not finite and positive, a drafted profile not proved one closed loop in
 /// the plane square to the direction, or one whose normal is not proved along it; those of [`create_linear_sweep`],
-/// [`compute_crvs_normal`] and [`create_taper_extrude_with_corner`].
+/// [`compute_crvs_normal`] and [`create_taper_extrude_along`].
 pub fn extrude(
     k: &mut Kernel,
     curves: &[Curve],
@@ -109,14 +109,17 @@ pub fn extrude(
             "the profile's normal is not along the direction",
         ));
     }
-    let height = if along.value > 0.0 {
-        distance
+    let (height, side) = if along.value > 0.0 {
+        (distance, dir)
     } else {
-        -distance
+        (-distance, -dir)
     };
-    create_taper_extrude_with_corner(
+    // The direction is the extrusion's normal, given (#29562): worked out from the curves,
+    // upstream's snaps one within about 11.5° of ±Z to ±Z.
+    create_taper_extrude_along(
         k,
         &refs,
+        side,
         height,
         draft.angle_deg,
         if cap { 3 } else { 0 },

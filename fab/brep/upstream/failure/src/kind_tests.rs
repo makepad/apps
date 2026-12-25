@@ -111,6 +111,7 @@
             134,
             "corner_edges_not_computed",
         ),
+        (ErrorKind::SetbackTooShort, 135, "setback_too_short"),
         (ErrorKind::OffsetFolds, 200, "offset_folds"),
         (ErrorKind::OffsetWallsTouch, 201, "offset_walls_touch"),
         (ErrorKind::OffsetLoopsCross, 202, "offset_loops_cross"),
@@ -174,11 +175,12 @@
                 ErrorKind::SideEdgeDegenerate => 47,
                 ErrorKind::SplitEndNotPlanar => 48,
                 ErrorKind::CornerEdgesNotComputed => 49,
-                ErrorKind::OffsetFolds => 50,
-                ErrorKind::OffsetWallsTouch => 51,
-                ErrorKind::OffsetLoopsCross => 52,
-                ErrorKind::OffsetEdgeVanishes => 53,
-                ErrorKind::OffsetCollapses => 54,
+                ErrorKind::SetbackTooShort => 50,
+                ErrorKind::OffsetFolds => 51,
+                ErrorKind::OffsetWallsTouch => 52,
+                ErrorKind::OffsetLoopsCross => 53,
+                ErrorKind::OffsetEdgeVanishes => 54,
+                ErrorKind::OffsetCollapses => 55,
             }
         };
         for (i, &(kind, code, name)) in PINNED.iter().enumerate() {
@@ -192,13 +194,13 @@
             "codes are unique and ascending"
         );
         // the blend's classes: 101 to 127 are the record's numbers less 200, with no gap; 128
-        // to 134 follow them
+        // to 135 follow them
         let blend: Vec<u16> = PINNED
             .iter()
             .map(|r| r.1)
             .filter(|c| (101..200).contains(c))
             .collect();
-        assert_eq!(blend, (101..=134).collect::<Vec<u16>>());
+        assert_eq!(blend, (101..=135).collect::<Vec<u16>>());
         // 134, a step of the executive that failed at a corner's edges, classes nothing, as the
         // executive's other steps (Failed) do not: the cause it keeps decides
         let corner = ErrorKind::CornerEdgesNotComputed;
@@ -211,7 +213,10 @@
         // defects, refusals and the sized ones
         let defects = [115, 125, 126, 127];
         let unsized_refusals = [102, 128, 130, 131, 132, 133];
-        for &(kind, code, _) in PINNED.iter().filter(|r| (101..=133).contains(&r.1)) {
+        for &(kind, code, _) in PINNED
+            .iter()
+            .filter(|r| (101..=133).contains(&r.1) || r.1 == 135)
+        {
             assert_eq!(kind.is_defect(), defects.contains(&code), "{kind:?}");
             assert_eq!(kind.is_refusal(), !defects.contains(&code), "{kind:?}");
             assert_eq!(
@@ -285,6 +290,7 @@
         ErrorKind::NotARemovableFillet,
         ErrorKind::SideEdgeDegenerate,
         ErrorKind::SplitEndNotPlanar,
+        ErrorKind::SetbackTooShort,
         ErrorKind::OffsetFolds,
         ErrorKind::OffsetWallsTouch,
         ErrorKind::OffsetLoopsCross,

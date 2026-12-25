@@ -20,12 +20,17 @@
 //! | [`edge_plane_crossings`] | not upstream: where an edge, over its own interval, meets a plane |
 //! | [`edge_crossing_on_face`] | not upstream: where a curve meets an edge, solved on one of the edge's faces |
 //! | [`vertex_on_edge`] | not upstream: whether a vertex lies on an edge within the two's tolerances |
-//! | [`closest_to_members`], [`edge_curve_copy`] | not upstream: `ShapeCurveSolve`/`ShapePointSolve` minimum of a curve or point against faces and edges |
+//! | [`closest_to_members`], [`closest_to_points`], [`edge_curve_copy`] | not upstream: `ShapeCurveSolve`/`ShapePointSolve` minimum of a curve or points against faces and edges |
 //! | [`closest_between_faces`] | not upstream: selected-shape minimum on trimmed faces and their boundaries |
 //! | [`point_distance`], [`vertex_distance`], [`edge_face_gap_samples`], [`edgeuse_face_frame`] | not upstream: certified distances (the last on `SmCrvSrfGapFunction`'s samples) |
 //! | [`FacePointCandidates`] | not upstream: cached kernel face boxes for narrowing point queries |
 //! | [`face_normal_at_point`], [`face_parameters_at_point`], [`face_normal_at_uv`], [`face_normal_at_clamped_uv`], [`face_normal_at_vertex`] | not upstream: trimmed-face membership and the normal in the chosen use's sense |
+//! | [`material_points`] | not upstream: points strictly inside a solid's material, one under each of its faces (a hollow body's too) |
+//! | [`area_samples`], [`AreaSamples`] | not upstream: points on every trimmed face about a spacing apart, each with the area it stands for |
 //! | [`box_max_distance_to_point`] | not upstream: [`Extent3d::max_distance_to_point`] of a box given by two corners |
+//! | [`farthest_from_plane`], [`farthest_from_box`] | not upstream: the farthest of some points from a plane or a box, the least an extension from them runs to reach it |
+//! | [`mirrored_vertex_off_boundary`] | not upstream: rules a mirror plane out without mirroring the body |
+//! | [`face_reach_box`] | not upstream: a face's loose box grown by its tolerance, for ruling faces out of a closest-point search |
 //! | `count_contained_samples`, `edge_piece_points`, `point_in_solid`, `target_curve_crossings` (private) | `sm_CountContainedSamples`, `sm_PointInSolid`, its `BrepCurveSolve` |
 //! | `solution_point` (private) | `SmSolution::GetPoint` |
 //!
@@ -66,7 +71,7 @@ use crate::geom::object::{BrepStore, FaceKey, ObjectRef, Shape, ShapeMember};
 use crate::geom::solution_array::{
     ObjectKind, Solution, SolutionArray, SolutionObject, SolutionType,
 };
-use crate::geom::tol::{context_xsect_tol_3d, SmallTopoType};
+use crate::geom::tol::{brep_zone_tol_3d, context_xsect_tol_3d, SmallTopoType};
 use crate::geom::tools::{self, EdgePick};
 use crate::heal::gap::GapFunction;
 use crate::intersect::point_class::{PointClassType, PointClassification};
@@ -83,7 +88,7 @@ use crate::query::normal::{certify as certify_normal, Sense, UnitVector};
 use crate::surface::surface::p1::zone_tol_3d;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
-use crate::surface::surface::Surface;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep_cache::CacheObject;
 use crate::topology::edgeuse::p3::{evaluate_binormal, evaluate_binormal_in, BinormalOptions};
 use crate::topology::{
@@ -889,6 +894,25 @@ pub fn brep_bounding_box(k: &Kernel, brep: &Brep, tight: bool) -> Result<Extent3
     }
 }
 
+/// Not upstream: a box every point of the B-rep lies in, without a solved extremum: the loose
+/// box ([`brep_bounding_box`] not tight) widened by the surface box of each face that is linear
+/// in one direction ([`crate::query::face::p1::linear_face_surface_box`]), which the loose box
+/// holds only by its edges and so can miss where such a face bulges between interior knots. For
+/// culling rays, where a box that misses part of a face drops its hits (#30729).
+///
+/// # Errors
+///
+/// Those of [`brep_bounding_box`] and of the faces' surface boxes.
+pub fn brep_ray_box(k: &Kernel, brep: &Brep) -> Result<Extent3d> {
+    let mut bb = brep_bounding_box(k, brep, false)?;
+    for &f in brep.face_list() {
+        if let Some(face_box) = crate::query::face::p1::linear_face_surface_box(k, brep, f)? {
+            bb = bb.union(&face_box);
+        }
+    }
+    Ok(bb)
+}
+
 /// Loose or tight face box (`SmApiFaceBoundingBox`); missing queries are `Unported`.
 pub fn face_bounding_box(k: &Kernel, brep: &Brep, face: FaceId, tight: bool) -> Result<Extent3d> {
     if tight {
@@ -898,12 +922,335 @@ pub fn face_bounding_box(k: &Kernel, brep: &Brep, face: FaceId, tight: bool) -> 
     crate::query::face::p1::calculate_bounding_box(k, brep, face, false)
 }
 
+/// The loose box of `face` ([`face_bounding_box`]) grown by the face's tolerance, and at least
+/// [`crate::geom::tol::ZONE_TOL_3D`], the zone tolerance the closest-point solve works to (not
+/// upstream). A point further than `r` from this box is further than `r` from the face by any
+/// distance [`closest_to_members`] measures to it, so the box can rule a face out of a nearest
+/// search.
+///
+/// # Errors
+///
+/// Those of [`face_bounding_box`]; [`SolidError::NotFound`] for a dangling id.
+pub fn face_reach_box(k: &Kernel, brep: &Brep, face: FaceId) -> Result<Extent3d> {
+    let mut x = face_bounding_box(k, brep, face, false)?;
+    x.expand_absolute(face_reach_tolerance(brep, face)?);
+    Ok(x)
+}
+
+/// The margin used by [`face_reach_box`], shared with other conservative face bounds.
+///
+/// # Errors
+/// [`SolidError::NotFound`] for a dangling face id.
+pub fn face_reach_tolerance(brep: &Brep, face: FaceId) -> Result<f64> {
+    Ok(crate::topology::face::tolerance(brep, face)?.max(crate::geom::tol::ZONE_TOL_3D))
+}
+
+/// A cylinder band from the built surface, enclosing its boundary witnesses too.
+/// Unproved curves or nonanalytic surfaces supply no bound.
+///
+/// # Errors
+/// Those of the topology queries and certified curve residual bound.
+pub fn face_cylinder_band(
+    brep: &Brep,
+    face: FaceId,
+    tol: f64,
+) -> Result<Option<cad_geom::cylinder::RadiusBand>> {
+    use crate::surface::implicit::{curve_off_bound, AnalyticSupport};
+    use cad_geom::interval::Interval as I;
+    let Some(surface) = crate::topology::face::surface(brep, face)? else {
+        return Ok(None);
+    };
+    let Some(support @ AnalyticSupport::Cylinder { placement, radius }) =
+        AnalyticSupport::of(surface)
+    else {
+        return Ok(None);
+    };
+    let array = |p: Vec3| [p.x, p.y, p.z];
+    let origin = array(placement.origin());
+    let axis = array(placement.x_axis().cross(placement.y_axis()));
+    let mut boundary = 0.0_f64;
+    for e in crate::topology::face::p4::edges(brep, face, None, false, None)? {
+        let Some(curve) = edge::curve(brep, e)? else {
+            return Ok(None);
+        };
+        let Some(form) = curve.b_spline_base() else {
+            return Ok(None);
+        };
+        let Some(bound) = curve_off_bound(form, &support.implicit())? else {
+            return Ok(None);
+        };
+        let tolerance = edge::tolerance(brep, e)?;
+        if !tolerance.is_finite() || tolerance < 0.0 {
+            return Ok(None);
+        }
+        boundary = boundary.max(bound).max(tolerance);
+    }
+    for vertex in crate::topology::face::p4::vertices(brep, face, None, false, None)? {
+        let p = array(crate::topology::vertex::point(brep, vertex)?);
+        let Some(d) = cad_geom::cylinder::box_axis_distances(origin, axis, p, p) else {
+            return Ok(None);
+        };
+        let off = d.sub(I::point(radius));
+        let tolerance = crate::topology::vertex::tolerance(brep, vertex)?;
+        if !tolerance.is_finite() || tolerance < 0.0 {
+            return Ok(None);
+        }
+        boundary = boundary.max(off.lo.abs()).max(off.hi.abs()).max(tolerance);
+    }
+    let reach = face_reach_tolerance(brep, face)?;
+    if !tol.is_finite() || tol < 0.0 || !reach.is_finite() || !radius.is_finite() || radius <= 0.0 {
+        return Ok(None);
+    }
+    let margin = I::point(tol).add(I::point(reach)).add(I::point(boundary));
+    let range = I::point(radius).add(I {
+        lo: -margin.hi,
+        hi: margin.hi,
+    });
+    Ok(range.is_finite().then_some(cad_geom::cylinder::RadiusBand {
+        origin,
+        axis,
+        range,
+    }))
+}
+
 /// Interior face point (`SmApiFaceInternalPoint`). The face's line classifications run
 /// on `brep` in place, so the lazy edits upstream's `const` query makes (UV trim
 /// curves, gap caches, tolerance growth) stay on it. Errors from the face query
 /// propagate, including explicit deferrals of its unfinished dependencies.
 pub fn face_internal_point(k: &Kernel, brep: &mut Brep, face: FaceId) -> Result<Point3> {
     face::calculate_an_internal_point(k, brep, face)
+}
+
+/// How many times [`material_points`] shortens its step under a face before giving that face up.
+const MATERIAL_STEP_ROUNDS: usize = 6;
+
+/// Points strictly inside the material of `brep`, at most one under each face, from at most
+/// `max` faces spread evenly over its face list (not upstream). From a face's interior point
+/// ([`face_internal_point`]) the probe steps along the face's normal there, to either side, and
+/// keeps the first point that classifies in a material region. The first step is a hundredth of
+/// the body box's diagonal (at least four times the body's zone tolerance, so a small or
+/// high-tolerance body still tries a step strictly outside its boundary zone); each round that
+/// finds no material tries a quarter as far (a thin wall), clamped at that tolerance floor.
+/// Unlike points taken from the body's box (its centre, its quarters), these lie in the material
+/// of a hollow body too: a tube, a shell, a ring. A face whose point, normal or classification
+/// fails gives none.
+///
+/// # Errors
+///
+/// [`QueryFailure::BrepWithoutFaces`]; those of the body's box; unported dependencies,
+/// cancellation and preparation requests ([`ignored`]).
+pub fn material_points(k: &Kernel, brep: &mut Brep, max: usize) -> Result<Vec<Point3>> {
+    let faces = get_faces(brep)?;
+    if max == 0 {
+        return Ok(Vec::new());
+    }
+    // Every `stride`-th face, `stride` the least that leaves at most `max` of them: the length
+    // over `max`, rounded up (`max` is not zero here).
+    let extra = usize::from(faces.len().checked_rem(max).is_some_and(|rest| rest > 0));
+    let stride = faces
+        .len()
+        .checked_div(max)
+        .map_or(1, |whole| whole.saturating_add(extra))
+        .max(1);
+    let tol = brep_zone_tol_3d(k, brep, SmallTopoType::NormalSize);
+    let first = 0.01 * brep_bounding_box(k, brep, false)?.size().length();
+    let mut probes = Vec::new();
+    for (_, &f) in faces
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| i.checked_rem(stride) == Some(0))
+    {
+        k.check_cancelled(OP)?;
+        let Some(p) = ignored(face_internal_point(k, brep, f))? else {
+            continue;
+        };
+        let Some(fu) = face::upward_faceuse(brep, f)? else {
+            continue;
+        };
+        let within = face::tolerance(brep, f)?.max(tol);
+        if let Some(Some(n)) = ignored(face_normal_at_point(k, brep, f, p, within, fu))? {
+            probes.push((p, n.value));
+        }
+    }
+    let mut classifier = BrepClassifier::of_brep(brep);
+    let mut out = Vec::new();
+    for (p, n) in probes {
+        k.check_cancelled(OP)?;
+        if let Some(q) = material_step(k, &mut classifier, tol, (p, n), first)? {
+            out.push(q);
+        }
+    }
+    Ok(out)
+}
+
+/// Points on the faces of a body, each with the area of its face it stands for ([`area_samples`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AreaSamples {
+    /// The spacing the points were placed at: the one asked for, or coarser, so that there are
+    /// about as many points as asked for at most.
+    pub spacing: f64,
+    /// Each point with its face and the area of the face it stands for, face by face in the
+    /// body's face order.
+    pub points: Vec<(FaceId, Point3, f64)>,
+    /// The faces that gave no point: a face without an oriented use or a finite parameter box,
+    /// or one a line or a point of which the kernel could not classify or evaluate.
+    pub unsampled: Vec<FaceId>,
+}
+
+/// The most times [`area_samples`] coarsens its spacing to keep within the points asked for.
+const AREA_SPACING_ROUNDS: usize = 40;
+
+/// Points on every face of `brep`, about `spacing` apart, each with the area of its face it
+/// stands for (not upstream): each face is opened on its upward use
+/// ([`TrimmedFace`](crate::topology::face::p4::TrimmedFace)), its parameter box cut into pieces
+/// about `spacing` long on the surface either way, by the lengths
+/// [`TrimmedFace::parameter_lengths`](crate::topology::face::p4::TrimmedFace::parameter_lengths)
+/// estimates from samples (a sampling choice, not a bound), and the middle of each piece inside
+/// the trims taken with its area by the midpoint rule
+/// ([`TrimmedFace::area_samples`](crate::topology::face::p4::TrimmedFace::area_samples)). Where
+/// that cutting would give more than `max` pieces, the spacing grows until it gives at most
+/// `max`, or until it is as long as the longest face, where each face is one piece. A line
+/// across a face gives one point more than its share for each further span its trims cut it
+/// into, and every face that can be sampled gives at least one point. The points of its trims
+/// come too, standing for no area (outside the count of `max`), so that the edges where faces
+/// meet and the vertices are read. Every point is the surface's own,
+/// evaluated at its parameters, not a point of a mesh. A face that cannot be opened, cut or
+/// evaluated gives none and is listed in [`AreaSamples::unsampled`].
+///
+/// # Errors
+///
+/// [`QueryFailure::BrepWithoutFaces`]; unported dependencies, cancellation, preparation requests
+/// and port defects ([`crate::error::native_failure`]). A spacing that is not a length above zero
+/// is read as the longest face's length, and a `max` of zero as room for one piece a face: the
+/// callers refuse both first (solidcore-ops' `Body::area_samples`).
+pub fn area_samples(k: &Kernel, brep: &mut Brep, spacing: f64, max: usize) -> Result<AreaSamples> {
+    use crate::topology::face::p4::TrimmedFace;
+    let faces = get_faces(brep)?;
+    // Each face's lengths across u and v, none for a face that cannot be opened or evaluated.
+    let mut lengths = Vec::new();
+    for &f in &faces {
+        k.check_cancelled(OP)?;
+        let measured = match face::upward_faceuse(brep, f)? {
+            Some(fu) => unsampled_or(
+                TrimmedFace::new(k, brep, f, fu).and_then(|face| face.parameter_lengths()),
+            )?,
+            None => None,
+        };
+        lengths.push(measured);
+    }
+    let pieces = |length: f64, h: f64| (length / h).ceil().max(1.0).min(f64::from(u32::MAX));
+    let total = |h: f64| -> f64 {
+        lengths
+            .iter()
+            .flatten()
+            .map(|[lu, lv]| pieces(*lu, h) * pieces(*lv, h))
+            .sum()
+    };
+    let most = max as f64;
+    // At a spacing as long as the longest face, every face is one piece: the spacing never needs
+    // to grow past it.
+    let longest = lengths
+        .iter()
+        .flatten()
+        .flatten()
+        .fold(0.0f64, |a, l| a.max(*l));
+    // A face lu by lv long needs at least lu lv / h² pieces: the spacing at which the faces' sum
+    // of those reaches `most` is where the search starts, never below the one asked for.
+    let least: f64 = lengths.iter().flatten().map(|[lu, lv]| lu * lv).sum();
+    // A spacing that is no length above zero asks for nothing finer than one piece a face.
+    let spacing = if spacing.is_finite() && spacing > 0.0 {
+        spacing
+    } else {
+        longest
+    };
+    let mut h = spacing.max((least / most).sqrt()).min(longest.max(spacing));
+    for _ in 0..AREA_SPACING_ROUNDS {
+        let n = total(h);
+        if n <= most || h >= longest {
+            break;
+        }
+        h = (h * (n / most).sqrt() * 1.02).min(longest);
+    }
+    let mut points = Vec::new();
+    let mut unsampled = Vec::new();
+    for (&f, measured) in faces.iter().zip(&lengths) {
+        k.check_cancelled(OP)?;
+        let made = match (measured, face::upward_faceuse(brep, f)?) {
+            (Some([lu, lv]), Some(fu)) => {
+                let counts = [pieces(*lu, h) as u32, pieces(*lv, h) as u32];
+                unsampled_or(
+                    TrimmedFace::new(k, brep, f, fu).and_then(|mut face| face.area_samples(counts)),
+                )?
+            }
+            _ => None,
+        };
+        match made {
+            Some(made) if !made.is_empty() => {
+                points.extend(made.into_iter().map(|(p, area)| (f, p, area)));
+            }
+            _ => unsampled.push(f),
+        }
+    }
+    Ok(AreaSamples {
+        spacing: h,
+        points,
+        unsampled,
+    })
+}
+
+/// A face's answer for [`area_samples`]: `None` (the face is unsampled) where the kernel cannot
+/// open, cut or evaluate it, its trims among them ([`SolidError::FaceTrimsUnavailable`]); the
+/// errors that are no answer about the face propagate ([`crate::error::native_failure`]):
+/// cancellation, an exhausted budget, an unported step, a port defect, a stale id.
+fn unsampled_or<T>(r: Result<T>) -> Result<Option<T>> {
+    match r {
+        Err(SolidError::FaceTrimsUnavailable { .. }) => Ok(None),
+        r => crate::error::native_failure(r),
+    }
+}
+
+/// The first point of [`material_points`]' probe from `p` along `n` (either way) that lies in a
+/// material region of the classifier's body, the step starting at `first` (at least `4 * tol`).
+fn material_step(
+    k: &Kernel,
+    classifier: &mut BrepClassifier<'_, '_>,
+    tol: f64,
+    (p, n): (Point3, Vec3),
+    first: f64,
+) -> Result<Option<Point3>> {
+    let min_step = 4.0 * tol;
+    if !(min_step.is_finite() && min_step > 0.0) {
+        return Ok(None);
+    }
+    let mut step = if first.is_finite() && first > min_step {
+        first
+    } else {
+        min_step
+    };
+    for _ in 0..MATERIAL_STEP_ROUNDS {
+        for q in [p - n * step, p + n * step] {
+            let Some(pc) = ignored(classifier.point_3d_classify(k, q, tol, true))? else {
+                continue;
+            };
+            let (PointClassType::Region, Some(EntityRef::Region(region))) =
+                (pc.point_class(), pc.object())
+            else {
+                continue;
+            };
+            let material = ignored(crate::mass::integrator::properties::region_material(
+                classifier.brep(),
+                region,
+            ))?;
+            if material == Some(true) {
+                return Ok(Some(q));
+            }
+        }
+        if step <= min_step {
+            break;
+        }
+        step = (step * 0.25).max(min_step);
+    }
+    Ok(None)
 }
 
 /// Trim-aware UV classification (`SmApiFaceClassifyUV`), preserving the face
@@ -1069,6 +1416,89 @@ pub fn closest_to_members(
             0,
         ),
     };
+    first_members_closest(k, &objects, &solutions, member, probe)
+}
+
+/// [`closest_to_members`] of each of `points` and `faces` (not upstream): the faces' shape and the
+/// search objects are made once for all the points, where a call a point makes them again each time.
+/// Each point has its own answer: an error of its solve (no closest point, a point that does not
+/// evaluate) is that point's and leaves the others measured. A stop is never a point's: it ends
+/// the call at the point it comes at, and no later point is solved.
+///
+/// # Errors
+///
+/// Those of the shape and the search objects; [`crate::SolidError::Cancelled`] (or the fuel
+/// running out) when the kernel's token stops a point's solve.
+pub fn closest_to_points(
+    k: &mut Kernel,
+    brep: &mut Brep,
+    id: BrepId,
+    faces: &[FaceId],
+    points: &[Point3],
+) -> Result<Vec<Result<MembersClosest>>> {
+    let face_keys: Vec<FaceKey> = faces.iter().map(|f| (id, *f)).collect();
+    let shape = Shape::new(k, &(id, &*brep), &[], &face_keys, &[], &[])?;
+    solve_each(k, brep, points.iter().map(|&point| (&shape, point)))
+}
+
+/// [`closest_to_members`] of each pair of `pairs`, its point against its one face (not upstream):
+/// the search objects, which read the whole B-rep, are made once for all the pairs, where a call
+/// a pair makes them again each time, so many faces of one body cost its size once and not once a
+/// face. Answers and errors are each pair's own, as in [`closest_to_points`].
+///
+/// # Errors
+///
+/// As [`closest_to_points`].
+pub fn closest_on_faces(
+    k: &mut Kernel,
+    brep: &mut Brep,
+    id: BrepId,
+    pairs: &[(FaceId, Point3)],
+) -> Result<Vec<Result<MembersClosest>>> {
+    let mut shapes = Vec::new();
+    for &(face, point) in pairs {
+        k.check_cancelled(OP)?;
+        let shape = Shape::new(k, &(id, &*brep), &[], &[(id, face)], &[], &[])?;
+        shapes.push((shape, point));
+    }
+    solve_each(k, brep, shapes.iter().map(|(shape, point)| (shape, *point)))
+}
+
+/// The closest points of each shape of `brep` and its point, over one set of search objects.
+fn solve_each<'s>(
+    k: &Kernel,
+    brep: &mut Brep,
+    probes: impl Iterator<Item = (&'s Shape, Point3)>,
+) -> Result<Vec<Result<MembersClosest>>> {
+    let query = qbrep::BrepQuery::of_brep(brep);
+    let identity = query.effective_identity();
+    let objects = qbrep::LiveBrepObjects::new(brep, &identity, None)?;
+    let mut found = Vec::new();
+    for (shape, point) in probes {
+        let options = solve_options(k, SolutionRequested::Single);
+        let one = TopologySolver::shape_point_solve(k, &objects, shape, point, options).and_then(
+            |solutions| first_members_closest(k, &objects, &solutions, 0, Probe::Point(point)),
+        );
+        match one {
+            // (a stop is the caller's, not this point's: the points after it are not solved)
+            Err(e) if e.is_cancelled() => return Err(e),
+            one => found.push(one),
+        }
+    }
+    Ok(found)
+}
+
+/// The closest points of a probe-against-shape solve's first solution: the probe's point (the
+/// probe curve's at the solution's parameter) and the members' point, on the solution's object
+/// at slot `member` (after the probe curve's, whose one parameter comes first; a point probe
+/// has neither).
+fn first_members_closest<O: SolutionObject>(
+    k: &Kernel,
+    objects: &dyn TopologyObjects<O>,
+    solutions: &SolutionArray<O>,
+    member: usize,
+    probe: Probe<'_>,
+) -> Result<MembersClosest> {
     let solution = solutions
         .as_slice()
         .first()
@@ -1087,7 +1517,7 @@ pub fn closest_to_members(
         .flatten()
         .ok_or_else(|| SolidError::query(OP, QueryFailure::Defect { why: "a solution of the probe-against-shape solve names the probe's object (a curve probe's) and then the member's, so the member's slot is filled" }))?;
     let first_parameter = member; // the probe curve's one parameter comes first
-    let on_members = object_point(k, &objects, object, solution, first_parameter)?;
+    let on_members = object_point(k, objects, object, solution, first_parameter)?;
     let evaluated =
         |p: Point3| !p.is_undef() && p.x.is_finite() && p.y.is_finite() && p.z.is_finite();
     if !(evaluated(on_probe) && evaluated(on_members)) {
@@ -1101,6 +1531,155 @@ pub fn closest_to_members(
         on_probe,
         on_members,
     })
+}
+
+/// How finely [`face_point_clear_of_edges`] narrows a stretch between a point too near the
+/// face's edges and one clear of them while it looks for the ways into the face: to this share
+/// of the margin. The way in it reads there is square to the edge however far past the margin
+/// the point lies, so only the answer itself is narrowed further, to a double's precision.
+const CLEAR_POINT_SHARE: f64 = 0.125;
+
+/// A point of face `face` of B-rep `brep` (known as `id`) near `near` that keeps clear of the
+/// face's edges, so a pick there finds the face alone (not upstream): the nearest such point past
+/// a straight or smoothly curved edge or a corner where two edges meet square, a clear point
+/// toward the face's inside past other corners. Clear means at least a margin from every edge of
+/// the face except its seams (which run between two sides of the face itself): `reach`, capped at
+/// half the clearance of the roomiest of the face's interior samples
+/// ([`face::interior_line_samples`], the middle of each interior interval of the face's
+/// constant-V and constant-U lines), so a face narrower than twice `reach` still has room. All on
+/// the exact surface, trims and edges ([`closest_to_members`]), never a tessellation. A sample
+/// whose clearance has no answer is left out.
+///
+/// The face's point nearest `near` when that is clear; else, from it toward the nearest clear
+/// sample, each step dropped back onto the face, the stretch is halved until it is no longer than
+/// [`CLEAR_POINT_SHARE`] of the margin, which gives a clear point `c`. The way from `c`'s nearest
+/// edge point to `c` runs into the face square to that edge; the same search from the face's
+/// point nearest `near` toward twice that way in from it, to a double's precision, gives the
+/// point the margin in from the edge straight across from the pick (a straight or smoothly
+/// curved edge). When that far point is not clear (a corner between edges), the clear point on
+/// the way from it to `c` gives the second edge's way in, and the search runs from the pick
+/// along both ways in, each by twice the margin the pick still lacks from its edge; when that
+/// point is not clear either, the clear point on the way from the pick to `c` is the answer.
+/// `None` when no point of the face is clear of its edges.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for a `reach` that is not finite and positive; those of
+/// [`closest_to_members`], the face's topology and its interior samples.
+pub fn face_point_clear_of_edges(
+    k: &mut Kernel,
+    brep: &mut Brep,
+    id: BrepId,
+    face_id: FaceId,
+    near: Point3,
+    reach: f64,
+) -> Result<Option<Point3>> {
+    if !(reach.is_finite() && reach > 0.0) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a clear point's reach is finite and positive",
+        ));
+    }
+    let mut edges = Vec::new();
+    for e in crate::topology::topology_traverser::face_edges(brep, face_id)? {
+        if !crate::topology::vertex::is_seam_edge(brep, e)? && !edges.contains(&e) {
+            edges.push(e);
+        }
+    }
+    let on_face = |k: &mut Kernel, b: &mut Brep, p: Point3| {
+        closest_to_members(k, b, id, &[face_id], &[], Probe::Point(p)).map(|c| c.on_members)
+    };
+    // The distance from `p` to the face's edges and the edge point nearest it.
+    let clearance = |k: &mut Kernel, b: &mut Brep, p: Point3| -> Result<(f64, Point3)> {
+        if edges.is_empty() {
+            return Ok((f64::INFINITY, p));
+        }
+        closest_to_members(k, b, id, &[], &edges, Probe::Point(p))
+            .map(|c| (c.distance, c.on_members))
+    };
+    let start = on_face(k, brep, near)?;
+    let (at_start, _) = clearance(k, brep, start)?;
+    if at_start >= reach {
+        return Ok(Some(start));
+    }
+    let mut samples = Vec::new();
+    let mut room = at_start;
+    // A sample whose clearance has no answer is left out, so one awkward point of the face does
+    // not cost the whole answer; a stop or an unported path still ends the query.
+    for s in face::interior_line_samples(k, brep, face_id, 0.5)? {
+        let c = match clearance(k, brep, s) {
+            Ok((c, _)) => c,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => continue,
+        };
+        room = room.max(c);
+        samples.push((s, c));
+    }
+    if room.is_nan() || room <= 0.0 {
+        return Ok(None);
+    }
+    let margin = reach.min(0.5 * room);
+    if at_start >= margin {
+        return Ok(Some(start));
+    }
+    let Some(sample) = samples
+        .iter()
+        .filter(|(_, c)| *c >= margin)
+        .map(|(s, _)| *s)
+        .min_by(|a, b| a.distance(start).total_cmp(&b.distance(start)))
+    else {
+        return Ok(None);
+    };
+    // The clear point nearest `outside` (not clear) on the way to `inside` (clear), the stretch
+    // halved till it is no longer than `to` (0 for a double's precision). Each halving halves the
+    // stretch on a flat face; on a curved one the drop onto the face may lengthen it again, so the
+    // halvings stop at a double's precision either way.
+    let narrow =
+        |k: &mut Kernel, b: &mut Brep, mut outside: Point3, mut inside: Point3, to: f64| {
+            for _ in 0..f64::MANTISSA_DIGITS {
+                if outside.distance(inside) <= to {
+                    break;
+                }
+                let mid = on_face(k, b, (outside + inside) * 0.5)?;
+                if clearance(k, b, mid)?.0 >= margin {
+                    inside = mid;
+                } else {
+                    outside = mid;
+                }
+            }
+            Ok::<_, SolidError>(inside)
+        };
+    let rough = CLEAR_POINT_SHARE * margin;
+    let clear = narrow(k, brep, start, sample, rough)?;
+    // From `clear`'s nearest edge point to it is the way into the face, square to that edge; a
+    // point twice that far in from `start` is clear past a straight or smoothly curved edge, and
+    // the stretch to it crosses the margin straight across from the pick.
+    let (_, foot) = clearance(k, brep, clear)?;
+    let inward = (clear - foot) * 2.0;
+    let across = on_face(k, brep, start + inward)?;
+    if clearance(k, brep, across)?.0 >= margin {
+        return narrow(k, brep, start, across, 0.0).map(Some);
+    }
+    // A corner: the point straight across lies too near a second edge. The clear point on the
+    // way from it to `clear` gives that edge's way in the same way. Past a square corner the
+    // nearest clear point lies, from `start`, along each way in by the margin `start` still
+    // lacks from that edge (none when it is that far in already); the stretch to twice that
+    // crosses the margin of both edges at once, there.
+    let beside = narrow(k, brep, across, clear, rough)?;
+    let (_, foot_beside) = clearance(k, brep, beside)?;
+    let lacking = |inside: Point3, edge: Point3| {
+        (inside - edge)
+            .length_and_unit()
+            .map(|(_, unit)| unit * (2.0 * (margin - start.distance_along(edge, unit)).max(0.0)))
+    };
+    let (Some(first), Some(second)) = (lacking(clear, foot), lacking(beside, foot_beside)) else {
+        return narrow(k, brep, start, clear, 0.0).map(Some);
+    };
+    let corner = on_face(k, brep, start + first + second)?;
+    if clearance(k, brep, corner)?.0 >= margin {
+        return narrow(k, brep, start, corner, 0.0).map(Some);
+    }
+    narrow(k, brep, start, clear, 0.0).map(Some)
 }
 
 /// The minimum distance between two sets of trimmed faces of one B-rep, including their
@@ -1252,6 +1831,147 @@ pub fn faces_closest_distances_within(
         out.push(row);
     }
     Ok(out)
+}
+
+/// How many times the largest tolerance on a body a vertex image must be from every face for
+/// [`mirrored_vertex_off_boundary`] to count it as off the body: well past the tolerances a
+/// boolean reads two faces as one within.
+const MIRROR_REACH_TOLERANCES: f64 = 10.0;
+
+/// The least distance, in mm, [`mirrored_vertex_off_boundary`] counts as off the body: an
+/// imported body's edges may lie farther off its faces than any tolerance it records.
+const MIRROR_REACH_FLOOR: f64 = 0.05;
+
+/// For [`mirrored_vertex_off_boundary`], a box the whole of `face` lies in, and the face's loose
+/// box ([`face_bounding_box`]) where that one can miss part of the face, `None` elsewhere. The
+/// loose box of a face linear in one direction holds only its edges and vertices, and such a face
+/// can bulge past them between interior knots, so its surface box
+/// ([`crate::query::face::p1::linear_face_surface_box`]) is added. A plane has nothing to bulge.
+pub(crate) fn mirror_face_boxes(
+    k: &Kernel,
+    brep: &Brep,
+    face: FaceId,
+) -> Result<(Extent3d, Option<Extent3d>)> {
+    let loose = face_bounding_box(k, brep, face, false)?;
+    let surface = crate::topology::face::surface(brep, face)?;
+    if surface.is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_))) {
+        return Ok((loose, None));
+    }
+    Ok(
+        match crate::query::face::p1::linear_face_surface_box(k, brep, face)? {
+            Some(surface_box) => (loose.union(&surface_box), Some(loose)),
+            None => (loose, None),
+        },
+    )
+}
+
+/// For [`mirrored_vertex_off_boundary`], whether `point` is proved farther than `reach` from
+/// every one of `faces`, given each face's boxes ([`mirror_face_boxes`]) and shape, in the same
+/// order. Only the faces whose whole box holds the point can be that near. `false` where one of
+/// them is, where it has no shape or no answer, and where the point is outside a loose box the
+/// face can reach past, as a far answer of the solve proves nothing there.
+///
+/// # Errors
+///
+/// Those of the solver.
+pub(crate) fn mirror_image_off_faces<O: SolutionObject>(
+    k: &Kernel,
+    faces: &[FaceKey],
+    boxes: &[(Extent3d, Option<Extent3d>)],
+    shapes: &[Option<Shape>],
+    objects: &dyn TopologyObjects<O>,
+    point: Point3,
+    reach: f64,
+) -> Result<bool> {
+    for (f, (whole, loose)) in boxes.iter().enumerate() {
+        if !whole.contains_point(point, reach) {
+            continue;
+        }
+        let (Some(&face), Some(Some(shape))) = (faces.get(f), shapes.get(f)) else {
+            return Ok(false);
+        };
+        // The solve skips a face whose loose box is farther than the nearest edge it has found.
+        if loose.is_some_and(|b| !b.contains_point(point, 0.5 * reach)) {
+            return Ok(false);
+        }
+        let solved = face_closest_point_in_shape(k, shape, objects, face, point);
+        if status_is_no_answer(solved)?.is_none_or(|c| c.distance <= reach) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether `brep` is proved not to be its own mirror image in the plane through `origin` square
+/// to `normal`, without mirroring it: the image of one of its vertices is farther from every
+/// face than `MIRROR_REACH_TOLERANCES` times the largest tolerance of the body, its faces,
+/// edges and vertices, and than `MIRROR_REACH_FLOOR`. A solid that is its own mirror image has the image of every boundary
+/// point on its boundary, however either side is split into faces and edges, so only the
+/// boundary's distance is asked for, never a matching vertex.
+///
+/// `true` rules the plane out. `false` proves nothing: the caller still decides. It is `false`
+/// for a body that is not closed and manifold (a vertex may then lie inside the material), for
+/// a `normal` of no length, and wherever the solve answers with a status.
+///
+/// Not upstream (tangency-labs/solidcraft#34228).
+///
+/// # Errors
+///
+/// Those of the topology queries, the face boxes, the shapes and the solver.
+pub fn mirrored_vertex_off_boundary(
+    k: &mut Kernel,
+    brep: &mut Brep,
+    id: BrepId,
+    origin: Point3,
+    normal: Vec3,
+) -> Result<bool> {
+    let length = normal.length();
+    if length.is_nan() || length <= EFF_ZERO || !brep_is_closed_manifold(brep)? {
+        return Ok(false);
+    }
+    let n = normal / length;
+    let faces = brep.face_list().to_vec();
+    let mut tolerance = brep.tolerance();
+    for &face in &faces {
+        tolerance = tolerance.max(face_reach_tolerance(brep, face)?);
+    }
+    for &edge in brep.edge_list() {
+        tolerance = tolerance.max(edge::tolerance(brep, edge)?);
+    }
+    let mut images = Vec::new();
+    for &v in brep.vertex_list() {
+        tolerance = tolerance.max(crate::topology::vertex::tolerance(brep, v)?);
+        let p = brep.vertex(v)?.point;
+        images.push(p - n * (2.0 * (p - origin).dot(n)));
+    }
+    let reach = (MIRROR_REACH_TOLERANCES * tolerance).max(MIRROR_REACH_FLOOR);
+    let mut boxes = Vec::new();
+    for &face in &faces {
+        boxes.push(mirror_face_boxes(&*k, brep, face)?);
+    }
+    // an image in no face's whole box is off the body without a solve
+    if images.iter().any(|p| {
+        !boxes
+            .iter()
+            .any(|(whole, _)| whole.contains_point(*p, reach))
+    }) {
+        return Ok(true);
+    }
+    let mut shapes = Vec::new();
+    for &face in &faces {
+        let made = Shape::new(k, &(id, &*brep), &[], &[(id, face)], &[], &[]);
+        shapes.push(status_is_no_answer(made)?);
+    }
+    let query = qbrep::BrepQuery::of_brep(brep);
+    let identity = query.effective_identity();
+    let objects = qbrep::LiveBrepObjects::new(brep, &identity, None)?;
+    let keys: Vec<FaceKey> = faces.iter().map(|&face| (id, face)).collect();
+    for p in &images {
+        if mirror_image_off_faces(&*k, &keys, &boxes, &shapes, &objects, *p, reach)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Axis-aligned edge box (`SmApiEdgeBoundingBox`), preserving the distinction
@@ -1754,6 +2474,25 @@ pub fn curve_point_at_arc_length(
     })
 }
 
+/// `curve`'s arc length over `interval` and the point halfway along it: [`curve_arc_length`],
+/// then [`curve_point_at_arc_length`] at half that length from the start. `Ok(None)` where the
+/// length is not finite and positive or the point is not finite.
+///
+/// # Errors
+/// Those of [`curve_arc_length`] and [`curve_point_at_arc_length`].
+pub fn curve_length_and_midpoint(
+    k: &Kernel,
+    curve: &Curve,
+    interval: &Extent1d,
+) -> Result<Option<(f64, Point3)>> {
+    let length = curve_arc_length(k, curve, interval)?;
+    if !(length.is_finite() && length > 0.0) {
+        return Ok(None);
+    }
+    let mid = curve_point_at_arc_length(k, curve, interval, false, length * 0.5)?.point;
+    Ok((mid.x.is_finite() && mid.y.is_finite() && mid.z.is_finite()).then_some((length, mid)))
+}
+
 /// Measure `curve`'s total arc length over `interval` and sample it at each fraction in
 /// `fractions` (clamped to `[0, 1]`).
 ///
@@ -1986,11 +2725,93 @@ pub fn tangent_contact_circle_circle_2d(
 ///
 /// [`SolidError::InvalidInput`] for a non-finite coordinate.
 pub fn box_max_distance_to_point(a: Point3, b: Point3, point: Point3) -> Result<f64> {
+    cad_geom::vector::box_max_distance_to_point(a.to_array(), b.to_array(), point.to_array())
+        .ok_or_else(|| SolidError::invalid_input(OP, "non-finite point"))
+}
+
+/// The farthest of the points `from` from the plane through `origin` square to `normal` (any
+/// length): how long an extension from them must be, at the least, to reach the plane from
+/// each, a path on a surface being never shorter than the straight distance (not upstream).
+/// 0 for no points. The normal is made unit first, scaled, so a normal however long or short
+/// does not overflow a distance that is itself a double; the reduction is the open maths crate's
+/// ([`cad_geom::plane_geom::farthest_from_plane`]).
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for a non-finite coordinate, a normal of no length, or a
+/// distance that is not a finite double.
+pub fn farthest_from_plane(from: &[Point3], origin: Point3, normal: Vec3) -> Result<f64> {
     let finite = |p: Point3| p.x.is_finite() && p.y.is_finite() && p.z.is_finite();
-    if !finite(a) || !finite(b) || !finite(point) {
+    // the direction scaled by its largest coordinate first: any finite non-zero length
+    let unit = normal.length_and_unit().map(|(_, unit)| unit);
+    let (Some(unit), true) = (unit, from.iter().all(|p| finite(*p)) && finite(origin)) else {
+        return Err(SolidError::invalid_input(
+            OP,
+            "non-finite point or a normal of no length",
+        ));
+    };
+    if from.is_empty() {
+        return Ok(0.0);
+    }
+    match cad_geom::plane_geom::farthest_from_plane(
+        cad_values::Vec3::from(origin),
+        cad_values::Vec3::from(unit),
+        from.iter().map(|&p| cad_values::Vec3::from(p)),
+    ) {
+        Some((d, _, _)) if d.is_finite() => Ok(d),
+        _ => Err(SolidError::invalid_input(
+            OP,
+            "a distance from the plane too large for a double",
+        )),
+    }
+}
+
+/// The farthest of the points `from` from the box with opposite corners `a` and `b` (0 for a
+/// point inside it): how long an extension from them must be, at the least, to reach anything
+/// within the box from each ([`farthest_from_plane`]; not upstream). 0 for no points.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for a non-finite coordinate, or a distance that is not a
+/// finite double. Each distance is the length of its gaps scaled by the largest first
+/// ([`cad_geom::vector::length_and_unit`]), so it does not overflow where it is itself a
+/// double. [`Extent3d::min_distance`] squares unscaled and is left as it is: its many callers'
+/// results would move by a rounding.
+pub fn farthest_from_box(from: &[Point3], a: Point3, b: Point3) -> Result<f64> {
+    let finite = |p: Point3| p.x.is_finite() && p.y.is_finite() && p.z.is_finite();
+    if !from.iter().all(|p| finite(*p)) || !finite(a) || !finite(b) {
         return Err(SolidError::invalid_input(OP, "non-finite point"));
     }
-    Ok(Extent3d::from_points(a, b).max_distance_to_point(point))
+    let target = Extent3d::from_points(a, b);
+    // how far `v` lies outside `lo..hi` (0 within)
+    let gap = |v: f64, lo: f64, hi: f64| (lo - v).max(v - hi).max(0.0);
+    let far = from
+        .iter()
+        .map(|p| {
+            let g = [
+                gap(p.x, target.min.x, target.max.x),
+                gap(p.y, target.min.y, target.max.y),
+                gap(p.z, target.min.z, target.max.z),
+            ];
+            let [gx, gy, gz] = g;
+            let m = gx.max(gy).max(gz);
+            if !m.is_finite() {
+                // a gap past the largest double (refused below)
+                return m;
+            }
+            // the gaps' length, scaled by the largest first (the open maths crate's); none
+            // for no gap: inside
+            cad_geom::vector::length_and_unit(g).map_or(0.0, |(length, _)| length)
+        })
+        .fold(0.0, f64::max);
+    if far.is_finite() {
+        Ok(far)
+    } else {
+        Err(SolidError::invalid_input(
+            OP,
+            "a distance from the box too large for a double",
+        ))
+    }
 }
 
 /// The distance from vertex `id`'s point to `point`, as [`point_distance`] (not
@@ -2210,6 +3031,26 @@ pub fn face_normal_at_point(
         return Ok(None);
     };
     face_normal_at_uv(k, brep, f, uv, faceuse).map(Some)
+}
+
+/// Whether unit normals `n` and `m`, two faces' at one point, are apart by more than the
+/// angle whose cosine is `max_cos`, either way round: |n · m| < `max_cos`, so the faces pass
+/// through each other there rather than touch or lie on one another. Cosines are compared; no
+/// angle is taken.
+#[must_use]
+pub fn normals_cross(n: Vec3, m: Vec3, max_cos: f64) -> bool {
+    n.dot(m).abs() < max_cos
+}
+
+/// The least side of face `face`'s reach box ([`face_reach_box`]): a measure of the face that a
+/// long side does not raise (a tall narrow face's width, not its height).
+///
+/// # Errors
+///
+/// Those of [`face_reach_box`].
+pub fn face_reach_box_least_side(k: &Kernel, brep: &Brep, face: FaceId) -> Result<f64> {
+    let x = face_reach_box(k, brep, face)?;
+    Ok(crate::math::min3(x.x_length(), x.y_length(), x.z_length()))
 }
 
 /// Surface parameters of `point` on trimmed face `f` within `tolerance`, or `None`

@@ -271,6 +271,97 @@
         assert_eq!(CurveSectorClass::CoincidentRadial.code(), 3);
     }
 
+    /// solidcraft#29915: a ball of radius R dipped d into a plane crosses it in a circle of
+    /// radius a = √(d (2R + d)). At s inside the circle the two are |a − s| / R off parallel (the
+    /// angle's sine) and s (2a − s) / (2R) apart, to second order: at the ball's lowest point,
+    /// s = a, no angle and d apart; past it still nearly d apart, the binormals turned back.
+    #[test]
+    fn a_balls_side_of_a_plane_is_read_where_its_point_is() {
+        let (r, d) = (40.0_f64, 2e-5);
+        let a = (d * (2.0 * r + d)).sqrt();
+        let angle = |s: f64| (a - s).abs() / r;
+        let gap = |s: f64| s * (2.0 * a - s) / (2.0 * r);
+        assert!((gap(a) - d).abs() < 1e-11);
+        // two places within 1e-5 of each other are one
+        for s in [0.02916, a, 1.1 * a, 1.5 * a] {
+            assert!(side_by_points(angle(s), gap(s), 1e-5), "{s}");
+        }
+        // at the edge, and where the two are still one place, the points show no side
+        assert!(!side_by_points(angle(0.0), 0.0, 1e-5));
+        assert!(gap(0.2 * a) < 1e-5 && !side_by_points(angle(0.2 * a), gap(0.2 * a), 1e-5));
+        // faces well apart in direction keep their binormals' reading
+        assert!(!side_by_points(0.5, 1e-3, 1e-5));
+    }
+
+    /// A sector of 180° between the directions x and −x, its inside where y > 0, and a face that
+    /// leaves x at a slope of 0.05: inside at +0.05 and outside at −0.05. Where the sector's face
+    /// or its partner was left at the first step, that face's step is zero and shows no side.
+    #[test]
+    fn a_step_of_no_length_shows_no_side() {
+        let normal = Vec3::Y;
+        let (x, back) = (Vec3::X, Vec3::new(-1.0, 0.0, 0.0));
+        let (step, reach) = (1e-2, 1e-5);
+        for (slope, inside) in [(0.05, true), (-0.05, false)] {
+            let face = Vec3::new(1.0, slope, 0.0);
+            let binormals = [x, back, face];
+            let read =
+                |a: Vec3, b: Vec3, c: Vec3| inside_by_steps([a, b, c], binormals, normal, reach);
+            assert_eq!(read(step * x, step * back, step * face), Some(inside));
+            assert_eq!(read(Vec3::ZERO, step * back, step * face), None);
+            assert_eq!(read(step * x, Vec3::ZERO, step * face), None);
+            assert_eq!(read(step * x, step * back, Vec3::ZERO), None);
+        }
+    }
+
+    /// Two faces that cross again where the steps end, one step 7e-5 longer than the other: the
+    /// ends are farther apart than the reach, but along the faces, which shows no side. As far
+    /// apart square to the face, they show one.
+    #[test]
+    fn a_longer_step_along_the_face_shows_no_side() {
+        let (x, back) = (Vec3::X, Vec3::new(-1.0, 0.0, 0.0));
+        let read = |across: f64| {
+            let face = Vec3::new(3.554e-2, across, 0.0);
+            let steps = [3.561e-2 * x, 3.561e-2 * back, face];
+            inside_by_steps(steps, [x, back, face], Vec3::Y, 1e-5)
+        };
+        for across in [1e-8, -1e-8, 5e-6, -5e-6] {
+            assert_eq!(read(across), None, "{across}");
+        }
+        assert_eq!((read(7e-5), read(-7e-5)), (Some(true), Some(false)));
+    }
+
+    /// solidcraft#38174: a face read inside the sector has crossed back only where it leaves the
+    /// edge outside it, and is sure only where it leaves it into the sector and has parted. A face
+    /// parallel to the sector's at the edge shows neither, nor does a coincidence.
+    #[test]
+    fn a_side_is_compared_with_the_one_at_the_edge() {
+        use RadialSectorClass::{CoincidentSector, Inside, Outside, ZeroSector};
+        let read = |at_edge, parted, class| side_read(Steps { at_edge, parted }, class);
+        for parted in [true, false] {
+            assert_eq!(read(Some(false), parted, Inside), SideRead::CrossedBack);
+            assert_eq!(read(None, parted, Inside), SideRead::Other);
+            for at_edge in [Some(true), Some(false), None] {
+                for class in [Outside, CoincidentSector, ZeroSector] {
+                    assert_eq!(read(at_edge, parted, class), SideRead::Other);
+                }
+            }
+        }
+        assert_eq!(read(Some(true), true, Inside), SideRead::Parted);
+        assert_eq!(read(Some(true), false, Inside), SideRead::Other);
+    }
+
+    /// The parting is square to the nearer face's step: 0.001 across for steps of 0.1 along x, one
+    /// of them 0.02 longer than the other, whichever way along x the face goes.
+    #[test]
+    fn a_parting_is_square_to_the_nearer_step() {
+        let (x, back) = (Vec3::X, Vec3::new(-1.0, 0.0, 0.0));
+        for along in [0.12, -0.12] {
+            let gap = parting([0.1 * x, 0.1 * back, Vec3::new(along, 1e-3, 0.0)]);
+            assert!((gap - 1e-3).abs() < 1e-15, "{gap}");
+        }
+        assert!(parting([Vec3::ZERO; 3]).is_nan());
+    }
+
     #[test]
     fn a_vector_operations_error_stays_the_cause() {
         // a zero-length vector: the status `SER` passes on, over the operation's error
@@ -291,6 +382,32 @@
         // any other error passes through unchanged
         let other = SolidError::cancelled("inner");
         assert_eq!(vec_status::<f64>(Err(other.clone()), OP_RADIAL), Err(other));
+    }
+
+    #[test]
+    fn parting_step_aims_before_the_peak_of_a_large_scale_shallow_lens() {
+        // Two R = 5000 mm cylinders overlapping by d = 2.1e-5 mm have lens half-width
+        // s_top = sqrt(2 * R * d) = 0.45826 mm, with parabolic gap d(s) = d * (2 s/s_top - (s/s_top)^2).
+        let r: f64 = 5000.0;
+        let d: f64 = 2.1e-5;
+        let tol: f64 = 2.0e-5;
+        let s_top = (2.0 * r * d).sqrt();
+        let gap = |s: f64| {
+            let u = s / s_top;
+            d * (2.0 * u - u * u)
+        };
+        let s1 = 0.0824;
+        let s2 = 0.2473;
+        let next = parting_step((s1, gap(s1)), (s2, gap(s2)), tol).expect("aimed step");
+        assert!(
+            next > s2 && next < s_top,
+            "step {next} must advance past {s2} and stay before the peak {s_top}"
+        );
+        assert!(
+            gap(next) > tol,
+            "gap {} at aimed step {next} must clear tolerance {tol}",
+            gap(next)
+        );
     }
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

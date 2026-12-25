@@ -13,13 +13,16 @@ test = true
 doctest = false
 
 [dependencies]
-cad-nurbs = { package = "makepad-csg-brep-cad-nurbs", path = "../cad-nurbs" }
+cad-mesh = { package = "makepad-csg-brep-cad-mesh", path = "../cad-mesh" }
 cad-values = { package = "makepad-csg-brep-cad-values", path = "../cad-values" }
+libm = { package = "makepad-solidsync-libm", path = "../../sync/shims/libm" }
+serde = { package = "makepad-solidsync-serde", path = "../../sync/shims/serde" }
+solidcore-numerics = { package = "makepad-csg-brep-numerics", path = "../numerics" }
 
 [package.metadata.relax]
 app-scope = false
 
 [package.metadata.source]
-pin = "643b185a3f785f4c4a860adfb9b38850d3d722bc"
+pin = "0db854caa3cfd1ff76abb815bbcfdec08e13965e"
 path = "solidcore/crates/cad-geom"
 # Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): M1.

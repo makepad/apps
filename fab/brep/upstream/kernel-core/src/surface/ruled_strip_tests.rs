@@ -8,8 +8,17 @@
         assert_eq!(ruling_angle(0.0), Some(FRAC_PI_2));
         assert_eq!(ruling_angle(FRAC_PI_6), Some(FRAC_PI_2 - FRAC_PI_6));
         assert_eq!(ruling_angle(-FRAC_PI_3), Some(FRAC_PI_2 + FRAC_PI_3));
-        assert!(ruling_angle(ANGLE_LIMIT).is_some());
-        for a in [FRAC_PI_2, -FRAC_PI_2, 2.0, f64::NAN, f64::INFINITY] {
+        // A right angle stands along the normal, either way: perpendicular to the surface.
+        assert_eq!(ruling_angle(FRAC_PI_2), Some(0.0));
+        assert_eq!(ruling_angle(-FRAC_PI_2), Some(std::f64::consts::PI));
+        assert_eq!(ruling_angle(90f64.to_radians() + 1e-15), Some(0.0));
+        for a in [
+            FRAC_PI_2 + 1e-6,
+            -FRAC_PI_2 - 1e-6,
+            2.0,
+            f64::NAN,
+            f64::INFINITY,
+        ] {
             assert_eq!(ruling_angle(a), None, "{a}");
         }
     }

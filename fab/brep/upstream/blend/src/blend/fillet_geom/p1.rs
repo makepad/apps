@@ -133,6 +133,14 @@
 //!   interval-intersection errors, as the fork does; upstream drops them and installs
 //!   unset intersections. Earlier successful edits and parameter snapping remain;
 //!   the operation is not transactional.
+//! - **The cubic round a rail crossing (solidcore-native, #29150).**
+//!   `sm_CreateCubicRailRailInterpolant`'s curve is [`cubic_rail_rail_curve`]: a cubic
+//!   whose handles lie on the two tangent lines, the bulge factor of the way to the rails'
+//!   crossing, the same from either end. Upstream builds it with degree 2 over a cubic's
+//!   knots (one handle is then dropped, by which rail comes first) and scales the handles
+//!   by the lengths of the derivative vectors it is given: at one end of a rib's tip the
+//!   curve left the face and the corner did not return, at the mirror end it doubled back
+//!   and the corner was refused.
 //! - **Arguments.** Out-params become return values; `SmContext` arguments are the
 //!   [`Kernel`]; `int iDebugLevel` arguments and debug drawing are dropped.
 //!   `sm_TwoPntsIntersection` takes the start and end *points* of its `SmVertex`
@@ -246,7 +254,7 @@ use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::CPoint;
-use crate::surface::surface::p1::get_surface_cache;
+use crate::surface::surface::p1::{cache_tolerances, make_surface_cache};
 use crate::surface::surface::p2::PointIntersection;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
@@ -483,6 +491,18 @@ impl<'c> CornerLookup<'c> {
         }
     }
 
+    /// Not upstream (#32020): whether one of the table's corners is an End at `vertex`.
+    #[must_use]
+    pub fn end_at(&self, vertex: VertexId) -> bool {
+        self.table.is_some_and(|corners| {
+            corners.iter().any(|c| {
+                c.vertex == Some(vertex)
+                    && c.blend
+                        .is_some_and(crate::blend::blend_corner::BlendCorner::is_end)
+            })
+        })
+    }
+
     /// The corner `id` (`GetFilletCorner()`, dereferenced).
     ///
     /// # Errors
@@ -595,6 +615,11 @@ pub struct FilletVertexuse {
     pub uv_point: Point2,
     /// `m_vTsectPnt`: the computed result of the fillet solver.
     pub tsect_pnt: TsectPnt,
+    /// Not upstream (#36241): on a `RailXEdgeuse` vertex with two rails where the side
+    /// edge is split by a seam's vertex (`side_edgeuse_across_seam_vertex`), the side
+    /// edge use (and chain step from the corner's vertex) that this rail's
+    /// `tsect_pnt.curve_parameter` lies on; `None` otherwise.
+    pub side_edgeuse: Option<(EdgeuseId, usize)>,
 }
 
 impl Default for FilletVertexuse {
@@ -617,6 +642,7 @@ impl FilletVertexuse {
         Self {
             uv_point: Point2::UNDEF,
             tsect_pnt,
+            side_edgeuse: None,
         }
     }
 
@@ -646,6 +672,19 @@ impl FilletVertexuse {
     pub fn set_tsect_pnt(&mut self, tsect_pnt: &TsectPnt) {
         self.tsect_pnt = tsect_pnt.clone();
     }
+
+    /// Not upstream (#36241): the side edge use (and seam-chain step from the corner's
+    /// vertex) this rail's `tsect_pnt.curve_parameter` was solved on, if recorded.
+    #[must_use]
+    pub const fn side_edgeuse(&self) -> Option<(EdgeuseId, usize)> {
+        self.side_edgeuse
+    }
+
+    /// Not upstream (#36241): records the side edge use (and seam-chain step) this
+    /// rail's `tsect_pnt.curve_parameter` was solved on.
+    pub fn set_side_edgeuse(&mut self, side_edgeuse: Option<(EdgeuseId, usize)>) {
+        self.side_edgeuse = side_edgeuse;
+    }
 }
 
 /// The fillet members of a pseudo-B-rep vertex (`SmFilletVertex`).
@@ -669,6 +708,13 @@ pub struct FilletVertex {
     /// (`side_edgeuse_across_end_face_run_on`); `None` where it took no such step. The End
     /// sends a rail end on N to the global merge.
     pub end_face_run_on: Option<EdgeuseId>,
+    /// Not upstream (#32020): the vertex at the far end of the side edge (or of the last of its
+    /// pieces, split by seams) the rail's search found no meeting on, where another End of the
+    /// blend stands: the two Ends face each other along that edge. `None` otherwise.
+    pub facing_end: Option<VertexId>,
+    /// Not upstream: the point is a rail's traced end standing in until the rails' rollover
+    /// solves this end. Every [`FilletVertex::set_status`] clears it.
+    pub stands_in: bool,
 }
 
 impl FilletVertex {
@@ -685,6 +731,8 @@ impl FilletVertex {
             corner,
             tangent_end: false,
             end_face_run_on: None,
+            facing_end: None,
+            stands_in: false,
         }
     }
 
@@ -794,6 +842,12 @@ impl FilletVertex {
     /// `SetStatus`.
     pub fn set_status(&mut self, status: FilStatus) {
         self.status = status;
+        self.stands_in = false;
+    }
+
+    /// Not upstream: marks the point as a stand-in ([`FilletVertex::stands_in`]).
+    pub fn set_stands_in(&mut self) {
+        self.stands_in = true;
     }
 
     /// `SetFilletCorner`.
@@ -1435,6 +1489,20 @@ pub struct FilletBrep {
     geoms: Vec<FilletGeom>,
     /// `m_bEditingEnabled`.
     editing_enabled: bool,
+    /// Not upstream: the knees of the end ribs built at tangent ends
+    /// ([`FilletBrep::note_end_rib_knee`]).
+    end_rib_knees: Vec<EndRibKnee>,
+}
+
+/// Not upstream: the knee of a round's end rib at a tangent end its end surface crosses at
+/// a small angle (`tangent_end_rib::TangentEndRib::knee`), as points of the rib, which the
+/// result's edge along the rib is found by once the fillet faces are in the target.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EndRibKnee {
+    /// The rib's tangent end.
+    pub tangent_end: Point3,
+    /// The rib's point where the knee ends.
+    pub at: Point3,
 }
 
 impl Default for FilletBrep {
@@ -1462,7 +1530,18 @@ impl FilletBrep {
             vertexuses: BTreeMap::new(),
             geoms: Vec::new(),
             editing_enabled: true,
+            end_rib_knees: Vec::new(),
         }
+    }
+
+    /// Not upstream: notes the knee of an end rib just built ([`EndRibKnee`]).
+    pub fn note_end_rib_knee(&mut self, knee: EndRibKnee) {
+        self.end_rib_knees.push(knee);
+    }
+
+    /// Not upstream: the knees noted ([`FilletBrep::note_end_rib_knee`]), taken out.
+    pub fn take_end_rib_knees(&mut self) -> Vec<EndRibKnee> {
+        std::mem::take(&mut self.end_rib_knees)
     }
 
     /// `m_bEditingEnabled`.
@@ -1918,7 +1997,7 @@ impl FilletBrep {
         orig_face: FaceId,
         new_face: FaceId,
     ) -> Result<()> {
-        self.update_split_face_apart_from(k, v, target, orig_face, new_face, None)
+        self.update_split_face_apart_from(k, v, target, orig_face, new_face, SplitHints::default())
     }
 
     /// [`Self::update_split_face`] with a proved box holding the split-off face: a
@@ -1932,12 +2011,12 @@ impl FilletBrep {
         target: &mut Brep,
         orig_face: FaceId,
         new_face: FaceId,
-        new_face_box: Option<&Extent3d>,
+        split: SplitHints<'_>,
     ) -> Result<()> {
         let pos = self.vertex_point(v)?;
         let fv = self.fillet_vertex_mut(v)?;
         let pc = &mut fv.point_class;
-        if let Some(new_box) = new_face_box {
+        if let Some(new_box) = split.new_face_box {
             let would_classify = pc.face_object() == Some(EntityRef::Face(orig_face))
                 || pc.face() == Some(EntityRef::Face(orig_face));
             if would_classify {
@@ -1950,7 +2029,8 @@ impl FilletBrep {
         let mut which_face: i32 = -1; // Unset. values: 0: neither Face; 1: 1st Face; 2: 2nd Face; 3: both.
 
         if pc.face_object() == Some(EntityRef::Face(orig_face)) {
-            which_face = classify_face_point(k, target, pos, orig_face, new_face)?;
+            which_face =
+                classify_face_point_in(k, target, pos, orig_face, new_face, split.domains)?;
             if which_face == 2 {
                 pc.set_class_object(PointClassType::Face, Some(EntityRef::Face(new_face)));
             }
@@ -1959,7 +2039,8 @@ impl FilletBrep {
         // It also has another Face pointer:
         if pc.face() == Some(EntityRef::Face(orig_face)) {
             if which_face < 0 {
-                which_face = classify_face_point(k, target, pos, orig_face, new_face)?;
+                which_face =
+                    classify_face_point_in(k, target, pos, orig_face, new_face, split.domains)?;
             }
             if which_face == 2 {
                 pc.set_face(Some(EntityRef::Face(new_face)));
@@ -2397,6 +2478,60 @@ impl FilletBrep {
             return Ok(());
         }
 
+        // (not upstream) a fillet edge shorter than the stitch's reach, a rail's piece between
+        // a crease and the section it ends at, is squeezed out of the fillet B-rep when its
+        // faces are stitched (`squeeze_small_edges`): its two ends become one vertex and no
+        // edge is left to match. It maps to none, as a degenerate one does above, where the
+        // whole of it lies within that vertex's tolerance: the points whose hull holds the
+        // curve, each with its error bound, not samples of it. Only for an edge whose ends lie
+        // more than the zone tolerance apart, the ones the face builder makes edges of their
+        // own (`make_face_with_curves`); a shorter one, such as a chamfer's rail collapsed onto
+        // an axis, still matches none and is refused as before.
+        let from = curve_3d.evaluate_point(k, ivl.min())?;
+        let to = curve_3d.evaluate_point(k, ivl.max())?;
+        if from.distance(to) > fillet_brep.tolerance() {
+            if let Some(hull) = curve_3d.piece_hull_points(&ivl) {
+                for &v in fillet_brep.vertex_list() {
+                    let vertex = fillet_brep.vertex(v)?;
+                    if hull
+                        .iter()
+                        .all(|&(p, err)| p.distance(vertex.point) + err <= vertex.tolerance)
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
+        // (not upstream; #36152) no edge has this curve's midpoint. Where two rails coincide
+        // the stitch glues them into one edge that carries the other rail's curve, whose
+        // middle parameter can be another point of the same shape. The one edge with this
+        // curve's ends that is proved to follow the whole of it, both ways, within the
+        // edge's tolerance is it. Two such edges are not chosen between. Which way the edge
+        // runs is not asked here, as for a match by midpoint.
+        let mut followers = Vec::new();
+        for &pe in edges {
+            let edge = fillet_brep.edge(pe)?;
+            let Some(edge_curve) = edge.curve.as_ref() else {
+                continue;
+            };
+            let tol = edge.tolerance;
+            let a = edge_curve.evaluate_point(k, edge.interval.min())?;
+            let b = edge_curve.evaluate_point(k, edge.interval.max())?;
+            let same_ends = (a.distance(from) <= tol && b.distance(to) <= tol)
+                || (a.distance(to) <= tol && b.distance(from) <= tol);
+            if same_ends
+                && tol > 0.0
+                && curve_3d.proved_together(k, &ivl, edge_curve, &edge.interval, tol, &[])?
+            {
+                followers.push(pe);
+            }
+        }
+        if let [only] = followers.as_slice() {
+            record.fillet_brep_edge1 = Some(*only);
+            return Ok(());
+        }
+
         Err(SolidError::blend(
             OP_FIND_EDGE,
             BlendFailure::FilletEdgeMatchesNoBrepEdge {
@@ -2819,9 +2954,17 @@ pub fn surface_drop_point<O: SolutionObject>(
     pnt: Point3,
     approx_tol: f64,
 ) -> Result<Option<SolutionArray<O>>> {
-    // the surface cache the solves below use; a surface whose cache cannot be built
-    // (its Bezier decomposition fails, UB-166's u direction) is a null pointer here
-    if let Err(e) = get_surface_cache(k, surface, handle) {
+    // the untrimmed surface cache the solves below use (point testing is off below);
+    // during a Boolean or filleting operation match the deferred tree build instead
+    // of building and discarding a subdivision tree before the point solves; a
+    // surface whose cache cannot be built (its Bezier decomposition fails, UB-166's
+    // u direction) is a null pointer here
+    let cache_ok = if k.context.doing_boolean() {
+        cache_tolerances(k, surface).map(|_| ())
+    } else {
+        make_surface_cache(k, surface, handle).map(|_| ())
+    };
+    if let Err(e) = cache_ok {
         return Err(if e.is_unported_or_cancelled() {
             e
         } else {
@@ -3168,6 +3311,43 @@ fn point_3d_classify(
     }
 }
 
+/// What a split's updates know about it, kept for all its objects (#2811, #6478).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SplitHints<'a> {
+    /// A proved box holding the split-off face: an object farther than the zone tolerance
+    /// from it cannot lie on that face.
+    pub(crate) new_face_box: Option<&'a Extent3d>,
+    /// The split's two faces' UV domains, worked out at its first classification.
+    pub(crate) domains: Option<&'a FaceDomains>,
+}
+
+/// Each face's UV domain from its trim curves ([`uv_domain_from_uv_trim_curves`]), worked
+/// out once and kept for one split's updates. They do not change the two faces' trims (a
+/// classification makes any missing UV trim curve before it reads the domain, and a made one
+/// is not made again), so every later classification of the split would work out the same
+/// domain. On the pegboard of #6478 this was a pass over all edge uses of a face with hundreds
+/// of hole loops, about 12 times per split.
+#[derive(Default)]
+pub(crate) struct FaceDomains(std::cell::RefCell<Vec<(FaceId, Extent2d)>>);
+
+impl FaceDomains {
+    fn get(&self, k: &Kernel, brep: &mut Brep, face: FaceId) -> Result<Extent2d> {
+        if let Some(&(_, d)) = self.0.borrow().iter().find(|(f, _)| *f == face) {
+            return Ok(d);
+        }
+        let d = face_trim_domain(k, brep, face)?;
+        self.0.borrow_mut().push((face, d));
+        Ok(d)
+    }
+}
+
+/// The face's UV domain from its trim curves, as [`classify_face_point`] reads it.
+fn face_trim_domain(k: &Kernel, brep: &mut Brep, face: FaceId) -> Result<Extent2d> {
+    k.work_counters.add_face_trim_domain();
+    let domain = face2::uv_domain(brep, face)?;
+    uv_domain_from_uv_trim_curves(k, brep, face, domain)
+}
+
 /// `sm_ClassifyFacePoint`: which of two faces that were one face before a split
 /// contains `pos`: `0` neither, `1` `orig_face` only, `2` `new_face` only, `3` both.
 /// Both surfaces get a normalised point drop (success only inside the face's trimmed UV
@@ -3187,9 +3367,24 @@ pub fn classify_face_point(
     orig_face: FaceId,
     new_face: FaceId,
 ) -> Result<i32> {
+    classify_face_point_in(k, brep, pos, orig_face, new_face, None)
+}
+
+/// [`classify_face_point`] reading the faces' domains from `domains`, the ones its split
+/// already worked out (#6478).
+pub(crate) fn classify_face_point_in(
+    k: &Kernel,
+    brep: &mut Brep,
+    pos: Point3,
+    orig_face: FaceId,
+    new_face: FaceId,
+    domains: Option<&FaceDomains>,
+) -> Result<i32> {
     k.work_counters.add_fillet_split_face_classification();
-    let face_domain1 = face2::uv_domain(brep, orig_face)?;
-    let face_domain1 = uv_domain_from_uv_trim_curves(k, brep, orig_face, face_domain1)?;
+    let face_domain1 = match domains {
+        Some(d) => d.get(k, brep, orig_face)?,
+        None => face_trim_domain(k, brep, orig_face)?,
+    };
 
     // Use Normalize: it should be over the Face it's in, and don't bother finding the
     // closest approach if it's not.
@@ -3198,8 +3393,10 @@ pub fn classify_face_point(
         success1 = false;
     }
 
-    let face_domain2 = face2::uv_domain(brep, new_face)?;
-    let face_domain2 = uv_domain_from_uv_trim_curves(k, brep, new_face, face_domain2)?;
+    let face_domain2 = match domains {
+        Some(d) => d.get(k, brep, new_face)?,
+        None => face_trim_domain(k, brep, new_face)?,
+    };
 
     let (stat2, mut success2, uv2, gap2) = normalized_drop(k, brep, new_face, pos, &face_domain2)?;
     if success2 && !face_domain2.contains_point(uv2, 0.0) {
@@ -3220,8 +3417,16 @@ pub fn classify_face_point(
         return Ok(2);
     }
 
-    // If both succeeded, check gaps.
-    if success1 {
+    // SmTol::GetZoneTol3d(pOrigFace): the face's tolerance returned as an SmZoneTol3d,
+    // used for both faces
+    let tol = zone_tol3d(k, face2::tolerance(brep, orig_face)?);
+
+    // If both succeeded, check gaps. (not upstream: only a gap past the tolerance says the
+    // point is off a face. Below it the point lies on both surfaces, and the ratio of two
+    // gaps of rounding size says nothing: a point on the new face's boundary, dropped
+    // there within a trimmed domain that ends 1e-11 short of it, went to the other face,
+    // and its rail with it, #25836.)
+    if success1 && gap1.max(gap2) > tol {
         if gap2 > 0.0 && gap1 > gap2 * 20.0 {
             return Ok(2);
         }
@@ -3232,9 +3437,6 @@ pub fn classify_face_point(
 
     // If we're still here, we'll have to do the more expensive point-in-Face test.
     let guess_uv = if success1 { Some(uv1) } else { None };
-    // SmTol::GetZoneTol3d(pOrigFace): the face's tolerance returned as an SmZoneTol3d,
-    // used for both faces
-    let tol = zone_tol3d(k, face2::tolerance(brep, orig_face)?);
     let (class1, stat1) = point_3d_classify(
         k, brep, orig_face, pos, tol, true, guess_uv, false, None, true,
     )?;
@@ -3464,11 +3666,12 @@ pub fn adjust_uv_on_seam(
     Ok(())
 }
 
-/// `sm_CreateCubicRailRailInterpolant`: a 2D (parameter space) cubic through the
+/// `sm_CreateCubicRailRailInterpolant`: a 2D (parameter space) cubic round the
 /// intersection of two solvers' rails on `face`, from `start_pnt` with `start_tangent`
-/// to `end_pnt` with `end_tangent`; `bulge_factor` in `[0, 1]` sets the tangent lengths
-/// (bigger is sharper). `hold_end_radii` is passed to `RailRailIntersect` (the fork's
-/// `bHoldEndRadii`, tangency-labs/smlib@465b62b; `true` is upstream).
+/// to `end_pnt` with `end_tangent`; `bulge_factor` in `[0, 1]` sets how far towards the
+/// intersection its handles go (bigger is sharper). The curve itself is
+/// [`cubic_rail_rail_curve`]. `hold_end_radii` is passed to `RailRailIntersect` (the
+/// fork's `bHoldEndRadii`, tangency-labs/smlib@465b62b; `true` is upstream).
 ///
 /// # Errors
 ///
@@ -3551,24 +3754,61 @@ pub fn create_cubic_rail_rail_interpolant(
     // SmPoint2d to SmPoint3d: z = 0
     let uv_pnt = Point3::from(tsect_pnt1.uv_pos(rail_srf));
 
-    let vec = uv_pnt - start_pnt;
-    let len = bulge_factor * vec.length();
-    let angle = start_tangent.angle_between(vec)?;
-    let len1 = (len / det::cos(angle)).abs();
-    let p1 = start_pnt + start_tangent * len1;
-    let vec = uv_pnt - end_pnt;
-    let len = bulge_factor * vec.length();
+    cubic_rail_rail_curve(
+        start_pnt,
+        start_tangent,
+        end_pnt,
+        end_tangent,
+        uv_pnt,
+        bulge_factor,
+    )
+}
 
-    let angle = end_tangent.angle_between(vec)?;
-    let len1 = (len / det::cos(angle)).abs();
-    let p2 = end_pnt + end_tangent * len1;
+/// The curve of [`create_cubic_rail_rail_interpolant`] from its data: a 2D cubic of two
+/// spans from `start_pnt` to `end_pnt`, leaving along `start_tangent` and `end_tangent`
+/// (each pointing away from its end; only their directions are read) and bending round
+/// `crossing`, where the two rails meet. Its control points are the ends, the crossing,
+/// and between them one handle on each tangent line, placed so that its projection on
+/// the line from its end to the crossing is `bulge_factor` of that line. So the curve
+/// stays inside its control polygon, and it is the same curve from either end.
+///
+/// Not as upstream (#29150). `sm_CreateCubicRailRailInterpolant` passes degree 2 to
+/// `SmBSplineCurve::CreateCanonical` with these five control points and the knot
+/// multiplicities 4, 1, 4 of a cubic, and `N_IgesCorrectCrvKnots` then drops the start
+/// handle only: the curve depended on which rail it started from. It also scales the
+/// handles by the lengths of the tangents it is given, which are first derivatives of
+/// the rails' interpolant over its parameter range, not directions: a handle's distance
+/// grew with the square of the corner's size and went past the crossing (at the rib tip
+/// of #29150 by 14.7 mm, off the face).
+///
+/// # Errors
+///
+/// Those of the unitisations (a zero tangent), the angle computations and
+/// [`BSplineCurve::create_canonical`].
+pub(crate) fn cubic_rail_rail_curve(
+    start_pnt: Point3,
+    start_tangent: Vec3,
+    end_pnt: Point3,
+    end_tangent: Vec3,
+    crossing: Point3,
+    bulge_factor: f64,
+) -> Result<BSplineCurve> {
+    let handle = |end: Point3, tangent: Vec3| -> Result<Point3> {
+        let direction = tangent.unitize()?;
+        let to_crossing = crossing - end;
+        let angle = direction.angle_between(to_crossing)?;
+        let len = (bulge_factor * to_crossing.length() / det::cos(angle)).abs();
+        Ok(end + direction * len)
+    };
+    let p1 = handle(start_pnt, start_tangent)?;
+    let p2 = handle(end_pnt, end_tangent)?;
 
-    let cntrl_poly = [start_pnt, p1, uv_pnt, p2, end_pnt];
+    let cntrl_poly = [start_pnt, p1, crossing, p2, end_pnt];
     let knots = [0.0, 0.5, 1.0];
     let knot_mult = [4, 1, 4];
     BSplineCurve::create_canonical(&CanonicalData {
         dim: 2,
-        degree: 2,
+        degree: 3,
         control_points: &cntrl_poly,
         form: BSplineCurveForm::Unspecified,
         knot_multiplicities: &knot_mult,
@@ -3648,7 +3888,7 @@ pub fn cleanup_noise(uv: Point2) -> Point2 {
 /// surface (upstream dereferences them); [`BlendFailure::FilletSetUpInvalid`]
 /// ([`FilletSetUp::RailOffsetSurface`], `SM_ERR_NULL_POINTER`) when the adjusting path
 /// needs a solver the caller did not pass in `solvers`; `SM_ERR` when both surfaces
-/// need adjusting; those of the rail drop onto the solver's offset surface
+/// need adjusting and one does not hold both vertices; those of the rail drop onto the solver's offset surface
 /// (`SmSurface::DropCurve`, unit `intersect.surface_drop_lib_p3`; a failed drop only
 /// skips the rail, [`SolidError::Unported`] propagates).
 pub fn examine_n_fix_fillet_geoms(
@@ -3738,13 +3978,16 @@ pub fn examine_n_fix_fillet_geoms_with_solvers(
     // Determine which fillet surface need be adjusted
     let mut adjust_surf = [true, true];
     let mut orient = [OrientType::Same, OrientType::Same];
+    // the corners of each surface's end row the two vertices are matched with
+    let mut matched = [[Point2::new(0.0, 0.0); 2]; 2];
 
     // iter each Surface
-    for (((&geom, &at_start), adjust), orient_i) in geoms
+    for ((((&geom, &at_start), adjust), orient_i), matched_i) in geoms
         .iter()
         .zip(&at_start_of_geom)
         .zip(adjust_surf.iter_mut())
         .zip(orient.iter_mut())
+        .zip(matched.iter_mut())
     {
         let surface = fb
             .geom(geom)?
@@ -3773,6 +4016,7 @@ pub fn examine_n_fix_fillet_geoms_with_solvers(
             *orient_i = OrientType::Opposite;
             (start_uv, end_uv) = (uv2, uv1);
         }
+        *matched_i = [start_uv, end_uv];
 
         if start_dist < dist_tol && end_dist < dist_tol {
             *adjust = false;
@@ -3786,20 +4030,12 @@ pub fn examine_n_fix_fillet_geoms_with_solvers(
             // onto it and proved against the edge by the cross section's step; moving the
             // end row onto it would move the round off its definition by the first-order
             // distance.
-            let mut held = true;
-            for (pnt, uv, dist) in [
-                (start_pnt, start_uv, start_dist),
-                (end_pnt, end_uv, end_dist),
-            ] {
-                held = held
-                    && (dist < dist_tol
-                        || crate::blend::blend_corner::foot_on_surface(k, surface, pnt, uv)?
-                            .filter(|&foot| domain.contains_point(foot, 0.0))
-                            .map(|foot| surface.evaluate_point(k, foot))
-                            .transpose()?
-                            .is_some_and(|on| pnt.distance(on) < dist_tol));
-            }
-            if held {
+            if holds_both(
+                k,
+                surface,
+                [(start_pnt, start_uv), (end_pnt, end_uv)],
+                dist_tol,
+            )? {
                 *adjust = false;
                 crossed = Some(geom);
             }
@@ -3807,6 +4043,31 @@ pub fn examine_n_fix_fillet_geoms_with_solvers(
     }
 
     let [adjust0, adjust1] = adjust_surf;
+    if (crossed.is_some() && (adjust0 || adjust1)) || (adjust0 && adjust1) {
+        // Not upstream (solidcraft#36730): where both surfaces hold both vertices, the section
+        // runs across both, short of either's end row: two rounds meeting at a slight angle,
+        // each with a vertex at its own end (a small round along a chamfer that turns by a
+        // fraction of a degree where its edge runs on into an arc). Neither end row moves. The
+        // section is drawn on one and lifted onto the other, proved within the tolerance.
+        let mut both = geom1 != geom2;
+        for (&geom, uv) in geoms.iter().zip(matched) {
+            let surface = fb
+                .geom(geom)?
+                .fillet_surface(None)?
+                .ok_or_else(|| broken_link(OP_EXAMINE, GEOM_NO_SURFACE))?;
+            let [start_uv, end_uv] = uv;
+            both = both
+                && holds_both(
+                    k,
+                    surface,
+                    [(start_pnt, start_uv), (end_pnt, end_uv)],
+                    dist_tol,
+                )?;
+        }
+        if both {
+            return Ok(crossed.or(Some(geom2)));
+        }
+    }
     if crossed.is_some() && (adjust0 || adjust1) {
         // the section is the end row of neither round: there is no row to share
         return Err(SolidError::Unsupported {
@@ -3924,6 +4185,30 @@ pub fn examine_n_fix_fillet_geoms_with_solvers(
     }
 
     Ok(crossed)
+}
+
+/// Whether `surface` holds each of `points` within `tol`, inside its domain: at the parameters
+/// given with it, or at its foot on the surface sought from there.
+fn holds_both(
+    k: &Kernel,
+    surface: &Surface,
+    points: [(Point3, Point2); 2],
+    tol: f64,
+) -> Result<bool> {
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    for (pnt, uv) in points {
+        if surface.evaluate_point(k, uv)?.distance(pnt) < tol {
+            continue;
+        }
+        let on = crate::blend::blend_corner::foot_on_surface(k, surface, pnt, uv)?
+            .filter(|&foot| domain.contains_point(foot, 0.0))
+            .map(|foot| surface.evaluate_point(k, foot))
+            .transpose()?;
+        if !on.is_some_and(|on| pnt.distance(on) < tol) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// `sm_ExamineNFixFilletGeoms`'s copy of the good fillet's end row (`from_row`) into the

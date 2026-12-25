@@ -176,6 +176,31 @@
         assert!(fan_centre(&[turned[2], turned[1], turned[0]]).is_some());
     }
 
+    #[test]
+    fn sphere_offset_gap_is_bounded_in_local_coordinates() {
+        for translation in [0.0, 1e12] {
+            let sphere = BlendQuadric {
+                kind: QuadricKind::Sphere,
+                point: Point3::new(translation, translation, 0.0),
+                radius: 5.0,
+                ..BlendQuadric::default()
+            };
+            let origin = Point3::new(translation + 2.75, translation + 3.75, 0.0);
+            assert!(sphere_offset_contains_root(
+                &sphere,
+                origin,
+                ball_root_box([0.25, 0.25, 0.0], 1e-10),
+                1e-8,
+            ));
+            assert!(!sphere_offset_contains_root(
+                &sphere,
+                origin,
+                ball_root_box([0.25, 0.25, f64::NAN], 1e-10),
+                1e-8,
+            ));
+        }
+    }
+
     /// The octant of the unit sphere (contacts +x, +y, +z, pole at +x): every net point's
     /// rational image is on the sphere.
     #[test]

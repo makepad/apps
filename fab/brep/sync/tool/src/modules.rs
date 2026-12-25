@@ -136,10 +136,16 @@ fn include(s: &Source<'_>, group: usize, krate: &str) -> Result<String, SyncErro
 pub(crate) fn drop_module(s: &Source<'_>, line: &str) -> Result<Vec<Range<usize>>, SyncError> {
     let mut ranges = Vec::new();
     for i in 0..s.toks.len() {
-        if s.kind(i) != T::KwPub || !s.at_root(i) || s.kind(i + 1) != T::KwMod
-            || !matches!(s.kind(i + 2), T::Ident | T::RawIdent) || s.kind(i + 3) != T::Semi { continue; }
+        // A private module must be test-only: its one attribute is #[cfg(test)], which goes with it.
+        let test = s.kind(i) == T::Pound;
+        let at = if test {
+            if !crate::inventory::matches(s, i, &["#", "[", "cfg", "(", "test", ")", "]"]) { continue; }
+            i + 7
+        } else { i + 1 };
+        if !test && s.kind(i) != T::KwPub || !s.at_root(i) || s.kind(at) != T::KwMod
+            || !matches!(s.kind(at + 1), T::Ident | T::RawIdent) || s.kind(at + 2) != T::Semi { continue; }
         let start = s.toks[i].lo as usize;
-        let end = s.toks[i + 3].hi as usize;
+        let end = s.toks[at + 2].hi as usize;
         if &s.src[start..end] != line { continue; }
         let line_start = s.src[..start].rfind('\n').map_or(0, |p| p + 1);
         let line_end = s.src[end..].find('\n').map_or(s.src.len(), |p| end + p);
@@ -573,6 +579,20 @@ pub(crate) mod tests {
         let manifests = [(path("Cargo.toml"), b"description = \"hold\"".to_vec())].into();
         crate::rules::prepare_with_manifests(&tree, &rules, &skips, manifests).unwrap().apply_to(&mut tree, &BTreeSet::new()).unwrap();
         assert_eq!(&tree[&path("Cargo.toml")], b"description = \"held\"", "literal sees M1's generated manifest");
+    }
+
+    #[test]
+    fn a_dropped_module_is_public_or_test_only() {
+        let drop = |text: &str, line: &str| {
+            let src = Source::parse("lib.rs", text.as_bytes(), 2021).unwrap();
+            drop_module(&src, line).map(|cuts| cuts.into_iter().map(|cut| text[cut].to_owned()).collect::<Vec<_>>())
+        };
+        let text = "pub mod a;\n#[cfg(test)] mod b;\nmod c;\n#[cfg(test)]\nmod d;\n";
+        assert_eq!(drop(text, "pub mod a;").unwrap(), ["pub mod a;\n"]);
+        assert_eq!(drop(text, "#[cfg(test)] mod b;").unwrap(), ["#[cfg(test)] mod b;\n"]);
+        assert_eq!(drop(text, "#[cfg(test)]\nmod d;").unwrap(), ["#[cfg(test)]\nmod d;\n"]);
+        assert!(drop(text, "mod c;").unwrap().is_empty(), "a private module the crate uses stays");
+        assert!(drop("#[cfg(unix)]\npub mod a;\n", "pub mod a;").unwrap_err().to_string().contains("unexpected attributes"));
     }
 
     pub(crate) fn sample_rules() -> Table {

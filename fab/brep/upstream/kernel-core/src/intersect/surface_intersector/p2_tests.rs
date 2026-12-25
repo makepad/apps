@@ -343,6 +343,44 @@
         assert_eq!(mults, vec![4, 3, 4]);
     }
 
+    /// #30534: a crossing trace whose final spans shrink below `SmBSplineCurve::Test #15`'s
+    /// internal-pole tolerance (`ZONE_TOL_3D / 10 = 1e-6`) collapses those sub-pole spans so
+    /// the flushed B-spline has no `Bad Repeated CPts`, while keeping normal crossing spans.
+    #[test]
+    fn a_crossing_sub_pole_span_is_collapsed_to_avoid_repeated_cpts() {
+        let k = &Kernel::default();
+        let (a, b) = two_planes();
+        let d = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let mut si = SurfaceIntersector::new(k, &a, &d, &b, &d, false).unwrap();
+        trace_along_x(
+            k,
+            &mut si,
+            &[
+                0.0,
+                0.5,
+                1.0 - 5.0e-6,
+                1.0 - 1.5e-6,
+                1.0 - 3.0e-7,
+                1.0 - 7.0e-8,
+                1.0,
+            ],
+            false,
+        );
+        let mut out = TsectCurves::default();
+        si.flush_curve(k, &mut out).unwrap();
+        assert_eq!(out.curves_3d.len(), 1);
+        let crate::curve::curve::CurveKind::BSpline(bs) = out.curves_3d[0].kind() else {
+            panic!("expected BSplineCurve");
+        };
+        let pole_tol = crate::geom::tol::ZONE_TOL_3D / 10.0;
+        assert!(
+            !bs.has_internal_pole(k, pole_tol).unwrap(),
+            "flushed curve must not retain sub-pole spans"
+        );
+        let (knots, _) = out.curves_3d[0].knots(k, None).unwrap();
+        assert_eq!(knots, vec![0.0, 0.5, 1.0 - 5.0e-6, 1.0 - 1.5e-6, 1.0]);
+    }
+
     #[test]
     fn unique_points() {
         let k = &Kernel::default();

@@ -20,17 +20,19 @@
 //! parameters on a surface are the evaluator's projection, and an edge's points
 //! ([`Query::edge_points`]) are sampled to a sag.
 //!
-//! Deviations: none (no upstream counterpart). No recursion: [`ray_crossings`] and [`near`] halve
-//! on explicit stacks, at most [`MAX_HALVINGS`] deep and [`MAX_PIECES`] in all.
+//! Deviations: none (no upstream counterpart). No recursion: [`ray_crossings`], [`near`] and
+//! [`bezier_axial_extent`] halve on explicit stacks, at most [`MAX_HALVINGS`] deep and
+//! [`MAX_PIECES`] in all.
 
 // A comparison that is not true takes the refusing branch, so a NaN is refused too.
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
 use crate::math::det;
 use std::cell::OnceCell;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::vec::{v3, VecExt};
-use super::{form, Curve, Curve2, CurveEval, Surface, SurfaceEval};
+use super::{form, Curve, Curve2, CurveEval, Frame, Surface, SurfaceEval};
 use crate::math::{Vec2, Vec3};
 use crate::nurbs::math::{CPoint, NOW, NOZ};
 use crate::prism::profile::{Loop2, Seg2, MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE};
@@ -54,6 +56,41 @@ const MAX_KNOTS: usize = 1 << 18;
 /// Furthest a control point may be from the origin along any axis (mm) for its spline's pieces
 /// to be read.
 const MAX_COORDINATE: f64 = 1e12;
+/// Below this, in mm, an edge's ends share a place round a cylinder's axis (an axial side).
+const AXIAL_NEAR: f64 = 1e-6;
+/// Sample intervals along a curved edge when classifying its dihedral turn.
+const SHARP_EDGE_SAMPLES: usize = 16;
+
+/// Manifold setup for an edge whose two adjacent faces' dihedral turn is read.
+struct SharpEdgePair {
+    face0: (usize, bool, bool),
+    face1: (usize, bool, bool),
+    interval: [f64; 2],
+    both_planes: bool,
+}
+
+/// How two adjacent faces meet at one parameter along their shared edge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EdgeTurnAt {
+    /// Faces turn outward (material inside the corner).
+    Outward,
+    /// Faces turn inward (material outside the corner, a valley).
+    Inward,
+    /// Faces meet within `min_angle_rad` (tangent or smooth at this sample).
+    Smooth,
+}
+
+/// The axial extent of a cylinder face's boundary along its axis, measured from its frame's
+/// origin ([`Query::cylinder_axial_extent`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AxialExtent {
+    /// Minimum and maximum projection along the cylinder's unit axis from its frame's origin
+    /// (`[lo, hi]` with `lo < hi`).
+    pub range: [f64; 2],
+    /// Whether every boundary edge's axial extent met the requested tolerance (not capped by a
+    /// subdivision budget).
+    pub within_tolerance: bool,
+}
 
 /// A homogeneous control point `[x w, y w, z w, w]`.
 type Hom = [f64; 4];
@@ -100,6 +137,8 @@ pub enum Loop {
 /// A face of a [`Record`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct Face {
+    /// Certified distance from the parameter net to the definition; absent if unknown.
+    pub deviation: Option<f64>,
     /// The surface the face's parameters are on: its NURBS form where it has one (`None` where it
     /// could not be read).
     pub parameters: Option<Surface>,
@@ -134,6 +173,11 @@ pub struct Query {
     trims: Vec<OnceCell<Option<Vec<Pieces>>>>,
     /// Each edge's Bézier pieces in space ([`Query::edge_form`]), read when first asked for.
     forms: Vec<OnceCell<Option<Pieces>>>,
+    /// Each face's box in space ([`Query::may_lie_on`]), read when first asked for.
+    boxes: Vec<OnceCell<Option<(Vec3, Vec3)>>>,
+    /// How many faces [`Query::faces_at`] has projected a point onto.
+    #[cfg(test)]
+    projected: std::cell::Cell<usize>,
 }
 
 impl Query {
@@ -152,12 +196,16 @@ impl Query {
             .collect();
         let trims = record.faces.iter().map(|_| OnceCell::new()).collect();
         let forms = record.edges.iter().map(|_| OnceCell::new()).collect();
+        let boxes = record.faces.iter().map(|_| OnceCell::new()).collect();
         Query {
             record,
             curves,
             surfaces,
             trims,
             forms,
+            boxes,
+            #[cfg(test)]
+            projected: std::cell::Cell::new(0),
         }
     }
 
@@ -241,17 +289,28 @@ impl Query {
     /// [`Query::edge_points`] and Newton's method on the curve itself.
     #[must_use]
     pub fn edge_distance(&self, e: usize, p: Vec3, sag: f64) -> Option<f64> {
+        self.edge_closest_point(e, p, sag).map(|(d, _)| d)
+    }
+
+    /// Nearest point on edge `e` to `p` and its distance, found from the nearest of its
+    /// [`Query::edge_points`] and Newton's method on the curve itself.
+    #[must_use]
+    pub fn edge_closest_point(&self, e: usize, p: Vec3, sag: f64) -> Option<(f64, Vec3)> {
         let points = self.edge_points(e, sag)?;
         let [t0, t1] = self.edge_interval(e)?;
-        let (mut t, mut best) = points
+        let (mut t, mut best, mut best_q) = points
             .iter()
-            .map(|(t, q)| (*t, q.dist(p)))
+            .map(|(t, q)| (*t, q.dist(p), *q))
             .min_by(|x, y| x.1.total_cmp(&y.1))?;
         for _ in 0..MAX_NEWTON {
             let Some((q, d)) = self.edge_at(e, t) else {
                 break;
             };
-            best = best.min(q.dist(p));
+            let dist = q.dist(p);
+            if dist < best {
+                best = dist;
+                best_q = q;
+            }
             let dd = d.dot(d);
             if !(dd > 1e-300) {
                 break;
@@ -270,7 +329,13 @@ impl Query {
             }
             t = next;
         }
-        Some(best)
+        Some((best, best_q))
+    }
+
+    /// The exact point on face `f`'s parameter surface at `uv`.
+    #[must_use]
+    pub fn face_point(&self, f: usize, uv: [f64; 2]) -> Option<Vec3> {
+        self.surfaces.get(f)?.as_ref()?.point(uv)
     }
 
     /// The parameters on face `f` of `p`, a point within `accept` mm of its surface, brought
@@ -307,6 +372,28 @@ impl Query {
         } else {
             -n
         })
+    }
+
+    /// The foot of `p` on face `f`'s parameter surface, sought from `near`: its parameters and
+    /// how far `p` lies from it. The surface's own projection (closed form on a plane or an
+    /// analytic surface; else Gauss–Newton from `near`, then from the surface's starts), taken
+    /// however far `p` lies. `None` where it does not settle. Whether the foot lies inside the
+    /// face is [`Query::face_holds_uv`]'s to say.
+    #[must_use]
+    pub fn face_foot(&self, f: usize, p: Vec3, near: [f64; 2]) -> Option<([f64; 2], f64)> {
+        let s = self.surfaces.get(f)?.as_ref()?;
+        let uv = s.project(p, Some(near), f64::INFINITY)?;
+        let q = s.point(uv)?;
+        let d = q.dist(p);
+        d.is_finite().then_some((uv, d))
+    }
+
+    /// Whether face `f` holds its parameters `uv`: inside its loops by the exact even–odd rule on
+    /// its pcurves' Bézier pieces (the private `inside`). `None` where that rule does not answer
+    /// (`uv` on a loop or within rounding of one) and where a pcurve can't be read so.
+    #[must_use]
+    pub fn face_holds_uv(&self, f: usize, uv: [f64; 2]) -> Option<bool> {
+        self.inside(f, uv)
     }
 
     /// Whether `p` lies on face `f`: within `accept` mm of its surface, and inside its loops
@@ -368,12 +455,27 @@ impl Query {
         }
     }
 
+    /// Whether `p` may lie within `accept` mm of face `f`'s parameter surface. A "no" is a proof:
+    /// [`Query::face_uv`] finds only points of that surface inside its own parameter range, the
+    /// whole of it lies in the box of its control points ([`enclosing_box`]), and `p` is further
+    /// than `accept` from that box. A surface with no such box may hold any point.
+    fn may_lie_on(&self, f: usize, p: Vec3, accept: f64) -> bool {
+        let bounds = self.boxes.get(f).and_then(|cell| {
+            *cell.get_or_init(|| enclosing_box(self.record.faces.get(f)?.parameters.as_ref()?))
+        });
+        bounds.is_none_or(|(lo, hi)| !outside_box(p, lo, hi, accept))
+    }
+
     /// The faces `p` lies on (see [`Query::face_contains`]), nearest first, each with how far
-    /// `p` is from it.
+    /// `p` is from it. `p` is projected only onto the faces whose box it is near
+    /// ([`Query::may_lie_on`]): a projection is a search of the whole surface.
     #[must_use]
     pub fn faces_at(&self, p: Vec3, accept: f64) -> Vec<(f64, usize)> {
         let mut out: Vec<(f64, usize)> = (0..self.record.faces.len())
+            .filter(|f| self.may_lie_on(*f, p, accept))
             .filter_map(|f| {
+                #[cfg(test)]
+                self.projected.set(self.projected.get() + 1);
                 let uv = self.face_uv(f, p, accept)?;
                 let q = self.surfaces.get(f)?.as_ref()?.point(uv)?;
                 (self.inside(f, uv) == Some(true) || self.on_loops(f, p, accept))
@@ -464,6 +566,30 @@ impl Query {
         accept: f64,
         reach: f64,
     ) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
+        self.ray_known_with_enclosure(o, d, accept, reach, |_| None)
+    }
+
+    /// Partial ray answer for a local wall segment. Unreadable definitions are
+    /// excluded only by their certified parameter-net enclosure.
+    #[must_use]
+    pub fn ray_known_in_segment(
+        &self,
+        o: Vec3,
+        d: Vec3,
+        accept: f64,
+        reach: f64,
+    ) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
+        self.ray_known_with_enclosure(o, d, accept, reach, |f| self.face_box(f))
+    }
+
+    fn ray_known_with_enclosure(
+        &self,
+        o: Vec3,
+        d: Vec3,
+        accept: f64,
+        reach: f64,
+        enclosure: impl Fn(usize) -> Option<(Vec3, Vec3)>,
+    ) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
         let Some(d) = d.normalized() else {
             return (Vec::new(), None);
         };
@@ -475,7 +601,10 @@ impl Query {
         let mut untested = None;
         for (f, face) in self.record.faces.iter().enumerate() {
             let Some(surface) = face.surface.as_ref() else {
-                untested = untested.or(Some(f));
+                if enclosure(f).is_none_or(|(lo, hi)| ray_reaches_box(o, d, lo, hi, accept, reach))
+                {
+                    untested = untested.or(Some(f));
+                }
                 continue;
             };
             let Some(met) = ray_surface(surface, o, d) else {
@@ -505,6 +634,858 @@ impl Query {
         }
         out.sort_by(|x, y| x.0.total_cmp(&y.0));
         (out, untested)
+    }
+
+    /// The nearest point on the body's faces strictly inside the ball about `center` of radius
+    /// `radius`, answering for every analytic face (planes, cylinders, cones, spheres, ball
+    /// patches) and ruling out non-analytic faces whose enclosing box lies outside the ball.
+    ///
+    /// Returns `(best, untested)`:
+    /// - `best`: `Some((distance, face, point))` for the nearest point found with
+    ///   `distance < radius` across all tested faces;
+    /// - `untested`: face indices whose surfaces are not tested in closed form (splines, tori,
+    ///   revolutions, blends, or faces whose trim membership could not be decided) and whose
+    ///   enclosing box does not prove them outside the ball.
+    #[must_use]
+    pub fn closest_in_ball_known(
+        &self,
+        center: Vec3,
+        radius: f64,
+        accept: f64,
+    ) -> (Option<(f64, usize, Vec3)>, Vec<usize>) {
+        if !(radius.is_finite() && radius > 0.0 && accept.is_finite() && accept >= 0.0) {
+            return (None, Vec::new());
+        }
+        let mut best: Option<(f64, usize, Vec3)> = None;
+        let mut limit = radius;
+        let mut untested = Vec::new();
+        let mut deferred = Vec::new();
+        let sag = (radius * 1e-2).max(accept).max(1e-6);
+        // Pass 1: test all analytic faces first so `limit` tightens as much as possible before
+        // checking enclosing boxes of non-analytic faces.
+        for (f, face) in self.record.faces.iter().enumerate() {
+            let Some(surface) = face.surface.as_ref() else {
+                untested.push(f);
+                continue;
+            };
+            let Some((surf_dist, foot)) = closest_on_surface(surface, center) else {
+                deferred.push((f, surface));
+                continue;
+            };
+            if !(surf_dist < limit) {
+                continue;
+            }
+            let Some(foot_pt) = foot else {
+                // Degenerate axis/center case on cylinder, cone, or sphere: let the general solver decide.
+                untested.push(f);
+                continue;
+            };
+            match self.face_holds(f, foot_pt, accept) {
+                Some(true) => {
+                    limit = surf_dist;
+                    best = Some((surf_dist, f, foot_pt));
+                }
+                Some(false) => {
+                    // Closest point on the trimmed face must lie on one of its boundary loops.
+                    let mut face_untested = false;
+                    for l in &face.loops {
+                        match l {
+                            Loop::Vertex(Some(vp)) => {
+                                let q = v3(*vp);
+                                let d = q.dist(center);
+                                if d < limit {
+                                    limit = d;
+                                    best = Some((d, f, q));
+                                }
+                            }
+                            Loop::Vertex(None) => {}
+                            Loop::Edges(uses) => {
+                                for oe in uses {
+                                    if let Some((d, q)) =
+                                        self.exact_analytic_edge_closest(oe.edge, center)
+                                    {
+                                        if d < limit {
+                                            limit = d;
+                                            best = Some((d, f, q));
+                                        }
+                                        continue;
+                                    }
+                                    // Non-analytic boundary edge: if its Bézier convex-hull
+                                    // enclosure proves it stays outside `limit`, it cannot beat
+                                    // `limit`.
+                                    let proven_outside = self
+                                        .forms
+                                        .get(oe.edge)
+                                        .and_then(|cell| {
+                                            cell.get_or_init(|| self.edge_form(oe.edge)).as_ref()
+                                        })
+                                        .is_some_and(|pieces| {
+                                            !pieces.iter().any(|c| near(c, center, limit))
+                                        });
+                                    if proven_outside {
+                                        continue;
+                                    }
+                                    // Otherwise keep the sampled Newton solve only as a real
+                                    // boundary witness to tighten `limit`, and leave `f` in
+                                    // `untested` because a local walk cannot enclose the global
+                                    // trim minimum on a curved spline or traced edge.
+                                    if let Some((d, q)) =
+                                        self.edge_closest_point(oe.edge, center, sag)
+                                    {
+                                        if d < limit {
+                                            limit = d;
+                                            best = Some((d, f, q));
+                                        }
+                                    }
+                                    face_untested = true;
+                                }
+                            }
+                        }
+                    }
+                    if face_untested {
+                        untested.push(f);
+                    }
+                }
+                None => untested.push(f),
+            }
+        }
+        // Pass 2: cull non-analytic faces against the tightened `limit` ball.
+        for (f, surface) in deferred {
+            match enclosing_box(surface) {
+                Some((lo, hi)) if box_clears_ball(center, limit, lo, hi, accept) => {}
+                _ => untested.push(f),
+            }
+        }
+        (best, untested)
+    }
+
+    /// Exact global closest point on an analytic edge (`Line`, `Polyline`, `Circle`) over its
+    /// interval `[t0, t1]`. Returns `None` for non-analytic edges (`Ellipse`, `Spline`,
+    /// `RationalSpline`, `SurfaceIntersection`).
+    fn exact_analytic_edge_closest(&self, e: usize, p: Vec3) -> Option<(f64, Vec3)> {
+        let edge = self.record.edges.get(e)?;
+        let [t0, t1] = edge.interval;
+        if !(t0.is_finite() && t1.is_finite() && t1 >= t0) {
+            return None;
+        }
+        match edge.curve.as_ref()? {
+            Curve::Line { start, end } => {
+                let a0 = v3(*start);
+                let dir = v3(*end) - a0;
+                let a = a0 + dir * t0;
+                let b = a0 + dir * t1;
+                let ab = b - a;
+                let l2 = ab.len2();
+                let u = if l2 > 0.0 {
+                    ((p - a).dot(ab) / l2).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let q = a + ab * u;
+                Some((p.dist(q), q))
+            }
+            Curve::Polyline { points } => {
+                let mut best: Option<(f64, Vec3)> = None;
+                for (i, pair) in points.windows(2).enumerate() {
+                    let (Some(&p0), Some(&p1)) = (pair.first(), pair.get(1)) else {
+                        continue;
+                    };
+                    let (lo, hi) = ((t0 - i as f64).max(0.0), (t1 - i as f64).min(1.0));
+                    if !(lo <= hi) {
+                        continue;
+                    }
+                    let a0 = v3(p0);
+                    let dir = v3(p1) - a0;
+                    let a = a0 + dir * lo;
+                    let b = a0 + dir * hi;
+                    let ab = b - a;
+                    let l2 = ab.len2();
+                    let u = if l2 > 0.0 {
+                        ((p - a).dot(ab) / l2).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let q = a + ab * u;
+                    let d = p.dist(q);
+                    if best.is_none_or(|(bd, _)| d < bd) {
+                        best = Some((d, q));
+                    }
+                }
+                best
+            }
+            Curve::Circle { frame, radius } => {
+                if !(radius.is_finite() && *radius > 0.0) {
+                    return None;
+                }
+                let origin = v3(frame.origin);
+                let x = v3(frame.x_axis);
+                let y = v3(frame.y_axis);
+                let eval = |t: f64| origin + (x * det::cos(t) + y * det::sin(t)) * *radius;
+                let q0 = eval(t0);
+                let mut best = (p.dist(q0), q0);
+                let q1 = eval(t1);
+                let d1 = p.dist(q1);
+                if d1 < best.0 {
+                    best = (d1, q1);
+                }
+                let rel = p - origin;
+                let cx = rel.dot(x);
+                let cy = rel.dot(y);
+                if cx * cx + cy * cy > 1e-24 {
+                    let mut theta = det::atan2(cy, cx);
+                    let tau = std::f64::consts::TAU;
+                    let k = ((t0 - theta) / tau).ceil();
+                    theta += k * tau;
+                    if theta >= t0 && theta <= t1 {
+                        let qt = eval(theta);
+                        let dt = p.dist(qt);
+                        if dt < best.0 {
+                            best = (dt, qt);
+                        }
+                    }
+                }
+                Some(best)
+            }
+            _ => None,
+        }
+    }
+
+    /// Manifold setup for an edge whose two adjacent faces' dihedral turn is read: each face
+    /// `(face_index, face_forward, use_forward)`, the edge's finite increasing interval, and
+    /// whether both faces are planes.
+    fn sharp_edge_pair(&self, e: usize) -> Option<SharpEdgePair> {
+        let edge = self.record.edges.get(e)?;
+        // Collect up to two distinct adjacent faces.
+        let mut f0: Option<usize> = None;
+        let mut f1: Option<usize> = None;
+        for &f in &edge.faces {
+            if f0 == Some(f) || f1 == Some(f) {
+                continue;
+            }
+            if f0.is_none() {
+                f0 = Some(f);
+            } else if f1.is_none() {
+                f1 = Some(f);
+            } else {
+                return None;
+            }
+        }
+        let (f0, f1) = (f0?, f1?);
+        let u0_fwd = self.unique_edge_use_forward(f0, e)?;
+        let u1_fwd = self.unique_edge_use_forward(f1, e)?;
+        let f0_fwd = self.record.faces.get(f0)?.forward?;
+        let f1_fwd = self.record.faces.get(f1)?.forward?;
+        let [t0, t1] = edge.interval;
+        if !(t0.is_finite() && t1.is_finite() && t1 > t0) {
+            return None;
+        }
+        let both_planes = matches!(
+            (
+                self.record.faces.get(f0).and_then(|f| f.surface.as_ref()),
+                self.record.faces.get(f1).and_then(|f| f.surface.as_ref()),
+            ),
+            (Some(Surface::Plane { .. }), Some(Surface::Plane { .. }))
+        );
+        Some(SharpEdgePair {
+            face0: (f0, f0_fwd, u0_fwd),
+            face1: (f1, f1_fwd, u1_fwd),
+            interval: [t0, t1],
+            both_planes,
+        })
+    }
+
+    /// How edge `e` at parameter `t` meets its two adjacent faces (`face0`, `face1`, each
+    /// `(face_index, face_forward, use_forward)`) relative to the angle whose cosine is `cos_max`.
+    /// `None` when evaluation fails or the two faces disagree on the sign (or yield zero/NaN).
+    fn edge_turn_at(
+        &self,
+        e: usize,
+        face0: (usize, bool, bool),
+        face1: (usize, bool, bool),
+        t: f64,
+        cos_max: f64,
+        accept: f64,
+    ) -> Option<EdgeTurnAt> {
+        let (f0, f0_fwd, u0_fwd) = face0;
+        let (f1, f1_fwd, u1_fwd) = face1;
+        let (pt, deriv) = self.edge_at(e, t)?;
+        let tang = deriv.normalized()?;
+        let n0 = self
+            .face_uv(f0, pt, accept)
+            .and_then(|uv| self.face_normal(f0, uv))?;
+        let n1 = self
+            .face_uv(f1, pt, accept)
+            .and_then(|uv| self.face_normal(f1, uv))?;
+        if n0.dot(n1) >= cos_max {
+            return Some(EdgeTurnAt::Smooth);
+        }
+        // In-face direction from edge `e` into each face: `natural_normal x loop_tangent`.
+        let nat0 = if f0_fwd { n0 } else { -n0 };
+        let nat1 = if f1_fwd { n1 } else { -n1 };
+        let u0 = if u0_fwd { tang } else { -tang };
+        let u1 = if u1_fwd { tang } else { -tang };
+        let d0 = nat0.cross(u0).dot(n1);
+        let d1 = nat1.cross(u1).dot(n0);
+        if d0 < 0.0 && d1 < 0.0 {
+            Some(EdgeTurnAt::Outward)
+        } else if d0 > 0.0 && d1 > 0.0 {
+            Some(EdgeTurnAt::Inward)
+        } else {
+            None
+        }
+    }
+
+    /// Whether edge `e` at parameter `t` meets its two adjacent faces (`face0`, `face1`, each
+    /// `(face_index, face_forward, use_forward)`) convexly by more than the angle whose cosine is
+    /// `cos_max`.
+    fn edge_sharp_convex_at(
+        &self,
+        e: usize,
+        face0: (usize, bool, bool),
+        face1: (usize, bool, bool),
+        t: f64,
+        cos_max: f64,
+        accept: f64,
+    ) -> Option<bool> {
+        match self.edge_turn_at(e, face0, face1, t, cos_max, accept)? {
+            EdgeTurnAt::Outward => Some(true),
+            EdgeTurnAt::Inward | EdgeTurnAt::Smooth => Some(false),
+        }
+    }
+
+    /// Sample fraction along `[t0, t1]` for station `k` of `0..=SHARP_EDGE_SAMPLES`, inset from
+    /// both endpoints so endpoint projections stay away from vertices.
+    fn sharp_edge_sample_frac(k: usize) -> f64 {
+        match k {
+            0 => 1e-3,
+            SHARP_EDGE_SAMPLES => 1.0 - 1e-3,
+            _ => k as f64 / SHARP_EDGE_SAMPLES as f64,
+        }
+    }
+
+    /// Which side of manifold edge `e` turns outward (`Some(true)`, convex) or inward
+    /// (`Some(false)`, concave) where its two adjacent faces turn by more than `min_angle_rad`
+    /// radians. `None` when the edge cannot be classified: invalid angle, missing or non-manifold
+    /// face adjacency, missing or ambiguous face/use orientation, non-finite interval, evaluation
+    /// failure, disagreeing face signs, only smooth samples, or mixed outward and inward samples.
+    #[must_use]
+    pub fn sharp_edge_side(&self, e: usize, min_angle_rad: f64, accept: f64) -> Option<bool> {
+        if !(min_angle_rad.is_finite()
+            && min_angle_rad > 0.0
+            && min_angle_rad < std::f64::consts::PI)
+        {
+            return None;
+        }
+        let pair = self.sharp_edge_pair(e)?;
+        let cos_max = det::cos(min_angle_rad);
+        let [t0, t1] = pair.interval;
+        if pair.both_planes {
+            let mid = 0.5 * (t0 + t1);
+            return match self.edge_turn_at(e, pair.face0, pair.face1, mid, cos_max, accept)? {
+                EdgeTurnAt::Outward => Some(true),
+                EdgeTurnAt::Inward => Some(false),
+                EdgeTurnAt::Smooth => None,
+            };
+        }
+        let dt = t1 - t0;
+        let mut saw_outward = false;
+        let mut saw_inward = false;
+        for k in 0..=SHARP_EDGE_SAMPLES {
+            let t = t0 + dt * Self::sharp_edge_sample_frac(k);
+            match self.edge_turn_at(e, pair.face0, pair.face1, t, cos_max, accept) {
+                Some(EdgeTurnAt::Outward) => saw_outward = true,
+                Some(EdgeTurnAt::Inward) => saw_inward = true,
+                Some(EdgeTurnAt::Smooth) | None => {}
+            }
+        }
+        match (saw_outward, saw_inward) {
+            (true, false) => Some(true),
+            (false, true) => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Parameter spans `[t_lo, t_hi]` along manifold edges of the body whose two adjacent faces
+    /// meet convexly (outward corner) by more than `min_angle_rad` radians. Smooth edges, seams,
+    /// and concave edges are excluded. Constant-dihedral edges (e.g. plane–plane) return their
+    /// full interval; varying curved edges return only their sharp convex parameter spans.
+    #[must_use]
+    pub fn sharp_convex_edges(&self, min_angle_rad: f64, accept: f64) -> Vec<(usize, [f64; 2])> {
+        if !(min_angle_rad.is_finite()
+            && min_angle_rad > 0.0
+            && min_angle_rad < std::f64::consts::PI)
+        {
+            return Vec::new();
+        }
+        let cos_max = det::cos(min_angle_rad);
+        let mut out = Vec::new();
+        for e in 0..self.record.edges.len() {
+            let Some(pair) = self.sharp_edge_pair(e) else {
+                continue;
+            };
+            let (face0, face1, [t0, t1]) = (pair.face0, pair.face1, pair.interval);
+            if pair.both_planes {
+                let mid = 0.5 * (t0 + t1);
+                if self.edge_sharp_convex_at(e, face0, face1, mid, cos_max, accept) == Some(true) {
+                    out.push((e, [t0, t1]));
+                }
+                continue;
+            }
+            // Curved face pair: sample across `[t0, t1]` (including near both endpoints) so
+            // varying-dihedral edges emit only their sharp convex spans rather than whole edges.
+            let dt = t1 - t0;
+            let mut flags = [false; SHARP_EDGE_SAMPLES + 1];
+            let mut evaluated = 0usize;
+            for (k, slot) in flags.iter_mut().enumerate() {
+                let t = t0 + dt * Self::sharp_edge_sample_frac(k);
+                if let Some(sharp) = self.edge_sharp_convex_at(e, face0, face1, t, cos_max, accept)
+                {
+                    evaluated += 1;
+                    *slot = sharp;
+                }
+            }
+            if evaluated == 0 {
+                continue;
+            }
+            if flags.iter().all(|&b| b) {
+                out.push((e, [t0, t1]));
+                continue;
+            }
+            let mut k = 0usize;
+            while k <= SHARP_EDGE_SAMPLES {
+                if !flags.get(k).copied().unwrap_or(false) {
+                    k += 1;
+                    continue;
+                }
+                let start_k = k;
+                while k < SHARP_EDGE_SAMPLES && flags.get(k + 1).copied().unwrap_or(false) {
+                    k += 1;
+                }
+                let end_k = k;
+                let lo = if start_k == 0 {
+                    t0
+                } else {
+                    t0 + dt * ((start_k as f64 - 0.5) / SHARP_EDGE_SAMPLES as f64)
+                };
+                let hi = if end_k == SHARP_EDGE_SAMPLES {
+                    t1
+                } else {
+                    t0 + dt * ((end_k as f64 + 0.5) / SHARP_EDGE_SAMPLES as f64)
+                };
+                if hi > lo {
+                    out.push((e, [lo, hi]));
+                }
+                k += 1;
+            }
+        }
+        out
+    }
+
+    /// Whether `p` lies within `margin` mm of any edge span `(e, [s0, s1])` in `edges`, decided
+    /// on their exact curves.
+    #[must_use]
+    pub fn point_near_edges(&self, edges: &[(usize, [f64; 2])], p: Vec3, margin: f64) -> bool {
+        if !(margin.is_finite() && margin > 0.0) {
+            return false;
+        }
+        edges
+            .iter()
+            .any(|&(e, span)| self.near_edge_span(e, span, p, margin))
+    }
+
+    /// Whether `p` lies within `accept` mm of edge `e`'s curve restricted to `span`.
+    fn near_edge_span(&self, e: usize, span: [f64; 2], p: Vec3, accept: f64) -> bool {
+        const STEPS: usize = 32;
+        let Some(edge) = self.record.edges.get(e) else {
+            return false;
+        };
+        let [t0, t1] = edge.interval;
+        if span[0] <= t0 && span[1] >= t1 {
+            return self.near_edge(e, p, accept);
+        }
+        if let Some(pieces) = self.edge_form_on(e, span) {
+            return pieces.iter().any(|c| near(c, p, accept));
+        }
+        // Traced intersection curve without a NURBS form: sample along `span`.
+        let [s0, s1] = span;
+        if !(s0.is_finite() && s1.is_finite() && s1 >= s0) {
+            return false;
+        }
+        for k in 0..=STEPS {
+            let t = s0 + (s1 - s0) * (k as f64 / STEPS as f64);
+            if self
+                .curves
+                .get(e)
+                .and_then(|c| c.as_ref())
+                .and_then(|c| c.point(t))
+                .is_some_and(|q| q.dist(p) <= accept)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Orientation of edge `e` in face `f`'s loops, if `e` appears exactly once on `f`.
+    fn unique_edge_use_forward(&self, f: usize, e: usize) -> Option<bool> {
+        let face = self.record.faces.get(f)?;
+        let mut found: Option<bool> = None;
+        for l in &face.loops {
+            let Loop::Edges(uses) = l else { continue };
+            for u in uses {
+                if u.edge == e {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(u.forward);
+                }
+            }
+        }
+        found
+    }
+
+    /// Cylinder frame, radius, exact boundary extent, and inward-facing side of face `f`.
+    /// The extent is certified to `tolerance`; unreadable boundaries give no answer.
+    #[must_use]
+    pub fn cylinder_face(
+        &self,
+        f: usize,
+        tolerance: f64,
+    ) -> Option<(Vec3, Vec3, f64, [f64; 2], bool)> {
+        let face = self.record.faces.get(f)?;
+        let Surface::Cylinder { frame, radius } = face.surface.as_ref()? else {
+            return None;
+        };
+        let origin = v3(frame.origin);
+        let axis = v3(frame.x_axis).cross(v3(frame.y_axis)).normalized()?;
+        let extent = self.cylinder_axial_extent(f, tolerance)?;
+        if !extent.within_tolerance {
+            return None;
+        }
+        let [[u0, u1], [v0, v1]] = face.domain;
+        let uv = [0.5 * (u0 + u1), 0.5 * (v0 + v1)];
+        let point = self.surfaces.get(f)?.as_ref()?.point(uv)?;
+        let offset = point - origin;
+        let radial = offset - axis * offset.dot(axis);
+        let internal = self.face_normal(f, uv)?.dot(radial) < 0.0;
+        Some((origin, axis, *radius, extent.range, internal))
+    }
+
+    /// Whether cylinder face `f`'s parameterisation puts the angle round its axis in `v` and its
+    /// axial coordinate in `u` (as an extruded ring's bore does), rather than the standard angle
+    /// in `u` and height in `v`. Checked from the NURBS form's derivatives at the domain midpoint
+    /// when the face carries a spline form, and otherwise from the parameter spans of its axial
+    /// edges' pcurves (seam and axial sides). `None` when `f` is out of range, not a cylinder,
+    /// has a degenerate frame, or has unreadable axial pcurves.
+    #[must_use]
+    pub fn cylinder_angle_in_v(&self, f: usize) -> Option<bool> {
+        let face = self.record.faces.get(f)?;
+        let Some(Surface::Cylinder { frame, .. }) = face.surface.as_ref() else {
+            return None;
+        };
+        let axis = v3(frame.x_axis).cross(v3(frame.y_axis)).normalized()?;
+        if matches!(
+            face.parameters,
+            Some(Surface::Spline { .. } | Surface::RationalSpline { .. })
+        ) {
+            if let Some(eval) = self.surfaces.get(f).and_then(|s| s.as_ref()) {
+                let [[u0, u1], [v0, v1]] = face.domain;
+                if let Some((_, su, sv)) = eval.derivs(0.5 * (u0 + u1), 0.5 * (v0 + v1)) {
+                    let su_along = su.dot(axis).abs();
+                    let su_perp = (su - axis * su.dot(axis)).len();
+                    let sv_along = sv.dot(axis).abs();
+                    let sv_perp = (sv - axis * sv.dot(axis)).len();
+                    if su_along.is_finite()
+                        && su_perp.is_finite()
+                        && sv_along.is_finite()
+                        && sv_perp.is_finite()
+                    {
+                        if su_along > su_perp && sv_perp > sv_along {
+                            return Some(true);
+                        }
+                        if sv_along > sv_perp && su_perp > su_along {
+                            return Some(false);
+                        }
+                    }
+                }
+            }
+        }
+        let mut uses: BTreeMap<usize, usize> = BTreeMap::new();
+        for l in &face.loops {
+            let Loop::Edges(edges) = l else { continue };
+            for oe in edges {
+                *uses.entry(oe.edge).or_insert(0) += 1;
+            }
+        }
+        let mut axial = BTreeSet::new();
+        for (&e, &count) in &uses {
+            if count >= 2 {
+                axial.insert(e);
+                continue;
+            }
+            let Some(curve) = self.curves.get(e).and_then(|c| c.as_ref()) else {
+                continue;
+            };
+            let Some([t0, t1]) = self.edge_interval(e) else {
+                continue;
+            };
+            let (Some(a), Some(b)) = (curve.point(t0), curve.point(t1)) else {
+                continue;
+            };
+            if !(a.is_finite() && b.is_finite()) {
+                continue;
+            }
+            let d = b - a;
+            let along = d.dot(axis);
+            let perp = d - axis * along;
+            if perp.len() <= AXIAL_NEAR && along.abs() > AXIAL_NEAR {
+                axial.insert(e);
+            }
+        }
+        let mut reach = [0.0_f64; 2];
+        let mut seen = false;
+        for l in &face.loops {
+            let Loop::Edges(edges) = l else { continue };
+            for oe in edges {
+                if !axial.contains(&oe.edge) {
+                    continue;
+                }
+                let span = pcurve_span(&oe.pcurve)?;
+                reach[0] = reach[0].max(span[0]);
+                reach[1] = reach[1].max(span[1]);
+                seen = true;
+            }
+        }
+        Some(seen && reach[0] > reach[1])
+    }
+
+    /// The axial extent of cylinder face `f`'s boundary edges along its axis from its frame's
+    /// origin, computed to within `tolerance` mm.
+    ///
+    /// Lines, polylines, circles and ellipses are evaluated in closed form. Splines and rational
+    /// splines are enclosed by their Bézier pieces' convex hulls and halved (de Casteljau) until
+    /// every unpruned piece lies within `tolerance` of the achieved `[lo, hi]`, or until the
+    /// halving budget ([`MAX_HALVINGS`], [`MAX_PIECES`]) is reached, in which case
+    /// [`AxialExtent::within_tolerance`] is `false`. Traced intersection edges are sampled with
+    /// tangent checks and also report `within_tolerance = false` if their subdivision budget is
+    /// reached. `None` when `f` is out of range, not a cylinder, `tolerance` is not finite and
+    /// positive, any boundary edge cannot be evaluated, or the boundary has no axial height.
+    #[must_use]
+    pub fn cylinder_axial_extent(&self, f: usize, tolerance: f64) -> Option<AxialExtent> {
+        if !(tolerance.is_finite() && tolerance > 0.0) {
+            return None;
+        }
+        let face = self.record.faces.get(f)?;
+        let Some(Surface::Cylinder { frame, .. }) = face.surface.as_ref() else {
+            return None;
+        };
+        let origin = v3(frame.origin);
+        let axis = v3(frame.x_axis).cross(v3(frame.y_axis)).normalized()?;
+        if !origin.is_finite() {
+            return None;
+        }
+        let mut edges = BTreeSet::new();
+        for l in &face.loops {
+            let Loop::Edges(uses) = l else { continue };
+            for oe in uses {
+                edges.insert(oe.edge);
+            }
+        }
+        if edges.is_empty() {
+            return None;
+        }
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        let mut within_tolerance = true;
+        let mut spline_edges: Vec<Pieces> = Vec::new();
+        let mut intersection_edges: Vec<usize> = Vec::new();
+
+        // First pass: exact analytic edges and spline endpoints seed `[lo, hi]` so Bézier pieces
+        // whose hulls already sit inside `[lo - tolerance, hi + tolerance]` prune immediately.
+        for &e in &edges {
+            let edge = self.record.edges.get(e)?;
+            let [t0, t1] = edge.interval;
+            if !(t0.is_finite() && t1.is_finite()) {
+                return None;
+            }
+            match edge.curve.as_ref()? {
+                Curve::Line { start, end } => {
+                    let (a, d) = (v3(*start), v3(*end) - v3(*start));
+                    for t in [t0, t1] {
+                        let h = axial_height(a + d * t, origin, axis)?;
+                        lo = lo.min(h);
+                        hi = hi.max(h);
+                    }
+                }
+                Curve::Polyline { points } => {
+                    let [a, b] = polyline_axial_extent(points, [t0, t1], origin, axis)?;
+                    lo = lo.min(a);
+                    hi = hi.max(b);
+                }
+                Curve::Circle { frame, radius } => {
+                    let [a, b] =
+                        conic_axial_extent(frame, [*radius, *radius], [t0, t1], origin, axis)?;
+                    lo = lo.min(a);
+                    hi = hi.max(b);
+                }
+                Curve::Ellipse { frame, radii } => {
+                    let [a, b] = conic_axial_extent(frame, *radii, [t0, t1], origin, axis)?;
+                    lo = lo.min(a);
+                    hi = hi.max(b);
+                }
+                c @ (Curve::Spline { .. } | Curve::RationalSpline { .. }) => {
+                    if t0 == t1 {
+                        let p = self.curves.get(e)?.as_ref()?.point(t0)?;
+                        let h = axial_height(p, origin, axis)?;
+                        lo = lo.min(h);
+                        hi = hi.max(h);
+                        continue;
+                    }
+                    let pieces = if t0 < t1 {
+                        self.forms
+                            .get(e)?
+                            .get_or_init(|| self.edge_form(e))
+                            .as_ref()?
+                            .clone()
+                    } else {
+                        spline_pieces(c, [t1, t0])?
+                    };
+                    if pieces.is_empty() {
+                        return None;
+                    }
+                    for piece in &pieces {
+                        for h in [piece.first()?, piece.last()?] {
+                            if !(h[3] > 0.0) {
+                                return None;
+                            }
+                            let z = axial_height(point_of(*h)?, origin, axis)?;
+                            lo = lo.min(z);
+                            hi = hi.max(z);
+                        }
+                    }
+                    spline_edges.push(pieces);
+                }
+                Curve::SurfaceIntersection { .. } => {
+                    intersection_edges.push(e);
+                }
+            }
+        }
+
+        for pieces in spline_edges {
+            let met = bezier_axial_extent(pieces, origin, axis, tolerance, &mut lo, &mut hi)?;
+            within_tolerance &= met;
+        }
+        for e in intersection_edges {
+            let met =
+                self.sample_edge_axial_extent(e, origin, axis, tolerance, &mut lo, &mut hi)?;
+            within_tolerance &= met;
+        }
+
+        (lo.is_finite() && hi.is_finite() && lo < hi).then_some(AxialExtent {
+            range: [lo, hi],
+            within_tolerance,
+        })
+    }
+
+    /// Sample a traced intersection edge `e` to within `tolerance` mm of its chords, updating
+    /// `[lo, hi]` with every sample's height along `(origin, axis)`. Returns `Some(true)` when
+    /// every piece satisfied `tolerance` and tangent-turn bounds without hitting the subdivision
+    /// budget, `Some(false)` when the budget capped subdivision, and `None` when the curve fails
+    /// to evaluate.
+    fn sample_edge_axial_extent(
+        &self,
+        e: usize,
+        origin: Vec3,
+        axis: Vec3,
+        tolerance: f64,
+        lo: &mut f64,
+        hi: &mut f64,
+    ) -> Option<bool> {
+        let curve = self.curves.get(e)?.as_ref()?;
+        let [t0, t1] = self.edge_interval(e)?;
+        let (p0, p1) = (curve.point(t0)?, curve.point(t1)?);
+        let (h0, h1) = (
+            axial_height(p0, origin, axis)?,
+            axial_height(p1, origin, axis)?,
+        );
+        *lo = lo.min(h0).min(h1);
+        *hi = hi.max(h0).max(h1);
+        let turn = det::cos(std::f64::consts::TAU / 20.0);
+        let mut accepted = 1usize;
+        let mut todo = vec![(t0, p0, t1, p1, 0u32)];
+        let mut within_tolerance = true;
+        while let Some((a, pa, b, pb, depth)) = todo.pop() {
+            let m = 0.5 * (a + b);
+            let pm = curve.point(m)?;
+            let hm = axial_height(pm, origin, axis)?;
+            *lo = lo.min(hm);
+            *hi = hi.max(hm);
+            let chord = pb - pa;
+            let off = if chord.len() > 0.0 {
+                (pm - pa).cross(chord).len() / chord.len()
+            } else {
+                pm.dist(pa)
+            };
+            let bent = match (curve.parameter_derivs(a), curve.parameter_derivs(b)) {
+                (Some((_, da)), Some((_, db))) => da
+                    .normalized()
+                    .zip(db.normalized())
+                    .is_none_or(|(x, y)| x.dot(y) < turn),
+                _ => false,
+            };
+            let needs_split = off > tolerance || bent || (depth == 0 && pa.dist(pb) <= tolerance);
+            if needs_split {
+                if depth < MAX_DEPTH && accepted + todo.len() < MAX_EDGE_POINTS {
+                    todo.push((m, pm, b, pb, depth + 1));
+                    todo.push((a, pa, m, pm, depth + 1));
+                } else {
+                    within_tolerance = false;
+                    accepted += 1;
+                }
+            } else {
+                accepted += 1;
+            }
+        }
+        Some(within_tolerance)
+    }
+
+    /// A parameter net's convex hull, widened by its certified deviation, encloses
+    /// the definition only when the face's domain
+    /// is contained in the net's domain. This remains useful when its exact surface
+    /// kind is unavailable: failure to intersect that kind is local to this box.
+    fn face_box(&self, f: usize) -> Option<(Vec3, Vec3)> {
+        let face = self.record.faces.get(f)?;
+        let deviation = face.deviation?;
+        if !(deviation.is_finite() && deviation >= 0.0) {
+            return None;
+        }
+        let net = self.surfaces.get(f)?.as_ref()?;
+        let within = net
+            .domain()
+            .range
+            .iter()
+            .zip(&face.domain)
+            .all(|(r, [lo, hi])| match r {
+                None => true,
+                Some((a, b)) => *lo >= *a && *hi <= *b,
+            });
+        if !within {
+            return None;
+        }
+        let (lo, hi) = enclosing_box(face.parameters.as_ref()?)?;
+        // Flat nets do not certify a spatial enclosure: retain uncertainty.
+        if lo.x >= hi.x || lo.y >= hi.y || lo.z >= hi.z {
+            return None;
+        }
+        let padding = Vec3::new(deviation, deviation, deviation);
+        let (lo, hi) = (lo - padding, hi + padding);
+        (lo.x.is_finite()
+            && lo.y.is_finite()
+            && lo.z.is_finite()
+            && hi.x.is_finite()
+            && hi.y.is_finite()
+            && hi.z.is_finite())
+        .then_some((lo, hi))
     }
 
     /// Whether `uv` lies inside face `f`, decided on its pcurves themselves by the even–odd rule
@@ -605,13 +1586,20 @@ impl Query {
         Some(out)
     }
 
-    /// Edge `e`'s Bézier pieces in space over its interval, on its NURBS form: a line's own
-    /// segment, a polyline's segments, a circle's or an ellipse's rational arcs
-    /// ([`form::curve`]), a spline's own pieces. `None` for a traced intersection, which has no
-    /// such form.
+    /// Edge `e`'s Bézier pieces in space over its interval, on its NURBS form.
     fn edge_form(&self, e: usize) -> Option<Pieces> {
         let edge = self.record.edges.get(e)?;
-        let [t0, t1] = edge.interval;
+        self.edge_form_on(e, edge.interval)
+    }
+
+    /// Edge `e`'s Bézier pieces in space over `[t0, t1]`, on its NURBS form: a line's own segment,
+    /// a polyline's segments, a circle's or an ellipse's rational arcs ([`form::curve`]), a
+    /// spline's own pieces. `None` for a traced intersection, which has no such form.
+    fn edge_form_on(&self, e: usize, [t0, t1]: [f64; 2]) -> Option<Pieces> {
+        let edge = self.record.edges.get(e)?;
+        if !(t0.is_finite() && t1.is_finite() && t1 > t0) {
+            return None;
+        }
         let line = |a: Vec3, b: Vec3| vec![[a.x, a.y, a.z, 1.0], [b.x, b.y, b.z, 1.0]];
         match edge.curve.as_ref()? {
             Curve::Line { start, end } => {
@@ -761,13 +1749,24 @@ pub fn bezier_spans(knots: &[f64], ctrl: &[[f64; 4]], [a, b]: [f64; 2]) -> Optio
         .then_some(out)
 }
 
-/// A Bézier piece split at its middle (de Casteljau): its two halves.
-pub(crate) fn halves(c: &[Hom]) -> (Vec<Hom>, Vec<Hom>) {
+/// A Bézier piece split at its middle (de Casteljau): its two halves. Each of the degree's levels
+/// halves two coordinates and adds them. The sum rounds once; a half is exact but where it
+/// underflows ([`HALVING_UNDERFLOW`]). Halving before adding keeps the mean of finite
+/// coordinates finite.
+pub fn halves<const N: usize>(c: &[[f64; N]]) -> (Vec<[f64; N]>, Vec<[f64; N]>) {
     split_at(c, 0.5)
 }
 
-/// Split homogeneous Bernstein controls at a parameter on the unit interval.
-pub(crate) fn split_at(c: &[Hom], fraction: f64) -> (Vec<Hom>, Vec<Hom>) {
+/// What one level of [`halves`] can put a coordinate off by where halving underflows, beside
+/// its sum's rounding: each of the two halves loses at most half the smallest positive number,
+/// and a sum that small is exact. A bound on a halved piece adds this once a level.
+pub const HALVING_UNDERFLOW: f64 = f64::from_bits(1);
+
+/// Split Bernstein controls of `N` coordinates at a parameter on the unit interval.
+pub(crate) fn split_at<const N: usize>(
+    c: &[[f64; N]],
+    fraction: f64,
+) -> (Vec<[f64; N]>, Vec<[f64; N]>) {
     let mut q = c.to_vec();
     let (mut left, mut right) = (Vec::new(), Vec::new());
     while let (Some(&first), Some(&last)) = (q.first(), q.last()) {
@@ -777,12 +1776,11 @@ pub(crate) fn split_at(c: &[Hom], fraction: f64) -> (Vec<Hom>, Vec<Hom>) {
             .iter()
             .zip(q.iter().skip(1))
             .map(|(a, b)| {
-                [
-                    a[0] * (1.0 - fraction) + b[0] * fraction,
-                    a[1] * (1.0 - fraction) + b[1] * fraction,
-                    a[2] * (1.0 - fraction) + b[2] * fraction,
-                    a[3] * (1.0 - fraction) + b[3] * fraction,
-                ]
+                let mut between = *a;
+                for (m, b) in between.iter_mut().zip(b) {
+                    *m = *m * (1.0 - fraction) + b * fraction;
+                }
+                between
             })
             .collect();
     }
@@ -795,6 +1793,243 @@ pub(crate) fn split_at(c: &[Hom], fraction: f64) -> (Vec<Hom>, Vec<Hom>) {
 fn point_of(h: Hom) -> Option<Vec3> {
     let p = Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]);
     (h[3].abs() > f64::MIN_POSITIVE && p.is_finite()).then_some(p)
+}
+
+/// Height of `p` along unit `axis` from `origin`, when finite.
+fn axial_height(p: Vec3, origin: Vec3, axis: Vec3) -> Option<f64> {
+    if !p.is_finite() {
+        return None;
+    }
+    let h = (p - origin).dot(axis);
+    h.is_finite().then_some(h)
+}
+
+/// The `(u, v)` parameter spans of a pcurve's dehomogenised control points. `None` when a weight
+/// is not positive and finite, a control point is not finite, or the pcurve has no points.
+fn pcurve_span(pcurve: &Curve2) -> Option<[f64; 2]> {
+    let mut lo = [f64::INFINITY; 2];
+    let mut hi = [f64::NEG_INFINITY; 2];
+    match pcurve {
+        Curve2::Spline { points, .. } => {
+            if points.is_empty() {
+                return None;
+            }
+            for p in points {
+                if !(p[0].is_finite() && p[1].is_finite()) {
+                    return None;
+                }
+                lo[0] = lo[0].min(p[0]);
+                hi[0] = hi[0].max(p[0]);
+                lo[1] = lo[1].min(p[1]);
+                hi[1] = hi[1].max(p[1]);
+            }
+        }
+        Curve2::RationalSpline { homogeneous, .. } => {
+            if homogeneous.is_empty() {
+                return None;
+            }
+            for h in homogeneous {
+                if !(h[2].is_finite() && h[2] > 0.0) {
+                    return None;
+                }
+                let (u, v) = (h[0] / h[2], h[1] / h[2]);
+                if !(u.is_finite() && v.is_finite()) {
+                    return None;
+                }
+                lo[0] = lo[0].min(u);
+                hi[0] = hi[0].max(u);
+                lo[1] = lo[1].min(v);
+                hi[1] = hi[1].max(v);
+            }
+        }
+    }
+    let span = [hi[0] - lo[0], hi[1] - lo[1]];
+    (span[0].is_finite() && span[1].is_finite()).then_some(span)
+}
+
+/// Exact axial extent of a polyline over `interval` along `(origin, axis)`.
+fn polyline_axial_extent(
+    points: &[[f64; 3]],
+    interval: [f64; 2],
+    origin: Vec3,
+    axis: Vec3,
+) -> Option<[f64; 2]> {
+    let n = points.len();
+    if n == 0 {
+        return None;
+    }
+    let [t0, t1] = interval;
+    let (a, b) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
+    if n == 1 {
+        let h = axial_height(v3(*points.first()?), origin, axis)?;
+        return Some([h, h]);
+    }
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    let mut seen = false;
+    for (i, pair) in points.windows(2).enumerate() {
+        let (Some(&p0), Some(&p1)) = (pair.first(), pair.get(1)) else {
+            continue;
+        };
+        let seg_lo = (a - i as f64).max(0.0);
+        let seg_hi = (b - i as f64).min(1.0);
+        if seg_lo <= seg_hi {
+            let (v0, v1) = (v3(p0), v3(p1));
+            let d = v1 - v0;
+            let h0 = axial_height(v0 + d * seg_lo, origin, axis)?;
+            let h1 = axial_height(v0 + d * seg_hi, origin, axis)?;
+            lo = lo.min(h0).min(h1);
+            hi = hi.max(h0).max(h1);
+            seen = true;
+        }
+    }
+    // Include clamped ends if the interval falls outside `[0, n - 1]`.
+    if a < 0.0 {
+        let h = axial_height(v3(*points.first()?), origin, axis)?;
+        lo = lo.min(h);
+        hi = hi.max(h);
+        seen = true;
+    }
+    if b > (n - 1) as f64 {
+        let h = axial_height(v3(*points.last()?), origin, axis)?;
+        lo = lo.min(h);
+        hi = hi.max(h);
+        seen = true;
+    }
+    seen.then_some([lo, hi])
+}
+
+/// Exact axial extent of a circle or ellipse over `interval` along `(origin, axis)`, in closed
+/// form: `h(t) = h0 + ca cos(t) + cb sin(t)` has stationary points at `atan2(cb, ca) + k π`.
+fn conic_axial_extent(
+    frame: &Frame,
+    radii: [f64; 2],
+    interval: [f64; 2],
+    origin: Vec3,
+    axis: Vec3,
+) -> Option<[f64; 2]> {
+    let [t0, t1] = interval;
+    if !(t0.is_finite() && t1.is_finite() && radii[0].is_finite() && radii[1].is_finite()) {
+        return None;
+    }
+    let (a, b) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
+    let o = v3(frame.origin);
+    let x = v3(frame.x_axis);
+    let y = v3(frame.y_axis);
+    if !(o.is_finite() && x.is_finite() && y.is_finite()) {
+        return None;
+    }
+    let h0 = (o - origin).dot(axis);
+    let ca = radii[0] * x.dot(axis);
+    let cb = radii[1] * y.dot(axis);
+    if !(h0.is_finite() && ca.is_finite() && cb.is_finite()) {
+        return None;
+    }
+    if b - a >= std::f64::consts::TAU {
+        let amp = det::hypot(ca, cb);
+        let (lo, hi) = (h0 - amp, h0 + amp);
+        return (lo.is_finite() && hi.is_finite()).then_some([lo, hi]);
+    }
+    let eval = |t: f64| -> Option<f64> {
+        let (s, c) = det::sin_cos(t);
+        let h = h0 + ca * c + cb * s;
+        h.is_finite().then_some(h)
+    };
+    let (ha, hb) = (eval(a)?, eval(b)?);
+    let mut lo = ha.min(hb);
+    let mut hi = ha.max(hb);
+    if ca != 0.0 || cb != 0.0 {
+        let theta = det::atan2(cb, ca);
+        for cand in [theta, theta + std::f64::consts::PI] {
+            let offset = (cand - a).rem_euclid(std::f64::consts::TAU);
+            if offset.is_finite() && offset < b - a {
+                let h = eval(a + offset)?;
+                lo = lo.min(h);
+                hi = hi.max(h);
+            }
+        }
+    }
+    Some([lo, hi])
+}
+
+/// Height range `[min, max]` of a homogeneous Bézier piece's control points (weights strictly
+/// positive), which encloses the piece's axial height by the convex-hull property.
+fn piece_axial_bounds(c: &[Hom], origin: Vec3, axis: Vec3) -> Option<[f64; 2]> {
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for h in c {
+        if !(h[3] > 0.0) {
+            return None;
+        }
+        let z = axial_height(point_of(*h)?, origin, axis)?;
+        lo = lo.min(z);
+        hi = hi.max(z);
+    }
+    (lo.is_finite() && hi.is_finite()).then_some([lo, hi])
+}
+
+/// Tighten `[lo, hi]` with the axial extremes of rational Bézier `pieces` to within `tolerance`
+/// mm by convex-hull pruning and de Casteljau halving on an explicit stack. Returns `Some(true)`
+/// when every piece was certified within `tolerance`, `Some(false)` when [`MAX_HALVINGS`] or
+/// [`MAX_PIECES`] was reached on an unpruned piece, and `None` on non-positive weights or
+/// non-finite coordinates.
+fn bezier_axial_extent(
+    pieces: Pieces,
+    origin: Vec3,
+    axis: Vec3,
+    tolerance: f64,
+    lo: &mut f64,
+    hi: &mut f64,
+) -> Option<bool> {
+    let mut todo: Vec<(Vec<Hom>, u32)> = Vec::new();
+    for piece in pieces {
+        let [pmin, pmax] = piece_axial_bounds(&piece, origin, axis)?;
+        if pmin < *lo - tolerance || pmax > *hi + tolerance {
+            todo.push((piece, 0));
+        }
+    }
+    let mut halved = 0usize;
+    let mut within_tolerance = true;
+    while let Some((c, depth)) = todo.pop() {
+        let [pmin, pmax] = piece_axial_bounds(&c, origin, axis)?;
+        if pmin >= *lo - tolerance && pmax <= *hi + tolerance {
+            continue;
+        }
+        if depth >= MAX_HALVINGS || halved >= MAX_PIECES {
+            within_tolerance = false;
+            continue;
+        }
+        halved += 1;
+        let (left, right) = halves(&c);
+        if let Some(mid_h) = left.last() {
+            if !(mid_h[3] > 0.0) {
+                return None;
+            }
+            let mid_z = axial_height(point_of(*mid_h)?, origin, axis)?;
+            *lo = lo.min(mid_z);
+            *hi = hi.max(mid_z);
+        }
+        let [lmin, lmax] = piece_axial_bounds(&left, origin, axis)?;
+        let [rmin, rmax] = piece_axial_bounds(&right, origin, axis)?;
+        let need_l = lmin < *lo - tolerance || lmax > *hi + tolerance;
+        let need_r = rmin < *lo - tolerance || rmax > *hi + tolerance;
+        if need_l && need_r {
+            let l_excess = (*lo - lmin).max(lmax - *hi);
+            let r_excess = (*lo - rmin).max(rmax - *hi);
+            if l_excess >= r_excess {
+                todo.push((right, depth + 1));
+                todo.push((left, depth + 1));
+            } else {
+                todo.push((left, depth + 1));
+                todo.push((right, depth + 1));
+            }
+        } else if need_l {
+            todo.push((left, depth + 1));
+        } else if need_r {
+            todo.push((right, depth + 1));
+        }
+    }
+    Some(within_tolerance)
 }
 
 /// The distance from `p` to the segment from `a` to `b`.
@@ -872,8 +2107,8 @@ fn planar(c: &[Hom], p: Vec2) -> Option<Seg2> {
 /// to one side, and with one change of sign it crosses the line once (variation diminishing), on
 /// the side of `p` its hull lies on when all of the hull lies on one side. Anything else is
 /// halved, at most [`MAX_HALVINGS`] deep: `None` where that does not settle it (`p` on the piece,
-/// to rounding).
-fn ray_crossings(ctrl: &[Hom], p: Vec2) -> Option<usize> {
+/// to rounding). Also the even–odd rule of `query::loop_nesting` on planar pieces (`z` unread).
+pub fn ray_crossings(ctrl: &[Hom], p: Vec2) -> Option<usize> {
     let mut count = 0usize;
     let mut todo = vec![(ctrl.to_vec(), MAX_HALVINGS)];
     while let Some((c, depth)) = todo.pop() {
@@ -1009,11 +2244,17 @@ fn enclosing_box(surface: &Surface) -> Option<(Vec3, Vec3)> {
     }
 }
 
-/// Whether `p` lies outside the box `lo`..`hi` grown by `accept` and 1e-8 of the box's size (as
-/// [`ray_reaches_box`] grows it, so rounding never puts a point of the box outside it).
+/// Whether `p` lies outside the box `lo`..`hi` grown by `accept`, 1e-8 of the box's size and 1e-12
+/// of the largest coordinate, so rounding never puts a point of the box outside it: far from the
+/// origin a control point dropped from its weight and the evaluated surface differ by units in the
+/// last place of the coordinate, whatever the box's size.
 fn outside_box(p: Vec3, lo: Vec3, hi: Vec3, accept: f64) -> bool {
     let size = (hi.x - lo.x).max(hi.y - lo.y).max(hi.z - lo.z).max(0.0);
-    let pad = accept.abs() + size * 1e-8;
+    let far = [lo, hi, p]
+        .iter()
+        .flat_map(|v| [v.x, v.y, v.z])
+        .fold(0.0_f64, |m, c| m.max(c.abs()));
+    let pad = accept.abs() + size * 1e-8 + far * 1e-12;
     p.x < lo.x - pad
         || p.x > hi.x + pad
         || p.y < lo.y - pad
@@ -1062,6 +2303,118 @@ fn ray_reaches_box(o: Vec3, d: Vec3, lo: Vec3, hi: Vec3, accept: f64, reach: f64
         }
     }
     true
+}
+
+/// Whether the box `[lo, hi]` (grown by `accept` and rounding) lies strictly outside the open ball
+/// about `center` of radius `radius`. A `true` answer proves no point of the box lies within
+/// `radius` of `center`.
+fn box_clears_ball(center: Vec3, radius: f64, lo: Vec3, hi: Vec3, accept: f64) -> bool {
+    let size = (hi.x - lo.x).max(hi.y - lo.y).max(hi.z - lo.z).max(0.0);
+    let pad = accept.abs() + size * 1e-8;
+    let dx = (lo.x - pad - center.x)
+        .max(0.0)
+        .max(center.x - (hi.x + pad));
+    let dy = (lo.y - pad - center.y)
+        .max(0.0)
+        .max(center.y - (hi.y + pad));
+    let dz = (lo.z - pad - center.z)
+        .max(0.0)
+        .max(center.z - (hi.z + pad));
+    (dx * dx + dy * dy + dz * dz).sqrt() >= radius
+}
+
+/// Closed-form distance and foot from `center` to an infinite analytic `surface`.
+/// Returns `None` for non-analytic surfaces (`Torus`, `Spline`, `RationalSpline`,
+/// `PlacedRevolution`). Returns `Some((dist, None))` when `center` lies on the symmetry axis of a
+/// cylinder, cone, or sphere center so the closest foot is not unique.
+fn closest_on_surface(surface: &Surface, center: Vec3) -> Option<(f64, Option<Vec3>)> {
+    let plane = |origin: Vec3, n: Vec3| -> Option<(f64, Option<Vec3>)> {
+        let n = n.normalized()?;
+        let d = (center - origin).dot(n);
+        Some((d.abs(), Some(center - n * d)))
+    };
+    let sphere = |origin: Vec3, radius: f64| -> Option<(f64, Option<Vec3>)> {
+        let r = radius.abs();
+        let w = center - origin;
+        let rho = w.len();
+        if rho <= 1e-12 * r.max(1.0) {
+            return Some((r, None));
+        }
+        let foot = origin + w * (r / rho);
+        Some(((rho - r).abs(), Some(foot)))
+    };
+    match surface {
+        Surface::Plane {
+            origin,
+            u_axis,
+            v_axis,
+        } => plane(v3(*origin), v3(*u_axis).cross(v3(*v_axis))),
+        Surface::PlaneThrough {
+            origin,
+            u_point,
+            v_point,
+        } => {
+            let c = v3(*origin);
+            plane(c, (v3(*u_point) - c).cross(v3(*v_point) - c))
+        }
+        Surface::Cylinder { frame, radius } => {
+            let r = radius.abs();
+            let c = v3(frame.origin);
+            let z = v3(frame.x_axis).cross(v3(frame.y_axis)).normalized()?;
+            let w = center - c;
+            let h = w.dot(z);
+            let radial = w - z * h;
+            let rho = radial.len();
+            if rho <= 1e-12 * r.max(1.0) {
+                return Some((r, None));
+            }
+            let foot = c + z * h + radial * (r / rho);
+            Some(((rho - r).abs(), Some(foot)))
+        }
+        Surface::Cone {
+            frame,
+            radius_at_origin,
+            half_angle,
+        } => {
+            let c = v3(frame.origin);
+            let z = v3(frame.x_axis).cross(v3(frame.y_axis)).normalized()?;
+            let w = center - c;
+            let h = w.dot(z);
+            let radial = w - z * h;
+            let rho = radial.len();
+            let s = det::sin(*half_angle);
+            let ca = det::cos(*half_angle);
+            let u = (rho - *radius_at_origin) * s + h * ca;
+            let r_foot = *radius_at_origin + u * s;
+            if r_foot < 0.0 {
+                // Clamped to the cone apex where radius = 0.
+                if s.abs() <= 1e-15 {
+                    return None;
+                }
+                let h_apex = -(*radius_at_origin) * ca / s;
+                let apex = c + z * h_apex;
+                return Some((center.dist(apex), Some(apex)));
+            }
+            let h_foot = u * ca;
+            if rho <= 1e-12 * r_foot.max(1.0) {
+                let d = (r_foot * r_foot + (h - h_foot) * (h - h_foot)).sqrt();
+                return Some((d, None));
+            }
+            let foot = c + z * h_foot + radial * (r_foot / rho);
+            let dr = rho - r_foot;
+            let dh = h - h_foot;
+            Some(((dr * dr + dh * dh).sqrt(), Some(foot)))
+        }
+        Surface::Sphere { frame, radius } => sphere(v3(frame.origin), *radius),
+        Surface::BallPatch {
+            center: origin,
+            radius,
+        } => sphere(v3(*origin), *radius),
+        Surface::Torus { .. }
+        | Surface::Spline { .. }
+        | Surface::RationalSpline { .. }
+        | Surface::PlacedRevolution { .. } => None,
+    }
 }
 
 fn ray_surface(surface: &Surface, o: Vec3, d: Vec3) -> Option<Vec<f64>> {

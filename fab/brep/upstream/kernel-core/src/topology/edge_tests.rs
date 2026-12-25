@@ -614,4 +614,38 @@
         assert!((dydx[2] - 2.0 * PI).abs() < 1e-15);
     }
 
+    /// #30902: `create_trimmed_nurbs_curve` must build the lazy NURB of a `Line::from_points`
+    /// edge instead of cloning an empty B-spline base and returning `None`.
+    #[test]
+    fn create_trimmed_nurbs_curve_materialises_lazy_line_nurb() {
+        use crate::curve::line::Line;
+
+        let k = Kernel::default();
+        let p0 = Point3::new(1.0, 2.0, 3.0);
+        let p1 = Point3::new(11.0, 2.0, 3.0);
+        let line = Line::from_points(p0, p1, 3);
+        assert!(line.base().gw_nurb().is_none());
+
+        let (mut b, e, _, _) = wire();
+        b.edge_mut(e).unwrap().curve = Some(C::from(line));
+        b.edge_mut(e).unwrap().interval = Extent1d::from_min_max(0.0, 1.0);
+
+        let full = create_trimmed_nurbs_curve(&k, &b, e)
+            .unwrap()
+            .expect("full trimmed NURBS curve for Line::from_points");
+        let ivl = full.natural_interval();
+        assert!(full.evaluate_point(&k, ivl.min()).unwrap().distance(p0) < 1e-12);
+        assert!(full.evaluate_point(&k, ivl.max()).unwrap().distance(p1) < 1e-12);
+
+        b.edge_mut(e).unwrap().interval = Extent1d::from_min_max(0.25, 0.75);
+        let sub = create_trimmed_nurbs_curve(&k, &b, e)
+            .unwrap()
+            .expect("sub-interval trimmed NURBS curve for Line::from_points");
+        let sub_ivl = sub.natural_interval();
+        let q0 = Point3::new(3.5, 2.0, 3.0);
+        let q1 = Point3::new(8.5, 2.0, 3.0);
+        assert!(sub.evaluate_point(&k, sub_ivl.min()).unwrap().distance(q0) < 1e-12);
+        assert!(sub.evaluate_point(&k, sub_ivl.max()).unwrap().distance(q1) < 1e-12);
+    }
+
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

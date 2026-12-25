@@ -23,6 +23,56 @@
         );
     }
 
+    #[test]
+    fn a_cancelled_runout_stops_before_reading_any_sections() {
+        use crate::kernel::CancelToken;
+
+        let token = CancelToken::new();
+        token.cancel();
+        let mut k = Kernel::default();
+        k.set_cancel_token(token);
+        let section = BSplineCurve::create_line_segment(3, Vec3::ZERO, Vec3::X).unwrap();
+        assert!(matches!(
+            smooth_two_arc_sections(&k, &mut [section]),
+            Err(SolidError::Cancelled { .. })
+        ));
+    }
+
+    #[test]
+    fn two_arc_runout_smoothing_keeps_nonmatching_weights_unchanged() {
+        use crate::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};
+
+        let k = Kernel::default();
+        let section = |weights: &[f64; 5]| {
+            BSplineCurve::create_canonical(&CanonicalData {
+                dim: 3,
+                degree: 2,
+                control_points: &[
+                    Vec3::X,
+                    Vec3::X + Vec3::Y,
+                    Vec3::Y,
+                    Vec3::Y - Vec3::X,
+                    -Vec3::X,
+                ],
+                form: BSplineCurveForm::Unspecified,
+                knot_multiplicities: &[3, 2, 3],
+                knots: &[0.0, 0.5, 1.0],
+                knot_type: KnotType::Unspecified,
+                weights: Some(weights),
+                trim: None,
+            })
+            .unwrap()
+        };
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let equal_arcs = [1.0, w, 1.0, w, 1.0];
+        for other in [[1.0, w, 1.0, 0.5, 1.0], [1.0, w, 0.9, w, 1.0]] {
+            let mut sections = [section(&equal_arcs), section(&other)];
+            smooth_two_arc_sections(&k, &mut sections).unwrap();
+            assert_eq!(sections[0].canonical().unwrap().weights, equal_arcs);
+            assert_eq!(sections[1].canonical().unwrap().weights, other);
+        }
+    }
+
     /// A closed skin over a ring whose rails close C1 (the section's end legs are equal), its
     /// interior column at `v = 1/2` with its first interior point moved off by `off`: six rows,
     /// cubic in `u` on equal end spans, three columns.
@@ -451,6 +501,99 @@
         ));
     }
 
+    /// Every derivative the section's Newton step uses, against central differences of the same
+    /// equations, where a distance and an angle are held on a curved wall. The section plane's
+    /// row left out how the first offset turns with the wedge, so the step converged linearly.
+    #[test]
+    fn a_held_angle_s_section_has_the_derivatives_of_its_equations() {
+        use crate::blend::fillet_solver::p1::FilletSphereSolveEnfo;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::surface::plane::Plane;
+        use crate::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
+
+        let k = Kernel::default();
+        let domain = Extent2d::from_bounds(-1.0, -1.0, 1.0, 1.0);
+        let twisted = Surface::from(
+            BSplineSurface::create_bilinear_surface(
+                p(0.0, 0.0, 0.0),
+                p(0.3, 1.0, 0.0),
+                p(-0.6, 0.1, 1.0),
+                p(0.1, 1.2, 1.0),
+            )
+            .unwrap(),
+        );
+        let flat = Surface::from(Plane::new(
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            Vec2::new(1.0, 1.0),
+            &domain,
+        ));
+        for (second, angle) in [(false, 0.3), (true, 0.3), (false, 0.8), (true, 0.8)] {
+            for wall_first in [true, false] {
+                let size = ChamferSize::DistanceAngle {
+                    distance: 0.1,
+                    angle,
+                };
+                let chamfer = ChamferDefinition::new(size, 2.0)
+                    .unwrap()
+                    .angle_at_every_station(second)
+                    .unwrap();
+                let mut solver = FilletSolver::new(1e-7, 0.35, 0.175);
+                solver.chamfer = Some(chamfer);
+                solver.orientations = if wall_first { [-1.0, 1.0] } else { [1.0, -1.0] };
+                let faces = if wall_first {
+                    [&twisted, &flat]
+                } else {
+                    [&flat, &twisted]
+                };
+                for (i, face) in faces.into_iter().enumerate() {
+                    solver.surfaces[i] = Some(OffsetSurfaceSlot {
+                        key: i as u64,
+                        surface: OffsetSurface::new(
+                            &k,
+                            0.0,
+                            face.copy(&k).unwrap(),
+                            SurfaceId::Free(i as u32),
+                            SS_UNKNOWN,
+                        )
+                        .unwrap(),
+                    });
+                }
+                let mut fs = ConstantDistanceFs {
+                    solver,
+                    distance: 0.2,
+                };
+                let mut plane = FilletSphereSolveEnfo::new(Vec3::new(0.3, 1.0, 0.4), 0.2, &mut fs);
+                let at = [0.4, 0.3, 0.45, 0.35, 0.12];
+                let mut f = [0.0; 5];
+                let mut j = Matrix::new(5, 5);
+                plane.evaluate(&k, &at, &mut f, Some(&mut j)).unwrap();
+                let h = 1e-6;
+                for column in 0..5 {
+                    let mut side = |step: f64| {
+                        let mut x = at;
+                        x[column] += step;
+                        let mut f = [0.0; 5];
+                        plane.evaluate(&k, &x, &mut f, None).unwrap();
+                        f
+                    };
+                    let (after, before) = (side(h), side(-h));
+                    for row in 0..5 {
+                        let slope = (after[row] - before[row]) / (2.0 * h);
+                        let ours = j.at(row, column).unwrap();
+                        // central differences: h^2 of the third derivative, and rounding / h
+                        assert!(
+                            (ours - slope).abs() < 1e-8 * (1.0 + slope.abs()),
+                            "row {row} column {column}: {ours} for {slope} \
+                             (angle {angle}, second {second}, wall first {wall_first})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn base_curve_snaps_extends_and_keeps_the_extension() {
         let k = &Kernel::default();
@@ -718,6 +861,214 @@
                 .create_surface_from_curves(&k, &mut hc, &mut a, &mut b, 1e-6, false),
             Err(SolidError::InvalidInput { .. })
         ));
+    }
+
+    #[test]
+    fn circle_swept_or_revolved_rejects_out_of_sync_arc_parameterization() {
+        use crate::nurbs::b_spline_curve::NurbCircleParam;
+
+        let k = Kernel::default();
+        let sweep_deg = 80.75_f64;
+        let tol = 4e-5;
+
+        // Coaxial rational quadratic arcs match `create_surf_of_revolution` parameterization.
+        let quad_arc = |z: f64, radius: f64| {
+            let frame = Axis2Placement::new(p(0.0, 0.0, z), Vec3::X, Vec3::Y);
+            BSplineCurve::create_circle_segment(
+                3,
+                &frame,
+                radius,
+                0.0,
+                sweep_deg,
+                NurbCircleParam::Quadratic,
+            )
+            .expect("quadratic arc")
+        };
+        let q_center = Curve::from(quad_arc(0.0, 24.08));
+        let q_r1 = quad_arc(0.0, 24.88);
+        let q_r2 = quad_arc(-0.8, 24.08);
+        let (_, revolve_quad, _) =
+            circle_swept_or_revolved(&k, &q_center, &q_r1, &q_r2, tol).expect("quad check");
+        assert!(
+            revolve_quad,
+            "coaxial rational quadratic arcs must keep the revolved shortcut"
+        );
+
+        // Joining two equal rational quadratic halves of the same 80.75-deg circle gives an
+        // exact circle (`is_arc` succeeds) whose two-span parameterization differs from the
+        // single-span rational revolution by ~0.16 >> tol at t = 0.34567; the revolved shortcut
+        // must be declined so the skinned surface stays parameter-synchronized with its rails.
+        let two_span_arc = |z: f64, radius: f64| {
+            let frame = Axis2Placement::new(p(0.0, 0.0, z), Vec3::X, Vec3::Y);
+            let a = BSplineCurve::create_circle_segment(
+                3,
+                &frame,
+                radius,
+                0.0,
+                0.5 * sweep_deg,
+                NurbCircleParam::Quadratic,
+            )
+            .expect("first half arc");
+            let b = BSplineCurve::create_circle_segment(
+                3,
+                &frame,
+                radius,
+                0.5 * sweep_deg,
+                sweep_deg,
+                NurbCircleParam::Quadratic,
+            )
+            .expect("second half arc");
+            BSplineCurve::create_by_joining(&mut [a, b], None).expect("joined arc")
+        };
+        let mut c_center = Curve::from(two_span_arc(0.0, 24.08));
+        let mut c_r1 = two_span_arc(0.0, 24.88);
+        let mut c_r2 = two_span_arc(-0.8, 24.08);
+        let (_, revolve_two_span, arc_two_span) =
+            circle_swept_or_revolved(&k, &c_center, &c_r1, &c_r2, tol).expect("two-span check");
+        assert!(
+            arc_two_span.is_some(),
+            "two-span arc must still be recognized as an arc geometrically"
+        );
+        assert!(
+            !revolve_two_span,
+            "two-span arc must reject the single-span rational revolved shortcut"
+        );
+        let surf = CircularCrossSectionFsg::default()
+            .create_surface_from_curves(&k, &mut c_center, &mut c_r1, &mut c_r2, tol, false)
+            .expect("skinned fallback must succeed");
+        assert!(
+            rails_match_surface_iso_v(&surf, &c_r1, &c_r2, tol).expect("iso check"),
+            "skinned fallback must stay parameter-synchronized with both rails"
+        );
+    }
+
+    #[test]
+    fn whole_span_bernstein_sync_rejects_between_sample_excursion_and_accepts_within_bound() {
+        let tol = 4.0e-5;
+        // Exact cubic Bezier representation of `f(t) = t + A * t * (1 - t) * (t - 0.5)` on [0, 1].
+        // Expanding `t*(1-t)*(t-0.5)` in degree-3 Bernstein basis gives coefficients
+        // `[0, -1/6, 1/6, 0]`, and `t` gives `[0, 1/3, 2/3, 1]`.
+        // Peak deviation `|f(t) - t| = |A| / (12 * sqrt(3))` occurs at `t = 0.5 +/- 1/(2*sqrt(3))`
+        // (`t ~ 0.211325`), between knots at thirds, midpoints, and 0.34567.
+        let make_straight_cubic = |amp: f64, y: f64| {
+            let cpts = vec![
+                CPoint::from_point(p(0.0, y, 0.0)),
+                CPoint::from_point(p(1.0 / 3.0 - amp / 6.0, y, 0.0)),
+                CPoint::from_point(p(2.0 / 3.0 + amp / 6.0, y, 0.0)),
+                CPoint::from_point(p(1.0, y, 0.0)),
+            ];
+            let mut curve = BSplineCurve::from_nurb(
+                NurbCurve::new(cpts, 3, vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0])
+                    .expect("cubic nurb"),
+                3,
+                false,
+            );
+            curve
+                .insert_knots(&[1.0 / 3.0, 2.0 / 3.0])
+                .expect("knot insertion at thirds");
+            curve
+        };
+
+        // Peak error = (4e-5 / 0.047) / (12 * sqrt(3)) ~ 4.0947e-5 > 4e-5.
+        let over_amp = tol / 0.047;
+        let over1 = make_straight_cubic(over_amp, 0.0);
+        let over2 = make_straight_cubic(over_amp, 1.0);
+        assert!(
+            !rails_match_linear_param(&over1, &over2, tol).expect("over-tol check"),
+            "whole-span Bernstein bound must reject a cubic that exceeds tol between samples"
+        );
+
+        // Peak error = (4e-5 * 0.8) / (12 * sqrt(3)) * (12 * sqrt(3)) = 3.2e-5 < 4e-5 everywhere.
+        let under_amp = tol * 0.8 * 12.0 * 3.0_f64.sqrt();
+        let under1 = make_straight_cubic(under_amp, 0.0);
+        let under2 = make_straight_cubic(under_amp, 1.0);
+        assert!(
+            rails_match_linear_param(&under1, &under2, tol).expect("under-tol check"),
+            "whole-span Bernstein bound must accept a cubic proved within tol everywhere"
+        );
+    }
+
+    /// For a station-wise chamfer (`station_setbacks`), [`ConstantDistanceFs::load_initial_values`]
+    /// seeds the radius unknown from the local base normals at `(uv0, uv1)` instead of the
+    /// middle-wedge constant, and [`FilletSolverOps::first_offset_rate`] supplies the radius
+    /// column of the plane equation so [`FilletSphereSolveEnfo::evaluate`] has an exact Jacobian
+    /// (tangency-labs/solidcraft#32149).
+    #[test]
+    fn constant_distance_station_setbacks_seed_from_local_normals_and_report_offset_rate() {
+        use crate::blend::fillet_solver::p1::FilletSolverOps;
+        use crate::surface::plane::Plane;
+        use crate::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
+
+        let k = Kernel::default();
+        let setback = 4.5;
+        let tilt = 29.0_f64.to_radians();
+        // Reference wedge is 90 degrees (mid-arc), while the local planes meet at 119 degrees
+        // (inward normals dot = -sin(29 deg)).
+        let chamfer = ChamferDefinition::new(ChamferSize::Distances([setback; 2]), PI / 2.0)
+            .unwrap()
+            .at_every_station()
+            .unwrap();
+        let distance = chamfer.offsets().unwrap()[0] * std::f64::consts::SQRT_2;
+
+        let domain = Extent2d::from_bounds(-10.0, -10.0, 10.0, 10.0);
+        let mut solver = FilletSolver::new(1e-7, 0.35, 0.175);
+        solver.chamfer = Some(chamfer);
+        solver.orientations = [-1.0, 1.0];
+        // Rail 0 inward normal -Y (normal +Y via Z x X, orient -1);
+        // rail 1 inward normal (0, -sin 29, cos 29) -> dot p = +sin 29 (119 deg convex wedge).
+        let p0 = Plane::new(Vec3::ZERO, Vec3::Z, Vec3::X, Vec2::new(1.0, 1.0), &domain);
+        let p1 = Plane::new(
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::new(0.0, det::cos(tilt), det::sin(tilt)),
+            Vec2::new(1.0, 1.0),
+            &domain,
+        );
+        for (i, plane) in [p0, p1].into_iter().enumerate() {
+            solver.surfaces[i] = Some(OffsetSurfaceSlot {
+                key: i as u64,
+                surface: OffsetSurface::new(
+                    &k,
+                    0.0,
+                    Surface::from(plane),
+                    SurfaceId::Free(i as u32),
+                    SS_UNKNOWN,
+                )
+                .unwrap(),
+            });
+        }
+        let mut fs = ConstantDistanceFs { solver, distance };
+
+        // `first_offset_rate` reports the last unknown column with rail 0's orientation.
+        assert_eq!(
+            fs.first_offset_rate(&k, &[0.0; 5], 5).unwrap(),
+            Some((4, -1.0))
+        );
+
+        // `load_initial_values` seeds r = d * tan((90 + 29) / 2), not d * sqrt(2) / 2.
+        let mut intervals = ExtentNd::new(5);
+        let mut periodicities = vec![false; 4];
+        let mut guess_t = vec![0.0, 0.0, 0.0, 0.0];
+        fs.load_initial_values(
+            &k,
+            None,
+            false,
+            0,
+            InitialSurface::Rail(0),
+            0,
+            2,
+            &mut intervals,
+            &mut periodicities,
+            &mut guess_t,
+        )
+        .unwrap();
+        let expected_r = setback * det::tan(0.5 * (PI / 2.0 + tilt));
+        assert!(
+            (guess_t[4] - expected_r).abs() < 1e-12,
+            "seeded radius {} != expected {}",
+            guess_t[4],
+            expected_r
+        );
     }
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

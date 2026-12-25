@@ -141,7 +141,56 @@
             assert!((eval(&c, *t) - *q).length() < 1e-9);
         }
         let line = approx_knots(&a, &u, &KnotVector::from_slice(&[0.0; 4]).unwrap(), 1, 1).unwrap();
-        assert_eq!(line.cpts()[1], CPoint::from_point(a[1]));
+        assert_eq!(
+            line.cpts()[1],
+            CPoint::from_point(a[10]),
+            "the line runs to the last point"
+        );
+    }
+
+    /// Two control points: the fit is the line through the first and the last point, as the
+    /// contract says, whatever lies between them (five points on a line here, and the same
+    /// ends with the middle points off it). Before, it was the line through the first two
+    /// points, which a rebuild of a two-section loft's straight direction met.
+    #[test]
+    fn two_control_points_fit_the_line_through_the_first_and_last_point() {
+        let on_line: Vec<Vec3> = (0..=4)
+            .map(|i| Vec3::new(f64::from(i), 2.0 * f64::from(i), -1.0))
+            .collect();
+        let u = [0.0, 0.25, 0.5, 0.75, 1.0];
+        let knt = KnotVector::from_slice(&[0.0, 0.0, 1.0, 1.0]).unwrap();
+        let line = approx_knots(&on_line, &u, &knt, 1, 1).unwrap();
+        assert_eq!(
+            line.cpts(),
+            &[
+                CPoint::from_point(on_line[0]),
+                CPoint::from_point(on_line[4])
+            ][..]
+        );
+        for (q, t) in on_line.iter().zip(&u) {
+            assert!((eval(&line, *t) - *q).length() < 1e-12, "{q:?} at {t}");
+        }
+        let mut bent = on_line.clone();
+        bent[2] = Vec3::new(2.0, 9.0, 3.0);
+        let ends = approx_knots(&bent, &u, &knt, 1, 1).unwrap();
+        assert_eq!(
+            ends.cpts(),
+            &[CPoint::from_point(bent[0]), CPoint::from_point(bent[4])][..]
+        );
+    }
+
+    /// solidcraft#32946's review: one sample is fewer than a two-point fit takes (`m < n`), and
+    /// is refused as the contract says, not fitted as a constant curve.
+    #[test]
+    fn a_two_point_fit_of_one_sample_is_refused() {
+        let one = [Vec3::new(1.0, 2.0, 3.0)];
+        let knt = KnotVector::from_slice(&[0.0, 0.0, 1.0, 1.0]).unwrap();
+        let refused = approx_knots(&one, &[0.0], &knt, 1, 1);
+        assert!(
+            matches!(refused, Err(ref e) if matches!(e.nurbs_failure(), Some(NurbsFailure::Input))),
+            "{:?}",
+            refused.map(|c| c.cpts().to_vec())
+        );
     }
 
     #[test]
@@ -192,6 +241,57 @@
         assert!(approx_knots(&a, &u, &knt, big, big).is_err());
         let cm = RealMatrix::new(4, 4, MatrixType::Full, 0).unwrap();
         assert!(derivs_matrix(&a, big, &knt, a[0], a[1], &cm).is_err());
+    }
+
+    /// Chord-length and centripetal parameters of rational `CPoint`s must be invariant under
+    /// rigid translations and positive weight rescaling, and stay finite on degenerate w = 0
+    /// points (#33625).
+    #[test]
+    fn issue_33625_cpoint_param_values_are_translation_and_weight_invariant() {
+        let euclid = [
+            Vec3::new(2.0, 0.0, 0.0),
+            Vec3::new(2.0, 2.0, 10.0),
+            Vec3::new(6.0, 0.0, 16.0),
+        ];
+        let weights = [1.0, std::f64::consts::FRAC_1_SQRT_2, 1.0];
+        let make_cpts = |shift: Vec3, scale_w: f64| -> Vec<CPoint> {
+            euclid
+                .iter()
+                .zip(weights)
+                .map(|(&p, w)| {
+                    let q = p + shift;
+                    let sw = w * scale_w;
+                    CPoint::new(q.x * sw, q.y * sw, q.z * sw, sw)
+                })
+                .collect()
+        };
+        for method in [ParamMethod::ChordLength, ParamMethod::Centripetal] {
+            let want = param_values(&euclid, method).unwrap();
+            for (shift, scale_w) in [
+                (Vec3::ZERO, 1.0),
+                (Vec3::new(0.0, 0.0, 60.0), 1.0),
+                (Vec3::new(0.0, 0.0, -16.0), 1.0),
+                (Vec3::new(500.0, -300.0, 1000.0), 1.0),
+                (Vec3::new(0.0, 0.0, 1000.0), 3.5),
+            ] {
+                let got = param_values(&make_cpts(shift, scale_w), method).unwrap();
+                assert_eq!(got.len(), want.len());
+                for (g, w) in got.iter().zip(&want) {
+                    assert!(
+                        (g - w).abs() < 1e-12,
+                        "method={method:?} shift={shift:?} scale_w={scale_w}: got {got:?} vs want {want:?}"
+                    );
+                }
+            }
+        }
+        // Degenerate zero-weight inputs must not produce NaN or infinity.
+        let degen = [
+            CPoint::new(0.0, 0.0, 0.0, 0.0),
+            CPoint::new(1.0, 0.0, 0.0, 0.0),
+            CPoint::new(3.0, 0.0, 0.0, 0.0),
+        ];
+        let u = param_values(&degen, ParamMethod::ChordLength).unwrap();
+        assert!(u.iter().all(|v| v.is_finite()), "{u:?}");
     }
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

@@ -25,7 +25,10 @@
 //!    piece of the net (a box whose enclosure is refused, weights not proved positive over
 //!    it, is halved).
 //! 1. **Excluded by distance** when its enclosure proves every point of the surface over it
-//!    farther than the tolerance from the line. The tolerance is the leaf solve's own: a
+//!    farther than the tolerance from the line, or the slope form of that enclosure does
+//!    ([`ScratchLine::farther_by_slopes`]: it proves a surface that runs along the line a
+//!    little more than the tolerance away without cutting the boxes down to that distance).
+//!    The tolerance is the leaf solve's own: a
 //!    line passing within it is a hit there (`SmSurface::LocalCurveIntersect`), so a box is
 //!    never dropped for merely missing the line. **Excluded by t** when its line parameters
 //!    (the feet of its points, widened by the tolerance) lie wholly outside the line's own
@@ -122,7 +125,9 @@
 //! line's interval) and prunes a subtree by its sphere bound: slab and sphere tests of
 //! rounded boxes, no proof. The domain of each (met with the solve's) is a strip that
 //! [`enclose_strip`] runs step 1 on, halving in a work list with its own budget
-//! ([`MAX_STRIP_BOXES`] enclosures): a box is excluded by distance, excluded by t (a record),
+//! ([`MAX_STRIP_BOXES`] enclosures): a box is excluded by distance (first by the hull of the
+//! control points that reach it, [`LineNet::control_hull`], which costs what it reads, then by
+//! its enclosure, which costs a piece per pair of knot spans it crosses), excluded by t (a record),
 //! or kept undecided ([`FloorKind::Culled`], with its line parameters, the whole line where
 //! they cannot be enclosed) at the floor's size or where it cannot be enclosed; out of the
 //! budget, the boxes left to visit are kept undecided and the strip stops at its limit. A
@@ -623,8 +628,16 @@ fn shared_memo(net: &Nurbs) -> std::rc::Rc<MiddleMemo> {
 }
 
 /// The exact net of a surface the certified pass runs on, with its parameter range.
+pub(crate) type LineNet = LineNetOf<NetMemo>;
+
+/// A [`LineNet`] without its memo, only whether it keeps one ([`LineNet::parts`]): what a
+/// worker thread makes a net of its own from ([`LineNetParts::on_this_thread`]), as a memo is
+/// kept for the thread that made it.
+pub(crate) type LineNetParts = LineNetOf<bool>;
+
+/// [`LineNet`] and [`LineNetParts`], with the memo `M`.
 #[derive(Debug, Clone)]
-pub(crate) struct LineNet {
+pub(crate) struct LineNetOf<M> {
     net: Nurbs,
     /// The knots' range in u and in v.
     range: [[f64; 2]; 2],
@@ -648,14 +661,51 @@ pub(crate) struct LineNet {
     /// ([`MiddleMemo`]): a box is enclosed at its middle and over itself, by its search and
     /// again by its exclusion, drop and typing, all about one middle. Each enclosure is the
     /// one computed afresh, bit for bit.
-    memo: NetMemo,
+    memo: M,
+}
+
+impl<M> LineNetOf<M> {
+    /// The same net with the memo `memo`.
+    fn with_memo<N>(self, memo: N) -> LineNetOf<N> {
+        let LineNetOf {
+            net,
+            range,
+            creases,
+            breaks,
+            revolved,
+            form,
+            closes,
+            memo: _,
+        } = self;
+        LineNetOf {
+            net,
+            range,
+            creases,
+            breaks,
+            revolved,
+            form,
+            closes,
+            memo,
+        }
+    }
+}
+
+impl LineNetParts {
+    /// The net with the memo this thread keeps for it ([`shared_memo`]), where it keeps one:
+    /// its enclosures are the ones computed afresh, bit for bit, on any thread.
+    fn on_this_thread(&self) -> LineNet {
+        let keeps = self.memo;
+        let net = self.clone();
+        let memo = NetMemo(keeps.then(|| shared_memo(&net.net)));
+        net.with_memo(memo)
+    }
 }
 
 /// A [`LineNet`]'s [`MiddleMemo`], shared with every net of the same words on this thread
 /// ([`shared_memo`]); none with [`Kernel::memoize_curve_caches`] off, where every enclosure
 /// is computed in full. A clone starts a memo of its own: a clone may be changed after.
 #[derive(Debug)]
-struct NetMemo(Option<std::rc::Rc<MiddleMemo>>);
+pub(crate) struct NetMemo(Option<std::rc::Rc<MiddleMemo>>);
 
 impl Clone for NetMemo {
     fn clone(&self) -> Self {
@@ -724,6 +774,12 @@ impl LineNet {
             closes,
             memo,
         }))
+    }
+
+    /// The net without its memo ([`LineNetParts`]), for worker threads.
+    pub(crate) fn parts(&self) -> LineNetParts {
+        let keeps = self.memo.0.is_some();
+        self.clone().with_memo(keeps)
     }
 
     /// The certified bounds of [`side_bounds`] over the net's Bézier patches, for its
@@ -917,6 +973,40 @@ impl LineNet {
         out.iter().all(|x| x.is_finite()).then_some(out)
     }
 
+    /// `S − about` over the box, enclosed by the hull of the control points whose basis
+    /// functions reach the box: with every weight there positive, each point of the surface
+    /// over the box is a convex combination of those points. Looser than
+    /// [`LineNet::value_over`], but it reads each point once, where that one encloses the
+    /// box piece by piece, one piece per pair of knot spans it crosses. It holds across a
+    /// break inside the box, where [`LineNet::value_over`] refuses. `None` where the box
+    /// leaves the knots' range, a weight there is not positive, the knots are not finite and
+    /// ascending in their count ([`reaching`]), or the hull is not finite.
+    fn control_hull(&self, u: Ivl, v: Ivl, about: [f64; 3]) -> Option<I3> {
+        if !self.holds(u, v) {
+            return None;
+        }
+        let net = &self.net;
+        let rows = reaching(&net.u, net.p, net.nu, u);
+        let columns = reaching(&net.v, net.q, net.nv, v);
+        let mut hull: Option<I3> = None;
+        for i in rows {
+            for j in columns.clone() {
+                let at = i.checked_mul(net.nv)?.checked_add(j)?.checked_mul(4)?;
+                let point = net.pw.get(at..at.checked_add(4)?)?;
+                let w = point.get(3).copied().filter(|&w| w > 0.0)?;
+                let mut off = [Ivl::from(0.0); 3];
+                for ((o, &x), &a) in off.iter_mut().zip(point).zip(&about) {
+                    *o = Ivl::from(x) / Ivl::from(w) - Ivl::from(a);
+                }
+                hull = Some(match hull {
+                    None => off,
+                    Some([h0, h1, h2]) => [h0.hull(off[0]), h1.hull(off[1]), h2.hull(off[2])],
+                });
+            }
+        }
+        hull.filter(|out| out.iter().all(|x| x.is_finite()))
+    }
+
     /// `S − about` at the point `(u, v)`, enclosed.
     fn at(&self, u: f64, v: f64, about: [f64; 3]) -> Option<I3> {
         let (u, v) = (Ivl::from(u), Ivl::from(v));
@@ -927,6 +1017,31 @@ impl LineNet {
         let out = i3(p.at(0, 0));
         out.iter().all(|x| x.is_finite()).then_some(out)
     }
+}
+
+/// The control points, in one direction of a net of `count` points of degree `degree` over
+/// `knots`, whose basis functions are not zero everywhere on `x`: the `k` with
+/// `t_k <= x.hi` and `t_{k+degree+1} >= x.lo` (the closed support, so a point whose function
+/// only touches `x` at an end is read too). Empty where the knots are not `count + degree + 1`
+/// finite values in ascending order.
+fn reaching(knots: &[f64], degree: usize, count: usize, x: Ivl) -> core::ops::Range<usize> {
+    let (Some(starts), Some(ends)) = (
+        knots.get(..count),
+        degree
+            .checked_add(1)
+            .and_then(|from| knots.get(from..from.checked_add(count)?)),
+    ) else {
+        return 0..0;
+    };
+    // (a point left out would leave its part of the surface out of the hull: the search
+    // below reads the knots as finite and ascending, so any other knot vector has none)
+    if knots.len() != count.saturating_add(degree).saturating_add(1)
+        || !knots.iter().all(|t| t.is_finite())
+        || knots.windows(2).any(|w| matches!(w, [a, b] if a > b))
+    {
+        return 0..0;
+    }
+    ends.partition_point(|&t| t < x.lo)..starts.partition_point(|&t| t <= x.hi)
 }
 
 /// Whether the net closes exactly in u (`in_u`, else in v): at least two rows of control
@@ -1453,6 +1568,53 @@ impl ScratchLine {
         length_squared(&cross(self.d, r)).lo > self.tol_cross2
     }
 
+    /// Whether the points `S − P` over the box `[u, v]` are all farther than the tolerance
+    /// from the line, by the slope form of `c = D × (S − P)` about the box's middle: `s_mid`
+    /// encloses `S − P` at `(u.mid(), v.mid())`, and `s_u`, `s_v` the partials over the box.
+    ///
+    /// [`ScratchLine::farther`] reads an axis-aligned enclosure of `c`, whose width falls only
+    /// as fast as the box: where the surface runs along the line a distance `δ` away (two
+    /// copies of one body a little apart, #13766), it proves nothing until the boxes are about
+    /// `δ` across, and the boxes left to cut grow with the square of `1 / δ`. Here, by the mean
+    /// value theorem on each coordinate, every `c` over the box lies in
+    /// `c_mid + (D × s_u) Δu + (D × s_v) Δv`, with `Δu`, `Δv` the box's offsets from its
+    /// middle. Projected on the fixed direction `m = mid(c_mid)`, the one from the line to the
+    /// surface's middle point, it bounds `m · c` from below by `ℓ > 0` (or from above by `−ℓ`);
+    /// Cauchy–Schwarz then gives `|c| ≥ ℓ / |m|`, and the box is excluded when
+    /// `ℓ² > (tol |D|)² |m|²`. The bound's slack is the change of the surface's direction over
+    /// the box, which falls with the square of its size, so a box is excluded once it is
+    /// about `√δ` across. Every step is rounded outward, so a box is excluded only when every
+    /// point of the surface over it is farther than the tolerance: no root is lost, and only
+    /// boxes [`ScratchLine::farther`] would have cut further are dropped. `false` wherever
+    /// the projection or `|m|` cannot be bounded away from zero.
+    ///
+    /// Pinned by `a_surface_along_the_line_just_past_the_tolerance_is_excluded`: without it,
+    /// that line's boxes are left at the floor instead of excluded.
+    fn farther_by_slopes(&self, u: Ivl, v: Ivl, s_mid: &I3, s_u: &I3, s_v: &I3) -> bool {
+        let c_mid = cross(self.d, s_mid);
+        let m = mids(&c_mid);
+        let mm = length_squared(&m.map(Ivl::from));
+        if !(mm.lo > 0.0) || !mm.is_finite() {
+            return false;
+        }
+        let (um, vm) = (Ivl::from(u.mid()), Ivl::from(v.mid()));
+        let du = (Ivl::from(u.lo) - um).hull(Ivl::from(u.hi) - um);
+        let dv = (Ivl::from(v.lo) - vm).hull(Ivl::from(v.hi) - vm);
+        let along =
+            dot(m, &c_mid) + dot(m, &cross(self.d, s_u)) * du + dot(m, &cross(self.d, s_v)) * dv;
+        if !along.is_finite() {
+            return false;
+        }
+        let least = if along.lo > 0.0 {
+            along.lo
+        } else if along.hi < 0.0 {
+            -along.hi
+        } else {
+            return false;
+        };
+        (Ivl::from(least) * Ivl::from(least)).lo > (Ivl::from(self.tol_cross2) * mm).hi
+    }
+
     /// The line parameters of the feet of the points `r + P` widened by the tolerance:
     /// as Krawczyk's steps start from them, and rounded outward (the enclosure the
     /// verdicts read).
@@ -1931,6 +2093,16 @@ fn enclose_strip_within(
                 token.check(OP)?;
             }
         }
+        // a box whose control points all lie farther from the line than the tolerance holds
+        // no point of the surface nearer: excluded without an enclosure, which costs a piece
+        // per pair of knot spans the box crosses (a strip the traversal culled is mostly such
+        // a box, and may cross most of the spans of a large face); it counts as no enclosure
+        if net
+            .control_hull(b.u, b.v, line.p)
+            .is_some_and(|r| line.farther(&r))
+        {
+            continue;
+        }
         out.boxes += 1;
         // a box that cannot be enclosed is halved across its wider side
         let wider = |t: Option<Ivl>| {
@@ -1968,6 +2140,7 @@ fn enclose_strip_within(
         // halved as step 4 halves, down to the floor of step 3 (across its wider side where
         // its partials cannot be enclosed)
         let halved = match enclosed(net, &line, b.u, b.v) {
+            Some(e) if line.farther_by_slopes(b.u, b.v, &e.s_mid, &e.s_u, &e.s_v) => continue,
             Some(e) => cuts(&line, b, &e.s_u, &e.s_v)
                 .filter(|c| c.cut_u || c.cut_v)
                 .map(|c| {
@@ -2055,7 +2228,7 @@ impl Exclude<'_> {
         let Some(e) = enclosed(net, line, b.u, b.v) else {
             return Cut::Kept(r);
         };
-        if line.farther(&e.r) {
+        if line.farther(&e.r) || line.farther_by_slopes(b.u, b.v, &e.s_mid, &e.s_u, &e.s_v) {
             return Cut::Excluded;
         }
         let (_, feet) = line.feet(&e.r);
@@ -6216,7 +6389,7 @@ fn visit(net: &LineNet, line: &ScratchLine, b: Scratch) -> Visit {
     };
 
     // 1. farther than the tolerance from the line everywhere, or off the line's own interval
-    if line.farther(&r) {
+    if line.farther(&r) || line.farther_by_slopes(b.u, b.v, &s_mid, &s_u, &s_v) {
         return Visit::ExcludedByDistance;
     }
     // (Krawczyk's steps start from `t`; the verdicts read its enclosure `feet`)
@@ -6590,6 +6763,7 @@ pub(crate) struct SolvedLeaf {
 ///
 /// A cancel.
 pub(crate) fn search(
+    k: &Kernel,
     net: &LineNet,
     line: &PassLine,
     leaves: &[SolvedLeaf],
@@ -6611,8 +6785,12 @@ pub(crate) fn search(
     // the records the drop and the components read, bounded (`MAX_SOLVE_BOXES`)
     let mut records = 0_usize;
     let mut over_budget = false;
+    let mut ahead = isolated_ahead(k, net, line, leaves, &sides, cancel).map(Vec::into_iter);
     for (job, job_sides) in leaves.iter().zip(&sides) {
-        let found = isolate(net, line, &job.domain, &job.interval, job_sides, cancel)?;
+        let found = match ahead.as_mut().and_then(Iterator::next) {
+            Some(found) => found?,
+            None => isolate(net, line, &job.domain, &job.interval, job_sides, cancel)?,
+        };
         counters.add_line_pass(count(found.boxes), count(found.unshown), found.stop);
         counters.add_line_exclusion(count(found.exclusion.boxes), found.exclusion.out_of_budget);
         records = records.saturating_add(found.floor.len());
@@ -6686,6 +6864,46 @@ pub(crate) fn search(
         leaves: searched,
         components: comps,
     })
+}
+
+/// Not upstream: every leaf of `leaves` searched ([`isolate`]) on worker threads beside each
+/// other ([`crate::beside::work_beside`]), in their order. A leaf's search reads the net, the
+/// line, its domain, its line interval and its sides alone, each worker on a net of its own
+/// with the memo its thread keeps ([`LineNetParts::on_this_thread`]: the enclosures computed
+/// afresh, bit for bit), so it finds what [`search`] finds itself; [`search`] takes them in
+/// its order and stops at the first that fails, as before. `None`, before anything is made,
+/// for fewer than two leaves, where the helper declines ([`crate::beside::declines`]) or
+/// `cancel` counts its polls (polls on several threads would count in another order), or
+/// where nothing is worked out beside each other: [`search`] then searches every leaf itself.
+fn isolated_ahead(
+    k: &Kernel,
+    net: &LineNet,
+    line: &PassLine,
+    leaves: &[SolvedLeaf],
+    sides: &[LeafSides],
+    cancel: Option<&CancelToken>,
+) -> Option<Vec<Result<Isolation>>> {
+    if leaves.len() < 2
+        || crate::beside::declines(k)
+        || cancel.is_some_and(CancelToken::counts_polls)
+    {
+        return None;
+    }
+    let parts = net.parts();
+    // (a leaf's search takes no kernel: nothing is counted on the workers')
+    let made = crate::beside::work_beside(k, leaves.len(), |_, i| {
+        let (job, job_sides) = (leaves.get(i)?, sides.get(i)?);
+        let own = parts.on_this_thread();
+        Some(isolate(
+            &own,
+            line,
+            &job.domain,
+            &job.interval,
+            job_sides,
+            cancel,
+        ))
+    })?;
+    made.into_iter().map(|(found, _)| found).collect()
 }
 
 /// The inputs a [`Search`] is a function of, bit for bit (module docs, "Reuse within an

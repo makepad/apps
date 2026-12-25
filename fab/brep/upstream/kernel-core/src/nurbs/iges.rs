@@ -633,7 +633,7 @@ pub fn iges_126_curve(entity: &Entity126<'_>) -> Result<Curve> {
 /// knots are corrected with [`correct_surface_knots`].
 ///
 /// Errors with [`NurbsFailure::Degree`] for a degree outside `1..=MAX_DEGREE`,
-/// [`NurbsFailure::Weight`] for a weight outside `[WEIGHT_MIN, WEIGHT_MAX]`,
+/// [`NurbsFailure::Weight`] for a weight outside `[WEIGHT_MIN, WEIGHT_MAX]` or NaN,
 /// [`NurbsFailure::Knots`] from [`validate`] (u first), and as [`clamp_surface`] /
 /// [`correct_surface_knots`]; with `InvalidInput` when an array is shorter than the
 /// indices and degrees say.
@@ -681,7 +681,8 @@ pub fn iges_128_surface(entity: &Entity128<'_>) -> Result<Surface> {
     let mut rat = false;
     for row in w {
         for &wij in row.get(..=mm).unwrap_or(&[]) {
-            if wij < WEIGHT_MIN || wij > WEIGHT_MAX {
+            // `contains` is false for NaN, which upstream's `w < MIN || w > MAX` let through
+            if !(WEIGHT_MIN..=WEIGHT_MAX).contains(&wij) {
                 return Err(SolidError::nurbs(OP_128, NurbsFailure::Weight));
             }
             if wij != w00 {

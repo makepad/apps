@@ -63,6 +63,18 @@
 //!   unknown, say) is merged as upstream. Upstream compares the two gaps as they are,
 //!   rounding noise: which loop owned a seam crossing then changed with the model's
 //!   scale (#18342, `query.face_p4` gen0381).
+//! - **A split edge's halves by an interval's ends (solidcore-native, #29150).** When a
+//!   vertex splits an edge, `MergePointClass` moves each interval that runs along the old
+//!   edge to one of the two halves by dropping its midpoint onto both, for every interval
+//!   at every split: a curve along an edge in `n` intervals costs of the order of `n²`
+//!   closest-point solves. Here an interval whose two ends are both on one half, and not
+//!   both on the other (an end classified to a half is on it; an end at a vertex is on
+//!   each half that vertex ends), takes that half with no drop; any other is dropped as
+//!   upstream, after a cancellation poll. The two agree wherever the interval
+//!   does run along the edge. They differ for an interval whose midpoint is off the edge
+//!   by more than the tolerance (a curve that doubles back, classified as along the edge
+//!   all the same): upstream then takes the nearer of two missed drops, which can be the
+//!   half that neither end is on.
 //! - **Out-params.** `FindInterval` returns a [`FoundInterval`]; `InsertPointClass` returns
 //!   `rbInsertionMade`; `sm_ChangeEdgePointClassToNearVertex` returns
 //!   `rbChangedToVertexFlag`; `MergePointClass`'s optional output arrays are
@@ -104,7 +116,7 @@
 //!   whose stub still names `curve.curve_p2`) is [`curve_is_degenerate`] here for the one
 //!   case this file needs (an explicit tolerance).
 
-use crate::curve::curve::p2::{Curve, CurveKind};
+use crate::curve::curve::p2::{Curve, CurveKind, CurvePieces};
 use crate::error::{ignore_status, EntityRef, Result, SolidError};
 use crate::geom::certified::{next_down, next_up};
 use crate::geom::extent1d::Extent1d;
@@ -118,6 +130,7 @@ use crate::intersect::curve_class::p1::{
     object_dimension, src_zone_tol_3d_of, xsect_tol_2d_or_3d_for_classify_pair,
     CurveClassification, CurveInterval, IntervalPosition,
 };
+use crate::intersect::curve_class::p5::contained_mid;
 use crate::intersect::curve_class::p6::{Imprint, MergeIntervalBrep, Mutable, ReadOnly};
 use crate::intersect::curve_class::p7::{edge_of, vertex_of, CoincidentMaybe};
 use crate::intersect::point_class::{
@@ -396,6 +409,64 @@ pub fn curve_is_degenerate(
     }
 }
 
+/// Not upstream (tangency-labs/solidcore#3700): the ends of `this`, an interval of a
+/// classification of `curve`, and of `mate`, the same interval of the other classification
+/// of the curve, are two points: farther apart than the larger of the tolerances they are
+/// known to (`zone_tol_3d`, the larger of the two classifications' zone tolerances, and each
+/// end's deviation, zone tolerance and object's zone tolerance, in both classifications), the
+/// rule of "One point or two" (`docs/booleans.md`). The curve
+/// classification and the proto stage treat a piece shorter than the intersection
+/// tolerance, the sum of the zone tolerances, as a point, though the proto vertices keep its
+/// two ends apart. A wall triangle of a faceted body whose corner lies 1.4e-5 below a cutting
+/// plane is crossed over 7e-7 between two of its edges, past the tolerance of 5e-7 and short
+/// of the sum: the crossing was removed, on the triangles beside it the piece of the curve
+/// past the corner edge gave its range to the crossing, which then ended 7e-7 from the point
+/// on the edge it was classified at, and the proto edge between the crossing's two proto
+/// vertices was not made. The loop was left open there. A 2D classification curve's piece,
+/// and a NaN distance, are not two points.
+///
+/// Not upstream (#32502): the ends must be farther apart than the reach by more than
+/// [`TWO_POINTS_MARGIN`] of it. Ends exactly the reach apart are one point, since either may
+/// lie where the other is, and the two lengths are then often one length read twice. Where
+/// a block's top corner lies g inside two walls of a box, the line where its top plane
+/// crosses one wall has an end piece g long, from the wall's corner edge to the foot of the
+/// corner, and that end's deviation, its distance from the corner, is g too. Read sharply,
+/// rounding chose at each corner and pose, and where it chose two points at g 1.9e-5 the
+/// union was refused. The two lengths differ by rounding alone: 1e-16 near the origin, and
+/// far from it, where the boolean moves the operands near the origin, by the rounding of
+/// that move (2.8e-11 at 1e5). The margin is far above both and far below a real gap (#3700's
+/// ends 7e-7 apart at a reach of 5e-7 are 40% past it).
+///
+/// # Errors
+///
+/// Those of the objects' zone tolerances and of evaluating `curve`.
+pub(crate) fn interval_ends_are_two_points<O: ClassObject>(
+    k: &Kernel,
+    geometry: &impl ClassGeometry<O>,
+    this: &CurveInterval<O>,
+    mate: &CurveInterval<O>,
+    curve: &Curve,
+    zone_tol_3d: f64,
+) -> Result<bool> {
+    if curve.dim() == 2 {
+        return Ok(false);
+    }
+    let mut reach = zone_tol_3d;
+    for pc in [&this.start, &this.end, &mate.start, &mate.end] {
+        reach = reach
+            .max(pc.deviation())
+            .max(pc.src_zone_tol_3d())
+            .max(pc.obj_zone_tol_3d(k, geometry)?);
+    }
+    let start = curve.evaluate_point(k, this.interval.min())?;
+    let end = curve.evaluate_point(k, this.interval.max())?;
+    Ok(start.distance(end) > reach * (1.0 + TWO_POINTS_MARGIN))
+}
+
+/// How far past their reach two ends of a short piece must lie, as a fraction of the reach,
+/// to be two points ([`interval_ends_are_two_points`]): ends at the reach are one point.
+const TWO_POINTS_MARGIN: f64 = 1.0e-3;
+
 // ---- helpers ------------------------------------------------------------------------------
 
 fn unresolved(op: &'static str) -> SolidError {
@@ -412,6 +483,115 @@ fn cc_curve<'g, O: ClassObject, G: ClassGeometry<O>>(
         .curve()
         .ok_or_else(|| SolidError::invalid_input(op, "no classification curve"))?;
     geometry.curve(c).ok_or_else(|| unresolved(op))
+}
+
+/// Not upstream (#29150): the handles of the vertices that end `edge`, one of the two
+/// halves of a split edge (`None` for an end the edge or the adapter does not have, which
+/// then matches no classification).
+fn half_ends<O: ClassObject>(geometry: &impl ClassGeometry<O>, edge: O) -> Result<[Option<O>; 2]> {
+    let (b, e) = edge_of(geometry, edge, "SmEdge::GetVertex")?;
+    let v1 = topo_edge::vertex(b, e)?;
+    let v2 = topo_edge::other_vertex(b, e, v1)?;
+    Ok([v1, v2].map(|v| v.and_then(|v| geometry.topology_handle_in(b, EntityRef::Vertex(v)))))
+}
+
+/// Not upstream (#29150): the half of a split edge that an interval along the old edge
+/// runs along, where its two ends say. An end classified to a half is on it; an end at a
+/// vertex is on each half that vertex ends (the split vertex ends both). The interval
+/// runs along the one half both its ends are on. `None` where the ends leave it open: an
+/// end on neither half (in a face, say), ends on different halves (a curve that doubles
+/// back past the split), or any ends when the old edge was closed. The two halves of a
+/// closed edge share both their vertices, and an end at the edge's own vertex, where its
+/// parameter range starts and ends, is on both halves but is classified to only one of
+/// them, by its parameter: it may name the half the interval does not run along (#32351).
+fn half_between<O: ClassObject>(
+    start: &PointClassification<O>,
+    end: &PointClassification<O>,
+    halves: &[(O, [Option<O>; 2]); 2],
+) -> Option<O> {
+    let on =
+        |pc: &PointClassification<O>, (half, ends): &(O, [Option<O>; 2])| match pc.point_class() {
+            PointClassType::Edge => pc.object() == Some(*half),
+            PointClassType::Vertex => pc.object().is_some() && ends.contains(&pc.object()),
+            _ => false,
+        };
+    let [first, second] = halves;
+    if second.1.iter().all(|v| v.is_some() && first.1.contains(v)) {
+        return None;
+    }
+    match (
+        on(start, first) && on(end, first),
+        on(start, second) && on(end, second),
+    ) {
+        (true, false) => Some(first.0),
+        (false, true) => Some(second.0),
+        _ => None,
+    }
+}
+
+/// `MergePointClass`'s drops of an interval's midpoint `mid_pnt` onto the two halves
+/// `new_e1` and `new_e2` of a split edge, with progressively larger tolerances until it
+/// classifies to one of them: the half, or `None` when no tolerance up to 64 times the
+/// intersection tolerance classified it (the interval then keeps the old edge, as
+/// upstream).
+fn half_by_drops<O: ClassObject, G: ClassGeometry<O>>(
+    k: &Kernel,
+    geometry: &G,
+    mid_pnt: Point3,
+    src_zone_tol_3d: f64,
+    new_e1: O,
+    new_e2: O,
+) -> Result<Option<O>> {
+    // XSectTol3d(SrcCurve, pNewEdge)
+    let mut this_xsect_tol_3d = xsect_tol_3d_from_zones(
+        k,
+        src_zone_tol_3d,
+        object_zone_tol_3d(k, geometry, Some(new_e1))?,
+    );
+    let drop_onto = |edge: O, tol: f64| {
+        edge_curve(geometry, edge)?
+            .ok_or_else(|| SolidError::intersect(OP_MERGE, IntersectFailure::EdgeWithoutCurve))?
+            .drop_point(
+                k,
+                &edge_interval(geometry, edge)?,
+                mid_pnt,
+                None,
+                tol,
+                None,
+                SolverOperation::Normalize,
+            )
+    };
+
+    // drop interval midPoint to newE1 and newE2 with progressively larger
+    // tolerances until it can be classified to one of the new edges
+    let mut scale_tol = 1.0;
+    while scale_tol < 100.0 {
+        // when Ivl MidPt drops to NewE1 to tight tol - using normalize to
+        // stop short Ivls classifying to neighbor Ivl EndPts
+        let drop1 = drop_onto(new_e1, this_xsect_tol_3d)?;
+        if drop1.success && drop1.distance < this_xsect_tol_3d {
+            return Ok(Some(new_e1));
+        }
+
+        // drop interval midPoint to NewE2
+        let drop2 = drop_onto(new_e2, this_xsect_tol_3d)?;
+        if drop2.success && drop2.distance < this_xsect_tol_3d {
+            return Ok(Some(new_e2));
+        }
+        // both drops worked but were out of XSectTol3d - use the closest one
+        if drop1.success && drop2.success {
+            return Ok(Some(if drop1.distance < drop2.distance {
+                new_e1
+            } else {
+                new_e2
+            }));
+        }
+
+        // arrive here when both Drop attempts failed - increase dropTol and try again
+        scale_tol *= 2.0;
+        this_xsect_tol_3d *= 2.0;
+    } // end while dropping to NewE1 and NewE2
+    Ok(None)
 }
 
 /// `m_cpSurface1` (`None` for none).
@@ -475,6 +655,70 @@ fn interval_end_position(ivl: &CurveInterval<impl ClassObject>, end: IntervalPos
         ivl.interval.min()
     } else {
         ivl.interval.max()
+    }
+}
+
+/// Deferred boundary update produced by [`plan_boundary_split`] and applied only after the
+/// midpoint conflict check accepts the split insertion.
+#[derive(Clone, Copy)]
+struct PendingBoundaryEdit<O: ClassObject> {
+    position: IntervalPosition,
+    boundary_param: f64,
+    replace_boundary: Option<PointClassification<O>>,
+}
+
+/// Orders the existing boundary `(found_pc, found_param)` and incoming `(new_pc, new_param)`
+/// in monotone parameter order without mutating the classification yet, returning the deferred
+/// boundary update and the inner `(split_pc, split_param)` to insert.
+fn plan_boundary_split<O: ClassObject>(
+    position: IntervalPosition,
+    found_pc: PointClassification<O>,
+    found_param: f64,
+    new_pc: PointClassification<O>,
+    new_param: f64,
+) -> (PendingBoundaryEdit<O>, PointClassification<O>, f64) {
+    if position == IntervalPosition::Start {
+        if new_param < found_param {
+            (
+                PendingBoundaryEdit {
+                    position,
+                    boundary_param: new_param,
+                    replace_boundary: Some(new_pc),
+                },
+                found_pc,
+                found_param,
+            )
+        } else {
+            (
+                PendingBoundaryEdit {
+                    position,
+                    boundary_param: found_param,
+                    replace_boundary: None,
+                },
+                new_pc,
+                new_param,
+            )
+        }
+    } else if new_param > found_param {
+        (
+            PendingBoundaryEdit {
+                position,
+                boundary_param: new_param,
+                replace_boundary: Some(new_pc),
+            },
+            found_pc,
+            found_param,
+        )
+    } else {
+        (
+            PendingBoundaryEdit {
+                position,
+                boundary_param: found_param,
+                replace_boundary: None,
+            },
+            new_pc,
+            new_param,
+        )
     }
 }
 
@@ -664,8 +908,16 @@ impl<O: ClassObject> CurveClassification<O> {
             }
 
             // done - when parameter is effectively equal to interval max - SM_IP_END
-            // (unless it is strictly inside and a distinct point in 3D: see below)
-            if param > ivl.max() - eff_zero_param
+            // (unless it is strictly inside and a distinct point in 3D: see below).
+            // On an interval shorter than `eff_zero_param`, a parameter near both ends
+            // belongs to the closer end first (e.g. `param == ivl.min()` matches `Start`).
+            let near_end = param > ivl.max() - eff_zero_param;
+            let near_start =
+                param >= ivl.min() - eff_zero_param && param < ivl.min() + eff_zero_param;
+            let prefer_start =
+                near_start && near_end && (param - ivl.min()).abs() < (ivl.max() - param).abs();
+            if near_end
+                && !prefer_start
                 && !self.distinct_from_end(
                     k,
                     geometry,
@@ -681,8 +933,7 @@ impl<O: ClassObject> CurveClassification<O> {
             }
 
             // done - when parameter is effectively equal to interval min - SM_IP_START
-            if param >= ivl.min() - eff_zero_param
-                && param < ivl.min() + eff_zero_param
+            if near_start
                 && !self.distinct_from_end(
                     k,
                     geometry,
@@ -1053,6 +1304,57 @@ impl<O: ClassObject> CurveClassification<O> {
         )
     }
 
+    /// Applies a deferred boundary update chosen by [`plan_boundary_split`] once the split
+    /// insertion has passed its midpoint conflict check.
+    fn apply_boundary_split(
+        &mut self,
+        k: &Kernel,
+        geometry: &impl ClassGeometry<O>,
+        index: usize,
+        edit: PendingBoundaryEdit<O>,
+    ) -> Result<()> {
+        if edit.position == IntervalPosition::Start {
+            ignore_status(edit_interval_min(
+                k,
+                geometry,
+                self,
+                index,
+                edit.boundary_param,
+                false,
+            ))?;
+            if let Some(new_pc) = edit.replace_boundary {
+                if let Some(slot) = slot_mut(self, index) {
+                    slot.start = new_pc;
+                }
+                if index > 0 {
+                    if let Some(prev) = slot_mut(self, index - 1) {
+                        prev.end = new_pc;
+                    }
+                }
+            }
+        } else {
+            ignore_status(edit_interval_max(
+                k,
+                geometry,
+                self,
+                index,
+                edit.boundary_param,
+                false,
+            ))?;
+            if let Some(new_pc) = edit.replace_boundary {
+                if let Some(slot) = slot_mut(self, index) {
+                    slot.end = new_pc;
+                }
+                if index + 1 < self.size() {
+                    if let Some(next) = slot_mut(self, index + 1) {
+                        next.start = new_pc;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// `InsertPointClass` over either kind of adapter.
     pub(super) fn insert_point_class_in(
         &mut self,
@@ -1069,6 +1371,8 @@ impl<O: ClassObject> CurveClassification<O> {
 
         // locals
         let mut do_insertion = force_insertion;
+        let mut insert_pc = *point_class;
+        let mut pending_boundary_edit: Option<PendingBoundaryEdit<O>> = None;
         let pt_class_type = point_class.point_class();
         let pt_class_deviation = point_class.deviation();
         let pt_class_zone_tol_3d = point_class.obj_zone_tol_3d(k, geometry)?;
@@ -1231,33 +1535,20 @@ impl<O: ClassObject> CurveClassification<O> {
 
                 // When both PtClass Deviations are effectively zero
                 if pt_class_zero_deviation && ivl_end_pt_zero_deviation {
-                    // when the preSnap parameters are distinct - make a short interval
+                    // when the preSnap parameters are distinct - make a short interval,
+                    // keeping the boundary and interior point in monotone parameter order
+                    // so the split does not invert or overlap the interval.
                     if pre_snap_param_count == 2 {
-                        // make sure current interval ends on foundPreSnapParam. Since we
-                        // are making a short (sub tolerance) interval, send FALSE so we
-                        // don't call CollapseInterval
-                        if position == IntervalPosition::Start {
-                            ignore_status(edit_interval_min(
-                                k,
-                                geometry,
-                                self,
-                                index,
-                                ivl_end_pt_pre_snap_param,
-                                false,
-                            ))?;
-                        } else {
-                            ignore_status(edit_interval_max(
-                                k,
-                                geometry,
-                                self,
-                                index,
-                                ivl_end_pt_pre_snap_param,
-                                false,
-                            ))?;
-                        }
-
-                        // schedule insertion of new point at InputPreSnapParam
-                        curve_param = pt_class_pre_snap_param;
+                        let (edit, split_pc, split_param) = plan_boundary_split(
+                            position,
+                            *boundary,
+                            ivl_end_pt_pre_snap_param,
+                            *point_class,
+                            pt_class_pre_snap_param,
+                        );
+                        pending_boundary_edit = Some(edit);
+                        insert_pc = split_pc;
+                        curve_param = split_param;
                         do_insertion = true;
                     } else {
                         // the preSnap parameters are the same (upstream: SE_MSG only).
@@ -1341,30 +1632,19 @@ impl<O: ClassObject> CurveClassification<O> {
                 // tolerance
                 else if !pt_class_zero_deviation && !ivl_end_pt_zero_deviation {
                     // treat this just like intersecting two vertices tightly: if they have
-                    // distinct preSnapParameters - insert a short segment, else SE_MSG only
+                    // distinct preSnapParameters - insert a short segment in monotone
+                    // parameter order, else SE_MSG only
                     if pre_snap_param_count == 2 {
-                        if position == IntervalPosition::Start {
-                            ignore_status(edit_interval_min(
-                                k,
-                                geometry,
-                                self,
-                                index,
-                                ivl_end_pt_pre_snap_param,
-                                false,
-                            ))?;
-                        } else {
-                            ignore_status(edit_interval_max(
-                                k,
-                                geometry,
-                                self,
-                                index,
-                                ivl_end_pt_pre_snap_param,
-                                false,
-                            ))?;
-                        }
-
-                        // schedule insertion of new point at InputPreSnapParam
-                        curve_param = pt_class_pre_snap_param;
+                        let (edit, split_pc, split_param) = plan_boundary_split(
+                            position,
+                            *boundary,
+                            ivl_end_pt_pre_snap_param,
+                            *point_class,
+                            pt_class_pre_snap_param,
+                        );
+                        pending_boundary_edit = Some(edit);
+                        insert_pc = split_pc;
+                        curve_param = split_param;
                         do_insertion = true;
                     }
                 }
@@ -1440,14 +1720,21 @@ impl<O: ClassObject> CurveClassification<O> {
 
         // when inserting a PointClassification
         if position == IntervalPosition::Inside || do_insertion {
-            // error case - conflicting classification objects
+            // error case - conflicting classification objects (checked before applying any
+            // deferred boundary update so a rejected insertion leaves the interval untouched)
             if ivl.mid.point_class() != PointClassType::Unknown
-                && ivl.mid.object() != point_class.object()
+                && (ivl.mid.object() != point_class.object()
+                    || ivl.mid.object() != insert_pc.object())
             {
                 // Sorry we can't insert anything here because it already has a
                 // classification (upstream only warns, SM_DBG_WARN)
                 return Ok(false);
             }
+
+            if let Some(edit) = pending_boundary_edit {
+                self.apply_boundary_split(k, geometry, index, edit)?;
+            }
+            let ivl = *self.at(index)?;
 
             // execute the insertion
             insertion_made = true;
@@ -1458,13 +1745,13 @@ impl<O: ClassObject> CurveClassification<O> {
             // Set the PointClass between the two intervals to be the given PointClass.
             {
                 let ivl1 = self.at_mut(index)?;
-                ivl1.end = *point_class;
+                ivl1.end = insert_pc;
                 ivl1.interval = Extent1d::from_min_max(ivl1.interval.min(), curve_param);
                 ivl1.mid.unset_parameters();
             }
             {
                 let ivl2 = self.at_mut(index + 1)?;
-                ivl2.start = *point_class;
+                ivl2.start = insert_pc;
                 ivl2.interval = Extent1d::from_min_max(curve_param, ivl2.interval.max());
                 ivl2.mid.unset_parameters();
             }
@@ -1688,6 +1975,11 @@ impl<O: ClassObject> CurveClassification<O> {
         // when a vertex splits an existing edge - set interval m_pObject = One of NewEdges
         if let [new_e1, new_e2] = new_edges[..] {
             let (k, geometry) = (a.kernel(), a.geometry());
+            // Not upstream (#29150): the vertices that end each half
+            let halves = [
+                (new_e1, half_ends(geometry, new_e1)?),
+                (new_e2, half_ends(geometry, new_e2)?),
+            ];
             // update old edge pointers
 
             // for every classification interval
@@ -1734,85 +2026,31 @@ impl<O: ClassObject> CurveClassification<O> {
 
                 // update CurveInterval.m_vMid PtClassification EDGE ptr
                 if self.at(i)?.mid.object() == old_edge {
-                    // evaluate interval midPoint position
-                    let curve = cc_curve(self, geometry, OP_MERGE)?;
-                    let mid_pnt = curve.evaluate_point(k, self.at(i)?.interval.evaluate(0.5))?;
-
-                    // XSectTol3d(SrcCurve, pNewEdge)
-                    let mut this_xsect_tol_3d = xsect_tol_3d_from_zones(
-                        k,
-                        src_zone_tol_3d,
-                        object_zone_tol_3d(k, geometry, Some(new_e1))?,
-                    );
-
-                    // drop interval midPoint to newE1 and newE2 with progressively larger
-                    // tolerances until it can be classified to one of the new edges
-                    let mut scale_tol = 1.0;
-                    while scale_tol < 100.0 {
-                        // when Ivl MidPt drops to NewE1 to tight tol - using normalize to
-                        // stop short Ivls classifying to neighbor Ivl EndPts
-                        let drop1 = edge_curve(geometry, new_e1)?
-                            .ok_or_else(|| {
-                                SolidError::intersect(OP_MERGE, IntersectFailure::EdgeWithoutCurve)
-                            })?
-                            .drop_point(
-                                k,
-                                &edge_interval(geometry, new_e1)?,
-                                mid_pnt,
-                                None,
-                                this_xsect_tol_3d,
-                                None,
-                                SolverOperation::Normalize,
-                            )?;
-
-                        if drop1.success && drop1.distance < this_xsect_tol_3d {
-                            // update midInterval Classification - and quit
-                            self.at_mut(i)?
-                                .mid
-                                .set_class_object(PointClassType::Edge, Some(new_e1));
-                            break;
-                        }
-
-                        // drop interval midPoint to NewE2
-                        let drop2 = edge_curve(geometry, new_e2)?
-                            .ok_or_else(|| {
-                                SolidError::intersect(OP_MERGE, IntersectFailure::EdgeWithoutCurve)
-                            })?
-                            .drop_point(
-                                k,
-                                &edge_interval(geometry, new_e2)?,
-                                mid_pnt,
-                                None,
-                                this_xsect_tol_3d,
-                                None,
-                                SolverOperation::Normalize,
-                            )?;
-                        if drop2.success && drop2.distance < this_xsect_tol_3d {
-                            // update midInterval Classification to NewE2
-                            self.at_mut(i)?
-                                .mid
-                                .set_class_object(PointClassType::Edge, Some(new_e2));
-                            break;
-                        }
-                        // both drops worked but were out of XSectTol3d - use the closest
-                        // one
-                        else if drop1.success && drop2.success {
-                            let closest = if drop1.distance < drop2.distance {
-                                new_e1
-                            } else {
-                                new_e2
-                            };
-                            self.at_mut(i)?
-                                .mid
-                                .set_class_object(PointClassType::Edge, Some(closest));
-                            break;
-                        }
-
-                        // arrive here when both Drop attempts failed - increase dropTol and
-                        // try again
-                        scale_tol *= 2.0;
-                        this_xsect_tol_3d *= 2.0;
-                    } // end while dropping to NewE1 and NewE2
+                    // Not upstream (#29150): an interval whose two ends are on one half
+                    // runs along that half. Upstream drops the midpoint of every interval
+                    // on the old edge onto the halves at every split, so a curve along an
+                    // edge in n intervals cost n * n / 2 closest-point solves and more;
+                    // only an interval whose ends leave it open is dropped now.
+                    let by_ends = {
+                        let ivl = self.at(i)?;
+                        half_between(&ivl.start, &ivl.end, &halves)
+                    };
+                    let half = if by_ends.is_some() {
+                        by_ends
+                    } else {
+                        k.check_cancelled(OP_MERGE)?;
+                        // evaluate interval midPoint position
+                        let curve = cc_curve(self, geometry, OP_MERGE)?;
+                        let mid_pnt =
+                            curve.evaluate_point(k, self.at(i)?.interval.evaluate(0.5))?;
+                        half_by_drops(k, geometry, mid_pnt, src_zone_tol_3d, new_e1, new_e2)?
+                    };
+                    if let Some(half) = half {
+                        // update midInterval Classification
+                        self.at_mut(i)?
+                            .mid
+                            .set_class_object(PointClassType::Edge, Some(half));
+                    }
                 } // end need to update midInterval edge classification check
             } // end iter each classification interval
         } // end split edge with new vertex check
@@ -1870,7 +2108,25 @@ impl<O: ClassObject> CurveClassification<O> {
                 if coin == Coincident::No && self.size() > 1 {
                     let curve = cc_curve(self, geometry, OP_CLEANUP)?;
                     let ivl = self.at(ii)?.interval;
-                    if curve_is_degenerate(k, Some(curve), &ivl, xsect_tol_3d)? {
+                    let two_points = if curve_is_degenerate(k, Some(curve), &ivl, xsect_tol_3d)? {
+                        Some(interval_ends_are_two_points(
+                            k,
+                            geometry,
+                            self.at(ii)?,
+                            other.at(ii)?,
+                            curve,
+                            src_zone_tol_3d.max(other.src_zone_tol_3d()),
+                        )?)
+                    } else {
+                        None
+                    };
+                    // Not upstream (tangency-labs/solidcore#3700): a piece whose ends are two
+                    // points is kept when it lies inside both objects
+                    // (`interval_ends_are_two_points`)
+                    let kept = two_points == Some(true)
+                        && contained_mid(self.at(ii)?.mid.point_class())
+                        && contained_mid(other.at(ii)?.mid.point_class());
+                    if two_points.is_some() && !kept {
                         coin = Coincident::Yes;
                         // Have to set eEndOfCM: doesn't matter except at ends of CC.
                         end_of_cm = if ii == 0 {
@@ -1878,29 +2134,49 @@ impl<O: ClassObject> CurveClassification<O> {
                         } else {
                             IntervalPosition::Start
                         };
+                        // Not upstream (tangency-labs/solidcore#3700): an end piece whose ends
+                        // are two points is cut off at the curve's end. Upstream's squeeze
+                        // gives its range to the neighbour, whose end then lies at the curve's
+                        // end, farther than its tolerance from the point it is classified at.
+                        // A closed curve's ends are one point, its last end set to its first
+                        // start after the merge, so its end pieces keep upstream's squeeze.
+                        if two_points == Some(true)
+                            && (ii == 0 || ii + 1 == self.size())
+                            && !curve.is_closed(k, &curve.natural_interval(), xsect_tol_3d)?
+                        {
+                            if ii == 0 {
+                                end_of_cm = IntervalPosition::Start;
+                            } else if ii + 1 == self.size() {
+                                end_of_cm = IntervalPosition::End;
+                            }
+                        }
 
                         // If Start and End are on different objects, set both to be the
                         // lower-dimensionality object.
-                        {
-                            let ci = self.at_mut(ii)?;
-                            let dim1 = object_dimension(ci.start.object());
-                            let dim2 = object_dimension(ci.end.object());
-                            if dim1 < dim2 {
-                                ci.end = ci.start;
-                            } else if dim2 < dim1 {
-                                ci.start = ci.end;
-                            }
-                        }
-                        {
-                            let ci = other.at_mut(ii)?;
-                            let dim1 = object_dimension(ci.start.object());
-                            let dim2 = object_dimension(ci.end.object());
-                            if dim1 < dim2 {
-                                ci.end = ci.start;
-                            } else if dim2 < dim1 {
-                                ci.start = ci.end;
-                            }
-                        }
+                        //
+                        // Not upstream (#30044): when one classification picks Start or End by
+                        // strictly lower dimensionality and the partner's two ends tie in
+                        // dimensionality (e.g. both on the same face), copy the same end on the
+                        // tied partner so the collapsed boundary keeps a matched curve-parameter
+                        // pair instead of pairing one side's `end` with the other side's `start`.
+                        let self_pick = {
+                            let ci = self.at(ii)?;
+                            object_dimension(ci.start.object())
+                                .cmp(&object_dimension(ci.end.object()))
+                        };
+                        let other_pick = {
+                            let ci = other.at(ii)?;
+                            object_dimension(ci.start.object())
+                                .cmp(&object_dimension(ci.end.object()))
+                        };
+                        let apply_pick =
+                            |ci: &mut CurveInterval<O>, pick: core::cmp::Ordering| match pick {
+                                core::cmp::Ordering::Less => ci.end = ci.start,
+                                core::cmp::Ordering::Greater => ci.start = ci.end,
+                                core::cmp::Ordering::Equal => {}
+                            };
+                        apply_pick(self.at_mut(ii)?, self_pick.then(other_pick));
+                        apply_pick(other.at_mut(ii)?, other_pick.then(self_pick));
                     }
                 } // end check for degenerate intervals
 
@@ -1955,23 +2231,42 @@ pub fn change_edge_point_class_to_near_vertex<O: ClassObject>(
         .object()
         .ok_or_else(|| missing_defect(OP_NEAR_VERTEX, PC_NO_OBJECT))?;
     let (edge_vertex1, edge_vertex2) = edge_vertices(geometry, edge)?;
-    let dist1 = vertex_point(geometry, edge_vertex1)?.distance(classify_point);
-    let dist2 = vertex_point(geometry, edge_vertex2)?.distance(classify_point);
+    let p1 = vertex_point(geometry, edge_vertex1)?;
+    let p2 = vertex_point(geometry, edge_vertex2)?;
+    let dist1 = p1.distance(classify_point);
+    let dist2 = p2.distance(classify_point);
 
     // We should not snap to vertices that are not within tolerances.
     let edge_zone_tol_3d = pc.obj_zone_tol_3d(k, geometry)?;
     let src_zone_tol_3d = pc.src_zone_tol_3d();
 
-    let xsect_tol_3d1 = xsect_tol_3d_from_zones(
+    let summed1 = xsect_tol_3d_from_zones(
         k,
         src_zone_tol_3d,
         object_zone_tol_3d(k, geometry, Some(edge_vertex1))?,
     );
-    let xsect_tol_3d2 = xsect_tol_3d_from_zones(
+    let summed2 = xsect_tol_3d_from_zones(
         k,
         src_zone_tol_3d,
         object_zone_tol_3d(k, geometry, Some(edge_vertex2))?,
     );
+    // A pole vertex bounds no material: its tolerance adds nothing, so snap to it only
+    // within the curve's own local reach there (docs/booleans.md, "Seams and poles").
+    let vertex_tol = |vertex: O, vpt: Point3, dist: f64, summed: f64| -> Result<f64> {
+        if dist >= summed || cc.face_known_seam_free() {
+            return Ok(summed);
+        }
+        if !super::p5::pole_of_face(geometry, vertex, cc.face())? {
+            return Ok(summed);
+        }
+        let Some(source) = cc.curve().and_then(|c| geometry.curve(c)) else {
+            return Ok(summed);
+        };
+        let reach = cc.source_reach_at_point(k, geometry, source, vpt)?;
+        Ok(reach.contact_tolerance(crate::geom::tol::xsect_tol3d(k, src_zone_tol_3d), summed))
+    };
+    let xsect_tol_3d1 = vertex_tol(edge_vertex1, p1, dist1, summed1)?;
+    let xsect_tol_3d2 = vertex_tol(edge_vertex2, p2, dist2, summed2)?;
 
     let accepts_native_vertex = |vertex| -> Result<bool> {
         if !cc.native_material_contacts() {
@@ -2337,6 +2632,7 @@ impl<O: ClassObject> CurveClassification<O> {
         let any_unclassified = [&ivl.start, &ivl.end]
             .iter()
             .any(|end| end.point_class() == PointClassType::Unknown);
+        let mut between_distinct_vertices = false;
         if candidates.is_empty() && any_unclassified {
             if let Some((fb, EntityRef::Face(f))) =
                 self.face().and_then(|face| geometry.topology_entity(face))
@@ -2353,6 +2649,30 @@ impl<O: ClassObject> CurveClassification<O> {
                     for e in topo_vertex::edges(vb, v, Some(f))? {
                         if let Some(h) = geometry.topology_handle_in(vb, EntityRef::Edge(e)) {
                             candidates.push(h);
+                        }
+                    }
+                }
+            }
+        } else if candidates.is_empty() {
+            // When both ends classify to distinct vertices of the face (e.g. a short edge
+            // whose curve-edge overlap was absorbed into its endpoint vertices), check any
+            // boundary edge of the face joining those two vertices.
+            if let (
+                Some((fb, EntityRef::Face(f))),
+                (PointClassType::Vertex, Some(start_v)),
+                (PointClassType::Vertex, Some(end_v)),
+            ) = (
+                self.face().and_then(|face| geometry.topology_entity(face)),
+                (ivl.start.point_class(), ivl.start.object()),
+                (ivl.end.point_class(), ivl.end.object()),
+            ) {
+                let (sb, sv) = vertex_of(geometry, start_v, "SmVertex::GetEdges")?;
+                let (eb, ev) = vertex_of(geometry, end_v, "SmVertex::GetEdges")?;
+                if core::ptr::eq(sb, fb) && core::ptr::eq(eb, fb) && sv != ev {
+                    for e in topo_vertex::common_edges(fb, sv, Some(ev), Some(f))? {
+                        if let Some(h) = geometry.topology_handle_in(fb, EntityRef::Edge(e)) {
+                            candidates.push(h);
+                            between_distinct_vertices = true;
                         }
                     }
                 }
@@ -2385,6 +2705,17 @@ impl<O: ClassObject> CurveClassification<O> {
             let on_edge = if straight {
                 let edge_ivl = edge_interval(geometry, edge)?;
                 straight_run_on_line(k, curve, &ivl.interval, target, &edge_ivl, xsect_tol_3d)?
+            } else if between_distinct_vertices {
+                // Both ends already match this boundary edge's two distinct vertices, so
+                // prove directly against the edge's full interval even when the edge is
+                // shorter than the combined intersection tolerance.
+                let edge_ivl = edge_interval(geometry, edge)?;
+                let runs =
+                    curve_runs_along(k, curve, &ivl.interval, target, &edge_ivl, xsect_tol_3d)?;
+                if runs {
+                    k.work_counters.add_curved_edge_run();
+                }
+                runs
             } else {
                 curve_piece_runs_along_edge(
                     k,
@@ -2431,6 +2762,173 @@ impl<O: ClassObject> CurveClassification<O> {
             }
         }
         Ok(first_raise)
+    }
+
+    /// Not upstream (#29376): a certified upper bound of the distance between the curve over
+    /// interval `index` and the piece of the open edge handle `edge` between the drops of the
+    /// interval's two ends, each point of either within the bound of the other
+    /// ([`run_along_gap_bound`], on enclosures, never on samples), with the two drops'
+    /// parameters on the edge, the interval's start first. `None` for a 2D classification
+    /// curve, an edge that is closed or has no 3D curve, an interval whose ends are within
+    /// `tol` of each other, a failed drop, two drops at one parameter, or a curve of a kind
+    /// with no enclosure. When an end drops `reach` or farther from the edge the bound is
+    /// not computed and is given as infinite: no bound under `reach` exists then.
+    ///
+    /// # Errors
+    ///
+    /// An unresolved handle or an index out of range; those of the evaluations and drops.
+    pub(crate) fn interval_gap_from_edge(
+        &self,
+        k: &Kernel,
+        geometry: &impl ClassGeometry<O>,
+        index: usize,
+        edge: O,
+        tol: f64,
+        reach: f64,
+    ) -> Result<Option<(f64, [f64; 2])>> {
+        let ivl = *self.at(index)?;
+        let curve = cc_curve(self, geometry, OP_EDGE_INTERVAL)?;
+        if curve.dim() != 3 || closed_edge(geometry, edge)? {
+            return Ok(None);
+        }
+        let Some(target) = edge_curve(geometry, edge)? else {
+            return Ok(None);
+        };
+        let ends = [
+            curve.evaluate_point(k, ivl.interval.min())?,
+            curve.evaluate_point(k, ivl.interval.max())?,
+        ];
+        // written so that a NaN distance refuses
+        if ends[0].distance(ends[1]).partial_cmp(&tol) != Some(core::cmp::Ordering::Greater) {
+            return Ok(None);
+        }
+        let mut params = [0.0; 2];
+        let mut far = false;
+        for (p, s) in ends.into_iter().zip(params.iter_mut()) {
+            let Some((d, param)) = drop_onto_edge(k, geometry, (edge, target), p, tol)? else {
+                return Ok(None);
+            };
+            // written so that a NaN distance counts as far
+            far |= d.partial_cmp(&reach) != Some(core::cmp::Ordering::Less);
+            *s = param;
+        }
+        let [s0, s1] = params;
+        if !(s0 < s1 || s1 < s0) {
+            return Ok(None);
+        }
+        if far {
+            return Ok(Some((f64::INFINITY, params)));
+        }
+        let gap = run_along_gap_bound(
+            k,
+            curve,
+            &ivl.interval,
+            target,
+            &Extent1d::from_min_max(s0.min(s1), s0.max(s1)),
+            tol,
+        )?;
+        Ok(gap.map(|g| (g, params)))
+    }
+
+    /// Not upstream (#29376): for the start and the end of interval `index`, whether the
+    /// curve there runs parallel to the curve of edge handle `edge` at the parameter of
+    /// `params` that end drops onto, either way, within the angle tolerance
+    /// ([`are_parallel`]); `false` for a zero or non-finite tangent, or an edge with no 3D
+    /// curve. Each tangent is read from inside the piece, as [`tangent_to_edge_at_ends`]
+    /// reads it.
+    ///
+    /// # Errors
+    ///
+    /// An unresolved handle or an index out of range; those of the evaluations.
+    pub(crate) fn interval_tangent_to_edge(
+        &self,
+        k: &Kernel,
+        geometry: &impl ClassGeometry<O>,
+        index: usize,
+        edge: O,
+        [s0, s1]: [f64; 2],
+    ) -> Result<[bool; 2]> {
+        let ivl = *self.at(index)?;
+        let curve = cc_curve(self, geometry, OP_EDGE_INTERVAL)?;
+        let Some(target) = edge_curve(geometry, edge)? else {
+            return Ok([false; 2]);
+        };
+        let tangent = |c: &Curve, u: f64, from_left: bool| -> Result<Option<Vec3>> {
+            let d = c.evaluate(k, u, 1, from_left, true)?;
+            Ok(d.get(1)
+                .copied()
+                .filter(|v| v.x.is_finite() && v.y.is_finite() && v.z.is_finite()))
+        };
+        let mut out = [false; 2];
+        for ((t, t_left, s, s_left), slot) in [
+            (ivl.interval.min(), true, s0, s0 < s1),
+            (ivl.interval.max(), false, s1, s1 < s0),
+        ]
+        .into_iter()
+        .zip(out.iter_mut())
+        {
+            *slot = match (tangent(curve, t, t_left)?, tangent(target, s, s_left)?) {
+                (Some(a), Some(b)) => are_parallel(a, b, None),
+                _ => false,
+            };
+        }
+        Ok(out)
+    }
+
+    /// Not upstream (#29376): classify interval `index` as on edge `edge`, whose tolerance
+    /// the caller has raised to the interval's certified distance from it
+    /// ([`Self::interval_gap_from_edge`], which gave `params`). An end within the tolerance
+    /// of one of the edge's vertices is on that vertex; any other end is on the edge at its
+    /// parameter in `params`.
+    ///
+    /// # Errors
+    ///
+    /// An unresolved handle or an index out of range; those of the evaluations.
+    pub(crate) fn set_interval_on_edge(
+        &mut self,
+        k: &Kernel,
+        geometry: &impl ClassGeometry<O>,
+        index: usize,
+        edge: O,
+        params: [f64; 2],
+    ) -> Result<()> {
+        let ivl = *self.at(index)?;
+        let curve = cc_curve(self, geometry, OP_EDGE_INTERVAL)?;
+        let ends = [
+            curve.evaluate_point(k, ivl.interval.min())?,
+            curve.evaluate_point(k, ivl.interval.max())?,
+        ];
+        let (eb, e) = edge_of(geometry, edge, "SmEdge::GetStartVertex")?;
+        let mut at_vertex: [Option<O>; 2] = [None; 2];
+        for v in [
+            topo_edge::start_vertex(eb, e)?,
+            topo_edge::end_vertex(eb, e)?,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let (vt, vp) = (topo_vertex::tolerance(eb, v)?, topo_vertex::point(eb, v)?);
+            for (p, slot) in ends.iter().zip(at_vertex.iter_mut()) {
+                if slot.is_none() && p.distance(vp) <= vt {
+                    *slot = geometry.topology_handle_in(eb, EntityRef::Vertex(v));
+                }
+            }
+        }
+        let at = self.at_mut(index)?;
+        at.mid.set_class_object(PointClassType::Edge, Some(edge));
+        for ((pc, vertex), param) in [&mut at.start, &mut at.end]
+            .into_iter()
+            .zip(at_vertex)
+            .zip(params)
+        {
+            if let Some(vertex) = vertex {
+                pc.set_class_object(PointClassType::Vertex, Some(vertex));
+            } else {
+                pc.set_class_object(PointClassType::Edge, Some(edge));
+                pc.set_t_param(param, false);
+            }
+        }
+        Ok(())
     }
 
     /// Classify interval `raise.index` as on edge `raise.edge`, with each end
@@ -2784,10 +3282,15 @@ fn piece_within_band(
     band: f64,
 ) -> Result<bool> {
     // written so that a NaN bound refuses
-    Ok(
-        pieces_apart_bound(k, curve, interval, edge_curve, edge_params, band)?
-            .is_some_and(|d| d < band),
-    )
+    Ok(pieces_apart_bound(
+        k,
+        &Pieces::of(curve),
+        interval,
+        &Pieces::of(edge_curve),
+        edge_params,
+        band,
+    )?
+    .is_some_and(|d| d < band))
 }
 
 /// A piece of a curve enclosed about its chord `[a, b]`: every point of the piece within
@@ -2811,6 +3314,23 @@ impl Tube {
             b: self.a,
             eb: self.ea,
             rho: self.rho,
+        }
+    }
+}
+
+/// A curve whose pieces [`piece_tube`] encloses, one after another.
+#[derive(Clone, Copy)]
+struct Pieces<'c> {
+    curve: &'c Curve,
+    /// The curve's certified control points ([`Curve::pieces`]), where it has them.
+    hulls: Option<CurvePieces<'c>>,
+}
+
+impl<'c> Pieces<'c> {
+    fn of(curve: &'c Curve) -> Self {
+        Self {
+            curve,
+            hulls: curve.pieces(),
         }
     }
 }
@@ -2857,8 +3377,13 @@ const CRV_ON_SURF_TUBE_PIECES: usize = 256;
 /// # Errors
 ///
 /// Those of the end evaluations, of the surface's copy and of the enclosure.
-fn piece_tube(k: &Kernel, curve: &Curve, interval: &Extent1d, tol: f64) -> Result<Option<Tube>> {
-    if let Some(points) = curve.piece_hull_points(interval) {
+fn piece_tube(
+    k: &Kernel,
+    &Pieces { curve, hulls }: &Pieces<'_>,
+    interval: &Extent1d,
+    tol: f64,
+) -> Result<Option<Tube>> {
+    if let Some(points) = hulls.and_then(|h| h.hull_points(interval)) {
         let (Some(&(a, ea)), Some(&(b, eb))) = (points.first(), points.last()) else {
             return Ok(None);
         };
@@ -2964,9 +3489,9 @@ fn chord_line(a: Point3, b: Point3, t0: f64, t1: f64, dim: u64) -> Option<Curve>
 /// Those of [`piece_tube`].
 fn pieces_apart_bound(
     k: &Kernel,
-    curve: &Curve,
+    curve: &Pieces<'_>,
     interval: &Extent1d,
-    other: &Curve,
+    other: &Pieces<'_>,
     other_params: [f64; 2],
     tol: f64,
 ) -> Result<Option<f64>> {
@@ -3039,11 +3564,12 @@ pub(crate) fn curve_runs_along(
     let mut pending = vec![(t0, t1, s0, s1)];
     let mut bounded = 0_usize;
     let mut circle_pair: Option<Option<CoplanarCircles>> = None;
+    let (mine, theirs) = (Pieces::of(curve), Pieces::of(other));
     while let Some((t0, t1, s0, s1)) = pending.pop() {
         let piece = Extent1d::from_min_max(t0, t1);
         // written so that a NaN bound refuses; two coplanar circles' arcs are proved in closed
         // form when their chords' enclosures are not tight enough
-        if pieces_apart_bound(k, curve, &piece, other, [s0, s1], tol)?.is_some_and(|d| d < tol)
+        if pieces_apart_bound(k, &mine, &piece, &theirs, [s0, s1], tol)?.is_some_and(|d| d < tol)
             || circle_pair
                 .get_or_insert_with(|| CoplanarCircles::prepare(curve, other, tol))
                 .as_mut()
@@ -3903,12 +4429,13 @@ fn run_along_gap_bound(
     let reversed =
         start.distance(other.evaluate_point(k, u1)?) < start.distance(other.evaluate_point(k, u0)?);
     let (s0, s1) = if reversed { (u1, u0) } else { (u0, u1) };
+    let (mine, theirs) = (Pieces::of(curve), Pieces::of(other));
     let bound = |t0: f64, t1: f64, s0: f64, s1: f64| -> Result<Option<f64>> {
         let b = pieces_apart_bound(
             k,
-            curve,
+            &mine,
             &Extent1d::from_min_max(t0, t1),
-            other,
+            &theirs,
             [s0, s1],
             tol,
         )?;
@@ -4229,6 +4756,48 @@ fn curve_piece_runs_along_edge<O: ClassObject>(
     interval: &Extent1d,
     tol: f64,
 ) -> Result<bool> {
+    let target = |short| {
+        let closed = closed_edge(geometry, edge)?;
+        if short && !closed {
+            return Ok(None);
+        }
+        Ok(Some((edge_interval(geometry, edge)?, closed)))
+    };
+    let runs = curve_matches_edge(k, (curve, interval), edge_crv, target, tol)?;
+    if runs {
+        k.work_counters.add_curved_edge_run();
+    }
+    Ok(runs)
+}
+
+/// Prove that a trimmed curve stays within `tol` of a trimmed edge. The drops of
+/// its ends choose the stretch, and [`curve_runs_along`] proves the whole pair on enclosures.
+/// If the ends of a short piece drop onto the same point of an open edge, that point is
+/// used in the proof.
+/// `closed` says the edge has one vertex at both ends, so a stretch may pass through its seam.
+///
+/// # Errors
+///
+/// Errors from evaluating the curves, dropping points, or bounding the curve pieces.
+pub fn curve_within_edge(
+    k: &Kernel,
+    curve: (&Curve, &Extent1d),
+    (edge_crv, edge_ivl): (&Curve, &Extent1d),
+    closed: bool,
+    tol: f64,
+) -> Result<bool> {
+    curve_matches_edge(k, curve, edge_crv, |_| Ok(Some((*edge_ivl, closed))), tol)
+}
+
+/// Resolve the target only after measuring the distance between the curve ends. The
+/// classifier can decline a short open run before it needs the edge interval.
+fn curve_matches_edge(
+    k: &Kernel,
+    (curve, interval): (&Curve, &Extent1d),
+    edge_crv: &Curve,
+    target: impl FnOnce(bool) -> Result<Option<(Extent1d, bool)>>,
+    tol: f64,
+) -> Result<bool> {
     let ends = [
         curve.evaluate_point(k, interval.min())?,
         curve.evaluate_point(k, interval.max())?,
@@ -4238,31 +4807,27 @@ fn curve_piece_runs_along_edge<O: ClassObject>(
     if apart.is_nan() {
         return Ok(false);
     }
-    let closed = closed_edge(geometry, edge)?;
-    if apart <= tol {
-        // one point: the piece runs along the edge only all the way round a closed one
-        let runs = closed
-            && curve_runs_along(
-                k,
-                curve,
-                interval,
-                edge_crv,
-                &edge_interval(geometry, edge)?,
-                tol,
-            )?;
-        if runs {
-            k.work_counters.add_curved_edge_run();
-        }
-        return Ok(runs);
+    let short = apart <= tol;
+    let Some((edge_ivl, closed)) = target(short)? else {
+        return Ok(false);
+    };
+    if short && closed {
+        // Close ends on a closed edge can bound a loop.
+        return curve_runs_along(k, curve, interval, edge_crv, &edge_ivl, tol);
     }
     let mut params = [0.0; 2];
     for (p, s) in ends.into_iter().zip(params.iter_mut()) {
-        let Some((_, param)) = drop_onto_edge(k, geometry, (edge, edge_crv), p, tol)? else {
+        let drop =
+            edge_crv.drop_point(k, &edge_ivl, p, None, tol, None, SolverOperation::Minimize)?;
+        if !drop.success {
             return Ok(false);
-        };
-        *s = param;
+        }
+        *s = drop.parameter;
     }
     let [s0, s1] = params;
+    if short && !closed && s0.is_finite() && s0 == s1 {
+        return piece_within_band(k, curve, interval, edge_crv, params, tol);
+    }
     // written so that a NaN parameter refuses
     if !(s0 < s1 || s1 < s0) {
         return Ok(false);
@@ -4276,10 +4841,7 @@ fn curve_piece_runs_along_edge<O: ClassObject>(
         tol,
     )?;
     if !runs && closed {
-        runs = runs_through_seam(k, geometry, (edge, edge_crv), curve, interval, params, tol)?;
-    }
-    if runs {
-        k.work_counters.add_curved_edge_run();
+        runs = runs_through_seam(k, (edge_crv, &edge_ivl), curve, interval, params, tol)?;
     }
     Ok(runs)
 }
@@ -4376,8 +4938,8 @@ fn tail_gap_within_vertex_ball<O: ClassObject>(
     Ok(gap.filter(|&g| g <= ball))
 }
 
-/// Not upstream (WR-305): whether `curve` over `interval` runs along the closed edge handle
-/// `edge` (its two ends one vertex, [`closed_edge`]), whose curve is `edge_crv`, through the
+/// Not upstream (WR-305): whether `curve` over `interval` runs along the closed edge with curve
+/// `edge_crv` and interval `edge_ivl`, through the
 /// edge's parameter seam, its ends dropping onto the edge at `[s0, s1]` (see
 /// [`curve_piece_runs_along_edge`], "A closed edge"): with a drop at one end of the edge's
 /// interval taken at its other end, or cut at the seam. `false` for a failed drop of the
@@ -4385,17 +4947,15 @@ fn tail_gap_within_vertex_ball<O: ClassObject>(
 ///
 /// # Errors
 ///
-/// An unresolved handle; those of the evaluations and of the drops.
-fn runs_through_seam<O: ClassObject>(
+/// Those of the evaluations and of the drops.
+fn runs_through_seam(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
-    (edge, edge_crv): (O, &Curve),
+    (edge_crv, edge_ivl): (&Curve, &Extent1d),
     curve: &Curve,
     interval: &Extent1d,
     [s0, s1]: [f64; 2],
     tol: f64,
 ) -> Result<bool> {
-    let edge_ivl = edge_interval(geometry, edge)?;
     let (e0, e1) = (edge_ivl.min(), edge_ivl.max());
     let (t0, t1) = (interval.min(), interval.max());
     // an end that drops onto the seam is at either end of the edge's interval

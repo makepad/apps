@@ -740,4 +740,83 @@
         assert!(lazy(&s), "the check kept a NURB on the cylinder");
     }
 
+    #[test]
+    fn near_singularity_trimmed_domain_stays_inside_domain() {
+        let k = Kernel::default();
+        // Bilinear surface `p(u, v) = (u, u * v, 0)` whose `u = 0` edge collapses to `(0, 0, 0)`.
+        let s = Surface::from(
+            BSplineSurface::create_bilinear_surface(
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(1.0, 0.0, 0.0),
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(1.0, 1.0, 0.0),
+            )
+            .unwrap(),
+        );
+        // 1. Collapsed-pole test: guess lies inside `trimmed` near the singular `u = 0` pole while
+        // the test point sits at `(0, -1e-13, 0)` where all `u = 0` values are identical within `tight_tol`.
+        let trimmed = Extent2d::from_bounds(0.0, 0.7, 1.0, 1.0);
+        let prev_uv = Point2::new(1e-9, 0.7001);
+        let test = Point3::new(0.0, -1e-13, 0.0);
+        let mut prev = SurfPtSolveStepper::new(
+            &k,
+            &s,
+            &trimmed,
+            test,
+            prev_uv,
+            1e-12,
+            1e-6,
+            SolverOperation::Minimize,
+        )
+        .unwrap();
+        assert!(prev.is_singular().unwrap().0);
+        let mut this = SurfPtSolveStepper::copy_of(&k, &prev);
+        let _reason = this.step(&k, &mut prev, true).unwrap();
+        assert!(
+            trimmed.contains_point(this.uv(), 0.0),
+            "near-singularity step escaped trimmed domain: {:?}",
+            this.uv()
+        );
+        let d = s.evaluate_point(&k, this.uv()).unwrap().distance(test);
+        assert!(
+            d <= 1e-12,
+            "unexpected pole distance {d}, uv={:?}",
+            this.uv()
+        );
+
+        // 2. Non-pole test: when the true unconstrained closer point `(0.8, 0.56, 0)` lies outside
+        // `trimmed_u = [0, 0.5] x [0.5, 1.0]`, distance-preserving fallback does not distort it beyond `tight_tol`.
+        let trimmed_u = Extent2d::from_bounds(0.0, 0.5, 0.5, 1.0);
+        let test_out = Point3::new(0.8, 0.56, 0.0);
+        let srf_domain = s.natural_uv_domain_with_nurb(&k).unwrap();
+        let unconstrained = s
+            .invert_point_near_singularity_for(&k, test_out, &srf_domain, prev_uv, 1e-12, false)
+            .unwrap();
+        let unconstrained_d = s
+            .evaluate_point(&k, unconstrained.uv)
+            .unwrap()
+            .distance(test_out);
+        let mut prev_out = SurfPtSolveStepper::new(
+            &k,
+            &s,
+            &trimmed_u,
+            test_out,
+            prev_uv,
+            1e-12,
+            1e-6,
+            SolverOperation::Minimize,
+        )
+        .unwrap();
+        let mut this_out = SurfPtSolveStepper::copy_of(&k, &prev_out);
+        let _ = this_out.step(&k, &mut prev_out, true).unwrap();
+        let d_out = s
+            .evaluate_point(&k, this_out.uv())
+            .unwrap()
+            .distance(test_out);
+        assert!(
+            d_out <= unconstrained_d + 1e-12,
+            "domain fallback distorted distance: {d_out} > {unconstrained_d}"
+        );
+    }
+
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

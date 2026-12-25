@@ -78,6 +78,43 @@ pub fn loop_crosses(segs: &[Seg2], group: &[usize], tol: f64) -> bool {
     false
 }
 
+/// Whether two separate bounded loops meet, including tangency. Unlike
+/// `loop_crosses`, they have no prescribed joins to discard. The same analytic
+/// line/arc intersections classify both checks; callers supply their input bound.
+#[must_use]
+pub fn loops_meet(a: &[Seg2], b: &[Seg2], tol: f64) -> bool {
+    a.iter().any(|a| {
+        b.iter().any(|b| {
+            // A proper crossing is independent of angle and tolerance. In particular,
+            // do not lose long, shallow crossings to line_line's parallel cutoff or
+            // to rounding when its intersection point is projected back onto a side.
+            if let (Seg2::Line { a: p, b: q }, Seg2::Line { a: r, b: s }) = (*a, *b) {
+                let orient = |a: Point2, b: Point2, c: Point2| {
+                    crate::geom::expansion::orient2d_sign([a.x, a.y], [b.x, b.y], [c.x, c.y])
+                };
+                let opposite = |a, b| {
+                    matches!(
+                        (a, b),
+                        (
+                            Some(std::cmp::Ordering::Less),
+                            Some(std::cmp::Ordering::Greater)
+                        ) | (
+                            Some(std::cmp::Ordering::Greater),
+                            Some(std::cmp::Ordering::Less)
+                        )
+                    )
+                };
+                if opposite(orient(p, q, r), orient(p, q, s))
+                    && opposite(orient(r, s, p), orient(r, s, q))
+                {
+                    return true;
+                }
+            }
+            !meets(a, b, &[], tol).is_empty()
+        })
+    })
+}
+
 /// Where two lines or arcs meet (where they overlap, the ends of the overlap), and their ends
 /// within `tol` of the other. Where both end at one of `joins`, that join is one meeting and
 /// the other comes from it.
@@ -251,3 +288,8 @@ fn circle_circle_from(c1: Point2, c2: Point2, join: Point2) -> Vec<Point2> {
     let foot = c1 + d * (w.dot(d) / len2);
     vec![join, foot * 2.0 - join]
 }
+
+#[cfg(test)]
+#[path = "crossing_tests.rs"]
+mod tests;
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

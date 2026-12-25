@@ -760,19 +760,7 @@ impl Extent3d {
     /// the farthest of its eight corners, which on each axis is the bound farther from `p`.
     #[must_use]
     pub fn max_distance_to_point(&self, p: Point3) -> f64 {
-        let far = |lo: f64, hi: f64, x: f64| {
-            if (x - lo).abs() >= (hi - x).abs() {
-                x - lo
-            } else {
-                hi - x
-            }
-        };
-        Vec3::new(
-            far(self.min.x, self.max.x, p.x),
-            far(self.min.y, self.max.y, p.y),
-            far(self.min.z, self.max.z, p.z),
-        )
-        .length()
+        cad_geom::vector::box_far_distance(self.min.to_array(), self.max.to_array(), p.to_array())
     }
 
     /// (not upstream) How far the box reaches from `origin` along `direction`, `[low, high]`:
@@ -1046,6 +1034,36 @@ impl Extent3d {
             || p.x > self.max.x + tol
             || p.y > self.max.y + tol
             || p.z > self.max.z + tol)
+    }
+
+    /// (not upstream) Whether `p` may lie within `reach` of a point this box holds up to the
+    /// rounding of working that point out: `false` only when, on some axis, `p` lies farther from
+    /// the box than `reach` and a margin for that rounding, `1e-6` of the largest coordinate and
+    /// `1e-9` against underflow ([`Extent3d::contains_point`] with that tolerance). A distance
+    /// measured from `p` to a segment between two such points is then above `reach` too, as each
+    /// of its roundings is a few units in the last place of that coordinate.
+    ///
+    /// Conservative (`true`) for an empty box, a number that is not finite, a negative `reach`,
+    /// and coordinates past `1e100` (squares and sums of three stay far from overflow).
+    #[must_use]
+    pub fn may_reach_point(&self, p: Point3, reach: f64) -> bool {
+        let finite = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+        if !finite(self.min)
+            || !finite(self.max)
+            || !finite(p)
+            || !reach.is_finite()
+            || reach < 0.0
+            || self.has_negative_volume()
+        {
+            return true;
+        }
+        let scale = [self.min, self.max, p].iter().fold(0.0_f64, |m, v| {
+            m.max(v.x.abs()).max(v.y.abs()).max(v.z.abs())
+        });
+        if scale > 1e100 {
+            return true;
+        }
+        self.contains_point(p, reach + scale * 1e-6 + 1e-9)
     }
 
     /// Upstream `ContainsLineSeg3d`: true when **either** end point is in the box

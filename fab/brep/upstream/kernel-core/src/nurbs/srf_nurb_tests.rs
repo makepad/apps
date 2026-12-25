@@ -181,6 +181,10 @@
             spline(8, 1, 9, 2, false),
             spline(5, 2, 7, 4, true),
             spline(4, 3, 6, 5, false),
+            // each direction's tables sized on its own: 8 x 4, 4 x 17, 17 x 8
+            spline(7, 1, 9, 2, true),
+            spline(1, 9, 2, 11, false),
+            spline(9, 5, 10, 6, true),
             bilinear(),
         ];
         let params = [-0.2, 0.0, 0.25, 1.0 / 3.0, 0.5, 0.75, 1.0, 1.3];
@@ -227,6 +231,81 @@
                                                 assert_eq!(
                                                     [a.x.to_bits(), a.y.to_bits(), a.z.to_bits()],
                                                     [b.x.to_bits(), b.y.to_bits(), b.z.to_bits()],
+                                                );
+                                            }
+                                        }
+                                    }
+                                    Err(e) => assert_eq!(r.err(), Some(e)),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn second_derivs_into_matches_derivs_bit_for_bit() {
+        let surfaces = [
+            spline(3, 1, 6, 4, false),
+            spline(1, 1, 3, 3, false),
+            spline(3, 2, 5, 5, true),
+            spline(3, 3, 6, 6, false),
+            spline(3, 3, 6, 6, true),
+            spline(8, 1, 9, 2, false),
+            spline(5, 2, 7, 4, true),
+            spline(4, 3, 6, 5, false),
+            spline(7, 1, 9, 2, true),
+            spline(1, 9, 2, 11, false),
+            spline(9, 5, 10, 6, true),
+            bilinear(),
+        ];
+        let params = [-0.2, 0.0, 0.25, 1.0 / 3.0, 0.5, 0.75, 1.0, 1.3];
+        let sides = [Side::Left, Side::Right];
+        for s in &surfaces {
+            let net = s.euclid_net().unwrap();
+            for &u in &params {
+                for &v in &params {
+                    for &ufl in &sides {
+                        for &vfl in &sides {
+                            for upper in [false, true] {
+                                let full = s.derivs_general(u, v, ufl, vfl, upper, 2, 2);
+                                let mut block = [[Vec3::new(9.0, 9.0, 9.0); 3]; 3];
+                                let r = s.second_derivs_into(u, v, ufl, vfl, upper, &mut block);
+                                let mut by_net = [[Vec3::new(7.0, 7.0, 7.0); 3]; 3];
+                                let rn = s.second_derivs_net_into(
+                                    Some(&net),
+                                    u,
+                                    v,
+                                    ufl,
+                                    vfl,
+                                    upper,
+                                    &mut by_net,
+                                );
+                                assert_eq!(r.is_ok(), rn.is_ok());
+                                if r.is_ok() {
+                                    for (a, b) in
+                                        block.iter().flatten().zip(by_net.iter().flatten())
+                                    {
+                                        assert_eq!(
+                                            [a.x.to_bits(), a.y.to_bits(), a.z.to_bits()],
+                                            [b.x.to_bits(), b.y.to_bits(), b.z.to_bits()]
+                                        );
+                                    }
+                                }
+                                match full {
+                                    Ok(full) => {
+                                        assert!(r.is_ok());
+                                        for k in 0..3 {
+                                            for l in 0..3 {
+                                                let (a, b) = (full[k][l], block[k][l]);
+                                                assert_eq!(
+                                                    [a.x.to_bits(), a.y.to_bits(), a.z.to_bits()],
+                                                    [b.x.to_bits(), b.y.to_bits(), b.z.to_bits()],
+                                                    "mismatch at ({k},{l}) deg={:?} rat={} uv=({u},{v}) upper={upper}: full={a:?} fast={b:?}",
+                                                    s.degrees(),
+                                                    s.is_rational(),
                                                 );
                                             }
                                         }
@@ -962,5 +1041,85 @@
         let fixed = s.is_closed_smooth_with_fixes(&pole_fix(), 1, &tols, Direction::U);
         assert_eq!(fixed.unwrap(), Some(Direction::U));
     }
+
+    
+
+    #[test]
+    fn derivs_upper_into_matches_derivs_general_bit_for_bit() {
+        let make = |p: usize, q: usize, nu: usize, nv: usize, rational: bool| -> Surface {
+            let clamped = |n: usize, d: usize| -> Vec<f64> {
+                let mut k = vec![0.0; d + 1];
+                let spans = n - d;
+                for i in 1..spans {
+                    k.push(i as f64 / spans as f64);
+                }
+                k.extend(core::iter::repeat_n(1.0, d + 1));
+                k
+            };
+            let uk = clamped(nu, p);
+            let vk = clamped(nv, q);
+            let mut net = Vec::new();
+            for i in 0..nu {
+                let mut row = Vec::new();
+                for j in 0..nv {
+                    let w = if !rational {
+                        NOW
+                    } else if (i + j) % 2 == 0 {
+                        1.0
+                    } else {
+                        std::f64::consts::FRAC_1_SQRT_2 + 0.1 * (i as f64)
+                    };
+                    let x = (i as f64) * 1.3 - 0.4 * (j as f64);
+                    let y = (j as f64) * 0.9 + 0.25 * (i * j) as f64;
+                    let z = 0.5 * det::sin((i as f64) - (j as f64));
+                    row.push(if rational {
+                        CPoint::new(x * w, y * w, z * w, w)
+                    } else {
+                        CPoint::new(x, y, z, NOW)
+                    });
+                }
+                net.push(row);
+            }
+            Surface::new(net, p, q, uk, vk).unwrap()
+        };
+
+        for (p, q, nu, nv) in [
+            (1, 1, 3, 3),
+            (2, 1, 5, 2),
+            (1, 2, 2, 5),
+            (2, 2, 5, 5),
+            (3, 2, 6, 4),
+            (4, 3, 6, 5),
+        ] {
+            for rational in [false, true] {
+                let s = make(p, q, nu, nv, rational);
+                for (u, v) in [(0.0, 0.0), (0.25, 0.5), (0.5, 0.73), (1.0, 1.0)] {
+                    for (ufl, vfl) in [(Side::Left, Side::Left), (Side::Right, Side::Right)] {
+                        for order in 0..=3 {
+                            let expected = s
+                                .derivs_general(u, v, ufl, vfl, true, order, order)
+                                .unwrap();
+                            let mut got = [[Vec3::ZERO; 4]; 4];
+                            s.derivs_upper_into(u, v, ufl, vfl, order, &mut got)
+                                .unwrap();
+                            for k in 0..=order {
+                                for l in 0..=order {
+                                    let a = expected[k][l];
+                                    let b = got[k][l];
+                                    assert_eq!(
+                                        [a.x.to_bits(), a.y.to_bits(), a.z.to_bits()],
+                                        [b.x.to_bits(), b.y.to_bits(), b.z.to_bits()],
+                                        "deg=({p},{q}) rat={rational} uv=({u},{v}) order={order} ({k},{l}): expected {a:?} got {b:?}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

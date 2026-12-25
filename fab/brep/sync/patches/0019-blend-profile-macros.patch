@@ -1,27 +1,29 @@
 Solidsync-Patch: 0019 blend-profile-macros
 Crate: upstream/blend
 What: Call the kernel's exported profiling macros directly in the blend layer.
-Refreshed-At: 643b185a3f785f4c4a860adfb9b38850d3d722bc
+Refreshed-At: 0db854caa3cfd1ff76abb815bbcfdec08e13965e
 Why: The layer uses the profile module alias only in macro paths. Relax reports that import as unused after expansion.
 Guard: makepad-csg-brep-blend/lib::single_box_edge_fillet_is_a_closed_manifold_solid
 Upstreamable: yes: the kernel exports the macros at its crate root with either profile setting.
-Files: src/blend/fillet_executive/p3.rs base=6f00dc9993dc3ba5ca9192dd748783730ca16876f5fddfd2aa45d6fc95094cf5 result=51fb8c7f147c979309166ff1980acb3f6d5f3170be9775117f99ad3d3349edbe
-Files: src/blend/fillet_executive/session.rs base=b15f55fe902f2ed8760181b8b52b98d8433471f2c2391be759b7585c775bf5e9 result=dfd297ea14194cd6c99832a44e0e3d3d8b01355d88e0d5d717e5beca52968f89
-Files: src/blend/fillet_executive/session/finish.rs base=86640a3edc64068850cc2aa5a4a27aec0309747277805ec568b4ba8ddd3422fb result=a33b4519c1aa70ae1a55f0e1c643d471c5e0e8339526846c06a444e9e34d4853
-Files: src/blend/fillet_executive/session/insertion/live.rs base=07396ab695ad1098998b71bc99ed24349bed12e08564ef4e79419cc1f946346c result=b0b46df3d374a2ff3e13ba3c4c69873b1949a1ce908d853b372330aaa68e0e58
-Files: src/blend/fillet_executive/session/keep_features.rs base=0f3b4f94d035a5f75f0369717ec36730a99c47274e4a7f461a97687e8122f55e result=732703c20f04da2a76c1c73ea4d330a905f4933dbb8bd60dd1e31abc9f1daeeb
-Files: src/blend/fillet_executive/session/law_corners.rs base=04a8c489cfcacd0eb919afa5ed584a9012e547fbaa440b0d29f59b3e2d321635 result=b7a4317bf3867693efd9568b467b3dd2ade3767881a31779134c6365c96ede00
+Files: src/blend/fillet_executive/p3.rs base=d068df80dc4a03724cfb60ee80cbee645f0b0f796ca906bb7e0e491b01a7aed9 result=7ba0ae64660cdf8a616dc4ad58fe1cc79d75edff4bcf18c912db24ff8edc7c79
+Files: src/blend/fillet_executive/session.rs base=baed41652eb6151e71aa3c71484f9088ea204f52f75b192620fba152dacf9b3a result=2da43019b386e1269f0c2f69e4ba89adf232a0948a307121d2d2181546a61833
+Files: src/blend/fillet_executive/session/end_rib_knees.rs base=bc1d5ce0c9d3c2852da1e28f94426559625a2918eede6417adc4bf2357460df9 result=ab940596f6409fd92f03cbc7f53bb1d67f19b402bf3c4d854040be7e97bbc047
+Files: src/blend/fillet_executive/session/finish.rs base=e92cf8e4f40262e2fd87988c4e82e6b70a1e175a4f4887f4d3920148ec10a71a result=b893485af2044b524bdda1106f5faecf0287275404b2c4f9aa5aae08d137b7c4
+Files: src/blend/fillet_executive/session/insertion/live.rs base=4de50a2f88849f6827bb601e702683e7f1a7960d97dd6f3f31dfe05cf6beea69 result=61c6695f43edef4588ac42644505f8eca93af27f574bdf9c2189dd9a29ff1c7b
+Files: src/blend/fillet_executive/session/keep_features.rs base=2f4dcbd65fd84f9426b58c89260dc11adf074310b87129f55c2890f8540b2f4c result=f614d48d853ce914c48138497eecb2b1203806f32c5254a2e9521cfa17f6d3cb
+Files: src/blend/fillet_executive/session/law_corners.rs base=9347397dd42e4f838e3927a7e02032876e2b5084c46c132e03982afff2201005 result=e951ae3a170e52c2d5da78744be2a5ef418fd469000669a624fd137d88f0972e
 Files: src/blend/fillet_executive/session/original_merge.rs base=9d7585a7e446c2c471a138d70c20c806a7d7fccd22b7962f34a9c6e4f9877c92 result=7105cb3fdaf9b2b5a35cf5791dd618eaebce12419d50a2165ef620ccbbf0dae5
 Files: src/blend/fillet_executive/session/piecewise.rs base=1e611a0bff4c95bf56ee5268e37d863b953f415d6db3c3964f41d1b975e38ca8 result=691bcf5038b09ada5e93cab623c8635c2866fbd39d05e5a6bdda0e1ef8d1fee3
-Files: src/blend/fillet_executive/session/trim_at_creases.rs base=bd4984a38f6d9d082a8fcf2fd949682a51b22dd6901a2bb34ecd8c7425c2925d result=ad742d5e5e54412e46f1dedb5782691a1bf7b72d74f02fe4ea14343277f00981
-Files: src/blend/fillet_solver/p4.rs base=f5eb5f3ff357a98ceb0212807c3d61c04244eda78f36f5828e20901428e03ea3 result=da12d2bda5f5de52abed26fc1f1345de73b8b1b4fc7602239fb2c6af26ce4209
+Files: src/blend/fillet_executive/session/trim_at_creases.rs base=9679c1c2bb60676322f8bac32b8f387e946042e7e831b4ae89532c8301e1a820 result=192d41775a75cc644235efb5dfcf735feac630be077768c939dab2e949f6397b
+Files: src/blend/fillet_solver/p4.rs base=ca3be739ed7cf181dd997e34f8b44724e34907e782bdae2ad6820d15fcbe34ce result=c6e78552e9dc907116cf589799d65158b6994eb35b56efcfe5705c2b1026d5f4
+Files: src/blend/weld_bead.rs base=1d1215b7934bc4d16e9b7558bafc1796b5b0162ea2ddacc1d8490d490c0f9e64 result=03d99d320781e4fc83fca636a0a934bec0162651ad76b9867e82d5490ddfbe1b
 Files: src/lib.rs base=22efad34f217bef3fab76735345cfd12eaa5a4f8ea7b1dce4cc5dee9aa340f90 result=91d482b667117a7167c65b50e9ee0dc721cf10aca95e073a3334a9b580a0be9c
 ---
 diff --git a/src/blend/fillet_executive/p3.rs b/src/blend/fillet_executive/p3.rs
-index 6034b5a..1303810 100644
+index eb86dce..81585a5 100644
 --- a/src/blend/fillet_executive/p3.rs
 +++ b/src/blend/fillet_executive/p3.rs
-@@ -3112,7 +3112,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
+@@ -3376,7 +3376,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
          k: &mut Kernel,
          access: &mut impl CornerVertexAccess<O>,
      ) -> Result<()> {
@@ -30,7 +32,7 @@ index 6034b5a..1303810 100644
          let mut index = 0;
          while let Some(corner) = self.corners.get(index).copied() {
              k.check_cancelled(OP)?;
-@@ -3191,7 +3191,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
+@@ -3455,7 +3455,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
          k: &mut Kernel,
          access: &mut impl CornerAdjustmentAccess<O>,
      ) -> Result<()> {
@@ -39,7 +41,7 @@ index 6034b5a..1303810 100644
          let mut index = 0;
          while let Some(corner) = self.corners.get(index).copied() {
              k.check_cancelled(OP)?;
-@@ -3219,7 +3219,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
+@@ -3483,7 +3483,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
          k: &mut Kernel,
          access: &mut impl SolverGeometryAccess<O>,
      ) -> Result<()> {
@@ -48,7 +50,7 @@ index 6034b5a..1303810 100644
          let mut index = 0;
          while let Some(solver) = self.solvers.get(index).copied() {
              k.check_cancelled(OP)?;
-@@ -3330,7 +3330,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
+@@ -3596,7 +3596,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
          k: &mut Kernel,
          access: &mut impl BrepCreationAccess<O>,
      ) -> Result<()> {
@@ -57,16 +59,16 @@ index 6034b5a..1303810 100644
          self.choose_cliff_overflow(k, access)
      }
  
-@@ -4246,7 +4246,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
+@@ -4745,7 +4745,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
          k: &mut Kernel,
          access: &mut impl CornerEdgeAccess<O>,
      ) -> Result<()> {
 -        crate::profile::profile_scope!(k, "blend::executive::corner_edges");
 +        solidcore_kernel::profile_scope!(k, "blend::executive::corner_edges");
-         let mut index = 0;
-         while let Some(corner) = self.corners.get(index).copied() {
-             k.check_cancelled(OP)?;
-@@ -4302,7 +4302,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
+         if !access.edges_reach_rail_ends(k)? {
+             return self.record_no_room(
+                 NoRoomReason::RailLeavesFace,
+@@ -4816,7 +4816,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
          k: &mut Kernel,
          access: &mut impl RailTrimAccess<O>,
      ) -> Result<()> {
@@ -75,7 +77,7 @@ index 6034b5a..1303810 100644
          let mut index = 0;
          while let Some(solver) = self.solvers.get(index).copied() {
              k.check_cancelled(OP)?;
-@@ -4396,7 +4396,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
+@@ -4910,7 +4910,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
          k: &mut Kernel,
          access: &mut impl RailClassificationAccess<O>,
      ) -> Result<()> {
@@ -84,7 +86,7 @@ index 6034b5a..1303810 100644
          self.classify_solver_rails_with_adjusted(k, access)
              .map(|_| ())
      }
-@@ -4462,7 +4462,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
+@@ -4991,7 +4991,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
          k: &mut Kernel,
          access: &mut impl FaceConstructionAccess<O>,
      ) -> Result<O> {
@@ -93,7 +95,7 @@ index 6034b5a..1303810 100644
          let target = self.target.ok_or_else(no_target)?;
          // not upstream (#23835): a rail is split where another blend's rail meets it, so the
          // faces are made with the vertex the face between two touching rails passes twice
-@@ -4538,7 +4538,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
+@@ -5072,7 +5072,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
          access: &mut impl FaceStitchAccess<O>,
          fillet: O,
      ) -> Result<StitchAttempt> {
@@ -102,7 +104,7 @@ index 6034b5a..1303810 100644
          for edge in access.stitch_edges(fillet)? {
              ignore(access.stitch_attribute(edge, self.edge_attribute))?;
          }
-@@ -4621,7 +4621,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
+@@ -5179,7 +5179,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
          k: &mut Kernel,
          access: &mut impl BrepCreationAccess<O>,
      ) -> Result<()> {
@@ -111,7 +113,7 @@ index 6034b5a..1303810 100644
          let mut worst: Option<(SolverCut<O>, O)> = None;
          let mut index = 0;
          while let Some(solver) = self.solvers.get(index).copied() {
-@@ -4695,7 +4695,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
+@@ -5253,7 +5253,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
          k: &mut Kernel,
          access: &mut impl BrepCreationAccess<O>,
      ) -> Result<()> {
@@ -120,16 +122,16 @@ index 6034b5a..1303810 100644
          let mut worst = BallStation {
              check: BallCheck::Regular,
              ..BallStation::default()
-@@ -4947,7 +4947,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
+@@ -5529,7 +5529,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
          k: &mut Kernel,
          access: &mut impl BrepCreationAccess<O>,
      ) -> Result<()> {
 -        crate::profile::profile_scope!(k, "blend::executive::refuse_rails_below_resolution");
 +        solidcore_kernel::profile_scope!(k, "blend::executive::refuse_rails_below_resolution");
-         let mut worst: Option<(crate::blend::fillet_exact::RailBelowResolution, O)> = None;
-         let mut index = 0;
-         while let Some(solver) = self.solvers.get(index).copied() {
-@@ -5001,7 +5001,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
+         // a refusal already held stays held: the creation can run again on the solvers
+         // already fitted finer, where their rails are no longer within resolution, and
+         // only the filleting takes it (`FilletSession::filleting_split_and_logged`)
+@@ -5638,7 +5638,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
          k: &mut Kernel,
          access: &mut impl BrepCreationAccess<O>,
      ) -> Result<()> {
@@ -138,7 +140,7 @@ index 6034b5a..1303810 100644
          // the least of the radii named (solidcore #2652: the smallest size that fits)
          let mut least: Option<(crate::blend::fillet_exact::CollapsedOffset, O)> = None;
          let mut index = 0;
-@@ -5109,7 +5109,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
+@@ -5746,7 +5746,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
          k: &mut Kernel,
          access: &mut impl BrepCreationAccess<O>,
      ) -> Result<()> {
@@ -147,7 +149,7 @@ index 6034b5a..1303810 100644
          let mut least: Option<(crate::blend::fillet_exact::PastAnEnd, O)> = None;
          let mut index = 0;
          while let Some(solver) = self.solvers.get(index).copied() {
-@@ -5194,7 +5194,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
+@@ -5831,7 +5831,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
          k: &mut Kernel,
          access: &mut impl BrepCreationAccess<O>,
      ) -> Result<()> {
@@ -156,7 +158,7 @@ index 6034b5a..1303810 100644
          let mut worst: Option<SolverCut<O>> = None;
          let mut worst_solver: Option<O> = None;
          let mut index = 0;
-@@ -5248,7 +5248,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
+@@ -5885,7 +5885,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
          access: &mut impl BrepCreationAccess<O>,
          error_out: Option<&mut ErrorInfo<O>>,
      ) -> Result<()> {
@@ -165,7 +167,7 @@ index 6034b5a..1303810 100644
          // NER: upstream returns SM_ERR_NULL_POINTER, not invalid input.
          self.target.ok_or_else(no_target)?;
          ignore(access.creation_smooth(k, self))?;
-@@ -5358,7 +5358,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
+@@ -6001,7 +6001,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
          k: &mut Kernel,
          access: &mut impl FaceShrinkAccess<O>,
      ) -> Result<()> {
@@ -175,10 +177,10 @@ index 6034b5a..1303810 100644
          while let Some(solver) = self.solvers.get(index).copied() {
              if let Some(geom) = access.faces_solver_geom(solver, 0)? {
 diff --git a/src/blend/fillet_executive/session.rs b/src/blend/fillet_executive/session.rs
-index aaf4be9..33798ee 100644
+index 6c39481..7fedb74 100644
 --- a/src/blend/fillet_executive/session.rs
 +++ b/src/blend/fillet_executive/session.rs
-@@ -2373,7 +2373,7 @@ impl<'target> FilletSession<'target> {
+@@ -2607,7 +2607,7 @@ impl<'target> FilletSession<'target> {
          continuity: u32,
          thumbweight: f64,
      ) -> Result<()> {
@@ -187,7 +189,7 @@ index aaf4be9..33798ee 100644
          if edges.is_empty() {
              return Err(SolidError::blend(
                  OP,
-@@ -2519,7 +2519,7 @@ impl<'target> FilletSession<'target> {
+@@ -2846,7 +2846,7 @@ impl<'target> FilletSession<'target> {
          continuity: u32,
          thumbweight: f64,
      ) -> Result<()> {
@@ -196,7 +198,7 @@ index aaf4be9..33798ee 100644
          if edges.is_empty() {
              return Err(SolidError::blend(
                  OP,
-@@ -2646,7 +2646,7 @@ impl<'target> FilletSession<'target> {
+@@ -2973,7 +2973,7 @@ impl<'target> FilletSession<'target> {
          xsect_type: u32,
          continuity: u32,
      ) -> Result<()> {
@@ -205,7 +207,7 @@ index aaf4be9..33798ee 100644
          if edges.is_empty() {
              return Err(SolidError::blend(
                  OP,
-@@ -2678,7 +2678,7 @@ impl<'target> FilletSession<'target> {
+@@ -3005,7 +3005,7 @@ impl<'target> FilletSession<'target> {
          xsect_type: u32,
          continuity: u32,
      ) -> Result<()> {
@@ -214,20 +216,33 @@ index aaf4be9..33798ee 100644
          if edges.is_empty() {
              return Err(SolidError::blend(
                  OP,
-@@ -2752,7 +2752,7 @@ impl<'target> FilletSession<'target> {
+@@ -3158,7 +3158,7 @@ impl<'target> FilletSession<'target> {
          k: &Kernel,
          error_info: Option<&mut ErrorInfo<FilletObject>>,
      ) -> Result<()> {
 -        crate::profile::profile_scope!(k, "blend::session::create_corners");
 +        solidcore_kernel::profile_scope!(k, "blend::session::create_corners");
-         // solvers loaded since the last sync (`SetFilletParameters`) read the handler
-         // during the corners' traces
-         self.sync_self_intersection_handler();
+         if self.consumed_riser.is_some() {
+             return Ok(());
+         }
+diff --git a/src/blend/fillet_executive/session/end_rib_knees.rs b/src/blend/fillet_executive/session/end_rib_knees.rs
+index 1c77f4c..1cd7dff 100644
+--- a/src/blend/fillet_executive/session/end_rib_knees.rs
++++ b/src/blend/fillet_executive/session/end_rib_knees.rs
+@@ -92,7 +92,7 @@ impl FilletSession<'_> {
+         if knees.is_empty() {
+             return Ok(());
+         }
+-        crate::profile::profile_scope!(k, "blend::session::cut_end_ribs_at_knees");
++        solidcore_kernel::profile_scope!(k, "blend::session::cut_end_ribs_at_knees");
+         let saved = self.objects.target.snapshot()?;
+         let records = self.objects.notification_records.clone();
+         let attributes = self.objects.attributes.clone();
 diff --git a/src/blend/fillet_executive/session/finish.rs b/src/blend/fillet_executive/session/finish.rs
-index 5698945..5d93be1 100644
+index 9ec8655..2ceb54a 100644
 --- a/src/blend/fillet_executive/session/finish.rs
 +++ b/src/blend/fillet_executive/session/finish.rs
-@@ -970,7 +970,7 @@ impl FilletSession<'_> {
+@@ -990,7 +990,7 @@ impl FilletSession<'_> {
      /// (a station of a definition) takes S. [`Self::do_filleting`], called on its own after
      /// [`Self::create_corners`] as solidcore-ops does, opens the same scope.
      pub fn do_fillet(&mut self, k: &mut Kernel) -> Result<()> {
@@ -236,16 +251,16 @@ index 5698945..5d93be1 100644
          if self.finish_separate_ends(k)? {
              return Ok(());
          }
-@@ -1222,7 +1222,7 @@ impl FilletSession<'_> {
+@@ -1362,7 +1362,7 @@ impl FilletSession<'_> {
          k: &mut Kernel,
          mut error_out: Option<&mut ErrorInfo<FilletObject>>,
      ) -> Result<()> {
 -        crate::profile::profile_scope!(k, "blend::session::filleting");
 +        solidcore_kernel::profile_scope!(k, "blend::session::filleting");
-         self.sync_self_intersection_handler();
-         // solidcore-native (WR-697 addendum; the fork refuses this only in its capi): a
-         // setback set on a made corner (SetSetBackDist) that builds none (neither the
-@@ -1373,7 +1373,7 @@ impl FilletSession<'_> {
+         if let Some(event) = self.consumed_riser.take() {
+             // Installation shares the session's attribute ownership and face ledger.
+             let attrs = super::body_attributes(
+@@ -1552,7 +1552,7 @@ impl FilletSession<'_> {
      }
  
      fn merge_fillet(&mut self, k: &mut Kernel) -> Result<()> {
@@ -255,10 +270,10 @@ index 5698945..5d93be1 100644
              .intersector
              .set_primary_brep(Some(FilletObject::Body(FilletBody::Target)));
 diff --git a/src/blend/fillet_executive/session/insertion/live.rs b/src/blend/fillet_executive/session/insertion/live.rs
-index fa09303..f08ea22 100644
+index 4413cd4..d477676 100644
 --- a/src/blend/fillet_executive/session/insertion/live.rs
 +++ b/src/blend/fillet_executive/session/insertion/live.rs
-@@ -679,7 +679,7 @@ impl FilletSession<'_> {
+@@ -688,7 +688,7 @@ impl FilletSession<'_> {
      /// # Errors
      /// Original mapping/insertion errors or a genuine missing live capability.
      pub fn insert_fillet_intersection_topology(&mut self, k: &mut Kernel) -> Result<()> {
@@ -268,10 +283,10 @@ index fa09303..f08ea22 100644
          self.objects.target.set_editing_enabled(true);
          let result = (|| {
 diff --git a/src/blend/fillet_executive/session/keep_features.rs b/src/blend/fillet_executive/session/keep_features.rs
-index 15e6753..844f061 100644
+index b54d2c1..3739c40 100644
 --- a/src/blend/fillet_executive/session/keep_features.rs
 +++ b/src/blend/fillet_executive/session/keep_features.rs
-@@ -692,7 +692,7 @@ impl FilletSession<'_> {
+@@ -1222,7 +1222,7 @@ impl FilletSession<'_> {
      /// ([`KeepStop`]); a face or edge read without its geometry,
      /// [`BlendFailure::OverflowInputMissing`]; those of the steps.
      pub(super) fn keep_features_in_bands(&mut self, k: &mut Kernel) -> Result<bool> {
@@ -281,10 +296,10 @@ index 15e6753..844f061 100644
          // (#2715; a clone's surfaces have no owner, so the caller's body would save none)
          let saved = self.objects.target.snapshot()?;
 diff --git a/src/blend/fillet_executive/session/law_corners.rs b/src/blend/fillet_executive/session/law_corners.rs
-index bbb47d6..4120762 100644
+index dab20e5..1e160ee 100644
 --- a/src/blend/fillet_executive/session/law_corners.rs
 +++ b/src/blend/fillet_executive/session/law_corners.rs
-@@ -213,7 +213,7 @@ impl FilletSession<'_> {
+@@ -243,7 +243,7 @@ impl FilletSession<'_> {
      /// Those of the surface equality, the split, the knot search, the trims, the shrink and
      /// the curve replacement.
      pub(super) fn split_fillet_faces_at_radius_corners(&mut self, k: &mut Kernel) -> Result<()> {
@@ -320,10 +335,10 @@ index 28c5b6e..eae974b 100644
          // the current topological edges and vertices remain after the fillets
          let original_edges = p1::topological_edges(k, self.objects.target)?;
 diff --git a/src/blend/fillet_executive/session/trim_at_creases.rs b/src/blend/fillet_executive/session/trim_at_creases.rs
-index e62ff19..2d93bc7 100644
+index ace7e7a..4bb9619 100644
 --- a/src/blend/fillet_executive/session/trim_at_creases.rs
 +++ b/src/blend/fillet_executive/session/trim_at_creases.rs
-@@ -2071,7 +2071,7 @@ impl FilletSession<'_> {
+@@ -3006,7 +3006,7 @@ impl FilletSession<'_> {
      /// [`BlendFailure::OverflowInputMissing`]; those of the steps.
      #[allow(clippy::too_many_lines)] // one fork routine
      pub(super) fn trim_at_creases(&mut self, k: &mut Kernel) -> Result<()> {
@@ -333,7 +348,7 @@ index e62ff19..2d93bc7 100644
              return Err(null_defect(INTERMEDIATE));
          }
 diff --git a/src/blend/fillet_solver/p4.rs b/src/blend/fillet_solver/p4.rs
-index f16828b..66311d8 100644
+index 13fcb19..6b18b76 100644
 --- a/src/blend/fillet_solver/p4.rs
 +++ b/src/blend/fillet_solver/p4.rs
 @@ -462,7 +462,7 @@ impl FilletSolver {
@@ -345,7 +360,7 @@ index f16828b..66311d8 100644
          let mut cx = Cx {
              k,
              target,
-@@ -1664,7 +1664,7 @@ fn c2_sort_points(
+@@ -1708,7 +1708,7 @@ fn c2_sort_points(
      use crate::geom::geom_utility::p1::line_closest_point;
      use crate::geom::global_solver::{SolutionRequested, SolverOperation};
      use crate::math::{BIG_DOUBLE, EFF_ZERO};
@@ -354,7 +369,7 @@ index f16828b..66311d8 100644
  
      // UVPos(lWhichSurf) (upstream indexes past the pair for other values)
      let srf = c2_srf_index(which_surf)?;
-@@ -2353,7 +2353,7 @@ fn c3_trace_setup(
+@@ -2399,7 +2399,7 @@ fn c3_trace_setup(
      cx: &mut Cx<'_>,
      st: &mut CalcState,
  ) -> Result<[Surface; 2]> {
@@ -363,7 +378,7 @@ index f16828b..66311d8 100644
      // get fillet baseSurface domains
      let mut domain1 = st.base_surfaces[0].natural_uv_domain_if_built();
      let mut domain2 = st.base_surfaces[1].natural_uv_domain_if_built();
-@@ -2924,7 +2924,7 @@ fn c4_trace(
+@@ -2990,7 +2990,7 @@ fn c4_trace(
      fi: &mut TraceIntersector<'_>,
  ) -> Result<()> {
      use super::p1::FilStatus;
@@ -372,7 +387,7 @@ index f16828b..66311d8 100644
  
      // ULONG lMaxLoopCount = 10; ULONG lLoopCount = 0; (:2081-2082)
      let max_loop_count: u32 = 10;
-@@ -2938,7 +2938,7 @@ fn c4_trace(
+@@ -3004,7 +3004,7 @@ fn c4_trace(
      loop {
          cx.k.check_cancelled(OP)?;
          loop_count += 1;
@@ -381,7 +396,7 @@ index f16828b..66311d8 100644
          if loop_count > max_loop_count {
              // Either too many self-intersections or other
              // suspicious situations might have happened
-@@ -3118,7 +3118,7 @@ fn c4_cusp_recovery(
+@@ -3184,7 +3184,7 @@ fn c4_cusp_recovery(
      use super::p1::FilStatus;
      use crate::curve::curve::p1::GlobalPointSolveOptions;
      use crate::geom::global_solver::{SolutionRequested, SolverOperation};
@@ -390,7 +405,7 @@ index f16828b..66311d8 100644
  
      fi.set_self_intersect(true);
  
-@@ -3552,7 +3552,7 @@ fn c5_post_process(
+@@ -3618,7 +3618,7 @@ fn c5_post_process(
      cx: &mut Cx<'_>,
      st: &mut CalcState,
  ) -> Result<()> {
@@ -399,6 +414,190 @@ index f16828b..66311d8 100644
      // when just one filletGeom was created (no selfIntersections), see if we are
      // required to split FG
      if ops.solver().fillet_geoms.len() == 1 && st.split_original_fillet {
+diff --git a/src/blend/weld_bead.rs b/src/blend/weld_bead.rs
+index 628bef9..53ab82a 100644
+--- a/src/blend/weld_bead.rs
++++ b/src/blend/weld_bead.rs
+@@ -144,7 +144,7 @@ fn toes_on_faces(
+     start: Point3,
+     run: Vec3,
+ ) -> Result<()> {
+-    crate::profile::profile_scope!(k, "weld::bead::toes_on_faces");
++    solidcore_kernel::profile_scope!(k, "weld::bead::toes_on_faces");
+     for (face, surface, u, d) in sides {
+         let domain = surface.natural_uv_domain_with_nurb(k)?;
+         let holds =
+@@ -557,7 +557,7 @@ impl Frame {
+     /// The bead swept from `t0` to `t1` along the edge (distances from its start; either may
+     /// lie past the edge's ends).
+     fn sweep(&self, k: &mut Kernel, t0: f64, t1: f64) -> Result<Brep> {
+-        crate::profile::profile_scope!(k, "weld::bead::sweep");
++        solidcore_kernel::profile_scope!(k, "weld::bead::sweep");
+         // swept counter-clockwise about the sweep (the feet's turn about the edge)
+         let ccw = self.feet[0].cross(self.feet[1]).dot(self.dir) > 0.0;
+         let (base, way) = if ccw { (t0, self.dir) } else { (t1, -self.dir) };
+@@ -747,7 +747,7 @@ pub fn beads_apart(
+     sagitta: f64,
+     pairs: &[Option<[FaceId; 2]>],
+ ) -> Result<Vec<Brep>> {
+-    crate::profile::profile_scope!(k, "weld::bead::beads_apart");
++    solidcore_kernel::profile_scope!(k, "weld::bead::beads_apart");
+     if sizes.len() != edges.len() {
+         return Err(SolidError::invalid_input(OP, "one size per edge"));
+     }
+@@ -1113,7 +1113,7 @@ pub fn bead_body_within(
+     ends: [BeadEnd; 2],
+     corner: impl Into<OutsideCorners>,
+ ) -> Result<(Brep, Vec<BeadNotice>)> {
+-    crate::profile::profile_scope!(k, "weld::bead::bead_body_with_notices");
++    solidcore_kernel::profile_scope!(k, "weld::bead::bead_body_with_notices");
+     let face = halves_checked(face.into())?;
+     if edges.is_empty() || sizes.len() != edges.len() {
+         return Err(SolidError::invalid_input(
+@@ -1638,7 +1638,7 @@ pub fn beads_among_within(
+     ends: [BeadEnd; 2],
+     corner: impl Into<OutsideCorners>,
+ ) -> Result<(Brep, Vec<BeadNotice>)> {
+-    crate::profile::profile_scope!(k, "weld::bead::beads_among_with_notices");
++    solidcore_kernel::profile_scope!(k, "weld::bead::beads_among_with_notices");
+     use crate::blend::foot_blend::WELD_FIT_TOLERANCE;
+     let face = halves_checked(face.into())?;
+     if joints.is_empty() || sizes.len() != joints.len() {
+@@ -1845,7 +1845,7 @@ fn planar_and_foot(
+     face: BeadFace,
+     pairs: &[Option<[FaceId; 2]>],
+ ) -> Result<Brep> {
+-    crate::profile::profile_scope!(k, "weld::bead::planar_and_foot");
++    solidcore_kernel::profile_scope!(k, "weld::bead::planar_and_foot");
+     use crate::blend::foot_blend::FootBlend;
+     use crate::error::Reason;
+     let pair_of = |i: usize| pairs.get(i).copied().flatten();
+@@ -2007,7 +2007,7 @@ fn beads_together(
+     past: &[[f64; 2]],
+     square: &[[bool; 2]],
+ ) -> Result<Brep> {
+-    crate::profile::profile_scope!(k, "weld::bead::beads_together");
++    solidcore_kernel::profile_scope!(k, "weld::bead::beads_together");
+     use crate::blend::foot_blend::{close_bead_body, BeadWeld, WELD_FIT_TOLERANCE};
+     let tol = WELD_FIT_TOLERANCE;
+     let mut body = Brep::new_with_infinite_region()?;
+@@ -2030,7 +2030,7 @@ fn beads_together(
+             ));
+         };
+         let blend = {
+-            crate::profile::profile_scope!(k, "weld::bead::together_blend");
++            solidcore_kernel::profile_scope!(k, "weld::bead::together_blend");
+             joint
+                 .blend(k, parts)?
+                 .with_square_ends(square.get(i).copied().unwrap_or_default())
+@@ -2049,7 +2049,7 @@ fn beads_together(
+         let mine = spans_of(spans, i);
+         let params = span_parameters(k, &blend, mine)?;
+         let excused = |p: Point3| cuts.iter().any(|c| c.holds(p, slack));
+-        crate::profile::profile_scope!(k, "weld::bead::together_checks");
++        solidcore_kernel::profile_scope!(k, "weld::bead::together_checks");
+         let toes = match joint {
+             BeadJoint::Edge { body, .. } => blend.toes_on_faces_except(
+                 k,
+@@ -2142,7 +2142,7 @@ fn beads_together(
+         which.push(i);
+     }
+     for (b, ((legs, blend, params), &resolution)) in built.iter().zip(&resolutions).enumerate() {
+-        crate::profile::profile_scope!(k, "weld::bead::together_spans");
++        solidcore_kernel::profile_scope!(k, "weld::bead::together_spans");
+         let i = which.get(b).copied().unwrap_or(b);
+         let legs = *legs;
+         let mut made = Vec::new();
+@@ -2177,7 +2177,7 @@ fn beads_together(
+     }
+     let mut joined = None;
+     if !built.is_empty() {
+-        crate::profile::profile_scope!(k, "weld::bead::together_close");
++        solidcore_kernel::profile_scope!(k, "weld::bead::together_close");
+         close_bead_body(k, &mut body, tol)?;
+         for ((_, blend, _), (made, weld)) in built.iter().zip(&defined) {
+             blend.define_faces(&mut body, made, weld)?;
+@@ -2185,7 +2185,7 @@ fn beads_together(
+         joined = Some(body);
+     }
+     for bead in carried {
+-        crate::profile::profile_scope!(k, "weld::bead::together_carried_union");
++        solidcore_kernel::profile_scope!(k, "weld::bead::together_carried_union");
+         joined = Some(match joined {
+             None => bead,
+             Some(all) => crate::boolean::api_brep::boolean_union(k, all, bead)?,
+@@ -2676,7 +2676,7 @@ fn ends_at_sagitta_fit(
+     ends: [BeadEnd; 2],
+     refused: SolidError,
+ ) -> SolidError {
+-    crate::profile::profile_scope!(k, "weld::bead::ends_at_sagitta_fit");
++    solidcore_kernel::profile_scope!(k, "weld::bead::ends_at_sagitta_fit");
+     if ends == [BeadEnd::Square; 2] {
+         return refused;
+     }
+@@ -2734,7 +2734,7 @@ fn smallest_sagitta_fit(
+     face: BeadFace,
+     refused: SolidError,
+ ) -> SolidError {
+-    crate::profile::profile_scope!(k, "weld::bead::smallest_sagitta_fit");
++    solidcore_kernel::profile_scope!(k, "weld::bead::smallest_sagitta_fit");
+     let mut failure = match refused {
+         SolidError::Failed(failure) => failure,
+         other => return other,
+@@ -3296,7 +3296,7 @@ pub fn joints_found_between(
+     b: &Brep,
+     g: FaceId,
+ ) -> Result<Vec<FoundJoint>> {
+-    crate::profile::profile_scope!(k, "weld::bead::joints_between");
++    solidcore_kernel::profile_scope!(k, "weld::bead::joints_between");
+     use crate::blend::foot_blend::FootBlend;
+     use crate::nurbs::b_spline_curve_n_lib::TrimMode;
+     let tol = a.tolerance().max(b.tolerance()).max(1e-9);
+@@ -3982,7 +3982,7 @@ fn corner_beads(
+     outside: &OutsideCorners,
+     notices: &mut Vec<BeadNotice>,
+ ) -> Result<Brep> {
+-    crate::profile::profile_scope!(k, "weld::bead::corner_beads");
++    solidcore_kernel::profile_scope!(k, "weld::bead::corner_beads");
+     use crate::blend::foot_blend::{normal_at, WELD_FIT_TOLERANCE};
+     let mut cuts: Vec<Vec<WallCut>> = vec![Vec::new(); joints.len()];
+     // per joint, whether its start, its end, is joined at a corner: square there (Q286)
+@@ -4558,7 +4558,7 @@ fn wrap_end(
+     floor: usize,
+     face: BeadFace,
+ ) -> Result<WrapEnd> {
+-    crate::profile::profile_scope!(k, "weld::bead::wrap_end");
++    solidcore_kernel::profile_scope!(k, "weld::bead::wrap_end");
+     let wall = 1 - floor;
+     let s = &e.station;
+     let (Some(&foot), Some(&top)) = (s.feet.get(floor), s.feet.get(wall)) else {
+@@ -4623,7 +4623,7 @@ fn wrap_piece(
+     angle: f64,
+     tolerance: f64,
+ ) -> Result<Option<(Brep, Option<f64>)>> {
+-    crate::profile::profile_scope!(k, "weld::bead::wrap_piece");
++    solidcore_kernel::profile_scope!(k, "weld::bead::wrap_piece");
+     let [(ea, legs_a, ja), (eb, legs_b, jb)] = ends;
+     let (from, to) = (
+         wrap_end(k, ea, legs_a, ja, face)?,
+@@ -4680,7 +4680,7 @@ fn wrap_piece(
+ ///
+ /// Those of the directions (walls parallel) and the sweep.
+ fn corner_wedge(k: &mut Kernel, at: Point3, na: Vec3, nb: Vec3, reach: f64) -> Result<Brep> {
+-    crate::profile::profile_scope!(k, "weld::bead::corner_wedge");
++    solidcore_kernel::profile_scope!(k, "weld::bead::corner_wedge");
+     let e = na.cross(nb).unitize()?;
+     // each wall's direction square to the corner's line, into the part along it
+     let mut ta = e.cross(na);
+@@ -4710,7 +4710,7 @@ fn corner_wedge(k: &mut Kernel, at: Point3, na: Vec3, nb: Vec3, reach: f64) -> R
+ ///
+ /// Those of the sweep.
+ fn wall_block(k: &mut Kernel, cut: &WallCut) -> Result<Brep> {
+-    crate::profile::profile_scope!(k, "weld::bead::wall_block");
++    solidcore_kernel::profile_scope!(k, "weld::bead::wall_block");
+     let (o, x, y) = (cut.o, cut.x, cut.y);
+     if let Some(rod) = cut.rod {
+         // the cylinder from `reach` below the corner along the axis to `reach` above it
 diff --git a/src/lib.rs b/src/lib.rs
 index 4f43ff4..6be1fd5 100644
 --- a/src/lib.rs

@@ -38,7 +38,9 @@
 //! evaluation is `None`, [`SolidError::Unported`] is passed on). The solver's
 //! residual has at most 10 rows and is kept in `Vec`s. Every loop is bounded as in
 //! the fork (200 iterations of 12 tries, 20000 march steps or 5000 points, 20 node
-//! passes, 24 probe directions); there is no recursion.
+//! passes, 24 probe directions); there is no recursion. `Step` drops the
+//! predictor component that leaves a domain by no more than the tolerance from within
+//! the tolerance of the bound (#31011, not the fork's).
 
 use crate::math::det;
 use std::cell::{Cell, RefCell};
@@ -48,7 +50,7 @@ use std::rc::Rc;
 use crate::error::{Result, SolidError};
 use crate::geom::certified::next_up;
 use crate::geom::extent2d::Extent2d;
-use crate::kernel::Kernel;
+use crate::kernel::{ContactReading, Kernel};
 use crate::math::{Point2, Vec3, BIG_DOUBLE, PI};
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::knots::Side;
@@ -59,6 +61,10 @@ use crate::surface::surface::p8::point_rounding;
 use crate::surface::surface::Surface;
 
 const OP: &str = "intersect::surface_intersector::tangent_tracer";
+
+/// The largest gap between the two surfaces at a contact ([`TangentTracer::solve`]), as a
+/// share of the approximation tolerance: farther apart, parallel surfaces do not meet there.
+pub(crate) const CONTACT_GAP: f64 = 0.1;
 
 /// The directions `Probe` tries on its circle.
 const PROBE_DIRS: i32 = 24;
@@ -201,6 +207,29 @@ struct ResidualEval {
     e: [TcSrfEval; 2],
 }
 
+/// Not the fork's (T-4885): [`TangentTracer::solve`] stops a solve that cuts its cost by
+/// less than this ratio per step when that rate cannot bring it to an accepted point in the
+/// iterations left (`STALL_MARGIN`), after at least `STALL_MIN_ITS` iterations.
+const STALL_RATIO: f64 = 0.5;
+/// The first and the least damping of [`TangentTracer::solve`]'s Levenberg-Marquardt steps,
+/// as the fork.
+const FORK_DAMPING: (f64, f64) = (1e-3, 1e-12);
+/// Not the fork's (#33606): the first and the least damping of [`TangentTracer::solve`]'s
+/// steps once [`TangentTracer::probe`] has found a contact of higher order on the pair. The
+/// damping scales each parameter's own diagonal, so a direction that moves several parameters
+/// at once is damped by their full diagonals: across a tangential curve of higher order (a
+/// quartic touching a plane along a line) the residual's curvature in that direction is some
+/// 1e-9 of theirs, the fork's damping left the steps there a thousandth of Gauss-Newton's or
+/// less, and the solve stopped 1e-3 off the curve (within the tolerance, a fourth-order
+/// contact's gap there being 1e-12), which the march then could not follow. The solve then
+/// starts as Gauss-Newton (its start is a predicted point near the curve) and damps more only
+/// where a step fails, eightfold each time. A pair with no such contact is solved as the fork.
+const HIGHER_ORDER_DAMPING: (f64, f64) = (1e-12, 1e-24);
+/// How far above the largest accepted cost the extrapolated cost must stay.
+const STALL_MARGIN: f64 = 1e4;
+/// Iterations a solve always runs before the stall test.
+const STALL_MIN_ITS: usize = 20;
+
 /// The tracer (`TcTracer`) over two surfaces and their domains.
 #[derive(Debug, Clone)]
 pub(crate) struct TangentTracer<'a> {
@@ -218,6 +247,9 @@ pub(crate) struct TangentTracer<'a> {
     pub tangent: bool,
     /// `m_iFix2` / `m_dFix2`: a second parameter held on a domain boundary.
     fix2: Cell<Option<(usize, f64)>>,
+    /// Not the fork's (#33606): [`Self::probe`] found a contact of higher order on the pair, so
+    /// [`Self::solve`] damps its steps by [`HIGHER_ORDER_DAMPING`].
+    higher_order: Cell<bool>,
     /// Not the fork's: the evaluations [`Self::eval`] made, shared with the tracer's
     /// copies ([`Self::solve_node`]'s). An evaluation depends only on the surface and the
     /// point, so a point asked for again (a step's start, the centre of a probe's
@@ -250,6 +282,7 @@ impl<'a> TangentTracer<'a> {
             sign: 1.0,
             tangent: true,
             fix2: Cell::new(None),
+            higher_order: Cell::new(false),
             evals: Rc::new(RefCell::new(HashMap::new())),
         }
     }
@@ -590,7 +623,12 @@ impl<'a> TangentTracer<'a> {
         for &ri in &cur.r {
             cost += ri * ri;
         }
-        let mut lambda = 1e-3;
+        let (lambda_start, lambda_floor) = if self.higher_order.get() {
+            HIGHER_ORDER_DAMPING
+        } else {
+            FORK_DAMPING
+        };
+        let mut lambda = lambda_start;
         let mut it = 0;
         while it < 200 && cost > 1e-34 {
             let mut a = [[0.0_f64; 4]; 4];
@@ -611,6 +649,7 @@ impl<'a> TangentTracer<'a> {
             }
             let mut stepped = false;
             let mut converged = false;
+            let mut stalled = false;
             for _tries in 0..12 {
                 let mut bm = a;
                 let mut nb = [0.0_f64; 4];
@@ -638,10 +677,26 @@ impl<'a> TangentTracer<'a> {
                         + (xt[1] - x[1]).abs()
                         + (xt[2] - x[2]).abs()
                         + (xt[3] - x[3]).abs();
+                    let ratio = cost_t / cost;
                     *x = xt;
                     cur = trial;
                     cost = cost_t;
-                    lambda = smax(lambda / 4.0, 1e-12);
+                    // Not the fork's (T-4885): a solve settling on a minimum where the
+                    // surfaces do not meet cuts the cost by a near-constant ratio per step
+                    // and runs all 200 iterations (about 330 residual evaluations) to be
+                    // refused. Once the cost, cut at this step's ratio for every iteration
+                    // left, still stays above `STALL_MARGIN` times the largest cost a point
+                    // the judge accepts can have, the solve stops.
+                    if ratio > STALL_RATIO && it >= STALL_MIN_ITS {
+                        let left = 200 - it - 1;
+                        let reach =
+                            cost * det::powi(ratio, i32::try_from(left).unwrap_or(i32::MAX));
+                        if reach > STALL_MARGIN * self.accepted_cost(&cur.e, mode, i_fix, d_fix)? {
+                            stalled = true;
+                            break;
+                        }
+                    }
+                    lambda = smax(lambda / 4.0, lambda_floor);
                     stepped = true;
                     if step < 1e-15 {
                         converged = true;
@@ -650,7 +705,7 @@ impl<'a> TangentTracer<'a> {
                 }
                 lambda *= 8.0;
             }
-            if !stepped || converged {
+            if !stepped || converged || stalled {
                 break;
             }
             it += 1;
@@ -660,7 +715,7 @@ impl<'a> TangentTracer<'a> {
         let [e0, e1] = cur.e;
         let gap = len(e0.p - e1.p);
         let dn = e0.n - e1.n * self.sign;
-        if gap > 0.1 * self.tol {
+        if gap > CONTACT_GAP * self.tol {
             return Ok(None);
         }
         if self.tangent && len(dn) > 1e-8 {
@@ -688,6 +743,44 @@ impl<'a> TangentTracer<'a> {
             gap,
             ang: det::asin(smin(1.0, len(e0.n.cross(e1.n)))),
         }))
+    }
+
+    /// The largest cost [`Self::solve`]'s residual can have at a point its judge accepts:
+    /// a gap of a tenth of the tolerance, normals `1e-8` apart (weighted by `l`), in plane
+    /// mode the first point a tenth of the tolerance off the plane and the second that plus
+    /// the gap, and each held parameter `1e-9` relative off its value, weighted by its
+    /// partial at `e`.
+    ///
+    /// # Errors
+    ///
+    /// An index out of range.
+    fn accepted_cost(
+        &self,
+        e: &[TcSrfEval; 2],
+        mode: SolveMode,
+        i_fix: Option<usize>,
+        d_fix: f64,
+    ) -> Result<f64> {
+        let gap = CONTACT_GAP * self.tol;
+        let mut c = gap * gap;
+        if self.tangent {
+            let dn = self.l * 1e-8;
+            c += dn * dn;
+        }
+        if mode.plane() {
+            c += gap * gap + (2.0 * gap) * (2.0 * gap);
+        }
+        let mut fix_cost = |i: usize, d: f64| {
+            let r = smax(len(Self::fix_partial(e, i)), 1e-12) * 1e-9 * (1.0 + d.abs());
+            c += r * r;
+        };
+        if mode.fix() {
+            fix_cost(i_fix.ok_or_else(oob)?, d_fix);
+        }
+        if let Some((i2, d2)) = self.fix2.get() {
+            fix_cost(i2, d2);
+        }
+        Ok(c)
     }
 
     /// `DropDir`: a 3D tangent vector dropped into both parameter spaces; `None` where
@@ -751,6 +844,16 @@ impl<'a> TangentTracer<'a> {
     /// `Step`: one predictor/corrector step from `from` along `t` with step `h`:
     /// 1 a point found, 2 an end point on a domain boundary found, 3 on the boundary
     /// heading out, 0 failed.
+    ///
+    /// Not the fork's (#31011): a predictor that leaves the domain from a point within
+    /// the tolerance, in space, of a bound, to a point no further than the tolerance
+    /// past it, runs along the bound within the tolerance and does not cross it. Its
+    /// component across the bound is dropped and the parameter stays free in the solve,
+    /// which keeps it where the contact is. The fork looked for an end point on the
+    /// bound, which is refused when the contact lies beside the bound, and the march
+    /// halved its step until the predictor stayed inside (a screwed frustum's groove:
+    /// 2 300 steps of 1.3e-4 for a contact 1.2 long). A predictor that leaves by more
+    /// than the tolerance still ends on the bound.
     fn step(&self, k: &Kernel, from: &TcPt, t: Vec3, h: f64) -> Result<(i32, Option<TcPt>)> {
         let Some(duv) = self.drop_dir(k, &from.x, t)? else {
             return Ok((0, None));
@@ -772,6 +875,23 @@ impl<'a> TangentTracer<'a> {
             let (xi, dxi) = (at(&from.x, i)?, at(&dx, i)?);
             let out = (xi >= hi - eps && dxi > 0.0) || (xi <= lo + eps && dxi < 0.0);
             if !out {
+                let past = if dxi > 0.0 {
+                    xi + dxi - hi
+                } else {
+                    lo - xi - dxi
+                };
+                if past > 0.0 {
+                    let Some(e) =
+                        self.eval(k, ls, at(&from.x, 2 * ls)?, at(&from.x, 2 * ls + 1)?)?
+                    else {
+                        return Ok((0, None));
+                    };
+                    let gap = if dxi > 0.0 { hi - xi } else { xi - lo };
+                    let across = len(if i % 2 == 1 { e.sv } else { e.su });
+                    if across * gap <= self.tol && across * past <= self.tol {
+                        *at_mut(&mut dx, i)? = 0.0;
+                    }
+                }
                 continue;
             }
             let (d0, d1) = (at(&dx, 2 * ls)?, at(&dx, 2 * ls + 1)?);
@@ -1052,6 +1172,284 @@ impl<'a> TangentTracer<'a> {
         Ok(false)
     }
 
+    /// One pass of [`Self::probe`] at radius `r`: the contact found along each of the
+    /// probe's directions into `hits`, and whether three neighbouring directions found it
+    /// along themselves (the surfaces read as coincident around `p`).
+    ///
+    /// # Errors
+    ///
+    /// Those of the evaluations and the solves.
+    fn probe_pass(
+        &self,
+        k: &Kernel,
+        p: &TcPt,
+        e1: Vec3,
+        e2: Vec3,
+        r: f64,
+        hits: &mut Vec<Vec3>,
+    ) -> Result<bool> {
+        let n = p.n;
+        hits.clear();
+        // whether the contact found in each direction lies along it
+        let mut along = [false; PROBE_DIRS as usize];
+        let cos_half_step = det::cos(PI / f64::from(PROBE_DIRS));
+        for (jj, along_jj) in (0..PROBE_DIRS).zip(along.iter_mut()) {
+            let th = 2.0 * PI * f64::from(jj) / f64::from(PROBE_DIRS);
+            let d = e1 * det::cos(th) + e2 * det::sin(th);
+            let Some(duv) = self.drop_dir(k, &p.x, d)? else {
+                continue;
+            };
+            let mut xg = [
+                p.x[0] + r * duv[0],
+                p.x[1] + r * duv[1],
+                p.x[2] + r * duv[2],
+                p.x[3] + r * duv[3],
+            ];
+            let q_pt = p.p + d * r;
+            let Some(q) = self.solve(k, &mut xg, SolveMode::Plane, q_pt, d, None, 0.0)? else {
+                continue;
+            };
+            let off = len(q.p - q_pt);
+            if off > 0.35 * r {
+                continue;
+            }
+            // a point where the surfaces are only within tolerance of each other is on
+            // no crossing to continue along (#18930)
+            if !self.tangent && self.meets(k, &q.x)? == Some(false) {
+                continue;
+            }
+            let h = q.p - p.p;
+            let h_t = h - n * n.dot(h);
+            *along_jj = h_t.dot(d) > cos_half_step * len(h_t);
+            hits.push(unit(h));
+        }
+        Ok(along
+            .iter()
+            .zip(along.iter().cycle().skip(1))
+            .zip(along.iter().cycle().skip(2))
+            .any(|((&a, &b), &c)| a && b && c))
+    }
+
+    /// Not the fork's (#33606): whether the contact around `p`, where every direction reads as
+    /// coincident, is read as a line along which the surfaces touch. Surfaces that do not part
+    /// within `r` ([`Self::parts_within`]) coincide. Where they do, the kernel's
+    /// [`ContactReading`] decides; [`ContactReading::Measured`] by
+    /// [`Self::touches_in_higher_order`], and notes the answer.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::Cancelled`] (and `OutOfFuel`) from the evaluations and the drops.
+    fn reads_as_touching(&self, k: &Kernel, p: &TcPt, e1: Vec3, e2: Vec3, r: f64) -> Result<bool> {
+        if !self.parts_within(k, p, e1, e2, r)? {
+            return Ok(false);
+        }
+        let contacts = k.contact_readings();
+        match contacts.reading() {
+            ContactReading::Coincident => Ok(false),
+            ContactReading::Touching => Ok(true),
+            ContactReading::Measured | ContactReading::Exact => {
+                let touching = self.touches_in_higher_order(k, p, e1, e2, r)?;
+                contacts.note(touching);
+                Ok(touching)
+            }
+        }
+    }
+
+    /// Not the fork's (#33606): whether the first surface, stepped from `p` by `r` both ways
+    /// along some direction of the plane of `e1` and `e2` (unit, across the normal), lies
+    /// farther than the tolerance from the second surface on both sides.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::Cancelled`] (and `OutOfFuel`) from the evaluations and the drops.
+    fn parts_within(&self, k: &Kernel, p: &TcPt, e1: Vec3, e2: Vec3, r: f64) -> Result<bool> {
+        for d in probe_lines(e1, e2) {
+            if self.gaps_beside(k, p, d, r, self.tol)?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Not the fork's (#36480): the signed gaps ([`Self::gap_along`]) at `r` from `p` along `d`
+    /// and against it, where both are larger than `least`.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::Cancelled`] (and `OutOfFuel`) from the evaluations and the drops.
+    fn gaps_beside(
+        &self,
+        k: &Kernel,
+        p: &TcPt,
+        d: Vec3,
+        r: f64,
+        least: f64,
+    ) -> Result<Option<(f64, f64)>> {
+        let beyond = |g: &f64| g.abs() > least;
+        let Some(ahead) = self.gap_along(k, p, d, r)?.filter(beyond) else {
+            return Ok(None);
+        };
+        let behind = self.gap_along(k, p, d * -1.0, r)?.filter(beyond);
+        Ok(behind.map(|behind| (ahead, behind)))
+    }
+
+    /// Not the fork's (#33606): whether the surfaces touch around `p` in a contact of higher
+    /// order, from their gaps at `r`, `r / 4` and `r / 16` both ways along some direction of
+    /// the plane of `e1` and `e2` (unit, across the normal). At such a contact the gap passes
+    /// the tolerance within `r` on both sides, falls towards `p` at least as the distance to
+    /// the power 2.5 (equal curvatures leave the third power or a higher one), and the
+    /// surfaces meet once across it. Surfaces that coincide around `p` and part farther out (a
+    /// spline that runs along a plane for some spans and then leaves it, #36480) pass the
+    /// tolerance within `r` too, but meet all across the coincident region
+    /// ([`Self::meets_twice`]); of a surface fitted to the other within the tolerance the gap
+    /// does not fall. A surface that goes through the other, on one side of it ahead and on the
+    /// other side behind, crosses it once however flat it runs on the way, so it reads as a
+    /// line too. Only steps that stay inside the first surface's domain and drop inside
+    /// the second's count: a step past the end of a coincident region parts from it on one
+    /// side, at the edge of a domain.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::Cancelled`] (and `OutOfFuel`) from the evaluations and the drops.
+    fn touches_in_higher_order(
+        &self,
+        k: &Kernel,
+        p: &TcPt,
+        e1: Vec3,
+        e2: Vec3,
+        r: f64,
+    ) -> Result<bool> {
+        // the rounding of a gap between two points of the model's size
+        let floor = gamma(64) * (len(p.p) + self.size);
+        for d in probe_lines(e1, e2) {
+            // the products of the two sides' gaps, from the farthest pair to the nearest
+            let Some((ahead, behind)) = self.gaps_beside(k, p, d, r, self.tol)? else {
+                continue;
+            };
+            let far = ahead * behind;
+            if far < 0.0 {
+                return Ok(true);
+            }
+            let Some((ahead, behind)) = self.gaps_beside(k, p, d, r / 4.0, floor)? else {
+                continue;
+            };
+            let mid = (ahead * behind).abs();
+            let Some((ahead, behind)) = self.gaps_beside(k, p, d, r / 16.0, floor)? else {
+                continue;
+            };
+            let near = (ahead * behind).abs();
+            // the gap's fall from `r` to `r / 4` and on to `r / 16`, the mean of the two sides,
+            // so that a point a little off the contact changes it only in the second degree
+            let (outer, inner) = ((mid / far).sqrt(), (near / mid).sqrt());
+            // (4^-2.5: the third power falls to 1/64)
+            if inner >= 1.0 / 32.0 {
+                continue;
+            }
+            // Towards the edge of a coincident region the fall steepens without bound; at a
+            // contact it settles at one power, up to three powers steeper than farther out
+            // being taken for that.
+            let steeper = outer / inner;
+            let fall = smax(outer, inner);
+            let foretold = near.sqrt() * fall;
+            return Ok(if foretold > 1e3 * floor {
+                steeper < 64.0 && !self.meets_twice(k, p, d, r / 64.0, foretold, fall, floor)?
+            } else {
+                // too near rounding to look closer: one power all the way, within a quarter
+                steeper < std::f64::consts::SQRT_2
+            });
+        }
+        Ok(false)
+    }
+
+    /// Not the fork's (#36480): whether the surfaces meet at more than one point of the line
+    /// through `p` along `d`, within `s` of `p`: a coincident region about that narrow, where
+    /// a contact along a curve meets that line once. The points are `p` and those at `s`,
+    /// `s / 4` and so on both ways, as long as the gap `foretold` there (at `s`, falling by
+    /// `fall` at each step) is well above `floor`, its rounding. The surfaces meet where the
+    /// gap is within `floor`.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::Cancelled`] (and `OutOfFuel`) from the evaluations and the drops.
+    fn meets_twice(
+        &self,
+        k: &Kernel,
+        p: &TcPt,
+        d: Vec3,
+        mut s: f64,
+        mut foretold: f64,
+        fall: f64,
+        floor: f64,
+    ) -> Result<bool> {
+        let meets = |s: f64| -> Result<usize> {
+            Ok(usize::from(
+                self.gap_along(k, p, d, s)?
+                    .is_some_and(|g| g.abs() <= floor),
+            ))
+        };
+        let mut met = meets(0.0)?;
+        while met < 2 && foretold > 1e3 * floor {
+            met += meets(s)? + meets(-s)?;
+            s /= 4.0;
+            foretold *= fall;
+        }
+        Ok(met >= 2)
+    }
+
+    /// Not the fork's (#33606): for [`Self::touches_in_higher_order`], how far the first
+    /// surface stepped from `p` by `r` along `d` lies from the second, negative on the side
+    /// against the normal at `p`; `None` where the step
+    /// leaves the first surface's domain, its point or drop cannot be made, or the drop lands
+    /// on the second surface's domain edge, or an evaluation or the drop fails (main's probe
+    /// read the point as coincident without them, #35153).
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::Cancelled`] (and `OutOfFuel`) from the evaluations and the drops; every
+    /// other error reads as `None`.
+    fn gap_along(&self, k: &Kernel, p: &TcPt, d: Vec3, r: f64) -> Result<Option<f64>> {
+        let (Some(&first), Some(other), Some(&dom_a), Some(&dom_b)) = (
+            self.surfaces.first(),
+            self.surfaces.get(1),
+            self.domains.first(),
+            self.domains.get(1),
+        ) else {
+            return Ok(None);
+        };
+        let Some(duv) = unless_cancelled(self.drop_dir(k, &p.x, d))?.flatten() else {
+            return Ok(None);
+        };
+        let uv = Point2::new(p.x[0] + r * duv[0], p.x[1] + r * duv[1]);
+        if !dom_a.contains_point(uv, 0.0) {
+            return Ok(None);
+        }
+        let Some(q) = unless_cancelled(first.evaluate_point(k, uv))? else {
+            return Ok(None);
+        };
+        let Some(drop) =
+            unless_cancelled(other.drop_point::<crate::surface::surface::p4::NoObject>(
+                k,
+                q,
+                &dom_b,
+                &crate::surface::surface::p5::DropPointOptions::default(),
+            ))?
+        else {
+            return Ok(None);
+        };
+        let edge = 1e-9 * dom_b.max_dimension();
+        if !drop.success || dom_b.is_point_on_boundary(drop.result_uv, edge).0 {
+            return Ok(None);
+        }
+        let Some(foot) = unless_cancelled(other.evaluate_point(k, drop.result_uv))? else {
+            return Ok(None);
+        };
+        Ok(Some(if (q - foot).dot(p.n) < 0.0 {
+            -drop.gap
+        } else {
+            drop.gap
+        }))
+    }
+
     /// `Probe`: the tangent-plane directions in which the contact continues from `p`
     /// (24 directions on a circle of radius `2e-3` model sizes, clustered within 30
     /// degrees) into `dirs`; their number, or -1 when the surfaces coincide around `p`.
@@ -1105,48 +1503,37 @@ impl<'a> TangentTracer<'a> {
         };
         let e1 = unit(a - n * n.dot(a));
         let e2 = n.cross(e1);
-        let r = 2e-3 * self.size;
+        // Not the fork's (#33606): a contact of higher order (a quartic touching a plane
+        // along a line) keeps the surfaces within tolerance of each other a long way
+        // across the curve, so at the first radius every direction finds a contact along
+        // it and the point reads as coincident. A coincident region stays coincident at a
+        // larger radius; a high-order contact does not: the radius grows fourfold, up to
+        // three times, while the probe reads coincidence, where the surfaces' gap within the
+        // largest radius is a high-order contact's ([`Self::reads_as_touching`]).
+        let mut r = 2e-3 * self.size;
         let mut hits: Vec<Vec3> = Vec::new();
-        // whether the contact found in each direction lies along it
-        let mut along = [false; PROBE_DIRS as usize];
-        let cos_half_step = det::cos(PI / f64::from(PROBE_DIRS));
-        for (jj, along_jj) in (0..PROBE_DIRS).zip(along.iter_mut()) {
-            let th = 2.0 * PI * f64::from(jj) / f64::from(PROBE_DIRS);
-            let d = e1 * det::cos(th) + e2 * det::sin(th);
-            let Some(duv) = self.drop_dir(k, &p.x, d)? else {
-                continue;
+        let was_higher_order = self.higher_order.get();
+        for attempt in 0..4 {
+            let coincident = match self.probe_pass(k, p, e1, e2, r, &mut hits) {
+                Ok(coincident) => coincident,
+                // past the first radius the point already read as coincident, main's answer
+                // (#35153): a pass that fails there keeps it, as any error but a cancellation
+                Err(e) if attempt > 0 && !e.is_cancelled() => {
+                    self.higher_order.set(was_higher_order);
+                    return Ok(-1);
+                }
+                Err(e) => return Err(e),
             };
-            let mut xg = [
-                p.x[0] + r * duv[0],
-                p.x[1] + r * duv[1],
-                p.x[2] + r * duv[2],
-                p.x[3] + r * duv[3],
-            ];
-            let q_pt = p.p + d * r;
-            let Some(q) = self.solve(k, &mut xg, SolveMode::Plane, q_pt, d, None, 0.0)? else {
-                continue;
-            };
-            let off = len(q.p - q_pt);
-            if off > 0.35 * r {
-                continue;
+            if !coincident {
+                break;
             }
-            // a point where the surfaces are only within tolerance of each other is on no
-            // crossing to continue along (#18930)
-            if !self.tangent && self.meets(k, &q.x)? == Some(false) {
-                continue;
+            // a coincident region, even one narrower than the largest radius, has no gap that
+            // grows from `p` in both directions; a contact of higher order has
+            if attempt == 3 || (attempt == 0 && !self.reads_as_touching(k, p, e1, e2, 64.0 * r)?) {
+                return Ok(-1);
             }
-            let h = q.p - p.p;
-            let h_t = h - n * n.dot(h);
-            *along_jj = h_t.dot(d) > cos_half_step * len(h_t);
-            hits.push(unit(h));
-        }
-        let coincident = along
-            .iter()
-            .zip(along.iter().cycle().skip(1))
-            .zip(along.iter().cycle().skip(2))
-            .any(|((&a, &b), &c)| a && b && c);
-        if coincident {
-            return Ok(-1);
+            self.higher_order.set(true);
+            r *= 4.0;
         }
         // cluster
         let cos30 = det::cos(deg2rad(30.0));
@@ -1327,6 +1714,24 @@ pub(crate) fn tc_tangents(c: &[TcPt], closed: bool) -> Result<(Vec<Vec3>, Vec<f6
         }
     }
     Ok((tan, fd))
+}
+
+/// Unit directions of the plane of `e1` and `e2`, one for each line through a point that
+/// [`TangentTracer::probe`] looks along.
+fn probe_lines(e1: Vec3, e2: Vec3) -> impl Iterator<Item = Vec3> {
+    (0..PROBE_DIRS / 2).map(move |jj| {
+        let th = 2.0 * PI * f64::from(jj) / f64::from(PROBE_DIRS);
+        e1 * det::cos(th) + e2 * det::sin(th)
+    })
+}
+
+/// `r`, with any error but a cancellation (or `OutOfFuel`) as `None`.
+fn unless_cancelled<T>(r: Result<T>) -> Result<Option<T>> {
+    match r {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(_) => Ok(None),
+    }
 }
 
 #[cfg(test)]

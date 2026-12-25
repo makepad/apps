@@ -1,0 +1,1196 @@
+
+    use super::*;
+    use crate::geom::axis2_placement::Axis2Placement;
+    use crate::math::det;
+    use crate::nurbs::math::CPoint;
+    use crate::primitive::api_curves::{create_arc, create_line_segment};
+    use crate::surface::cone::Cone;
+    use crate::surface::surface::p2::SurfaceKind;
+    use crate::topology::brep::side_extend::on_edge;
+
+    const TOL: f64 = 1e-6;
+    const PI: f64 = std::f64::consts::PI;
+
+    /// The bicubic B-spline sheet over x and y in [0, 10] (its parameters u = x / 10 and
+    /// v = y / 10), 20 even spans each way, each control point at its Greville abscissae (so the
+    /// surface is the plane z = 0: linear precision), the control point (18, 9) raised `bump` in
+    /// z. That point's basis lives on u in [0.75, 0.95] and v in [0.3, 0.5] and peaks at 2/3 each
+    /// way at their middles (a uniform cubic's), so the sheet rises 4/9 of `bump` at (8.5, 4).
+    fn sheet_with_bump(bump: f64) -> Surface {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        let spans = 20_u32;
+        let mut knots = vec![0.0; 4];
+        knots.extend((1..spans).map(|i| f64::from(i) / f64::from(spans)));
+        knots.extend([1.0; 4]);
+        let greville: Vec<f64> = (0..knots.len() - 4)
+            .map(|i| (knots[i + 1] + knots[i + 2] + knots[i + 3]) / 3.0)
+            .collect();
+        let pw: Vec<Vec<CPoint>> = greville
+            .iter()
+            .enumerate()
+            .map(|(i, &x)| {
+                greville
+                    .iter()
+                    .enumerate()
+                    .map(|(j, &y)| {
+                        let z = if (i, j) == (18, 9) { bump } else { 0.0 };
+                        CPoint::new(10.0 * x, 10.0 * y, z, 1.0)
+                    })
+                    .collect()
+            })
+            .collect();
+        let n = greville.len() - 1;
+        let r = knots.len() - 1;
+        Surface::from(BSplineSurface::from_data(n, n, 3, 3, r, r, &pw, &knots, &knots).unwrap())
+    }
+
+    /// [`sheet_with_bump`] with a bump of 1e-3 (the sheet 4.4e-4 above z = 0 at (8.5, 4)),
+    /// continued 3 past every side as itself, as the trim's probe is: the bump lies between
+    /// every point the analytic recogniser samples on the continued box, which read it as the
+    /// plane z = 0. A B-spline is given back as extended, so the continuation keeps the source's
+    /// net and the bump with it; the flat sheet stays a B-spline too.
+    #[test]
+    fn a_spline_with_a_bump_between_the_samples_keeps_it() {
+        let k = Kernel::default();
+        let bumped = sheet_with_bump(1e-3);
+        let top = bumped.evaluate_point(&k, Point2::new(0.85, 0.4)).unwrap();
+        assert!(
+            top.distance(Point3::new(8.5, 4.0, 4.0e-3 / 9.0)) <= 1e-12,
+            "{top:?}"
+        );
+        // what the recogniser makes of the continuation: the plane z = 0, without the bump
+        let e = bumped
+            .extended_sides(&k, &BoxSide::ALL, Continuity::Natural, 3.0)
+            .unwrap();
+        let read = e.surface.copy_and_add_analytics(&k).unwrap();
+        assert!(
+            matches!(read.kind(), SurfaceKind::Plane(_)),
+            "{:?}",
+            read.kind()
+        );
+        let out = grown(&k, &bumped, &BoxSide::ALL, Continuity::Natural, 3.0).unwrap();
+        assert!(
+            matches!(out.kind(), SurfaceKind::BSpline(_)),
+            "{:?}",
+            out.kind()
+        );
+        let (uv, gap) = foot(&k, &out, &out.natural_uv_domain_with_nurb(&k).unwrap(), top).unwrap();
+        assert!(gap <= 1e-12, "{gap} at {uv:?}");
+        let flat = grown(
+            &k,
+            &sheet_with_bump(0.0),
+            &BoxSide::ALL,
+            Continuity::Natural,
+            3.0,
+        )
+        .unwrap();
+        assert!(
+            matches!(flat.kind(), SurfaceKind::BSpline(_)),
+            "{:?}",
+            flat.kind()
+        );
+    }
+
+    /// The surface of the half cylinder of radius 10 about z, from (10, 0) over (0, 10) to
+    /// (-10, 0) (u 0 to 180 degrees), 20 high (v 0 to 20); as its exact B-spline form with
+    /// `spline`.
+    /// [`half_cylinder`] about the axis through (`x0`, 0).
+    fn half_cylinder_at(k: &Kernel, spline: bool, x0: f64) -> Surface {
+        let pl = Axis2Placement::new(Vec3::new(x0, 0.0, 0.0), Vec3::X, Vec3::Y);
+        let mut c = Cone::create_canonical(k, &pl, 10.0, 10.0, 20.0, false, false).unwrap();
+        c.adjust_step_uv_domain(k, &Extent2d::from_bounds(0.0, 0.0, 180.0, 20.0))
+            .unwrap();
+        let s = Surface::from(c);
+        if spline {
+            let form = crate::blend::fillet_section::station::as_b_spline(k, &s)
+                .unwrap()
+                .unwrap()
+                .into_owned();
+            Surface::from(form)
+        } else {
+            s
+        }
+    }
+
+    fn line(a: [f64; 3], b: [f64; 3]) -> Curve {
+        Curve::from(
+            create_line_segment(Point3::new(a[0], a[1], a[2]), Point3::new(b[0], b[1], b[2]))
+                .unwrap(),
+        )
+    }
+
+    /// The top of the trim at height `h` (the plane z = h): the half circle from (10, 0, h)
+    /// over (0, 10, h) to (-10, 0, h).
+    fn flat_top(h: f64) -> Curve {
+        flat_top_at(h, 0.0)
+    }
+
+    /// [`flat_top`] about the axis through (`x0`, 0).
+    fn flat_top_at(h: f64, x0: f64) -> Curve {
+        Curve::from(create_arc(Point3::new(x0, 0.0, h), 10.0, 0.0, 180.0).unwrap())
+    }
+
+    /// The top of the trim by the plane through (0, 0, 15) with normal (0, 0.5, 1): the half
+    /// ellipse z = 15 - y / 2 on the cylinder, from (10, 0, 15) over (0, 10, 10) to
+    /// (-10, 0, 15). Exactly: the half circle's rational quadratic net (two quarters, middle
+    /// weights 1 / sqrt 2) mapped by the affine z = 15 - y / 2, which maps the curve with it.
+    fn slanted_top() -> Curve {
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let p = |x: f64, y: f64, wt: f64| CPoint {
+            x: x * wt,
+            y: y * wt,
+            z: (15.0 - 0.5 * y) * wt,
+            w: wt,
+        };
+        let net = [
+            p(10.0, 0.0, 1.0),
+            p(10.0, 10.0, w),
+            p(0.0, 10.0, 1.0),
+            p(-10.0, 10.0, w),
+            p(-10.0, 0.0, 1.0),
+        ];
+        Curve::from(
+            BSplineCurve::from_data(3, 4, 7, 2, &net, &[0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0])
+                .unwrap(),
+        )
+    }
+
+    /// The half cylinder's face below `top` (running from (10, 0, h) to (-10, 0, h)), on the
+    /// whole surface of [`half_cylinder`]: the bottom half circle, the side up x = -10, the top
+    /// back, the side down x = 10. Built as the extension builds its faces, and checked valid.
+    fn trimmed_face(k: &mut Kernel, spline: bool, top: Curve, h: f64) -> (Brep, FaceId) {
+        trimmed_face_at(k, spline, top, h, 0.0)
+    }
+
+    /// [`trimmed_face`] about the axis through (`x0`, 0) (`top` placed there too).
+    fn trimmed_face_at(
+        k: &mut Kernel,
+        spline: bool,
+        top: Curve,
+        h: f64,
+        x0: f64,
+    ) -> (Brep, FaceId) {
+        let surface = half_cylinder_at(k, spline, x0);
+        let domain = surface.natural_uv_domain_with_nurb(k).unwrap();
+        let curve = |c: Curve, o: OrientType| NewCurve {
+            from: None,
+            curve: c,
+            orientation: o,
+        };
+        let g = Grown {
+            surface,
+            domain,
+            counts: vec![4],
+            curves: vec![
+                curve(flat_top_at(0.0, x0), OrientType::Same),
+                curve(
+                    line([x0 - 10.0, 0.0, 0.0], [x0 - 10.0, 0.0, h]),
+                    OrientType::Same,
+                ),
+                curve(top, OrientType::Opposite),
+                curve(
+                    line([x0 + 10.0, 0.0, h], [x0 + 10.0, 0.0, 0.0]),
+                    OrientType::Same,
+                ),
+            ],
+            tol: TOL,
+        };
+        let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT).unwrap();
+        b.set_tolerance(TOL);
+        let built = build_into(k, &mut b, g).unwrap();
+        assert!(
+            check_brep_with_keys(k, &mut b, CheckLevel::Level2, &notify_ref)
+                .unwrap()
+                .is_valid()
+        );
+        (b, built.face)
+    }
+
+    /// The edge of `b` through `p`.
+    fn edge_at(k: &Kernel, b: &Brep, p: [f64; 3]) -> EdgeId {
+        let p = Point3::new(p[0], p[1], p[2]);
+        *b.edge_list()
+            .iter()
+            .find(|&&e| on_edge(k, b, e, p, 1e-6))
+            .expect("an edge through the point")
+    }
+
+    fn area(k: &Kernel, out: &mut TrimExtension) -> f64 {
+        crate::mass::integrator::properties::face_area(k, &mut out.brep, out.face, 1e-10).unwrap()
+    }
+
+    fn kind(out: &TrimExtension) -> SurfaceKind {
+        out.brep
+            .face(out.face)
+            .unwrap()
+            .surface
+            .as_ref()
+            .unwrap()
+            .kind()
+            .clone()
+    }
+
+    fn top_z(b: &Brep) -> f64 {
+        b.vertex_list()
+            .iter()
+            .map(|&v| b.vertex(v).unwrap().point.z)
+            .fold(f64::NEG_INFINITY, f64::max)
+    }
+
+    /// The half cylinder cut flat at z = 15 (its surface 20 high), the top moved up 5: the
+    /// moved top is the half circle at z = 20, the sides lengthened. One face, still on the
+    /// cylinder, of area pi 10 20 = 200 pi (the half cylinder's pi r h), four edges.
+    #[test]
+    fn a_half_cylinder_cut_flat_grows_up_its_cylinder() {
+        let mut k = Kernel::default();
+        let (b, f) = trimmed_face(&mut k, false, flat_top(15.0), 15.0);
+        let top = edge_at(&k, &b, [0.0, 10.0, 15.0]);
+        let mut out = extend_trim_on_surface(&mut k, &b, f, top, 5.0, Continuity::Natural).unwrap();
+        assert!(matches!(kind(&out), SurfaceKind::Cone(_)));
+        let a = area(&k, &mut out);
+        assert!((a - 200.0 * PI).abs() < 1e-6 * 200.0 * PI, "{a}");
+        assert!((top_z(&out.brep) - 20.0).abs() < 1e-6);
+        assert_eq!(out.brep.edge_list().len(), 4);
+        assert!(out.added.is_empty());
+        // the moved top is the half circle at z = 20, the sides lengthened
+        for p in [[0.0, 10.0, 20.0], [10.0, 0.0, 17.5], [-10.0, 0.0, 17.5]] {
+            edge_at(&k, &out.brep, p);
+        }
+    }
+
+    /// The half cylinder's flat top (a rational half circle) offset piece by piece on a query
+    /// whose optional work has run out: reading the curve's knots stops it, and that stop is
+    /// the answer (not a curve with no joints, offset in one piece).
+    #[test]
+    fn a_knot_read_that_stops_stops_the_offset() {
+        use crate::geom::context::ProofWork;
+        let mut k = Kernel::default();
+        let (b, f) = trimmed_face(&mut k, false, flat_top(15.0), 15.0);
+        let top = edge_at(&k, &b, [0.0, 10.0, 15.0]);
+        let s = b.face(f).unwrap().surface.clone().unwrap();
+        let dom = s.natural_uv_domain_with_nurb(&k).unwrap();
+        let edge = b.edge(top).unwrap();
+        let c = edge.curve.clone().unwrap();
+        k.context.set_proof_work(Some(ProofWork::new(0)));
+        let got = offset_by_pieces(&k, &s, &dom, &c, &edge.interval, 5.0, Side::Left, TOL);
+        assert!(
+            matches!(&got, Err(SolidError::OutOfFuel { operation, .. })
+                if *operation == "curve::curve::p2::Curve"),
+            "{:?}",
+            got.map(|_| ())
+        );
+    }
+
+    /// Cut at z = 18 and moved up 5, the top passes the surface's own top (z = 20): the cylinder
+    /// is continued past it, along its rulings, which is the cylinder itself for every
+    /// continuity. Natural, Tangent and Curvature each give one face on the cylinder 23 high:
+    /// 230 pi. So does the cylinder's exact B-spline form, continued by its own net (straight
+    /// across that side, its rows' every continuation the same line).
+    #[test]
+    fn a_cylinder_continued_along_its_rulings_is_the_same_every_way() {
+        let mut k = Kernel::default();
+        for spline in [false, true] {
+            let (b, f) = trimmed_face(&mut k, spline, flat_top(18.0), 18.0);
+            let top = edge_at(&k, &b, [0.0, 10.0, 18.0]);
+            for how in [
+                Continuity::Natural,
+                Continuity::Tangent,
+                Continuity::Curvature,
+            ] {
+                let mut out = extend_trim_on_surface(&mut k, &b, f, top, 5.0, how)
+                    .unwrap_or_else(|e| panic!("{spline} {how:?}: {e:?}"));
+                let a = area(&k, &mut out);
+                assert!(
+                    (a - 230.0 * PI).abs() < 1e-6 * 230.0 * PI,
+                    "{spline} {how:?}: {a}"
+                );
+                assert!((top_z(&out.brep) - 23.0).abs() < 1e-6, "{spline} {how:?}");
+                assert_eq!(out.brep.edge_list().len(), 4, "{spline} {how:?}");
+                if !spline {
+                    assert!(matches!(kind(&out), SurfaceKind::Cone(_)), "{how:?}");
+                }
+            }
+        }
+    }
+
+    /// The half cylinder cut by the plane through (0, 0, 15) with normal (0, 0.5, 1), its slanted
+    /// top moved up 5 across the cylinder. Unrolled (s = 10 theta along the arc, z up) the top
+    /// is z(s) = 15 - 5 sin(s / 10), s from 0 to 10 pi, and the cylinder is developable, so the
+    /// moved top is its parallel curve 5 away: each of its points 5 from the old top, on the
+    /// cylinder. Its ends lie inside the strip, at s = sqrt 5 and 10 pi - sqrt 5 (z' = -+1/2 at
+    /// the ends: the normal (1, 2) / sqrt 5 there), z = 15 + 2 sqrt 5, so it is carried on along
+    /// its end tangent (slope -+1/2) to the sides s = 0 and 10 pi, at z = 15 + 2.5 sqrt 5 =
+    /// 20.590 (past the surface's top: the cylinder continued, itself every way). Area: under
+    /// the old top 150 pi - 100, plus the band 5 L - (5^2 / 2) 2 atan(1/2) (L the old top's
+    /// length, the band's inner side turning 2 atan(1/2) toward it), less the two pieces of the
+    /// band past the strip's sides (15 sqrt 5 + 5 each) and plus the two pieces under the carried
+    /// ends (15 sqrt 5 + 11.25 each): 150 pi - 100 + 5 L - 25 atan(1/2) + 12.5 = 538.6269.
+    #[test]
+    fn a_slanted_cut_grows_its_ellipse_up_the_cylinder() {
+        let mut k = Kernel::default();
+        let (b, f) = trimmed_face(&mut k, false, slanted_top(), 15.0);
+        let top = edge_at(&k, &b, [0.0, 10.0, 10.0]);
+        // L = 10 int_0^pi sqrt(1 + cos^2(t) / 4) dt: the integrand is smooth and pi-periodic, so
+        // the trapezoid rule over its period is exact to rounding
+        let n = 256;
+        let length = (0..n)
+            .map(|i| {
+                let c = det::cos(PI * f64::from(i) / f64::from(n));
+                (1.0 + 0.25 * c * c).sqrt()
+            })
+            .sum::<f64>()
+            * 10.0
+            * PI
+            / f64::from(n);
+        let want = 150.0 * PI - 100.0 + 5.0 * length - 25.0 * det::atan(0.5) + 12.5;
+        let corner = 15.0 + 2.5 * 5f64.sqrt();
+        for how in [
+            Continuity::Natural,
+            Continuity::Tangent,
+            Continuity::Curvature,
+        ] {
+            let mut out = extend_trim_on_surface(&mut k, &b, f, top, 5.0, how)
+                .unwrap_or_else(|e| panic!("{how:?}: {e:?}"));
+            assert!(matches!(kind(&out), SurfaceKind::Cone(_)), "{how:?}");
+            let a = area(&k, &mut out);
+            assert!((a - want).abs() < 1e-6 * want, "{how:?}: {a} vs {want}");
+            // the moved top, two pieces carried along its end tangents, the sides lengthened
+            // to them, the bottom
+            assert_eq!(out.added.len(), 2, "{how:?}");
+            assert_eq!(out.brep.edge_list().len(), 6, "{how:?}");
+            for x in [10.0, -10.0] {
+                let at = Point3::new(x, 0.0, corner);
+                assert!(
+                    out.brep
+                        .vertex_list()
+                        .iter()
+                        .any(|&v| (out.brep.vertex(v).unwrap().point - at).length() < 1e-6),
+                    "{how:?}: no corner at {at:?}"
+                );
+            }
+            // each point of the moved top on the cylinder and 5 from the old top, unrolled
+            let moved = out
+                .edges
+                .iter()
+                .find(|(old, _)| *old == top)
+                .map(|(_, new)| *new)
+                .unwrap();
+            let edge = out.brep.edge(moved).unwrap();
+            let c = edge.curve.as_ref().unwrap();
+            for i in 0..=64 {
+                let p = c
+                    .evaluate_point(&k, edge.interval.evaluate(f64::from(i) / 64.0))
+                    .unwrap();
+                assert!((det::hypot(p.x, p.y) - 10.0).abs() < 1e-6, "{how:?}: {p:?}");
+                let s = 10.0 * det::atan2(p.y, p.x);
+                // the foot on z(t) = 15 - 5 sin(t / 10): (t - s) + (z(t) - z) z'(t) = 0
+                let mut t = s;
+                for _ in 0..50 {
+                    let (zt, d1, d2) = (
+                        15.0 - 5.0 * det::sin(t / 10.0),
+                        -0.5 * det::cos(t / 10.0),
+                        0.05 * det::sin(t / 10.0),
+                    );
+                    let g = (t - s) + (zt - p.z) * d1;
+                    let dg = 1.0 + d1 * d1 + (zt - p.z) * d2;
+                    t -= g / dg;
+                }
+                let gap = det::hypot(t - s, 15.0 - 5.0 * det::sin(t / 10.0) - p.z);
+                assert!((gap - 5.0).abs() < 1e-6, "{how:?}: {p:?} is {gap} away");
+            }
+        }
+    }
+
+    /// The flat cut's side x = 10 (a ruling, u = 0 of the surface) moved 5 round the axis: the
+    /// bottom and top half circles carried on round it (their geodesics) to meet it, the surface
+    /// continued past its side u = 0 (round the axis, in every mode, the cylinder itself:
+    /// [`Surface::extended_sides`] continues a cone as itself).
+    /// In each the face gains the strip 5 across and 15 high: 150 pi + 75, one face, the half
+    /// circles kept and a piece round the axis added to each.
+    #[test]
+    fn a_side_moved_round_the_axis_adds_its_strip() {
+        let mut k = Kernel::default();
+        let (b, f) = trimmed_face(&mut k, false, flat_top(15.0), 15.0);
+        let side = edge_at(&k, &b, [10.0, 0.0, 7.5]);
+        let want = 150.0 * PI + 75.0;
+        for how in [
+            Continuity::Natural,
+            Continuity::Tangent,
+            Continuity::Curvature,
+        ] {
+            let mut out = extend_trim_on_surface(&mut k, &b, f, side, 5.0, how)
+                .unwrap_or_else(|e| panic!("{how:?}: {e:?}"));
+            let a = area(&k, &mut out);
+            assert!((a - want).abs() < 1e-6 * want, "{how:?}: {a} vs {want}");
+            // the half circles kept, each with its carried piece round the axis added
+            assert_eq!(out.brep.edge_list().len(), 6, "{how:?}");
+            assert_eq!(out.added.len(), 2, "{how:?}");
+        }
+        // Natural: still the cylinder, the moved side the ruling at angle -1/2 radian on it
+        let out = extend_trim_on_surface(&mut k, &b, f, side, 5.0, Continuity::Natural).unwrap();
+        let at = [10.0 * det::cos(0.5), -10.0 * det::sin(0.5), 7.5];
+        edge_at(&k, &out.brep, at);
+    }
+
+    /// Far from the origin (229 m along x) and far out (a kilometre up), the flat cut grows as at
+    /// the origin: 200 pi there; 10 pi (15 + 1e6) a kilometre up. And just past the tolerance
+    /// (1e-4): 10 pi 15.0001.
+    #[test]
+    fn far_out_far_away_and_short_distances_grow_as_near_ones() {
+        let mut k = Kernel::default();
+        let x0 = 229_000.0;
+        let (b, f) = trimmed_face_at(&mut k, false, flat_top_at(15.0, x0), 15.0, x0);
+        let top = edge_at(&k, &b, [x0, 10.0, 15.0]);
+        let mut out = extend_trim_on_surface(&mut k, &b, f, top, 5.0, Continuity::Natural).unwrap();
+        let a = area(&k, &mut out);
+        assert!((a - 200.0 * PI).abs() < 1e-6 * 200.0 * PI, "{a}");
+
+        let (b, f) = trimmed_face(&mut k, false, flat_top(15.0), 15.0);
+        let top = edge_at(&k, &b, [0.0, 10.0, 15.0]);
+        for (d, want) in [(1e6, 10.0 * PI * (15.0 + 1e6)), (1e-4, 10.0 * PI * 15.0001)] {
+            let mut out = extend_trim_on_surface(&mut k, &b, f, top, d, Continuity::Natural)
+                .unwrap_or_else(|e| panic!("{d}: {e:?}"));
+            let a = area(&k, &mut out);
+            assert!((a - want).abs() < 1e-6 * want, "{d}: {a} vs {want}");
+            assert!(
+                (top_z(&out.brep) - (15.0 + d)).abs() < 1e-6 * (15.0 + d),
+                "{d}"
+            );
+        }
+    }
+
+    /// Moved 25 up, past the slanted top's radius of curvature on the cylinder (unrolled,
+    /// z'' = sin(s / 10) / 20 is 1/20 at its middle, where z' = 0: the radius is 20), the top's
+    /// offset folds over itself: refused as too long, by its kind ([`ExtendRefusal::Folds`]),
+    /// naming no distance. A plane's trim is not this route's.
+    #[test]
+    fn an_offset_that_folds_and_a_plane_are_refused() {
+        let mut k = Kernel::default();
+        let (b, f) = trimmed_face(&mut k, false, slanted_top(), 15.0);
+        let top = edge_at(&k, &b, [0.0, 10.0, 10.0]);
+        match extend_trim_on_surface(&mut k, &b, f, top, 25.0, Continuity::Natural) {
+            Err(SolidError::ExtendRefused {
+                refusal: ExtendRefusal::Folds,
+                distance: None,
+                ..
+            }) => {}
+            other => panic!("{other:?}"),
+        }
+        let plane =
+            crate::primitive::api_primitives::create_plane(&mut k, Point3::ZERO, 9.0, 8.0).unwrap();
+        let pf = *plane.face_list().first().unwrap();
+        let pe = *plane.edge_list().first().unwrap();
+        assert!(matches!(
+            extend_trim_on_surface(&mut k, &plane, pf, pe, 5.0, Continuity::Natural),
+            Err(SolidError::Unsupported { .. })
+        ));
+        for d in [0.0, -1.0, f64::NAN] {
+            assert!(matches!(
+                extend_trim_on_surface(&mut k, &b, f, top, d, Continuity::Natural),
+                Err(SolidError::InvalidInput { .. })
+            ));
+        }
+    }
+
+    /// Each overrun of the offsets and geodesics is this extension's refusal as too long, by
+    /// its variant and naming no distance; any other refusal of theirs passes through as it is.
+    #[test]
+    fn each_overrun_is_refused_as_too_long_by_its_variant() {
+        for (o, why) in [
+            (Overrun::Folds, ExtendRefusal::Folds),
+            (Overrun::Leaves, ExtendRefusal::LeavesSurface),
+        ] {
+            match overran(GeodesicError::Overrun(o)) {
+                SolidError::ExtendRefused {
+                    operation,
+                    refusal,
+                    distance: None,
+                } => assert_eq!((operation, refusal), (OP, why)),
+                other => panic!("{o:?}: {other:?}"),
+            }
+        }
+        let other = SolidError::invalid_input("curve::geodesic_offset", "a distance finite");
+        assert!(matches!(
+            overran(GeodesicError::Kernel(other)),
+            SolidError::InvalidInput {
+                operation: "curve::geodesic_offset",
+                reason: "a distance finite",
+            }
+        ));
+    }
+
+    /// The cylinder of radius 10 about z, `h` high, round half its turn (u 0 to 180 degrees) or
+    /// all of it.
+    fn cylinder(k: &Kernel, turn: f64, h: f64) -> Surface {
+        let pl = Axis2Placement::new(Vec3::ZERO, Vec3::X, Vec3::Y);
+        let mut c = Cone::create_canonical(k, &pl, 10.0, 10.0, h, false, false).unwrap();
+        c.adjust_step_uv_domain(k, &Extent2d::from_bounds(0.0, 0.0, turn, h))
+            .unwrap();
+        Surface::from(c)
+    }
+
+    /// The face on `surface` bounded by `curves` (each run as its orientation says), built as
+    /// the extension builds its faces, and checked valid.
+    fn face_on(
+        k: &mut Kernel,
+        surface: Surface,
+        curves: Vec<(Curve, OrientType)>,
+    ) -> (Brep, FaceId) {
+        let domain = surface.natural_uv_domain_with_nurb(k).unwrap();
+        let g = Grown {
+            surface,
+            domain,
+            counts: vec![curves.len()],
+            curves: curves
+                .into_iter()
+                .map(|(curve, orientation)| NewCurve {
+                    from: None,
+                    curve,
+                    orientation,
+                })
+                .collect(),
+            tol: TOL,
+        };
+        let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT).unwrap();
+        b.set_tolerance(TOL);
+        let built = build_into(k, &mut b, g).unwrap();
+        assert!(
+            check_brep_with_keys(k, &mut b, CheckLevel::Level2, &notify_ref)
+                .unwrap()
+                .is_valid()
+        );
+        (b, built.face)
+    }
+
+    /// The point of the radius-10 cylinder at unrolled `(s, z)` (s = 10 theta).
+    fn unrolled_point(s: f64, z: f64) -> [f64; 3] {
+        [10.0 * det::cos(s / 10.0), 10.0 * det::sin(s / 10.0), z]
+    }
+
+    /// The face on the half cylinder `h` high bounded by the unrolled outline `pts` (each side
+    /// along s an arc round the axis, each along z a ruling), run counter-clockwise.
+    fn unrolled_face(k: &mut Kernel, h: f64, pts: &[(f64, f64)]) -> (Brep, FaceId) {
+        let mut pts = pts.to_vec();
+        let n = pts.len();
+        let twice: f64 = (0..n)
+            .map(|i| {
+                let (p, q) = (pts[i], pts[(i + 1) % n]);
+                p.0 * q.1 - q.0 * p.1
+            })
+            .sum();
+        if twice < 0.0 {
+            pts.reverse();
+        }
+        let mut curves = Vec::new();
+        for i in 0..n {
+            let (p, q) = (pts[i], pts[(i + 1) % n]);
+            if p.1 == q.1 {
+                let (a, z) = (p.0.min(q.0), p.0.max(q.0));
+                let arc = create_arc(
+                    Point3::new(0.0, 0.0, p.1),
+                    10.0,
+                    (a / 10.0).to_degrees(),
+                    (z / 10.0).to_degrees(),
+                )
+                .unwrap();
+                let o = if q.0 > p.0 {
+                    OrientType::Same
+                } else {
+                    OrientType::Opposite
+                };
+                curves.push((Curve::from(arc), o));
+            } else {
+                curves.push((
+                    line(unrolled_point(p.0, p.1), unrolled_point(q.0, q.1)),
+                    OrientType::Same,
+                ));
+            }
+        }
+        let s = cylinder(k, 180.0, h);
+        face_on(k, s, curves)
+    }
+
+    /// The way face `f` of `b` faces at `p`: its surface's normal there, turned where its upward
+    /// use runs against it.
+    fn facing(k: &Kernel, b: &Brep, f: FaceId, p: [f64; 3]) -> Vec3 {
+        let s = b.face(f).unwrap().surface.as_ref().unwrap();
+        let dom = s.natural_uv_domain_with_nurb(k).unwrap();
+        let n = normal_at(k, s, &dom, Point3::new(p[0], p[1], p[2])).unwrap();
+        let fu = fp2::upward_faceuse(b, f).unwrap().unwrap();
+        if b.faceuse(fu).unwrap().orientation == OrientType::Same {
+            n
+        } else {
+            -n
+        }
+    }
+
+    /// The slanted cut's area grown `d` (`d` below the top's radius of curvature on the
+    /// cylinder, 20): under the old top 150 pi - 100; the band between it and its parallel
+    /// curve `d` away, `d L - d^2 atan(1/2)` (its inner side turning 2 atan(1/2)); and at each
+    /// end the right triangle between the end's normal (`d` long), the moved top's end tangent
+    /// carried to the side (`d / 2` long: the slope there is 1/2) and the side: `d^2 / 4` each.
+    fn slanted_area(d: f64) -> f64 {
+        let n = 256;
+        let length = (0..n)
+            .map(|i| {
+                let c = det::cos(PI * f64::from(i) / f64::from(n));
+                (1.0 + 0.25 * c * c).sqrt()
+            })
+            .sum::<f64>()
+            * 10.0
+            * PI
+            / f64::from(n);
+        150.0 * PI - 100.0 + d * length - d * d * det::atan(0.5) + 0.5 * d * d
+    }
+
+    /// Ten millimetres up the slanted cut (the window's own distance): the half cylinder
+    /// continued round its axis only a quarter of the half turn it leaves open (45 degrees, 7.854
+    /// mm), less than the corner geodesics' reach (20 mm), which now stop at its side and find the
+    /// corners within it. Area `slanted_area(10)`, the corners at z = 15 + 10 sqrt 5 / 2 =
+    /// 26.180. And each side ruling moved 6 round the axis, either side the same: 150 pi + 6 15.
+    #[test]
+    fn ten_up_the_slant_and_either_side_round_the_axis_grow() {
+        let mut k = Kernel::default();
+        let (b, f) = trimmed_face(&mut k, false, slanted_top(), 15.0);
+        let top = edge_at(&k, &b, [0.0, 10.0, 10.0]);
+        let want = slanted_area(10.0);
+        let corner = 15.0 + 5.0 * 5f64.sqrt();
+        for how in [
+            Continuity::Natural,
+            Continuity::Tangent,
+            Continuity::Curvature,
+        ] {
+            let mut out = extend_trim_on_surface(&mut k, &b, f, top, 10.0, how)
+                .unwrap_or_else(|e| panic!("{how:?}: {e:?}"));
+            let a = area(&k, &mut out);
+            assert!((a - want).abs() < 1e-6 * want, "{how:?}: {a} vs {want}");
+            assert!((top_z(&out.brep) - corner).abs() < 1e-6, "{how:?}");
+        }
+        let (b, f) = trimmed_face(&mut k, false, flat_top(15.0), 15.0);
+        let want = 150.0 * PI + 90.0;
+        for x in [-10.0, 10.0] {
+            let side = edge_at(&k, &b, [x, 0.0, 7.5]);
+            for how in [
+                Continuity::Natural,
+                Continuity::Tangent,
+                Continuity::Curvature,
+            ] {
+                let mut out = extend_trim_on_surface(&mut k, &b, f, side, 6.0, how)
+                    .unwrap_or_else(|e| panic!("{x} {how:?}: {e:?}"));
+                let a = area(&k, &mut out);
+                assert!((a - want).abs() < 1e-6 * want, "{x} {how:?}: {a} vs {want}");
+            }
+        }
+    }
+
+    /// A hook on the cylinder (unrolled): its tip (4, 10) to (10, 10) moved 5 down carries its
+    /// sides s = 4 and s = 10 down to z = 5, across the hook's own edge z = 6: refused, not
+    /// built overlapping itself.
+    #[test]
+    fn a_trim_grown_across_its_own_outline_is_refused() {
+        let mut k = Kernel::default();
+        let hook = [
+            (0.0, 0.0),
+            (30.0, 0.0),
+            (30.0, 30.0),
+            (4.0, 30.0),
+            (4.0, 10.0),
+            (10.0, 10.0),
+            (10.0, 24.0),
+            (24.0, 24.0),
+            (24.0, 6.0),
+            (0.0, 6.0),
+        ];
+        let (b, f) = unrolled_face(&mut k, 35.0, &hook);
+        let tip = edge_at(&k, &b, unrolled_point(7.0, 10.0));
+        match extend_trim_on_surface(&mut k, &b, f, tip, 5.0, Continuity::Natural) {
+            Err(SolidError::ExtendRefused {
+                refusal: ExtendRefusal::CrossesOutline,
+                distance: None,
+                ..
+            }) => {}
+            other => panic!("{:?}", other.map(|_| ())),
+        }
+    }
+
+    /// The flat cut's half face on the whole cylinder (u 0 to 360, periodic), its side x = 10 on
+    /// the seam: the loop's winding is the kernel's, across the seam; the top moved 5 up gives
+    /// the half cylinder 20 high, 200 pi.
+    #[test]
+    fn a_half_face_with_a_side_on_the_seam_grows() {
+        let mut k = Kernel::default();
+        let s = cylinder(&k, 360.0, 20.0);
+        let (b, f) = face_on(
+            &mut k,
+            s,
+            vec![
+                (flat_top(0.0), OrientType::Same),
+                (
+                    line([-10.0, 0.0, 0.0], [-10.0, 0.0, 15.0]),
+                    OrientType::Same,
+                ),
+                (flat_top(15.0), OrientType::Opposite),
+                (line([10.0, 0.0, 15.0], [10.0, 0.0, 0.0]), OrientType::Same),
+            ],
+        );
+        let top = edge_at(&k, &b, [0.0, 10.0, 15.0]);
+        let mut out = extend_trim_on_surface(&mut k, &b, f, top, 5.0, Continuity::Natural).unwrap();
+        let a = area(&k, &mut out);
+        assert!((a - 200.0 * PI).abs() < 1e-6 * 200.0 * PI, "{a}");
+    }
+
+    /// The whole cylinder cut flat at 15 (its seam an edge the loop runs along twice): the top
+    /// circle moved 5 up gives the cylinder 20 high, 2 pi 10 20 = 400 pi, the seam lengthened
+    /// and still one edge. The seam itself is refused: the face lies on both its sides.
+    #[test]
+    fn a_whole_cylinder_grows_its_top_and_refuses_its_seam() {
+        let mut k = Kernel::default();
+        let s = cylinder(&k, 360.0, 20.0);
+        let circle =
+            |h: f64| Curve::from(create_arc(Point3::new(0.0, 0.0, h), 10.0, 0.0, 360.0).unwrap());
+        let (b, f) = face_on(
+            &mut k,
+            s,
+            vec![
+                (circle(0.0), OrientType::Same),
+                (line([10.0, 0.0, 0.0], [10.0, 0.0, 15.0]), OrientType::Same),
+                (circle(15.0), OrientType::Opposite),
+                (line([10.0, 0.0, 15.0], [10.0, 0.0, 0.0]), OrientType::Same),
+            ],
+        );
+        let top = edge_at(&k, &b, [0.0, 10.0, 15.0]);
+        let mut out = extend_trim_on_surface(&mut k, &b, f, top, 5.0, Continuity::Natural).unwrap();
+        let a = area(&k, &mut out);
+        assert!((a - 400.0 * PI).abs() < 1e-6 * 400.0 * PI, "{a}");
+        assert_eq!(out.brep.edge_list().len(), 3);
+        let seam = edge_at(&k, &b, [10.0, 0.0, 7.5]);
+        match extend_trim_on_surface(&mut k, &b, f, seam, 5.0, Continuity::Natural) {
+            Err(SolidError::Unsupported { reason, .. }) => {
+                assert!(reason.contains("runs along twice"), "{reason}");
+            }
+            other => panic!("{:?}", other.map(|_| ())),
+        }
+    }
+
+    /// The half cylinder's top made of two quarter ellipses meeting at (0, 10, 10) with a
+    /// thousandth of a radian between them (unrolled): the slanted cut's first quarter
+    /// (z = 15 - y / 2, level there) and the plane z = 10 + x / 1000 beyond (sloping down by a
+    /// thousandth there), one rational quadratic with a double knot at the joint. Its two
+    /// halves' offsets 5 across end 2 5 sin(1/2000) = 0.005 apart there, far past the
+    /// tolerance: refused, not joined over the gap.
+    #[test]
+    fn an_edge_with_a_corner_within_it_is_refused() {
+        let mut k = Kernel::default();
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let p = |x: f64, y: f64, z: f64, wt: f64| CPoint {
+            x: x * wt,
+            y: y * wt,
+            z: z * wt,
+            w: wt,
+        };
+        let net = [
+            p(10.0, 0.0, 15.0, 1.0),
+            p(10.0, 10.0, 10.0, w),
+            p(0.0, 10.0, 10.0, 1.0),
+            p(-10.0, 10.0, 10.0 - 0.01, w),
+            p(-10.0, 0.0, 10.0 - 0.01, 1.0),
+        ];
+        let kinked = Curve::from(
+            BSplineCurve::from_data(3, 4, 7, 2, &net, &[0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0])
+                .unwrap(),
+        );
+        let s = half_cylinder_at(&k, false, 0.0);
+        let (b, f) = face_on(
+            &mut k,
+            s,
+            vec![
+                (flat_top(0.0), OrientType::Same),
+                (
+                    line([-10.0, 0.0, 0.0], [-10.0, 0.0, 9.99]),
+                    OrientType::Same,
+                ),
+                (kinked, OrientType::Opposite),
+                (line([10.0, 0.0, 15.0], [10.0, 0.0, 0.0]), OrientType::Same),
+            ],
+        );
+        let top = edge_at(
+            &k,
+            &b,
+            unrolled_point(15.0 * PI / 2.0, 10.0 - 0.01 * det::sin(PI / 4.0)),
+        );
+        let s = b.face(f).unwrap().surface.clone().unwrap();
+        let dom = s.natural_uv_domain_with_nurb(&k).unwrap();
+        let edge = b.edge(top).unwrap();
+        let c = edge.curve.clone().unwrap();
+        // into the face (on its own box): the pieces' offsets themselves
+        match offset_by_pieces(&k, &s, &dom, &c, &edge.interval, 5.0, Side::Left, TOL) {
+            Err(SolidError::Unsupported { reason, .. }) => {
+                assert!(reason.contains("corner within it"), "{reason}");
+            }
+            other => panic!("{:?}", other.map(|_| ())),
+        }
+        match extend_trim_on_surface(&mut k, &b, f, top, 5.0, Continuity::Natural) {
+            Err(SolidError::Unsupported { reason, .. }) => {
+                assert!(reason.contains("corner within it"), "{reason}");
+            }
+            other => panic!("{:?}", other.map(|_| ())),
+        }
+    }
+
+    /// On the skewed patch S(u, v) = (w, v, w^2 / 20), w = u + 100 v (u -1 to 1, v 0 to 1;
+    /// its derivative across the side v = 0, `S_v = (100, 1, 10 w)`, runs mostly along it), the
+    /// curve (x, -10 tol, x^2 / 20), x from -0.1 to 0.1, lies ten tolerances out across that
+    /// side all along (the side's own points moved -10 tol in y, square to `S_u` there): the side
+    /// is crossed. Measured along the whole `S_v` it would read a hundredth of that, inside.
+    #[test]
+    fn a_side_of_a_skewed_patch_is_crossed_square_to_it() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        let k = Kernel::default();
+        // the biquadratic's net: each coordinate's blossom at u-arguments (0, 0), (0, 1),
+        // (1, 1) of t = (u + 1) / 2 and the same v-arguments
+        let g = |t: f64, v: f64| 2.0 * t - 1.0 + 100.0 * v;
+        let args = [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
+        let pw: Vec<Vec<CPoint>> = args
+            .iter()
+            .map(|&[t1, t2]| {
+                args.iter()
+                    .map(|&[v1, v2]| {
+                        let x = g(0.5 * (t1 + t2), 0.5 * (v1 + v2));
+                        let z = (g(t1, v1) * g(t2, v2) + g(t1, v2) * g(t2, v1)) / 40.0;
+                        CPoint::new(x, 0.5 * (v1 + v2), z, 1.0)
+                    })
+                    .collect()
+            })
+            .collect();
+        let s = Surface::from(
+            BSplineSurface::from_data(
+                2,
+                2,
+                2,
+                2,
+                5,
+                5,
+                &pw,
+                &[-1.0, -1.0, -1.0, 1.0, 1.0, 1.0],
+                &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap(),
+        );
+        let whole = Extent2d::from_bounds(-1.0, 0.0, 1.0, 1.0);
+        let on = s.evaluate_point(&k, Point2::new(0.5, 0.25)).unwrap();
+        let w = 0.5 + 25.0;
+        assert!(
+            on.distance(Point3::new(w, 0.25, w * w / 20.0)) <= 1e-9,
+            "{on:?}"
+        );
+        let dy = -10.0 * TOL;
+        let net = [
+            CPoint::new(-0.1, dy, 0.0005, 1.0),
+            CPoint::new(0.0, dy, -0.0005, 1.0),
+            CPoint::new(0.1, dy, 0.0005, 1.0),
+        ];
+        let out = Curve::from(
+            BSplineCurve::from_data(3, 2, 5, 2, &net, &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap(),
+        );
+        let crossed = sides_crossed(&k, &s, &whole, std::iter::once(&out), TOL).unwrap();
+        assert_eq!(crossed, vec![BoxSide::VMin]);
+    }
+
+    /// The grown face faces the way the old one did, at the picked edge's middle, for the face
+    /// as built and turned over (its surface's u and v swapped, its normal the other way).
+    #[test]
+    fn the_grown_face_faces_the_way_the_old_one_did() {
+        let mut k = Kernel::default();
+        let (mut b, f) = trimmed_face(&mut k, false, slanted_top(), 15.0);
+        let top = edge_at(&k, &b, [0.0, 10.0, 10.0]);
+        let mid = [0.0, 10.0, 10.0];
+        for turned in [false, true] {
+            if turned {
+                face_p1::turn_over(&k, &mut b, f).unwrap();
+                b.refresh_cached_topology();
+            }
+            let was = facing(&k, &b, f, mid);
+            for how in [Continuity::Natural, Continuity::Curvature] {
+                let out = extend_trim_on_surface(&mut k, &b, f, top, 5.0, how)
+                    .unwrap_or_else(|e| panic!("{turned} {how:?}: {e:?}"));
+                let now = facing(&k, &out.brep, out.face, mid);
+                assert!(
+                    now.dot(was) > 1.0 - 1e-9,
+                    "{turned} {how:?}: {now:?} vs {was:?}"
+                );
+            }
+        }
+    }
+
+    /// The slanted cut's quarter (u 0 to 90), its top the slanted ellipse over [0, 1 + 1e-13]:
+    /// its quarter knot at 1 lies 1e-13 from its end, within the tolerance along it, and makes
+    /// no piece. Moved 5 up it grows as half the slanted cut does (the end at u = 90 has its
+    /// normal straight up: no corner piece there): `slanted_area(5) / 2`.
+    #[test]
+    fn a_knot_at_an_edges_end_makes_no_piece() {
+        let mut k = Kernel::default();
+        let mut top = slanted_top();
+        let mut ivl = Extent1d::from_raw(0.0, 1.0 + 1e-13);
+        top.trim(&k, &mut ivl, TrimMode::Silent).unwrap();
+        let (knots, _) = top.knots(&k, None).unwrap();
+        assert!(knots.contains(&1.0), "{knots:?}");
+        let end = top
+            .evaluate_point(&k, top.natural_interval().max())
+            .unwrap();
+        let s = half_cylinder_at(&k, false, 0.0);
+        let (b, f) = face_on(
+            &mut k,
+            s,
+            vec![
+                (
+                    Curve::from(create_arc(Point3::ZERO, 10.0, 0.0, 90.0).unwrap()),
+                    OrientType::Same,
+                ),
+                (
+                    line([0.0, 10.0, 0.0], [end.x, end.y, end.z]),
+                    OrientType::Same,
+                ),
+                (top, OrientType::Opposite),
+                (line([10.0, 0.0, 15.0], [10.0, 0.0, 0.0]), OrientType::Same),
+            ],
+        );
+        let e = edge_at(
+            &k,
+            &b,
+            unrolled_point(5.0 * PI / 2.0, 15.0 - 5.0 * det::sin(PI / 4.0)),
+        );
+        let mut out = extend_trim_on_surface(&mut k, &b, f, e, 5.0, Continuity::Natural).unwrap();
+        let a = area(&k, &mut out);
+        let want = 0.5 * slanted_area(5.0);
+        assert!((a - want).abs() < 1e-6 * want, "{a} vs {want}");
+    }
+
+    /// Half the cone of radius 10 at z = 0 narrowing to 5 at z = 20, cut flat at z = 18
+    /// (radius 5.5): its top moved 5 up the cone (along its generator, 5 20 / sqrt(20^2 + 5^2)
+    /// up) past the surface's own top, which is continued. Area: half the frustum's lateral
+    /// area, pi (10 + r) l / 2, l the generator's length to the new top.
+    #[test]
+    fn a_cone_cut_flat_grows_up_its_generator() {
+        let mut k = Kernel::default();
+        let pl = Axis2Placement::new(Vec3::ZERO, Vec3::X, Vec3::Y);
+        let mut c = Cone::create_canonical(&k, &pl, 10.0, 5.0, 20.0, false, false).unwrap();
+        c.adjust_step_uv_domain(&k, &Extent2d::from_bounds(0.0, 0.0, 180.0, 20.0))
+            .unwrap();
+        let arc = |h: f64, r: f64| {
+            Curve::from(create_arc(Point3::new(0.0, 0.0, h), r, 0.0, 180.0).unwrap())
+        };
+        let (b, f) = face_on(
+            &mut k,
+            Surface::from(c),
+            vec![
+                (arc(0.0, 10.0), OrientType::Same),
+                (line([-10.0, 0.0, 0.0], [-5.5, 0.0, 18.0]), OrientType::Same),
+                (arc(18.0, 5.5), OrientType::Opposite),
+                (line([5.5, 0.0, 18.0], [10.0, 0.0, 0.0]), OrientType::Same),
+            ],
+        );
+        let top = edge_at(&k, &b, [0.0, 5.5, 18.0]);
+        let slant = (1.0 + 1.0 / 16.0_f64).sqrt();
+        let z = 18.0 + 5.0 / slant;
+        let want = PI * (10.0 + (10.0 - z / 4.0)) * z * slant / 2.0;
+        for how in [
+            Continuity::Natural,
+            Continuity::Tangent,
+            Continuity::Curvature,
+        ] {
+            let mut out = extend_trim_on_surface(&mut k, &b, f, top, 5.0, how)
+                .unwrap_or_else(|e| panic!("{how:?}: {e:?}"));
+            let a = area(&k, &mut out);
+            assert!((a - want).abs() < 1e-6 * want, "{how:?}: {a} vs {want}");
+            assert!((top_z(&out.brep) - z).abs() < 1e-6, "{how:?}");
+        }
+    }
+
+    /// Refused: a neighbour meeting the moved edge at a shallow angle, the top cut by
+    /// z = 25 - 2 y (slope 2 unrolled at the sides: the ruling meets the moved top's end tangent
+    /// at atan(1/2) = 26.6 degrees, its corner d sqrt 5 = 2.24 d up, past the reach 2 d).
+    #[test]
+    fn a_shallow_neighbour_is_refused() {
+        let mut k = Kernel::default();
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let p = |x: f64, y: f64, wt: f64| CPoint {
+            x: x * wt,
+            y: y * wt,
+            z: (25.0 - 2.0 * y) * wt,
+            w: wt,
+        };
+        let net = [
+            p(10.0, 0.0, 1.0),
+            p(10.0, 10.0, w),
+            p(0.0, 10.0, 1.0),
+            p(-10.0, 10.0, w),
+            p(-10.0, 0.0, 1.0),
+        ];
+        let steep = Curve::from(
+            BSplineCurve::from_data(3, 4, 7, 2, &net, &[0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0])
+                .unwrap(),
+        );
+        let s = cylinder(&k, 180.0, 30.0);
+        let (b, f) = face_on(
+            &mut k,
+            s,
+            vec![
+                (flat_top(0.0), OrientType::Same),
+                (
+                    line([-10.0, 0.0, 0.0], [-10.0, 0.0, 25.0]),
+                    OrientType::Same,
+                ),
+                (steep, OrientType::Opposite),
+                (line([10.0, 0.0, 25.0], [10.0, 0.0, 0.0]), OrientType::Same),
+            ],
+        );
+        let top = edge_at(&k, &b, [0.0, 10.0, 5.0]);
+        match extend_trim_on_surface(&mut k, &b, f, top, 2.0, Continuity::Natural) {
+            Err(SolidError::Unsupported { reason, .. }) => {
+                assert!(reason.contains("never meets"), "{reason}");
+            }
+            other => panic!("{:?}", other.map(|_| ())),
+        }
+    }
+
+    /// The cubic B-spline sheet over x in [-2, 18] and y in [0, 10] (its parameters x and y: each
+    /// control point at its Greville abscissae, so the surface is the plane z = 0, linear
+    /// precision), with knots at the integers and a run of knots 0.02 apart at x 8.30 to 8.38
+    /// and 0.04 apart at y 6.92 to 7.08 (7 one of the integers), the one control point whose
+    /// basis lives on exactly that box raised `bump` in z. Its basis peaks at 2/3 in each direction (a
+    /// uniform cubic's), so the surface rises 4/9 of `bump` at (8.34, 7) and is z = 0 off the box.
+    fn narrow_bump_sheet(bump: f64) -> Surface {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        let clamped = |lo: f64, hi: f64, extra: &[f64]| {
+            let mut inner: Vec<f64> = ((lo as i32 + 1)..(hi as i32)).map(f64::from).collect();
+            inner.extend_from_slice(extra);
+            inner.sort_by(f64::total_cmp);
+            let mut u = vec![lo; 4];
+            u.extend(inner);
+            u.extend([hi; 4]);
+            u
+        };
+        let u = clamped(-2.0, 18.0, &[8.30, 8.32, 8.34, 8.36, 8.38]);
+        let v = clamped(0.0, 10.0, &[6.92, 6.96, 7.04, 7.08]);
+        let greville = |t: &[f64]| -> Vec<f64> {
+            (0..t.len() - 4)
+                .map(|i| (t[i + 1] + t[i + 2] + t[i + 3]) / 3.0)
+                .collect()
+        };
+        let (gu, gv) = (greville(&u), greville(&v));
+        // the control point whose basis spans 8.30 to 8.38 (and 6.92 to 7.08): its first knot
+        let iu = u.iter().position(|&x| x == 8.30).unwrap();
+        let iv = v.iter().position(|&x| x == 6.92).unwrap();
+        let pw: Vec<Vec<CPoint>> = gu
+            .iter()
+            .enumerate()
+            .map(|(i, &x)| {
+                gv.iter()
+                    .enumerate()
+                    .map(|(j, &y)| {
+                        let z = if i == iu && j == iv { bump } else { 0.0 };
+                        CPoint::new(x, y, z, 1.0)
+                    })
+                    .collect()
+            })
+            .collect();
+        Surface::from(
+            BSplineSurface::from_data(
+                gu.len() - 1,
+                gv.len() - 1,
+                3,
+                3,
+                u.len() - 1,
+                v.len() - 1,
+                &pw,
+                &u,
+                &v,
+            )
+            .unwrap(),
+        )
+    }
+
+    /// The line y = 5 from x = 0 to 16 on [`narrow_bump_sheet`], moved 2 across it to its left
+    /// (+y about the normal +z): the geodesic offset is the line y = 7, z = 0, built through 17
+    /// stations at the integers and measured at the spans' middles and quarter points, every
+    /// one off the bump's box (8.30 to 8.38). On the flat sheet it is accepted. With a bump of
+    /// 1e-4 (the sheet 4.4e-5 above the line at x = 8.34, 44 tolerances) the measured gaps
+    /// still pass (each within a tenth of the tolerance, which alone accepted it before) but the
+    /// curve is not within the tolerance of the surface: refused, not built into a face off it.
+    #[test]
+    fn a_moved_edge_off_its_surface_between_the_points_read_is_refused() {
+        let k = Kernel::default();
+        let edge = line([0.0, 5.0, 0.0], [16.0, 5.0, 0.0]);
+        let ivl = edge.natural_interval();
+        let flat = narrow_bump_sheet(0.0);
+        let dom = flat.natural_uv_domain_with_nurb(&k).unwrap();
+        let moved = offset_by_pieces(&k, &flat, &dom, &edge, &ivl, 2.0, Side::Left, TOL).unwrap();
+        let p = moved.evaluate_point(&k, 0.52125).unwrap();
+        assert!(p.distance(Point3::new(8.34, 7.0, 0.0)) <= 1e-9, "{p:?}");
+        // its gap was enclosed (proved), not taken on the measured gaps alone
+        assert_eq!(k.work_counters.moved_edges_unproved(), 0);
+
+        let bumped = narrow_bump_sheet(1e-4);
+        let dom = bumped.natural_uv_domain_with_nurb(&k).unwrap();
+        let top = bumped.evaluate_point(&k, Point2::new(8.34, 7.0)).unwrap();
+        assert!((top.z - 4.0e-5 / 0.9).abs() <= 1e-12, "{top:?}");
+        // what was measured passes: the offset through the stations, its gaps at the spans'
+        // middles and quarter points within a tenth of the tolerance
+        let off =
+            geodesic_offset(&k, &bumped, &dom, &edge, &ivl, 2.0, Side::Left, 0.1 * TOL).unwrap();
+        let between = geodesic_offset_between(
+            &k,
+            &bumped,
+            &dom,
+            &edge,
+            &ivl,
+            &off,
+            2.0,
+            Side::Left,
+            0.1 * TOL,
+        )
+        .unwrap();
+        assert!(
+            off.worst.max(between) <= 0.1 * TOL,
+            "{} {between}",
+            off.worst
+        );
+        // the curve runs 4.4e-5 under the bump
+        let under = off.curve.evaluate_point(&k, 0.52125).unwrap();
+        assert!(under.distance(top) >= 40.0 * TOL, "{under:?} {top:?}");
+        assert!(matches!(
+            offset_by_pieces(&k, &bumped, &dom, &edge, &ivl, 2.0, Side::Left, TOL),
+            Err(SolidError::Unsupported { .. })
+        ));
+    }
+
+    /// A moved edge whose bound the bisection stops open (its budget, forced here with
+    /// [`crate::query::curve_surface_gap::with_depth_cap`]) is not enclosed: taken on its
+    /// measured gaps and counted, not refused as proved off the surface (#32004 review). The arch
+    /// `z = h - c (x - 8)^2` over x 0..16 at y = 7 on the flat [`narrow_bump_sheet`], its top a
+    /// picometre under the tolerance, is proved within it; stopped at the first pieces, each still
+    /// open past the tolerance, it is `None`, counted once.
+    #[test]
+    fn a_moved_edge_whose_bound_is_stopped_open_is_unproved_not_refused() {
+        let k = Kernel::default();
+        let flat = narrow_bump_sheet(0.0);
+        let dom = flat.natural_uv_domain_with_nurb(&k).unwrap();
+        let (h, c) = (TOL - 1e-12, 1e-9);
+        let net = [
+            CPoint::new(0.0, 7.0, h - 64.0 * c, 1.0),
+            CPoint::new(8.0, 7.0, h + 64.0 * c, 1.0),
+            CPoint::new(16.0, 7.0, h - 64.0 * c, 1.0),
+        ];
+        let arch =
+            BSplineCurve::from_data(3, 2, 5, 2, &net, &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
+        let proved = moved_edge_gap(&k, &flat, &dom, &arch, TOL).unwrap();
+        assert!(proved.is_some_and(|g| g <= TOL), "{proved:?}");
+        assert_eq!(k.work_counters.moved_edges_unproved(), 0);
+        let stopped = crate::query::curve_surface_gap::with_depth_cap(0, || {
+            moved_edge_gap(&k, &flat, &dom, &arch, TOL)
+        });
+        assert_eq!(stopped.unwrap(), None);
+        assert_eq!(k.work_counters.moved_edges_unproved(), 1);
+    }
+
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

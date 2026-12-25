@@ -125,6 +125,7 @@
         let a = intermediate.add_vertex(Vec3::new(0., 1., 0.)).unwrap();
         let b = intermediate.add_vertex(Vec3::new(1., 1., 0.)).unwrap();
         let edge = intermediate.add_edge(a, b).unwrap();
+        let other = intermediate.add_edge(b, a).unwrap();
         assert_eq!(target_edge, edge);
         session.objects.intermediate = Some(intermediate);
         {
@@ -150,6 +151,20 @@
                     .unwrap(),
                 vec![edge]
             );
+            assert!(has_edge_attribute(
+                state.attributes,
+                state.edge_attribute,
+                state.intermediate,
+                edge,
+            )
+            .unwrap());
+            assert!(!has_edge_attribute(
+                state.attributes,
+                state.edge_attribute,
+                state.intermediate,
+                other,
+            )
+            .unwrap());
         }
         assert!(session.executive.intersector.topology_deleted);
         let result: Result<()> = session.with_insertion_geometry(&mut k, |_, ti, _| {

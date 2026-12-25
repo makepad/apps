@@ -1175,6 +1175,14 @@ impl Curve {
 
     /// `IsDegenerate` (base: [`is_degenerate_base`]; B-spline, ellipse and line overrides).
     ///
+    /// Not upstream (#30044): upstream's `SmEllipse::IsDegenerate` ignores its interval argument
+    /// and tests only the full ellipse's radius and domain, which makes a sub-tolerance sliver on
+    /// a non-degenerate circle look closed rather than degenerate during curve-classification
+    /// merging (for example when two concentric closed edges' seams nearly coincide). Here
+    /// [`crate::curve::ellipse::Ellipse::is_degenerate_on_interval`] keeps the full-ellipse fast
+    /// path and, for a proper sub-interval, rejects wide chords in O(1) before proving degeneracy
+    /// from the control-polygon convex-hull enclosure of the extracted rational NURB segment.
+    ///
     /// # Errors
     ///
     /// Those of [`crate::nurbs::b_spline_curve::BSplineCurve::is_degenerate`];
@@ -1188,7 +1196,7 @@ impl Curve {
         match self.kind() {
             CurveKind::BSpline(c) => c.is_degenerate(k, tol3d, interval),
             CurveKind::Hyperbola(c) => c.base().is_degenerate(k, tol3d, interval),
-            CurveKind::Ellipse(e) => Ok(e.is_degenerate(tol3d)),
+            CurveKind::Ellipse(e) => e.is_degenerate_on_interval(tol3d, interval),
             CurveKind::Parabola(c) => c.base().is_degenerate(k, tol3d, interval),
             CurveKind::Line(l) => Ok(l.is_degenerate(tol3d, interval)),
             _ => is_degenerate_base(k, self, tol3d, interval),

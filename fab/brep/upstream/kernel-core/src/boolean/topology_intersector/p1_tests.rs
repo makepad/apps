@@ -1,6 +1,94 @@
 
 
     #[test]
+    fn face_tree_is_reused_until_the_face_changes() {
+        use crate::query::face::p2::{face_cache_tree, face_surface_cache};
+        use crate::topology::edgeuse::p1::{self as eu, UvTrimCurveArg};
+
+        let mut k = Kernel::default();
+        let mut brep =
+            crate::primitive::api_primitives::create_cylinder(&mut k, Point3::ZERO, 3.0, 10.0)
+                .unwrap();
+        k.context.set_doing_boolean(true);
+        let face = brep
+            .faces()
+            .ids()
+            .find(|&face| {
+                let surface = brep.face(face).unwrap().surface.as_ref().unwrap();
+                !matches!(surface.kind(), SurfaceKind::Plane(_))
+            })
+            .unwrap();
+        let solve_surface = (1, EntityRef::Face(face));
+        let prepare = |brep: &mut Brep| {
+            FaceCacheTarget {
+                brep,
+                face,
+                surface: solve_surface,
+                handles: Box::new(|entity| Ok((0, entity))),
+                entities: Box::new(|(_, entity)| Ok(entity)),
+            }
+            .prepare_tree(&k)
+            .unwrap()
+        };
+        let mut kept = face_surface_cache(&k, &mut brep, face).unwrap();
+        face_cache_tree(&k, &mut brep, face, &mut kept.cache).unwrap();
+        assert!(kept.cache.base().have_t_surface_cache);
+        let initial = kept.cache.base().process_boundary_curves;
+        // A state bit distinguishes the kept tree's copy from a fresh build.
+        kept.cache.base_mut().process_boundary_curves = !initial;
+        kept.release();
+
+        let reused = prepare(&mut brep);
+        assert!(matches!(reused, SolveTree::Kept(_)));
+        let reused = reused.base();
+        assert_eq!(reused.surface_handle(), Some(solve_surface));
+        assert_eq!(reused.face().unwrap(), Some((0, EntityRef::Face(face))));
+        assert_eq!(reused.process_boundary_curves, !initial);
+        let tree = reused.tree().unwrap();
+        let mut node_surfaces = tree.nodes().iter().filter_map(|node| match node.data {
+            crate::geom::tree::NodeData::Surface(aux) => aux.surface,
+            _ => None,
+        });
+        assert_eq!(node_surfaces.next(), Some(solve_surface));
+        assert!(node_surfaces.all(|surface| surface == solve_surface));
+
+        brep.set_editing_enabled(true);
+        assert!(!prepare(&mut brep).base().have_t_surface_cache);
+        brep.set_editing_enabled(false);
+
+        let edgeuse = brep
+            .edgeuses()
+            .ids()
+            .find(|&edgeuse| eu::face(&brep, edgeuse).unwrap() == Some(face))
+            .unwrap();
+        let trim = eu::uv_trim_curve(&brep, edgeuse)
+            .unwrap()
+            .0
+            .unwrap()
+            .clone_for_evaluation()
+            .unwrap();
+        eu::set_uv_trim_curve(
+            &mut brep,
+            edgeuse,
+            UvTrimCurveArg::New(Box::new(trim)),
+            0.0,
+            true,
+            None,
+        )
+        .unwrap();
+        let rebuilt = prepare(&mut brep);
+        assert!(matches!(rebuilt, SolveTree::Built(_)));
+        let rebuilt = rebuilt.base();
+        assert!(rebuilt.have_t_surface_cache && !rebuilt.face_was_modified);
+        assert_eq!(rebuilt.process_boundary_curves, initial);
+        // The solve's build became the kept tree, which the next solve reads.
+        let kept = face_surface_cache(&k, &mut brep, face).unwrap();
+        assert!(kept.cache.base().have_t_surface_cache);
+        kept.release();
+        assert!(matches!(prepare(&mut brep), SolveTree::Kept(_)));
+    }
+
+    #[test]
     fn trim_owner_is_found_through_the_edge_use_not_the_last_face() {
         let mut k = Kernel::default();
         let b = crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 1.0, 1.0)
@@ -659,6 +747,157 @@
         assert!(tolerance_updated(f64::NAN, r).is_err());
         let other = SolidError::invalid_input("test", "another failure");
         assert_eq!(tolerance_updated(0.0, Err(other.clone())), Err(other));
+    }
+
+    #[test]
+    fn a_constructed_tolerance_grows_only_to_the_bound_its_inputs_certify() {
+        use crate::error::geom::GeomFailure;
+        use crate::geom::tol::{update_object_tolerance_within, TopologyToUpdate};
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 1.0, 1.0)
+                .unwrap();
+        let v = b.vertices().ids().next().unwrap();
+        let tol = vertex::tolerance(&b, v).unwrap();
+
+        // At the bound, gap == current + neighbour: the vertex grows to the bound exactly.
+        let r = update_object_tolerance_within(
+            &k,
+            &mut b,
+            Some(TopologyToUpdate::Vertex(v)),
+            2.0 * tol,
+            0.0,
+            false,
+            tol,
+        );
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(vertex::tolerance(&b, v).unwrap(), 2.0 * tol);
+
+        // Within the bound, the 1.001 gap margin is capped at the bound.
+        let r = update_object_tolerance_within(
+            &k,
+            &mut b,
+            Some(TopologyToUpdate::Vertex(v)),
+            3.0 * tol - tol * 1.0e-3,
+            0.0,
+            false,
+            tol,
+        );
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(vertex::tolerance(&b, v).unwrap(), 3.0 * tol);
+
+        // Past the bound, the update is refused by name and the vertex does not move.
+        let r = update_object_tolerance_within(
+            &k,
+            &mut b,
+            Some(TopologyToUpdate::Vertex(v)),
+            4.5 * tol,
+            0.0,
+            false,
+            tol,
+        );
+        let e = r.unwrap_err();
+        assert!(
+            matches!(
+                e.geom_failure(),
+                Some(GeomFailure::ToleranceGrowthPastBound { .. })
+            ),
+            "{e:?}"
+        );
+        assert_eq!(vertex::tolerance(&b, v).unwrap(), 3.0 * tol);
+
+        // A NaN gap has no certificate and is refused too.
+        let r = update_object_tolerance_within(
+            &k,
+            &mut b,
+            Some(TopologyToUpdate::Vertex(v)),
+            f64::NAN,
+            1.0,
+            false,
+            1.0,
+        );
+        assert!(matches!(
+            r.unwrap_err().geom_failure(),
+            Some(GeomFailure::ToleranceGrowthPastBound { .. })
+        ));
+
+        // The coincident-face deletion passes the deleted face's tolerance as the
+        // survivor's inherited floor (`this_tol`) and the smaller of the two pre-update
+        // tolerances as the neighbour, so the bound is `sav_tol + old_tol`: a gap past
+        // that sum is refused, and one at it is accepted with the survivor capped at it.
+        let f = b.faces().ids().next().unwrap();
+        let sav_tol = crate::topology::face::p2::tolerance(&b, f).unwrap();
+        let del_tol = 4.0 * sav_tol;
+        let neighbour = f64::min(sav_tol, del_tol);
+        let r = update_object_tolerance_within(
+            &k,
+            &mut b,
+            Some(TopologyToUpdate::Face(f)),
+            6.0 * sav_tol,
+            del_tol,
+            false,
+            neighbour,
+        );
+        assert!(matches!(
+            r.unwrap_err().geom_failure(),
+            Some(GeomFailure::ToleranceGrowthPastBound { .. })
+        ));
+        assert_eq!(
+            crate::topology::face::p2::tolerance(&b, f).unwrap(),
+            sav_tol
+        );
+        let r = update_object_tolerance_within(
+            &k,
+            &mut b,
+            Some(TopologyToUpdate::Face(f)),
+            5.0 * sav_tol,
+            del_tol,
+            false,
+            neighbour,
+        );
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(
+            crate::topology::face::p2::tolerance(&b, f).unwrap(),
+            5.0 * sav_tol
+        );
+
+        // Imported data (an infinite bound) keeps the unbounded growth.
+        let r = update_object_tolerance_within(
+            &k,
+            &mut b,
+            Some(TopologyToUpdate::Vertex(v)),
+            1.0e-3,
+            0.0,
+            false,
+            f64::INFINITY,
+        );
+        assert!(r.is_ok(), "{r:?}");
+        assert!(vertex::tolerance(&b, v).unwrap() >= 1.001e-3);
+    }
+
+    #[test]
+    fn record_coincident_survivor_matches_linear_position_across_chains() {
+        let steps = [
+            (1u32, 2u32),
+            (2, 3),
+            (4, 3),
+            (3, 5),
+            (3, 6),
+            (5, 7),
+            (6, 7),
+            (7, 8),
+        ];
+        let mut fast = Vec::new();
+        let mut positions: BTreeMap<u32, BTreeSet<usize>> = BTreeMap::new();
+        let mut reference = Vec::new();
+        for (del, sav) in steps {
+            record_coincident_survivor(&mut fast, &mut positions, del, sav);
+            if let Some(pos) = reference.iter().position(|&f| f == del) {
+                reference[pos] = sav;
+            }
+            reference.push(sav);
+            assert_eq!(fast, reference);
+        }
     }
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

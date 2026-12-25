@@ -565,4 +565,31 @@
         );
     }
 
+    /// (#29324) A point is ruled out only past `reach` and the rounding margin on some axis; an
+    /// empty box, numbers that are not finite and huge coordinates keep it.
+    #[test]
+    fn may_reach_point_rules_out_only_points_past_reach() {
+        let b = Extent3d::from_bounds(0.0, 0.0, 0.0, 10.0, 10.0, 10.0);
+        assert!(b.may_reach_point(p(5.0, 5.0, 5.0), 0.0));
+        assert!(b.may_reach_point(p(11.0, 5.0, 5.0), 1.0));
+        assert!(b.may_reach_point(p(11.0 + 1e-6, 5.0, 5.0), 1.0));
+        assert!(!b.may_reach_point(p(11.1, 5.0, 5.0), 1.0));
+        assert!(!b.may_reach_point(p(5.0, -1.1, 5.0), 1.0));
+        assert!(!b.may_reach_point(p(5.0, 5.0, 12.0), 1.0));
+        // Diagonally off a corner by more than `reach` but within it on each axis: kept.
+        assert!(b.may_reach_point(p(10.9, 10.9, 10.9), 1.0));
+        let inside_out = Extent3d::from_bounds(1.0, 0.0, 0.0, 0.0, 1.0, 1.0);
+        assert!(inside_out.may_reach_point(p(50.0, 0.0, 0.0), 1.0));
+        assert!(Extent3d::new().may_reach_point(p(50.0, 0.0, 0.0), 1.0));
+        assert!(b.may_reach_point(p(f64::NAN, 50.0, 0.0), 1.0));
+        assert!(b.may_reach_point(p(f64::INFINITY, 0.0, 0.0), 1.0));
+        assert!(b.may_reach_point(p(50.0, 0.0, 0.0), f64::NAN));
+        assert!(b.may_reach_point(p(50.0, 0.0, 0.0), -1.0));
+        assert!(b.may_reach_point(p(1e101, 0.0, 0.0), 1.0));
+        // The margin grows with the coordinates: 1e-6 of 1e6 is 1.
+        let far = Extent3d::from_bounds(1e6, 0.0, 0.0, 1e6, 0.0, 0.0);
+        assert!(far.may_reach_point(p(1e6 + 1.5, 0.0, 0.0), 0.5));
+        assert!(!far.may_reach_point(p(1e6 + 1.6, 0.0, 0.0), 0.5));
+    }
+
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

@@ -87,6 +87,24 @@
         }
     }
 
+    /// Each `(cause, kind)`: the typed cause's class is `kind` whatever status it is recorded
+    /// with (#25047 audit corrections). Its sites still record the status that upstream used,
+    /// so `kind_of_status` of that status need not match `kind`.
+    pub(in crate::error) fn assert_reviewed_class<R>(cases: &[(R, ErrorKind)])
+    where
+        R: Into<Reason> + Clone + core::fmt::Debug,
+    {
+        for (cause, kind) in cases {
+            for status in [SM_ERR, SM_ERR_INVALID_INPUT, SM_ERR_NULL_POINTER] {
+                let e = Failure::new("op", cause.clone())
+                    .with_status(status)
+                    .into_error();
+                assert_eq!(e.kind(), *kind, "{cause:?} recorded with {status}");
+                assert_eq!(e.sm_status(), Some(status), "{cause:?}");
+            }
+        }
+    }
+
     /// A stage failure described by a phrase ([`Reason::Failed`]) is of kind `Failed`
     /// whatever status it is recorded with, as every other cause: a failure's kind is a
     /// function of its cause alone. Its one library constructor,
@@ -373,6 +391,19 @@
         assert!(!SolidError::sm_err("op").is_port_failure());
     }
 
+    #[test]
+    fn own_argument_turns_invalid_input_into_a_defect() {
+        let bad = SolidError::invalid_input("callee", "value out of range");
+        let owned = bad.clone().own_argument("caller", "built the argument");
+        assert_eq!(owned.kind(), ErrorKind::StageFailed);
+        assert!(owned.is_defect());
+        assert_eq!(owned.cause(), Some(&bad));
+        assert_eq!(
+            SolidError::sm_err("other").own_argument("caller", "x"),
+            SolidError::sm_err("other")
+        );
+    }
+
     /// An error's class is the one `is_port_failure`, `is_defect` and `is_refusal` give it, read
     /// down its cause chain: an unclassed failure over a classed one takes its class, a defect
     /// over a refusal is a refusal and a refusal over a defect a defect (the deepest classed
@@ -448,6 +479,17 @@
             assert_eq!(e.class(), class, "{e:?}");
             assert_eq!(class.name(), name);
             assert_eq!(class.to_string(), name);
+            // the code of a call failing with it carries the same class, its kind and routine
+            assert_eq!(
+                e.failure_code("call"),
+                FailureCode {
+                    call: "call",
+                    kind: e.kind().code(),
+                    operation: e.operation(),
+                    class,
+                },
+                "{e:?}"
+            );
             assert_eq!(
                 e.class() == ErrorClass::PortFailure,
                 e.is_port_failure(),
@@ -641,8 +683,8 @@
             ),
             (
                 SolidError::nurbs("op", nurbs::NurbsFailure::Knots),
-                ErrorKind::Failed,
-                6,
+                ErrorKind::InvalidInput,
+                1,
             ),
             (
                 SolidError::nurbs("op", nurbs::NurbsFailure::NotConverged),
@@ -716,43 +758,43 @@
             (
                 N::CurveDefinition,
                 "the curve's control point, knot and degree counts do not agree",
-                ErrorKind::Failed,
+                ErrorKind::InvalidInput,
                 1,
             ),
             (
                 N::SurfaceDefinition,
                 "the surface's control net, knot and degree counts do not agree",
-                ErrorKind::Failed,
+                ErrorKind::InvalidInput,
                 2,
             ),
             (
                 N::Degree,
                 "the degree is not allowed here",
-                ErrorKind::Failed,
+                ErrorKind::InvalidInput,
                 3,
             ),
             (
                 N::DegreeTooHigh { given: 21, max: 16 },
                 "degree 21 is above the largest degree, 16",
-                ErrorKind::Failed,
+                ErrorKind::InvalidInput,
                 3,
             ),
             (
                 N::Knots,
                 "the knot vector is not valid here",
-                ErrorKind::Failed,
+                ErrorKind::InvalidInput,
                 4,
             ),
             (
                 N::KnotsDecrease { index: 4 },
                 "the knot vector decreases at knot 4",
-                ErrorKind::Failed,
+                ErrorKind::InvalidInput,
                 4,
             ),
             (
                 N::Weight,
                 "a weight is not valid here",
-                ErrorKind::Failed,
+                ErrorKind::InvalidInput,
                 5,
             ),
             (
@@ -763,7 +805,7 @@
                     max: 8.0,
                 },
                 "the weight of control point 1 is -2, outside [0.5, 8]",
-                ErrorKind::Failed,
+                ErrorKind::InvalidInput,
                 5,
             ),
             (
@@ -782,23 +824,28 @@
                 ErrorKind::OutsideDomain,
                 6,
             ),
-            (N::Index, "an index is out of range", ErrorKind::Failed, 7),
+            (
+                N::Index,
+                "an index is out of range",
+                ErrorKind::InvalidInput,
+                7,
+            ),
             (
                 N::IndexOutOfRange { index: 9, len: 4 },
                 "index 9 is out of range for 4 items",
-                ErrorKind::Failed,
+                ErrorKind::InvalidInput,
                 7,
             ),
             (
                 N::ZeroDerivative,
                 "a derivative is zero where a direction is needed",
-                ErrorKind::Failed,
+                ErrorKind::Degenerate,
                 8,
             ),
             (
                 N::Storage,
                 "a buffer supplied by the caller is too small",
-                ErrorKind::Failed,
+                ErrorKind::InvalidInput,
                 9,
             ),
             (
@@ -822,7 +869,7 @@
             (
                 N::Input,
                 "the input data is not valid",
-                ErrorKind::Failed,
+                ErrorKind::InvalidInput,
                 14,
             ),
             (
@@ -834,7 +881,7 @@
             (
                 N::Singular,
                 "the system of equations is singular",
-                ErrorKind::Failed,
+                ErrorKind::Degenerate,
                 16,
             ),
             (
@@ -846,13 +893,13 @@
             (
                 N::NoDerivativeRows,
                 "the output has no row for the point itself",
-                ErrorKind::Failed,
+                ErrorKind::InvalidInput,
                 20,
             ),
             (
                 N::DerivativeOrder { given: 7, max: 4 },
                 "derivative order 7 is above the largest order, 4",
-                ErrorKind::Failed,
+                ErrorKind::InvalidInput,
                 20,
             ),
         ];
@@ -926,7 +973,7 @@
                     max: 17,
                 },
                 "degree 1 is outside [2, 17]",
-                ErrorKind::Failed,
+                ErrorKind::InvalidInput,
                 SM_ERR,
             ),
             (
@@ -959,7 +1006,7 @@
                 entity: None,
             };
             assert_eq!(error.kind(), kind, "{error}");
-            assert_eq!(error.kind(), before.kind(), "{error}");
+            assert_eq!(error.kind(), failure.kind(), "{error}");
             assert_eq!(error.sm_status(), before.sm_status(), "{error}");
             assert_eq!(error.upstream_status(), Some(status), "{error}");
             assert_eq!(error.is_port_failure(), before.is_port_failure());
@@ -1319,20 +1366,20 @@
         }
     }
 
-    /// A round's refusal is of class `Failed` whatever status it carries (it is built with
-    /// `SM_ERR` only), and the status is kept; a blend refusal still takes its status's
-    /// class, which varies with the site for one refusal (#21871).
+    /// A round or blend refusal keeps its class whatever status it carries.
     #[test]
     fn a_round_refusal_has_its_class_whatever_its_status() {
         use crate::blend::round_room::RoundRefusal;
+        use crate::error::blend::BlendRefusal;
 
         let refusal = RoundRefusal::LawRadiusUnusable {
             at: 2.0,
             radius: f64::INFINITY,
         };
+        assert_eq!(refusal.kind(), ErrorKind::InvalidInput);
         assert_eq!(
             crate::blend::round_room::refused("op", refusal.clone()).kind(),
-            ErrorKind::Failed
+            ErrorKind::InvalidInput
         );
         for code in [SM_ERR, SM_ERR_INVALID_INPUT, SM_ERR_NULL_POINTER] {
             let e = SolidError::RoundRefused {
@@ -1340,8 +1387,23 @@
                 code,
                 refusal: refusal.clone(),
             };
-            assert_eq!(e.kind(), ErrorKind::Failed, "{code}");
+            assert_eq!(e.kind(), ErrorKind::InvalidInput, "{code}");
             assert_eq!(e.sm_status(), Some(code));
+        }
+
+        let blend = BlendRefusal::SetbackTooShort {
+            vertex: VertexId::from_index(1),
+            least: 0.5,
+            why: blend::SetbackTooShortWhy::ConvexFill,
+        };
+        assert_eq!(blend.kind(), ErrorKind::SetbackTooShort);
+        for code in [SM_ERR, SM_ERR_INVALID_INPUT] {
+            let e = SolidError::BlendRefused {
+                operation: "blend::op",
+                code,
+                refusal: blend,
+            };
+            assert_eq!(e.kind(), ErrorKind::SetbackTooShort, "{code}");
         }
     }
 

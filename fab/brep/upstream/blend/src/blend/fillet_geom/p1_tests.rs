@@ -186,6 +186,85 @@
     }
 
     #[test]
+    fn crossed_surface_rejects_disjoint_rails() {
+        let k = Kernel::default();
+        let (mut fb, g, rails) = trim_test_geom();
+        fb.geom_mut(g)
+            .unwrap()
+            .set_fillet_surface(Some(bilinear_patch()));
+        let left = Extent1d::from_min_max(0., 0.4);
+        let right = Extent1d::from_min_max(0.6, 1.);
+        for (rail, span) in rails.into_iter().zip([left, right]) {
+            let mut curve = trim_test_curve(1.);
+            curve.edit_parameterization(&span).unwrap();
+            let edge = fb.brep_mut().edge_mut(rail).unwrap();
+            edge.interval = span;
+            edge.curve = Some(Curve::from(curve));
+        }
+        assert_eq!(
+            fb.trim_crossed_surface(&k, g).unwrap_err(),
+            left.intersect(&right).unwrap_err()
+        );
+    }
+
+    /// Two individually trimmed rails on the bilinear patch. Only the longer
+    /// rail has an interior knot within snapping distance of the shorter end.
+    #[test]
+    fn crossed_surface_preserves_both_rail_ends_when_only_one_can_snap() {
+        let k = Kernel::default();
+        let short = 0.5 + 1e-11;
+        let long = 0.5 + 1e-5;
+        for reverse in [false, true] {
+            let mut fb = FilletBrep::new();
+            let mut geom = FilletGeom::new(&k, None, FilletGeomType::Blends).unwrap();
+            geom.set_fillet_surface(Some(bilinear_patch()));
+            let mut ends = Vec::new();
+            for (i, (v, end)) in [(0., long), (1., short)].into_iter().enumerate() {
+                let point = |u| Point3::new(3. * u, 2. * v, 0.5 * u * v);
+                let start = fb.brep_mut().add_vertex(point(0.)).unwrap();
+                let finish = fb.brep_mut().add_vertex(point(end)).unwrap();
+                let rail = fb.new_fillet_edge(start, finish, None).unwrap();
+                let mut knots = vec![0., 0.];
+                if i == 0 {
+                    knots.push(0.5);
+                }
+                knots.extend([end, end]);
+                let points = knots[1..knots.len() - 1]
+                    .iter()
+                    .map(|&u| {
+                        let p = point(u);
+                        CPoint::new(p.x, p.y, p.z, NOW)
+                    })
+                    .collect();
+                let n = crate::nurbs::crv_basic::Curve::new(points, 1, knots).unwrap();
+                let curve = Curve::from(BSplineCurve::from_nurb(n, 3, false));
+                let edge = fb.brep_mut().edge_mut(rail).unwrap();
+                edge.interval = curve.natural_interval();
+                edge.curve = Some(curve);
+                geom.rails[i] = Some(rail);
+                ends.push((rail, end, point(end)));
+            }
+            if reverse {
+                geom.rails.reverse();
+            }
+            let g = fb.add_geom(geom);
+            fb.trim_crossed_surface(&k, g).unwrap();
+            for (rail, end, vertex) in ends {
+                let edge = fb.brep().edge(rail).unwrap();
+                let curve = edge.curve.as_ref().unwrap();
+                assert_eq!(curve.natural_interval().max(), end, "reverse {reverse}");
+                assert_eq!(edge.interval.max(), end);
+                assert!(curve.evaluate_point(&k, end).unwrap().distance(vertex) < 1e-12);
+            }
+            let surface = fb.geom(g).unwrap().fillet_surface(None).unwrap().unwrap();
+            assert_eq!(
+                surface.natural_uv_domain_if_built().u_interval().max(),
+                long
+            );
+        }
+    }
+
+    #[test]
     fn trim_geom_keeps_successful_snapping_and_trims_all_geometry() {
         let k = Kernel::default();
         let (mut fb, g, rails) = trim_test_geom();
@@ -336,6 +415,50 @@
         .unwrap()
         .unwrap();
         assert!(!hit.is_empty());
+    }
+
+    #[test]
+    fn surface_drop_point_accepts_face_owned_surface() {
+        use solidcore_kernel::geom::assert_array::labels::FACE_TYPE;
+        use solidcore_kernel::geom::attribute::ObjectKey;
+        use solidcore_kernel::geom::object::ObjectRef;
+
+        let mut s = bilinear_patch();
+        s.set_owner(Some(ObjectRef {
+            type_code: FACE_TYPE,
+            key: ObjectKey(1),
+        }));
+        s.set_owner_zone_tol_3d(Some(1e-5));
+
+        let mut plane = Surface::from(solidcore_kernel::surface::plane::Plane::new(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(-10.0, -10.0, 10.0, 10.0),
+        ));
+        plane.set_owner(Some(ObjectRef {
+            type_code: FACE_TYPE,
+            key: ObjectKey(2),
+        }));
+        plane.set_owner_zone_tol_3d(Some(1e-5));
+
+        for doing_boolean in [false, true] {
+            let mut k = Kernel::default();
+            k.context.set_doing_boolean(doing_boolean);
+            for surf in [&s, &plane] {
+                let hit = surface_drop_point(
+                    &k,
+                    surf,
+                    Some(SurfaceHandle(surf)),
+                    Point3::new(0.0, 0.0, 0.0),
+                    1e-3,
+                )
+                .expect("untrimmed surface_drop_point must not require SmFace")
+                .expect("point lies on surface");
+                assert!(!hit.is_empty());
+            }
+        }
     }
 
     /// #19827 (TE-B-F1): a start point that drops onto one surface but not the other gives
@@ -493,6 +616,86 @@
         .unwrap();
         assert_eq!(c.degree().unwrap(), 3);
         assert_eq!(c.dim(), 2);
+    }
+
+    /// The corner curve at the tip of a rib 1 mm rounds run up to (#29150), in the
+    /// parameter space of the wall the rib stands on: from `s` on the upright round's
+    /// contact line to `e` on the level one's, round their crossing `x`. The tangents
+    /// are the first derivatives of the rails' interpolant there, as the caller has
+    /// them: 11.7 and 4 long.
+    fn rib_tip_corner_curve_data() -> (Point3, Vec3, Point3, Vec3, Point3) {
+        let s = Point3::new(11.0, 16.323_825_022_320_094, 0.0);
+        let e = Point3::new(13.0, 22.176_174_977_679_9, 0.0);
+        let x = Point3::new(11.0, 22.176_174_977_679_9, 0.0);
+        let ts = Vec3::new(0.0, 11.704_699_910_719_611, 0.0);
+        let te = Vec3::new(-4.0, 0.0, 0.0);
+        (s, ts, e, te, x)
+    }
+
+    /// The curve is the same whichever rail it starts from: the mirror image of a
+    /// corner has the mirror image of its curve (#29150, where one side of a rib got a
+    /// curve that shot 14.7 mm past the crossing and the other side one that did not).
+    #[test]
+    fn cubic_rail_rail_curve_is_the_same_from_either_end() {
+        let (s, ts, e, te, x) = rib_tip_corner_curve_data();
+        let forward = cubic_rail_rail_curve(s, ts, e, te, x, 0.3).unwrap();
+        let backward = cubic_rail_rail_curve(e, te, s, ts, x, 0.3).unwrap();
+        for i in 0..=16 {
+            let t = f64::from(i) / 16.0;
+            let a = forward.evaluate_point(t).unwrap();
+            let b = backward.evaluate_point(1.0 - t).unwrap();
+            assert!(a.distance(b) < 1e-12, "at {t}: {a:?} and {b:?}");
+        }
+    }
+
+    /// The curve is a cubic whose handles lie on the rails, `bulge_factor` of the way
+    /// from each end to the crossing, however long the tangents passed in are: it
+    /// stays in the triangle of its ends and the crossing, and leaves along the rails.
+    #[test]
+    fn cubic_rail_rail_curve_stays_between_its_ends_and_the_crossing() {
+        let (s, ts, e, te, x) = rib_tip_corner_curve_data();
+        let c = cubic_rail_rail_curve(s, ts, e, te, x, 0.3).unwrap();
+        assert_eq!(c.degree().unwrap(), 3);
+        assert_eq!(c.dim(), 2);
+        let handles: Vec<Point3> = c
+            .control_points()
+            .unwrap()
+            .iter()
+            .map(|p| Point3::new(p.x, p.y, 0.0))
+            .collect();
+        let expected = [s, s + (x - s) * 0.3, x, e + (x - e) * 0.3, e];
+        assert_eq!(handles.len(), expected.len());
+        for (h, want) in handles.iter().zip(expected) {
+            assert!(h.distance(want) < 1e-12, "{h:?} for {want:?}");
+        }
+        // inside the triangle s, x, e: right of the upright rail, below the level one,
+        // and on the crossing's side of the chord
+        let chord = e - s;
+        for i in 0..=64 {
+            let p = c.evaluate_point(f64::from(i) / 64.0).unwrap();
+            assert!(
+                p.x >= s.x - 1e-12 && p.y <= e.y + 1e-12,
+                "{p:?} is past a rail"
+            );
+            let side = chord.x * (p.y - s.y) - chord.y * (p.x - s.x);
+            assert!(side >= -1e-12, "{p:?} is on the far side of the chord");
+        }
+        // the same curve for unit tangents
+        let unit = cubic_rail_rail_curve(
+            s,
+            Vec3::new(0.0, 1.0, 0.0),
+            e,
+            Vec3::new(-1.0, 0.0, 0.0),
+            x,
+            0.3,
+        )
+        .unwrap();
+        for i in 0..=16 {
+            let t = f64::from(i) / 16.0;
+            let a = c.evaluate_point(t).unwrap();
+            let b = unit.evaluate_point(t).unwrap();
+            assert!(a.distance(b) < 1e-12, "at {t}: {a:?} and {b:?}");
+        }
     }
 
     #[test]

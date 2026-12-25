@@ -1220,6 +1220,118 @@ pub fn srf_piece_points(
     Some((rows, slack))
 }
 
+/// The blossom of the B-spline of degree `deg` with `knots` at the `deg` values `args`, all in
+/// the knot span `span` (`knots[span] < knots[span + 1]`), from the span's `deg + 1` homogeneous
+/// control points `pw` (those of indices `span - deg..=span`): de Boor's algorithm with the
+/// `r`-th argument at level `r`. `None` where an index leaves the arrays, a level's knot
+/// interval is empty, or a knot difference or ratio is not finite.
+fn blossom_cpts(
+    pw: &[CPoint],
+    knots: &[f64],
+    deg: usize,
+    span: usize,
+    args: &[f64],
+) -> Option<CPoint> {
+    let first = span.checked_sub(deg)?;
+    if pw.len() != deg + 1 || args.len() != deg {
+        return None;
+    }
+    let mut d = pw.to_vec();
+    for (r, &t) in (1..=deg).zip(args) {
+        for i in (r..=deg).rev() {
+            let lo = *knots.get(first + i)?;
+            let hi = *knots.get(first + i + deg + 1 - r)?;
+            // (#28777 review) `hi - lo` or `t - lo` overflows for knots near `f64::MAX`, and
+            // their ratio is then infinite or NaN
+            let width = hi - lo;
+            if hi <= lo || !width.is_finite() {
+                return None;
+            }
+            let alpha = (t - lo) / width;
+            if !alpha.is_finite() {
+                return None;
+            }
+            let prev = *d.get(i - 1)?;
+            let cur = d.get_mut(i)?;
+            *cur = CPoint::combine2(1.0 - alpha, prev, alpha, *cur);
+        }
+    }
+    d.get(deg).copied()
+}
+
+/// The piece of `sur` over `[a, b]` in u ([`Direction::U`]) or v ([`Direction::V`]), `[a, b]`
+/// inside one non-empty knot span, as a Bezier in that direction (the knots `a` and `b`, each
+/// `degree + 1` times) and as `sur` in the other. Each control row across the direction gives
+/// the Bezier points of its span's polynomial over `[a, b]`, the blossoms at
+/// `(a^(deg - r), b^r)` (`r = 0..=deg`; [`blossom_cpts`]), the points knot insertion at `a`
+/// and `b` would give. Its work is linear in the rows (`deg^2` combinations each, on the
+/// `deg + 1` control points of the span alone), so a strip along a side of a large net costs
+/// what the side does, not what the net does.
+///
+/// `None` for [`Direction::UV`], an `[a, b]` that is not finite and increasing or not inside
+/// one non-empty knot span, or knots not sized for the net.
+///
+/// Not upstream.
+#[must_use]
+pub fn srf_band_bezier(sur: &Surface, a: f64, b: f64, dir: Direction) -> Option<Surface> {
+    let (p, q) = sur.degrees();
+    let (knots, deg, last) = match dir {
+        Direction::U => (sur.u_knots(), p, sur.n()),
+        Direction::V => (sur.v_knots(), q, sur.m()),
+        Direction::UV => return None,
+    };
+    if !(a.is_finite() && b.is_finite() && a < b)
+        || knots.len() != last.checked_add(deg)?.checked_add(2)?
+    {
+        return None;
+    }
+    let span = (deg..=last).find(|&s| match (knots.get(s), knots.get(s + 1)) {
+        (Some(&lo), Some(&hi)) => lo < hi && lo <= a && b <= hi,
+        _ => false,
+    })?;
+    let first = span - deg;
+    // the Bezier points over `[a, b]` of the span's `deg + 1` control points `pw`
+    let bezier = |pw: &[CPoint]| -> Option<Vec<CPoint>> {
+        (0..=deg)
+            .map(|r| {
+                let args: Vec<f64> = (0..deg).map(|i| if i < deg - r { a } else { b }).collect();
+                blossom_cpts(pw, knots, deg, span, &args)
+            })
+            .collect()
+    };
+    let (net, u, v): (Vec<Vec<CPoint>>, Vec<f64>, Vec<f64>) = if matches!(dir, Direction::V) {
+        let net = sur
+            .rows()
+            .map(|row| bezier(row.get(first..=span)?))
+            .collect::<Option<_>>()?;
+        (net, sur.u_knots().to_vec(), bezier_knots(a, b, q))
+    } else {
+        // the span's rows alone, each column across them made Bezier
+        let rows: Vec<&[CPoint]> = sur.rows().skip(first).take(deg + 1).collect();
+        let columns = (0..=sur.m())
+            .map(|j| {
+                let column = rows
+                    .iter()
+                    .map(|row| row.get(j).copied())
+                    .collect::<Option<Vec<_>>>()?;
+                bezier(&column)
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let net = (0..=deg)
+            .map(|i| columns.iter().map(|c| c.get(i).copied()).collect())
+            .collect::<Option<_>>()?;
+        (net, bezier_knots(a, b, p), sur.v_knots().to_vec())
+    };
+    Surface::new(net, p, q, u, v).ok()
+}
+
+/// The clamped Bezier knots of degree `deg` over `[a, b]`.
+fn bezier_knots(a: f64, b: f64, deg: usize) -> Vec<f64> {
+    std::iter::repeat_n(a, deg + 1)
+        .chain(std::iter::repeat_n(b, deg + 1))
+        .collect()
+}
+
 #[cfg(test)]
 #[path = "nurbs_srf_tests.rs"]
 mod tests;

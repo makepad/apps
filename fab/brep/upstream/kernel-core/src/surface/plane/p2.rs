@@ -273,6 +273,17 @@ fn zone_tolerance(owner: PlaneOwner) -> Result<f64> {
     }
 }
 
+/// Not upstream (#33610): whether a graze `point` of a clipped curve already lies on the
+/// clip's output, within `tol`: on a touch made before, or on an end of a kept stretch (a
+/// side tangent where the curve crosses into the domain). A point curve must not lie on
+/// another curve, so no touch is made there.
+fn graze_lies_on_output(point: Point3, touches: &[Point3], kept_ends: &[Point3], tol: f64) -> bool {
+    touches
+        .iter()
+        .chain(kept_ends)
+        .any(|q| q.distance(point) <= tol)
+}
+
 impl Plane {
     // ---- new surfaces -----------------------------------------------------------------
 
@@ -294,6 +305,39 @@ impl Plane {
 
         // set output
         Ok(off_plane)
+    }
+
+    /// Translate the plane and its form without re-fitting its analytic axes.
+    ///
+    /// An exact-mating operation needs the same parameter directions before
+    /// and after movement. Transforming the spline and re-recognising a plane
+    /// can change those directions by rounding even for a pure translation.
+    ///
+    /// # Errors
+    /// A non-finite displacement or a failure to make or translate the spline form.
+    pub fn offset_preserving_frame(&self, distance: f64) -> Result<Self> {
+        let movement = self.position.z_axis() * distance;
+        if ![movement.x, movement.y, movement.z]
+            .into_iter()
+            .all(f64::is_finite)
+        {
+            return Err(SolidError::surface(
+                "plane::offset_preserving_frame",
+                SurfaceFailure::PlaneOffsetDisplacementNotFinite,
+            ));
+        }
+        let mut transform = Axis2Placement::IDENTITY;
+        transform.translate(movement);
+        let mut offset = self.copy();
+        if transform.is_identity(EFF_ZERO) {
+            return Ok(offset);
+        }
+        offset.base_with_nurb()?;
+        offset
+            .base
+            .transform_notifying(&transform, None, &mut |_| Ok(()))?;
+        offset.position.translate(movement);
+        Ok(offset)
     }
 
     // ---- edits ------------------------------------------------------------------------
@@ -1032,6 +1076,12 @@ impl Plane {
     /// interval becomes a trimmed copy of the curve (coincident ranges are kept); two
     /// consecutive outside intervals give a degenerate curve at their common end.
     ///
+    /// Not upstream (#32270): a `uv_domain` running past the plane's own is clamped into
+    /// it for the classification too (upstream clamps only the boundary corners, keeping a
+    /// stretch between the two), and overlapping coincident ranges (a plane narrower than
+    /// `tol_3d`) give one piece. A `tol_3d` of zero or less is the scaled zero of the
+    /// domain (#32305).
+    ///
     /// # Errors
     ///
     /// Those of the curve evaluations, copies and degenerate curves (statuses upstream
@@ -1087,10 +1137,24 @@ impl Plane {
         let mut proper_crossings = true;
         // init output
         let mut curves_3d = Vec::new();
+        // Not upstream (#33610): the curve parameters of the skipped grazing solutions
+        let mut grazes: Vec<f64> = Vec::new();
 
         // locals
         let ivl = curve.natural_interval();
         let mut solutions: SolutionArray<CurveHandle> = SolutionArray::new();
+
+        // Not upstream (#32270): the region the boundary lines bound. `evaluate_point` clamps
+        // the corners into the plane's own domain, so a `uv_domain` running past it is
+        // trimmed to the requested domain clamped into the plane's own; the intervals are
+        // classified against that same region below, or a stretch between the two is kept.
+        let region = self.evaluation_domain().map_or(*uv_domain, |own| {
+            Extent2d::from_points(
+                own.clamp_point(uv_domain.min()),
+                own.clamp_point(uv_domain.max()),
+            )
+        });
+        let uv_domain = &region;
 
         // get Plane domain corners
         let min_x = uv_domain.min().x;
@@ -1101,6 +1165,19 @@ impl Plane {
         let p01 = self.evaluate_point(Point2::new(min_x, max_y));
         let p10 = self.evaluate_point(Point2::new(max_x, min_y));
         let p11 = self.evaluate_point(Point2::new(max_x, max_y));
+
+        // Not upstream (#32305): no tolerance (zero or less) is the scaled zero of the
+        // domain. Points the solvers compute are never exactly on both curves, so at zero
+        // the boundary intersections find no crossing and the one interval left, classified
+        // by its midpoint, kept a whole curve running outside the domain.
+        let tol_3d = if tol_3d > 0.0 {
+            tol_3d
+        } else {
+            let size = [p00, p01, p10, p11]
+                .iter()
+                .fold(0.0, |m: f64, p| max2(m, p.max_dimension()));
+            EFF_ZERO * (1.0 + size)
+        };
 
         // Sides that coincide within the model tolerance cannot distinguish a
         // crossing from a point contact. Let the surface intersector classify them.
@@ -1177,6 +1254,7 @@ impl Plane {
                     )?
                 {
                     proper_crossings = false;
+                    grazes.push(solution.start.param(0)?);
                     continue;
                 }
 
@@ -1199,6 +1277,21 @@ impl Plane {
             // get curve interval from last boundary to start of this solution
             let s_param = ends.last().copied().unwrap_or_else(|| ivl.min());
             let e_param = solution.start.param(0)?;
+
+            // Not upstream (#32270): a solution starting inside the coincident range before
+            // it (two boundary lines within the tolerance of one stretch, as on a plane
+            // narrower than the tolerance) extends that range; an interval back to its
+            // start would report the stretch twice.
+            if e_param < s_param && keeps.last() == Some(&1) {
+                proper_crossings = false;
+                if solution.solution_type == SolutionType::RangeOfValues {
+                    let end = solution.end.param(0)?;
+                    if let Some(last) = ends.last_mut() {
+                        *last = max2(*last, end);
+                    }
+                }
+                continue;
+            }
 
             // skip zero length intervals at the curve start, curve end, and
             // PlaneCorner/curve intersections (statuses ignored)
@@ -1312,18 +1405,56 @@ impl Plane {
 
         // build an output curve for every keeper interval
         let mut prev_keep: Option<u8> = None;
+        let mut touches: Vec<Point3> = Vec::new();
+        // Not upstream (#33610): the ends of the kept stretches. A graze there (a side
+        // tangent at the point where the curve crosses into the domain) is on a kept
+        // curve already, and a point curve must not lie on another curve.
+        let mut kept_ends: Vec<Point3> = Vec::new();
+        if purpose != ClipPurpose::Section && !grazes.is_empty() {
+            for ((&s_param, &e_param), &keep) in starts.iter().zip(&ends).zip(&keeps) {
+                if keep == 1 {
+                    kept_ends.push(curve.evaluate_point(k, s_param)?);
+                    kept_ends.push(curve.evaluate_point(k, e_param)?);
+                }
+            }
+        }
         for ((&s_param, &e_param), &keep) in starts.iter().zip(&ends).zip(&keeps) {
             // degenerate curves for tangency intersections
             if keep == 0 && prev_keep == Some(0) {
                 // Create a degenerate curve - at the curve point (statuses ignored)
                 let point = curve.evaluate_point(k, s_param)?;
-                let bsp = BSplineCurve::create_degenerate_curve(3, point)?;
-                curves_3d.push(Curve::from(bsp));
+                // Not upstream (#33610): a graze kept from the stretch before may be this
+                // same point; one touch is made of it.
+                if !touches.iter().any(|q| q.distance(point) <= tol_3d) {
+                    let bsp = BSplineCurve::create_degenerate_curve(3, point)?;
+                    curves_3d.push(Curve::from(bsp));
+                    touches.push(point);
+                }
             }
             prev_keep = Some(keep);
 
             // skip intervals outside the square
             if keep == 0 {
+                // Not upstream (#33610): a grazing solution skipped above, in a stretch
+                // outside the domain, is where the curve touches a side from outside: the
+                // stretch's only point in the domain, a touch. Upstream drops it, so a
+                // circle tangent to a side of a bounded plane from outside (a sphere's section
+                // through the plane, grazing the face's side) left no intersection at all.
+                // A section leaves such a pair to the surface intersector (`proper_crossings`).
+                if purpose != ClipPurpose::Section {
+                    for &t in &grazes {
+                        if t < s_param || t > e_param {
+                            continue;
+                        }
+                        let point = curve.evaluate_point(k, t)?;
+                        if graze_lies_on_output(point, &touches, &kept_ends, tol_3d) {
+                            continue;
+                        }
+                        let bsp = BSplineCurve::create_degenerate_curve(3, point)?;
+                        curves_3d.push(Curve::from(bsp));
+                        touches.push(point);
+                    }
+                }
                 continue;
             }
 

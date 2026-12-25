@@ -243,6 +243,44 @@
         assert_eq!(is_no_answer(&stage(mid.clone())), by_status(&stage(mid)));
     }
 
+    /// The two causes a caller acts on that are still a status number, and the status a caller
+    /// passes on: each true of its own number alone, bare or, for a failed operation, on a blend
+    /// failure, and none of a typed refusal.
+    #[test]
+    #[allow(deprecated)] // the predicates are tested on the variant they stand in for
+    fn a_rejected_input_and_a_failed_operation_are_told_by_their_own_status() {
+        let blend = |status| Error::BlendFailed {
+            class: solidcore::error::ErrorKind::Failed,
+            status,
+            phrase: "x".into(),
+        };
+        for code in [SM_ERR, SM_ERR_INVALID_INPUT, 1006, 1025, -1, 0] {
+            let bare = Error::Status(code);
+            assert_eq!(bare.passed_status(), Some(code));
+            assert_eq!(
+                bare.is_input_rejected_without_reason(),
+                code == SM_ERR_INVALID_INPUT
+            );
+            assert_eq!(bare.is_failed_operation(), code == SM_ERR);
+            assert_eq!(blend(code).passed_status(), None);
+            assert!(!blend(code).is_input_rejected_without_reason());
+            assert_eq!(blend(code).is_failed_operation(), code == SM_ERR);
+        }
+        // named by where the kernel stopped, and still a failed operation
+        let named = Error::NoSectorForNewEdgeuse;
+        assert!(named.is_failed_operation() && !named.is_input_rejected_without_reason());
+        assert_eq!(named.passed_status(), None);
+        let refused = Error::Refused {
+            operation: OP,
+            reason: "x",
+        };
+        for e in [refused, Error::NoRoom, Error::NotSolid, Error::Cancelled] {
+            assert_eq!(e.passed_status(), None, "{e:?}");
+            assert!(!e.is_input_rejected_without_reason(), "{e:?}");
+            assert!(!e.is_failed_operation(), "{e:?}");
+        }
+    }
+
     #[test]
     #[allow(deprecated)] // the predicate is tested on the variant it stands in for
     fn a_generic_kernel_failure_is_the_status_variant_and_nothing_else() {
@@ -268,6 +306,28 @@
         };
         assert!(status(upstream).is_generic_kernel_failure());
         assert!(!status(SolidError::invalid_input(OP, "x")).is_generic_kernel_failure());
+    }
+
+    /// The kernel's face building stopped at an edge (`NoSectorForNewEdgeuse`) is named, and is
+    /// still a generic kernel failure standing for `SM_ERR`, as the bare status it replaced; a
+    /// bare status stands for its own number, and a named refusal for none.
+    #[test]
+    #[allow(deprecated)] // the status variant's number is read through the new accessor
+    fn no_sector_for_a_new_edge_use_is_named_and_stands_for_sm_err() {
+        let kernel = Failure::new(
+            "topology::brep::p6",
+            Reason::Topology(TopologyFailure::NoSectorForNewEdgeuse),
+        )
+        .into_error();
+        let named = status(kernel);
+        assert_eq!(named, Error::NoSectorForNewEdgeuse);
+        assert!(named.is_generic_kernel_failure());
+        assert_eq!(named.generic_status(), Some(SM_ERR));
+        assert_eq!(
+            Error::Status(SM_ERR_INVALID_INPUT).generic_status(),
+            Some(SM_ERR_INVALID_INPUT)
+        );
+        assert_eq!(Error::NoRoom.generic_status(), None);
     }
 
     /// The kernel's cause for a profile across its axis, and an upstream status 1025, are the

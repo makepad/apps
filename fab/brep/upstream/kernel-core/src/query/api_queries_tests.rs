@@ -8,6 +8,35 @@
     use crate::nurbs::math::CPoint;
     use crate::nurbs::srf_basic::Surface as NlSurface;
 
+    /// [`normals_cross`]: at right angles, and 2° apart either way round (2° and 178°), they
+    /// cross past 1° (cos 1° = 0.99984769515639); the same or opposite normals, and 0.5° apart,
+    /// do not.
+    /// [`face_reach_box_least_side`]: each face of the 1 × 2 × 3 block is flat across its plane,
+    /// so its least side is the tolerance its reach box is grown by, far under the block's
+    /// sides.
+    #[test]
+    fn normals_cross_past_the_angle_and_a_face_box_s_least_side_is_its_thinnest() {
+        let cos = 0.999_847_695_156_391;
+        let (x, z) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        // (sin, 0, cos) of 2°, 178° and 0.5° from +Z.
+        let two = Vec3::new(0.034_899_496_702_500_97, 0.0, 0.999_390_827_019_095_8);
+        let back = Vec3::new(0.034_899_496_702_500_97, 0.0, -0.999_390_827_019_095_8);
+        let half = Vec3::new(0.008_726_535_498_373_935, 0.0, 0.999_961_923_064_171_3);
+        assert!(normals_cross(x, z, cos));
+        assert!(normals_cross(z, two, cos));
+        assert!(normals_cross(z, back, cos));
+        assert!(!normals_cross(z, z, cos));
+        assert!(!normals_cross(z, Vec3::new(0.0, 0.0, -1.0), cos));
+        assert!(!normals_cross(z, half, cos));
+        let mut k = Kernel::default();
+        let b = crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 2.0, 3.0)
+            .unwrap();
+        for f in get_faces(&b).unwrap() {
+            let least = face_reach_box_least_side(&k, &b, f).unwrap();
+            assert!((0.0..0.01).contains(&least), "face {f:?}: {least}");
+        }
+    }
+
     /// Opposite faces of a 1 × 2 × 3 block are 3 apart. Adjacent faces meet on their
     /// shared boundary; reversing the selected sets preserves the distance and ownership.
     #[test]
@@ -43,6 +72,116 @@
                 assert!(near.distance <= 1e-9, "{c:?}: {near:?}");
             }
         }
+    }
+
+    /// A 1 × 2 × 3 block measured from several points at once: off a face, an edge and a vertex,
+    /// and from inside, each in its own place and as the one-point query answers it.
+    #[test]
+    fn closest_to_points_answers_each_point_as_its_own_query() {
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 2.0, 3.0)
+                .unwrap();
+        let faces = get_faces(&b).unwrap();
+        let id = BrepId::from_index(0);
+        let cases = [
+            (Point3::new(0.5, 1.0, 7.0), Point3::new(0.5, 1.0, 3.0), 4.0),
+            (Point3::new(4.0, 6.0, 1.5), Point3::new(1.0, 2.0, 1.5), 5.0),
+            (Point3::new(-1.0, -2.0, -2.0), Point3::ZERO, 3.0),
+            (Point3::new(0.9, 1.0, 1.5), Point3::new(1.0, 1.0, 1.5), 0.1),
+        ];
+        let points: Vec<Point3> = cases.iter().map(|c| c.0).collect();
+        let found = closest_to_points(&mut k, &mut b, id, &faces, &points).unwrap();
+        assert_eq!(found.len(), cases.len());
+        for ((point, foot, distance), found) in cases.into_iter().zip(found) {
+            let found = found.unwrap();
+            assert!((found.distance - distance).abs() <= 1e-9, "{found:?}");
+            assert!(found.on_members.distance(foot) <= 1e-9, "{found:?}");
+            let alone =
+                closest_to_members(&mut k, &mut b, id, &faces, &[], Probe::Point(point)).unwrap();
+            assert_eq!(found, alone);
+        }
+    }
+
+    /// Each point is measured against its own face alone, all in one call; a stop is the call's
+    /// error, never one pair's.
+    #[test]
+    fn closest_on_faces_measures_each_point_against_its_own_face() {
+        use crate::kernel::CancelToken;
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 2.0, 3.0)
+                .unwrap();
+        let faces = get_faces(&b).unwrap();
+        let id = BrepId::from_index(0);
+        // From (4, 6, 7) the six faces of the 1 x 2 x 3 box are nearest at the corner (1, 2, 3)
+        // or, on the three faces through the origin, at the corner of that face nearest it.
+        let far = Point3::new(4.0, 6.0, 7.0);
+        let pairs: Vec<_> = faces.iter().map(|f| (*f, far)).collect();
+        let count = CancelToken::after_polls(u64::MAX);
+        k.set_cancel_token(count.clone());
+        let found = closest_on_faces(&mut k, &mut b, id, &pairs).unwrap();
+        let polls = count.polls().unwrap();
+        assert_eq!(found.len(), 6);
+        let mut squared: Vec<f64> = Vec::new();
+        for (face, found) in faces.iter().zip(found) {
+            let found = found.unwrap();
+            let alone =
+                closest_to_members(&mut k, &mut b, id, &[*face], &[], Probe::Point(far)).unwrap();
+            assert_eq!(found, alone);
+            squared.push(found.distance * found.distance);
+        }
+        // 9 + 16 + 16 at the corner; the far faces add 4^2 - 3^2, 6^2 - 4^2 and 7^2 - 4^2.
+        squared.sort_by(f64::total_cmp);
+        for (got, want) in squared.iter().zip([41.0, 41.0, 41.0, 48.0, 61.0, 74.0]) {
+            assert!((got - want).abs() <= 1e-8, "{squared:?}");
+        }
+        // A stop is the call's error, never one pair's.
+        for n in 1..=polls {
+            k.set_cancel_token(CancelToken::after_polls(n));
+            match closest_on_faces(&mut k, &mut b, id, &pairs) {
+                Err(e) => assert!(e.is_cancelled(), "poll {n}: {e}"),
+                Ok(found) => assert!(found.iter().all(Result::is_ok), "poll {n}: {found:?}"),
+            }
+        }
+    }
+
+    /// A stop that comes while a point is solved ends the call with the stop: it is never one
+    /// point's error beside measured points, at whichever of the call's polls it comes.
+    #[test]
+    fn closest_to_points_stopped_at_a_point_is_the_calls_error() {
+        use crate::kernel::CancelToken;
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 2.0, 3.0)
+                .unwrap();
+        let faces = get_faces(&b).unwrap();
+        let id = BrepId::from_index(0);
+        let points = [
+            Point3::new(0.5, 1.0, 7.0),
+            Point3::new(4.0, 6.0, 1.5),
+            Point3::new(-1.0, -2.0, -2.0),
+        ];
+        // (a token that only counts: how often the whole call polls)
+        let count = CancelToken::after_polls(u64::MAX);
+        k.set_cancel_token(count.clone());
+        let whole = closest_to_points(&mut k, &mut b, id, &faces, &points).unwrap();
+        assert!(whole.iter().all(Result::is_ok), "{whole:?}");
+        let polls = count.polls().unwrap();
+        assert!(polls >= 3, "{polls}");
+        let mut stopped = 0;
+        for n in 1..=polls {
+            k.set_cancel_token(CancelToken::after_polls(n));
+            match closest_to_points(&mut k, &mut b, id, &faces, &points) {
+                Err(e) => {
+                    assert!(e.is_cancelled(), "poll {n}: {e}");
+                    stopped += 1;
+                }
+                // (a poll that only skips optional work stops nothing: every point is measured)
+                Ok(found) => assert!(found.iter().all(Result::is_ok), "poll {n}: {found:?}"),
+            }
+        }
+        assert!(stopped >= 3, "{stopped} of {polls}");
     }
 
     /// The caller's argument and body, named at their sites with the status upstream returns:
@@ -656,6 +795,74 @@
             .result;
         assert!(!brep_is_manifold_solid(&u).unwrap());
         assert!(brep_is_closed_touching_solids(&u).unwrap());
+    }
+
+    /// A square tube, 20 x 20 outside and 16 x 16 inside, 40 long: every material point lies in
+    /// its 2 mm walls, where its box's centre and quarter points all fall in the hole. A plate
+    /// 0.01 thick, thinner than the first step, still gives a point under each face.
+    #[test]
+    fn material_points_lie_in_a_tubes_walls_and_in_a_thin_plate() {
+        use crate::geom::a_object::BooleanOperation;
+        use crate::primitive::api_primitives::create_box;
+        let mut k = Kernel {
+            fixes: crate::kernel::UpstreamFixes::all(),
+            ..Kernel::default()
+        };
+        let outer = create_box(&mut k, Point3::ZERO, 20.0, 20.0, 40.0).unwrap();
+        let hole = create_box(&mut k, Point3::new(2.0, 2.0, -1.0), 16.0, 16.0, 42.0).unwrap();
+        let mut tube =
+            crate::boolean::api_brep::boolean(&mut k, outer, hole, BooleanOperation::Difference)
+                .unwrap()
+                .result;
+        let faces = get_faces(&tube).unwrap().len();
+        let points = material_points(&k, &mut tube, 64).unwrap();
+        assert_eq!(points.len(), faces, "{points:?}");
+        let tol = brep_zone_tol_3d(&k, &tube, SmallTopoType::NormalSize);
+        let mut classifier = BrepClassifier::of_brep(&tube);
+        for p in &points {
+            let in_box = p.x > 0.0 && p.x < 20.0 && p.y > 0.0 && p.y < 20.0;
+            let in_wall = p.x < 2.0 || p.x > 18.0 || p.y < 2.0 || p.y > 18.0;
+            assert!(in_box && in_wall && p.z > 0.0 && p.z < 40.0, "{p:?}");
+            let pc = classifier.point_3d_classify(&k, *p, tol, true).unwrap();
+            assert_eq!(pc.point_class(), PointClassType::Region, "{p:?}");
+        }
+        // no more points than asked for, spread over the faces
+        assert_eq!(material_points(&k, &mut tube, 3).unwrap().len(), 3);
+        assert!(material_points(&k, &mut tube, 0).unwrap().is_empty());
+
+        let mut plate = create_box(&mut k, Point3::ZERO, 2.0, 2.0, 0.01).unwrap();
+        let points = material_points(&k, &mut plate, 64).unwrap();
+        assert_eq!(points.len(), 6, "{points:?}");
+        assert!(points.iter().all(|p| p.z > 0.0 && p.z < 0.01), "{points:?}");
+    }
+
+    /// A small body with a large tolerance (box diagonal under `1e4 * tol`) still tries a step at
+    /// `4 * tol` and returns material points; a degenerate sub-tolerance body returns empty cleanly.
+    #[test]
+    fn material_points_of_small_high_tolerance_body_tries_tolerance_step() {
+        use crate::primitive::api_primitives::create_box;
+        let mut k = Kernel {
+            fixes: crate::kernel::UpstreamFixes::all(),
+            ..Kernel::default()
+        };
+        let mut small = create_box(&mut k, Point3::ZERO, 1.0, 1.0, 1.0).unwrap();
+        small.set_tolerance(1e-2);
+        let points = material_points(&k, &mut small, 64).unwrap();
+        assert_eq!(points.len(), 6, "{points:?}");
+        let tol = brep_zone_tol_3d(&k, &small, SmallTopoType::NormalSize);
+        let mut classifier = BrepClassifier::of_brep(&small);
+        for p in &points {
+            assert!(
+                p.x > 0.0 && p.x < 1.0 && p.y > 0.0 && p.y < 1.0 && p.z > 0.0 && p.z < 1.0,
+                "{p:?}"
+            );
+            let pc = classifier.point_3d_classify(&k, *p, tol, true).unwrap();
+            assert_eq!(pc.point_class(), PointClassType::Region, "{p:?}");
+        }
+
+        let mut tiny = create_box(&mut k, Point3::ZERO, 0.005, 0.005, 0.005).unwrap();
+        tiny.set_tolerance(1e-2);
+        assert!(material_points(&k, &mut tiny, 64).unwrap().is_empty());
     }
 
     #[test]
@@ -1413,6 +1620,77 @@
         assert!(curve_point_at_arc_length(&k, &line, &ivl, false, f64::NAN).is_err());
     }
 
+    /// `curve_length_and_midpoint` gives, to the bit, what `curve_arc_length` and then
+    /// `curve_point_at_arc_length` at half that length give, each on a kernel of its own, on a
+    /// line, an arc, a polyline and a cubic B-spline; `None` for an interval of no length.
+    #[test]
+    fn curve_length_and_midpoint_is_the_two_queries_in_turn() {
+        let frame = crate::eval::Frame {
+            origin: [1.0, 2.0, 3.0],
+            x_axis: [1.0, 0.0, 0.0],
+            y_axis: [0.0, 1.0, 0.0],
+        };
+        let cases = [
+            (
+                crate::eval::Curve::Line {
+                    start: [0.0, 0.0, 0.0],
+                    end: [40.0, 3.0, 1.0],
+                },
+                [0.0, 1.0],
+            ),
+            (
+                crate::eval::Curve::Circle { frame, radius: 4.0 },
+                [0.3, core::f64::consts::PI],
+            ),
+            (
+                crate::eval::Curve::Polyline {
+                    points: vec![[0.0, 0.0, 0.0], [3.0, 0.0, 0.0], [3.0, 4.0, 0.0]],
+                },
+                [0.0, 2.0],
+            ),
+            (
+                crate::eval::Curve::Spline {
+                    knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                    points: vec![
+                        [0.0, 0.0, 0.0],
+                        [10.0, 5.0, 0.0],
+                        [20.0, -3.0, 2.0],
+                        [30.0, 4.0, 1.0],
+                    ],
+                },
+                [0.0, 1.0],
+            ),
+        ];
+        let bits = |l: f64, p: Point3| (l.to_bits(), [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]);
+        for (case, (record, range)) in cases.iter().enumerate() {
+            let made = |k: &Kernel| {
+                crate::curve::from_parameters::from_parameters(k, record, *range).unwrap()
+            };
+            let (k1, k2, k3) = (Kernel::default(), Kernel::default(), Kernel::default());
+            let (m1, m2, m3) = (made(&k1), made(&k2), made(&k3));
+            let length = curve_arc_length(&k1, &m1.curve, &m1.interval).unwrap();
+            let mid = curve_point_at_arc_length(&k2, &m2.curve, &m2.interval, false, length * 0.5)
+                .unwrap()
+                .point;
+            let (l, p) = curve_length_and_midpoint(&k3, &m3.curve, &m3.interval)
+                .unwrap()
+                .unwrap();
+            assert_eq!(bits(l, p), bits(length, mid), "case {case}");
+        }
+        let k = Kernel::default();
+        let line = Curve::from(
+            crate::primitive::api_curves::create_line_segment(
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(10.0, 0.0, 0.0),
+            )
+            .unwrap(),
+        );
+        let none = Extent1d::from_min_max(0.5, 0.5);
+        assert!(curve_length_and_midpoint(&k, &line, &none)
+            .unwrap()
+            .is_none());
+    }
+
     #[test]
     fn polyline_2d_queries_and_tangent_contacts_match_exact_geometry() {
         let poly = [
@@ -1518,6 +1796,120 @@
         )
         .unwrap()
         .is_none());
+    }
+
+    /// (#28826) No point is nearer a face than the face's reach box: on a plate and a cylinder,
+    /// from points inside, on and around them, the box's distance never exceeds the one the
+    /// closest-point solve measures, and each box is the face's own, grown past its loose box.
+    #[test]
+    fn face_reach_box_is_never_further_than_the_face() {
+        let mut k = Kernel::default();
+        let id = BrepId::from_index(0);
+        let plate = crate::primitive::api_primitives::create_box(
+            &mut k,
+            Point3::new(-5.0, -5.0, 0.0),
+            10.0,
+            10.0,
+            1.0,
+        )
+        .unwrap();
+        let rod = crate::primitive::api_primitives::create_cylinder(
+            &mut k,
+            Point3::new(0.0, 0.0, -1.0),
+            2.0,
+            3.0,
+        )
+        .unwrap();
+        let probes = [
+            Point3::new(0.0, 0.0, 0.5),
+            Point3::new(3.0, 1.0, 1.0),
+            Point3::new(-7.0, 2.0, 4.0),
+            Point3::new(0.5, -9.0, -2.0),
+            Point3::new(1.5, 1.5, -1.0),
+        ];
+        for (mut b, half) in [(plate, 5.0), (rod, 2.0)] {
+            for f in get_faces(&b).unwrap() {
+                let x = face_reach_box(&k, &b, f).unwrap();
+                let loose = face_bounding_box(&k, &b, f, false).unwrap();
+                assert!(
+                    x.min().x < loose.min().x && x.max().z > loose.max().z,
+                    "{x:?} {loose:?}"
+                );
+                assert!(x.min().x > -half - 0.1 && x.max().y < half + 0.1, "{x:?}");
+                for p in probes {
+                    let d =
+                        closest_to_members(&mut k, &mut b, id, &[f], &[], Probe::Point(p)).unwrap();
+                    let gap = x.min_distance(&Extent3d::from_point(p));
+                    assert!(gap <= d.distance, "{f:?} {x:?} {p:?}: {d:?}");
+                }
+            }
+        }
+    }
+
+    /// Three points off the plane x = 2 (normal given 3 long), the farthest 5 from it; off the box
+    /// [0, 1]³, the farthest the corner point (4, 5, 1), 5 from (1, 1, 1); a point inside is 0.
+    #[test]
+    fn the_farthest_point_from_a_plane_or_a_box() {
+        let pts = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(7.0, 1.0, 1.0),
+            Point3::new(3.0, 9.0, -9.0),
+        ];
+        let d = farthest_from_plane(&pts, Point3::new(2.0, 4.0, 4.0), Vec3::new(3.0, 0.0, 0.0))
+            .unwrap();
+        assert!((d - 5.0).abs() < 1e-15, "{d}");
+        let lo = Point3::new(0.0, 0.0, 0.0);
+        let hi = Point3::new(1.0, 1.0, 1.0);
+        let off = [
+            Point3::new(0.5, 0.5, 0.5),
+            Point3::new(4.0, 5.0, 1.0),
+            Point3::new(1.0, 2.0, 1.0),
+        ];
+        let d = farthest_from_box(&off, hi, lo).unwrap();
+        assert!((d - 5.0).abs() < 1e-15, "{d}");
+        assert_eq!(farthest_from_box(&off[..1], lo, hi).unwrap(), 0.0);
+        assert_eq!(
+            farthest_from_plane(&[], lo, Vec3::new(0.0, 0.0, 1.0)).unwrap(),
+            0.0
+        );
+        assert!(farthest_from_plane(&pts, lo, Vec3::ZERO).is_err());
+        assert!(farthest_from_box(&[Point3::new(f64::NAN, 0.0, 0.0)], lo, hi).is_err());
+    }
+
+    /// A distance that is itself a double is given though its square or the dot product with a
+    /// long normal is not: 1e200 from the plane x = 0 with a normal 1e150 long, and 1e200 past
+    /// the box [0, 1]³ along x (its gaps 1e200 - 1, which rounds to 1e200); a distance past the
+    /// largest double is refused.
+    #[test]
+    fn a_far_distance_does_not_overflow() {
+        let far = [Point3::new(1e200, 0.0, 0.0)];
+        let lo = Point3::new(0.0, 0.0, 0.0);
+        let d = farthest_from_plane(&far, lo, Vec3::new(1e150, 0.0, 0.0)).unwrap();
+        // the unit normal within a rounding or two of (1, 0, 0)
+        assert!((d / 1e200 - 1.0).abs() < 1e-15, "{d}");
+        let hi = Point3::new(1.0, 1.0, 1.0);
+        assert_eq!(farthest_from_box(&far, lo, hi).unwrap(), 1e200 - 1.0);
+        let corner = [Point3::new(1e200, 1e200, 0.0)];
+        let d = farthest_from_box(&corner, lo, hi).unwrap();
+        assert!((d / 1e200 - std::f64::consts::SQRT_2).abs() < 1e-15, "{d}");
+        // a normal 1e200 or 1e-200 long: its square passes the doubles, its direction does not
+        let one = [Point3::new(1.0, 0.0, 0.0)];
+        for n in [1e200, 1e-200] {
+            let d = farthest_from_plane(&one, lo, Vec3::new(n, 0.0, 0.0)).unwrap();
+            assert_eq!(d, 1.0, "normal {n} long");
+        }
+        // coordinates the largest double apart along x, 1 apart along the normal: 1
+        let wide = [Point3::new(f64::MAX, 1.0, 0.0)];
+        let d = farthest_from_plane(&wide, Point3::new(-f64::MAX, 0.0, 0.0), Vec3::Y).unwrap();
+        assert_eq!(d, 1.0);
+        let apart = [Point3::new(f64::MAX, 0.0, 0.0)];
+        assert!(farthest_from_plane(&apart, Point3::new(-f64::MAX, 0.0, 0.0), Vec3::X).is_err());
+        assert!(farthest_from_box(
+            &apart,
+            Point3::new(-f64::MAX, 0.0, 0.0),
+            Point3::new(-f64::MAX, 1.0, 1.0)
+        )
+        .is_err());
     }
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

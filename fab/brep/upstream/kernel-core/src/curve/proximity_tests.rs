@@ -212,6 +212,151 @@
         assert!(form(&clustered).unwrap().tube(0.0, 1.0).unwrap().is_none());
     }
 
+    /// #27212: a piece's tube, its span found by bisection, is the one built on the span a
+    /// scan of the knots finds ([`Span::of`]), to the last bit: a rational cubic with single,
+    /// double and triple knots, for pieces inside each span and ending on its knots. A piece
+    /// across a knot is not read off one span.
+    #[test]
+    fn a_tube_is_read_off_the_span_a_scan_finds() {
+        use crate::nurbs::crv_basic::Curve as Nurb;
+        use crate::nurbs::math::CPoint;
+
+        let mut knots = vec![0.0; 4];
+        for i in 1..=30_u32 {
+            let u = f64::from(i) + 0.03 * f64::from(i % 5);
+            knots.extend(std::iter::repeat_n(u, 1 + i as usize % 3));
+        }
+        knots.extend([31.5; 4]);
+        let points = (0..knots.len() - 4)
+            .map(|i| {
+                let i = i as f64;
+                let w = 1.0 + 0.25 * (i % 4.0);
+                CPoint::new(w * i, w * ((i * i) % 7.0), w * (0.1 * i), w)
+            })
+            .collect();
+        let curve = Curve::from(BSplineCurve::from_nurb(
+            Nurb::new(points, 3, knots.clone()).unwrap(),
+            3,
+            true,
+        ));
+        let CurveKind::BSpline(spline) = curve.kind() else {
+            panic!("a B-spline");
+        };
+        let form = form(&curve).unwrap();
+        let mut spans = 0;
+        for w in knots.windows(2).filter(|w| w[0] < w[1]) {
+            let at = |s: f64| w[0] + s * (w[1] - w[0]);
+            for (a, b) in [
+                (w[0], w[1]),
+                (w[0], at(0.3)),
+                (at(0.3), at(0.4)),
+                (at(0.9), w[1]),
+            ] {
+                let span = Span::of(spline, 0.5 * (a + b)).unwrap();
+                let want = span.hull_with(a, b, tube_from_hull).flatten().unwrap();
+                let got = form.tube(a, b).unwrap().unwrap();
+                assert_eq!(
+                    (got.a, got.b, got.rho),
+                    (want.a, want.b, want.rho),
+                    "[{a}, {b}]"
+                );
+            }
+            spans += 1;
+        }
+        assert_eq!(spans, 31);
+        // over the knot at 1.03 the hull holds both spans' points: a wider tube than either's
+        let across = form.tube(0.5, 1.5).unwrap().unwrap();
+        for (a, b) in [(0.5, 1.03), (1.03, 1.5)] {
+            assert!(across.rho > form.tube(a, b).unwrap().unwrap().rho);
+        }
+    }
+
+    /// #27249: two parallel segments of length 10 one unit apart. Along the x axis they are
+    /// proved apart by 0.5 and by 0.9 but not by 1.0 or 1.5, and disjoint (`proved_disjoint`, a
+    /// gap of 0). Turned to run along (1, 1, 0), the boxes that prove a gap separate on one
+    /// coordinate axis, where facing pieces are only 1 / sqrt 2 apart: proved apart by 0.5,
+    /// not by 0.9 though they are 1 apart (the limit `faces_that_meet` takes for a touch). A
+    /// gap that is not finite or is negative proves nothing.
+    #[test]
+    fn parallel_segments_are_proved_apart_by_less_than_their_axis_separation_only() {
+        let k = Kernel::default();
+        let pair = |along: Vec3, across: Vec3| {
+            let start = Point3::new(3.0, -2.0, 1.0);
+            (
+                Curve::from(Line::from_points(start, start + along * 10.0, 3)),
+                Curve::from(Line::from_points(
+                    start + across,
+                    start + across + along * 10.0,
+                    3,
+                )),
+            )
+        };
+        let axis = pair(Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        let diagonal = pair(
+            Vec3::new(1.0, 1.0, 0.0).unitize().unwrap(),
+            Vec3::new(-1.0, 1.0, 0.0).unitize().unwrap(),
+        );
+        for ((one, other), gaps) in [
+            (
+                &axis,
+                [
+                    (0.0, true),
+                    (0.5, true),
+                    (0.9, true),
+                    (1.0, false),
+                    (1.5, false),
+                ],
+            ),
+            (
+                &diagonal,
+                [
+                    (0.0, true),
+                    (0.5, true),
+                    (0.9, false),
+                    (1.0, false),
+                    (1.5, false),
+                ],
+            ),
+        ] {
+            let (i, j) = (one.natural_interval(), other.natural_interval());
+            for (gap, proved) in gaps {
+                assert_eq!(
+                    one.proved_apart(&k, i, other, j, gap).unwrap(),
+                    proved,
+                    "gap {gap}"
+                );
+            }
+            assert!(one.proved_disjoint(&k, i, other, j).unwrap());
+            for gap in [-0.1, f64::NAN, f64::INFINITY] {
+                assert!(
+                    !one.proved_apart(&k, i, other, j, gap).unwrap(),
+                    "gap {gap}"
+                );
+            }
+        }
+    }
+
+    /// #27249: the long close sides of `faces_with_long_close_diagonal_sides_are_not_grouped`
+    /// (solidcore-ops' prism tests): (0, 1) to (100, 101) and (0, 1.1) to (100, 101.1), 0.07
+    /// apart along (1, 1) for 141. The proof runs out of pieces before it shows them apart even
+    /// by 1e-6, so `faces_that_meet` intersects them instead.
+    #[test]
+    fn long_close_diagonal_segments_are_not_proved_apart() {
+        let k = Kernel::default();
+        let one = Curve::from(Line::from_points(
+            Point3::new(0.0, 1.0, 0.0),
+            Point3::new(100.0, 101.0, 0.0),
+            3,
+        ));
+        let other = Curve::from(Line::from_points(
+            Point3::new(0.0, 1.1, 0.0),
+            Point3::new(100.0, 101.1, 0.0),
+            3,
+        ));
+        let (i, j) = (one.natural_interval(), other.natural_interval());
+        assert!(!one.proved_apart(&k, i, &other, j, 1e-6).unwrap());
+    }
+
     /// A chord of a circle strays from its arc by the sagitta, and the arc from the chord
     /// by as much: 1.25e-3 for a chord 0.2 long on a radius of 4.
     #[test]
@@ -404,6 +549,119 @@
         assert!(stray < 1e-9, "{stray}");
         assert_eq!(reach(0.16), None);
         assert_eq!(reach(0.0), None);
+    }
+
+    /// A line that cuts a shallow cap of depth `d` off a circle of radius 0.08 crosses it twice,
+    /// `2 h` apart, `h = sqrt(2 r d - d^2)` (tangency-labs/solidcraft#32231). Going from a
+    /// crossing towards the other, the circle is `sqrt(r^2 - (h - x)^2) - (r - d)` off the line
+    /// at `x`: with the tolerance for that distance, `x` is how far the crossing is truly known, so
+    /// the reach is at least that; and it is short of `h` by more than the tolerance, so that the
+    /// regions of the two crossings, `2 h` apart, are proved apart, either curve the edge. A cap no
+    /// deeper than the tolerance leaves the line within it from one crossing to the other: no
+    /// reach. Nor is there one where the crossing is at the circle's seam, past which the
+    /// chords do not look.
+    #[test]
+    fn a_line_cutting_a_shallow_cap_off_a_circle_has_a_reach_short_of_the_other_crossing() {
+        let k = Kernel::default();
+        let (r, tol) = (0.08_f64, 1e-5_f64);
+        // `turn`: from the circle's seam to the cap's middle
+        let reach = |d: f64, turn: f64| {
+            let h = (2.0 * r * d - d * d).sqrt();
+            let (sin, cos) = det::sin_cos(turn);
+            let (out, along) = (Vec3::new(cos, sin, 0.0), Vec3::new(-sin, cos, 0.0));
+            let circle = ellipse(&k, Point3::new(0.0, 0.0, 0.0), r, r);
+            let foot = out * (r - d);
+            let line = Curve::from(Line::from_points(
+                foot - along * 0.17,
+                foot + along * 0.17,
+                3,
+            ));
+            [h, -h].map(|x| {
+                let p = foot + along * x;
+                let (t, s) = (at(&k, &circle, p), at(&k, &line, p));
+                [
+                    circle
+                        .crossing_reach_by_chords(&k, t, &line, s, p, tol)
+                        .unwrap(),
+                    line.crossing_reach_by_chords(&k, s, &circle, t, p, tol)
+                        .unwrap(),
+                ]
+            })
+        };
+        for d in [1.8e-5, 2e-5, 2.2e-5, 3e-5, 5e-5, 1e-4, 5e-4] {
+            let h = (2.0 * r * d - d * d).sqrt();
+            let known = h - (r * r - (r - d + tol) * (r - d + tol)).sqrt();
+            for turn in [2.0, 2.7, 4.0] {
+                for found in reach(d, turn).into_iter().flatten() {
+                    let found = found.unwrap_or_else(|| panic!("cap {d}, turn {turn}: none"));
+                    assert!(
+                        (known..h - tol).contains(&found),
+                        "cap {d}, turn {turn}: {found} not in {known} to {h}"
+                    );
+                }
+            }
+        }
+        for d in [2e-6, 0.99e-5] {
+            assert_eq!(reach(d, 2.0), [[None; 2]; 2], "cap {d}");
+        }
+        // the crossing at the seam
+        let d = 2e-5;
+        let turn = det::atan2((2.0 * r * d - d * d).sqrt(), r - d);
+        assert_eq!(reach(d, turn)[1], [None; 2]);
+    }
+
+    /// A circle biting past a line by more than `2 * tol` (where the symmetric `4^n`
+    /// tangent-cone window still has a dead zone up to ~`2.67 * tol`) gets a certified reach
+    /// strictly less than half the chord in both directions, while a bite at or below
+    /// `2 * tol` (`xsect_tol`) returns `None` on the full circle so grazing contacts stay
+    /// merged. When the circle's domain is restricted to the inside-face side of the crossing
+    /// (`crossing_reach_within`), even `bite = 2 * tol` certifies its tight one-sided reach.
+    #[test]
+    fn a_shallow_arc_biting_past_tolerance_has_a_certified_crossing_reach() {
+        let k = Kernel::default();
+        let tol = 1e-5;
+        let r = 0.05;
+        for (bite, expect_some) in [
+            (0.5e-5, false),
+            (1.5e-5, false),
+            (2.0e-5, false),
+            (2.05e-5, true),
+            (2.2e-5, true),
+            (2.5e-5, true),
+        ] {
+            let cx = 0.03 + r - bite;
+            let circle = ellipse(&k, Point3::new(cx, 0.2, 0.03), r, r);
+            let line = Curve::from(Line::from_points(
+                Point3::new(0.03, 0.03, 0.03),
+                Point3::new(0.03, 0.37, 0.03),
+                3,
+            ));
+            let dy = (r * r - (r - bite) * (r - bite)).sqrt();
+            let p = Point3::new(0.03, 0.2 + dy, 0.03);
+            let t = at(&k, &circle, p);
+            let s = at(&k, &line, p);
+            let reach_cl = circle.crossing_reach(&k, t, &line, s, p, tol).unwrap();
+            let reach_lc = line.crossing_reach(&k, s, &circle, t, p, tol).unwrap();
+            if expect_some {
+                let r_cl = reach_cl.unwrap_or_else(|| panic!("bite={bite:e}: circle->line None"));
+                let r_lc = reach_lc.unwrap_or_else(|| panic!("bite={bite:e}: line->circle None"));
+                assert!(r_cl < dy, "bite={bite:e}: r_cl={r_cl:e} >= dy={dy:e}");
+                assert!(r_lc < dy, "bite={bite:e}: r_lc={r_lc:e} >= dy={dy:e}");
+            } else {
+                assert_eq!(reach_cl, None, "bite={bite:e}: circle->line must be None");
+                assert_eq!(reach_lc, None, "bite={bite:e}: line->circle must be None");
+            }
+            if (bite - 2.0e-5).abs() < 1e-12 {
+                // Restricted to the inside-face side `[0, t]`: proves tight reach `< dy`.
+                let dom = circle.natural_interval();
+                let inside = Extent1d::from_min_max(dom.min(), t);
+                let r_in = circle
+                    .crossing_reach_within(&k, t, &line, s, p, tol, Some(inside))
+                    .unwrap()
+                    .expect("inside-face domain should certify reach at bite=2e-5");
+                assert!(r_in < dy, "r_in={r_in:e} >= dy={dy:e}");
+            }
+        }
     }
 
     /// A unit circle strays from its tangent line at its top by `1 - cos a` at the angle
@@ -1079,6 +1337,112 @@
                 "observing a real flag spends no geometry fuel"
             );
         }
+    }
+
+    #[test]
+    fn piece_ball_prep_matches_curve_piece_ball_bit_for_bit() {
+        use crate::curve::ellipse::{Ellipse, EllipseOptions};
+        use crate::nurbs::math::CPoint;
+
+        // 1. Rational circle (Ellipse): 4 quadratic spans, subdivide 4 levels deep.
+        let k = Kernel::default();
+        let circle = Curve::from(
+            Ellipse::new_circle(
+                &k,
+                Point3::new(1.5, -2.5, 3.0),
+                Vec3::new(3.0, 4.0, 0.0).unitize().unwrap(),
+                Vec3::new(-4.0, 3.0, 0.0).unitize().unwrap(),
+                Extent1d::from_min_max(0.0, 360.0),
+                2.5,
+                &EllipseOptions::default(),
+            )
+            .unwrap(),
+        );
+        // 2. Cubic polynomial B-spline with multiple spans.
+        let cubic = Curve::from(
+            BSplineCurve::from_data(
+                3,
+                3,
+                8,
+                5,
+                &[
+                    CPoint::new(0.0, 0.0, 0.0, 1.0),
+                    CPoint::new(1.0, 2.0, 0.5, 1.0),
+                    CPoint::new(2.0, -1.0, 1.0, 1.0),
+                    CPoint::new(3.0, 1.5, -0.5, 1.0),
+                    CPoint::new(4.0, 0.0, 0.25, 1.0),
+                    CPoint::new(5.0, 2.0, 1.5, 1.0),
+                ],
+                &[0.0, 0.0, 0.0, 0.0, 0.3, 0.7, 1.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap(),
+        );
+        // 3. Bounded Line.
+        let line = Curve::from(Line::from_points(
+            Point3::new(-1.0, 2.0, 3.0),
+            Point3::new(4.0, -5.0, 6.0),
+            3,
+        ));
+
+        for curve in [&circle, &cubic, &line] {
+            let ivl = curve.natural_interval();
+            let mut prep = PieceBallPrep::of(curve, ivl.min(), ivl.max())
+                .unwrap()
+                .expect("prep succeeds");
+            let mut stack = prep.initial_pieces();
+            assert!(!stack.is_empty());
+            let mut checked = 0usize;
+            while let Some((x, y, idx)) = stack.pop() {
+                let fast = prep.piece_ball(idx, x, y).unwrap();
+                let ref_ball = curve.piece_ball(x, y).unwrap();
+                match (fast, ref_ball) {
+                    (Some((fc, fr)), Some((rc, rr))) => {
+                        assert_eq!(fc.x.to_bits(), rc.x.to_bits());
+                        assert_eq!(fc.y.to_bits(), rc.y.to_bits());
+                        assert_eq!(fc.z.to_bits(), rc.z.to_bits());
+                        assert_eq!(fr.to_bits(), rr.to_bits());
+                    }
+                    (None, None) => {}
+                    other => panic!("mismatch on [{x}, {y}]: {other:?}"),
+                }
+                checked += 1;
+                if y - x > 0.125 * (ivl.max() - ivl.min()) {
+                    let mid = 0.5 * (x + y);
+                    stack.push((mid, y, idx));
+                    stack.push((x, mid, idx));
+                }
+            }
+            assert!(checked >= 4);
+        }
+
+        // 4. Disconnected C^{-1} spline (full-multiplicity interior knot with jump): both return None.
+        let jump = Curve::from(
+            BSplineCurve::from_data(
+                3,
+                1,
+                5,
+                3,
+                &[
+                    CPoint::new(0.0, 0.0, 0.0, 1.0),
+                    CPoint::new(1.0, 0.0, 0.0, 1.0),
+                    CPoint::new(2.0, 1.0, 0.0, 1.0),
+                    CPoint::new(3.0, 1.0, 0.0, 1.0),
+                ],
+                &[0.0, 0.0, 0.5, 0.5, 1.0, 1.0],
+            )
+            .unwrap(),
+        );
+        let mut prep = PieceBallPrep::of(&jump, 0.0, 1.0).unwrap().unwrap();
+        for (x, y, idx) in prep.initial_pieces() {
+            assert_eq!(
+                prep.piece_ball(idx, x, y).unwrap(),
+                jump.piece_ball(x, y).unwrap()
+            );
+            assert_eq!(prep.piece_ball(idx, x, y).unwrap(), None);
+        }
+
+        // 5. Unloaded span entries stay compact (no inline `Span` array reserved per span).
+        assert!(size_of::<SpanState>() <= 16);
     }
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

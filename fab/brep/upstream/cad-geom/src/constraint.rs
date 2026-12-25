@@ -279,6 +279,15 @@ pub fn point_on_circle<T: Num>(p: V<T>, a: V<T>, b: V<T>, c: V<T>) -> [T; 2] {
     [h, (d - n.scale(h)).len() - (a - center).len()]
 }
 
+/// Signed distance of `m` from the perpendicular bisector plane of `s` and `e`:
+/// `(m - (s + e) / 2) · unit(e - s)`. Zero holds a 3-point arc's through-point centered
+/// between its ends, removing its slide along the circle without changing the circle.
+pub fn arc_midpoint<T: Num>(s: V<T>, m: V<T>, e: V<T>) -> T {
+    let chord = e - s;
+    let mid = (s + e).scale(T::num(0.5));
+    (m - mid).dot(unit(chord))
+}
+
 /// Signed point-to-plane distance for a unit `normal`.
 pub fn plane_distance<T: Num>(p: V<T>, origin: V<T>, normal: V<T>) -> T {
     (p - origin).dot(normal)
@@ -319,6 +328,147 @@ pub fn plane_angle_residual<T: Num>(
     }
 }
 
+/// Residuals for a line from `start` to `end` perpendicular to a plane with unit `normal`:
+/// `unit(end - start) x normal`, weighed by line length.
+pub fn perpendicular_to_plane<T: Num>(start: V<T>, end: V<T>, normal: V<T>) -> [T; 3] {
+    let u = end - start;
+    unit(u).cross(normal).scale(weight(u.len())).xyz()
+}
+
+/// Residuals for an infinite line `(a, b)` coplanar with and tangent to the circle through
+/// `(c0, c1, c2)`.
+pub fn line_tangent_to_circle<T: Num>(a: V<T>, b: V<T>, c0: V<T>, c1: V<T>, c2: V<T>) -> [T; 3] {
+    let center = circumcenter(c0, c1, c2);
+    let n = unit((c1 - c0).cross(c2 - c0));
+    let r = (c0 - center).len();
+    let u = unit(b - a);
+    [
+        (a - center).dot(n),
+        (b - center).dot(n),
+        (center - a).cross(u).len() - r,
+    ]
+}
+
+/// Residuals for a line end `near` lying on the circle through `(c0, c1, c2)` with the line
+/// `near -> far` tangent to that circle at `near`.
+pub fn line_end_tangent_to_circle<T: Num>(
+    near: V<T>,
+    far: V<T>,
+    c0: V<T>,
+    c1: V<T>,
+    c2: V<T>,
+) -> [T; 4] {
+    let center = circumcenter(c0, c1, c2);
+    let n = unit((c1 - c0).cross(c2 - c0));
+    let [h, radial] = point_on_circle(near, c0, c1, c2);
+    let dir = far - near;
+    let (u, w) = (unit(dir), weight(dir.len()));
+    [h, radial, u.dot(n) * w, u.dot(unit(near - center)) * w]
+}
+
+/// Residuals for an end `near` (with adjacent point `far`) lying on the infinite line
+/// `(la, lb)` and leaving along it.
+pub fn direction_tangent_to_line<T: Num>(near: V<T>, far: V<T>, la: V<T>, lb: V<T>) -> [T; 6] {
+    let on_line = point_on_line(near, la, lb);
+    let dir = far - near;
+    let align = unit(dir)
+        .cross(unit(lb - la))
+        .scale(weight(dir.len()))
+        .xyz();
+    [
+        on_line[0], on_line[1], on_line[2], align[0], align[1], align[2],
+    ]
+}
+
+/// Unit tangent direction of the circular arc `(s, m, e)` at its start (`arc_end == 0`) or end.
+fn arc_end_tangent<T: Num>(s: V<T>, m: V<T>, e: V<T>, arc_end: usize) -> V<T> {
+    let at = if arc_end == 0 { s } else { e };
+    let n = (m - s).cross(e - s);
+    let center = circumcenter(s, m, e);
+    unit(n.cross(at - center))
+}
+
+/// Residuals for a 3-point arc `(s, m, e)` whose end `arc_end` (`0` for start, else end) lies
+/// on the infinite line `(la, lb)` and is tangent to it there.
+pub fn arc_end_tangent_to_line<T: Num>(
+    s: V<T>,
+    m: V<T>,
+    e: V<T>,
+    arc_end: usize,
+    la: V<T>,
+    lb: V<T>,
+) -> [T; 6] {
+    let at = if arc_end == 0 { s } else { e };
+    let on_line = point_on_line(at, la, lb);
+    let ta = arc_end_tangent(s, m, e, arc_end);
+    let align = ta.cross(unit(lb - la)).scale(weight((e - s).len())).xyz();
+    [
+        on_line[0], on_line[1], on_line[2], align[0], align[1], align[2],
+    ]
+}
+
+/// Residuals for a 3-point arc `(s, m, e)` whose end `arc_end` lies on the circle
+/// `(c0, c1, c2)` and shares a tangent line with it there.
+pub fn arc_end_tangent_to_circle<T: Num>(
+    s: V<T>,
+    m: V<T>,
+    e: V<T>,
+    arc_end: usize,
+    c0: V<T>,
+    c1: V<T>,
+    c2: V<T>,
+) -> [T; 5] {
+    let at = if arc_end == 0 { s } else { e };
+    let [h, radial] = point_on_circle(at, c0, c1, c2);
+    let ta = arc_end_tangent(s, m, e, arc_end);
+    let nb = (c1 - c0).cross(c2 - c0);
+    let cb = circumcenter(c0, c1, c2);
+    let tb = unit(nb.cross(at - cb));
+    let align = ta.cross(tb).scale(weight((e - s).len())).xyz();
+    [h, radial, align[0], align[1], align[2]]
+}
+
+/// Residuals for a line `(a, b)` lying on the plane `(origin, normal)`.
+pub fn line_tangent_to_plane<T: Num>(a: V<T>, b: V<T>, origin: V<T>, normal: V<T>) -> [T; 2] {
+    [
+        plane_distance(a, origin, normal),
+        plane_distance(b, origin, normal),
+    ]
+}
+
+/// Residuals for an end `near` (with adjacent point `far`) lying on the plane
+/// `(origin, normal)` with the direction `far - near` parallel to the plane.
+pub fn direction_tangent_to_plane<T: Num>(
+    near: V<T>,
+    far: V<T>,
+    origin: V<T>,
+    normal: V<T>,
+) -> [T; 2] {
+    let dir = far - near;
+    [
+        plane_distance(near, origin, normal),
+        unit(dir).dot(normal) * weight(dir.len()),
+    ]
+}
+
+/// Residuals for a 3-point arc `(s, m, e)` whose end `arc_end` lies on the plane
+/// `(origin, normal)` with its tangent there parallel to the plane.
+pub fn arc_end_tangent_to_plane<T: Num>(
+    s: V<T>,
+    m: V<T>,
+    e: V<T>,
+    arc_end: usize,
+    origin: V<T>,
+    normal: V<T>,
+) -> [T; 2] {
+    let at = if arc_end == 0 { s } else { e };
+    let ta = arc_end_tangent(s, m, e, arc_end);
+    [
+        plane_distance(at, origin, normal),
+        ta.dot(normal) * weight((e - s).len()),
+    ]
+}
+
 /// Why two segments that share an end have no corner an arc can round.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoCorner {
@@ -338,17 +488,19 @@ pub enum NoCorner {
 /// says where a slight turn is reported as one straight line.
 const NO_CORNER: f64 = 1e-6;
 
-/// The arc of radius `radius` that rounds the corner at `corner` between the segments running to
-/// `far_a` and `far_b`, tangent to both: its end on the first segment, its middle point and its
-/// end on the second, and the length each segment loses. With θ the angle between the segments
-/// at the corner, each loses `radius` / tan(θ/2), and the centre is `radius` / sin(θ/2) from the
-/// corner along the bisector. The arc lies in the plane of the two segments.
-pub fn corner_round(
+struct CornerRound {
+    arc: [[f64; 3]; 3],
+    setback: f64,
+    leg_a: f64,
+    leg_b: f64,
+}
+
+fn corner_round_with_legs(
     corner: V<f64>,
     far_a: V<f64>,
     far_b: V<f64>,
     radius: f64,
-) -> Result<([[f64; 3]; 3], f64), NoCorner> {
+) -> Result<CornerRound, NoCorner> {
     let (a, b) = (far_a - corner, far_b - corner);
     let (la, lb) = (a.len(), b.len());
     // A segment shorter than 1e-12 has no direction, the floor `unit` divides by.
@@ -378,10 +530,56 @@ pub fn corner_round(
         (corner + v.scale(setback)).xyz(),
     ];
     if setback.is_finite() && arc.iter().flatten().all(|x| x.is_finite()) {
-        Ok((arc, setback))
+        Ok(CornerRound {
+            arc,
+            setback,
+            leg_a: la,
+            leg_b: lb,
+        })
     } else {
         Err(NoCorner::OutOfRange)
     }
+}
+
+/// The arc of radius `radius` that rounds the corner at `corner` between the segments running to
+/// `far_a` and `far_b`, tangent to both: its end on the first segment, its middle point and its
+/// end on the second, and the length each segment loses. With θ the angle between the segments
+/// at the corner, each loses `radius` / tan(θ/2), and the centre is `radius` / sin(θ/2) from the
+/// corner along the bisector. The arc lies in the plane of the two segments.
+pub fn corner_round(
+    corner: V<f64>,
+    far_a: V<f64>,
+    far_b: V<f64>,
+    radius: f64,
+) -> Result<([[f64; 3]; 3], f64), NoCorner> {
+    let CornerRound { arc, setback, .. } = corner_round_with_legs(corner, far_a, far_b, radius)?;
+    Ok((arc, setback))
+}
+
+/// [`corner_round`], returning [`NoCorner::OutOfRange`] when either leg `[corner, far_a]` or
+/// `[corner, far_b]` is too short to trim back by the fillet's setback.
+pub fn corner_round_fit(
+    corner: V<f64>,
+    far_a: V<f64>,
+    far_b: V<f64>,
+    radius: f64,
+) -> Result<([[f64; 3]; 3], f64), NoCorner> {
+    let CornerRound {
+        arc,
+        setback,
+        leg_a,
+        leg_b,
+    } = corner_round_with_legs(corner, far_a, far_b, radius)?;
+    if setback >= leg_a || setback >= leg_b {
+        return Err(NoCorner::OutOfRange);
+    }
+    Ok((arc, setback))
+}
+
+/// Whether two 3D points lie strictly farther apart than `min_dist`, and finite.
+pub fn distinct_points(a: V<f64>, b: V<f64>, min_dist: f64) -> bool {
+    let d = (a - b).len();
+    d.is_finite() && d > min_dist
 }
 
 /// Three points spaced a third of a turn apart on an orthonormal circle frame.
@@ -444,6 +642,11 @@ pub mod values {
         V::of([p.x, p.y, p.z])
     }
 
+    /// Three coordinate residuals holding a point at a line midpoint.
+    pub fn midpoint<T: Num>(p: V<T>, a: V<T>, b: V<T>) -> [T; 3] {
+        (p - (a + b).scale(T::num(0.5))).xyz()
+    }
+
     /// Point-on-curve residuals: two operands define a line, three a circle.
     /// Malformed operand lists return a nonfinite residual for the solver to reject.
     pub fn point_on_curve<T: Num>(p: V<T>, curve: &[V<T>]) -> Vec<T> {
@@ -470,6 +673,23 @@ pub mod values {
     ) -> Result<([Vec3; 3], f64), NoCorner> {
         let (arc, setback) = super::corner_round(of(corner), of(far_a), of(far_b), radius)?;
         Ok((arc.map(|[x, y, z]| Vec3::new(x, y, z)), setback))
+    }
+
+    /// [`corner_round`], returning [`NoCorner::OutOfRange`] when either leg is no longer than the
+    /// required setback.
+    pub fn corner_round_fit(
+        corner: Vec3,
+        far_a: Vec3,
+        far_b: Vec3,
+        radius: f64,
+    ) -> Result<([Vec3; 3], f64), NoCorner> {
+        let (arc, setback) = super::corner_round_fit(of(corner), of(far_a), of(far_b), radius)?;
+        Ok((arc.map(|[x, y, z]| Vec3::new(x, y, z)), setback))
+    }
+
+    /// Whether `a` and `b` are finite and strictly farther apart than `min_dist`.
+    pub fn distinct_points(a: Vec3, b: Vec3, min_dist: f64) -> bool {
+        super::distinct_points(of(a), of(b), min_dist)
     }
 
     /// The three solver operands of a 2D arc's circle through its sketch frame.
@@ -500,4 +720,92 @@ pub mod values {
         );
         Vec3::new(x, y, z)
     }
+
+    /// Squared distance from `p` to an infinite line (2 operands) or circle (3 operands).
+    /// Returns `f64::INFINITY` for malformed operand lists or non-finite values.
+    pub fn point_to_curve_distance_sq(p: Vec3, curve: &[Vec3]) -> f64 {
+        let curve_v: Vec<V<f64>> = curve.iter().copied().map(of).collect();
+        let res = point_on_curve(of(p), &curve_v);
+        if res.iter().any(|v| !v.is_finite()) {
+            return f64::INFINITY;
+        }
+        res.into_iter().map(|v| v * v).sum()
+    }
+
+    /// Absolute signed distance from `p` to the plane `(origin, normal)`.
+    pub fn plane_abs_distance(p: Vec3, origin: Vec3, normal: Vec3) -> f64 {
+        super::plane_distance(of::<f64>(p), of(origin), of(normal)).abs()
+    }
 }
+
+/// Whether a feasible target correction made measurable progress. The positional
+/// threshold is the caller's constraint acceptance tolerance, in the same units.
+pub fn target_progress(
+    points: impl IntoIterator<Item = (V<f64>, V<f64>, V<f64>)>,
+    tolerance: f64,
+) -> bool {
+    let mut movement = 0.0;
+    let mut old_cost = 0.0;
+    let mut new_cost = 0.0;
+    for (before, after, target) in points {
+        let moved = after - before;
+        let old = target - before;
+        let new = target - after;
+        movement += moved.dot(moved);
+        old_cost += old.dot(old);
+        new_cost += new.dot(new);
+    }
+    movement > tolerance * tolerance && new_cost < old_cost
+}
+
+/// Whether every point moves to its target by one shared vector (`moves`: each point with its
+/// target), to `tolerance` (a length).
+#[must_use]
+pub fn one_translation(moves: &[([f64; 3], [f64; 3])], tolerance: f64) -> bool {
+    let shift = |(from, to): &([f64; 3], [f64; 3])| V::<f64>::of(*to) - V::<f64>::of(*from);
+    moves.first().is_none_or(|first| {
+        let d = shift(first);
+        moves.iter().all(|m| (shift(m) - d).len() <= tolerance)
+    })
+}
+
+/// Up to four of `points` that fix a rigid shape through each point's distances to them: the
+/// first, the one farthest from it, the one farthest from their line and the one farthest from
+/// their plane, each only where it lies more than `tolerance` off the ones before (a line's
+/// points give two, a flat shape's three). Indices into `points`.
+#[must_use]
+pub fn rigid_anchors(points: &[[f64; 3]], tolerance: f64) -> Vec<usize> {
+    let Some(&first) = points.first() else {
+        return Vec::new();
+    };
+    let o = V::<f64>::of(first);
+    let farthest = |score: &dyn Fn(V<f64>) -> f64| {
+        points
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (score(V::of(*p) - o), i, *p))
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .filter(|(d, _, _)| *d > tolerance)
+    };
+    let mut out = vec![0];
+    let Some((d, a, pa)) = farthest(&|q| q.len()) else {
+        return out;
+    };
+    out.push(a);
+    let u = (V::<f64>::of(pa) - o).scale(1.0 / d);
+    let Some((_, b, pb)) = farthest(&|q| (q - u.scale(q.dot(u))).len()) else {
+        return out;
+    };
+    out.push(b);
+    let n = u.cross(V::<f64>::of(pb) - o);
+    let n = n.scale(1.0 / n.len());
+    if let Some((_, c, _)) = farthest(&|q| q.dot(n).abs()) {
+        out.push(c);
+    }
+    out
+}
+
+#[cfg(test)]
+#[path = "constraint_tests.rs"]
+mod tests;
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

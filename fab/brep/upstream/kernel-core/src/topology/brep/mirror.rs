@@ -37,6 +37,15 @@
 //! keeps the face's parameters. The debug drawing code is omitted. No recursion is
 //! introduced here.
 //!
+//! A torus stays a torus (not upstream, #26246). `CopyAndAddAnalytics` has no torus, so
+//! upstream's reflected torus face comes back as a surface of revolution or a bare B-spline,
+//! where a reflected plane, cylinder, cone or sphere keeps its kind. For a face whose surface
+//! is a torus the mirrored torus is built from the source's numbers (the mirror images of the
+//! origin and of the x and y axes, the same radii) on the reflected NURB
+//! ([`AnalyticSupport::build_unless_found_stands`], which proves the two agree, turning the
+//! frame's x axis onto the NURB's first meridian where it must); where it does not prove, the
+//! face takes upstream's copy. Recognition is not changed: no other surface becomes a torus.
+//!
 //! [`transform_matrix`] runs upstream's steps and branches in order: the low-work
 //! test (where its `AngleBetween` fails, `degenerate_low_work_transform` applies
 //! upstream's reading of the matrix only when the result passes the Level 2 check),
@@ -54,7 +63,8 @@ use crate::geom::matrix::Matrix;
 use crate::kernel::Kernel;
 use crate::math::{Vec3, EFF_ZERO, EFF_ZERO_RAD, HALF_PI};
 use crate::query::brep::BrepQuery;
-use crate::surface::surface::p2::SurfaceKind;
+use crate::surface::implicit::AnalyticSupport;
+use crate::surface::surface::p2::{Surface, SurfaceKind};
 use crate::topology::brep::p1::{
     curve_owners, reverse_reflection_edgeuses, surface_owners, swap_reflection_shells,
     SetRegionVoidType,
@@ -62,8 +72,8 @@ use crate::topology::brep::p1::{
 use crate::topology::brep::p5::{
     brep_faces, brep_regions, brep_vertices, find_and_set_infinite_region, notify_edge_pre_edit,
     notify_face_pre_edit, notify_pre_edit, notify_vertex_pre_edit, plain_edit, replace_surface,
-    set_edge_curve_owner, set_joined_edge_curve, set_vertex_point, transform_owner_key,
-    transform_with_notifications, with_notifications, EditNotifyEnv,
+    set_edge_curve_owner, set_joined_edge_curve, set_vertex_point, transform_ahead_of_mirror,
+    transform_owner_key, transform_with_notifications, with_notifications, EditNotifyEnv,
 };
 use crate::topology::brep::validation::{check_brep_with_keys, CheckLevel};
 use crate::topology::Brep;
@@ -183,15 +193,21 @@ fn mirror_in(
         // points at the same parameters, or stays an exact copy, WR-450). So the face keeps
         // the rectangle it had, as `Transform` keeps it when it moves a surface in place.
         let domain = b.face(face)?.uv_domain;
-        let tmp_surface = b
+        let source = b
             .face(face)?
             .surface
             .as_ref()
-            .ok_or_else(|| SolidError::topology(OP, TopologyFailure::FaceWithoutSurface))?
-            .create_mirror_surface(k, mirror_plane)?;
+            .ok_or_else(|| SolidError::topology(OP, TopologyFailure::FaceWithoutSurface))?;
+        let tmp_surface = source.create_mirror_surface(k, mirror_plane)?;
 
         // Copy pTmpSurface for new face, when possible as an analytic surface
-        let new_surface = tmp_surface.copy_and_add_analytics(k)?;
+        // (not upstream, #26246: a torus from the source's own numbers)
+        // A proof that cannot be run keeps upstream's copy; only a stop ends the mirror.
+        let new_surface = match mirrored_torus(k, source, &tmp_surface, mirror_plane) {
+            Ok(Some(torus)) => torus,
+            Err(e) if e.is_cancelled() => return Err(e),
+            Ok(None) | Err(_) => tmp_surface.copy_and_add_analytics(k)?,
+        };
         drop(tmp_surface);
         let mut modified = Vec::new();
         replace_surface(
@@ -252,6 +268,47 @@ fn mirror_in(
     Ok(())
 }
 
+/// Not upstream (#26246): the mirror image of the torus `source` on `mirrored`, its NURB
+/// reflected: the torus at the mirrored origin, in the frame of the mirrored x and y axes (its
+/// axis is then against the image of the old one, so the sweep still runs positively about
+/// it), with the source's radii. `None` where `source` is no torus, or the torus does not prove on the
+/// reflected NURB ([`AnalyticSupport::build_unless_found_stands`]).
+///
+/// # Errors
+///
+/// An unported or cancelled error of [`AnalyticSupport::build_unless_found_stands`].
+fn mirrored_torus(
+    k: &Kernel,
+    source: &Surface,
+    mirrored: &Surface,
+    mirror_plane: &Axis2Placement,
+) -> Result<Option<Surface>> {
+    let (
+        Some(AnalyticSupport::Torus {
+            placement,
+            major_radius,
+            minor_radius,
+        }),
+        SurfaceKind::BSpline(form),
+    ) = (AnalyticSupport::of(source), mirrored.kind())
+    else {
+        return Ok(None);
+    };
+    // the z axis is x cross y of the images: the reflection turns the sweep round, and the
+    // frame's axis with it
+    let support = AnalyticSupport::Torus {
+        placement: Axis2Placement::new(
+            mirror_plane.mirror_point(placement.origin()),
+            mirror_plane.mirror_vector(placement.x_axis()),
+            mirror_plane.mirror_vector(placement.y_axis()),
+        ),
+        major_radius,
+        minor_radius,
+    };
+    // (with no surface found beforehand: `None` unless the torus proves)
+    support.build_unless_found_stands(k, form, None)
+}
+
 /// Replace mapped vertices, edge curves, and face surfaces on `b`, rebuild UV trim curves
 /// for `rebuild_faces`, and refresh infinite regions when present.
 ///
@@ -259,7 +316,7 @@ fn mirror_in(
 ///
 /// Those of the underlying B-rep editing notifications, curve/surface replacements, trim
 /// curve rebuild, and region classification.
-pub(crate) fn apply_deformed_geometry(
+pub fn apply_deformed_geometry(
     k: &mut Kernel,
     b: &mut Brep,
     mapped_vertices: &std::collections::BTreeMap<crate::topology::VertexId, crate::math::Point3>,
@@ -267,10 +324,7 @@ pub(crate) fn apply_deformed_geometry(
         crate::topology::EdgeId,
         crate::curve::curve::p2::Curve,
     >,
-    mapped_surfaces: std::collections::BTreeMap<
-        crate::topology::FaceId,
-        crate::surface::surface::p2::Surface,
-    >,
+    mapped_surfaces: std::collections::BTreeMap<crate::topology::FaceId, Surface>,
     rebuild_faces: &std::collections::BTreeSet<crate::topology::FaceId>,
 ) -> Result<()> {
     plain_edit(k, b, |k, b, env| {
@@ -706,8 +760,18 @@ fn transform_matrix_svd(
 
     // Transform the brep, applying the mirrors as necessary. Note that the translation
     // comes at the very end.
-    fold_status(
-        &mut worst,
+    // (#34228: a step a mirror follows does not prove its trims, which the mirror makes again:
+    // [`transform_ahead_of_mirror`])
+    let first = if mirror_v || mirror_ut {
+        transform_ahead_of_mirror(
+            k,
+            b,
+            &transform_v,
+            Some(scale_v),
+            scale_tolerances,
+            notifications.as_deref_mut(),
+        )
+    } else {
         transform_with_notifications(
             k,
             b,
@@ -715,8 +779,9 @@ fn transform_matrix_svd(
             Some(scale_v),
             scale_tolerances,
             notifications.as_deref_mut(),
-        ),
-    )?;
+        )
+    };
+    fold_status(&mut worst, first)?;
     if mirror_v {
         fold_status(
             &mut worst,
@@ -728,7 +793,7 @@ fn transform_matrix_svd(
         transform_ut.set_canonical(origin, utx / utx_len, uty / uty_len)?;
         fold_status(
             &mut worst,
-            transform_with_notifications(
+            transform_ahead_of_mirror(
                 k,
                 b,
                 &transform_ut,

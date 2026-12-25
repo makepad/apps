@@ -1,6 +1,7 @@
 
     use super::*;
     use crate::surface::ruled;
+    use solidcore::nurbs::knots::Side;
     use solidcore_record::brep::Curve;
 
     /// The ruled sheet between two cubic splines, a one-face untrimmed sheet.
@@ -343,8 +344,35 @@
         // bad arguments
         assert_eq!(rebuild(&s, 0, 3, 1, 1, 1.0), Err(Error::Argument));
         assert_eq!(rebuild(&s, 3, 3, 0, 1, 1.0), Err(Error::Argument));
-        assert_eq!(rebuild(&s, 1, 1, 1, 1, 1.0), Err(Error::Argument));
         assert_eq!(rebuild(&s, 3, 3, 1, 1, f64::NAN), Err(Error::Argument));
+        assert_eq!(
+            rebuild(&s, 3, 3, 4094, 1, 1.0),
+            Err(Error::Argument),
+            "4097 points"
+        );
+    }
+
+    /// The bilinear patch of one span each way (two control points each way, the least a
+    /// B-spline has) is a rebuild like any other: it runs through the corners and is refused
+    /// only by its bound.
+    #[test]
+    fn a_one_span_bilinear_rebuild_runs_through_the_corners() {
+        let s = bicubic();
+        assert!(matches!(
+            rebuild(&s, 1, 1, 1, 1, 1e-6),
+            Err(Error::PastTolerance { bound }) if bound > 1e-6
+        ));
+        let (r, bound) = rebuild(&s, 1, 1, 1, 1, 100.0).unwrap();
+        let net = control_net(&r).unwrap();
+        assert_eq!((net.rows, net.cols), (2, 2));
+        for (u, v) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+            let (p, q) = (at(&s, u, v), at(&r, u, v));
+            assert!(
+                p.iter().zip(q).all(|(x, y)| (x - y).abs() <= 1e-12),
+                "{p:?} {q:?}"
+            );
+        }
+        assert!(bound > 0.0);
     }
 
     #[test]
@@ -372,6 +400,45 @@
             control_net(&smaller),
             Err(Error::Unsupported("a trimmed face"))
         );
+    }
+
+    /// [`sheet`] with the pcurve on one side of its box moved `by` into the box.
+    fn inside(by: f64) -> Brep {
+        let mut s = sheet();
+        let face = &mut s.faces[0];
+        let [[u0, _], [v0, _]] = face.domain;
+        let Loop::Edges { edges } = &mut face.loops[0] else {
+            panic!("a sheet's loop of edges")
+        };
+        let mut moved = 0;
+        for used in edges {
+            let Curve2::Spline { points, .. } = &mut used.pcurve else {
+                panic!("a spline pcurve")
+            };
+            for (k, at) in [(0, u0), (1, v0)] {
+                if moved == 0 && points.iter().all(|p| p.get(k) == Some(&at)) {
+                    for p in points.iter_mut() {
+                        p[k] += by;
+                    }
+                    moved += 1;
+                }
+            }
+        }
+        assert_eq!(moved, 1);
+        s
+    }
+
+    /// An edge fitted on its own lies a fit's accuracy off its surface's side, here 2 x 10⁻⁸ of
+    /// a box of [0, 1] on a patch a few mm across, which is no trim: the face reads as untrimmed
+    /// and its net as the exact sheet's. A boundary 10⁻³ inside is a trim.
+    #[test]
+    fn a_boundary_a_fit_off_a_side_is_no_trim() {
+        let fitted = inside(2e-8);
+        assert!(!face_surface_net(&fitted, 0, 1000).unwrap().trimmed);
+        assert_eq!(control_net(&fitted), control_net(&sheet()));
+        let cut = inside(1e-3);
+        assert!(face_surface_net(&cut, 0, 1000).unwrap().trimmed);
+        assert_eq!(control_net(&cut), Err(Error::Unsupported("a trimmed face")));
     }
 
     /// A ruled sheet between two cubic Béziers reads as a 4 by 2 net (or 2 by 4: the kernel

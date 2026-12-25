@@ -11,6 +11,21 @@
     use crate::kernel::UpstreamFixes;
     use crate::topology::topology::Topology;
 
+    /// DM-1.1 (tangency-labs/solidcraft#16449): a move of (0, 3, -4), length 5, turned by
+    /// -0.5 rad, has gone 3.75 mm and turned 0.375 rad (the size, not signed) at 0.75 of it.
+    #[test]
+    fn a_motion_s_reach_is_its_length_and_turn_times_the_fraction() {
+        let m = FaceMotion::new(
+            Vec3::new(0.0, 3.0, -4.0),
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            -0.5,
+        )
+        .unwrap();
+        assert_eq!(m.reach(0.75), (3.75, 0.375));
+        assert_eq!(m.reach(1.0), (5.0, 0.5));
+    }
+
     /// The removed volume is the cylinder less the frustum, independently of how
     /// the sheets are stitched. At the hinge the circular edge closes without a cap.
     #[test]
@@ -132,8 +147,8 @@
             };
             let slab = coaxial_slab(c, d, b.tolerance()).unwrap().unwrap();
             assert_eq!(slab.caps, [neutral != 0.0, true]);
-            let (mut tool, inner) =
-                radial_sweep(&mut k, cylinder, &cone, &slab, b.tolerance()).unwrap();
+            let (mut tool, inner, _) =
+                radial_sweep(&mut k, cylinder, &cone, &slab, b.tolerance(), None).unwrap();
             crate::offset::offset_executive::p2::copy_local_sweep_attributes(
                 &mut k,
                 &b,
@@ -1564,6 +1579,19 @@
         );
     }
 
+    /// A sound result never has its input measured: a 2 x 2 x 2 box passes the gate as the
+    /// body built, and the input's copy is never checked (its standing stays unmeasured, the
+    /// copy kept), so a face edit that builds runs one whole-body check, not two. The input is
+    /// the box itself, so the gate's verdict is the one the eager measurement gave.
+    #[test]
+    fn a_sound_result_leaves_its_input_unmeasured() {
+        let mut k = Kernel::default();
+        let b = create_box(&mut k, Point3::ZERO, 2.0, 2.0, 2.0).unwrap();
+        let mut input = InputStanding::of(&b).unwrap();
+        refuse_unsound(&mut k, &b, &mut input).unwrap();
+        assert!(input.measured.is_none() && input.copy.is_some());
+    }
+
     /// A body whose volume's sign is not proved is refused as such: the quarter shell R 10,
     /// t 1e-6 passes the check, but its faces' boundaries lie apart by about its thickness,
     /// so the strips between them hold 0 in its enclosure whatever its cells become.
@@ -1580,9 +1608,8 @@
             90.0,
         )
         .unwrap();
-        let input =
-            validation::standing(&mut k, &mut b.clone_standing_for_self().unwrap()).unwrap();
-        let e = refuse_unsound(&mut k, &b, &input).unwrap_err();
+        let mut input = InputStanding::of(&b).unwrap();
+        let e = refuse_unsound(&mut k, &b, &mut input).unwrap_err();
         assert!(
             matches!(
                 e.failure().map(|f| &f.reason),
@@ -1603,14 +1630,15 @@
         let mut b = create_box(&mut k, Point3::ZERO, 2.0, 2.0, 2.0).unwrap();
         let e = b.edges().ids().next().unwrap();
         b.edge_mut(e).unwrap().curve = None;
-        let input =
-            validation::standing(&mut k, &mut b.clone_standing_for_self().unwrap()).unwrap();
+        let mut input = InputStanding::of(&b).unwrap();
+        let e = refuse_unsound(&mut k, &b, &mut input).unwrap_err();
+        // a body that fails the check has the input measured, to hold it to what it adds
+        let measured = input.measured.as_ref().expect("the input measured");
         assert!(
-            input.check.assert_valid.is_none(),
+            measured.check.assert_valid.is_none(),
             "{:?}",
-            input.check.lines()
+            measured.check.lines()
         );
-        let e = refuse_unsound(&mut k, &b, &input).unwrap_err();
         assert!(
             matches!(
                 e.failure().map(|f| &f.reason),
@@ -1641,29 +1669,159 @@
         );
     }
 
-    /// A cylinder's side given a coaxial
-    /// cylinder of another radius. A cylinder's u is its arc length, of period `2π r`: the
-    /// side's UV loops, copied onto the new surface, run u over `[0, 2π]` (radius 1), which
-    /// on radius 1.5 is two thirds of the way round and on 0.5 twice round, so its seam
-    /// lines (u = 0 and u = 2π) lift to two different rulings and the seam has no edge:
-    /// refused as a seam opened before anything is built (before the seams were matched,
-    /// the body was built and the gate refused it: an edge's curve owner, #61, and a vertex
-    /// an edge is not on, #82).
+    /// `b`'s curved face, a full turn of a cone or cylinder, given `given`, a coaxial one
+    /// of another radius whose own parameters do not carry the face's seam (`keeps_seams`
+    /// refuses it as it came): built (#13721) on the face's own surface offset onto it, a
+    /// manifold solid of the closed-form `volume` (to the integrator's 1e-6) with the
+    /// faces, edges and vertices it had, the face on a cone of `radius` at the height
+    /// `height` (along z).
+    fn a_full_turn_given_a_coaxial_cone_is_built(
+        mut k: Kernel,
+        mut b: Brep,
+        given: Surface,
+        volume: f64,
+        (height, radius): (f64, f64),
+    ) {
+        let face = curved_face(&b);
+        assert!(meets_itself(&b, face).unwrap());
+        assert!(!keeps_seams(&k, &mut b, face, &given).unwrap());
+        let before = (b.faces().len(), b.edges().len(), b.vertices().len());
+        let why = refused_unchanged_or_returned(&mut k, &mut b, &[face], vec![given]);
+        assert!(why.is_none(), "{why:?}");
+        let (v, manifold) = volume_and_manifold(&k, &mut b);
+        assert!(manifold);
+        assert!((v - volume).abs() <= 1e-6 * volume, "{v} vs {volume}");
+        assert_eq!(
+            (b.faces().len(), b.edges().len(), b.vertices().len()),
+            before
+        );
+        let side = curved_face(&b);
+        let s = face_ops::surface(&b, side).unwrap().unwrap();
+        let SurfaceKind::Cone(c) = s.kind() else {
+            panic!("the side is not on a cone: {s:?}");
+        };
+        let p = c.rev().position();
+        let at = c.radius((Point3::new(0.0, 0.0, height) - p.origin()).dot(p.z_axis()));
+        assert!((at - radius).abs() <= 1e-9, "{at} vs {radius}");
+    }
+
+    /// A cylinder's side given a coaxial cylinder of another radius. A cylinder's u is its
+    /// arc length, of period `2π r`: the side's UV loops, copied onto the given surface, run
+    /// u over `[0, 2π]` (radius 1), which on radius 1.5 is two thirds of the way round and on
+    /// 0.5 twice round, so its seam lines (u = 0 and u = 2π) lift to two different rulings
+    /// there and the seam has no edge (it was refused as a seam opened; before the seams were
+    /// matched, the body was built and the gate refused it: an edge's curve owner, #61, and
+    /// a vertex an edge is not on, #82). The side takes its own cylinder offset onto the
+    /// given one, whose parameters are its own: the cylinder of radius 1.5 or 0.5 and
+    /// height 2, `2π r²`.
     #[test]
-    fn a_cylinder_given_a_coaxial_cylinder_of_another_radius_is_refused_as_a_seam_opened() {
+    fn a_cylinder_given_a_coaxial_cylinder_of_another_radius_is_built_on_its_own_parameters() {
         use crate::primitive::api_primitives as ap;
         for radius in [1.5, 0.5] {
             let mut k = Kernel::default();
-            let mut b = ap::create_cylinder(&mut k, Point3::ZERO, 1.0, 2.0).unwrap();
-            let face = curved_face(&b);
+            let b = ap::create_cylinder(&mut k, Point3::ZERO, 1.0, 2.0).unwrap();
             let s = Surface::from(
                 ap::create_cylinder_surface(&k, Point3::new(0.0, 0.0, -1.0), radius, 4.0).unwrap(),
             );
-            assert!(!keeps_seams(&k, &mut b, face, &s).unwrap(), "{radius}");
-            let why = refused_unchanged_or_returned(&mut k, &mut b, &[face], vec![s]);
-            assert!(
-                matches!(why, Some(OffsetFailure::SeamOpened { face: f }) if f == face),
-                "{radius}: {why:?}"
+            let volume = 2.0 * crate::math::PI * radius * radius;
+            a_full_turn_given_a_coaxial_cone_is_built(k, b, s, volume, (1.0, radius));
+        }
+    }
+
+    /// A cylinder's side given a coaxial cylinder of radius 1.5 whose seam is turned 1 rad
+    /// about the axis: the side takes its own cylinder offset onto it, its seam where it
+    /// was (the given frame is not used): `2π 1.5²`.
+    #[test]
+    fn a_cylinder_given_a_wider_cylinder_with_its_seam_turned_is_built_on_its_own_parameters() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::primitive::api_primitives as ap;
+        let mut k = Kernel::default();
+        let b = ap::create_cylinder(&mut k, Point3::ZERO, 1.0, 2.0).unwrap();
+        let mut s = Surface::from(
+            ap::create_cylinder_surface(&k, Point3::new(0.0, 0.0, -1.0), 1.5, 4.0).unwrap(),
+        );
+        let (c, n) = (det::cos(1.0), det::sin(1.0));
+        let turn = Axis2Placement::new(Point3::ZERO, Vec3::new(c, n, 0.0), Vec3::new(-n, c, 0.0));
+        s.transform(&k, &turn, None).unwrap();
+        let volume = 2.0 * crate::math::PI * 1.5 * 1.5;
+        a_full_turn_given_a_coaxial_cone_is_built(k, b, s, volume, (1.0, 1.5));
+    }
+
+    /// A 10 x 10 x 2 plate with a hole of radius 2 through it at (5, 5), its wall (a full
+    /// turn, facing the axis) given the coaxial cylinder of radius 3 or 1.5: the wall takes
+    /// its own cylinder offset onto it, the plate less the new hole, `200 − 2π r²`.
+    #[test]
+    fn a_hole_wall_given_a_coaxial_cylinder_of_another_radius_is_built_on_its_own_parameters() {
+        use crate::boolean::api_brep::boolean_difference;
+        use crate::primitive::api_primitives as ap;
+        for radius in [3.0, 1.5] {
+            let mut k = Kernel::default();
+            let plate = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 2.0).unwrap();
+            let hole = ap::create_cylinder(&mut k, Point3::new(5.0, 5.0, -1.0), 2.0, 4.0).unwrap();
+            let mut b = boolean_difference(&mut k, plate, hole).unwrap();
+            b.refresh_cached_topology();
+            let s = Surface::from(
+                ap::create_cylinder_surface(&k, Point3::new(5.0, 5.0, -1.0), radius, 4.0).unwrap(),
+            );
+            let volume = 200.0 - 2.0 * crate::math::PI * radius * radius;
+            a_full_turn_given_a_coaxial_cone_is_built(k, b, s, volume, (1.0, radius));
+        }
+    }
+
+    /// A cylinder's side given a coaxial cone (another semi-angle: no offset of its
+    /// cylinder) keeps the refusal: its copied seam lines are not the cone's own, and no
+    /// surface with its parameters is the cone.
+    #[test]
+    fn a_cylinder_given_a_coaxial_cone_is_refused_as_a_seam_opened() {
+        use crate::primitive::api_primitives as ap;
+        let mut k = Kernel::default();
+        let mut b = ap::create_cylinder(&mut k, Point3::ZERO, 1.0, 2.0).unwrap();
+        let face = curved_face(&b);
+        let s = Surface::from(
+            ap::create_cone_surface(&k, Point3::new(0.0, 0.0, -1.0), 2.0, 1.0, 4.0).unwrap(),
+        );
+        let own = face_ops::surface(&b, face).unwrap().unwrap().clone();
+        let domain = b.face(face).unwrap().uv_domain;
+        assert!(
+            coaxial_cone_on_own_parameters(&k, &own, &s, &domain, b.tolerance())
+                .unwrap()
+                .is_none()
+        );
+        let why = refused_unchanged_or_returned(&mut k, &mut b, &[face], vec![s]);
+        assert!(
+            matches!(why, Some(OffsetFailure::SeamOpened { face: f }) if f == face),
+            "{why:?}"
+        );
+    }
+
+    /// #27457: a seam's lines may lie off the new surface's seam by what the seam edge's
+    /// tolerance t leaves. A cylinder's side of radius 1 given a coaxial one of radius 1 + d
+    /// keeps its line at u = 2 pi, 2 pi d short of the new seam's parameter 2 pi (1 + d). The
+    /// circle is four degree-2 rational quarters, the middle weight cos 45, whose speed at a
+    /// quarter's end is 2 cos 45 |P1 - P0| / (pi / 2) = 2 sqrt 2 / pi, so the line lifts
+    /// 4 sqrt 2 d off the seam to first order in d: kept just below t, refused just above it.
+    #[test]
+    fn a_seam_line_off_the_new_seam_is_kept_to_the_seam_edges_tolerance() {
+        use crate::primitive::api_primitives as ap;
+        let mut k = Kernel::default();
+        let mut b = ap::create_cylinder(&mut k, Point3::ZERO, 1.0, 2.0).unwrap();
+        let face = curved_face(&b);
+        let t = crate::topology::face::p4::edges(&b, face, None, false, None)
+            .unwrap()
+            .into_iter()
+            .map(|e| crate::topology::edge::tolerance(&b, e).unwrap())
+            .fold(0.0, f64::max);
+        assert!(t > 0.0 && t < 1e-3, "{t}");
+        for (share, kept) in [(0.5, true), (0.99, true), (1.01, false), (100.0, false)] {
+            let radius = 1.0 + share * t / (4.0 * std::f64::consts::SQRT_2);
+            let s = Surface::from(
+                ap::create_cylinder_surface(&k, Point3::new(0.0, 0.0, -1.0), radius, 4.0).unwrap(),
+            );
+            assert!(!keeps_seams(&k, &mut b, face, &s).unwrap(), "{share}");
+            assert_eq!(
+                seams_kept(&k, &mut b, face, &s, true).unwrap(),
+                kept,
+                "{share}"
             );
         }
     }
@@ -1672,27 +1830,29 @@
     /// axis (1e-12: any offset will do, as `is_own_surface` compares exactly; so not its
     /// own surface) with u and v swapped is closed in one direction, as the side is, but
     /// round its v: the side's seam lines (u = 0 and u = 2π) lift to two circles 2π apart
-    /// along the axis, so the seam has no edge there:
-    /// refused as a seam opened before anything is built. Unswapped, it keeps the seam.
-    /// Its own cylinder swapped is its own surface (`SwapUV` keeps the definition, WR-701,
-    /// and the parametrisation is not compared): the face keeps its own copy.
+    /// along the axis, so the seam has no edge there (it was refused as a seam opened).
+    /// Unswapped, it keeps the seam. Swapped, it is the side's own cylinder to rounding, so
+    /// (#13721) the side takes its own cylinder offset onto it by nothing, whose parameters
+    /// are its own: the body is built as it was, `2π`. Its own cylinder swapped is its own
+    /// surface (`SwapUV` keeps the definition, WR-701, and the parametrisation is not
+    /// compared): the face keeps its own copy.
     #[test]
-    fn a_cylinder_given_its_cylinder_swapped_is_refused_as_a_seam_opened() {
+    fn a_cylinder_given_its_cylinder_swapped_keeps_its_own_parameters() {
         use crate::primitive::api_primitives as ap;
+        {
+            let mut k = Kernel::default();
+            let mut b = ap::create_cylinder(&mut k, Point3::ZERO, 1.0, 2.0).unwrap();
+            let face = curved_face(&b);
+            let mut s = Surface::from(
+                ap::create_cylinder_surface(&k, Point3::new(1e-12, 0.0, -1.0), 1.0, 4.0).unwrap(),
+            );
+            assert!(keeps_seams(&k, &mut b, face, &s).unwrap());
+            s.swap_uv(&k).unwrap();
+            a_full_turn_given_a_coaxial_cone_is_built(k, b, s, 2.0 * crate::math::PI, (1.0, 1.0));
+        }
         let mut k = Kernel::default();
         let mut b = ap::create_cylinder(&mut k, Point3::ZERO, 1.0, 2.0).unwrap();
         let face = curved_face(&b);
-        let mut s = Surface::from(
-            ap::create_cylinder_surface(&k, Point3::new(1e-12, 0.0, -1.0), 1.0, 4.0).unwrap(),
-        );
-        assert!(keeps_seams(&k, &mut b, face, &s).unwrap());
-        s.swap_uv(&k).unwrap();
-        assert!(!keeps_seams(&k, &mut b, face, &s).unwrap());
-        let why = refused_unchanged_or_returned(&mut k, &mut b, &[face], vec![s]);
-        assert!(
-            matches!(why, Some(OffsetFailure::SeamOpened { face: f }) if f == face),
-            "{why:?}"
-        );
         let mut own = Surface::from(
             ap::create_cylinder_surface(&k, Point3::new(0.0, 0.0, -1.0), 1.0, 4.0).unwrap(),
         );
@@ -1755,6 +1915,115 @@
         v.push(v1);
         let n = crate::nurbs::srf_basic::Surface::new(net, 1, 1, u, v).unwrap();
         Surface::from(BSplineSurface::from_nurb(n, false))
+    }
+
+    /// A saved seam can have independently rounded trim ends. Exercise the same
+    /// face/edge-use gate as a replacement, with both trim orientations kept.
+    #[test]
+    fn a_reopened_linear_seam_keeps_its_physical_coverage() {
+        use crate::curve::curve::Curve;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as Nurb;
+        use crate::primitive::api_primitives::create_cylinder;
+        use crate::topology::edgeuse::{get_or_create_uv_trim_curve, p1 as eu};
+        let mut k = Kernel::default();
+        let mut b = create_cylinder(&mut k, Point3::ZERO, 1.0, 2.0).unwrap();
+        let face = curved_face(&b);
+        let domain = face_ops::surface(&b, face)
+            .unwrap()
+            .unwrap()
+            .natural_uv_domain_with_nurb(&k)
+            .unwrap();
+        let support = tube(&domain, 0.0, 1.0);
+        let mut owners = BTreeMap::new();
+        for edge in face4::edges(&b, face, None, false, None).unwrap() {
+            let uses: Vec<_> = crate::topology::edge::edgeuses(&b, edge, None, None)
+                .unwrap()
+                .into_iter()
+                .filter(|&u| eu::face(&b, u).unwrap() == Some(face))
+                .collect();
+            if uses.len() <= 2 {
+                continue;
+            }
+            for u in uses {
+                get_or_create_uv_trim_curve(&k, &mut b, u, false, false, true).unwrap();
+                let (curve, owner) = eu::uv_trim_curve(&b, u).unwrap();
+                let line = uv_line(&k, curve.unwrap()).unwrap().unwrap();
+                let side = seam_end(&line, true, domain.min.x, domain.max.x).unwrap();
+                owners.insert(owner.unwrap(), (side, line.ends[0].y <= line.ends[1].y));
+            }
+        }
+        assert_eq!(owners.len(), 2);
+        for (missing, expected) in [(0.0, true), (2e-15, true), (0.25, false)] {
+            for (&u, &(side, forward)) in &owners {
+                let (x, stop) = match side {
+                    SeamEnd::Low => (domain.min.x, domain.max.y),
+                    SeamEnd::High => (domain.max.x, domain.max.y - missing),
+                };
+                let (a, b_end) = if forward {
+                    (domain.min.y, stop)
+                } else {
+                    (stop, domain.min.y)
+                };
+                let points = vec![CPoint::new(x, a, 0.0, NOW), CPoint::new(x, b_end, 0.0, NOW)];
+                let curve = Nurb::new(points, 1, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+                let uv = Curve::from(BSplineCurve::from_nurb(curve, 2, true));
+                eu::set_uv_trim_curve(
+                    &mut b,
+                    u,
+                    eu::UvTrimCurveArg::New(Box::new(uv)),
+                    0.0,
+                    true,
+                    None,
+                )
+                .unwrap();
+            }
+            assert_eq!(
+                keeps_seams(&k, &mut b, face, &support).unwrap(),
+                expected,
+                "missing {missing}"
+            );
+        }
+    }
+
+    /// A closed two-unit tube has unit speed along its seam on the chosen v domain.
+    /// Two separately stored linear trims need not end at the same parameter: check the
+    /// part missing from the shorter trim as well as the gap between the two boundaries.
+    #[test]
+    fn unequal_linear_seam_trims_spend_the_edge_tolerance_on_missing_coverage() {
+        use crate::curve::curve::Curve;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as Nurb;
+        let k = Kernel::default();
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 2.0);
+        let tolerance = 0.00008;
+        let trim = |u, a, b| {
+            let points = vec![CPoint::new(u, a, 0.0, NOW), CPoint::new(u, b, 0.0, NOW)];
+            let curve = Nurb::new(points, 1, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+            uv_line(&k, &Curve::from(BSplineCurve::from_nurb(curve, 2, true)))
+                .unwrap()
+                .unwrap()
+        };
+        let within = |start, stop, opening| {
+            let trims = [trim(0.0, 0.0, 2.0), trim(1.0, stop, start)];
+            unequal_seam_extents_within(
+                &k,
+                &tube(&domain, opening, 1.0),
+                true,
+                &domain,
+                &trims,
+                tolerance,
+            )
+            .unwrap()
+        };
+        assert!(within(5.55e-16, 2.0 - 1.11e-15, 0.0));
+        assert!(within(0.75 * tolerance, 2.0, 0.0));
+        // At equality the outward bound has no rounding allowance.
+        assert!(!within(tolerance, 2.0, 0.0));
+        assert!(!within(1.25 * tolerance, 2.0, 0.0));
+        assert!(!within(0.0, 2.0 - 1.25 * tolerance, 0.0));
+        assert!(!within(0.5 * tolerance, 2.0, 0.75 * tolerance));
+        assert!(!within(-1e-15, 2.0, 0.0));
     }
 
     /// A cylinder side given a closed tube net over its own domain keeps its seam: the
@@ -2237,6 +2506,9 @@
         }
     }
 
+    /// solidcraft#13721 (partial round, also #13718): both R = 2.3 and R = 2.05 go
+    /// through `local_operation` via `refused_unchanged_or_returned`, with the default
+    /// and all fix sets. This is the seam-free counterpart of the full-turn regression.
     /// The 10 mm cube's round r 2 about (8, 8) given a wider coaxial cylinder `R`. The sides
     /// x = 10 and y = 10 cut it at 8 ± w, w = √(R² − 4); only 8 + w is on the corner's side
     /// (the corner square [8, 10]²). The tangent edges are met there, at (10, 8 + w) and
@@ -2363,6 +2635,72 @@
         );
     }
 
+    /// #30176: a 40 × 40 × 25 block's four sides given the planes leaning in 0.8 per unit of
+    /// height about its bottom edges meet in one point, (20, 20, 25), the top's middle: every
+    /// edge of the top is cut by both its neighbours only there. The top closes to nothing
+    /// and the block is a pyramid, 40² × 25 / 3 = 13333.333333333.
+    #[test]
+    fn a_block_whose_four_sides_lean_in_to_one_point_closes_its_top_to_a_pyramid() {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 40.0, 40.0, 25.0).unwrap();
+        let n = (1.0_f64 + 0.64).sqrt();
+        // (side's mid point, a point on its leaning plane, that plane's outward normal)
+        let sides = [
+            (
+                [0.0, 20.0, 12.5],
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(-1.0 / n, 0.0, 0.8 / n),
+            ),
+            (
+                [40.0, 20.0, 12.5],
+                Vec3::new(40.0, 0.0, 0.0),
+                Vec3::new(1.0 / n, 0.0, 0.8 / n),
+            ),
+            (
+                [20.0, 0.0, 12.5],
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.0, -1.0 / n, 0.8 / n),
+            ),
+            (
+                [20.0, 40.0, 12.5],
+                Vec3::new(0.0, 40.0, 0.0),
+                Vec3::new(0.0, 1.0 / n, 0.8 / n),
+            ),
+        ];
+        let mut faces = Vec::new();
+        let mut planes = Vec::new();
+        for (mid, origin, normal) in sides {
+            let f = bp1::faces(&b, None)
+                .unwrap()
+                .into_iter()
+                .find(|&f| {
+                    let s = face_ops::surface(&b, f).unwrap().unwrap();
+                    let p = s
+                        .evaluate_point(
+                            &k,
+                            s.natural_uv_domain_with_nurb(&k)
+                                .unwrap()
+                                .evaluate(0.5, 0.5),
+                        )
+                        .unwrap();
+                    (p.x - mid[0]).abs() < 1e-9
+                        && (p.y - mid[1]).abs() < 1e-9
+                        && (p.z - mid[2]).abs() < 1e-9
+                })
+                .unwrap();
+            faces.push(f);
+            planes.push(Surface::from(Plane::from_normal(origin, normal)));
+        }
+        with_notifications(&mut b, |b, notes| {
+            local_operation(&mut k, b, &faces, planes, notes)
+        })
+        .unwrap();
+        let (v, manifold) = volume_and_manifold(&k, &mut b);
+        let want = 40.0 * 40.0 * 25.0 / 3.0;
+        assert!(manifold && (v - want).abs() <= 1e-9 * want, "{v}");
+        assert_eq!(bp1::faces(&b, None).unwrap().len(), 5);
+    }
+
     /// #22804: moving the flat face of a half-torus outward (across the torus's `v = 0°`
     /// tube seam) and inward builds a clean 2-face manifold solid at the exact Pappus
     /// volume, for both upper (`z ≥ 0`) and lower (`z ≤ 0`) half-tori.
@@ -2459,7 +2797,7 @@
             "the offset passes its apex inside the face"
         );
         assert!(
-            moved_cone_past_its_apex(&k, &own, &offset, &face_domain, tolerance)
+            moved_cone_past_its_apex(&k, &own, &offset, &face_domain, tolerance, false)
                 .unwrap()
                 .is_some(),
             "the offset is the moved cone"
@@ -2479,7 +2817,7 @@
         let mut turned = offset.clone();
         turned.transform(&k, &placement, None).unwrap();
         // how far the moved cone is from the turned one (all of it, not its truncated domain)
-        let moved = moved_cone_past_its_apex(&k, &own, &offset, &face_domain, tolerance)
+        let moved = moved_cone_past_its_apex(&k, &own, &offset, &face_domain, tolerance, false)
             .unwrap()
             .unwrap();
         let cone = AnalyticSupport::of(&turned).unwrap().implicit();
@@ -2500,22 +2838,50 @@
         let off = off(0.25);
         assert!(off > 100.0 * tolerance, "a quarter turn on: {off}");
         assert!(
-            moved_cone_past_its_apex(&k, &own, &turned, &face_domain, tolerance)
+            moved_cone_past_its_apex(&k, &own, &turned, &face_domain, tolerance, false)
                 .unwrap()
                 .is_none(),
             "the turned cone is taken as the moved one, {off} off it a quarter turn on"
         );
     }
 
-    /// solidcore#3472 (review): the moved cone is built as a full turn and reparameterised
-    /// onto the face's own NURB domain, so on a cone that sweeps less than a full turn (a
-    /// profile revolved by 90°) each parameter of the face lands at another angle: the moved
-    /// cone still lies on the given cone, but not at the face's points. Such a cone is taken
-    /// only where each of the face's parameters keeps its point, `own`'s point there moved by
-    /// the shift along the axis; here it does not (up to about 8 off), so the given cone is used as
-    /// it came, as before the bound.
+    /// #32420 (review): the endpoint test at the apex counts its rounding. The point
+    /// `(1e-8, 7e-9, 3e-9) / 0.7071067811865476` lies farther from the origin than the
+    /// tolerance by less than its rounding, where the rounded distance equals the tolerance.
     #[test]
-    fn a_part_cone_moved_past_its_apex_is_taken_only_where_its_parameters_keep_their_points() {
+    fn a_point_past_the_tolerance_by_less_than_its_rounding_is_not_within_it() {
+        let (h, w) = (
+            Vec3::new(1e-8, 7e-9, 3e-9),
+            core::f64::consts::FRAC_1_SQRT_2,
+        );
+        let tolerance = 1.777_638_883_463_117_5e-8;
+        assert!(
+            (h * (1.0 / w)).length() <= tolerance,
+            "the rounded distance"
+        );
+        let within =
+            |rounding, tolerance| certified_within(h, w, Point3::ZERO, rounding, tolerance);
+        assert!(!within((0.0, 0.0), tolerance));
+        assert!(within((0.0, 0.0), tolerance * (1.0 + 1e-12)));
+        // the net's own rounding, in the coordinates and in the weight
+        assert!(!within((1e-12, 0.0), tolerance * (1.0 + 1e-12)));
+        assert!(!within((0.0, 1e-6), tolerance * (1.0 + 1e-12)));
+        assert!(!within((0.0, 1.0), 1.0), "a weight that may be negative");
+        assert!(!certified_within(
+            h,
+            f64::NAN,
+            Point3::ZERO,
+            (0.0, 0.0),
+            1.0
+        ));
+    }
+
+    /// solidcore#3472 (review): the moved cone is taken only where each of the face's
+    /// parameters keeps its point, `own`'s point there moved by the shift along the axis. It
+    /// is built over the face's own sweep (#31521), so on a cone that sweeps less than a full
+    /// turn (a profile revolved by 90°) each does, and it is taken as on a full turn.
+    #[test]
+    fn a_part_cone_moved_past_its_apex_is_taken_where_its_parameters_keep_their_points() {
         use crate::surface::cone::Cone;
         let k = Kernel::default();
         let tolerance = 1e-6;
@@ -2542,20 +2908,79 @@
             .unwrap();
         let shift = (offset.apex(&k).unwrap().point - cone.apex(&k).unwrap().point).dot(axis);
         let offset = Surface::from(offset);
-        let moved = moved_cone_past_its_apex(&k, &own, &offset, &face_domain, tolerance).unwrap();
-        if let Some(moved) = &moved {
-            for (s, t) in [(0.0, 0.5), (0.5, 0.5), (1.0, 0.0), (1.0, 1.0)] {
-                let uv = face_domain.evaluate(s, t);
-                let at = moved.evaluate_point(&k, uv).unwrap();
-                let want = own.evaluate_point(&k, uv).unwrap() + shift * axis;
-                assert!(
-                    at.distance(want) <= tolerance,
-                    "at {uv:?} the moved cone is {} from the face's point moved by {shift}",
-                    at.distance(want)
-                );
-            }
+        let moved =
+            moved_cone_past_its_apex(&k, &own, &offset, &face_domain, tolerance, false).unwrap();
+        let moved = moved.expect("the part cone's moved cone is not taken");
+        for (s, t) in [(0.0, 0.5), (0.5, 0.5), (1.0, 0.0), (1.0, 1.0)] {
+            let uv = face_domain.evaluate(s, t);
+            let at = moved.evaluate_point(&k, uv).unwrap();
+            let want = own.evaluate_point(&k, uv).unwrap() + shift * axis;
+            assert!(
+                at.distance(want) <= tolerance,
+                "at {uv:?} the moved cone is {} from the face's point moved by {shift}",
+                at.distance(want)
+            );
         }
-        assert!(moved.is_none(), "the part cone's moved cone is taken");
+    }
+
+    /// solidcraft#32347: `Meridian::of` accepts coaxial analytic surfaces whose fitted frames
+    /// carry coordinate-ULP tilt within `ang_tol` (such as a chamfer cone or small top plane
+    /// far from the origin), computes the plane's height where it meets the axis without
+    /// amplifying a far plane origin by the axis tilt, and rejects genuinely tilted surfaces.
+    #[test]
+    fn issue_32347_meridian_accepts_ulp_tilt_and_rejects_genuinely_tilted_surface() {
+        use crate::geom::extent2d::Extent2d;
+        use crate::math::Vec2;
+        use crate::surface::cone::Cone;
+
+        let origin = Point3::new(100_000.0, -200_000.0, 50_026.0);
+        let tilt = 7.275_957_614_170_191e-12_f64;
+        let tilted_axis = Vec3::new(0.0, -tilt, 1.0).unitize().unwrap();
+        let tol = 1e-6;
+        let ang_tol = (tol / 36.0_f64).clamp(EFF_ZERO, EFF_ZERO_SQRT);
+
+        // Exact plane anchored far from the axis (at (0, 0, 50030)): its height along the
+        // slightly tilted axis is still 4.0, not shifted by 200_000 * tilt = 1.45e-6.
+        let plane = Surface::from(Plane::new(
+            Point3::new(0.0, 0.0, 50_030.0),
+            Vec3::X,
+            Vec3::Y,
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(-10.0, -10.0, 10.0, 10.0),
+        ));
+        let m_plane = Meridian::of(&plane, origin, tilted_axis, tol, ang_tol).unwrap();
+        assert!(
+            (m_plane.c - 4.0).abs() < 1e-12,
+            "plane height={}",
+            m_plane.c
+        );
+
+        // Coaxial cylinder with exact Z axis is accepted against the ULP-tilted cone axis.
+        let cyl = Surface::from(Cone::new_cylinder_bounded(
+            Point3::new(100_000.0, -200_000.0, 50_000.0),
+            Vec3::X,
+            Vec3::Y,
+            20.0,
+            0.0,
+            360.0,
+            30.0,
+            false,
+            false,
+            false,
+        ));
+        let m_cyl = Meridian::of(&cyl, origin, tilted_axis, tol, ang_tol).unwrap();
+        assert!((m_cyl.c - 20.0).abs() < 1e-12, "cyl r={}", m_cyl.c);
+
+        // Negative control: a plane genuinely tilted by 1e-4 rad (> ang_tol) is rejected.
+        let tilted_y = Vec3::new(0.0, 1.0, 1e-4).unitize().unwrap();
+        let bad_plane = Surface::from(Plane::new(
+            Point3::new(100_000.0, -200_000.0, 50_030.0),
+            Vec3::X,
+            tilted_y,
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(-10.0, -10.0, 10.0, 10.0),
+        ));
+        assert!(Meridian::of(&bad_plane, origin, Vec3::Z, tol, ang_tol).is_none());
     }
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

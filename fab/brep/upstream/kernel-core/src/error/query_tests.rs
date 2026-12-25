@@ -6,6 +6,10 @@
     /// recorded with (#21871).
     #[test]
     fn query_causes_have_their_class_whatever_their_status() {
+        crate::error::tests::assert_reviewed_class(&[(
+            QueryFailure::NoTrimmedCache,
+            ErrorKind::Failed,
+        )]);
         crate::error::tests::assert_kind_of_cause(&[
             (QueryFailure::BoundOverflows, ErrorKind::Failed),
             (QueryFailure::BoundaryNotIntersected, ErrorKind::Failed),
@@ -25,12 +29,13 @@
             (QueryFailure::NoLoopClassifies, ErrorKind::Failed),
             (QueryFailure::NoLoopTouches, ErrorKind::Failed),
             (QueryFailure::NoStationDropped, ErrorKind::Failed),
-            (QueryFailure::NoTrimmedCache, ErrorKind::Missing),
+            (QueryFailure::RayAlongFace, ErrorKind::Failed),
             (QueryFailure::RegionNotFound, ErrorKind::Failed),
             (QueryFailure::RegionWithoutShells, ErrorKind::Failed),
             (QueryFailure::SegmentOutsideTree, ErrorKind::Failed),
             (QueryFailure::SteppedOffOnFirstStep, ErrorKind::Failed),
             (QueryFailure::TangentAlongEdge, ErrorKind::Failed),
+            (QueryFailure::VertexSectorsDisagree, ErrorKind::Failed),
             (QueryFailure::ZeroLengthVector, ErrorKind::InvalidInput),
         ]);
     }
@@ -109,6 +114,8 @@
             (F::NoFoot, SM_ERR, K::Failed),
             (F::SteppedOffOnFirstStep, SM_ERR, K::Failed),
             (F::TangentAlongEdge, SM_ERR, K::Failed),
+            (F::RayAlongFace, SM_ERR, K::Failed),
+            (F::VertexSectorsDisagree, SM_ERR, K::Failed),
             (F::RegionWithoutShells, SM_ERR, K::Failed),
             (F::NoEdgeGiven, SM_ERR_NULL_POINTER, K::InvalidInput),
             (F::UvLineNotMade, SM_ERR_NULL_POINTER, K::InvalidInput),
@@ -130,7 +137,7 @@
             ),
             (F::BoundaryNotIntersected, SM_ERR, K::Failed),
             (F::NoLoopClassifies, SM_ERR, K::Failed),
-            (F::NoTrimmedCache, SM_ERR_NULL_POINTER, K::Missing),
+            (F::NoTrimmedCache, SM_ERR_NULL_POINTER, K::Failed),
             (F::UndefinedScale, SM_ERR_INVALID_INPUT, K::InvalidInput),
             (F::PolyEdgeNotContinuing, SM_ERR, K::InvalidInput),
             (F::PolyLoopEmpty, SM_ERR, K::InvalidInput),

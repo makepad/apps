@@ -1082,4 +1082,202 @@
 
     
 
+    /// #28718: the section of a cone with half-angle 30° about +z (apex at the origin) by a
+    /// plane through (-1, 0, 0) turned `e` off a generator, and the trace's points on it at
+    /// heights 17 and 19 (y > 0): the plane `cos(b) (x + 1) = sin(b) z`, b = 30° + e, meets
+    /// the cone where `x = -1 + z tan b` and `y = sqrt(z^2 tan^2 30° - x^2)`.
+    fn near_generator_section(e: f64) -> (BlendQuadric, BlendQuadric, [Point3; 2]) {
+        let (sb, cb) = det::sin_cos(PI / 6.0 + e);
+        let (s30, c30) = det::sin_cos(PI / 6.0);
+        let cone = BlendQuadric {
+            kind: QuadricKind::Cone,
+            point: Point3::ZERO,
+            dir: Vec3::new(0.0, 0.0, 1.0),
+            radius: 0.0,
+            angle: PI / 6.0,
+            side: 1.0,
+            tube: 0.0,
+        };
+        let plane = BlendQuadric {
+            kind: QuadricKind::Plane,
+            point: Point3::new(-1.0, 0.0, 0.0),
+            dir: Vec3::new(cb, 0.0, -sb),
+            radius: 0.0,
+            angle: 0.0,
+            side: 1.0,
+            tube: 0.0,
+        };
+        let at = |z: f64| {
+            let x = -1.0 + z * sb / cb;
+            let r = z * s30 / c30;
+            Point3::new(x, ((r - x) * (r + x)).sqrt(), z)
+        };
+        (cone, plane, [at(17.0), at(19.0)])
+    }
+
+    /// One quadratic segment as a curve, its weights as they are.
+    fn quadratic_curve(segment: &Segment) -> BSplineCurve {
+        let [mx, my, mz] = &segment.m.a;
+        let points: Vec<_> = segment
+            .w
+            .iter()
+            .enumerate()
+            .map(|(j, &weight)| Point3::new(mx[j], my[j], mz[j]) / weight)
+            .collect();
+        BSplineCurve::create_canonical(&CanonicalData {
+            dim: 3,
+            degree: 2,
+            control_points: &points,
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: &[3, 3],
+            knots: &[0.0, 1.0],
+            knot_type: KnotType::PiecewiseBezierKnots,
+            weights: Some(&segment.w),
+            trim: None,
+        })
+        .unwrap()
+    }
+
+    /// The most of the exact check's rounding (on the plane and the cone) any segment uses, and
+    /// whether all pass it.
+    fn rounding_used(
+        segments: &[Segment],
+        plane: &BlendQuadric,
+        cone: &BlendQuadric,
+    ) -> (bool, f64) {
+        let offsets = [plane.implicit(), cone.implicit()];
+        segments
+            .iter()
+            .fold((true, 0.0_f64), |(all, most), segment| {
+                let (within, used) = crate::surface::implicit::spine_offsets_rounding(
+                    &quadratic_curve(segment),
+                    &offsets,
+                    [[0.0; 2]; 2],
+                )
+                .unwrap();
+                (all && within, most.max(used))
+            })
+    }
+
+    /// #28718: near a generator the section's centre runs off to `B pn / L`, and segments
+    /// built about it fail the exact check of the spine on the faces' offsets once the
+    /// centre is a few hundred times the spine's size; the anchored section's segments between
+    /// the same points pass at every angle down to where the parabola takes over. Where both
+    /// pass they are the same arcs: their points and weights agree to the check's rounding, so
+    /// moving the switch moves nothing. Prints the share of the check's rounding each uses.
+    #[test]
+    fn a_plane_all_but_parallel_to_a_cones_generator_has_segments_the_exact_check_accepts() {
+        let mut old_fails_below = None;
+        for e in [
+            3e-2, 1e-2, 3e-3, 1e-3, 3e-4, 1e-4, 1e-5, 1e-7, 1e-10, 2e-12, -2e-12, -1e-10, -1e-7,
+            -1e-5, -1e-4, -3e-4, -1e-3, -3e-3, -1e-2, -3e-2,
+        ] {
+            let (cone, plane, [start, end]) = near_generator_section(e);
+            let mid = (start + end) * 0.5;
+            let kc = plane_section_near(plane.point, plane.dir, &cone, mid).unwrap();
+            assert_ne!(kc.kind, ConicKind::Parabola, "e = {e:e}");
+            let size = max2(
+                (start - Point3::ZERO).length(),
+                (end - Point3::ZERO).length(),
+            );
+            let ratio = kc.construction_ratio(size);
+            let mut kc = kc;
+            if kc.kind == ConicKind::Hyperbola && (start - kc.c).dot(kc.a1) < 0.0 {
+                kc.branch = -1.0;
+            }
+            let (t0, t1) = (conic_param(&kc, start), conic_param(&kc, end));
+            let ts = [t0, 0.5 * (t0 + t1), t1];
+            let old = [
+                conic_segment(&kc, ts[0], ts[1]),
+                conic_segment(&kc, ts[1], ts[2]),
+            ];
+            let breaks = ts.map(|t| conic_point(&kc, t));
+            let section = AnchoredSection::new(plane.point, plane.dir, &cone, mid).unwrap();
+            let new = section.segments(&breaks).unwrap();
+            let (old_ok, old_used) = rounding_used(&old, &plane, &cone);
+            let (new_ok, new_used) = rounding_used(&new, &plane, &cone);
+            eprintln!(
+                "e {e:+.0e} {:?} ratio {ratio:.3e}: central {old_ok} {old_used:.3}, anchored {new_ok} {new_used:.3}",
+                kc.kind
+            );
+            assert!(
+                new_ok,
+                "e = {e:e}: the anchored segments use {new_used} of the check"
+            );
+            if !old_ok && old_fails_below.is_none() {
+                old_fails_below = Some(ratio);
+            }
+            if old_ok {
+                // the same arcs: their control points, and their points along them, to the
+                // check's rounding at the spine's size; the middle weights, a quotient of two
+                // near-cancelling forms, to 1e-11
+                let control = |s: &Segment, j: usize| {
+                    Point3::new(s.m.a[0][j], s.m.a[1][j], s.m.a[2][j]) / s.w[j]
+                };
+                let along = |s: &Segment, x: f64| {
+                    let basis = [(1.0 - x) * (1.0 - x), 2.0 * x * (1.0 - x), x * x];
+                    let coord =
+                        |row: &[f64]| row.iter().zip(basis).map(|(m, b)| m * b).sum::<f64>();
+                    let weight = coord(&s.w);
+                    Point3::new(coord(&s.m.a[0]), coord(&s.m.a[1]), coord(&s.m.a[2])) / weight
+                };
+                for (a, b) in old.iter().zip(&new) {
+                    for j in 0..3 {
+                        let gap = (control(a, j) - control(b, j)).length();
+                        assert!(gap <= 1e-12 * size, "e = {e:e}, control point {j}: {gap:e}");
+                    }
+                    for x in [0.125, 0.25, 0.5, 0.75, 0.875] {
+                        let gap = (along(a, x) - along(b, x)).length();
+                        assert!(gap <= 1e-12 * size, "e = {e:e}, at {x}: {gap:e}");
+                    }
+                    let gap = (a.w[1] - b.w[1]).abs();
+                    assert!(gap <= 1e-11, "e = {e:e}: weights {} and {}", a.w[1], b.w[1]);
+                }
+            }
+        }
+        eprintln!("the central segments first fail at ratio {old_fails_below:?}");
+        assert!(
+            old_fails_below.is_some(),
+            "the band of #28718 is reproduced"
+        );
+    }
+
+    /// #28718: on each side of [`EFF_ZERO`], where the parabola takes the section over, the
+    /// round's spine passes the exact check. Here `L` = R t^2 + H s^2 runs at
+    /// 2 (R - H) s t = sin 60° = 0.866 per radian off the generator, and the parabola takes over
+    /// below `EFF_ZERO` times the section's scale `R` = cos^2 30° = 0.75, that is below 8.7e-13
+    /// radians: the parabola about the trace at 5e-13 (`L` = 4.3e-13), the anchored section at
+    /// 2e-12 (`L` = 1.7e-12).
+    #[test]
+    fn the_parabola_and_the_anchored_section_hand_over_where_l_reaches_eff_zero() {
+        for (e, kind) in [(5e-13, ConicKind::Parabola), (2e-12, ConicKind::Hyperbola)] {
+            for e in [e, -e] {
+                let (cone, plane, [start, end]) = near_generator_section(e);
+                let mid = (start + end) * 0.5;
+                let kc = plane_section_near(plane.point, plane.dir, &cone, mid).unwrap();
+                let segments = if kc.kind == ConicKind::Parabola {
+                    let (t0, t1) = (conic_param(&kc, start), conic_param(&kc, end));
+                    vec![
+                        conic_segment(&kc, t0, 0.5 * (t0 + t1)),
+                        conic_segment(&kc, 0.5 * (t0 + t1), t1),
+                    ]
+                } else {
+                    AnchoredSection::new(plane.point, plane.dir, &cone, mid)
+                        .unwrap()
+                        .segments(&[start, mid, end])
+                        .unwrap()
+                };
+                let (ok, used) = rounding_used(&segments, &plane, &cone);
+                eprintln!("e {e:+.0e} {:?}: {ok} {used:.3}", kc.kind);
+                assert_eq!(
+                    kc.kind == ConicKind::Parabola,
+                    kind == ConicKind::Parabola,
+                    "e = {e:e}: {:?}",
+                    kc.kind
+                );
+                assert!(ok, "e = {e:e}: {used}");
+            }
+        }
+    }
+
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

@@ -1,0 +1,25 @@
+Solidsync-Patch: 0034 boundary-refusal-names-fit
+Crate: upstream/blend
+What: A round refused because its piece past the faces lies on the body's boundary names the largest size whose rails stay on their faces.
+Refreshed-At: 0db854caa3cfd1ff76abb815bbcfdec08e13965e
+Why: Since 0db854caa3 this refusal takes over from one that named the size (a 3.5 mm fillet of two crossed cylinders, which fits up to 2.9 mm). Fab shows that size and caps its size handle at it.
+Guard: makepad-csg-brep-model/lib::union_seam_blends_equal_chamfer_fallback_fit_hint_and_cone_names
+Upstreamable: yes: the fork's other overflow refusals note the same size
+Files: src/blend/fillet_executive/session/trim_at_creases.rs base=192d41775a75cc644235efb5dfcf735feac630be077768c939dab2e949f6397b result=92b744e9ddf54328ba2425619baed927ecfaeb9da44294b89a0d81c733b45f40
+---
+diff --git a/src/blend/fillet_executive/session/trim_at_creases.rs b/src/blend/fillet_executive/session/trim_at_creases.rs
+index 4bb9619..81cf616 100644
+--- a/src/blend/fillet_executive/session/trim_at_creases.rs
++++ b/src/blend/fillet_executive/session/trim_at_creases.rs
+@@ -3704,6 +3704,11 @@ impl FilletSession<'_> {
+                             }
+                         }
+                     }
++                    // (makepad patch 0034) Name the largest size whose rails stay on their faces.
++                    for &solver in solvers {
++                        self.executive
++                            .note_fit_on_its_faces(k, &mut self.objects, solver)?;
++                    }
+                     return refuse(
+                         note,
+                         FilletErrorType::BadMerge,

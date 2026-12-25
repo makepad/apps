@@ -46,13 +46,11 @@
 //!   outputs unset, which upstream reads as uninitialised locals
 //!   (`SmVector3d() = default`); the port uses the `SM_UNDEF_DOUBLE` defaults
 //!   (`binormal_ignoring_status`).
-//!   `IsConvexRadialSector` likewise ignores its `Unitize` statuses, and by default
-//!   returns a failing `EvaluateBinormalStepOff` status through `SER` from an
-//!   `SmBoolean` function, i.e. as `TRUE` (`WR-84`,
-//!   `WR-84`
-//!   and its 2026-11-01 addendum); the port returns `Ok(true)` for such an error unless
-//!   [`crate::kernel::UpstreamFixes::edgeuse_convexity_propagates_step_off_failure`] is
-//!   enabled, in which case the `Err` propagates.
+//!   `IsConvexRadialSector` likewise ignores its `Unitize` statuses. Upstream returns a
+//!   failing `EvaluateBinormalStepOff` status through `SER` from an `SmBoolean`
+//!   function, i.e. as `TRUE`; the port propagates it as `Err` (`WR-84`): an edge use
+//!   outside a loop (a wire's, or one with no owner) has no faces and no sector, and is
+//!   refused with `EvaluateBinormal`'s status 1007.
 //! - **Unported callees.** `SmEdgeuse::EvaluateBinormal` and
 //!   `SmEdgeuse::CreateUVTrimCurve` (unit `topology.edgeuse_p3`, ported: only their
 //!   own deferred callees remain) and
@@ -154,23 +152,6 @@ fn surface_global_point_solve(
 fn edge_set_tolerance(b: &mut Brep, eu: EdgeuseId, tolerance: f64) -> Result<()> {
     let e = edge(b, eu)?.ok_or_else(|| null("SetTolerance: edge use without edge"))?;
     crate::topology::edge::set_tolerance(b, e, tolerance, true, true)
-}
-
-/// Whether `SER` of a failing status in an `SmBoolean` function returns `TRUE`
-/// (`WR-52`, `WR-84`): every upstream status does;
-/// [`SolidError::Unported`] and [`SolidError::InvalidInput`] (a null pointer
-/// upstream dereferences), [`SolidError::PortInvariant`] and [`SolidError::NotFound`]
-/// propagate.
-fn ser_as_true(e: &SolidError) -> bool {
-    !matches!(
-        e,
-        SolidError::Unported { .. }
-            | SolidError::Cancelled { .. }
-            | SolidError::OutOfFuel { .. }
-            | SolidError::InvalidInput { .. }
-            | SolidError::PortInvariant { .. }
-            | SolidError::NotFound { .. }
-    )
 }
 
 // ---- sector tests -------------------------------------------------------------------------
@@ -562,12 +543,11 @@ fn step_off_into(
 /// # Errors
 ///
 /// [`SolidError::NotFound`] for a dangling id; [`SolidError::InvalidInput`] where
-/// upstream dereferences null (no edge, no primary edge use, no radial partner);
-/// [`SolidError::Unported`] and the null dereferences of
-/// [`evaluate_binormal_step_off`]. By default its other errors make the result `true`,
-/// as upstream's `SER` (`WR-84`); with
-/// [`crate::kernel::UpstreamFixes::edgeuse_convexity_propagates_step_off_failure`]
-/// enabled, every [`evaluate_binormal_step_off`] error on either edge use propagates.
+/// upstream dereferences null (no edge, no primary edge use, no radial partner); every
+/// [`evaluate_binormal_step_off`] error on either edge use, where upstream's `SER`
+/// returns `TRUE` (`WR-84`). An edge use outside a loop is refused with status 1007
+/// ("only an edge use in a loop has a binormal"): it bounds no face, so it has no
+/// sector. `num_samples == 0` evaluates nothing and returns `true` for any edge use.
 pub fn is_convex_radial_sector(
     k: &Kernel,
     b: &mut Brep,
@@ -593,35 +573,19 @@ pub fn is_convex_radial_sector(
         det::cos(PI * (90.0 - tol_deg) / 180.0)
     };
 
-    let propagate_step_off_err = k.fixes.edgeuse_convexity_propagates_step_off_failure;
     let options = StepOffOptions::default();
     // for every requested sample point
     for i in 0..num_samples {
         // sample evenly skipping endPoints
         let t = (i as f64 + 1.0) / (num_samples as f64 + 1.0);
 
-        // SER in an SmBoolean function: a failing status is returned as TRUE unless
-        // `edgeuse_convexity_propagates_step_off_failure` is enabled (WR-84).
-        let r = match evaluate_binormal_step_off(k, b, eu, ivl.evaluate(t), step_off_dist, &options)
-        {
-            Ok(r) => r,
-            Err(e) if !propagate_step_off_err && ser_as_true(&e) => return Ok(true),
-            Err(e) => return Err(e),
-        };
+        // SER in an SmBoolean function returns a failing status as TRUE upstream; the
+        // port propagates it (WR-84)
+        let r = evaluate_binormal_step_off(k, b, eu, ivl.evaluate(t), step_off_dist, &options)?;
         let radial_eu =
             radial_eu.ok_or_else(|| null("IsConvexRadialSector: edge use without radial"))?;
-        let r2 = match evaluate_binormal_step_off(
-            k,
-            b,
-            radial_eu,
-            ivl.evaluate(t),
-            step_off_dist,
-            &options,
-        ) {
-            Ok(r) => r,
-            Err(e) if !propagate_step_off_err && ser_as_true(&e) => return Ok(true),
-            Err(e) => return Err(e),
-        };
+        let r2 =
+            evaluate_binormal_step_off(k, b, radial_eu, ivl.evaluate(t), step_off_dist, &options)?;
         let (mut bin, mut norm, mut bin2, mut norm2) =
             (r.binormal, r.face_normal, r2.binormal, r2.face_normal);
         if tol_deg != 0.0 {

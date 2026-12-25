@@ -136,6 +136,36 @@ impl Cylinder {
         (pts.iter().all(|p| on(*p)) && (self.height(b) - h).abs() <= tol)
             .then(|| (self.centre_at(a), mid - (a + b) * 0.5))
     }
+
+    /// The section of the cylinder by the plane through `a` and `b` with normal `n`, from `a`
+    /// to `b` (both on the cylinder and the plane), exactly: an elliptic arc as a rational
+    /// quadratic (t from 0 to 1). `None` for a ruling, a circle's half or more, or a plane along
+    /// the axis.
+    #[must_use]
+    pub fn plane_section(
+        &self,
+        n: Vec3,
+        a: Vec3,
+        b: Vec3,
+        tol: f64,
+    ) -> Option<super::cone_gap::ConicArc> {
+        if self.runs_along_axis(a, b, tol) {
+            return None;
+        }
+        let off = |p: Vec3| {
+            let w = p - self.origin;
+            w - self.axis * w.dot(self.axis)
+        };
+        super::cone_gap::conic_arc(
+            |p| off(p).dot(off(p)) - self.radius * self.radius,
+            |p| off(p) * 2.0,
+            |p, t| self.on_wall(p, t),
+            n,
+            a,
+            b,
+            tol,
+        )
+    }
 }
 
 /// The line where planes `n1·x = d1` and `n2·x = d2` (unit normals) meet: a point and its unit

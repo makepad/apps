@@ -1,17 +1,22 @@
 
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::cell::Cell;
 
-    static CALLS: AtomicU64 = AtomicU64::new(0);
-    static ENTITIES: AtomicU64 = AtomicU64::new(0);
-
-    pub(crate) fn note(entities: usize) {
-        CALLS.fetch_add(1, Relaxed);
-        ENTITIES.fetch_add(entities as u64, Relaxed);
+    thread_local! {
+        static CALLS: Cell<u64> = const { Cell::new(0) };
+        static ENTITIES: Cell<u64> = const { Cell::new(0) };
     }
 
-    /// The calls and the entities they visited since the last [`take`].
+    pub(crate) fn note(entities: usize) {
+        CALLS.with(|c| c.set(c.get() + 1));
+        ENTITIES.with(|c| c.set(c.get() + entities as u64));
+    }
+
+    /// The calls and the entities this thread visited since the last [`take`].
     pub(crate) fn take() -> (u64, u64) {
-        (CALLS.swap(0, Relaxed), ENTITIES.swap(0, Relaxed))
+        (
+            CALLS.with(|c| c.replace(0)),
+            ENTITIES.with(|c| c.replace(0)),
+        )
     }
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

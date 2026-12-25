@@ -105,6 +105,9 @@
 //! - **Not ported here.** `GetMemoryUsed` (the base class sum) and `Dump` (debug
 //!   output).
 
+use std::sync::Arc;
+
+use crate::curve::curve::p5::{CurveMemo, CurveMemoKey, TrimTessellationKey};
 use crate::curve::curve::Curve;
 use crate::curve::curve_cache::{CurveCache, CurveCacheOptions};
 use crate::error::surface::SurfaceFailure;
@@ -289,6 +292,18 @@ pub trait CacheFace<O> {
     /// The implementor's.
     fn edgeuse_uv_trim_curve(&self, edgeuse: O) -> Result<Option<BSplineCurve>>;
 
+    /// Not upstream (T-5008): the memo of the UV trim curve
+    /// [`Self::edgeuse_uv_trim_curve`] copies, shared with the curve the topology keeps,
+    /// so a tree build of a later state of the face finds the tessellation an earlier
+    /// build made of the same curve. `None` (the default) when there is none to share.
+    ///
+    /// # Errors
+    ///
+    /// The implementor's.
+    fn edgeuse_uv_trim_memo(&self, _edgeuse: O) -> Result<Option<TrimCurveMemo>> {
+        Ok(None)
+    }
+
     /// `pVertexuse->ComputeUVPoint(sUV)` (`bOKToMakeUVTrimCurve` default `TRUE`).
     ///
     /// # Errors
@@ -396,6 +411,75 @@ impl PolyEdgeGeometry {
     }
 }
 
+/// The memo of an edge use's UV trim curve ([`CacheFace::edgeuse_uv_trim_memo`]): the
+/// curve cache memo of the curve the topology keeps, which a clone of the curve shares
+/// and an edit of it replaces, so it never holds the tessellation of another curve.
+#[derive(Debug)]
+pub struct TrimCurveMemo(CurveMemo);
+
+impl TrimCurveMemo {
+    /// The memo `curve` shares with its clones.
+    #[must_use]
+    pub fn of(curve: &Curve) -> Self {
+        Self(curve.memo().share())
+    }
+}
+
+/// The curve cache of `geometry`'s trim curve that `ImplantEdgeuse` builds and
+/// tessellates with `off_axis_tolerance`. Not upstream (T-5008): taken from `memo` when
+/// an earlier build made it with the same key (the kernel's memo key with the owner zone
+/// tolerance, and the off-axis tolerance), and left there when built; a fresh build of
+/// the same key is the same cache. No memo while a finite proof meters the work or when
+/// the kernel's curve cache memo is off.
+///
+/// # Errors
+///
+/// Those of [`CurveCache::tessellate`].
+fn trim_curve_cache(
+    k: &Kernel,
+    geometry: &EdgeuseGeometry,
+    off_axis_tolerance: f64,
+    memo: Option<&TrimCurveMemo>,
+) -> Result<Arc<CurveCache<()>>> {
+    let key = memo
+        .filter(|_| k.context.proof_work().is_none())
+        .and_then(|memo| {
+            CurveMemoKey::of_kernel(k).map(|kernel| {
+                (
+                    memo,
+                    TrimTessellationKey {
+                        kernel: kernel.with_owner_zone_tol(geometry.owner_zone_tol_3d),
+                        off_axis_tolerance_bits: off_axis_tolerance.to_bits(),
+                    },
+                )
+            })
+        });
+    if let Some(hit) = key.and_then(|(memo, key)| memo.0.trim_tessellation(&key)) {
+        return Ok(hit);
+    }
+    let eu_curve = &geometry.curve;
+    let mut cc: CurveCache<()> = CurveCache::new(
+        Curve::from(eu_curve.clone_exact()),
+        eu_curve.natural_interval(),
+        CurveCacheOptions {
+            make_full_tree: true,
+            chord_height_tolerance: 0.0,
+            angle_tol_deg: 20.0,
+            off_axis_tolerance,
+            min_segments: 0,
+            compute_aux_tree_data: true,
+            ..CurveCacheOptions::default()
+        },
+    );
+    cc.set_owner_zone_tol_3d(geometry.owner_zone_tol_3d);
+    cc.tessellate(k)?;
+    let cache = Arc::new(cc);
+    if let Some((memo, key)) = key {
+        memo.0.store_trim_tessellation(&key, &cache);
+    }
+    Ok(cache)
+}
+
 /// Exact UV input and its resolved owner context, retained together across
 /// subdivision and handle mapping.
 #[derive(Debug, Clone)]
@@ -451,6 +535,15 @@ impl<O: Copy + PartialEq> TrimSrfCache<O> {
             edgeuse_curves: Vec::new(),
             poly_edge_geometry: Vec::new(),
         }
+    }
+
+    /// Whether nothing was built into this cache yet: no tree and no implanted edge-use or
+    /// polygon-edge geometry.
+    #[must_use]
+    pub fn is_unbuilt(&self) -> bool {
+        self.base.tree().is_none()
+            && self.edgeuse_curves.is_empty()
+            && self.poly_edge_geometry.is_empty()
     }
 
     /// The `SmSurfaceCache` base.
@@ -895,7 +988,8 @@ impl<O: Copy + PartialEq> TrimSrfCache<O> {
         for &lu in &loopuses {
             for eu in face.loopuse_edgeuses(lu)? {
                 let curve = face.edgeuse_uv_trim_curve(eu)?;
-                self.implant_edgeuse(
+                let memo = face.edgeuse_uv_trim_memo(eu)?;
+                self.implant_edgeuse_with_memo(
                     k,
                     EdgeuseInput {
                         edgeuse: eu,
@@ -908,6 +1002,7 @@ impl<O: Copy + PartialEq> TrimSrfCache<O> {
                     do_subdivision,
                     &mut face_domain,
                     None,
+                    memo.as_ref(),
                 )?;
             }
         }
@@ -1035,6 +1130,20 @@ impl<O: Copy + PartialEq> TrimSrfCache<O> {
         face_extent: &mut Extent2d,
         opt_tree_node: Option<NodeId>,
     ) -> Result<()> {
+        self.implant_edgeuse_with_memo(k, input, do_subdivision, face_extent, opt_tree_node, None)
+    }
+
+    /// [`Self::implant_edgeuse`] taking the trim curve's tessellation from `memo` when
+    /// it holds one of the same key, and leaving the one it makes there.
+    fn implant_edgeuse_with_memo(
+        &mut self,
+        k: &Kernel,
+        input: EdgeuseInput<O>,
+        do_subdivision: bool,
+        face_extent: &mut Extent2d,
+        opt_tree_node: Option<NodeId>,
+        memo: Option<&TrimCurveMemo>,
+    ) -> Result<()> {
         let geometry = EdgeuseGeometry {
             curve: input
                 .uv_trim_curve
@@ -1057,7 +1166,7 @@ impl<O: Copy + PartialEq> TrimSrfCache<O> {
             self.edgeuse_curves.push((input.edgeuse, geometry));
             index
         };
-        self.implant_retained_edgeuse(k, index, do_subdivision, face_extent, opt_tree_node)
+        self.implant_retained_edgeuse(k, index, do_subdivision, face_extent, opt_tree_node, memo)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1068,6 +1177,7 @@ impl<O: Copy + PartialEq> TrimSrfCache<O> {
         do_subdivision: bool,
         face_extent: &mut Extent2d,
         opt_tree_node: Option<NodeId>,
+        memo: Option<&TrimCurveMemo>,
     ) -> Result<()> {
         let (edgeuse, geometry) = self
             .edgeuse_curves
@@ -1204,24 +1314,8 @@ impl<O: Copy + PartialEq> TrimSrfCache<O> {
         }
 
         // Create the curve cache for nonLinear EUCurves
-        let ivl = eu_curve.natural_interval();
         let curve_cache = if line.is_none() {
-            let mut cc: CurveCache<O> = CurveCache::new(
-                Curve::from(eu_curve.clone_exact()),
-                ivl,
-                CurveCacheOptions {
-                    make_full_tree: true,
-                    chord_height_tolerance: 0.0,
-                    angle_tol_deg: 20.0,
-                    off_axis_tolerance,
-                    min_segments: 0,
-                    compute_aux_tree_data: true,
-                    ..CurveCacheOptions::default()
-                },
-            );
-            cc.set_owner_zone_tol_3d(geometry.owner_zone_tol_3d);
-            cc.tessellate(k)?;
-            Some(cc)
+            Some(trim_curve_cache(k, geometry, off_axis_tolerance, memo)?)
         } else {
             None
         };
@@ -1363,6 +1457,7 @@ impl<O: Copy + PartialEq> TrimSrfCache<O> {
                                 false,
                                 &mut temp_ext,
                                 Some(child),
+                                None,
                             )
                         } else {
                             // an edge use handle inserted directly into the base
@@ -1599,12 +1694,13 @@ impl<O: Copy + PartialEq> TrimSrfCache<O> {
 // ---- shared construction and geometry operations ------------------------------------
 
 /// `SmSurfaceCache::BuildTree(&sBezierBlock)` (base class tree construction for a derived
-/// cache, which finishes it).
+/// cache, which finishes it), or the tree it would build, kept on the surface
+/// ([`SurfaceCache::build_tree_for_derived_cache`]).
 fn surface_cache_build_tree<O: Copy + PartialEq>(
     cache: &mut SurfaceCache<O>,
     k: &Kernel,
 ) -> Result<()> {
-    cache.build_tree(k, true)
+    cache.build_tree_for_derived_cache(k)
 }
 
 /// `SmSurfaceCache::FindUVNodes`.

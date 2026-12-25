@@ -2,6 +2,32 @@
     use super::*;
 
     #[test]
+    fn a_line_meets_the_planes_it_crosses_and_not_one_it_runs_along() {
+        let (x, y, z) = (
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        );
+        // The line along x through (0, 1, 2): it crosses x = 5 at distance 5, runs along
+        // y = 1 and z = 0.
+        let met = line_planes_meet(
+            Vec3::new(0.0, 1.0, 2.0),
+            Vec3::new(1.0, 1.0, 2.0),
+            &[(x, 5.0), (y, 1.0), (z, 0.0)],
+            1e-9,
+        );
+        assert_eq!(met, vec![(5.0, Vec3::new(5.0, 1.0, 2.0))]);
+        // A segment of no length meets nothing.
+        assert!(line_planes_meet(
+            Vec3::new(0.0, 1.0, 2.0),
+            Vec3::new(0.0, 1.0, 2.0),
+            &[(x, 5.0)],
+            1e-9
+        )
+        .is_empty());
+    }
+
+    #[test]
     fn three_planes_meet_at_a_box_corner_and_not_along_a_ridge() {
         let (x, y, z) = (
             Vec3::new(1.0, 0.0, 0.0),

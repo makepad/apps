@@ -1,0 +1,282 @@
+//! The four sides of the ring that fills a closed loop with fewer than three corners (a circle in
+//! any number of edges, three arcs meeting smoothly): four stretches of the loop of about one
+//! length, every corner ending one, each stretch a list of pieces of the loop's edges.
+//!
+//! An application's fill (SolidCraft's `fill_iso`) builds one patch on each side about an inner
+//! patch, two meeting at every point of the loop; it hands the loop's edges here as plain
+//! rational B-splines (degree, knots and homogeneous control points `(w·x, w·y, w·z, w)`) and
+//! gets back where the sides start and end. The lengths are measured along the edges, sampled
+//! ([`RING_LENGTH_SAMPLES`] chords an edge): they only place the breaks, and each side is exactly
+//! its pieces of the edges whatever their lengths.
+//!
+//! Input is hostile: every lookup is checked, and a loop with no length, or whose breaks do not
+//! make four distinct sides, gives `None`.
+
+use cad_geom::bezier::HPoint;
+use cad_geom::vec_geom::Vec3Geom;
+use cad_values::Vec3;
+
+use crate::spline_space::Space;
+
+/// Samples per edge for the lengths the ring's sides are evened out by.
+pub const RING_LENGTH_SAMPLES: usize = 64;
+/// A break of the ring's sides within this share of a side's length of a vertex of the loop is
+/// that vertex: no sliver of an edge, and a loop of four even edges keeps them as its sides.
+pub const RING_SNAP_SHARE: f64 = 0.1;
+
+/// An edge of the loop, the loop's way round: a B-spline of `degree` on `knots` with homogeneous
+/// control points `(w·x, w·y, w·z, w)`.
+#[derive(Clone, Copy, Debug)]
+pub struct RingEdge<'a> {
+    /// The degree.
+    pub degree: usize,
+    /// The knot vector.
+    pub knots: &'a [f64],
+    /// The homogeneous control points.
+    pub points: &'a [[f64; 4]],
+}
+
+impl RingEdge<'_> {
+    /// The edge's parameter interval.
+    #[must_use]
+    pub fn domain(&self) -> [f64; 2] {
+        [
+            self.knots.get(self.degree).copied().unwrap_or(0.0),
+            self.knots.get(self.points.len()).copied().unwrap_or(0.0),
+        ]
+    }
+}
+
+/// A stretch of a loop edge on one side of the ring: edge `edge` over its parameters `range`
+/// (the loop's way), on the fraction `at` of the side.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RingPiece {
+    /// The edge's index in the loop.
+    pub edge: usize,
+    /// The edge's parameters at the piece's ends.
+    pub range: [f64; 2],
+    /// The fractions of the side at the piece's ends.
+    pub at: [f64; 2],
+}
+
+/// The four sides of the ring on a loop with fewer than three corners (`corner[k]`: the loop
+/// turns where edge `k` starts). On sides of very different lengths (a quarter of the loop
+/// against a third), a fill converged slowly, refined until its equations were too
+/// ill-conditioned to solve. A break is the loop's start (its first corner, if any), or a share
+/// of its length from there: a quarter each with one corner or none; with two, the two other
+/// breaks share out the stretches between them as evenly as the stretches allow. A break near a
+/// vertex ([`RING_SNAP_SHARE`] of a side) is that vertex; one inside an edge is exactly on one
+/// of the edge's own knots there, as a conic's quarter points are. Each side's pieces share its
+/// fraction by their lengths. `None` when the loop has no length or the breaks do not give four
+/// distinct sides.
+#[must_use]
+pub fn ring_sides(edges: &[RingEdge<'_>], corner: &[bool]) -> Option<Vec<Vec<RingPiece>>> {
+    let n = edges.len();
+    let tables = length_tables(edges)?;
+    let total = tables.last().and_then(|t| t.last()).map(|x| x.1)?;
+    if !(total.is_finite() && total > 0.0) {
+        return None;
+    }
+    // Where each edge starts along the loop.
+    let start = |k: usize| tables.get(k).and_then(|t| t.first()).map_or(0.0, |x| x.1);
+    let domain = |k: usize| edges.get(k).map(RingEdge::domain);
+    let corners: Vec<f64> = (0..n)
+        .filter(|k| corner.get(*k).copied().unwrap_or(false))
+        .map(start)
+        .collect();
+    // The breaks, as lengths along the loop from the first.
+    let first = corners.first().copied().unwrap_or(0.0);
+    let mut breaks: Vec<(f64, bool)> = match corners.as_slice() {
+        [_, second] => {
+            let a = second - first;
+            let b = total - a;
+            // The two other breaks: both in one stretch or one in each, whichever is most even.
+            let spread = |sides: &[f64]| {
+                sides.iter().copied().fold(0.0, f64::max)
+                    / sides.iter().copied().fold(f64::INFINITY, f64::min)
+            };
+            let options = [(2usize, 0usize), (1, 1), (0, 2)];
+            let sides = |(x, y): (usize, usize)| -> Vec<f64> {
+                let mut s = vec![a / (x + 1) as f64; x + 1];
+                s.extend(vec![b / (y + 1) as f64; y + 1]);
+                s
+            };
+            let (x, y) = options
+                .into_iter()
+                .min_by(|p, q| spread(&sides(*p)).total_cmp(&spread(&sides(*q))))?;
+            let mut out = vec![(0.0, true)];
+            out.extend((1..=x).map(|i| (a * i as f64 / (x + 1) as f64, false)));
+            out.push((a, true));
+            out.extend((1..=y).map(|i| (a + b * i as f64 / (y + 1) as f64, false)));
+            out
+        }
+        _ => (0..4)
+            .map(|i| (total * f64::from(i) / 4.0, i == 0 && !corners.is_empty()))
+            .collect(),
+    };
+    // Each break as an edge and its parameter, along the loop from its start.
+    let side = total / 4.0;
+    let mut at: Vec<(usize, f64)> = Vec::with_capacity(4);
+    for (s, is_corner) in &mut breaks {
+        let along = (first + *s) % total;
+        // The vertex nearest, and how far.
+        let (vertex, gap) = (0..n)
+            .map(|k| {
+                let d = (start(k) - along).abs();
+                (k, d.min(total - d))
+            })
+            .min_by(|x, y| x.1.total_cmp(&y.1))?;
+        if *is_corner || gap <= RING_SNAP_SHARE * side {
+            at.push((vertex, domain(vertex)?[0]));
+            continue;
+        }
+        let k = (0..n).rev().find(|k| start(*k) <= along)?;
+        let table = tables.get(k)?;
+        let i = table
+            .windows(2)
+            .position(|w| matches!(w, [_, (_, s1)] if *s1 >= along))
+            .unwrap_or_else(|| table.len().saturating_sub(2));
+        let ((t0, s0), (t1, s1)) = (*table.get(i)?, *table.get(i + 1)?);
+        let t = if s1 > s0 {
+            t0 + (t1 - t0) * (along - s0) / (s1 - s0)
+        } else {
+            t0
+        };
+        let [a, b] = domain(k)?;
+        // The edge's own knot nearest along it, if within the share: a side then gets no
+        // sliver of a span.
+        let own = edges.get(k).map_or(&[][..], |e| e.knots);
+        let near = own
+            .iter()
+            .copied()
+            .filter(|x| *x > a && *x < b)
+            .map(|x| (x, (length_at(&tables, k, x) - along).abs()))
+            .min_by(|p, q| p.1.total_cmp(&q.1))
+            .filter(|(_, d)| *d <= RING_SNAP_SHARE * side);
+        let t = near.map_or(t, |(x, _)| x);
+        if t <= a {
+            at.push((k, a));
+        } else if t >= b {
+            at.push(((k + 1) % n, domain((k + 1) % n)?[0]));
+        } else {
+            at.push((k, t));
+        }
+    }
+    // Four distinct breaks in order round the loop.
+    let mut sorted = at.clone();
+    sorted.dedup();
+    if sorted.len() != 4
+        || at.windows(2).any(|w| matches!(w, [x, y] if x == y))
+        || at.first() == at.last()
+    {
+        return None;
+    }
+    let mut sides = Vec::with_capacity(4);
+    for i in 0..4 {
+        let ((k0, t0), (k1, t1)) = (*at.get(i)?, *at.get((i + 1) % 4)?);
+        // The pieces from (k0, t0) round to (k1, t1), with their lengths.
+        let mut pieces: Vec<(RingPiece, f64)> = Vec::new();
+        let (mut k, mut t) = (k0, t0);
+        for _ in 0..=n {
+            let [_, b] = domain(k)?;
+            let end = if k == k1 && t1 > t && !(pieces.is_empty() && k0 == k1 && t1 <= t0) {
+                t1
+            } else {
+                b
+            };
+            if end > t {
+                let l =
+                    (length_at(&tables, k, end) - length_at(&tables, k, t)).max(f64::MIN_POSITIVE);
+                pieces.push((
+                    RingPiece {
+                        edge: k,
+                        range: [t, end],
+                        at: [0.0, 1.0],
+                    },
+                    l,
+                ));
+            }
+            if k == k1 && end == t1 && !pieces.is_empty() {
+                break;
+            }
+            k = (k + 1) % n;
+            t = domain(k)?[0];
+            if k == k1 && t == t1 {
+                break;
+            }
+        }
+        let sum: f64 = pieces.iter().map(|(_, l)| l).sum();
+        let count = pieces.len();
+        let mut from = 0.0;
+        let side: Vec<RingPiece> = pieces
+            .into_iter()
+            .enumerate()
+            .map(|(j, (p, l))| {
+                let to = if j + 1 == count { 1.0 } else { from + l / sum };
+                let piece = RingPiece {
+                    at: [from, to],
+                    ..p
+                };
+                from = to;
+                piece
+            })
+            .collect();
+        if side.is_empty() {
+            return None;
+        }
+        sides.push(side);
+    }
+    Some(sides)
+}
+
+/// Per edge, its parameters at [`RING_LENGTH_SAMPLES`] + 1 even samples and the length along the
+/// loop (by chords) to each. `None` where an edge does not evaluate.
+fn length_tables(edges: &[RingEdge<'_>]) -> Option<Vec<Vec<(f64, f64)>>> {
+    let mut tables: Vec<Vec<(f64, f64)>> = Vec::with_capacity(edges.len());
+    let mut from = 0.0;
+    for e in edges {
+        let space = Space::new(e.degree, e.knots.to_vec()).ok()?;
+        let [a, b] = e.domain();
+        let mut table = Vec::with_capacity(RING_LENGTH_SAMPLES + 1);
+        let mut last: Option<Vec3> = None;
+        for i in 0..=RING_LENGTH_SAMPLES {
+            let t = if i == RING_LENGTH_SAMPLES {
+                b
+            } else {
+                a + (b - a) * i as f64 / RING_LENGTH_SAMPLES as f64
+            };
+            let [x, y, z, w] = space.eval(e.points, t, 0).ok()?;
+            let p = HPoint { x, y, z, w }.project()?;
+            if let Some(q) = last {
+                from += q.dist(p);
+            }
+            last = Some(p);
+            table.push((t, from));
+        }
+        tables.push(table);
+    }
+    Some(tables)
+}
+
+/// The length along the loop to parameter `t` of edge `k`, from its sampled `tables`.
+fn length_at(tables: &[Vec<(f64, f64)>], k: usize, t: f64) -> f64 {
+    let Some(table) = tables.get(k) else {
+        return 0.0;
+    };
+    let i = table
+        .windows(2)
+        .position(|w| matches!(w, [_, (t1, _)] if *t1 >= t))
+        .unwrap_or_else(|| table.len().saturating_sub(2));
+    match (table.get(i), table.get(i + 1)) {
+        (Some(&(t0, s0)), Some(&(t1, s1))) if t1 > t0 => {
+            s0 + (s1 - s0) * ((t - t0) / (t1 - t0)).clamp(0.0, 1.0)
+        }
+        (Some(&(_, s0)), _) => s0,
+        _ => 0.0,
+    }
+}
+
+#[cfg(test)]
+#[path = "ring_tests.rs"]
+mod tests;
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

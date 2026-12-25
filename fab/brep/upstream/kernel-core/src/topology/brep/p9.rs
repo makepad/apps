@@ -15,7 +15,10 @@
 //! identities are caller-owned. Kernel-context entrypoints bind those stores to
 //! the actual kernel context at notification sites; legacy environments retain
 //! their external context, including null. Editing state is part 1's `Brep::editing_enabled`.
-//! Ordinary split failures retain the nearby vertex alongside their status. All six
+//! Ordinary split failures retain the nearby vertex alongside their status. Not upstream:
+//! the split's near-end test is its own function, which the split calls and [`split_lands`]
+//! answers as a query (no edit, no notification), so a caller asking where a cut falls and
+//! the split always agree. All six
 //! owned bodies are present; individual dependency calls defer to their owners.
 //! `FindInfiniteRegion` retries a failed `SmShell::RayFire` as upstream, but propagates
 //! errors that have no upstream status (unported, stale id, pending preparation, any
@@ -195,6 +198,11 @@ pub fn find_infinite_region(
             Some(bounds) => bounds,
             None => qbrep::calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?,
         };
+        if shell_to_test.is_none() && supplied_box.is_none() && has_offset_screw_wall(b) {
+            if let Some(region) = exterior_from_planar_face(k, b, query, &bounds, &regions)? {
+                return Ok(Some(region));
+            }
+        }
         let ray_start = bounds.max() + (bounds.max() - bounds.min()) * 0.5;
         let mut direction = Vec3::new(1.0, 1.0, 1.0);
         let parameters = [0.12345, 0.34567, 0.56789, 0.78912, 0.86571];
@@ -407,6 +415,103 @@ pub fn find_infinite_region(
     ))
 }
 
+/// Use the extra witness only for bodies with an exact offset screw wall.
+fn has_offset_screw_wall(b: &Brep) -> bool {
+    b.face_list().iter().any(|&face| {
+        b.face(face)
+            .ok()
+            .and_then(|face| face.surface.as_ref())
+            .and_then(Surface::procedural_sweep)
+            .is_some_and(|definition| definition.sweep.normal_offset_source().is_some())
+    })
+}
+
+/// With two closed face shells of one solid, try a short ray from outside the body box
+/// towards the interior of a nearby plane. The first face hit still determines the exterior.
+/// A missed or ambiguous ray leaves the original search in charge.
+fn exterior_from_planar_face(
+    k: &Kernel,
+    b: &mut Brep,
+    query: &BrepQuery<'_>,
+    bounds: &crate::geom::extent3d::Extent3d,
+    regions: &[RegionId],
+) -> Result<Option<RegionId>> {
+    use crate::query::face::p1::probe;
+    use crate::surface::surface::SurfaceKind;
+    use crate::topology::face::p2::{calculate_an_internal_point_snapshot, surface};
+
+    let [a, c] = regions else { return Ok(None) };
+    let [a] = b.region(*a)?.shells.as_slice() else {
+        return Ok(None);
+    };
+    let [c] = b.region(*c)?.shells.as_slice() else {
+        return Ok(None);
+    };
+    for &shell in [a, c] {
+        if !b.shell(shell)?.is_faceuse_shell() || !b.shell(shell)?.is_closed(b, shell)? {
+            return Ok(None);
+        }
+    }
+
+    let axes = [Vec3::X, Vec3::Y, Vec3::Z];
+    let mut best = None;
+    // Look only near the outside of the box so the witness ray is short.
+    // These limits affect the choice of ray, never the region classification.
+    let max_travel = bounds.max_length() * 0.1;
+    let mut closest = max_travel;
+    for &face in b.face_list() {
+        k.check_cancelled(OP)?;
+        let Some(s) = surface(b, face)? else { continue };
+        let SurfaceKind::Plane(plane) = s.kind() else {
+            continue;
+        };
+        let frame = plane.position();
+        let normal = frame.z_axis();
+        let origin = frame.origin();
+        for axis in axes {
+            if normal.dot(axis).abs() < 0.999_999_999_999 {
+                continue;
+            }
+            for outward in [axis, -axis] {
+                let bound = bounds.max().dot(outward).max(bounds.min().dot(outward));
+                let gap = (bound - origin.dot(outward)).abs();
+                if gap < closest {
+                    closest = gap;
+                    best = Some((face, bound, outward));
+                }
+            }
+        }
+    }
+    let Some((face, bound, outward)) = best else {
+        return Ok(None);
+    };
+    let Some(point) = probe(calculate_an_internal_point_snapshot(k, b, face))? else {
+        return Ok(None);
+    };
+    let tolerance = b.tolerance();
+    let margin = (32.0 * tolerance).max(1.0e-5 * (1.0 + bounds.max_dimension()));
+    let travel = bound - point.dot(outward) + margin;
+    if !(0.0..=max_travel + margin).contains(&travel) {
+        return Ok(None);
+    }
+    let start = point + travel * outward;
+    if start.dot(outward) <= bound + tolerance {
+        return Ok(None);
+    }
+    let hit = crate::error::native_failure(query.ray_fire_live(
+        k,
+        b,
+        start,
+        -outward,
+        tolerance,
+        Some(travel + margin),
+    ))?;
+    Ok(hit
+        .filter(|hit| hit.intersection.face_object().is_some())
+        .and_then(|hit| hit.region)
+        .filter(|region| regions.contains(region)))
+}
+
 fn brep_regions(b: &Brep) -> Result<Vec<RegionId>> {
     crate::topology::brep::p1::regions(b, None)
 }
@@ -429,7 +534,7 @@ fn brep_ray_fire<O>(
     tolerance: f64,
     state: &mut crate::topology::shell::ShellRayState<O>,
 ) -> Result<bool> {
-    let fired = query.ray_fire_live(k, b, start, direction, tolerance);
+    let fired = query.ray_fire_live(k, b, start, direction, tolerance, None);
     match crate::error::native_failure(fired)? {
         Some(hit) => {
             state.region = hit.region;
@@ -728,6 +833,11 @@ pub fn make_vertex_loop(
     env: &mut edge::NotifyEnv<'_>,
 ) -> Result<(LoopId, VertexId)> {
     b.face(face)?;
+    let listened = env
+        .context
+        .as_deref()
+        .is_some_and(crate::geom::context::Context::has_notify_observers);
+    let face_loops_synced = !listened && b.is_face_cache_synced(face);
     face_notify(b, face, env, NotifyOperation::PreEdit)?;
     // the caller's face as supplied: checked before any record is made, so a face without
     // face uses leaves the B-rep as it was
@@ -797,8 +907,21 @@ pub fn make_vertex_loop(
         None,
         None,
     )?;
-    face_notify(b, face, env, NotifyOperation::PostEdit)?;
-    sync_face_cache(b, face)?;
+    if listened {
+        face_notify(b, face, env, NotifyOperation::PostEdit)?;
+    } else {
+        // Not upstream (mirrors #12063): adding an isolated vertex loop does not touch
+        // any other loop's vertices, curves or surface, so with no notify callback only
+        // the new loop's vertex use needs the post-edit notice.
+        face_notify_loops(b, face, env, NotifyOperation::PostEdit, &[loop_])?;
+    }
+    if face_loops_synced {
+        // The new vertex loop already carries `face` and empty `edges`; no prior loop changed.
+        b.face_mut(face)?.loops.push(loop_);
+    } else {
+        sync_face_cache(b, face)?;
+    }
+    b.mark_faces_cache_synced(face, None);
     Ok((loop_, vertex))
 }
 
@@ -897,6 +1020,29 @@ fn face_notify(
         None,
     ];
     ignore_status(face_notify_call(b, face, env, operation, data))
+}
+
+fn face_notify_loops(
+    b: &mut Brep,
+    face: FaceId,
+    env: &mut edge::NotifyEnv<'_>,
+    operation: NotifyOperation,
+    loops: &[LoopId],
+) -> Result<()> {
+    let data = [
+        Some((env.key_of)(EntityRef::Face(face))),
+        Some(brep_ref(b)),
+        None,
+    ];
+    ignore_status(crate::topology::face::p3::notify_loops(
+        b,
+        face,
+        env,
+        None,
+        operation,
+        data,
+        Some(loops),
+    ))
 }
 
 fn face_notify_call(
@@ -1133,6 +1279,146 @@ pub fn make_vertex_split_edge_with_kernel_curve_identity(
     )
 }
 
+/// Where [`make_vertex_split_edge`] puts a split of an edge at a parameter, by its own
+/// near-end test ([`split_lands`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitLands {
+    /// Strictly inside the edge: the split makes a new vertex there.
+    Inside,
+    /// Onto the edge's start vertex: the split is refused and returns that vertex.
+    AtStart(VertexId),
+    /// Onto the edge's end vertex (the start wins where both ends are near).
+    AtEnd(VertexId),
+}
+
+/// The split's near-end test at a parameter inside the edge's interval: whether it falls on
+/// the start, on the end, and the end vertices it reached by arc length and not by parameter
+/// (start, end), which the split marks inexact.
+#[derive(Debug, Clone, Copy)]
+struct NearEnds {
+    start: bool,
+    end: bool,
+    by_length: [Option<VertexId>; 2],
+}
+
+/// The near-end test of [`make_vertex_split_edge`] of `edge_id` at `parameter`, a parameter of
+/// `interval` (the edge's, widened by `scaled_zero`), with no edit: the scaled parameter gap,
+/// then the 2-sample and 10-sample arc lengths to each end against that end vertex's tolerance.
+/// It reads `b` and evaluates the edge's curve, which reads no Boolean state of the kernel's
+/// context, so the split (under that state) and [`split_lands`] (outside it) agree.
+fn near_ends(
+    k: &Kernel,
+    b: &Brep,
+    edge_id: EdgeId,
+    parameter: f64,
+    interval: Extent1d,
+    scaled_zero: f64,
+) -> Result<NearEnds> {
+    // A split strictly inside the interval (beyond the curve's trim knot-snap floor)
+    // may lie within `EFF_ZERO_PARAM` (1e-8) of an end while sitting many tolerances
+    // away in 3D on a large edge parameterised on `[0, 1]` (e.g. a 2e-5 split on an
+    // R = 38_000 torus seam is at `t = 8.4e-11`). Check 3D arc length against the end
+    // vertex's tolerance before collapsing onto the end vertex; keep the parameter-zero
+    // snap when the end vertex carries no positive tolerance. Curves whose trim
+    // delegates to a 2D curve (such as `CrvOnSurf`) still use the 2D `100 * scaled_zero`
+    // snap band, so gate them at that band so both split pieces meet at the new vertex.
+    let has_3d_trim_floor = matches!(
+        b.edge(edge_id)?.curve.as_ref().map(Curve::kind),
+        Some(
+            crate::curve::curve::CurveKind::BSpline(_)
+                | crate::curve::curve::CurveKind::Ellipse(_)
+                | crate::curve::curve::CurveKind::Hyperbola(_)
+                | crate::curve::curve::CurveKind::Parabola(_)
+                | crate::curve::curve::CurveKind::Line(_)
+        )
+    );
+    let min_param_gap = if has_3d_trim_floor {
+        crate::geom::tol::scaled_zero2(&interval.min(), &interval.max())
+            .max(crate::math::EFF_ZERO * (1.0 + parameter.abs()))
+    } else {
+        100.0 * crate::math::EFF_ZERO * (1.0 + parameter.abs())
+    };
+    let mut near_start = parameter < interval.min() + min_param_gap;
+    let mut near_end = parameter > interval.max() - min_param_gap;
+    let mut by_length = [None, None];
+    if !near_start && !near_end {
+        let start_ivl = Extent1d::from_min_max(interval.min(), parameter);
+        let end_ivl = Extent1d::from_min_max(parameter, interval.max());
+        let curve = required(b.edge(edge_id)?.curve.as_ref(), "split edge has no curve")?;
+        let dist_to_start = curve.approximate_length(k, &start_ivl, 2, false)?.0;
+        let dist_to_end = curve.approximate_length(k, &end_ivl, 2, false)?.0;
+        let start = required(
+            edge::start_vertex(b, edge_id)?,
+            "split edge has no start vertex",
+        )?;
+        let end = required(
+            edge::other_vertex(b, edge_id, Some(start))?,
+            "split edge has no end vertex",
+        )?;
+        let start_tol = b.vertex(start)?.tolerance;
+        let end_tol = b.vertex(end)?.tolerance;
+        let param_near_start = parameter < interval.min() + scaled_zero;
+        let param_near_end = parameter > interval.max() - scaled_zero;
+        if (start_tol <= crate::math::EFF_ZERO && param_near_start)
+            || (dist_to_start < start_tol
+                && curve.approximate_length(k, &start_ivl, 10, false)?.0 < start_tol)
+        {
+            near_start = true;
+        }
+        if (end_tol <= crate::math::EFF_ZERO && param_near_end)
+            || (dist_to_end < end_tol
+                && curve.approximate_length(k, &end_ivl, 10, false)?.0 < end_tol)
+        {
+            near_end = true;
+        }
+        if near_start && !param_near_start {
+            by_length[0] = Some(start);
+        }
+        if near_end && !param_near_end {
+            by_length[1] = Some(end);
+        }
+    }
+    Ok(NearEnds {
+        start: near_start,
+        end: near_end,
+        by_length,
+    })
+}
+
+/// Where a split of `edge_id` at `parameter` falls, by [`make_vertex_split_edge`]'s own
+/// near-end test, without splitting: a query that edits and notifies nothing, so it does not
+/// mark an end it reaches by arc length inexact, as the split does.
+///
+/// Not upstream: SMLib has the test only inside `MakeVertexSplitEdge`.
+///
+/// # Errors
+/// [`SolidError::invalid_input`] for a parameter outside the edge's interval (by the split's
+/// scaled zero; the split returns no vertex there); an invalid graph; evaluator errors.
+pub fn split_lands(k: &Kernel, b: &Brep, edge_id: EdgeId, parameter: f64) -> Result<SplitLands> {
+    let scaled_zero = EFF_ZERO_PARAM * (1.0 + parameter.abs());
+    let interval = b.edge(edge_id)?.interval;
+    if !interval.contains_value(parameter, scaled_zero) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "split parameter outside the edge's interval",
+        ));
+    }
+    let near = near_ends(k, b, edge_id, parameter, interval, scaled_zero)?;
+    if near.start {
+        return Ok(SplitLands::AtStart(required(
+            edge::start_vertex(b, edge_id)?,
+            "split edge has no start vertex",
+        )?));
+    }
+    if near.end {
+        return Ok(SplitLands::AtEnd(required(
+            edge::end_vertex(b, edge_id)?,
+            "split edge has no end vertex",
+        )?));
+    }
+    Ok(SplitLands::Inside)
+}
+
 pub(crate) fn make_vertex_split_edge_with_curve_identity_state(
     k: &mut Kernel,
     b: &mut Brep,
@@ -1151,48 +1437,18 @@ pub(crate) fn make_vertex_split_edge_with_curve_identity_state(
         if !interval.contains_value(parameter, scaled_zero) {
             return Ok(out);
         }
-        let mut near_start = parameter < interval.min() + scaled_zero;
-        let mut near_end = parameter > interval.max() - scaled_zero;
-        if !near_start && !near_end {
-            let start_ivl = Extent1d::from_min_max(interval.min(), parameter);
-            let end_ivl = Extent1d::from_min_max(parameter, interval.max());
-            let curve = required(b.edge(edge_id)?.curve.as_ref(), "split edge has no curve")?;
-            let dist_to_start = curve.approximate_length(k, &start_ivl, 2, false)?.0;
-            let dist_to_end = curve.approximate_length(k, &end_ivl, 2, false)?.0;
-            let start = required(
-                edge::start_vertex(b, edge_id)?,
-                "split edge has no start vertex",
-            )?;
-            let end = required(
-                edge::other_vertex(b, edge_id, Some(start))?,
-                "split edge has no end vertex",
-            )?;
-            let start_tol = b.vertex(start)?.tolerance;
-            let end_tol = b.vertex(end)?.tolerance;
-            if dist_to_start < start_tol
-                && curve.approximate_length(k, &start_ivl, 10, false)?.0 < start_tol
-            {
-                near_start = true;
-            }
-            if dist_to_end < end_tol
-                && curve.approximate_length(k, &end_ivl, 10, false)?.0 < end_tol
-            {
-                near_end = true;
-            }
-            if near_start {
-                vertex::set_exact(b, start, false)?;
-            }
-            if near_end {
-                vertex::set_exact(b, end, false)?;
-            }
+        let near = near_ends(k, b, edge_id, parameter, interval, scaled_zero)?;
+        // an end reached by arc length and not by parameter is no longer exact (start first)
+        for v in near.by_length.into_iter().flatten() {
+            vertex::set_exact(b, v, false)?;
         }
-        if near_start {
+        if near.start {
             return Ok(SplitEdgeOutput {
                 vertex: edge::start_vertex(b, edge_id)?,
                 ..out
             });
         }
-        if near_end {
+        if near.end {
             return Ok(SplitEdgeOutput {
                 vertex: edge::end_vertex(b, edge_id)?,
                 ..out
@@ -1490,7 +1746,7 @@ pub(crate) fn make_vertex_split_edge_with_curve_identity_state(
                         new,
                         point,
                         parameter: split_parameter,
-                        scaled_zero,
+                        scaled_zero: 100.0 * crate::math::EFF_ZERO * (1.0 + split_parameter.abs()),
                         orientation,
                         for_tessellation,
                     },
@@ -1500,6 +1756,7 @@ pub(crate) fn make_vertex_split_edge_with_curve_identity_state(
         let tolerance = b.edge(edge_id)?.tolerance;
         ignore_status(edge::set_tolerance(b, new_edge, tolerance, true, true))?;
         ignore_status(vertex::set_tolerance(b, new_vertex, tolerance, true, true))?;
+        carry_trim_cover_raise(b, edge_id, new_edge, new_vertex)?;
         insert_brep_entity(b, EntityRef::Edge(new_edge))?;
         insert_brep_entity(b, EntityRef::Vertex(new_vertex))?;
         state.with_env(k, |env| {
@@ -1542,6 +1799,31 @@ pub(crate) fn make_vertex_split_edge_with_curve_identity_state(
             vertex: Some(new_vertex),
         })
     })
+}
+
+/// (not upstream) The split `edge`'s cover raise ([`crate::topology::TrimCoverRaises`]) goes to
+/// its new piece and vertex while each holds the raised tolerance, so fits along them match.
+fn carry_trim_cover_raise(
+    b: &mut Brep,
+    edge: EdgeId,
+    new_edge: EdgeId,
+    new_vertex: VertexId,
+) -> Result<()> {
+    let Some(&(before, after)) = b.trim_cover_raises().edges.get(&edge) else {
+        return Ok(());
+    };
+    if b.edge(edge)?.tolerance.to_bits() != after.to_bits() {
+        return Ok(());
+    }
+    let mut record = b.trim_cover_raises().clone();
+    if b.edge(new_edge)?.tolerance.to_bits() == after.to_bits() {
+        record.edges.insert(new_edge, (before, after));
+    }
+    if b.vertex(new_vertex)?.tolerance.to_bits() == after.to_bits() {
+        record.vertices.insert(new_vertex, (before, after));
+    }
+    b.set_trim_cover_raises(record);
+    Ok(())
 }
 
 /// Inputs for `MakeEdgeInFaceWithVU`. Optional geometry is owned, as the native
@@ -1648,6 +1930,11 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
     } else {
         actual_face
     };
+    let listened = env
+        .context
+        .as_deref()
+        .is_some_and(crate::geom::context::Context::has_notify_observers);
+    let face_synced_before = !listened && b.is_face_cache_synced(face);
     let start_vertex = required(b.vertexuse(start)?.vertex, "start VU without vertex")?;
     let end_vertex = required(b.vertexuse(end)?.vertex, "end VU without vertex")?;
     let domain = required(b.face(face)?.surface.as_ref(), "face without surface")?
@@ -1846,9 +2133,11 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
         b.edgeuse_mut(bottom)?.drop_curve_fail = fail_copy;
         original_trim_owner = Some(top);
     }
-    let distance = (max_dist * max_dist + deviation * deviation).sqrt();
-    b.edge_mut(edge_id)?.tolerance =
-        crate::math::max3(distance, input.curve_zone_tol_3d, b.tolerance());
+    b.edge_mut(edge_id)?.tolerance = crate::math::max3(
+        (max_dist * max_dist + deviation * deviation).sqrt(),
+        input.curve_zone_tol_3d,
+        b.tolerance(),
+    );
     face_notify(b, face, env, NotifyOperation::PreEdit)?;
     insert_brep_entity(b, EntityRef::Edge(edge_id))?;
     let mut output = EdgeInFaceOutput {
@@ -1856,7 +2145,7 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
         loop_: None,
         face: None,
     };
-    if start_loop == end_loop {
+    let cache_delta = if start_loop == end_loop {
         edge::insert_manifold_edge_end(b, edge_id, Some(start), true)?;
         let old_top = required(
             vertexuse::loopuse(b, start)?,
@@ -2002,15 +2291,24 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
             true,
             true,
         ))?;
-        if let Some(new_face) = new_face {
+        let delta = if let Some(new_face) = new_face {
             // separating cut
+            // Not upstream: the loops' orientations are read from their UV trims first (the
+            // sign of the trims' certified signed area, `face::p3::compute_loop_orientation`),
+            // which every edge use here has: the new edge's were just set, the others' made
+            // when their edges were. Upstream walks the loops' 3D curves (`TRUE`), dropping
+            // each sample onto the surface, a point solve per sample: on a procedural round or
+            // a spline wall that walk was a quarter of a cut. Trims that do not form a closed
+            // connected loop, or whose area's sign the enclosure cannot decide, still go on to
+            // that walk.
+            let mut swapped = false;
             if !lu::is_outer_loop(b, start_loop)? {
                 if let Some(orientation) = crate::error::ignored(compute_loop_orientation(
-                    k, b, new_face, new_loop, None, true,
+                    k, b, new_face, new_loop, None, false,
                 ))? {
                     if orientation != OrientType::Same
                         && crate::error::ignored(compute_loop_orientation(
-                            k, b, face, start_loop, None, true,
+                            k, b, face, start_loop, None, false,
                         ))?
                         .is_some()
                     {
@@ -2028,6 +2326,7 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
                         }
                         fp1::insert_loop(b, new_face, start_loop)?;
                         fp1::insert_loop(b, face, new_loop)?;
+                        swapped = true;
                     }
                 }
             }
@@ -2036,9 +2335,17 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
             if let Some(domain) = &off_domain {
                 drop_trims_off_domain(k, b, new_face, domain)?;
             }
-            redistribute_inner_loops(k, b, face, new_face, start_loop, new_loop, env)?;
+            let moved_loops =
+                redistribute_inner_loops(k, b, face, new_face, start_loop, new_loop, env)?;
             if let Some(domain) = &off_domain {
                 drop_trims_off_domain(k, b, new_face, domain)?;
+            }
+            FaceCacheDelta::SplitFace {
+                new_face,
+                swapped,
+                start_loop,
+                new_loop,
+                moved_loops,
             }
         } else {
             // Both boundary cycles belong to this face. Put one seam side first;
@@ -2058,9 +2365,14 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
                 b.loopuse_mut(a)?.orientation = orientation;
                 b.loopuse_mut(z)?.orientation = orientation;
             }
-        }
+            FaceCacheDelta::SameFaceNewLoop {
+                start_loop,
+                new_loop,
+            }
+        };
         output.loop_ = Some(new_loop);
         output.face = new_face;
+        delta
     } else {
         let (mut keep, mut delete) = if lu::is_outer_loop(b, start_loop)? {
             (start_loop, end_loop)
@@ -2085,9 +2397,14 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
         remove_old_loop_vertices(b, start)?;
         remove_old_loop_vertices(b, end)?;
         redistribute_seam_trims(k, b, edge_id, original_trim_owner, seam, &domain)?;
+        let delete_removed_from_face = b.loop_(delete)?.face == face;
         fp1::remove_loop(b, face, delete)?;
         delete_loop_records(b, delete, env)?;
-    }
+        FaceCacheDelta::MergedLoops {
+            keep,
+            delete_removed_from_face,
+        }
+    };
     brep_notify(
         b,
         env,
@@ -2143,11 +2460,56 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
         vertex::set_tolerance(b, end_vertex, 2.0 * end_gap, true, true)?;
     }
     // These skeleton caches are derived from the authoritative use lists.
-    sync_face_cache(b, face)?;
-    if let Some(face) = output.face {
+    if face_synced_before {
+        match cache_delta {
+            FaceCacheDelta::SplitFace {
+                new_face,
+                swapped,
+                start_loop,
+                new_loop,
+                moved_loops,
+            } => {
+                if swapped || !moved_loops.is_empty() {
+                    sync_face_loops_only(b, face)?;
+                }
+                sync_face_loops_only(b, new_face)?;
+                if swapped {
+                    sync_loop_cache(b, new_face, start_loop)?;
+                    sync_loop_cache(b, face, new_loop)?;
+                } else {
+                    sync_loop_cache(b, face, start_loop)?;
+                    sync_loop_cache(b, new_face, new_loop)?;
+                }
+                for moved in moved_loops {
+                    b.loop_mut(moved)?.face = new_face;
+                }
+            }
+            FaceCacheDelta::SameFaceNewLoop {
+                start_loop,
+                new_loop,
+            } => {
+                sync_face_loops_only(b, face)?;
+                sync_loop_cache(b, face, start_loop)?;
+                sync_loop_cache(b, face, new_loop)?;
+            }
+            FaceCacheDelta::MergedLoops {
+                keep,
+                delete_removed_from_face,
+            } => {
+                if !delete_removed_from_face {
+                    sync_face_loops_only(b, face)?;
+                }
+                sync_loop_cache(b, face, keep)?;
+            }
+        }
+    } else {
         sync_face_cache(b, face)?;
+        if let Some(new_face) = output.face {
+            sync_face_cache(b, new_face)?;
+        }
     }
     sync_edge_cache(b, edge_id)?;
+    b.mark_faces_cache_synced(face, output.face);
     Ok(output)
 }
 
@@ -2160,7 +2522,7 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
 ///
 /// [`SolidError::NotFound`] for a dangling `v`; those of evaluating a curve. An edge at
 /// `v` whose start and end vertices cannot be resolved is skipped, not an error.
-fn farthest_end_gap(k: &Kernel, b: &Brep, v: VertexId) -> Result<f64> {
+pub fn farthest_end_gap(k: &Kernel, b: &Brep, v: VertexId) -> Result<f64> {
     let p = vertex::point(b, v)?;
     let mut worst: f64 = 0.0;
     for e in vertex::edges(b, v, None)? {
@@ -2426,18 +2788,46 @@ fn shell_post_insert(
     faceuse: crate::topology::FaceuseId,
 ) -> Result<()> {
     use crate::topology::shell::ShellMembers;
-    let members = &mut b.shell_mut(shell)?.members;
-    match members {
-        ShellMembers::Empty => *members = ShellMembers::Faceuses(vec![faceuse]),
-        ShellMembers::Faceuses(list) => list.push(faceuse),
-        _ => {
-            return Err(SolidError::invalid_input(
-                OP,
-                "faceuse insertion into a non-faceuse shell",
-            ))
+    let (len, first, prev) = {
+        let members = &mut b.shell_mut(shell)?.members;
+        match members {
+            ShellMembers::Empty => {
+                *members = ShellMembers::Faceuses(vec![faceuse]);
+                (1, faceuse, faceuse)
+            }
+            ShellMembers::Faceuses(list) => {
+                let first = list.first().copied().unwrap_or(faceuse);
+                let prev = list.last().copied().unwrap_or(faceuse);
+                list.push(faceuse);
+                (list.len(), first, prev)
+            }
+            _ => {
+                return Err(SolidError::invalid_input(
+                    OP,
+                    "faceuse insertion into a non-faceuse shell",
+                ))
+            }
         }
-    }
+    };
     b.faceuse_mut(faceuse)?.shell = Some(shell);
+    if len == 1 {
+        b.faceuse_mut(faceuse)?.sibling_links = Some((Some(faceuse), Some(faceuse)));
+        return Ok(());
+    }
+    if let (Some((_, prev_back)), Some((first_next, _))) = (
+        b.faceuse(prev)?.sibling_links,
+        b.faceuse(first)?.sibling_links,
+    ) {
+        if prev == first {
+            b.faceuse_mut(first)?.sibling_links = Some((Some(faceuse), Some(faceuse)));
+            b.faceuse_mut(faceuse)?.sibling_links = Some((Some(first), Some(first)));
+        } else {
+            b.faceuse_mut(prev)?.sibling_links = Some((Some(faceuse), prev_back));
+            b.faceuse_mut(faceuse)?.sibling_links = Some((Some(first), Some(prev)));
+            b.faceuse_mut(first)?.sibling_links = Some((first_next, Some(faceuse)));
+        }
+        return Ok(());
+    }
     let members = match &b.shell(shell)?.members {
         ShellMembers::Faceuses(members) => members.clone(),
         _ => {
@@ -2506,26 +2896,88 @@ fn sync_edge_cache(b: &mut Brep, edge_id: EdgeId) -> Result<()> {
     Ok(())
 }
 
-fn sync_face_cache(b: &mut Brep, face: FaceId) -> Result<()> {
+enum FaceCacheDelta {
+    SplitFace {
+        new_face: FaceId,
+        swapped: bool,
+        start_loop: LoopId,
+        new_loop: LoopId,
+        moved_loops: Vec<LoopId>,
+    },
+    SameFaceNewLoop {
+        start_loop: LoopId,
+        new_loop: LoopId,
+    },
+    MergedLoops {
+        keep: LoopId,
+        delete_removed_from_face: bool,
+    },
+}
+
+fn sync_face_loops_only(b: &mut Brep, face: FaceId) -> Result<()> {
+    let loops = crate::topology::face::p2::loops(b, face, false, None)?;
+    b.face_mut(face)?.loops = loops;
+    Ok(())
+}
+
+fn sync_loop_cache(b: &mut Brep, face: FaceId, loop_: LoopId) -> Result<()> {
     use crate::topology::loopuse as lu;
+    let (primary, _) = lu::loop_loopuses(b, loop_)?;
+    b.loop_mut(loop_)?.face = face;
+    let mut edges = Vec::new();
+    if let LoopuseStart::Edgeuse(Some(start)) = b.loopuse(primary)?.start {
+        let limit = b.edgeuses().len();
+        let mut eu = Some(start);
+        while let Some(cur) = eu {
+            if edges.len() > limit {
+                return Err(SolidError::invalid_input(
+                    "topology::loopuse",
+                    "loop use CCW chain does not close",
+                ));
+            }
+            let record = b.edgeuse(cur)?;
+            edges.push(crate::topology::LoopEdge {
+                edge: required(record.edge, "loop edgeuse without edge")?,
+                forward: record.orientation == OrientType::Same,
+            });
+            eu = record.ccw;
+            if eu == Some(start) {
+                break;
+            }
+        }
+    }
+    b.loop_mut(loop_)?.edges = edges;
+    Ok(())
+}
+
+fn sync_face_cache(b: &mut Brep, face: FaceId) -> Result<()> {
     let loops = crate::topology::face::p2::loops(b, face, false, None)?;
     b.face_mut(face)?.loops.clone_from(&loops);
     for loop_ in loops {
-        let (primary, _) = lu::loop_loopuses(b, loop_)?;
-        b.loop_mut(loop_)?.face = face;
-        let mut edges = Vec::new();
-        if matches!(b.loopuse(primary)?.start, LoopuseStart::Edgeuse(_)) {
-            for eu in lu::edgeuses(b, primary, None, None)? {
-                let record = b.edgeuse(eu)?;
-                edges.push(crate::topology::LoopEdge {
-                    edge: required(record.edge, "loop edgeuse without edge")?,
-                    forward: record.orientation == OrientType::Same,
-                });
-            }
-        }
-        b.loop_mut(loop_)?.edges = edges;
+        sync_loop_cache(b, face, loop_)?;
     }
     Ok(())
+}
+
+/// Samples the first edge (or lone vertex) of `loop_` without allocating an edge list.
+fn inner_loop_first_sample(k: &Kernel, b: &Brep, loop_: LoopId) -> Result<(Point3, f64)> {
+    let primary = required(
+        crate::topology::loopuse::loop_loopuse(b, loop_)?,
+        "inner loop without loopuse",
+    )?;
+    match b.loopuse(primary)?.start {
+        LoopuseStart::Edgeuse(Some(eu)) => {
+            let edge = required(b.edgeuse(eu)?.edge, "inner loop has null edge")?;
+            edge_sample(k, b, edge)
+        }
+        LoopuseStart::Vertexuse(Some(vu)) => {
+            let v = required(b.vertexuse(vu)?.vertex, "inner loop has null vertex")?;
+            Ok((b.vertex(v)?.point, b.vertex(v)?.tolerance))
+        }
+        LoopuseStart::Edgeuse(None) | LoopuseStart::Vertexuse(None) | LoopuseStart::Unknown => {
+            Err(SolidError::invalid_input(OP, "empty inner vertex loop"))
+        }
+    }
 }
 
 fn redistribute_inner_loops(
@@ -2536,7 +2988,7 @@ fn redistribute_inner_loops(
     start_loop: LoopId,
     new_loop: LoopId,
     env: &mut edge::NotifyEnv<'_>,
-) -> Result<()> {
+) -> Result<Vec<LoopId>> {
     use crate::intersect::point_class::{PointClassType, PointClassification};
     use crate::topology::{
         face::{p1 as fp1, p2 as fp2},
@@ -2563,35 +3015,40 @@ fn redistribute_inner_loops(
     // Not upstream (WR-527, #1526/#1527): on a plane, or on a cone or cylinder whose outer
     // loop lifts to a disk ([`new_face_outer_box`]), the region a loop bounds lies within the
     // loop's box, so an inner loop sampled outside the box of the new face's outer loop
-    // is not in the new face and stays: only when every edge has a box.
-    let new_outer_box = new_face_outer_box(k, b, face, new_face, missing_new)?;
+    // is not in the new face and stays: only when every edge has a box. On any other surface
+    // the box is that of the surface's patch inside the loop ([`face_patch_box`], #36481).
     // Not upstream (#12063): the same holds for the face that keeps the original record.
     // Each inner loop lies in one of the two faces (the cut runs between the loops, not
     // through them), so a loop sampled outside the box of this face's outer loop is in
     // the new face and moves without being classified. Where the cut takes a small piece
     // off a face holding many loops, the new face is often the large rest: its box holds
     // every loop, and every loop moves, each classified, at every cut.
-    let kept_outer_box = new_face_outer_box(k, b, new_face, face, missing_original)?;
+    // Both boxes are taken at the first inner loop to place: a cut that leaves the face no
+    // other loop (each piece a face is built of, its loop closing on the face's natural
+    // domain) reads neither. They only read the B-rep, and nothing before the first loop
+    // writes it, so they are the boxes the face had here.
+    let mut boxes = None;
 
     // Not upstream (#12063): the C++ starts the scan over after each move. Whether a loop
     // moves is decided from its own sample point against the two faces' outer loops (both
     // classifications are `outer_only`, the boxes are those of the outer loops), which a
     // move of an inner loop does not change: one pass over the loops the face had makes
     // the same moves in the same order, without classifying the loops that stay again.
+    let mut moved_loops = Vec::new();
     for &loop_ in loops.iter().skip(1) {
         if loop_ == new_loop || loop_ == start_loop {
             continue;
         }
-        let edges = lu::loop_edges(b, loop_)?;
-        let (mut point, mut tolerance) = if let Some(edge) = edges.first() {
-            edge_sample(k, b, required(*edge, "inner loop has null edge")?)?
+        let (mut point, mut tolerance) = inner_loop_first_sample(k, b, loop_)?;
+        let (new_outer_box, kept_outer_box) = if let Some(both) = boxes {
+            both
         } else {
-            let vertices = lu::loop_vertices(b, loop_)?;
-            let v = required(
-                *required(vertices.first(), "empty inner vertex loop")?,
-                "inner loop has null vertex",
-            )?;
-            (b.vertex(v)?.point, b.vertex(v)?.tolerance)
+            let both = (
+                new_face_outer_box(k, b, face, new_face, missing_new)?,
+                new_face_outer_box(k, b, new_face, face, missing_original)?,
+            );
+            boxes = Some(both);
+            both
         };
         // (WR-527) no move - the test point is outside the new face's outer loop
         // box, even at the retry tolerance below
@@ -2701,14 +3158,66 @@ fn redistribute_inner_loops(
             face_notify(b, new_face, env, NotifyOperation::PreEdit)?;
             fp1::remove_loop(b, face, loop_)?;
             fp1::insert_loop(b, new_face, loop_)?;
+            moved_loops.push(loop_);
         }
     }
-    Ok(())
+    Ok(moved_loops)
+}
+
+/// Not upstream (#36481): the box of the patch of `face`'s surface over the UV hull
+/// ([`WindingHull`]) of its outer loop, which holds the whole face; `None` where that is not
+/// shown.
+///
+/// A face on a curved surface may bulge out of the box of its edges, so the box is the
+/// surface's ([`Surface::certified_bounding_box`]: the control points of the patch alone). The
+/// face lies over the hull where the outer loop's trims all lie inside the surface's natural
+/// domain, close up in both parameters without a step across a seam, and run with the face on
+/// their left ([`cone_outer_loop_lifts_to_disk`] with no period, along each parameter): the
+/// loop then bounds a disk of the domain, and a disk lies in the convex hull of its boundary.
+///
+/// A coil's walls take several hundred holes where its turns touch another body, and each cut
+/// classified every hole made before it.
+///
+/// # Errors
+///
+/// A cancellation, or an unported call.
+///
+/// [`WindingHull`]: crate::query::loop::WindingHull
+fn face_patch_box(
+    k: &Kernel,
+    b: &Brep,
+    face: FaceId,
+) -> Result<Option<crate::geom::extent3d::Extent3d>> {
+    let outer = crate::topology::face::p2::outer_loops(b, face)?;
+    let (Some(surface), [l]) = (b.face(face)?.surface.as_ref(), outer.as_slice()) else {
+        return Ok(None);
+    };
+    let domain = match surface.natural_uv_domain_with_nurb(k) {
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => return Ok(None),
+        Ok(domain) => domain,
+    };
+    let Some(patch) =
+        crate::query::r#loop::WindingHull::of(k, b, *l).and_then(|hull| hull.within(&domain))
+    else {
+        return Ok(None);
+    };
+    for swap_uv in [false, true] {
+        if !cone_outer_loop_lifts_to_disk(k, b, face, swap_uv, false)? {
+            return Ok(None);
+        }
+    }
+    match surface.certified_bounding_box(k, &patch) {
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Err(_) => Ok(None),
+        Ok(patch_box) => Ok(patch_box),
+    }
 }
 
 /// The box of `new_face`'s outer loop edges, each grown by its tolerance, that holds the
 /// whole face (the fork's `sNewFOuterBox`, WR-527), or `None` where that is not shown: an
-/// edge without a curve or a box, or faces on other surfaces.
+/// edge without a curve or a box. On a surface of another kind than the two below, the box of
+/// the surface's patch over the loop ([`face_patch_box`]).
 ///
 /// - **Planes.** A plane region lies within the convex hull of the loop that bounds it.
 /// - **Cones and cylinders** (#14453), when [`cone_outer_loop_lifts_to_disk`] holds and the
@@ -2749,7 +3258,11 @@ fn new_face_outer_box(
     };
     let kind = ruled(new_face)?;
     let Some(kind) = kind else {
-        return Ok(None);
+        return if missing_new {
+            Ok(None)
+        } else {
+            face_patch_box(k, b, new_face)
+        };
     };
     if ruled(face)? != Some(kind) {
         return Ok(None);
@@ -2824,7 +3337,8 @@ fn new_face_outer_box(
 ///   lower bound above 0 passes.
 ///
 /// `false` (no box) for anything else: not one outer loop, a missing trim, a trim with a
-/// recorded drop failure, no NURBS form or a parameter range other than its edge's, a
+/// recorded drop failure, no NURBS form or a parameter range other than its edge's (but for
+/// rounding), a
 /// period that is not finite and positive, gaps of half a period or more, an undecided
 /// area, or any error but a cancellation or an unported call (which are returned).
 fn cone_outer_loop_lifts_to_disk(
@@ -2897,7 +3411,12 @@ fn cone_outer_loop_lifts_to_disk_or_err(
         let Some(bs) = trim.b_spline_base() else {
             return Ok(false);
         };
-        if failed || range.min() != interval.min() || range.max() != interval.max() {
+        // (a split edge's interval may differ from its trim's by rounding, 2e-12 on a coil's
+        // walls, #36481; what the trim misses at an end is in the gaps below)
+        let rounding = 1e-9 * interval.length();
+        let covers = (range.min() - interval.min()).abs() <= rounding
+            && (range.max() - interval.max()).abs() <= rounding;
+        if failed || !covers {
             return Ok(false);
         }
         let Ok(curve) = NurbsCurve::of(bs) else {

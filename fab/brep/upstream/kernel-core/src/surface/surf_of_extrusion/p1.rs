@@ -116,7 +116,9 @@
 //!   [`SolidError::Unported`].
 //! - **`sm_IntersectGenerators`** reads `pOpt3DCurves->GetSize()` before checking the
 //!   pointer and compares offset curves it may not have set; here a missing curve list
-//!   has size 0 and unset offsets compare unequal.
+//!   has size 0 and unset offsets compare unequal. A certified isolated
+//!   tangent endpoint of the projected generators gives a single tangent
+//!   ruling over the sweeps’ overlap (#32311).
 
 use std::borrow::Cow;
 
@@ -840,6 +842,27 @@ impl SurfOfExtrusion {
             *dst = src.clone_exact();
         }
         copy
+    }
+
+    /// The generator's control points as its NURB stores them, homogeneous `[w x, w y, w z, w]`
+    /// (weight 1 for a polynomial one, `z` 0 for a planar one stored without it): the net
+    /// [`Self::make_nurb`] translates by the extrusion vector. `None` for a generator with no
+    /// NURB yet (a line before its first [`Self::make_nurb`]) or none at all. Not upstream
+    /// (#32916: whether the surface is square to its extrusion, read on the exact generator
+    /// rather than on the translated net, whose sums round).
+    pub(crate) fn generator_net(&self) -> Option<Vec<[f64; 4]>> {
+        use crate::nurbs::math::{NOW, NOZ};
+        let net = gen_base(self.gen().ok()?).ok()?.gw_nurb()?;
+        Some(
+            net.cpts()
+                .iter()
+                .map(|c| {
+                    let w = if c.w == NOW { 1.0 } else { c.w };
+                    let z = if c.z == NOZ { 0.0 } else { c.z };
+                    [c.x, c.y, z, w]
+                })
+                .collect(),
+        )
     }
 
     fn gen(&self) -> Result<&Curve> {
@@ -1806,8 +1829,17 @@ impl SurfOfExtrusion {
                     };
                 }
 
-                // CurrentHeight equals negative Line Param solution
-                let Some(&p) = params.first() else {
+                // CurrentHeight equals negative Line Param solution. Not upstream: of
+                // several solutions (a generator that passes the line more than once, as a
+                // helix swept along its own axis does once a turn), the first whose height
+                // lies on the surface's sweep: the point is on the surface there, and the
+                // first solution may be another pass of the generator, a whole sweep away.
+                let sweep = self.step_linear_param_extent().0;
+                let on_sweep = params
+                    .iter()
+                    .copied()
+                    .find(|&p| sweep.contains_value(-p, tol));
+                let Some(p) = on_sweep.or_else(|| params.first().copied()) else {
                     let mut failure = Failure::new(OP_DIRECTRIX, SurfaceFailure::DirectrixNotFound);
                     if let Some(e) = caught {
                         failure = failure.caused_by(e);
@@ -2078,16 +2110,33 @@ pub fn intersect_generators(
 
     // Intersect 2 genCurves along a projection of the of sExtrusionVec (Unitize status
     // ignored)
-    let unit_extrusion_vec = extrusion_vec.unitize_or_z();
-    let solutions = global_curve_solve_projected(
-        k,
+    let contact = crate::surface::bspline_coincide::extrusion::tangent_end(
         ext_gen,
-        &ext_gen_ivl,
+        extrusion_vec,
         other_gen,
-        &other_gen.natural_interval(),
+        other_vec,
         tol,
-        unit_extrusion_vec,
-    )?;
+    );
+    let solutions = if let Some([a, b]) = contact {
+        let mut sol = Solution::new();
+        sol.solution_type = SolutionType::SingleValue;
+        sol.num_variables = 2;
+        *sol.start.param_mut(0)? = a;
+        *sol.start.param_mut(1)? = b;
+        let mut only = SolutionArray::new();
+        only.add(&sol);
+        only
+    } else {
+        global_curve_solve_projected(
+            k,
+            ext_gen,
+            &ext_gen_ivl,
+            other_gen,
+            &other_gen.natural_interval(),
+            tol,
+            extrusion_vec.unitize_or_z(),
+        )?
+    };
 
     // all done - no solutions
     if solutions.is_empty() {
@@ -2206,7 +2255,9 @@ pub fn intersect_generators(
                         ep + xsect_ivl.min() * extrusion_vec,
                         ep + xsect_ivl.max() * extrusion_vec,
                     )?,
-                    if sol.solution_type == SolutionType::SingleValue {
+                    if contact.is_some() {
+                        TsectCurveType::Tangent
+                    } else if sol.solution_type == SolutionType::SingleValue {
                         TsectCurveType::Crossing
                     } else {
                         TsectCurveType::RegionBoundary

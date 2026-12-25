@@ -5,6 +5,47 @@
         KnotVector::from_slice(k).unwrap()
     }
 
+    /// The union at a resolution: knots of different vectors closer than it become the least
+    /// of them (moved in place, no copy inserted), equal knots keep their bits, knots that far
+    /// apart or farther are both kept; the knot fix-up then moves none of the union's knots.
+    #[test]
+    fn the_resolved_union_merges_only_knots_closer_than_the_resolution() {
+        let res = crate::math::EFF_ZERO_PARAM;
+        let ends = |mid: &[f64]| {
+            let mut k = vec![0.0; 4];
+            k.extend_from_slice(mid);
+            k.extend([1.0; 4]);
+            k
+        };
+        let third = 0.1 + 0.2; // 0.30000000000000004, kept bit for bit
+        let mut knots = vec![
+            ends(&[third, 0.5, 0.7]),
+            ends(&[third, 0.5 + 1e-9, 0.7 + 2.0 * res]),
+        ];
+        let insert = compatible_knot_vectors_resolved(&mut knots, res).unwrap();
+        // 0.5 + 1e-9 moved to 0.5; 0.7 and 0.7 + 2 res each inserted into the other
+        assert_eq!(knots[0], ends(&[third, 0.5, 0.7]));
+        assert_eq!(knots[1], ends(&[third, 0.5, 0.7 + 2.0 * res]));
+        assert_eq!(insert, vec![vec![0.7 + 2.0 * res], vec![0.7]]);
+        let mut union = ends(&[third, 0.5, 0.7, 0.7 + 2.0 * res]);
+        let made = union.clone();
+        crate::nurbs::nurbs_crv::fixup_knot_vector(&mut union, res);
+        assert_eq!(
+            union, made,
+            "the knot fix-up moves none of the union's knots"
+        );
+        // the exact union keeps both close knots, which the fix-up then moves
+        let mut exact = vec![ends(&[0.5]), ends(&[0.5 + 1e-9])];
+        assert_eq!(
+            compatible_knot_vectors_exact(&mut exact).unwrap(),
+            vec![vec![0.5 + 1e-9], vec![0.5]]
+        );
+        let mut both = ends(&[0.5, 0.5 + 1e-9]);
+        let kept = both.clone();
+        crate::nurbs::nurbs_crv::fixup_knot_vector(&mut both, res);
+        assert_ne!(both, kept);
+    }
+
     #[test]
     fn derivs_partition_of_unity_and_zero_derivative_sum() {
         let k = [0.0, 0.0, 0.0, 0.0, 0.3, 0.5, 0.5, 0.7, 1.0, 1.0, 1.0, 1.0];
@@ -157,6 +198,60 @@
             assert_eq!(calls, fail_at);
         }
         assert_eq!(zeros2(4, 3, "test").unwrap(), vec![vec![0.0; 3]; 4]);
+    }
+
+    fn assert_cause<T: core::fmt::Debug>(
+        got: Result<T>,
+        cause: &NurbsFailure,
+        kind: crate::error::ErrorKind,
+    ) {
+        let e = got.unwrap_err();
+        assert_eq!(e.nurbs_failure(), Some(cause), "{e:?}");
+        assert_eq!(e.kind(), kind, "{e:?}");
+    }
+
+    /// The negative cases of the NLib fixtures (`global_max_{zero,big}_tol`, the
+    /// `DropCurveCurve` index sweep), plus a zero-length span, as typed causes (#21871).
+    #[test]
+    fn maxima_and_derivs_name_their_cause() {
+        use crate::error::ErrorKind::{Failed, InvalidInput, NotConverged};
+        use NurbsFailure::{Index, Numerical};
+        // A tolerance the Newton iteration can never meet: 0, or above the maximum.
+        let k = [0.0, 0.0, 0.0, 1.0, 3.0, 3.0, 3.0];
+        for tol in [0.0, 0.9] {
+            assert_cause(
+                find_global_max(&kv(&k), 1, 2, tol),
+                &NurbsFailure::NotConverged,
+                NotConverged,
+            );
+        }
+        assert_cause(
+            find_all_span_maxima(&kv(&k), 1, 2, 0.0),
+            &NurbsFailure::NotConverged,
+            NotConverged,
+        );
+        // Index past the last basis function of a linear knot vector.
+        let line = [0.0, 0.0, 84.578_121_761_980_9, 84.578_121_761_980_9];
+        assert_cause(
+            find_global_max(&kv(&line), 2, 1, 1e-12),
+            &Index,
+            InvalidInput,
+        );
+        assert_cause(
+            find_all_span_maxima(&kv(&line), 2, 1, 1e-12),
+            &Index,
+            InvalidInput,
+        );
+        // A support so wide the second derivative underflows to zero.
+        let wide = [0.0, 0.0, 0.0, 1e200, 3e200, 3e200, 3e200];
+        assert_cause(find_global_max(&kv(&wide), 1, 2, 0.0), &Numerical, Failed);
+        // A span shorter than the 1e-24 knot-difference guard.
+        let tiny = [0.0, 0.0, 0.0, 1e-30, 1e-30, 1e-30];
+        assert_cause(
+            basis_derivs(&kv(&tiny), 2, 5e-31, Side::Left, 1),
+            &Numerical,
+            Failed,
+        );
     }
 
     #[test]

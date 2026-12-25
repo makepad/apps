@@ -67,60 +67,115 @@ pub enum Reach<T> {
     Folded,
 }
 
+/// How [`up_to_target`] reads an attempt's failure.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Refused {
+    /// The strip or extension is too long (it folds, runs past a pole, a turn or its surface):
+    /// a shorter one may build. `largest`: the longest the kernel names as building, if it
+    /// names one.
+    TooLong {
+        /// The longest length the kernel names as building.
+        largest: Option<f64>,
+    },
+    /// Not a matter of length: the search ends with the failure.
+    Other,
+}
+
 /// The strip up to a target, found by building strips of several lengths: `attempt(length)`
 /// builds the strip `length` long and cuts it at the target, `Ok(Some(cut))` where the target
 /// cuts it, `Ok(None)` where the target misses it (wholly or in part), `Err(e)` where it fails,
-/// `folds(&e)` telling a strip that folds over itself.
+/// `classify(&e)` telling a strip too long ([`Refused::TooLong`]) from any other failure.
 ///
-/// The first strip is `reach` long. While it folds it is halved (at most [`FOLD_HALVINGS`]
-/// times); the first that does not fold is taken if the target cuts it. One that the target
-/// misses short of a strip that folded is lengthened again by bisection between the two (at
-/// most [`FOLD_BISECTIONS`] times; a strip that fails to build there is nearly folded, its far
-/// edge shrinking to a point, and is taken as folding). So only a target the strip reaches before
-/// it folds is accepted.
+/// The first strip is `first` long (the least length that can reach the target, with room: the
+/// caller's measure), held under `longest` (the longest the caller builds). A strip the target
+/// misses, short of any that was too long, is doubled, up to `longest`: the target missed at
+/// `longest` is missed. A strip too long is shortened: to the length the kernel names, once,
+/// when that lies between the longest strip missed and it; else halved (at most
+/// [`FOLD_HALVINGS`] times) until one builds. One that the target misses short of a strip too
+/// long is lengthened again by bisection between the two (at most [`FOLD_BISECTIONS`] times; a
+/// strip that fails to build there, or at the length the kernel names, is nearly too long, and
+/// is taken as too long). The length the kernel names is one it builds at, not always the
+/// longest (found by halving, say): one the target misses is bisected from like any other. So
+/// only a target the strip reaches before it is too long is accepted, and a first length past
+/// the target costs nothing but the cut, one short of it a doubling or two. A `longest` that is
+/// not a positive finite length builds nothing: the target is missed.
+///
+/// With `first` at `longest` this is the search from the longest strip down.
 ///
 /// # Errors
-/// The first error of `attempt` that is not a fold, from the halving.
+/// The first error of `attempt` that is not too long, before any bisection or the length the
+/// kernel names.
 pub fn up_to_target<T, E>(
-    reach: f64,
+    first: f64,
+    longest: f64,
     mut attempt: impl FnMut(f64) -> Result<Option<T>, E>,
-    folds: impl Fn(&E) -> bool,
+    classify: impl Fn(&E) -> Refused,
 ) -> Result<Reach<T>, E> {
-    let mut length = reach;
-    let mut fold_at = None;
-    let mut found = None;
-    for _ in 0..FOLD_HALVINGS {
-        match attempt(length) {
-            Ok(cut) => {
-                found = Some(cut);
-                break;
-            }
-            Err(e) if folds(&e) => {
-                fold_at = Some(length);
-                length = kernel::halved_length(length);
-            }
-            Err(e) => return Err(e),
-        }
+    if !(longest.is_finite() && longest > 0.0) {
+        return Ok(Reach::Missed);
     }
-    let Some(cut) = found else {
-        return Ok(Reach::Folded);
+    let mut length = if first.is_finite() && first > 0.0 && first < longest {
+        first
+    } else {
+        longest
     };
-    Ok(match (cut, fold_at) {
-        (Some(cut), _) => Reach::Cut(cut),
-        (None, None) => Reach::Missed,
-        (None, Some(mut hi)) => {
-            let mut lo = length;
-            for _ in 0..FOLD_BISECTIONS {
-                let mid = kernel::length_between(lo, hi);
-                match attempt(mid) {
-                    Ok(Some(cut)) => return Ok(Reach::Cut(cut)),
-                    Ok(None) => lo = mid,
-                    Err(_) => hi = mid,
+    // the longest strip the target missed, and the shortest one too long
+    let mut missed: Option<f64> = None;
+    let mut too_long: Option<f64> = None;
+    let mut named = false;
+    let mut halvings = 0;
+    loop {
+        match attempt(length) {
+            Ok(Some(cut)) => return Ok(Reach::Cut(cut)),
+            Ok(None) => {
+                missed = Some(length);
+                if too_long.is_some() {
+                    break;
+                }
+                if length >= longest {
+                    return Ok(Reach::Missed);
+                }
+                length = kernel::doubled_length(length).min(longest);
+            }
+            Err(e) => {
+                let largest = match classify(&e) {
+                    Refused::TooLong { largest } => largest,
+                    // a strip that fails at the length the kernel names is nearly too long
+                    Refused::Other if named => None,
+                    Refused::Other => return Err(e),
+                };
+                too_long = Some(length);
+                let floor = missed.unwrap_or(0.0);
+                match largest {
+                    Some(l) if !named && l.is_finite() && l > floor && l < length => {
+                        named = true;
+                        length = l;
+                    }
+                    _ if missed.is_some() => break,
+                    _ => {
+                        named = false;
+                        halvings += 1;
+                        if halvings > FOLD_HALVINGS {
+                            return Ok(Reach::Folded);
+                        }
+                        length = kernel::halved_length(length);
+                    }
                 }
             }
-            Reach::Folded
         }
-    })
+    }
+    let (Some(mut lo), Some(mut hi)) = (missed, too_long) else {
+        return Ok(Reach::Folded);
+    };
+    for _ in 0..FOLD_BISECTIONS {
+        let mid = kernel::length_between(lo, hi);
+        match attempt(mid) {
+            Ok(Some(cut)) => return Ok(Reach::Cut(cut)),
+            Ok(None) => lo = mid,
+            Err(_) => hi = mid,
+        }
+    }
+    Ok(Reach::Folded)
 }
 
 #[cfg(test)]

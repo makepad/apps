@@ -1,8 +1,8 @@
 //! The blend corner's support change: three equal convex rounds at a vertex of four faces,
 //! the fourth edge there not blended, a straight tangent seam between a plane W and a
 //! cylinder Y. Round `B_W` rolls on the floor G (a plane square to Y's axis) and W, round `B_G`
-//! on G and the face H, round `B_Y` on H and Y. `B_W`'s rails on G and on `B_Y`'s side run apart
-//! (`B_G`'s ball touches H where `B_W`'s touches W), so the rounds' rails on G never cross: the
+//! on G and the face H (a plane or a cylinder), round `B_Y` on H and Y. `B_W`'s rails on G and
+//! on `B_Y`'s side run apart (`B_G`'s ball touches H where `B_W`'s touches W), so the rounds' rails on G never cross: the
 //! ball rolling on G and W rolls on across the seam onto Y, on G and Y, until it touches H
 //! too. There one ball touches G, H and Y, as at a Ball corner of three faces.
 //!
@@ -49,6 +49,7 @@ use crate::blend::fillet_corner::p1::{face_by_two_edgeuses, nurbs_curve};
 use crate::blend::fillet_corner::p3::{CornerPatchEnv, FilletCorner, FilletCornerKind};
 use crate::blend::fillet_corner::topology::{find_side_edgeuse, new_corner_vertex};
 use crate::blend::fillet_custom_solver::{offset_local_point_solve, offset_natural_uv_domain};
+use crate::blend::fillet_exact::class::curve_crosses_quadric;
 use crate::blend::fillet_exact::{BlendQuadric, QuadricKind};
 use crate::blend::fillet_geom::p1::{
     CornerLookup, FilStatus, FilletBrep, FilletCornerId, FilletEdgeType, FilletGeomId,
@@ -62,6 +63,7 @@ use crate::error::blend::{CornerInput, CornerStep, FilletSetUp, SolverFailure};
 use crate::error::{EntityRef, Result};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent2d::Extent2d;
+use crate::geom::revolve_plane::bernstein_roots;
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::intersect::surface_intersector::p1::SrfIndex;
 use crate::kernel::Kernel;
@@ -187,6 +189,150 @@ fn across(v: Vec3, axis: Vec3) -> Vec3 {
     v - axis * v.dot(axis)
 }
 
+/// Whether a ball of radius `r` rolls on the cylinder `q` from outside, `off` a point of the
+/// surface its centre moves on: `off` is then `q.radius + r` from the axis, and within the
+/// cylinder `|q.radius - r|`, which is less than the larger of the two.
+fn rolls_outside(q: &BlendQuadric, off: Point3, r: f64) -> bool {
+    let wider = if q.radius > r { q.radius } else { r };
+    across(off - q.point, q.dir).length() > wider
+}
+
+/// The circle the ball's centre moves on while the ball rolls on G and Y, from the seam on.
+struct CentreCircle {
+    /// Its centre, on Y's axis.
+    origin: Point3,
+    /// Y's unit axis.
+    axis: Vec3,
+    /// Its radius.
+    major: f64,
+    /// Where it starts: the centre of the ball at the seam.
+    start: Point3,
+    /// The direction from the vertex along `B_W`'s edge, away from Y.
+    along_wall: Vec3,
+}
+
+/// The centre of the ball of radius `r` at the vertex `v` that touches G, H and Y, for a plane
+/// H, and H's unit normal out of the material there: on G's and H's offsets (their line) at the
+/// circle's radius from the axis (through `axis_point`), on Y's side of the seam. `None` where
+/// there is none.
+fn ball_at_plane(
+    circle: &CentreCircle,
+    axis_point: Point3,
+    v: Point3,
+    n_floor: Vec3,
+    n_between: Vec3,
+    r: f64,
+    tol: f64,
+) -> Option<(Point3, Vec3)> {
+    let g = n_floor.dot(n_between);
+    if 1.0 + g <= EFF_ZERO {
+        return None;
+    }
+    let dir = n_floor.cross(n_between).unitize().ok()?;
+    let on_line = v - (n_floor + n_between) * (r / (1.0 + g));
+    let w = across(on_line - axis_point, circle.axis);
+    let d = across(dir, circle.axis);
+    let qa = d.dot(d);
+    let qb = 2.0 * w.dot(d);
+    let qc = w.dot(w) - circle.major * circle.major;
+    if qa <= EFF_ZERO {
+        return None;
+    }
+    let disc = qb * qb - 4.0 * qa * qc;
+    if disc.partial_cmp(&0.0) == Some(std::cmp::Ordering::Less) || disc.is_nan() {
+        return None;
+    }
+    let root = disc.max(0.0).sqrt();
+    let mut best: Option<Point3> = None;
+    for t in [(-qb - root) / (2.0 * qa), (-qb + root) / (2.0 * qa)] {
+        let c = on_line + dir * t;
+        if (c - v).dot(circle.along_wall) >= -tol {
+            continue;
+        }
+        if best.is_none_or(|p| c.distance(v) < p.distance(v)) {
+            best = Some(c);
+        }
+    }
+    best.map(|c| (c, n_between))
+}
+
+/// The centre of the ball of radius `r` that touches G, H and Y, for a cylinder H (`between`;
+/// `outside`: the ball rolls on it from outside), and H's unit normal out of the material
+/// there: where the ball's centre, moving on `circle` from the seam over Y, first comes to H's
+/// offset. `None` where it does not within half a turn, where the ball at the seam does not
+/// clear H, where the ball only grazes H (within `sin_tol`), or where it is no narrower than a
+/// cylinder it rolls within.
+///
+/// The squared distance from H's axis along the circle is a trigonometric polynomial of degree
+/// two in the angle from the start: over half a turn, on the circle's rational form, a quartic
+/// on `[0, 1]`, whose first root is isolated. It is then solved on the circle itself.
+fn ball_at_cylinder(
+    circle: &CentreCircle,
+    between: &BlendQuadric,
+    outside: bool,
+    r: f64,
+    tol: f64,
+    sin_tol: f64,
+) -> Option<(Point3, Vec3)> {
+    use std::cmp::Ordering::Greater;
+    let side = if outside { 1.0 } else { -1.0 };
+    let mut offset = *between;
+    offset.radius = between.radius + side * r;
+    // a NaN is not greater: none
+    if offset.radius.partial_cmp(&tol) != Some(Greater) {
+        return None;
+    }
+    let from_axis = |c: Point3| across(c - between.point, between.dir);
+    let clear = side * (from_axis(circle.start).length() - offset.radius);
+    if clear.partial_cmp(&tol) != Some(Greater) {
+        return None;
+    }
+    let e1 = across(circle.start - circle.origin, circle.axis)
+        .unitize()
+        .ok()?;
+    let mut e2 = circle.axis.cross(e1);
+    if e2.dot(circle.along_wall) > 0.0 {
+        e2 = -e2;
+    }
+    // |p0 + pa cos t + pb sin t|^2 - R^2 = h0 + h1 cos t + h2 sin t + h3 cos 2t + h4 sin 2t,
+    // over the circle's radius squared
+    let scale = 1.0 / circle.major;
+    let p0 = from_axis(circle.origin) * scale;
+    let pa = across(e1, between.dir);
+    let pb = across(e2, between.dir);
+    let reach = offset.radius * scale;
+    let h0 = p0.dot(p0) - reach * reach + 0.5 * (pa.dot(pa) + pb.dot(pb));
+    let (h1, h2) = (2.0 * p0.dot(pa), 2.0 * p0.dot(pb));
+    let (h3, h4) = (0.5 * (pa.dot(pa) - pb.dot(pb)), pa.dot(pb));
+    // with cos t = ((1 - s)^2 - s^2) / d, sin t = 2 s (1 - s) / d, d = (1 - s)^2 + s^2, times
+    // d^2: the quartic's Bernstein coefficients on [0, 1]
+    let crossings = bernstein_roots(&[
+        h0 + h1 + h3,
+        0.5 * h2 + h4,
+        h0 / 3.0 - h3,
+        0.5 * h2 - h4,
+        h0 - h1 + h3,
+    ]);
+    let s = crossings.first().copied()?;
+    let rest = 1.0 - s;
+    let whole = rest * rest + s * s;
+    let (cos, sin) = ((rest * rest - s * s) / whole, 2.0 * s * rest / whole);
+    let near = circle.origin + (e1 * cos + e2 * sin) * circle.major;
+    let centres = BlendQuadric {
+        kind: QuadricKind::Circle,
+        point: circle.origin,
+        dir: circle.axis,
+        radius: circle.major,
+        ..BlendQuadric::default()
+    };
+    let centre = curve_crosses_quadric(&centres, &offset, near, sin_tol)?;
+    if centre.distance(near).partial_cmp(&tol) == Some(Greater) {
+        return None;
+    }
+    let out = from_axis(centre).unitize().ok()?;
+    Some((centre, out * -side))
+}
+
 /// The quadric `face` lies on.
 fn face_quadric(k: &Kernel, b: &Brep, face: FaceId, tol: f64) -> Result<BlendQuadric> {
     let surface =
@@ -277,9 +423,10 @@ fn round_radius(solvers: &dyn BallSolvers, id: FilletSolverId) -> Result<Option<
 
 /// Whether the filleted `vertex` is a support change, and its ring and balls: four edges in
 /// the ring (`all_eus`), three blended (`solver_eus`) with equal constant convex rounds, the
-/// fourth a straight seam along which a plane W runs tangent into a cylinder Y wider than
-/// the ball; the face G beside W a plane square to Y's axis, the face H past Y a plane; and
-/// the ball on G and H (`B_G`'s) reaching Y on Y's side of the seam. `None` where any of that
+/// fourth a straight seam along which a plane W runs tangent into a cylinder Y, wider than
+/// the ball where the ball rolls within it; the face G beside W a plane square to Y's axis,
+/// the face H past Y a plane or a cylinder; and the ball on G and H (`B_G`'s) reaching Y on
+/// Y's side of the seam. `None` where any of that
 /// does not hold (the vertex stays the 4x3 corner). `tan_tol` is the corner's tangency
 /// tolerance, in radians.
 ///
@@ -375,16 +522,15 @@ pub fn classify_support_ball(
         return Ok(None);
     }
 
-    // the faces: G, H and W planes, Y a cylinder wider than the ball
+    // the faces: G and W planes, H a plane or a cylinder, Y a cylinder
     let q_floor = face_quadric(k, b, floor, tol)?;
     let q_between = face_quadric(k, b, between, tol)?;
     let q_wall = face_quadric(k, b, wall_face, tol)?;
     let q_cyl = face_quadric(k, b, cyl_face, tol)?;
     if q_floor.kind != QuadricKind::Plane
-        || q_between.kind != QuadricKind::Plane
+        || !matches!(q_between.kind, QuadricKind::Plane | QuadricKind::Cylinder)
         || q_wall.kind != QuadricKind::Plane
         || q_cyl.kind != QuadricKind::Cylinder
-        || q_cyl.radius.partial_cmp(&(r + tol)) != Some(std::cmp::Ordering::Greater)
     {
         return Ok(None);
     }
@@ -402,12 +548,16 @@ pub fn classify_support_ball(
         Ok(if (off - q.point).dot(n) > 0.0 { -n } else { n })
     };
     let n_floor = away(&q_floor, off_floor)?;
-    let n_between = away(&q_between, off_between)?;
     let n_wall = away(&q_wall, off_wall)?;
     // the ball beyond the cylinder (a concave cylinder: its normal out of the material
-    // toward its axis) or within it
-    let off_radius = across(off_cyl - q_cyl.point, q_cyl.dir.unitize()?).length();
-    let cylinder_out = if off_radius > q_cyl.radius { -1.0 } else { 1.0 };
+    // toward its axis) or within it, where the cylinder is to be wider than the ball
+    let cylinder_out = if rolls_outside(&q_cyl, off_cyl, r) {
+        -1.0
+    } else if q_cyl.radius.partial_cmp(&(r + tol)) == Some(std::cmp::Ordering::Greater) {
+        1.0
+    } else {
+        return Ok(None);
+    };
     let axis = q_cyl.dir.unitize()?;
     let axis_point = q_cyl.point;
     let big_r = q_cyl.radius;
@@ -444,46 +594,29 @@ pub fn classify_support_ball(
         return Ok(None);
     }
 
-    // C: on G's and H's offsets (their line) at the major radius from the axis, on Y's side
-    // of the seam (behind the seam from B_W's edge)
-    let g = n_floor.dot(n_between);
-    if 1.0 + g <= EFF_ZERO {
-        return Ok(None);
-    }
-    let Ok(dir) = n_floor.cross(n_between).unitize() else {
-        return Ok(None);
-    };
-    let on_line = v - (n_floor + n_between) * (r / (1.0 + g));
-    let w = across(on_line - axis_point, axis);
-    let d = across(dir, axis);
-    let qa = d.dot(d);
-    let qb = 2.0 * w.dot(d);
-    let qc = w.dot(w) - major * major;
-    if qa <= EFF_ZERO {
-        return Ok(None);
-    }
-    let disc = qb * qb - 4.0 * qa * qc;
-    if disc.partial_cmp(&0.0) == Some(std::cmp::Ordering::Less) || disc.is_nan() {
-        return Ok(None);
-    }
-    let root = disc.max(0.0).sqrt();
+    // C: the ball on G and Y rolls on from the seam (behind the seam from B_W's edge) until it
+    // touches H
     let e_w = edge_of(b, eu_w, OP_CLASSIFY)?;
-    let along_wall = super::mixed::leaving(k, b, e_w, vertex, OP_CLASSIFY)?;
-    let mut best: Option<Point3> = None;
-    for t in [(-qb - root) / (2.0 * qa), (-qb + root) / (2.0 * qa)] {
-        let c = on_line + dir * t;
-        if (c - v).dot(along_wall) >= -tol {
-            continue;
-        }
-        if best.is_none_or(|p| c.distance(v) < p.distance(v)) {
-            best = Some(c);
-        }
-    }
-    let Some(centre) = best else {
+    let circle = CentreCircle {
+        origin: seam_foot,
+        axis,
+        major,
+        start: seam_centre,
+        along_wall: super::mixed::leaving(k, b, e_w, vertex, OP_CLASSIFY)?,
+    };
+    let ball = if q_between.kind == QuadricKind::Plane {
+        let n_between = away(&q_between, off_between)?;
+        ball_at_plane(&circle, axis_point, v, n_floor, n_between, r, tol)
+    } else {
+        let outside = rolls_outside(&q_between, off_between, r);
+        ball_at_cylinder(&circle, &q_between, outside, r, tol, sin_tol)
+    };
+    let Some((centre, n_between)) = ball else {
         return Ok(None);
     };
     let foot = axis_point + axis * (centre - axis_point).dot(axis);
-    if foot.distance(seam_foot) > tol {
+    // the ball rolls square to the axis: G is not to lean by the time it gets there
+    if foot.distance(seam_foot) > tol || n_floor.dot(centre - seam_centre).abs() > tol {
         return Ok(None);
     }
     let Ok(out) = across(centre - foot, axis).unitize() else {
@@ -755,7 +888,7 @@ impl FilletCorner {
 }
 
 /// The vertex use of `fv` at the end of a rail of geometry `g`.
-fn rail_vertexuse(
+pub(super) fn rail_vertexuse(
     pseudo: &FilletBrep,
     fv: VertexId,
     g: FilletGeomId,
@@ -769,7 +902,7 @@ fn rail_vertexuse(
 /// each vertex use of a round's rail there, solved onto `centre` on both its offset
 /// surfaces (as the Ball places its contacts). Returns the uv of `fv`'s own rail side on its
 /// face, from the first rail there.
-fn sections_through(
+pub(super) fn sections_through(
     k: &Kernel,
     pseudo: &mut FilletBrep,
     solvers: &dyn BallSolvers,
@@ -836,7 +969,7 @@ fn sections_through(
 ///
 /// # Errors
 ///
-/// `SM_ERR` where the corner is not as its topology made it, a base vertex lies farther
+/// `SM_ERR` where the corner is not as its topology made it, `Vs` or `Vb` lies farther
 /// than ten times the tolerance from its contact, or a section's offset point cannot be
 /// solved onto its centre; those of the evaluations and the point solves.
 pub fn place_support_ball_vertices(
@@ -862,12 +995,10 @@ pub fn place_support_ball_vertices(
             return Err(bad_input(OP_PLACE, CornerInput::VertexNotProcessed, None));
         }
     }
-    // the base's crossings are the contacts
-    for (fv, want) in [
-        (pc, geo.on_between),
-        (vs, geo.seam_on_wall),
-        (vb, geo.seam_on_floor),
-    ] {
+    // the base's crossings are the contacts, but for Pc: the rails on H cross at the contact and
+    // at its mirror image across the seam, as far from the vertex, and the base's guess can lead
+    // to either. The sections at C are solved from there, and hold only on both rounds' offsets
+    for (fv, want) in [(vs, geo.seam_on_wall), (vb, geo.seam_on_floor)] {
         if pseudo.vertex_point(fv)?.distance(want) > 10.0 * tol {
             return Err(unbuildable(OP_PLACE, CornerStep::BallContactOffVertex));
         }

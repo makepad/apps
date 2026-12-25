@@ -1,18 +1,18 @@
 Solidsync-Patch: 0028 chamfer-wall-plane
 Crate: upstream/blend
 What: The traced chamfer tries the closed form of patch 0023 before it solves a chord at every station, as the round already does.
-Refreshed-At: 643b185a3f785f4c4a860adfb9b38850d3d722bc
+Refreshed-At: 0db854caa3cfd1ff76abb815bbcfdec08e13965e
 Why: A traced chamfer that patch 0029 does not take still gets the compact net.
 Guard: makepad-csg-brep-model/lib::ellipse_and_circle_extrude_top_bevel_fast_and_watertight; makepad-csg-brep-model/lib::ellipse_near_curvature_limit_builds_compact_and_overflow_refuses_instantly
 Upstreamable: yes: the chamfer's counterpart of the round's existing call
-Files: src/blend/fillet_solver/p1.rs base=cb354975ea99d8e7d3a7509e477dab549286067530100f8aba3c9690fda45194 result=918af765b43f54393ba3167198e1549fd30a34f2f5f47b5061e33e91de683fe5
-Files: src/blend/fillet_standard_solver/p2.rs base=d3955449013bd59d18532aba710d10f32b64b3663cf2e1b8224121a482515a86 result=e982b8507aae91fa928ac2a678e6ba0164d05ed834a612341b97898614a8a96f
+Files: src/blend/fillet_solver/p1.rs base=0e31a76bbf00152150b584270b4f8a4720dc9221099c8df562d39a4eb18401ca result=55a11790d4dc2da79f14d1eb1f379f270af710bce621e78d939e9d33c44331de
+Files: src/blend/fillet_standard_solver/p2.rs base=c68016091169d0f1fa01f32e3a89be48915608e354bd4f6324910a7b623b5be2 result=b0f1d99407d709ca0ea8c24223d9c9e1e2f83afc35fe533843ebf5e0670691d0
 ---
 diff --git a/src/blend/fillet_solver/p1.rs b/src/blend/fillet_solver/p1.rs
-index 86dde8e..d9440b3 100644
+index 5999fc6..90d49b8 100644
 --- a/src/blend/fillet_solver/p1.rs
 +++ b/src/blend/fillet_solver/p1.rs
-@@ -497,7 +497,8 @@ impl FilletSurfaceGenerator {
+@@ -498,7 +498,8 @@ impl FilletSurfaceGenerator {
              }
          }
          // (a chamfer between NURBS faces is its definition, the chord: #2486)
@@ -23,10 +23,10 @@ index 86dde8e..d9440b3 100644
                  k,
                  approx_tol_3d,
 diff --git a/src/blend/fillet_standard_solver/p2.rs b/src/blend/fillet_standard_solver/p2.rs
-index 42b7512..852eeb6 100644
+index f1028bb..6bdab71 100644
 --- a/src/blend/fillet_standard_solver/p2.rs
 +++ b/src/blend/fillet_standard_solver/p2.rs
-@@ -3699,7 +3699,7 @@ impl super::p1::LinearCrossSectionFsg {
+@@ -4317,7 +4317,7 @@ impl super::p1::LinearCrossSectionFsg {
          k: &Kernel,
          approx_tol_3d: f64,
          solver_type: FilletSolverType,
@@ -35,15 +35,16 @@ index 42b7512..852eeb6 100644
          rails: [&mut BSplineCurve; 2],
          surfaces: [&Surface; 2],
          uv: [&mut BSplineCurve; 2],
-@@ -3827,6 +3827,28 @@ impl super::p1::LinearCrossSectionFsg {
-                 chamfer,
-             );
+@@ -4488,6 +4488,29 @@ impl super::p1::LinearCrossSectionFsg {
+                 return Ok(Some(made.surface));
+             }
          }
 +        // a straight chord between a plane and a wall pushed straight out of it: the chamfer on
 +        // the profile's own parameter, its rows in closed form and its edges one compact spline
-+        // each (`fillet_section::wall_plane`); anything else falls through to `build_chord`
++        // each (`fillet_section::wall_plane`); anything else falls through to `build_chord`, and so
++        // does a chamfer whose face is its net alone
 +        let [uv_a, uv_b] = uv;
-+        {
++        if !on_net {
 +            use crate::blend::fillet_section::wall_plane::wall_and_plane_chamfer;
 +            match wall_and_plane_chamfer(
 +                k,
@@ -61,6 +62,6 @@ index 42b7512..852eeb6 100644
 +            }
 +        }
 +        let uv = [uv_a, uv_b];
-         let mut gn = GnSectionFsg::chord();
-         gn.build_chord(
-             k,
+         // too large for a held angle: a foot turns back on the round. The certificate cannot prove
+         // that strip, and takes seconds to find so at each size tried
+         if on_angle {

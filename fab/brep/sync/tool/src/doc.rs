@@ -33,7 +33,7 @@ fn rule_table(t: &Table) -> String {
     }
     row("M1", "Generate the local manifest from the crate and workspace manifests. Check sections, local lint settings, rust-version presence and dependency mappings.",
         format!("One manifest per crate, {} dependency mappings", t.dependencies.len()));
-    row("F1", "Check the crate-level prohibition on unsafe code.", "Exactly one per library".into());
+    row("F1", "Check the crate-level prohibition on unsafe code in the patched sources.", "Exactly one per library".into());
     row("I1", "Count serde helpers and thiserror forms across kept production and test code.",
         format!("Only the {} reviewed kinds", t.inventory.i1.len()));
     row("I2", "Count production capability sites before and after the queue. Check the patches' increase against the installed pin.",

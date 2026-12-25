@@ -63,6 +63,43 @@
         assert!(along.values().iter().all(|x| x.abs() < 1e-12), "{along:?}");
     }
 
+    /// Principal curvatures against closed forms: a sphere of radius 4 bends 1/4 every way (away
+    /// from its outward natural normal, so -1/4 twice), a cylinder of radius 5 bends 1/5 across
+    /// its axis and not at all along it, and a plane not at all.
+    #[test]
+    fn principal_curvatures_match_the_closed_forms() {
+        let at = |s: Surface, uv: [f64; 2]| {
+            let d = SurfaceEval::new(&s)
+                .unwrap()
+                .partials(uv[0], uv[1])
+                .unwrap();
+            principal_curvatures(&d).unwrap()
+        };
+        let [k1, k2] = at(
+            Surface::Sphere {
+                frame: frame(),
+                radius: 4.0,
+            },
+            [0.7, 0.3],
+        );
+        assert!(near(k1, -0.25) && near(k2, -0.25), "sphere {k1} {k2}");
+        let [k1, k2] = at(
+            Surface::Cylinder {
+                frame: frame(),
+                radius: 5.0,
+            },
+            [1.1, 2.0],
+        );
+        assert!(near(k1, 0.0) && near(k2, -0.2), "cylinder {k1} {k2}");
+        let plane = Surface::Plane {
+            origin: [1., 2., 3.],
+            u_axis: [1., 0., 0.],
+            v_axis: [0., 1., 0.],
+        };
+        let [k1, k2] = at(plane, [3.0, -2.0]);
+        assert!(k1.abs() < 1e-12 && k2.abs() < 1e-12, "plane {k1} {k2}");
+    }
+
     /// The graph `z = x³/6 + x⁴/12`, an exact quartic Bézier in x and straight in y, has h″ = 0,
     /// h‴ = 1 and h⁗ = 2 at the origin: curvature 0, its change 1 and the change's rate 2 along x.
     #[test]

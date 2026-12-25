@@ -471,6 +471,43 @@
         }
     }
 
+    /// A turn or a mirror times one scale is a similarity at any size; a stretch or a shear of
+    /// `1e-9` is none, nor is a map that is not finite or flattens everything.
+    #[test]
+    fn a_similarity_is_a_rotation_or_reflection_times_one_scale() {
+        let similar = |x: [f64; 3], y: [f64; 3], z: [f64; 3]| {
+            let row = |[a, b, c]: [f64; 3]| [a, b, c, 0.0];
+            let m = [row(x), row(y), row(z), [1.0e5, -2.0e5, 3.0e5, 1.0]];
+            Transform { m }.is_similarity()
+        };
+        for k in [1.0e-6, 1.0, 25.4, 1.0e6] {
+            let (c, s) = (0.8 * k, 0.6 * k);
+            assert!(
+                similar([c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, k]),
+                "turn {k}"
+            );
+            assert!(
+                similar([c, s, 0.0], [s, -c, 0.0], [0.0, 0.0, k]),
+                "mirror {k}"
+            );
+            let off = 1.0e-9 * k;
+            assert!(
+                !similar([k, 0.0, 0.0], [0.0, k, 0.0], [0.0, 0.0, k + off]),
+                "stretch {k}"
+            );
+            assert!(
+                !similar([k, 0.0, 0.0], [off, k, 0.0], [0.0, 0.0, k]),
+                "shear {k}"
+            );
+        }
+        assert!(!similar(
+            [f64::NAN, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0]
+        ));
+        assert!(!similar([0.0; 3], [0.0; 3], [0.0; 3]));
+    }
+
     #[test]
     fn rigid_maps_include_reflections_but_reject_scale_shear_and_hostile_entries() {
         let rigid = |m: Transform| m.is_rigid(1e-6, 1e-12);
@@ -1088,6 +1125,35 @@
         );
         assert_eq!(
             left_side_inside_circle_2d(c, 3.04, f64::NAN, c, 3.04, 1e-9),
+            None
+        );
+    }
+
+    /// Two circles of radius 10 with centres 15 apart cross at (7.5, +-6.61): the piece of each
+    /// inside the other is the shorter and faces the other's centre. A small circle mostly inside
+    /// a large one has its longer piece inside, so its shorter piece faces away. No direction, no
+    /// piece.
+    #[test]
+    fn the_shorter_piece_of_a_crossed_circle_faces_the_crossings() {
+        let y = (100.0_f64 - 56.25).sqrt();
+        assert_eq!(
+            shorter_piece_middle_2d([0.0, 0.0], 10.0, [15.0, 0.0], [7.5, y]),
+            Some([10.0, 0.0])
+        );
+        assert_eq!(
+            shorter_piece_middle_2d([15.0, 0.0], 10.0, [0.0, 0.0], [7.5, -y]),
+            Some([5.0, 0.0])
+        );
+        // Radius 3 about (8, 0) crosses radius 10 about the origin at x = 155/16, past its centre.
+        let x = (100.0 - 9.0 + 64.0) / 16.0;
+        let h = (100.0_f64 - x * x).sqrt();
+        assert!(x < 10.0);
+        assert_eq!(
+            shorter_piece_middle_2d([8.0, 0.0], 3.0, [0.0, 0.0], [x, h]),
+            Some([11.0, 0.0])
+        );
+        assert_eq!(
+            shorter_piece_middle_2d([1.0, 2.0], 3.0, [1.0, 2.0], [4.0, 2.0]),
             None
         );
     }

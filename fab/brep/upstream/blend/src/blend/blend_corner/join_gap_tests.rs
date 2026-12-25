@@ -62,6 +62,27 @@
     }
 
     #[test]
+    fn a_curvature_over_a_square_is_bounded_from_above() {
+        // `fma` rounds once, so its sign is the sign of the exact `r den^2 - num`: with `den^2`
+        // exact (an integer below 2^26), it proves `r >= num / den^2` exactly.
+        for den in 1..=200_u32 {
+            let den = f64::from(den);
+            for num in [1.0, 2.0, 3.0, 7.0, 10.0, 0.1, 1e-3, 123.456, 1e9] {
+                let r = over_square(num, den);
+                assert!(r.mul_add(den * den, -num) >= 0.0, "{num} / {den}^2 <= {r}");
+                assert!(
+                    r <= num / (den * den) * (1.0 + 1e-14),
+                    "{num} / {den}^2: {r}"
+                );
+            }
+        }
+        // the old form rounded the square up, which made the quotient smaller than the exact
+        // one: 1 / 5^2 came out below 1 / 25
+        let old = up(1.0 / up(25.0, 1), 1);
+        assert!(old.mul_add(25.0, -1.0) < 0.0, "{old}");
+    }
+
+    #[test]
     fn the_sagitta_exceeds_the_quadratic_term() {
         // k x^2 / (1 + sqrt(1 - k^2 x^2)) > k x^2 / 2, by 7% near k x = 1/2
         let sag = sagitta(1.0, 0.499).unwrap();

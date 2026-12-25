@@ -56,6 +56,14 @@
             (SurfaceFailure::Failed("x"), SM_ERR),
             (SurfaceFailure::Missing("x"), SM_ERR_NULL_POINTER),
             (SurfaceFailure::InvalidValue("x"), SM_ERR_INVALID_INPUT),
+            (
+                SurfaceFailure::PlaneOffsetDisplacementNotFinite,
+                SM_ERR_INVALID_INPUT,
+            ),
+            (
+                SurfaceFailure::WallTrimRailKnotsIncompatible,
+                SM_ERR_INVALID_INPUT,
+            ),
             (SurfaceFailure::OutsideDomain("x"), SM_ERR_OUTSIDE_OF_DOMAIN),
             (SurfaceFailure::OffSurface("x"), SM_ERR_NOT_WITHIN_TOLERANCE),
         ];
@@ -543,7 +551,7 @@
             (
                 SurfaceFailure::OperationNotTaken,
                 SM_ERR,
-                ErrorKind::InvalidInput,
+                ErrorKind::Unsupported,
             ),
             (
                 SurfaceFailure::LineCrossingSingular,
@@ -609,7 +617,7 @@
             (
                 SurfaceFailure::NoPolarConverter,
                 SM_ERR_NULL_POINTER,
-                ErrorKind::Failed,
+                ErrorKind::Unsupported,
             ),
             (SurfaceFailure::NotACylinder, SM_ERR, ErrorKind::Unsupported),
             (

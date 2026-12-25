@@ -29,8 +29,11 @@
 //!
 //! Deviations: not upstream (the whole module).
 
+use crate::curve::composite_curve::CompositeCurve;
+use crate::curve::curve::CurveKind;
 use crate::nurbs::crv_tool::p2::KnotMap;
 use crate::topology::{EdgeId, FaceId};
+use crate::Result;
 
 /// Why a skin's side faces were not traced to their profile curves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,7 +120,44 @@ pub(crate) enum Segment {
 #[derive(Debug)]
 pub(crate) struct LoopSpans {
     pub(crate) breaks: Vec<f64>,
+    pub(crate) linear_breaks: Vec<f64>,
     pub(crate) segments: Vec<Segment>,
+}
+
+impl LoopSpans {
+    /// Record only joins between two exact line segments for the finer wall split.
+    ///
+    /// # Errors
+    ///
+    /// Those of the segments' B-spline degree and control point queries.
+    pub(crate) fn new(
+        composite: &CompositeCurve,
+        breaks: Vec<f64>,
+        segments: Vec<Segment>,
+    ) -> Result<Self> {
+        let mut linear = Vec::new();
+        for segment in composite.segments() {
+            linear.push(match segment.curve.kind() {
+                CurveKind::Line(_) => true,
+                CurveKind::BSpline(b) => b.degree()? == 1 && b.control_points()?.len() == 2,
+                _ => false,
+            });
+        }
+        let linear_breaks = linear
+            .windows(2)
+            .zip(breaks.iter().skip(1))
+            .filter_map(|(pair, &value)| {
+                pair.first()
+                    .zip(pair.get(1))
+                    .and_then(|(&left, &right)| (left && right).then_some(value))
+            })
+            .collect();
+        Ok(Self {
+            breaks,
+            linear_breaks,
+            segments,
+        })
+    }
 }
 
 /// Whether `v` is one of `knots`, bit for bit.

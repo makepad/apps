@@ -171,9 +171,14 @@ use crate::nurbs::b_spline_curve::p1::NurbCircleParam;
 use crate::nurbs::b_spline_curve::{BSplineCurve, ControlPointForm};
 use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
 use crate::nurbs::b_spline_surface_n_lib::p2::{EvaluateFlags, OrientType, SkinnedSurfaceOptions};
+use crate::nurbs::crv_basic::Curve as NurbCurve;
 use crate::nurbs::crv_fit::p1::ParamMethod;
 use crate::nurbs::knots::Side;
+use crate::nurbs::math::{CPoint, NOW, NOZ};
+use crate::nurbs::srf_basic::Direction as NurbDirection;
+use crate::nurbs::srf_tool;
 use crate::surface::offset_surface::SS_UNKNOWN;
+use crate::surface::procedural_blend::chamfer::StationSize;
 use crate::surface::surface::p1::zone_tol_3d;
 use crate::surface::surface::p3::{out_of_bounds_enabled, set_out_of_bounds_enabled};
 use crate::surface::surface::p5::{SS_UMAX, SS_UMIN};
@@ -319,8 +324,10 @@ impl SolverRails for FilletSolver {
 
     fn set_offsets(&mut self, radius: f64) -> Result<()> {
         self.check_station_radius(radius, OP)?;
-        for rail in 0..2 {
-            let d = radius * self.orientation(rail)?;
+        // each rail's offset is the radius times the station's weight for it (T-7073)
+        let [w0, w1] = self.station_weights;
+        for (rail, r) in [(0, radius * w0), (1, radius * w1)] {
+            let d = r * self.orientation(rail)?;
             self.rail_mut(rail)?.set_offset_distance(d);
         }
         Ok(())
@@ -1302,6 +1309,11 @@ impl ConstantDistanceFs {
             .copied()
             .ok_or_else(|| SolidError::invalid_input(OP, "no user doubles"))?;
 
+        // Not upstream (T-7073): two different station offsets are the radius times the
+        // multiples the solve that found the point stamped on it
+        if let Some(weights) = self.solver.station_weights_of(tsect_pnt) {
+            self.solver.station_weights = weights;
+        }
         // save fillet radius and set OffsetSurface Offset distances
         self.solver.set_offsets(radius)?;
         Ok(radius)
@@ -1423,13 +1435,65 @@ impl ConstantDistanceFs {
         // set sDiff1 = vector between current rail points (desire sDiff1.Length == m_dDistance
         let diff1 = p_f - p_g;
 
-        // set sDiff2 = vector between points on the fillet center curve (desire sDiff2.Length == 0.0)
-        let diff2 = diff1 + radius * (n_f - n_g);
+        // Not upstream (T-7073): two different offsets held at every station. The radius is the
+        // one that stays positive, and each rail's offset is `w(p)` times it, `p = nF . nG`; the
+        // weights and their derivatives enter the centre's rows (`(1, 0)` otherwise).
+        let unequal = self.solver.station_size().filter(|size| !size.one_offset());
+        let tangent = |_| {
+            SolidError::blend_trace(
+                OP_CD_JAC,
+                TraceFailure::EdgeFacesTangent {
+                    dot: Some(n_f.dot(n_g)),
+                },
+            )
+        };
+        let scaled = match unequal {
+            Some(size) => Some((size, size.scale(n_f.dot(n_g)).map_err(tangent)?)),
+            None => None,
+        };
+        let ([w0, w1], [dw0, dw1]) = scaled
+            .as_ref()
+            .map_or(([1.0; 2], [0.0; 2]), |(_, s)| (s.weights, s.d_weights));
 
-        let (value, row, diverged) = if let Some(setback) = self.solver.station_setback() {
+        // set sDiff2 = vector between points on the fillet center curve (desire sDiff2.Length == 0.0)
+        let diff2 = diff1 + radius * (w0 * n_f - w1 * n_g);
+
+        // what the radius misses its value by, times `per`, is the last equation
+        let (value, per, row, diverged) = if let Some((size, scale)) = scaled {
+            let target = scale.radius;
+            // For a distance and an angle the radius is `c / D(p)`, `c = d cos theta`, and `D`
+            // nears 0 where the wedge leaves the angle little room: there `r - c / D` is far from
+            // linear in the feet and Newton leaves the section. `D r - c`, the same root, is not:
+            // its derivative is `D dr + r D' dp`, `D' = -D (dr/dp) / (c / D)`.
+            let (per, dr_dp) = match size {
+                StationSize::Setbacks(_) => (1.0, scale.d_radius),
+                StationSize::Angle(held) => (
+                    held.distance * crate::math::det::cos(held.angle) / target,
+                    scale.d_radius * radius / target,
+                ),
+            };
+            let widest = match size {
+                StationSize::Setbacks([a, b]) => a.max(b),
+                // the chord is no longer than the two offsets' lengths together
+                StationSize::Angle(held) => held.distance.max(target * (w0.abs() + w1.abs())),
+            };
+            (
+                radius - target,
+                per,
+                (
+                    -per * dr_dp * n_g.dot(unit_n_f_du),
+                    -per * dr_dp * n_g.dot(unit_n_f_dv),
+                    -per * dr_dp * n_f.dot(unit_n_g_du),
+                    -per * dr_dp * n_f.dot(unit_n_g_dv),
+                    per,
+                ),
+                diff1.length() > 20.0 * widest,
+            )
+        } else if let Some(setback) = self.solver.station_setback() {
             let (target, dr_dp) = equal_setback_radius(setback, [n_f, n_g])?;
             (
                 radius - target,
+                1.0,
                 (
                     -dr_dp * n_g.dot(unit_n_f_du),
                     -dr_dp * n_g.dot(unit_n_f_dv),
@@ -1443,6 +1507,7 @@ impl ConstantDistanceFs {
             let value = diff1.dot(diff1) - self.distance * self.distance;
             (
                 value,
+                1.0,
                 (
                     2.0 * diff1.dot(du_f),
                     2.0 * diff1.dot(dv_f),
@@ -1460,28 +1525,31 @@ impl ConstantDistanceFs {
             let s1 = add(surf1_off, 1, OP)?;
             let s2 = add(surf2_off, 1, OP)?;
 
+            // the centre's columns: with the offsets `w(p) R`, moving a foot also turns the
+            // weights through `p` (`dw = 0` for equal offsets, upstream's rows)
+            let turn = radius * dw0 * n_f - radius * dw1 * n_g;
+            let c_uf = du_f + radius * w0 * unit_n_f_du + turn * n_g.dot(unit_n_f_du);
+            let c_vf = dv_f + radius * w0 * unit_n_f_dv + turn * n_g.dot(unit_n_f_dv);
+            let c_ug = -du_g - radius * w1 * unit_n_g_du + turn * n_f.dot(unit_n_g_du);
+            let c_vg = -dv_g - radius * w1 * unit_n_g_dv + turn * n_f.dot(unit_n_g_dv);
+            let c_r = w0 * n_f - w1 * n_g;
+            // the first offset point `F + w0 R nF`, beyond its motion at a fixed offset
+            self.solver.station_rates = unequal
+                .filter(|size| matches!(size, StationSize::Angle(_)))
+                .map(|_| {
+                    let turned = |dp: f64| radius * dw0 * dp * n_f;
+                    [
+                        (surf1_off, turned(n_g.dot(unit_n_f_du))),
+                        (s1, turned(n_g.dot(unit_n_f_dv))),
+                        (surf2_off, turned(n_f.dot(unit_n_g_du))),
+                        (s2, turned(n_f.dot(unit_n_g_dv))),
+                        (last_column, w0 * n_f),
+                    ]
+                });
             for (a, b, c, d, e) in [
-                (
-                    du_f.x + radius * unit_n_f_du.x,
-                    dv_f.x + radius * unit_n_f_dv.x,
-                    -du_g.x - radius * unit_n_g_du.x,
-                    -dv_g.x - radius * unit_n_g_dv.x,
-                    n_f.x - n_g.x,
-                ),
-                (
-                    du_f.y + radius * unit_n_f_du.y,
-                    dv_f.y + radius * unit_n_f_dv.y,
-                    -du_g.y - radius * unit_n_g_du.y,
-                    -dv_g.y - radius * unit_n_g_dv.y,
-                    n_f.y - n_g.y,
-                ),
-                (
-                    du_f.z + radius * unit_n_f_du.z,
-                    dv_f.z + radius * unit_n_f_dv.z,
-                    -du_g.z - radius * unit_n_g_du.z,
-                    -dv_g.z - radius * unit_n_g_dv.z,
-                    n_f.z - n_g.z,
-                ),
+                (c_uf.x, c_vf.x, c_ug.x, c_vg.x, c_r.x),
+                (c_uf.y, c_vf.y, c_ug.y, c_vg.y, c_r.y),
+                (c_uf.z, c_vf.z, c_ug.z, c_vg.z, c_r.z),
                 row,
             ] {
                 set_j(j, i, surf1_off, a, OP)?;
@@ -1495,7 +1563,7 @@ impl ConstantDistanceFs {
 
         // Compute function values - distance vector between offset points on fillet center curve
         //                           distance between points on rail curves
-        for v in [diff2.x, diff2.y, diff2.z, value] {
+        for v in [diff2.x, diff2.y, diff2.z, per * value] {
             set_f(f, *num_equations, v, OP)?;
             *num_equations = add(*num_equations, 1, OP)?;
         }
@@ -1513,6 +1581,7 @@ impl ConstantDistanceFs {
         }
 
         // set offset surface distances = current radius solution
+        self.solver.station_weights = [w0, w1];
         self.solver.set_offsets(radius)?;
 
         // See if we have converged
@@ -1537,7 +1606,9 @@ impl ConstantDistanceFs {
     /// appended, and `surface2_index` becomes the old guess count. Then always:
     /// the radius is nonnegative, bounded above by `10 L` for a chord and free to
     /// take any finite value for equal setbacks. A `false` periodicity is appended
-    /// and the initial radius `L sqrt(2) / 2` sets both offsets (with orientations).
+    /// and the initial radius (`L sqrt(2) / 2`, or the local station offset from the
+    /// base normals at `(uv0, uv1)` when station-wise setbacks are active) sets both
+    /// offsets (with orientations).
     ///
     /// # Errors
     ///
@@ -1598,7 +1669,7 @@ impl ConstantDistanceFs {
         // For equal setbacks the radius is d cot(phi / 2), unbounded as the
         // normal separation phi decreases to zero. The reference wedge only
         // seeds the solve, so retain the whole nonnegative finite range.
-        let upper = if self.solver.station_setback().is_some() {
+        let upper = if self.solver.station_size().is_some() {
             f64::MAX
         } else {
             self.distance * 10.0
@@ -1606,7 +1677,42 @@ impl ConstantDistanceFs {
         *interval_mut(intervals, add(surface2_index, 2, OP)?, OP)? =
             Extent1d::from_min_max(0.0, upper);
         periodicities.push(false);
-        let approx_radius = self.distance * 2.0_f64.sqrt() / 2.0;
+        let mut approx_radius = self.distance * 2.0_f64.sqrt() / 2.0;
+        if let Some(size) = self.solver.station_size() {
+            let uv0_idx = if rail_index == 0 {
+                surface1_index
+            } else {
+                surface2_index
+            };
+            let uv1_idx = if rail_index == 0 {
+                surface2_index
+            } else {
+                surface1_index
+            };
+            if let (Ok(uv0), Ok(uv1)) = (uv_at(guess_t, uv0_idx, OP), uv_at(guess_t, uv1_idx, OP)) {
+                let mut inward = [Vec3::ZERO; 2];
+                let mut ok = true;
+                for (rail, (n_slot, uv)) in inward.iter_mut().zip([uv0, uv1]).enumerate() {
+                    let orient = self.solver.orientation(rail)?;
+                    let surf = &mut self.solver.rail_mut(rail)?.surface;
+                    match surf.evaluate_normal_extending(k, uv, Side::Left, Side::Left) {
+                        Ok(n) => *n_slot = orient * n,
+                        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    let p = inward[0].dot(inward[1]);
+                    if let Ok(scale) = size.scale(p) {
+                        approx_radius = scale.radius;
+                        self.solver.station_weights = scale.weights;
+                    }
+                }
+            }
+        }
         self.solver.set_offsets(approx_radius)?;
 
         guess_t.push(approx_radius);
@@ -2570,7 +2676,373 @@ pub(crate) fn circle_swept_or_revolved(
             }
         }
     }
+    if sweep && !rails_match_linear_param(rail1, rail2, approx_tol_3d)? {
+        sweep = false;
+    }
+    if revolve {
+        if let Some((ref_frame, _, _, end_ang)) = &arc {
+            if !rails_match_revolve_param(k, ref_frame, *end_ang, rail1, rail2, approx_tol_3d)? {
+                revolve = false;
+            }
+        }
+    }
     Ok((sweep, revolve, arc))
+}
+
+/// Maximum polynomial degree supported by the whole-span Bernstein synchronization bound.
+const MAX_BERNSTEIN_SYNC_DEGREE: usize = 16;
+
+/// Maximum binary subdivision depth used to tighten the Bernstein hull on a Bezier span.
+const MAX_BERNSTEIN_SYNC_DEPTH: usize = 8;
+
+/// Exact binomial coefficient `C(n, k)` for `n <= MAX_BERNSTEIN_SYNC_DEGREE`.
+fn sync_binom(n: usize, k: usize) -> f64 {
+    let k = k.min(n.saturating_sub(k));
+    let mut c = 1.0;
+    for i in 1..=k {
+        c = c * (n + 1 - i) as f64 / i as f64;
+    }
+    c
+}
+
+/// Converts a NURBS control point into its homogeneous coordinates `[wx, wy, wz, w]` with
+/// positive finite weight.
+fn cpoint_homogeneous(cp: CPoint) -> Option<[f64; 4]> {
+    let z = if cp.z == NOZ { 0.0 } else { cp.z };
+    let w = if cp.w == NOW { 1.0 } else { cp.w };
+    if !(cp.x.is_finite() && cp.y.is_finite() && z.is_finite() && w.is_finite() && w > 0.0) {
+        return None;
+    }
+    Some([cp.x, cp.y, z, w])
+}
+
+/// Splits a homogeneous Bezier polygon at `s` in `[0, 1]` via de Casteljau's algorithm.
+fn de_casteljau_split_homogeneous(pts: &[[f64; 4]], s: f64) -> (Vec<[f64; 4]>, Vec<[f64; 4]>) {
+    let mut work: Vec<[f64; 4]> = pts.to_vec();
+    let n = work.len();
+    let mut left = Vec::new();
+    let mut right = Vec::new();
+    let om = 1.0 - s;
+    for level in 0..n {
+        if let Some(&first) = work.first() {
+            left.push(first);
+        }
+        if let Some(&last) = work.get(n - 1 - level) {
+            right.push(last);
+        }
+        for i in 0..(n - 1 - level) {
+            if let (Some(&a), Some(&b)) = (work.get(i), work.get(i + 1)) {
+                if let Some(slot) = work.get_mut(i) {
+                    *slot = [
+                        om * a[0] + s * b[0],
+                        om * a[1] + s * b[1],
+                        om * a[2] + s * b[2],
+                        om * a[3] + s * b[3],
+                    ];
+                }
+            }
+        }
+    }
+    right.reverse();
+    (left, right)
+}
+
+/// Restricts a homogeneous Bezier polygon from `[0, 1]` to `[s0, s1]`.
+fn restrict_bezier_homogeneous(pts: &[[f64; 4]], s0: f64, s1: f64) -> Vec<[f64; 4]> {
+    if s0 <= 0.0 && s1 >= 1.0 {
+        return pts.to_vec();
+    }
+    if s0 <= 0.0 {
+        return de_casteljau_split_homogeneous(pts, s1).0;
+    }
+    if s1 >= 1.0 {
+        return de_casteljau_split_homogeneous(pts, s0).1;
+    }
+    let (_, tail) = de_casteljau_split_homogeneous(pts, s0);
+    let rel = ((s1 - s0) / (1.0 - s0)).clamp(0.0, 1.0);
+    de_casteljau_split_homogeneous(&tail, rel).0
+}
+
+/// Euclidean distance between two homogeneous points `[wx, wy, wz, w]` with `w > 0`.
+fn homogeneous_point_dist(a: [f64; 4], b: [f64; 4]) -> f64 {
+    let dx = a[0] / a[3] - b[0] / b[3];
+    let dy = a[1] / a[3] - b[1] / b[3];
+    let dz = a[2] / a[3] - b[2] / b[3];
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+/// Proves whether two rational Bezier spans `a(s) = P(s)/w(s)` and `b(s) = Q(s)/v(s)` stay
+/// within `tol` everywhere on `s in [0, 1]`.
+///
+/// The difference `a(s) - b(s) = D(s) / W(s)` has numerator `D(s) = P(s) v(s) - Q(s) w(s)`
+/// and positive denominator `W(s) = w(s) v(s)` of degree `p + q`. Because the Bernstein
+/// basis functions are non-negative and `W_k > 0`,
+/// `||D(s)|| / W(s) <= max_k (||D_k|| / W_k)` holds for every `s in [0, 1]`.
+/// When the coarse hull is wider than `tol` while endpoints and midpoint lie within `tol`,
+/// the pair is bisected via de Casteljau up to [`MAX_BERNSTEIN_SYNC_DEPTH`]; any span whose
+/// bound cannot be proved is declined.
+fn bezier_pair_within_tol(a: &[[f64; 4]], b: &[[f64; 4]], tol: f64, depth: usize) -> bool {
+    let (Some(p), Some(q)) = (a.len().checked_sub(1), b.len().checked_sub(1)) else {
+        return false;
+    };
+    if p > MAX_BERNSTEIN_SYNC_DEGREE || q > MAX_BERNSTEIN_SYNC_DEGREE {
+        return false;
+    }
+    let deg = p + q;
+    let mut num = [[0.0_f64; 3]; 2 * MAX_BERNSTEIN_SYNC_DEGREE + 1];
+    let mut den = [0.0_f64; 2 * MAX_BERNSTEIN_SYNC_DEGREE + 1];
+    for (i, pa) in a.iter().enumerate() {
+        let bi = sync_binom(p, i);
+        for (j, qb) in b.iter().enumerate() {
+            let c = bi * sync_binom(q, j);
+            let k = i + j;
+            if let (Some(nk), Some(dk)) = (num.get_mut(k), den.get_mut(k)) {
+                nk[0] += c * (pa[0] * qb[3] - qb[0] * pa[3]);
+                nk[1] += c * (pa[1] * qb[3] - qb[1] * pa[3]);
+                nk[2] += c * (pa[2] * qb[3] - qb[2] * pa[3]);
+                *dk += c * (pa[3] * qb[3]);
+            }
+        }
+    }
+    let safe_tol = tol * (1.0 - 1.0e-12);
+    let mut proved = true;
+    for k in 0..=deg {
+        let (Some(&nk), Some(&dk)) = (num.get(k), den.get(k)) else {
+            return false;
+        };
+        if !(dk.is_finite()
+            && dk > 0.0
+            && nk[0].is_finite()
+            && nk[1].is_finite()
+            && nk[2].is_finite())
+        {
+            return false;
+        }
+        let dist_sq = nk[0] * nk[0] + nk[1] * nk[1] + nk[2] * nk[2];
+        let bound = safe_tol * dk;
+        if dist_sq > bound * bound {
+            proved = false;
+            break;
+        }
+    }
+    if proved {
+        return true;
+    }
+    if depth >= MAX_BERNSTEIN_SYNC_DEPTH {
+        return false;
+    }
+    let (Some(&a0), Some(&a1), Some(&b0), Some(&b1)) = (a.first(), a.last(), b.first(), b.last())
+    else {
+        return false;
+    };
+    if homogeneous_point_dist(a0, b0) > tol || homogeneous_point_dist(a1, b1) > tol {
+        return false;
+    }
+    let (a_lo, a_hi) = de_casteljau_split_homogeneous(a, 0.5);
+    let (b_lo, b_hi) = de_casteljau_split_homogeneous(b, 0.5);
+    let (Some(&am), Some(&bm)) = (a_lo.last(), b_lo.last()) else {
+        return false;
+    };
+    if homogeneous_point_dist(am, bm) > tol {
+        return false;
+    }
+    bezier_pair_within_tol(&a_lo, &b_lo, tol, depth + 1)
+        && bezier_pair_within_tol(&a_hi, &b_hi, tol, depth + 1)
+}
+
+/// Proves whether two NURBS curves `a` and `b` share the same parameter domain and stay
+/// within `tol` of each other at every parameter `u` across every Bezier span.
+fn curves_match_param_within_tol(a: &NurbCurve, b: &NurbCurve, tol: f64) -> Result<bool> {
+    if !(tol.is_finite() && tol > 0.0) {
+        return Ok(false);
+    }
+    let (a_u0, a_u1) = a.param_bounds();
+    let (b_u0, b_u1) = b.param_bounds();
+    let span = a_u1 - a_u0;
+    if !(span.is_finite() && span > 0.0 && (b_u1 - b_u0) > 0.0) {
+        return Ok(false);
+    }
+    let end_tol = EFF_ZERO * (1.0 + span);
+    if (a_u0 - b_u0).abs() > end_tol || (a_u1 - b_u1).abs() > end_tol {
+        return Ok(false);
+    }
+    let segs_a = a.decompose_bez()?;
+    let segs_b = b.decompose_bez()?;
+    if segs_a.is_empty() || segs_b.is_empty() {
+        return Ok(false);
+    }
+    let mut ia = 0usize;
+    let mut ib = 0usize;
+    let mut covered_to = a_u0.max(b_u0);
+    while let (Some(sa), Some(sb)) = (segs_a.get(ia), segs_b.get(ib)) {
+        let (a0, a1) = sa.param_bounds();
+        let (b0, b1) = sb.param_bounds();
+        let lo = a0.max(b0);
+        let hi = a1.min(b1);
+        if hi > lo && a1 > a0 && b1 > b0 {
+            let Some(ha) = sa
+                .cpts()
+                .iter()
+                .copied()
+                .map(cpoint_homogeneous)
+                .collect::<Option<Vec<[f64; 4]>>>()
+            else {
+                return Ok(false);
+            };
+            let Some(hb) = sb
+                .cpts()
+                .iter()
+                .copied()
+                .map(cpoint_homogeneous)
+                .collect::<Option<Vec<[f64; 4]>>>()
+            else {
+                return Ok(false);
+            };
+            let sa0 = ((lo - a0) / (a1 - a0)).clamp(0.0, 1.0);
+            let sa1 = ((hi - a0) / (a1 - a0)).clamp(0.0, 1.0);
+            let sb0 = ((lo - b0) / (b1 - b0)).clamp(0.0, 1.0);
+            let sb1 = ((hi - b0) / (b1 - b0)).clamp(0.0, 1.0);
+            let sub_a = restrict_bezier_homogeneous(&ha, sa0, sa1);
+            let sub_b = restrict_bezier_homogeneous(&hb, sb0, sb1);
+            if !bezier_pair_within_tol(&sub_a, &sub_b, tol, 0) {
+                return Ok(false);
+            }
+            covered_to = hi;
+        }
+        if a1 <= b1 {
+            ia += 1;
+        }
+        if b1 <= a1 {
+            ib += 1;
+        }
+    }
+    Ok((covered_to - a_u1.min(b_u1)).abs() <= end_tol)
+}
+
+/// Whether `rail1` and `rail2` are proved to stay within `approx_tol_3d` of `surface`'s
+/// `v_min`/`v_max` iso-parameter curves at every `u` across `rail1`'s interval.
+pub(crate) fn rails_match_surface_iso_v(
+    surface: &BSplineSurface,
+    rail1: &BSplineCurve,
+    rail2: &BSplineCurve,
+    approx_tol_3d: f64,
+) -> Result<bool> {
+    let mut owned_surf;
+    let sur = if let Some(s) = surface.gw_nurb() {
+        s
+    } else {
+        owned_surf = surface.clone();
+        owned_surf.get_or_create_gw_nurb()?
+    };
+    let uv_domain = surface.natural_uv_domain();
+    let (v_min, v_max) = (uv_domain.min().y, uv_domain.max().y);
+    let iso_min = srf_tool::p1::extract_iso_crv(sur, v_min, NurbDirection::U)?;
+    let iso_max = srf_tool::p1::extract_iso_crv(sur, v_max, NurbDirection::U)?;
+    let r1_nurb = rail1.nurb_ref()?;
+    let r2_nurb = rail2.nurb_ref()?;
+    let ivl = rail1.natural_interval();
+    let r1_start = rail1.evaluate_point(ivl.min())?;
+    let r1_h = [r1_start.x, r1_start.y, r1_start.z, 1.0];
+    let (Some(s_min), Some(s_max)) = (
+        iso_min.cpts().first().copied().and_then(cpoint_homogeneous),
+        iso_max.cpts().first().copied().and_then(cpoint_homogeneous),
+    ) else {
+        return Ok(false);
+    };
+    let (iso1, iso2) = if homogeneous_point_dist(r1_h, s_min) <= homogeneous_point_dist(r1_h, s_max)
+    {
+        (&iso_min, &iso_max)
+    } else {
+        (&iso_max, &iso_min)
+    };
+    Ok(curves_match_param_within_tol(r1_nurb, iso1, approx_tol_3d)?
+        && curves_match_param_within_tol(r2_nurb, iso2, approx_tol_3d)?)
+}
+
+/// Whether `rail1` and `rail2` are proved to stay within `approx_tol_3d` of their linear
+/// chord parameterization across `rail1`'s entire interval, matching a degree-1 ruled surface
+/// reparameterized to `rail1`'s interval.
+fn rails_match_linear_param(
+    rail1: &BSplineCurve,
+    rail2: &BSplineCurve,
+    approx_tol_3d: f64,
+) -> Result<bool> {
+    let ivl = rail1.natural_interval();
+    if !(ivl.length().is_finite() && ivl.length() > 0.0) {
+        return Ok(false);
+    }
+    let (r1_a, r1_b) = (
+        rail1.evaluate_point(ivl.min())?,
+        rail1.evaluate_point(ivl.max())?,
+    );
+    let (r2_a, r2_b) = (
+        rail2.evaluate_point(ivl.min())?,
+        rail2.evaluate_point(ivl.max())?,
+    );
+    let knots = vec![ivl.min(), ivl.min(), ivl.max(), ivl.max()];
+    let line1 = NurbCurve::new(
+        vec![CPoint::from_point(r1_a), CPoint::from_point(r1_b)],
+        1,
+        knots.clone(),
+    )?;
+    let line2 = NurbCurve::new(
+        vec![CPoint::from_point(r2_a), CPoint::from_point(r2_b)],
+        1,
+        knots,
+    )?;
+    Ok(
+        curves_match_param_within_tol(rail1.nurb_ref()?, &line1, approx_tol_3d)?
+            && curves_match_param_within_tol(rail2.nurb_ref()?, &line2, approx_tol_3d)?,
+    )
+}
+
+/// Whether `rail1` and `rail2` are proved to stay parameter-synchronized (within
+/// `approx_tol_3d`) with the rational surface of revolution built by
+/// [`BSplineSurface::create_surf_of_revolution`] and affinely reparameterized to `rail1`'s
+/// interval.
+///
+/// Cubic arc-length-parameterized rails traced on freeform/loft faces can pass `is_arc` while
+/// differing from a rational quadratic revolution's `u`-parameterization by orders of magnitude
+/// more than `approx_tol_3d`; taking the revolved shortcut in that case breaks rail trimming.
+fn rails_match_revolve_param(
+    k: &Kernel,
+    ref_frame: &Axis2Placement,
+    end_ang: f64,
+    rail1: &BSplineCurve,
+    rail2: &BSplineCurve,
+    approx_tol_3d: f64,
+) -> Result<bool> {
+    let ivl = rail1.natural_interval();
+    let p1 = rail1.evaluate_point(ivl.min())?;
+    let p2 = rail2.evaluate_point(ivl.min())?;
+    let second = if p1.distance(p2) > EFF_ZERO {
+        p2
+    } else {
+        p1 + ref_frame.z_axis()
+    };
+    let gen = BSplineCurve::create_line_segment(3, p1, second)?;
+    let mut surface = BSplineSurface::create_surf_of_revolution(
+        k,
+        &gen,
+        ref_frame.origin(),
+        ref_frame.z_axis(),
+        end_ang,
+        false,
+        None,
+    )?;
+    reparameterize_to_rail(&mut surface, rail1)?;
+    if p1.distance(p2) > EFF_ZERO {
+        rails_match_surface_iso_v(&surface, rail1, rail2, approx_tol_3d)
+    } else {
+        let uv_domain = surface.natural_uv_domain();
+        let v_min = uv_domain.min().y;
+        let sur = surface.get_or_create_gw_nurb()?;
+        let iso = srf_tool::p1::extract_iso_crv(sur, v_min, NurbDirection::U)?;
+        Ok(
+            curves_match_param_within_tol(rail1.nurb_ref()?, &iso, approx_tol_3d)?
+                && curves_match_param_within_tol(rail2.nurb_ref()?, &iso, approx_tol_3d)?,
+        )
+    }
 }
 
 /// Whether two lines' directions differ by more than `SM_EFF_ZERO_SQRT` (the sweep
@@ -2649,7 +3121,9 @@ impl ArcCounts {
 /// its weights were 1 where theirs are `cos(a/4)`, and the skin's weights swung between
 /// them (a variable round that ends in a point was 3.4e-4 off its balls, 8.1e-5 with
 /// the circle's).
-fn collapse_point_sections(sections: &mut [BSplineCurve], params: &[f64]) -> Result<()> {
+/// Returns whether a point was replaced.
+fn collapse_point_sections(sections: &mut [BSplineCurve], params: &[f64]) -> Result<bool> {
+    let mut collapsed = false;
     let is_circle = |c: &BSplineCurve| ArcCounts::arcs_of(c).map(|n| n.is_some());
     for i in 0..sections.len() {
         let Some(section) = sections.get(i) else {
@@ -2679,6 +3153,43 @@ fn collapse_point_sections(sections: &mut [BSplineCurve], params: &[f64]) -> Res
         }
         if let Some(slot) = sections.get_mut(i) {
             *slot = circle;
+            collapsed = true;
+        }
+    }
+    Ok(collapsed)
+}
+
+/// Two equal quadratic arcs meet with a common tangent, but interpolating
+/// their homogeneous control points along the rails can kink that join as
+/// the section shrinks to a point. Make the join C1 in homogeneous space.
+///
+/// For sections with equal arc weights and a unit join weight, scale the
+/// first arc's homogeneous points by (1, w, w²), the second's
+/// by (w², w, 1). Each geometric progression just reparameterises its arc
+/// (scales t/(1-t)), leaving both rails fixed. The three inner weights
+/// are now all w². The join bisects its neighbours in all four coordinates,
+/// a linear relation preserved by the skin between stations (#3750).
+fn smooth_two_arc_sections(k: &Kernel, sections: &mut [BSplineCurve]) -> Result<()> {
+    const OP: &str = "blend::fillet_standard_solver::p1::smooth_two_arc_sections";
+    let form = ControlPointForm::EuclideanRational;
+    for section in sections.iter() {
+        k.check_cancelled(OP)?;
+        if ArcCounts::arcs_of(section)? != Some(2) || section.number_control_points()? != 5 {
+            return Ok(());
+        }
+        let (_, first_weight) = section.control_point(form, 1)?;
+        let (_, join_weight) = section.control_point(form, 2)?;
+        let (_, second_weight) = section.control_point(form, 3)?;
+        if first_weight != second_weight || join_weight != 1.0 {
+            return Ok(());
+        }
+    }
+    for section in sections {
+        k.check_cancelled(OP)?;
+        let (_, w) = section.control_point(form, 1)?;
+        for i in 1..4 {
+            let (point, _) = section.control_point(form, i)?;
+            section.set_control_point(form, i, point, w * w)?;
         }
     }
     Ok(())
@@ -3188,8 +3699,14 @@ impl CircularCrossSectionFsg {
         }
 
         // a point section takes the nearest circle's arcs and weights (WR-711)
-        if arcs.on {
-            collapse_point_sections(&mut sections, &params)?;
+        if arcs.on
+            && collapse_point_sections(&mut sections, &params)?
+            && arcs.most == 2
+            && !ball_radius_varies
+            && !self.mirror
+            && !self.complement
+        {
+            smooth_two_arc_sections(k, &mut sections)?;
         }
 
         // when surface can be constructed as a ruled surface (linear center and rail curves)
@@ -3285,6 +3802,7 @@ impl CircularCrossSectionFsg {
             deriv_surfs: Some([d0.as_ref(), d1.as_ref()]),
             degree: 3,
             section_params: None,
+            homogeneous_spacing: false,
         };
         let fillet_surface = BSplineSurface::create_skinned_surface(k, &sections, opts)?;
 
@@ -3368,8 +3886,17 @@ impl CircularCrossSectionFsg {
                 v2 = p2 - cent;
             }
 
-            // when railCurve samplePoints are close together - make a degenerate cross section curve
-            if p1.distance(p2) < approx_tol_3d {
+            // when railCurve samplePoints are close together - make a degenerate cross section curve.
+            // Not upstream (T-7758): exact arcs are skinned with the rails, which must meet each
+            // section's ends to `MODEL_TOL`; a point section at the first rail's point misses the
+            // second rail by the rails' gap. Where that gap is more than `MODEL_TOL` (a round
+            // fading out at a tangent end, its first steps a few hundredths of a micron to a few
+            // microns wide) the section is the arc, however short; only approximated arcs, which
+            // the skinning does not hold to the rails so, take a point there.
+            let gap = p1.distance(p2);
+            if gap < approx_tol_3d
+                && (gap <= crate::nurbs::math::MODEL_TOL || self.approximate_arcs)
+            {
                 if kkk == 0 {
                     // Create Degenerate Point curve for each dT value on Rail1
                     let arc = BSplineCurve::create_point_curve(p1)?; /* parameterized from 0 to 1 */

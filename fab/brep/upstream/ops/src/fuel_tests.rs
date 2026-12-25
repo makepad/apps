@@ -36,4 +36,37 @@
         }
     }
 
+    #[test]
+    fn counting_scopes_nest_and_restore_on_panic() {
+        assert!(!is_counting());
+        add_spent(5);
+        assert!(!is_counting());
+
+        let (inner, outer_spent) = counting(|| {
+            assert!(is_counting());
+            add_spent(4);
+            let (tag, inner_spent) = counting(|| {
+                assert!(is_counting());
+                add_spent(7);
+                "done"
+            });
+            assert_eq!(tag, "done");
+            assert_eq!(inner_spent, 7);
+            add_spent(2);
+            inner_spent
+        });
+        assert_eq!(inner, 7);
+        assert_eq!(outer_spent, 13);
+        assert!(!is_counting());
+
+        let panicked = std::panic::catch_unwind(|| {
+            counting(|| {
+                add_spent(9);
+                panic!("inside counting");
+            })
+        });
+        assert!(panicked.is_err());
+        assert!(!is_counting());
+    }
+
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

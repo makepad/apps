@@ -639,7 +639,7 @@
         fn snapshot(curve: &Curve) -> Snapshot {
             let slot = curve.memo().0.get()?;
             let state = slot.lock().unwrap();
-            let entry = state.as_ref().map(|e| {
+            let entry = state.build.as_ref().map(|e| {
                 (
                     e.key,
                     e.cache.spans().as_ptr() as usize,
@@ -720,6 +720,55 @@
         let error = is_arc_base(&query, &unevaluable(), |_, _| Ok(false), 10, 1e-6).unwrap_err();
         assert!(matches!(error, SolidError::OutOfFuel { operation, .. }
             if operation == "curve::curve::p5::is_arc_base"));
+    }
+
+    #[test]
+    fn curve_memo_key_binary_digest_distinguishes_every_field_and_fix_flag() {
+        let digest_of = |k: &Kernel, key: CurveMemoKey| {
+            let mut d = crate::geom::content::Digest::new();
+            key.write_debug(k, &mut d);
+            d.finish()
+        };
+
+        let k = Kernel::default();
+        let base_key = CurveMemoKey::of_kernel(&k).unwrap();
+        let base = digest_of(&k, base_key);
+
+        // Determinism across repeated calls.
+        assert_eq!(base, digest_of(&k, base_key));
+
+        // Signed zero distinction on tolerances and owner zone tolerance.
+        let mut neg_zero = base_key;
+        neg_zero.tolerances.zone_tol_3d = 0.0;
+        let d_pos = digest_of(&k, neg_zero);
+        neg_zero.tolerances.zone_tol_3d = -0.0;
+        let d_neg = digest_of(&k, neg_zero);
+        assert_ne!(d_pos, d_neg);
+
+        // None vs Some(0.0) on owner_zone_tol_bits.
+        assert_ne!(base, digest_of(&k, base_key.with_owner_zone_tol(Some(0.0))));
+        assert_ne!(
+            digest_of(&k, base_key.with_owner_zone_tol(Some(0.0))),
+            digest_of(&k, base_key.with_owner_zone_tol(Some(-0.0)))
+        );
+
+        // Each context bit and doing_boolean flag changes the digest.
+        for i in 0..base_key.context_bits.len() {
+            let mut changed = base_key;
+            changed.context_bits[i] ^= 1;
+            assert_ne!(base, digest_of(&k, changed), "context_bits[{i}]");
+        }
+        let mut flipped_bool = base_key;
+        flipped_bool.context_flags[0] = !flipped_bool.context_flags[0];
+        assert_ne!(base, digest_of(&k, flipped_bool));
+
+        // Flipping every single UpstreamFixes flag produces a distinct digest from base.
+        for &name in crate::kernel::UpstreamFixes::NAMES {
+            let mut changed = base_key;
+            let flag = changed.fixes.flag_mut(name).unwrap();
+            *flag = !*flag;
+            assert_ne!(base, digest_of(&k, changed), "UpstreamFixes::{name}");
+        }
     }
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

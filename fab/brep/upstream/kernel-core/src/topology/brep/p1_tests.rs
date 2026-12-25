@@ -648,7 +648,7 @@
             let p = crossing.evaluate_point(&k, f64::from(i) / 8.0).unwrap();
             assert!(p.x >= hi, "sample {i} at {}", p.x);
         }
-        uv_into_period(&k, &surface, &mut crossing).unwrap();
+        uv_into_period(&k, &surface, &mut crossing, None).unwrap();
         let p = crossing.evaluate_point(&k, 1.0 / 16.0).unwrap();
         assert_eq!((p.x, p.y), (hi - q, v));
         let p = crossing.evaluate_point(&k, 1.0).unwrap();
@@ -659,11 +659,62 @@
             &[Point2::new(hi, v), Point2::new(hi + q, v)],
             &[0.0, 1.0],
         );
-        uv_into_period(&k, &surface, &mut past).unwrap();
+        uv_into_period(&k, &surface, &mut past, None).unwrap();
         for (t, u) in [(0.0, lo), (1.0, lo + q)] {
             let p = past.evaluate_point(&k, t).unwrap();
             assert!((p.x - u).abs() <= 1e-12 * hi.abs(), "{t}: {} {u}", p.x);
             assert!((p.y - v).abs() <= 1e-12, "{t}: {}", p.y);
+        }
+    }
+
+    /// solidcraft#36240: a UV piece cut at the seam whose cut lies a sliver inside the domain
+    /// is moved into the period where the cut is within the edge's tolerance of the seam, on
+    /// both sides of the domain: each of its points moves by exactly the period. It is left
+    /// as it is where the cut is not that near the seam, where the piece reaches further
+    /// inside the domain than its cut, and where nothing says it was cut.
+    #[test]
+    fn a_uv_piece_cut_a_sliver_inside_the_seam_is_moved_a_period() {
+        let k = Kernel::default();
+        let probe = cylinder_and_uv_polyline(
+            &k,
+            &[Point2::new(0.0, 0.0), Point2::new(1.0, 0.0)],
+            &[0.0, 1.0],
+        )
+        .0;
+        let domain = probe.natural_uv_domain_with_nurb(&k).unwrap();
+        let (lo, hi) = (domain.u_interval().min(), domain.u_interval().max());
+        let period = hi - lo;
+        let (sliver, reach, q) = (2e-7, 1e-5, period / 8.0);
+        for (side, out) in [(hi, 1.0), (lo, -1.0)] {
+            let start = side - out * sliver;
+            let end = side + out * q;
+            let cut = Point2::new(start, 1.0);
+            let dented = side - out * 3.0 * sliver;
+            for (middle, split, moved) in [
+                (side + out * q / 2.0, Some((cut, reach)), true),
+                (side + out * q / 2.0, Some((cut, sliver / 2.0)), false),
+                (dented, Some((cut, reach)), false),
+                (side + out * q / 2.0, None, false),
+            ] {
+                let us = [start, middle, end];
+                let (surface, mut piece) = cylinder_and_uv_polyline(
+                    &k,
+                    &us.map(|u| Point2::new(u, 1.0)),
+                    &[0.0, 0.5, 1.0],
+                );
+                uv_into_period(&k, &surface, &mut piece, split).unwrap();
+                let by = if moved { -out * period } else { 0.0 };
+                for (t, u) in [0.0, 0.5, 1.0].into_iter().zip(us) {
+                    let p = piece.evaluate_point(&k, t).unwrap();
+                    assert!(
+                        (p.x - (u + by)).abs() <= 1e-12 * hi.abs(),
+                        "side {side}, {split:?}, {middle}, {t}: {} {}",
+                        p.x,
+                        u + by
+                    );
+                    assert!((p.y - 1.0).abs() <= 1e-12, "{t}: {}", p.y);
+                }
+            }
         }
     }
 

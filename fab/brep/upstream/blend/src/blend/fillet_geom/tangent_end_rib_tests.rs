@@ -122,6 +122,57 @@
         assert!(same <= bound + 1e-12, "{same:e} > {bound:e}");
     }
 
+    /// "Certify geometry" off: the same rib is sampled, not certified (no bound), and its
+    /// quarter-point samples refine it past the bump that its midpoints miss: its curves are
+    /// within the tolerance of both surfaces at 1001 parameters. Sampled at the midpoints
+    /// alone (upstream's check, the certified kernel's on faces it cannot enclose), it is
+    /// returned 4.7e-4 off the end surface.
+    #[test]
+    fn a_fast_rib_off_the_end_surface_between_its_stations_is_refined_by_its_samples() {
+        let k = Kernel {
+            certify_geometry: false,
+            ..Kernel::default()
+        };
+        let tol = 1e-5;
+        let (fillet, end) = bumped_rib_surfaces(1e-3);
+        let rib = tangent_end_rib(
+            &k,
+            &fillet,
+            &end,
+            2,
+            Point3::new(-0.5, 0.0, 0.0),
+            Point3::new(0.5, 1.0, 0.0),
+            None,
+            false,
+            tol,
+            0.0,
+        )
+        .unwrap();
+        assert_eq!(rib.bound, None);
+        let worst = farthest_off(&k, &rib, &fillet, &end);
+        assert!(
+            worst <= tol,
+            "the rib is {worst:e} off a surface (tolerance {tol:e})"
+        );
+        let same = same_parameter_off(&k, &rib, &fillet, &end, &|t| on_bumped_rib(&k, &end, t));
+        assert!(same <= tol, "{same:e} > {tol:e}");
+        // the certified kernel's rib of the same surfaces is the certified one, bounded
+        let certified = tangent_end_rib(
+            &Kernel::default(),
+            &fillet,
+            &end,
+            2,
+            Point3::new(-0.5, 0.0, 0.0),
+            Point3::new(0.5, 1.0, 0.0),
+            None,
+            false,
+            tol,
+            0.0,
+        )
+        .unwrap();
+        assert!(certified.bound.is_some_and(|b| b <= tol));
+    }
+
     /// The bumped surfaces' rib point at `t`: the section is `y = t` (the fillet surface's
     /// u), on the end surface at `(t, 1/2)` (its `y` is `u`, its `z` is `2v − 1`).
     fn on_bumped_rib(k: &Kernel, end: &Surface, t: f64) -> Point3 {
@@ -297,6 +348,7 @@
             1e-6,
             None,
             &core::cell::Cell::new(false),
+            true,
             &stopping,
         )
         .unwrap_err();
@@ -1224,6 +1276,159 @@
                 );
             }
         }
+    }
+
+    /// The knee of a round's rib at a shallow transverse crossing, in closed form. On
+    /// [`transverse_round_surfaces`] the rib lies in the plane `y = r cos(theta)`: at the
+    /// section angle `psi` from the cylinder's rail the section stands `rho = r + round_r
+    /// (1 - cos psi)` off the axis, and the rib's angle `phi` round the axis there has
+    /// `cos phi = r cos(theta) / rho`, so `phi^2 = theta^2 + (round_r / r) psi^2` to the
+    /// leading order: `phi - theta = theta (sqrt(1 + (psi / psi0)^2) - 1)`, the hyperbola's
+    /// branch through the tangent end with its knee at `psi0 = theta sqrt(r / round_r)`. The
+    /// section is a rational quadratic quarter circle (weights 1, 1/sqrt 2, 1), on which
+    /// `d psi / du = sqrt 2` at `u = 0`, so the knee is at `t0 = theta sqrt(r / (2
+    /// round_r))` in the rib's parameter, to the order of `t0` itself. An exact tangent end
+    /// has no knee.
+    #[test]
+    fn a_round_rib_at_a_shallow_transverse_crossing_gives_its_knee() {
+        let k = Kernel::default();
+        for (r, round_r, tol) in [(0.45, 0.2, 1e-6), (12.5, 2.0, 1e-5)] {
+            for angle_deg in [0.05_f64, 0.64] {
+                let (fillet, end, start, other) = transverse_round_surfaces(r, round_r, angle_deg);
+                let rib =
+                    tangent_end_rib(&k, &fillet, &end, 2, start, other, None, false, tol, 0.0)
+                        .unwrap();
+                let want = angle_deg.to_radians() * (r / (2.0 * round_r)).sqrt();
+                let knee = rib.knee.unwrap();
+                assert!(
+                    (knee - want).abs() <= 3.0 * want * want,
+                    "r={r} angle={angle_deg}: {knee:e} against {want:e}"
+                );
+                // reversed, the rib runs to the tangent end: the knee from its other end
+                let back =
+                    tangent_end_rib(&k, &fillet, &end, 2, start, other, None, true, tol, 0.0)
+                        .unwrap();
+                let ivl = back.curve_3d.natural_interval();
+                assert_eq!(back.knee, Some(ivl.min() + ivl.max() - knee));
+            }
+            let (fillet, end, start, other) = transverse_round_surfaces(r, round_r, 0.0);
+            let rib =
+                tangent_end_rib(&k, &fillet, &end, 2, start, other, None, false, tol, 0.0).unwrap();
+            assert_eq!(rib.knee, None, "r={r}");
+        }
+    }
+
+    /// A round's rib at a shallow transverse crossing of an end face the certificate does
+    /// not enclose: [`transverse_round_surfaces`]' end plane as an offset surface (the plane
+    /// 0.1 behind it, offset by 0.1). The knee, `theta sqrt(r / (2 round_r))` = 9.3e-4 of
+    /// the rib's parameter at 0.05 degrees, is shorter than a span of 1024 uniform ones, and
+    /// the rib there is `theta / (1 / r)` = 3.9e-4 off its asymptote, so no uniform station
+    /// count fits it within 1e-6; its spans are halved at the knee, each compared at its
+    /// midpoint as a rib on such a face is, and the rib is built within the tolerance of the
+    /// rib of the surfaces, with no bound and with its knee.
+    #[test]
+    fn a_round_rib_at_a_shallow_transverse_crossing_of_a_face_not_enclosed_is_built() {
+        use crate::math::det;
+        use crate::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
+
+        let k = Kernel::default();
+        let (r, round_r, tol) = (0.45, 0.2, 1e-6);
+        // the plane `y = at` over the extent of `transverse_round_surfaces`' end plane
+        let plane_at = |at: f64| {
+            let (x0, x1) = (-0.5 * r, r + round_r + 0.5 * r);
+            let (z0, z1) = (-round_r - 0.5 * r, 0.5 * r);
+            Surface::from(
+                BSplineSurface::create_bilinear_surface(
+                    Point3::new(x0, at, z0),
+                    Point3::new(x0, at, z1),
+                    Point3::new(x1, at, z0),
+                    Point3::new(x1, at, z1),
+                )
+                .unwrap(),
+            )
+        };
+        let offset_of = |plane: Surface| {
+            Surface::from(OffsetSurface::new(&k, 0.1, plane, true, SS_UNKNOWN).unwrap())
+        };
+        // the side the offset goes to, read from the plane `y = 0`
+        let side = offset_of(plane_at(0.0))
+            .evaluate_point(&k, Point2::new(0.5, 0.5))
+            .unwrap()
+            .y;
+        assert!((side.abs() - 0.1).abs() < 1e-12, "{side}");
+        for angle_deg in [0.05_f64, 0.64, 2.0] {
+            let (fillet, _, start, other) = transverse_round_surfaces(r, round_r, angle_deg);
+            let y_plane = r * det::cos(angle_deg.to_radians());
+            let end = offset_of(plane_at(y_plane - side));
+            let rib = tangent_end_rib(&k, &fillet, &end, 2, start, other, None, false, tol, 0.0)
+                .unwrap_or_else(|e| panic!("angle={angle_deg}: {e:?}"));
+            assert_eq!(rib.bound, None, "angle={angle_deg}");
+            assert!(rib.knee.is_some(), "angle={angle_deg}");
+            let worst = farthest_off(&k, &rib, &fillet, &end);
+            assert!(worst <= tol, "angle={angle_deg}: {worst:e}");
+        }
+    }
+
+    /// A chamfer plane ending tangentially on a closed cylinder right at its seam
+    /// (`tangent_end` on `u = 0` while `other_end` lies near `u = 2*pi`) aligns `end0`
+    /// to the `u = 2*pi` seam twin and certifies cleanly on the short arc.
+    #[test]
+    fn tangent_end_rib_on_closed_cylinder_seam_uses_near_seam_twin() {
+        use crate::geom::vector2d::Vec2;
+        use crate::surface::cone::Cone;
+        use crate::surface::plane::Plane;
+
+        let k = Kernel::default();
+        // Cylinder of radius 10 about (25, 0, z), with seam along -y: (25, -10, z).
+        let end = Surface::from(
+            Cone::new_cylinder_unbounded(
+                &k,
+                Point3::new(25.0, 0.0, 0.0),
+                -Vec3::Y,
+                Vec3::X,
+                10.0,
+                false,
+                false,
+            )
+            .unwrap(),
+        );
+        // 45-degree chamfer plane along y = -10, z = 10: P(u, v) = (-25 + 50*v, -10 + u, 10 - u),
+        // with section u in [0, 1] and spine v in [0, 1].
+        let across = Vec3::new(0.0, 1.0, -1.0).unitize().unwrap();
+        let unit = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let plane = Plane::new(
+            Point3::new(-25.0, -10.0, 10.0),
+            across,
+            Vec3::X,
+            Vec2::new(2.0_f64.sqrt(), 50.0),
+            &unit,
+        );
+        let fillet = Surface::from(plane);
+
+        let start = Point3::new(25.0, -10.0, 10.0);
+        let other = Point3::new(25.0 - 19.0_f64.sqrt(), -9.0, 9.0);
+        let tol = 1e-5;
+        let rib = tangent_end_rib(&k, &fillet, &end, 1, start, other, None, false, tol, 0.0)
+            .expect("rib at cylinder seam must succeed");
+        // Verify the end-surface UV stays on the short arc near u = 2*pi*R (no wrap across period).
+        let ivl = rib.end_uv.natural_interval();
+        let u0 = rib.end_uv.evaluate_point(ivl.min()).unwrap().x;
+        let u1 = rib.end_uv.evaluate_point(ivl.max()).unwrap().x;
+        let expected_arc = 10.0 * det::acos(0.9);
+        assert!(
+            ((u0 - u1).abs() - expected_arc).abs() < 0.2,
+            "expected short UV arc ~{expected_arc} near seam, got u0={u0} u1={u1}"
+        );
+        let exact = |t: f64| {
+            let s = rib.fillet_uv.evaluate_point(t).unwrap().x;
+            let y = -10.0 + s;
+            let x = 25.0 - (100.0 - y * y).max(0.0).sqrt();
+            Point3::new(x, y, 10.0 - s)
+        };
+        let same = same_parameter_off(&k, &rib, &fillet, &end, &exact);
+        assert!(same <= tol, "same {same:e} > {tol:e}");
+        let worst = farthest_off(&k, &rib, &fillet, &end);
+        assert!(worst <= tol, "worst {worst:e} > {tol:e}");
     }
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

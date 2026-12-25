@@ -297,6 +297,115 @@
         assert_eq!(smallest_tolerance(&[]), None);
     }
 
+    /// A circle of radius 5 about `(10, 15)` from `start_deg` to `end_deg`, in the plane
+    /// z = 10 (`dim` 3) or as the UV curve of that plane read as `(u, v) = (x, y)` (`dim`
+    /// 2): one parametrisation, so the 3D curve is the UV curve lifted for every `t`.
+    fn rim(dim: u64, start_deg: f64, end_deg: f64) -> Curve {
+        let frame = Axis2Placement::new(Point3::new(10.0, 15.0, 10.0), Vec3::X, Vec3::Y);
+        Curve::from(
+            BSplineCurve::create_circle_segment(
+                dim,
+                &frame,
+                5.0,
+                start_deg,
+                end_deg,
+                NurbCircleParam::Quadratic,
+            )
+            .unwrap(),
+        )
+    }
+
+    /// #34385 review (CodeRabbit): a closed edge's offset curve started at its crossing
+    /// with a kept tangent edge, as `ExtendTrimEdges` then trims it. Its 3D curve and its
+    /// UV curve are started there together, so both run over `[at, at + 2 pi r-length]`
+    /// and the extension's common trim to that interval takes both, with the 3D curve
+    /// still the lifted UV curve (the plane `(u, v, 10)`) all round and its old point at
+    /// `at` its new start. Started alone, the 3D curve's interval runs past the UV
+    /// curve's end and that trim fails: the 3D curve must not move without its UV curves.
+    #[test]
+    fn a_closed_edges_curves_are_started_again_together() {
+        let k = Kernel::default();
+        let (c3, uv) = (rim(3, 0.0, 360.0), rim(2, 0.0, 360.0));
+        let ivl = c3.natural_interval();
+        let at = ivl.min() + 0.3 * ivl.length();
+        let old_at = c3.evaluate_point(&k, at).unwrap();
+        let restarted = reseated_b_splines(&k, &[&c3, &uv], at).expect("both closed");
+        let [c3_new, uv_new] = <[BSplineCurve; 2]>::try_from(restarted)
+            .unwrap()
+            .map(Curve::from);
+        let new_ivl = c3_new.natural_interval();
+        assert!((new_ivl.min() - at).abs() < 1e-12, "{new_ivl:?}");
+        assert!(
+            (new_ivl.length() - ivl.length()).abs() < 1e-12,
+            "{new_ivl:?}"
+        );
+        assert!(c3_new.evaluate_point(&k, at).unwrap().distance(old_at) < 1e-9);
+        // the extension's trim of the 3D curve and its UV curve to the edge's interval
+        let ti = crate::surface::surface::exact_pieces::common_trim_interval(
+            &k,
+            &[&c3_new, &uv_new],
+            new_ivl,
+            OP_EXTEND,
+        )
+        .expect("one interval for both");
+        let mut trimmed = [c3_new, uv_new];
+        for c in &mut trimmed {
+            crate::surface::surface::exact_pieces::trim_unsnapped(&k, c, ti, OP_EXTEND)
+                .expect("each trims");
+        }
+        let [c3_new, uv_new] = trimmed;
+        for i in 0..=16 {
+            let t = ti.min() + ti.length() * f64::from(i) / 16.0;
+            let p = c3_new.evaluate_point(&k, t).unwrap();
+            let q = uv_new.evaluate_point(&k, t).unwrap();
+            assert!(
+                p.distance(Point3::new(q.x, q.y, 10.0)) < 1e-9,
+                "{t}: {p:?} against {q:?}"
+            );
+        }
+        // the 3D curve started alone: its UV curve cannot follow it to the new end
+        let mut stale_uv = uv.copy(&k).unwrap();
+        assert!(crate::surface::surface::exact_pieces::trim_unsnapped(
+            &k,
+            &mut stale_uv,
+            new_ivl,
+            OP_EXTEND
+        )
+        .is_err());
+    }
+
+    /// #34385 review (CodeRabbit): an open candidate (half the rim, the piece of a closed
+    /// section cut at a surface's seam) is not started again, and that is no error: the
+    /// mate goes on to its other candidates. Nor is a closed 3D curve whose UV curve is
+    /// closed only round a periodic surface (the rim on a cylinder, `u` from 0 to 2 pi at
+    /// one `v`: its pieces are not end to end in UV); nor one whose UV curve has another
+    /// interval; nor at the old seam.
+    #[test]
+    fn curves_that_cannot_all_start_again_stay_as_they_were() {
+        let k = Kernel::default();
+        let half = rim(3, 0.0, 180.0);
+        let ivl = half.natural_interval();
+        let mid = ivl.min() + 0.5 * ivl.length();
+        assert!(reseated_b_splines(&k, &[&half, &rim(2, 0.0, 180.0)], mid).is_none());
+        assert!(reseated_b_splines(&k, &[&half], mid).is_none());
+
+        let whole = rim(3, 0.0, 360.0);
+        let ivl = whole.natural_interval();
+        let at = ivl.min() + 0.3 * ivl.length();
+        let line = |a: f64, b: f64| {
+            let pw = [
+                CPoint::new(0.0, 4.0, NOZ, NOW),
+                CPoint::new(std::f64::consts::TAU, 4.0, NOZ, NOW),
+            ];
+            Curve::from(BSplineCurve::from_data(2, 1, 3, 1, &pw, &[a, a, b, b]).unwrap())
+        };
+        let round_cylinder = line(ivl.min(), ivl.max());
+        assert!(reseated_b_splines(&k, &[&whole, &round_cylinder], at).is_none());
+        let other_interval = line(ivl.min(), ivl.max() + 1.0);
+        assert!(reseated_b_splines(&k, &[&whole, &other_interval], at).is_none());
+        assert!(reseated_b_splines(&k, &[&whole, &rim(2, 0.0, 360.0)], ivl.min()).is_none());
+    }
+
     /// A quarter circle of radius 18 continued ten of its lengths each way, as
     /// `ExtendTrimEdges` continues an edge's UV trim curve, runs round its circle several
     /// times: its two ends and its middle are each passed more than once, every passage of
@@ -538,6 +647,122 @@
         let ivl = arc.natural_interval();
         let t = ivl.min() + step / 2.0;
         assert!(!is_first_point_again(&k, &arc, ivl.min(), t, tol, true).unwrap());
+    }
+
+    /// The segment from `(0, 0)` to `(1, 0)` on two planes `z` apart, run either way, and one that
+    /// ends elsewhere.
+    #[test]
+    fn offset_edges_meet_where_both_their_ends_do() {
+        let k = Kernel::new(&crate::kernel::KernelOptions::default());
+        let plane = |z: f64| {
+            Surface::from(crate::surface::plane::Plane::from_normal(
+                Vec3::new(0.0, 0.0, z),
+                Vec3::Z,
+            ))
+        };
+        let uv = |from: f64, to: f64| {
+            let pw = [from, to].map(|x| CPoint::new(x, 0.0, NOZ, NOW));
+            Curve::from(
+                BSplineCurve::from_data(2, 1, 2, 1, &pw, &[0.0, 0.0, 1.0, 1.0]).expect("a segment"),
+            )
+        };
+        let tol = 1e-3;
+        let meet = |z: f64, from: f64, to: f64| {
+            offset_edges_meet(
+                &k,
+                &plane(0.0),
+                &uv(0.0, 1.0),
+                &plane(z),
+                &uv(from, to),
+                tol,
+            )
+            .expect("evaluated")
+        };
+        assert!(meet(0.0, 0.0, 1.0) && meet(0.0, 1.0, 0.0));
+        assert!(meet(0.5 * tol, 0.0, 1.0) && meet(0.5 * tol, 1.0, 0.0));
+        assert!(!meet(2.0 * tol, 0.0, 1.0) && !meet(2.0 * tol, 1.0, 0.0));
+        assert!(!meet(0.0, 0.0, 1.0 + 2.0 * tol) && !meet(0.0, 1.0 + 2.0 * tol, 0.0));
+    }
+
+    /// The UV curve `(t^2, 0)` lifted as the segment it runs along, at one speed: its middle is a
+    /// quarter of the way along the segment. `(t, 0)` keeps its parameter.
+    #[test]
+    fn the_edges_middle_is_found_on_a_lift_that_runs_at_another_speed() {
+        let k = Kernel::new(&crate::kernel::KernelOptions::default());
+        let plane = Surface::from(crate::surface::plane::Plane::from_normal(
+            Vec3::ZERO,
+            Vec3::Z,
+        ));
+        let at = |u: f64| {
+            plane
+                .evaluate_point(&k, Point2::new(u, 0.0))
+                .expect("a point")
+        };
+        let ends = [at(0.0), at(1.0)].map(|p| CPoint::new(p.x, p.y, p.z, NOW));
+        let lifted = Curve::from(
+            BSplineCurve::from_data(3, 1, 3, 1, &ends, &[0.0, 0.0, 1.0, 1.0]).expect("a segment"),
+        );
+        let uv = |x: [f64; 3]| {
+            let pw = x.map(|x| CPoint::new(x, 0.0, NOZ, NOW));
+            Curve::from(
+                BSplineCurve::from_data(2, 2, 5, 2, &pw, &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
+                    .expect("a quadratic"),
+            )
+        };
+        let squared = lifted_parameter_at(&k, &lifted, &plane, &uv([0.0, 0.0, 1.0]), 0.5, 1.0e-6)
+            .expect("no error")
+            .expect("a parameter");
+        assert!((squared - 0.25).abs() < 1.0e-9, "{squared}");
+        let even = lifted_parameter_at(&k, &lifted, &plane, &uv([0.0, 0.5, 1.0]), 0.5, 1.0e-6)
+            .expect("no error");
+        assert_eq!(even, Some(0.5));
+    }
+
+    /// The segment from the origin to `(length, 0, 0)` as a cubic of four Bezier pieces, each bowed
+    /// to `y = 3 a s (1 - s)` over its own parameter `s`: on the segment at `t` = 0, 1/4, 1/2, 3/4
+    /// and 1, and `45 a / 64` off it at 3/8 and 5/8 of each piece. Run backwards with `reversed`.
+    fn bowed(length: f64, a: f64, reversed: bool) -> Curve {
+        let mut pw: Vec<CPoint> = (0..=12)
+            .map(|i| {
+                let y = if i % 3 == 0 { 0.0 } else { a };
+                CPoint::new(f64::from(i) / 12.0 * length, y, 0.0, NOW)
+            })
+            .collect();
+        if reversed {
+            pw.reverse();
+        }
+        let mut knots = vec![0.0; 4];
+        knots.extend([0.25, 0.5, 0.75].iter().flat_map(|t| [*t; 3]));
+        knots.extend([1.0; 4]);
+        Curve::from(BSplineCurve::from_data(3, 12, 16, 3, &pw, &knots).expect("a cubic"))
+    }
+
+    /// #24961: two curves that agree at every point the test used to read and bow 2.8e-3 apart
+    /// between are not one at a tolerance of 1e-5, proved or seen; bowed by 7e-7 they are.
+    /// "Certify geometry" decides which: over a segment 1e6 long, whose points carry a rounding of
+    /// `2 γ_40` of that, 8.9e-9, a bow of 1.4e-8 is seen past a tolerance of 1e-8 and not proved.
+    #[test]
+    fn a_curve_that_bows_off_another_between_shared_points_does_not_lie_on_it() {
+        let certified = Kernel::new(&crate::kernel::KernelOptions::default());
+        let mut uncertified = Kernel::new(&crate::kernel::KernelOptions::default());
+        uncertified.certify_geometry = false;
+        let ivl = Extent1d::from_min_max(0.0, 1.0);
+        let one = |k: &Kernel, a: &Curve, b: &Curve, tol| {
+            let [ab, ba] = [(a, b), (b, a)].map(|(a, b)| curve_lies_on(k, a, &ivl, b, &ivl, tol));
+            let (ab, ba) = (ab.unwrap(), ba.unwrap());
+            assert_eq!(ab, ba);
+            ab
+        };
+        let straight = bowed(1.0, 0.0, false);
+        for k in [&certified, &uncertified] {
+            for reversed in [false, true] {
+                assert!(!one(k, &straight, &bowed(1.0, 4.0e-3, reversed), 1.0e-5));
+                assert!(one(k, &straight, &bowed(1.0, 1.0e-6, reversed), 1.0e-5));
+            }
+        }
+        let (straight, barely) = (bowed(1.0e6, 0.0, false), bowed(1.0e6, 2.0e-8, false));
+        assert!(one(&certified, &straight, &barely, 1.0e-8));
+        assert!(!one(&uncertified, &straight, &barely, 1.0e-8));
     }
 
     /// WR-530: a tangent edge's drop passes only within its limit; a drop or limit that
@@ -1605,6 +1830,158 @@
         assert_eq!(e.cause(), Some(&built));
     }
 
+    /// A vertex's bounding arcs for [`a_vertex_of_four_arcs_gets_a_cap_trimmed_by_them`]:
+    /// [`ArcCorner`] with the vertex a lamina one or not.
+    struct RingCorner {
+        corner: ArcCorner,
+        lamina: bool,
+    }
+
+    impl VertexOffsetBrep<usize> for RingCorner {
+        fn brep_tolerance(&self, vertex: usize) -> Result<f64> {
+            self.corner.brep_tolerance(vertex)
+        }
+        fn vertex_point(&self, vertex: usize) -> Result<Point3> {
+            self.corner.vertex_point(vertex)
+        }
+        fn vertex_is_lamina(&self, _vertex: usize) -> Result<bool> {
+            Ok(self.lamina)
+        }
+        fn edge_faces(&self, edge: usize) -> Result<Vec<usize>> {
+            self.corner.edge_faces(edge)
+        }
+        fn edge_is_seam_of_face_surface(
+            &mut self,
+            k: &Kernel,
+            edge: usize,
+            face: usize,
+        ) -> Result<bool> {
+            self.corner.edge_is_seam_of_face_surface(k, edge, face)
+        }
+        fn edge_curve(&self, edge: usize) -> Result<Option<usize>> {
+            self.corner.edge_curve(edge)
+        }
+        fn edge_interval(&self, edge: usize) -> Result<Extent1d> {
+            self.corner.edge_interval(edge)
+        }
+        fn curve(&self, curve: usize) -> Result<&Curve> {
+            self.corner.curve(curve)
+        }
+        fn insert_curve(&mut self, curve: Curve) -> Result<usize> {
+            self.corner.insert_curve(curve)
+        }
+        fn insert_surface(&mut self, surface: Surface) -> Result<usize> {
+            self.corner.insert_surface(surface)
+        }
+    }
+
+    /// #33152: a vertex bounded by four arcs of its ball (a square pyramid's apex) gets a
+    /// cap trimmed by the four, as one bounded by three does: four trim curves in a loop,
+    /// each starting where the one before ends. A lamina vertex with four arcs, a vertex
+    /// with five, and one whose four edges are not all arcs of its ball (its centre, the
+    /// offset's radius) keep the whole ball without trims, as before.
+    #[test]
+    fn a_vertex_of_four_arcs_gets_a_cap_trimmed_by_them() {
+        let k = Kernel::default();
+        let o = Point3::new(0.0, 0.0, 0.0);
+        // four points of the unit ball about the vertex, on its circle z = 0.6 of radius
+        // 0.8, counter-clockwise about +z; arc `i` runs from point `i` to the next (a fifth
+        // arc is the first again: five bounding edges are not read as arcs)
+        let ring = |n: usize| -> Vec<Curve> {
+            let points = [
+                Point3::new(0.8, 0.0, 0.6),
+                Point3::new(0.0, 0.8, 0.6),
+                Point3::new(-0.8, 0.0, 0.6),
+                Point3::new(0.0, -0.8, 0.6),
+            ];
+            (0..n)
+                .map(|i| {
+                    Curve::from(
+                        BSplineCurve::create_arc_from_points(
+                            o,
+                            points[i % 4],
+                            points[(i + 1) % 4],
+                            NurbCircleParam::Quadratic,
+                        )
+                        .unwrap(),
+                    )
+                })
+                .collect()
+        };
+        let creator = OffsetGeometryCreation::new(1.0, 1e-6);
+        let build = |n: usize, lamina: bool| {
+            let mut brep = RingCorner {
+                corner: ArcCorner {
+                    curves: ring(n),
+                    surfaces: Vec::new(),
+                },
+                lamina,
+            };
+            let edges: Vec<usize> = (0..n).collect();
+            let made = creator
+                .vertex_offset_with_backend(&k, &mut brep, Some(0), &edges)
+                .unwrap();
+            (brep, made)
+        };
+
+        let (brep, made) = build(4, false);
+        assert!(made.surface.is_some());
+        assert_eq!(made.trimming_curves.len(), 4);
+        assert_eq!(made.orients.len(), 4);
+        let runs: Vec<(Point3, Point3)> = made
+            .trimming_curves
+            .iter()
+            .zip(&made.orients)
+            .map(|(&c, &orient)| {
+                let ends = brep.curve(c).unwrap().ends(&k).unwrap();
+                if orient == OrientType::Same {
+                    (ends.start, ends.end)
+                } else {
+                    (ends.end, ends.start)
+                }
+            })
+            .collect();
+        for (i, &(start, end)) in runs.iter().enumerate() {
+            let next = runs[(i + 1) % 4].0;
+            assert!(
+                distance(end, next) < 1e-9,
+                "trim {i} does not meet the next"
+            );
+            // counter-clockwise about +z, the way from the vertex out to the arcs
+            assert!(start.x * end.y - start.y * end.x > 0.0, "trim {i}");
+        }
+
+        for (n, lamina) in [(4, true), (5, false)] {
+            let (_, made) = build(n, lamina);
+            assert!(made.surface.is_some(), "{n} {lamina}");
+            assert!(made.trimming_curves.is_empty(), "{n} {lamina}");
+            assert!(made.orients.is_empty(), "{n} {lamina}");
+        }
+
+        // four edges of which one is a line (a shell's), or arcs of another radius than the
+        // offset's, are not four arcs of the vertex's ball: the whole ball, as before
+        let mut with_a_line = ring(4);
+        with_a_line[3] = Curve::from(Line::from_points(
+            Point3::new(0.0, -0.8, 0.6),
+            Point3::new(0.8, 0.0, 0.6),
+            3,
+        ));
+        for (curves, distance) in [(with_a_line, 1.0), (ring(4), 2.0)] {
+            let mut brep = RingCorner {
+                corner: ArcCorner {
+                    curves,
+                    surfaces: Vec::new(),
+                },
+                lamina: false,
+            };
+            let made = OffsetGeometryCreation::new(distance, 1e-6)
+                .vertex_offset_with_backend(&k, &mut brep, Some(0), &[0, 1, 2, 3])
+                .unwrap();
+            assert!(made.surface.is_some(), "{distance}");
+            assert!(made.trimming_curves.is_empty(), "{distance}");
+        }
+    }
+
     /// No vertex is the caller's argument (`SM_ERR_NULL_POINTER`, as upstream's `NER`); a
     /// vertex whose three bounding curves are not all arcs (two arcs and a line: no shell
     /// either) gets no sphere (`SM_ERR`).
@@ -1720,7 +2097,8 @@
             .unwrap_err();
         assert_eq!(e.offset_failure(), Some(&OffsetFailure::LocalFaceNotListed));
         assert_eq!(e.upstream_status(), Some(SM_ERR));
-        assert_eq!(e.kind(), crate::error::ErrorKind::InvalidInput);
+        assert_eq!(e.kind(), crate::error::ErrorKind::StageFailed);
+        assert!(e.is_defect(), "{e}");
     }
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

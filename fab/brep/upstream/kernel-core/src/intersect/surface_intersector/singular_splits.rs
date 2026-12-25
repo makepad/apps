@@ -14,8 +14,9 @@
 //! | `singular_point` (private)         | (solidcore's: the split at the singular point) |
 //! | `move_end` (private)               | (solidcore's: the pieces end there) |
 //! | `uv_curve_in_domain` (private)     | (solidcore's: the moved UV curves proved in their domains) |
+//! | `runs_along_a_side` (private)      | (solidcore's: a piece along a side of its domain) |
 //! | `null_lines` (private), `branch_lines` (private) | (solidcore's: the branches at the singular point) |
-//! | `piece_branch`, `end_leg`, `put_control_point`, `turn_end`, `shift_end_leg`, `leave_along_branch` (private) | (solidcore's: each piece leaves it along its branch) |
+//! | `piece_branch`, `end_leg`, `end_span`, `put_control_point`, `turn_end`, `curve_move`, `shift_end_leg`, `uv_leg_move`, `leave_along_branch` (private) | (solidcore's: each piece leaves it along its branch) |
 //!
 //! Deviations: the curve arrays are `Vec`s whose UV curves are never `NULL` (the fork's
 //! `NULL` skip is the arrays' length check). A failed evaluation in `sm_SingularSine`
@@ -45,9 +46,12 @@
 //! UV curve takes none of its control points out of its domain, or further out than it
 //! was, and a curve is kept split only when each moved UV curve is proved inside its domain
 //! as the trace takes it, enlarged by the trace's `uv_tol` (`uv_curve_in_domain`);
-//! otherwise it is put back. A moved piece's deviation is its 3D
-//! curve's: it does not cover how far each surface's image of its UV curve is from it
-//! (open: `docs/ssi.md` section 8, item 4).
+//! otherwise it is put back. A curve that turned from one branch onto the other, with a
+//! piece along a side of a domain (`runs_along_a_side`), whose UV curves were not proved
+//! there before the split is kept split all the same: it runs out by the trace's own error
+//! along that side, and putting it back would not bring it in. A moved piece's deviation is
+//! its 3D curve's: it does not cover how far each surface's image of its UV curve is from
+//! it (open: `docs/ssi.md` section 8, item 4).
 
 use crate::blend::fillet_section::interval::Ivl;
 use crate::curve::curve::{Curve, CurveKind};
@@ -64,6 +68,7 @@ use crate::nurbs::nurbs_crv::{is_clamped, nonempty_spans};
 use crate::surface::surface::p2::TsectCurveType;
 use crate::surface::surface::Surface;
 
+use super::super::surface_drop_lib::boundary_moves::MoveBound;
 use super::tangent_curves::node_reach;
 use super::tangent_tracer::{SolveMode, TangentTracer, TcPt};
 
@@ -524,6 +529,81 @@ fn shift_end_leg(c: &mut Curve, start: bool, du: f64, dv: f64, domain: Extent2d)
     put_control_point(c, i, w, to, 2)
 }
 
+/// Not the fork's (#30928): the first (`start`) or the last knot span of the clamped B-spline
+/// `c` over its degree, the parameter length `h` of its end leg: its end derivative is
+/// `(P_1 - P_0) / h`. `None` where [`end_leg`] has no leg or the span is empty.
+fn end_span(c: &Curve, start: bool) -> Option<f64> {
+    end_leg(c, start)?;
+    let CurveKind::BSpline(b) = c.kind() else {
+        return None;
+    };
+    let nurb = b.nurb.as_ref()?;
+    let (p, knots) = (nurb.degree(), nurb.knots());
+    let span = if start {
+        knots.get(p + 1)? - knots.first()?
+    } else {
+        knots.last()? - knots.get(knots.len().checked_sub(p + 2)?)?
+    };
+    let h = span / p as f64;
+    (h.is_finite() && h > 0.0).then_some(h)
+}
+
+/// Not the fork's (#30928): the move of the control point next to the start (`start`) or the
+/// end of the clamped UV B-spline `uv` that makes its end leg `scale` times `(du, dv)`.
+/// With `(du, dv)` the drop of a 3D curve's end leg and `scale` the UV curve's end span over
+/// the 3D curve's ([`end_span`]), the UV curve's end derivative is then the drop of the 3D
+/// curve's, whatever the UV leg was: the surface's image of the UV curve leaves the end as
+/// the 3D curve does, to first order. A
+/// UV curve's knots are not always its 3D curve's. On the torus of #30928 the UV curve's
+/// last span before the branch point was 7.4e-5 where the 3D curve's was 3.6e-5, its leg
+/// 4.9e-5 long and along the branch already where the 3D leg was 1.2e-5 and hooked; moved
+/// by the drop of the 3D control point's move the leg left the branch by 3 degrees and the
+/// next one turned back by 16, a radius of curvature of 6.4e-5 that the model check
+/// refused. `None` where [`end_leg`] has no leg.
+fn uv_leg_move(uv: &Curve, start: bool, scale: f64, du: f64, dv: f64) -> Option<(f64, f64)> {
+    let (_, _, n, e) = end_leg(uv, start)?;
+    Some((e[0] + scale * du - n[0], e[1] + scale * dv - n[1]))
+}
+
+/// Not the fork's (#30928): a bound, rounded up, on how far any point of the clamped 3D
+/// B-spline `c` moves when its control point next to the start (`start`) or the end
+/// ([`end_leg`]) moves by `moved`. A point of the curve moves by `moved` times that control
+/// point's basis function (times its weight over the weights' sum on a rational curve),
+/// which is 1 at most: `moved` bounds it on any curve. Where the curve has no weights and
+/// its end span is a Bézier piece, the knot at the span's inner end of the degree's
+/// multiplicity `p` (a marcher's curve: each of its spans is one), that basis function is
+/// the Bernstein polynomial `p s (1 - s)^(p - 1)` over the span and 0 past it, at most
+/// `(1 - 1/p)^(p - 1)` at `s = 1/p`: 4/9 of `moved` for the degree 3.
+fn curve_move(c: &Curve, start: bool, moved: f64) -> f64 {
+    let CurveKind::BSpline(b) = c.kind() else {
+        return moved;
+    };
+    let (Some(nurb), Some(_)) = (b.nurb.as_ref(), end_leg(c, start)) else {
+        return moved;
+    };
+    let (p, knots) = (nurb.degree(), nurb.knots());
+    // the knots at the end span's inner end
+    let inner = if start {
+        knots.get(p + 1..=2 * p)
+    } else {
+        knots
+            .len()
+            .checked_sub(2 * p + 1)
+            .and_then(|from| knots.get(from..from + p))
+    };
+    let bezier = inner.is_some_and(|ks| ks.first() == ks.last());
+    if !bezier || nurb.cpts().iter().any(|cp| cp.w != NOW) {
+        return moved;
+    }
+    let one = Ivl::from(1.0);
+    let base = one.sub_ulp(one.div_ulp(Ivl::from(p as f64)));
+    let mut bound = Ivl::from(moved);
+    for _ in 1..p {
+        bound = bound.mul_ulp(base);
+    }
+    bound.hi
+}
+
 /// Not the fork's (#25966): the branch of `lines` that a piece split at the singular point
 /// `node` runs along there, as its index in `lines` and its direction signed into the piece;
 /// `None` where no branch is clearly its own. It is the line nearest the chord from the node
@@ -583,7 +663,10 @@ fn piece_branch(
 /// plane), so the surface's image of the UV curve follows the 3D curve's turn to first order,
 /// exactly on an affine surface, and the UV curve's end tangent is the drop of the 3D one
 /// where it was before. Turning each curve onto its own direction at its own leg length would
-/// not do that on a surface that scales its parameters unevenly. The piece is turned in all
+/// not do that on a surface that scales its parameters unevenly. That holds for a UV curve
+/// whose end span is the 3D curve's, its end leg then the drop of the 3D one. Where the spans
+/// differ the legs are not each other's images, and the UV leg is put where its end
+/// derivative is the drop of the turned 3D one ([`uv_leg_move`]). The piece is turned in all
 /// three curves or in none: `0.0`, with the piece unchanged, where a turn fails or a UV
 /// curve's moved control point would leave its domain ([`shift_end_leg`]).
 ///
@@ -596,11 +679,15 @@ fn piece_branch(
 /// Only such pieces are turned (the caller's check that the two pieces at the point run
 /// along different branches): a trace that passes through the point along one branch
 /// leaves it along that branch already, to the trace's tolerance. And only a hook within
-/// that tolerance `tol` is turned: `0.0`, with the piece unchanged, where the turn would
-/// move the 3D curve further. The hook of #25966 moved its control point by 3.6e-6 at the
-/// tolerance 5e-6; a piece of a circle-to-rectangle loft's shell, which went on along the
-/// other branch for 1.2e-4 before it turned onto its own, would have moved by 9e-5 and its
-/// offset loop no longer closed within the tolerance.
+/// that tolerance `tol` is turned: `0.0`, with the piece unchanged, where the turn may
+/// move a point of the 3D curve further than `tol` ([`curve_move`]). The hook
+/// of #25966 moved its control point by 3.6e-6 at the tolerance 5e-6. The hook of a torus
+/// whose seam is the equator a cylinder touches from inside (#30928) moved its control point
+/// by 6.0e-6 and its curve, a Bézier piece there, by 4/9 of that, 2.7e-6: left unturned it
+/// went on past the side of the torus's domain, and the split was put back. A piece of a
+/// circle-to-rectangle loft's shell, which went on along the other branch for 1.2e-4 before
+/// it turned onto its own, would have moved its control point by 9e-5 and its offset loop
+/// no longer closed within the tolerance.
 #[allow(clippy::too_many_arguments)] // the piece's three curves and where they end
 fn leave_along_branch(
     k: &Kernel,
@@ -629,16 +716,54 @@ fn leave_along_branch(
     };
     // a hook within the trace's tolerance only: a leg further off its branch is the
     // curve's own shape, which the turn would bend
-    if moved > tol {
+    if curve_move(t3, start, moved) > tol {
+        return Ok(0.0);
+    }
+    // a turn of the control point past the tolerance may part two pieces that run on into each
+    // other at the node: left as traced where the caller asks for that, noted where not
+    let past = moved > tol;
+    if past && k.contact_readings().node_ends() == crate::kernel::NodeEnds::Paired {
         return Ok(0.0);
     }
     let Some([du1, dv1, du2, dv2]) = tracer.drop_dir(k, &node.x, shift)? else {
         return Ok(0.0);
     };
+    let mut moves = [(du1, dv1), (du2, dv2)];
+    let span = end_span(t3, start);
+    let spans = [end_span(tuv1, start), end_span(tuv2, start)];
+    if spans.iter().any(|own| *own != span) {
+        // a UV curve whose end span is not the 3D curve's: its leg is not the drop of the
+        // 3D one, and goes where its end derivative is the drop of the turned 3D one
+        let (Some(span), Some((_, _, n, e))) = (span, end_leg(t3, start)) else {
+            return Ok(0.0);
+        };
+        let leg = Vec3::new(n[0] - e[0], n[1] - e[1], n[2] - e[2]);
+        let Some([lu1, lv1, lu2, lv2]) = tracer.drop_dir(k, &node.x, leg)? else {
+            return Ok(0.0);
+        };
+        let legs = [(lu1, lv1), (lu2, lv2)];
+        let uvs = [&*tuv1, &*tuv2];
+        for (((to, uv), own), (lu, lv)) in moves.iter_mut().zip(uvs).zip(spans).zip(legs) {
+            if own == Some(span) {
+                continue;
+            }
+            let Some(own) = own else {
+                return Ok(0.0);
+            };
+            let Some(m) = uv_leg_move(uv, start, own / span, lu, lv) else {
+                return Ok(0.0);
+            };
+            *to = m;
+        }
+    }
+    let [(du1, dv1), (du2, dv2)] = moves;
     if shift_end_leg(tuv1, start, du1, dv1, dom1).is_none()
         || shift_end_leg(tuv2, start, du2, dv2, dom2).is_none()
     {
         return Ok(0.0);
+    }
+    if past {
+        k.contact_readings().note_pair_turned();
     }
     let [t3, tuv1, tuv2] = turned;
     *c3 = t3;
@@ -870,6 +995,67 @@ fn spline_non_negative(
     Ok(true)
 }
 
+/// Whether the UV curve `c` on `srf` is proved to run along one side of `domain` over its whole
+/// length (solidcore's, not the fork's): every point of the surface under it within `tol` of the
+/// one with the parameter that is constant on that side put onto it.
+///
+/// `|S_u|` and `|S_v|` are bounded over the strip about the side ([`MoveBound::speed_over`]), so
+/// a parameter no further from the side than `tol` over the bound moves the point by no more than
+/// `tol`; the curve is proved inside that strip on its control points ([`uv_curve_in_domain`]).
+/// Nothing is sampled. `false`, meaning not proved, for a surface without such a bound.
+///
+/// # Errors
+///
+/// As [`uv_curve_in_domain`].
+fn runs_along_a_side(
+    k: &Kernel,
+    srf: &Surface,
+    c: &Curve,
+    domain: &Extent2d,
+    tol: f64,
+) -> Result<bool> {
+    let Some(bound) = MoveBound::of_refit(k, srf) else {
+        return Ok(false);
+    };
+    let (lo, hi) = (domain.min(), domain.max());
+    for (in_u, side) in [(true, lo.x), (true, hi.x), (false, lo.y), (false, hi.y)] {
+        if !side.is_finite() {
+            continue;
+        }
+        // the strip `width` to either side of it, and as much past both its ends
+        let strip = |width: f64| {
+            let mut strip = if in_u {
+                Extent2d::from_bounds(side, lo.y, side, hi.y)
+            } else {
+                Extent2d::from_bounds(lo.x, side, hi.x, side)
+            };
+            *strip.expand_absolute(width)
+        };
+        // the speed across the side over that strip
+        let speed = |width: f64| {
+            let (from, to) = (strip(width).min(), strip(width).max());
+            bound
+                .speed_over([from.x, to.x], [from.y, to.y])
+                .map(|(u, v)| if in_u { u } else { v })
+                .filter(|s| *s > 0.0)
+        };
+        // the width the speed on the side itself allows, then what the speed over that strip
+        // does; rounded down
+        let Some(first) = speed(0.0).map(|s| tol / s) else {
+            continue;
+        };
+        let Some(width) = speed(first).map(|s| first.min(tol / s) * (1.0 - 4.0 * f64::EPSILON))
+        else {
+            continue;
+        };
+        let strip = strip(width);
+        if uv_curve_in_domain(k, c, &strip)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn at(v: &[f64], i: usize) -> Result<f64> {
     v.get(i)
         .copied()
@@ -896,7 +1082,9 @@ fn at(v: &[f64], i: usize) -> Result<f64> {
 /// whose first move failed. The UV curves' moves are held in `uv_domains` ([`move_end`]),
 /// and a curve one of whose moved UV curves is not proved inside its domain, enlarged by
 /// the trace's `uv_tol` (`EFF_ZERO (1 + max_dimension)`, [`uv_curve_in_domain`]), is left
-/// as it was too.
+/// as it was too, unless the trace turned there from one branch onto the other, one of its
+/// pieces runs along a side of a domain ([`runs_along_a_side`]) and its UV curves were not
+/// proved inside before the split either.
 ///
 /// # Errors
 ///
@@ -1162,9 +1350,33 @@ pub(crate) fn split_curves_at_singular_points(
             };
             Ok(uv_curve_in_domain(k, uv1, &dom1)? && uv_curve_in_domain(k, uv2, &dom2)?)
         };
-        ended = ended && inside(uv1_curves.get(ii), uv2_curves.get(ii))?;
-        for (_, uv1, uv2, ..) in &tails {
-            ended = ended && inside(Some(uv1), Some(uv2))?;
+        // Parents not proved inside themselves do not hold their pieces to it where the trace
+        // turned from one branch onto the other and one of the pieces runs along a side: it runs
+        // past the side by the trace's own error (1e-7 on a box's edge), a cut and the moves take
+        // no control point further out than it was, and putting such parents back would only
+        // bring back the bend from one branch onto the other
+        let mut held = true;
+        if ended
+            && tails.iter().any(|(_, _, _, _, lines, _)| lines.is_some())
+            && !inside(Some(&parent_uv1), Some(&parent_uv2))?
+        {
+            let leads = uv1_curves.get(ii).zip(uv2_curves.get(ii));
+            let pieces = leads.into_iter().chain(tails.iter().map(|t| (&t.1, &t.2)));
+            let [side1, side2] = uv_domains;
+            for (uv1, uv2) in pieces {
+                if runs_along_a_side(k, srf1, uv1, &side1, tol_3d)?
+                    || runs_along_a_side(k, srf2, uv2, &side2, tol_3d)?
+                {
+                    held = false;
+                    break;
+                }
+            }
+        }
+        if ended && held {
+            ended = inside(uv1_curves.get(ii), uv2_curves.get(ii))?;
+            for (_, uv1, uv2, ..) in &tails {
+                ended = ended && inside(Some(uv1), Some(uv2))?;
+            }
         }
         let deviation = deviations
             .get(ii)

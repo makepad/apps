@@ -7,8 +7,9 @@
 //! weighted points and their weights, as `[x w, y w, z w, w]`, which is how both hold it), so
 //! nothing is divided or multiplied on the way.
 
+use solidcore::math::Point3;
 use solidcore::surface::procedural_blend::record::NurbsCurveRecord;
-use solidcore::surface::procedural_sweep::record as ks;
+use solidcore::surface::procedural_sweep::{record as ks, NormalOffsetSource};
 use solidcore_record::brep::sweep as r;
 use solidcore_record::brep::Curve;
 
@@ -56,6 +57,11 @@ pub fn record_sweep(d: &ks::SweepRecord) -> Option<r::SweepDefinition> {
             swapped: d.map.2,
         },
         bound: d.bound,
+        normal_offset: d.normal_offset.map(|normal| r::NormalOffset {
+            points: normal.points.map(|point| [point.x, point.y, point.z]),
+            parameters: normal.parameters,
+            distance: normal.distance,
+        }),
     })
 }
 
@@ -100,5 +106,15 @@ pub fn sweep(d: &r::SweepDefinition) -> Option<ks::SweepRecord> {
         halves: d.half_angles.clone(),
         map: (d.map.a, d.map.b, d.map.swapped),
         bound: d.bound,
+        normal_offset: d.normal_offset.map(|normal| NormalOffsetSource {
+            points: normal.points.map(|[x, y, z]| Point3::new(x, y, z)),
+            parameters: normal.parameters,
+            distance: normal.distance,
+        }),
     })
 }
+
+#[cfg(test)]
+#[path = "sweep_tests.rs"]
+mod tests;
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): S1, O1, T1.

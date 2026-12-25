@@ -1,5 +1,6 @@
 
     use super::*;
+    use crate::curve::curve::CurveKind;
     use crate::curve::line::Line;
     use crate::geom::axis2_placement::Axis2Placement;
     use crate::nurbs::b_spline_surface::BSplineSurface;
@@ -100,6 +101,49 @@
                 Point3::new(0.4, 0.0, 0.0),
             ]
         );
+    }
+
+    /// `S(u, v) = (v (2u - 1), v, v + u^2 v^2)` over the unit square: a fan that collapses to
+    /// the origin along `v = 0`, a pole.
+    fn fan() -> Surface {
+        // the Bezier points of x = 2uv - v, y = v, z = v + u^2 v^2 at (i/2, j/2) blossoms
+        let point = |i: usize, j: usize| {
+            let (u, v) = (i as f64 / 2.0, j as f64 / 2.0);
+            // u^2 blossoms to 0, 0, 1 and v^2 to 0, 0, 1 at i, j = 0, 1, 2
+            let (uu, vv) = ([0.0, 0.0, 1.0][i], [0.0, 0.0, 1.0][j]);
+            CPoint::new(2.0 * u * v - v, v, v + uu * vv, 1.0)
+        };
+        let rows = (0..3)
+            .map(|i| (0..3).map(|j| point(i, j)).collect())
+            .collect();
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let net = NlSurface::new(rows, 2, 2, knots.clone(), knots).unwrap();
+        Surface::from(BSplineSurface::from_nurb(net, false))
+    }
+
+    /// SolidCraft #28481: an edge that runs into the fan's pole along its iso line
+    /// `u = 0.6`, `S(0.6, 1 - t)`. Its trim is that line to its end: the end's foot, the pole,
+    /// takes the `u` the trim arrives with, not one the solve drifts to along the pole, and
+    /// the trim runs along no part of the pole.
+    #[test]
+    fn an_edge_into_a_pole_lifts_to_a_trim_that_arrives_on_its_own_line() {
+        let k = Kernel::default();
+        let tol = 1e-6;
+        // (0.2 v, v, v + 0.36 v^2) at v = 1 - t, a quadratic: its Bezier points
+        let edge = Curve::from(spline(
+            &[[0.2, 1.0, 1.36], [0.1, 0.5, 0.5], [0.0, 0.0, 0.0]],
+            3,
+        ));
+        let trim = lifted_trim(&k, &fan(), &edge, tol).unwrap().unwrap();
+        let CurveKind::BSpline(fitted) = trim.kind() else {
+            panic!("a fitted trim is a B-spline");
+        };
+        let (points, _) = fitted.control_polygon().unwrap();
+        for p in &points {
+            assert!((p.x - 0.6).abs() < 1e-9, "{points:?}");
+        }
+        let end = trim.evaluate_point(&k, 1.0).unwrap();
+        assert!(end.y.abs() < 1e-9, "{end:?}");
     }
 
     /// The curve `S(t, 0.2 + 0.6 t)` runs across the trough from one side of it to the

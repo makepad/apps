@@ -466,6 +466,58 @@
         assert!(min_x <= -1.0 + 2.0e-5, "{min_x}");
     }
 
+    /// A start a little inside an open side of the domain, within `tol` of it, is on that side:
+    /// the arc of [`a_curve_turning_more_than_a_half_turn_starts_into_the_domain`] started at
+    /// 1e-8 rad (1e-8 mm) past its 0-degree side, as a rail's end lands on the side of a
+    /// round's section, within `tol` (1e-6) but far past the domain's own padding. The chord
+    /// still heads out through that side; the trace takes the arc into the domain.
+    #[test]
+    fn a_start_within_tol_of_an_open_side_turning_back_starts_into_the_domain() {
+        let k = Kernel::new(&KernelOptions::default());
+        let mut cyl = crate::surface::cone::Cone::new_cylinder_bounded(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            1.0,
+            0.0,
+            270.0,
+            20.0,
+            false,
+            false,
+            false,
+        );
+        cyl.make_nurb(&k).unwrap();
+        let surf = Surface::from(cyl);
+        let domain = Extent2d::from_bounds(-50.0, -50.0, 50.0, 50.0);
+        let cutter = Surface::from(Plane::new(
+            Point3::new(0.0, 0.0, 10.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            &domain,
+        ));
+        let inside = 1.0e-8_f64;
+        let start = Point3::new(det::cos(inside), det::sin(inside), 10.0);
+        let end = Point3::new(0.0, -1.0, 10.0);
+        let tol = 1.0e-6;
+        let c = surface_plane_curve(&k, &surf, &cutter, start, end, None, tol, 0.1).unwrap();
+        let ivl = c.curve_3d.natural_interval();
+        let mut max_y = f64::MIN;
+        for i in 0..=400 {
+            let p = c
+                .curve_3d
+                .evaluate_point(
+                    &k,
+                    ivl.min() + (ivl.max() - ivl.min()) * f64::from(i) / 400.0,
+                )
+                .unwrap();
+            let radial = (p.x * p.x + p.y * p.y).sqrt();
+            assert!((radial - 1.0).abs() <= 0.1 * tol, "{i}: {p:?}");
+            max_y = max_y.max(p.y);
+        }
+        assert!(max_y >= 1.0 - 2.0e-5, "{max_y}");
+    }
+
     /// A plane goes on past the face it was made for: an end on the plane `z = 0` but past its
     /// domain (made for a face 2 wide) is on it, by its distance to the plane. Upstream
     /// dropped the end onto the domain, whose edge

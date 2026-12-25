@@ -106,6 +106,47 @@
     }
 
     #[test]
+    fn local_face_copy_keeps_a_saved_screw_definition() {
+        use crate::surface::procedural_sweep::record::{face_sweep, sweep_of};
+        use crate::sweep::screw::screw_sweep_walls;
+
+        let mut kernel = Kernel::default();
+        let corners = [
+            Vec3::new(8.0, 0.0, -1.3),
+            Vec3::new(8.0, 0.0, -0.7),
+            Vec3::new(6.0, 0.0, -0.15),
+            Vec3::new(6.0, 0.0, -1.85),
+        ];
+        let profile: [Curve; 4] = core::array::from_fn(|i| {
+            Curve::from(Line::from_points(
+                corners[i],
+                corners[(i + 1) % corners.len()],
+                3,
+            ))
+        });
+        let swept =
+            screw_sweep_walls(&mut kernel, &profile, Vec3::ZERO, Vec3::Z, 2.5, 0.5, 1e-4).unwrap();
+        let mut wall = swept
+            .walls
+            .iter()
+            .filter_map(|&(id, _)| swept.brep.face(id).unwrap().surface.as_ref())
+            .find(|surface| surface.procedural_sweep().is_some())
+            .unwrap()
+            .clone();
+        let record = face_sweep(&kernel, &wall).unwrap().unwrap();
+        wall.set_sweep_definition(sweep_of(&record).unwrap());
+        assert!(wall.procedural_sweep().is_none());
+        assert_eq!(face_sweep(&kernel, &wall).unwrap(), Some(record.clone()));
+
+        let (original, face, faceuse) = source(wall.clone(), OrientType::Same);
+        let (copied, intersections) = build_local(&original, &[face], &[wall], faceuse).unwrap();
+        let copied = copied.unwrap();
+        assert_eq!(face_sweep(&kernel, &copied).unwrap(), Some(record));
+        assert!(copied.procedural_sweep().is_none());
+        assert!(intersections.curves_3d.is_empty());
+    }
+
+    #[test]
     fn analytic_replacement_returns_the_last_owned_surface_not_the_first() {
         let kernel = Kernel::default();
         let warped = BSplineSurface::create_bilinear_surface(

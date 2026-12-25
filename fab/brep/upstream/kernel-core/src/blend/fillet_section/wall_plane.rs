@@ -26,10 +26,15 @@
 //! row proved against the exact offset by the fit's own certificate
 //! ([`certify_offset_piece`]); a traced net between such faces is proved as before.
 //!
+//! The round covers the run of the profile its traced rail covers: the whole loop of a closed
+//! profile from its start, or, for an open edge, from the profile's parameter nearest the rail's
+//! start to the one nearest its end (the rails run on past the edge's vertices, on the wall's
+//! own continuation, for the round's ends to be cut).
+//!
 //! Anything else is left to the traced build (`None`): a law, another section, a face that is
-//! not such a pair, a profile that is not a closed polynomial cubic, a loop that does not run
-//! from the profile's start, an offset the fit cannot prove (one that folds), or a result
-//! that does not evaluate back onto its faces.
+//! not such a pair, a profile that is not a polynomial cubic, a rail that does not lie on it or
+//! runs against it, an offset the fit cannot prove (one that folds), or a result that does not
+//! evaluate back onto its faces.
 //!
 //! Upstream: none (not upstream; solidcore-native).
 //!
@@ -49,7 +54,7 @@ use crate::nurbs::b_spline_surface::{BSplineSurface, BSplineSurfaceForm};
 use crate::nurbs::knots::Side;
 use crate::nurbs::planar_offset::{
     bezier_pieces, certify_offset_piece, elevate_points, fit_planar_offset, min_offset_radius,
-    profile_on_knots, restrict, PlanarSpline, ProfilePiece,
+    nearest_on_pieces, profile_on_knots, restrict, split_profile_at, PlanarSpline, ProfilePiece,
 };
 use crate::surface::procedural_blend::chamfer::ChamferDefinition;
 use crate::surface::procedural_blend::{BlendDefinitionInput, ProceduralBlend};
@@ -81,22 +86,27 @@ struct PlaneFrame {
 }
 
 impl PlaneFrame {
-    fn of(k: &Kernel, s: &Surface) -> Result<Option<Self>> {
-        if !matches!(s.kind(), SurfaceKind::Plane(_)) {
-            return Ok(None);
-        }
-        let o = s.evaluate_point(k, Point2::new(0.0, 0.0))?;
-        let u = s.evaluate_point(k, Point2::new(1.0, 0.0))? - o;
-        let v = s.evaluate_point(k, Point2::new(0.0, 1.0))? - o;
-        let w = s.evaluate_point(k, Point2::new(1.0, 1.0))? - o;
-        let Some(n) = unit(u.cross(v)) else {
-            return Ok(None);
+    /// The plane's own affine map, unclamped (its evaluation clamps to its domain, and the
+    /// round's rails run past the face on an open edge).
+    fn of(s: &Surface) -> Option<Self> {
+        let SurfaceKind::Plane(p) = s.kind() else {
+            return None;
         };
+        let o = p.evaluate_point_fast(Point2::new(0.0, 0.0));
+        let u = p.evaluate_point_fast(Point2::new(1.0, 0.0)) - o;
+        let v = p.evaluate_point_fast(Point2::new(0.0, 1.0)) - o;
+        let w = p.evaluate_point_fast(Point2::new(1.0, 1.0)) - o;
+        let n = unit(u.cross(v))?;
         let scale = u.length().max(v.length()).max(1.0);
         if (w - u - v).length() > SHAPE_REL * scale {
-            return Ok(None);
+            return None;
         }
-        Ok(Some(Self { o, u, v, n }))
+        Some(Self { o, u, v, n })
+    }
+
+    /// The plane's point at its `(u, v)`.
+    fn at(&self, q: Point2) -> Point3 {
+        self.o + self.u * q.x + self.v * q.y
     }
 
     /// The plane's (u, v) of a point on it.
@@ -452,7 +462,7 @@ impl ClosedForm {
             return Ok(None);
         }
         let [f0, f1] = faces;
-        let (ip, plane) = match (PlaneFrame::of(k, f0)?, PlaneFrame::of(k, f1)?) {
+        let (ip, plane) = match (PlaneFrame::of(f0), PlaneFrame::of(f1)) {
             (Some(p), None) => (0usize, p),
             (None, Some(p)) => (1usize, p),
             _ => return Ok(None),
@@ -507,6 +517,35 @@ impl ClosedForm {
             lin,
             profile,
         }))
+    }
+
+    /// The run of the profile a round from `start` to `end` (points on the wall, or their
+    /// images in the plane) covers: the whole profile where it is closed and so is the run
+    /// (`start` and `end` one point), else from the profile's parameter nearest `start` to the
+    /// one nearest `end` ([`nearest_on_pieces`]), each within `reach` of the profile, the run
+    /// going the profile's way. Its pieces cut there, and its ends' parameters.
+    fn run(&self, start: Point2, end: Point2, reach: f64) -> Option<(Vec<ProfilePiece>, f64, f64)> {
+        let (first, last) = (self.profile.first()?, self.profile.last()?);
+        let (p0, p1) = (*first.cps.first()?, *last.cps.last()?);
+        let apart =
+            |a: Point2, b: Point2| ((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y)).sqrt();
+        if apart(p0, p1) <= reach && apart(start, end) <= reach && apart(start, p0) <= reach {
+            return Some((self.profile.clone(), first.a, last.b));
+        }
+        let (ts, ds) = nearest_on_pieces(&self.profile, start)?;
+        let (te, de) = nearest_on_pieces(&self.profile, end)?;
+        if !(ds <= reach && de <= reach && positive(te - ts)) {
+            return None;
+        }
+        let mut breaks = vec![ts];
+        breaks.extend(
+            self.profile
+                .iter()
+                .map(|p| p.b)
+                .filter(|&b| b > ts && b < te),
+        );
+        breaks.push(te);
+        Some((split_profile_at(&self.profile, &breaks)?, ts, te))
     }
 
     /// A point's coordinates in the plane's frame.
@@ -594,6 +633,13 @@ pub fn wall_and_plane_direct(
     };
     let iw = 1 - cf.ip;
     let foot_w = feet0[iw];
+    // the whole loop of a closed profile, from its start
+    let Some(&start) = cf.profile.first().and_then(|p| p.cps.first()) else {
+        return Ok(None);
+    };
+    let Some((run, ta, tb)) = cf.run(start, start, 1.0e-3 * tol) else {
+        return Ok(None);
+    };
     wall_and_plane_core(
         k,
         tol,
@@ -605,7 +651,8 @@ pub fn wall_and_plane_direct(
         centre0,
         foot_w,
         edge_tan0,
-        None,
+        (&run, ta, tb),
+        [ta, tb],
     )
 }
 
@@ -657,7 +704,17 @@ fn wall_and_plane_build(
     let rail_w: &BSplineCurve = if iw == 0 { rail0 } else { rail1 };
     let rw0 = rail_w.evaluate_point(c0)?;
     let rw1 = rail_w.evaluate_point(c1)?;
-    if (rw1 - rw0).length() > tol {
+    // the run of the profile the traced rail covers: the whole loop of a closed profile, or
+    // from its start to its end (an open edge, the rails run on past its vertices)
+    let Some((run, ta, tb)) = cf.run(cf.to2(rw0), cf.to2(rw1), tol) else {
+        return Ok(None);
+    };
+    // the traced rail lies on that run all the way, not only at its ends: a rail that runs
+    // round a closed profile and on past its start (its extension wraps across the seam) ends
+    // just past where it began, and the run between its two ends is not the one it covers
+    // (19684: a rail of 10.4 round a loop of 8.8 ran from 0.171 to 0.185). Its inner points
+    // then lie off the run, and the closed form declines: the traced build builds it
+    if !rail_on_run(&cf, rail_w, [c0, c1], [ta, tb], tol)? {
         return Ok(None);
     }
     let dr = rail_w.evaluate(c0, 1, false, false)?;
@@ -675,7 +732,8 @@ fn wall_and_plane_build(
         centre0,
         rw0,
         dr,
-        Some((c0, c1)),
+        (&run, ta, tb),
+        [c0, c1],
     )?
     else {
         return Ok(None);
@@ -702,31 +760,22 @@ fn wall_and_plane_core(
     centre0: Point3,
     foot_w0: Point3,
     tan0: Vec3,
-    target_interval: Option<(f64, f64)>,
+    (pieces, ta, tb): (&[ProfilePiece], f64, f64),
+    [c0, c1]: [f64; 2],
 ) -> Result<Option<WallPlaneDirect>> {
     let [f0, f1] = faces;
-    let (ip, iw) = (cf.ip, 1 - cf.ip);
+    let iw = 1 - cf.ip;
     let wall_face = if iw == 0 { f0 } else { f1 };
     let (h, d) = (cf.h, cf.d);
-    let pieces = &cf.profile;
-    let (Some(first), Some(last)) = (pieces.first(), pieces.last()) else {
-        return Ok(None);
-    };
-    let (ta, tb) = (first.a, last.b);
-    let (c0, c1) = target_interval.unwrap_or((ta, tb));
     if c1 <= c0 || c1.is_nan() || c0.is_nan() {
         return Ok(None);
     }
-    // a closed profile, and a loop of the blend that starts at its start and runs its way
-    let (Some(&p_start), Some(&p_second), Some(&p_end)) =
-        (first.cps.first(), first.cps.get(1), last.cps.last())
-    else {
+    let Some(first) = pieces.first() else {
         return Ok(None);
     };
-    let gap = Point2::new(p_end.x - p_start.x, p_end.y - p_start.y);
-    if (gap.x * gap.x + gap.y * gap.y).sqrt() > tol * 1.0e-3 {
+    let (Some(&p_start), Some(&p_second)) = (first.cps.first(), first.cps.get(1)) else {
         return Ok(None);
-    }
+    };
     if (foot_w0 - cf.at(p_start, h)).length() > tol {
         return Ok(None);
     }
@@ -870,8 +919,7 @@ fn wall_and_plane_core(
                 return Ok(None);
             }
             let puv = new_plane_uv.evaluate_point(s)?;
-            let pp =
-                (if ip == 0 { f0 } else { f1 }).evaluate_point(k, Point2::new(puv.x, puv.y))?;
+            let pp = cf.plane.at(Point2::new(puv.x, puv.y));
             if (pp - new_plane_rail.evaluate_point(s)?).length() > check_tol {
                 return Ok(None);
             }
@@ -948,6 +996,33 @@ fn wall_and_plane_core(
     }))
 }
 
+/// How many inner points of a traced rail [`rail_on_run`] checks.
+const RUN_SAMPLES: u32 = 9;
+
+/// Whether the traced rail `rail` over `[c0, c1]` lies on the profile's run `[ta, tb]`: each of
+/// [`RUN_SAMPLES`] inner points of it within `reach` of the profile, at a profile parameter in
+/// the run (give or take a hundredth of the run's length, the samples being well inside it).
+fn rail_on_run(
+    cf: &ClosedForm,
+    rail: &BSplineCurve,
+    [c0, c1]: [f64; 2],
+    [ta, tb]: [f64; 2],
+    reach: f64,
+) -> Result<bool> {
+    let slack = 0.01 * (tb - ta);
+    for i in 1..=RUN_SAMPLES {
+        let f = f64::from(i) / f64::from(RUN_SAMPLES + 1);
+        let x = rail.evaluate_point(c0 + (c1 - c0) * f)?;
+        let Some((t, d)) = nearest_on_pieces(&cf.profile, cf.to2(x)) else {
+            return Ok(false);
+        };
+        if !(d <= reach && t >= ta - slack && t <= tb + slack) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Whether `x` is above zero (false for NaN).
 fn positive(x: f64) -> bool {
     x.partial_cmp(&0.0) == Some(core::cmp::Ordering::Greater)
@@ -958,12 +1033,21 @@ fn positive(x: f64) -> bool {
 /// blossoms and maps (a few units in the last place), far below the bound's floor.
 const LEADER_REL: f64 = 1.0e3 * f64::EPSILON;
 
+/// Additional allowance per unit of the blend's distance from the origin before moving to
+/// its own frame: moving the stored wall, plane and leader to coordinates of magnitude
+/// `reach` rounds each control point independently by `O(u * reach)` (at most `gamma_6` per
+/// rigid motion), which convex-combination blossoming and elevation preserve without
+/// amplifying; subtracting the centre does not erase those rounded bits. Matches the
+/// 64-ulp coordinate-rounding allowance in `station` / `recertify` (#25627).
+const LEADER_WORLD_REL: f64 = 64.0 * f64::EPSILON;
+
 /// The certified distance of a blend's net from its definition where the definition is a
 /// round of one radius between such a pair, its leader the wall's profile at the centre's
 /// height on an increasing affine map of the profile's parameter (the closed form's build);
 /// `None` where it is not, or where the net is not proved within `bound` this way (the
 /// caller then proves it as a traced net). The blend is in its own frame
-/// ([`super::recertify`]); `shift` is that move's rounding.
+/// ([`super::recertify`]); `shift` is that move's rounding, and `reach` is the blend's
+/// farthest control point from the origin before moving to its own frame.
 ///
 /// There the definition's rows at s are exact: the wall's foot is the leader `L(s)` (the
 /// ball's section is square to it, and the wall's normal there is the profile's), the
@@ -982,8 +1066,9 @@ const LEADER_REL: f64 = 1.0e3 * f64::EPSILON;
 ///   convex in t, `W` a convex parabola); `|F - O|` is the offset's certificate
 ///   ([`certify_offset_piece`], the build's) plus the row's height off the plane.
 ///
-/// The bound is the largest over the pieces of those, the floor
-/// ([`super::recertify::precision_floor`], above the rows' rounding) and `shift`.
+/// The bound is the largest over the pieces of those, the leader's distance from the wall
+/// profile `apart`, the floor ([`super::recertify::precision_floor`], above the rows'
+/// rounding) and `shift`.
 ///
 /// # Errors
 ///
@@ -993,6 +1078,7 @@ pub(super) fn closed_form_distance(
     pb: &ProceduralBlend,
     bound: f64,
     shift: f64,
+    reach: f64,
 ) -> Result<Option<f64>> {
     use super::recertify::{extrapolate_curve, net_distance, pieces, precision_floor, Hpt};
     let def = pb.definition();
@@ -1005,7 +1091,7 @@ pub(super) fn closed_form_distance(
         && def.chamfer.is_some()
         && positive(def.offsets[0])
         && positive(def.offsets[1]);
-    if (!is_round && !is_chamfer) || !positive(bound) {
+    if (!is_round && !is_chamfer) || !positive(bound) || !reach.is_finite() || reach < 0.0 {
         return Ok(None);
     }
     let supports = pb.supports();
@@ -1046,15 +1132,22 @@ pub(super) fn closed_form_distance(
     }) else {
         return Ok(None);
     };
-    let (Some(l_first), Some(l_last), Some(p_first), Some(p_last)) = (
-        leader.first(),
-        leader.last(),
-        cf.profile.first(),
-        cf.profile.last(),
-    ) else {
+    let (Some(l_first), Some(l_last)) = (leader.first(), leader.last()) else {
         return Ok(None);
     };
-    let (la, lb, ta, tb) = (l_first.a, l_last.b, p_first.a, p_last.b);
+    let (Some(&l_start), Some(&l_end)) = (l_first.cps.first(), l_last.cps.last()) else {
+        return Ok(None);
+    };
+    // how far the leader may be from the profile: its blossoms' rounding in the profile's
+    // frame, and that of moving it to where it is (each control point rounded on its own)
+    let leader_tol = LEADER_REL * size + LEADER_WORLD_REL * reach;
+    // the run the leader covers, found as the build found it (its ends are the profile's
+    // points to that rounding: a round moved far from the origin rounds them past
+    // `LEADER_REL * size` alone)
+    let Some((_, ta, tb)) = cf.run(l_start, l_end, leader_tol) else {
+        return Ok(None);
+    };
+    let (la, lb) = (l_first.a, l_last.b);
     if !(positive(lb - la) && positive(tb - ta)) {
         return Ok(None);
     }
@@ -1086,7 +1179,10 @@ pub(super) fn closed_form_distance(
             apart = apart.max(crate::math::det::hypot(p.x - q.x, p.y - q.y));
         }
     }
-    if apart > LEADER_REL * size {
+    if !matches!(
+        apart.partial_cmp(&leader_tol),
+        Some(core::cmp::Ordering::Less | core::cmp::Ordering::Equal)
+    ) {
         return Ok(None);
     }
     // the net, piece by piece
@@ -1197,7 +1293,7 @@ pub(super) fn closed_form_distance(
         let height = free.iter().fold(0.0_f64, |m, &x| {
             m.max((x - cf.plane.o).dot(cf.plane.n).abs())
         });
-        let target = (bound - dist - shift - floor) / share - height;
+        let target = (bound - dist - apart - shift - floor) / share - height;
         if !positive(target) {
             return Ok(None);
         }
@@ -1205,7 +1301,7 @@ pub(super) fn closed_form_distance(
         let Some(cert) = certify_offset_piece(&exact, &fz, cf.d, target) else {
             return Ok(None);
         };
-        let total = dist + share * (cert + height) + shift + floor;
+        let total = dist + share * (cert + height) + apart + shift + floor;
         if total.partial_cmp(&bound) == Some(core::cmp::Ordering::Greater) || total.is_nan() {
             return Ok(None);
         }

@@ -283,8 +283,16 @@
         assert!(c.is_kind_of(TYPE) && c.is_kind_of(object::OBJECT_TYPE) && !c.is_kind_of(15001));
         let k = Kernel::default();
         let d = c.uv_domain();
+        // a reader keeps the curves it makes; the cache it reads keeps none
+        let mut reader = CacheReader::in_place_of_a_copy(&c).unwrap().unwrap();
+        let read = reader.iso_boundary_curves(&k, &d, 0.001).unwrap();
+        assert!(read.cached && c.iso_boundary_curves.is_none());
+        let copy = reader.map_handles(Ok).unwrap();
+        assert!(copy.iso_boundary_curves.is_some());
         let first = c.iso_boundary_curves(&k, &d, 0.001).unwrap();
         assert!(first.cached);
+        assert_eq!(format!("{:?}", first.curves), format!("{:?}", read.curves));
+        assert_eq!(copy.iso_curve_tolerance(), c.iso_curve_tolerance());
         let again = c.iso_boundary_curves(&k, &d, 0.01).unwrap();
         assert!(again.cached);
         let finer = c.iso_boundary_curves(&k, &d, 0.0001).unwrap();
@@ -363,6 +371,8 @@
             // Fresh caches prevent reuse of a tighter curve for a looser request.
             let mut cache =
                 SurfaceCache::<u32>::new(surface.clone(), domain, SurfaceCacheOptions::default());
+            // (evaluating an offset surface can change it: it is not read in place)
+            assert!(CacheReader::in_place_of_a_copy(&cache).unwrap().is_none());
             let actual = cache.iso_boundary_curves(&k, &domain, tol).unwrap();
             for (i, curve) in actual.curves.iter().enumerate() {
                 assert_eq!(

@@ -1,14 +1,14 @@
 Solidsync-Patch: 0029 solver-wall-plane-direct
 Crate: upstream/blend
 What: The solver builds a constant round or chamfer on a closed edge between a plane and its extruded wall with patch 0024 before it traces.
-Refreshed-At: 643b185a3f785f4c4a860adfb9b38850d3d722bc
+Refreshed-At: 0db854caa3cfd1ff76abb815bbcfdec08e13965e
 Why: The trace is most of the cost of bevelling a spline rim, and the closed form then discards its curves (performance; the shape is the closed form's either way).
 Guard: makepad-csg-brep-model/lib::ellipse_and_circle_extrude_top_bevel_fast_and_watertight
 Upstreamable: yes: anything the closed form declines goes to the trace as before
-Files: src/blend/fillet_solver/p4.rs base=da12d2bda5f5de52abed26fc1f1345de73b8b1b4fc7602239fb2c6af26ce4209 result=e2fac2b93cf3cf7d70a77061470446742bb7e5dddaf00f2304fa693cd9e00443
+Files: src/blend/fillet_solver/p4.rs base=c6e78552e9dc907116cf589799d65158b6994eb35b56efcfe5705c2b1026d5f4 result=599c7793f9c9edbfae1c85dfdf3884e99fc4c94fe66d56cc355a7b52569ff133
 ---
 diff --git a/src/blend/fillet_solver/p4.rs b/src/blend/fillet_solver/p4.rs
-index 66311d8..47f653e 100644
+index 6b18b76..feb08f9 100644
 --- a/src/blend/fillet_solver/p4.rs
 +++ b/src/blend/fillet_solver/p4.rs
 @@ -515,6 +515,13 @@ impl FilletSolver {
@@ -25,7 +25,7 @@ index 66311d8..47f653e 100644
          // :2028-2034 domains (and the intersector's surfaces)
          let surfaces = c3_trace_setup(ops, &mut cx, &mut st)?;
          {
-@@ -2319,6 +2326,168 @@ fn c3_exact_by_class(
+@@ -2365,6 +2372,168 @@ fn c3_exact_by_class(
      )
  }
  

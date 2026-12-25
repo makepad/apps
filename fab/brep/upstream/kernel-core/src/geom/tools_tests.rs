@@ -215,4 +215,192 @@
         );
     }
 
+    /// SolidCraft #32553: when an edge on a planar face has `stored_edge_tol > brep.tolerance()`
+    /// and its 3D curve drifted within `stored_edge_tol` off the face's UV boundary, a query
+    /// curve lying along that UV trim (within `tol`) AND inside `query.tolerance + stored_edge_tol`
+    /// of the edge's 3D curve matches the edge instead of duplicating the planar UV trim. A query
+    /// shifted off the UV trim by `> tol` still returns `None`, as does a query outside the edge's
+    /// 3D tolerance tube.
+    #[test]
+    fn planar_uv_trim_proves_drifted_edge_only_within_both_certificates() {
+        use crate::curve::line::Line;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::surface::surface::p2::SurfaceKind;
+        use crate::topology::edgeuse::p1 as eu1;
+
+        let mut k = Kernel::default();
+        let (mut brep, e, a, b, _) = box_edge(&mut k);
+        let bt = brep.tolerance();
+
+        // Pick a planar face incident to `e` and attach explicit 2D UV trims on all of `e`'s
+        // edgeuses belonging to `face` so the test does not depend on edgeuse order.
+        let all_eus = crate::topology::edge::edgeuses(&brep, e, None, None).unwrap();
+        let face = all_eus
+            .iter()
+            .copied()
+            .find_map(|eu| {
+                let f = eu1::face(&brep, eu).unwrap()?;
+                matches!(
+                    crate::topology::face::p2::surface(&brep, f)
+                        .unwrap()
+                        .map(Surface::kind),
+                    Some(SurfaceKind::Plane(_))
+                )
+                .then_some(f)
+            })
+            .unwrap();
+        let face_eus: Vec<_> = all_eus
+            .into_iter()
+            .filter(|&eu| eu1::face(&brep, eu).unwrap() == Some(face))
+            .collect();
+        let plane = match crate::topology::face::p2::surface(&brep, face)
+            .unwrap()
+            .unwrap()
+            .kind()
+        {
+            SurfaceKind::Plane(pl) => pl.clone(),
+            _ => unreachable!(),
+        };
+        let uv0 = plane.project_point_to_uv_domain(p(0.0, 0.0, 0.0));
+        let uv1 = plane.project_point_to_uv_domain(p(1.0, 0.0, 0.0));
+        let line_uv = Curve::from(
+            Line::create_line_segment(
+                2,
+                p(uv0.x, uv0.y, 0.0),
+                p(uv1.x, uv1.y, 0.0),
+                Some(&Extent1d::from_min_max(0.0, 1.0)),
+            )
+            .unwrap(),
+        );
+        for &eu in &face_eus {
+            brep.edgeuse_mut(eu).unwrap().uv_trim_curve = Some(line_uv.clone());
+        }
+
+        // Drift `e`'s 3D curve normal to the plane by 2.5 * bt (exceeding the capped 2 * bt
+        // threshold) with stored_edge_tol = 3 * bt.
+        let n = plane.evaluate_normal();
+        let drift = n * (2.5 * bt);
+        let drifted = Curve::from(Line::from_points(
+            p(0.0, 0.0, 0.0) + drift,
+            p(1.0, 0.0, 0.0) + drift,
+            3,
+        ));
+        brep.edge_mut(e).unwrap().curve = Some(drifted);
+        brep.edge_mut(e).unwrap().interval = Extent1d::from_min_max(0.0, 1.0);
+        brep.edge_mut(e).unwrap().tolerance = 3.0 * bt;
+
+        // 1. Query on the exact UV trim (Line) and inside query.tol + stored_edge_tol -> matches.
+        let on_trim = Curve::from(Line::from_points(p(0.0, 0.0, 0.0), p(1.0, 0.0, 0.0), 3));
+        let mut query = CoincidentEdgeQuery {
+            start_vertex: a,
+            end_vertex: b,
+            curve: &on_trim,
+            curve_owner: None,
+            interval: Extent1d::from_min_max(0.0, 1.0),
+            tolerance: bt,
+        };
+        assert_eq!(
+            find_edge_proved_along(&k, &brep, face, &query, &[e], None).unwrap(),
+            Some(0)
+        );
+
+        // 2. Query shifted along the plane by 2.5 * bt (> tol = 2 * bt) is inside
+        // query.tol + stored_edge_tol (sqrt(2.5^2 + 2.5^2) * bt ≈ 3.54 * bt < 4 * bt) of the
+        // 3D curve, but off the UV trim by 2.5 * bt -> must NOT match.
+        let in_plane_perp = n.cross(Vec3::new(1.0, 0.0, 0.0));
+        let shift = in_plane_perp * (2.5 * bt);
+        let off_trim = Curve::from(Line::from_points(
+            p(0.0, 0.0, 0.0) + shift,
+            p(1.0, 0.0, 0.0) + shift,
+            3,
+        ));
+        query.curve = &off_trim;
+        assert_eq!(
+            find_edge_proved_along(&k, &brep, face, &query, &[e], None).unwrap(),
+            None
+        );
+
+        // 3. Query on the UV trim when `e`'s 3D curve drifted beyond query.tol + stored_edge_tol
+        // (5 * bt > 4 * bt) -> must NOT match.
+        let far_drift = n * (5.0 * bt);
+        brep.edge_mut(e).unwrap().curve = Some(Curve::from(Line::from_points(
+            p(0.0, 0.0, 0.0) + far_drift,
+            p(1.0, 0.0, 0.0) + far_drift,
+            3,
+        )));
+        query.curve = &on_trim;
+        assert_eq!(
+            find_edge_proved_along(&k, &brep, face, &query, &[e], None).unwrap(),
+            None
+        );
+
+        // 4. Both non-rational and rational 2D BSpline UV trims lift identically onto the plane.
+        brep.edge_mut(e).unwrap().curve = Some(Curve::from(Line::from_points(
+            p(0.0, 0.0, 0.0) + drift,
+            p(1.0, 0.0, 0.0) + drift,
+            3,
+        )));
+        let mid_u = 0.5 * (uv0.x + uv1.x);
+        let mid_v = 0.5 * (uv0.y + uv1.y);
+        for rational in [false, true] {
+            let (cpts, knots) = if rational {
+                let w = 2.0;
+                (
+                    vec![
+                        CPoint::new(uv0.x, uv0.y, 0.0, 1.0),
+                        CPoint::new(mid_u * w, mid_v * w, 0.0, w),
+                        CPoint::new(uv1.x, uv1.y, 0.0, 1.0),
+                    ],
+                    vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                )
+            } else {
+                (
+                    vec![
+                        CPoint::new(uv0.x, uv0.y, 0.0, NOW),
+                        CPoint::new(mid_u, mid_v, 0.0, NOW),
+                        CPoint::new(uv1.x, uv1.y, 0.0, NOW),
+                    ],
+                    vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                )
+            };
+            let nurb = NurbCurve::new(cpts, 2, knots).unwrap();
+            let bsp_uv = Curve::from(BSplineCurve::from_nurb(nurb, 2, false));
+            for &eu in &face_eus {
+                brep.edgeuse_mut(eu).unwrap().uv_trim_curve = Some(bsp_uv.clone());
+            }
+            assert_eq!(
+                find_edge_proved_along(&k, &brep, face, &query, &[e], None).unwrap(),
+                Some(0),
+                "rational={rational}"
+            );
+        }
+
+        // 5. When the plane's origin/UV coordinates are so large that the lift's rounding
+        // bound reaches or exceeds `tol`, the trim certificate cleanly declines the match.
+        let huge_origin =
+            plane.evaluate_point_fast(crate::math::Point2::new(0.0, 0.0)) + in_plane_perp * 1.0e12;
+        let huge_plane = crate::surface::plane::Plane::from_normal(huge_origin, n);
+        let huv0 = huge_plane.project_point_to_uv_domain(p(0.0, 0.0, 0.0));
+        let huv1 = huge_plane.project_point_to_uv_domain(p(1.0, 0.0, 0.0));
+        let huge_uv = Curve::from(
+            Line::create_line_segment(
+                2,
+                p(huv0.x, huv0.y, 0.0),
+                p(huv1.x, huv1.y, 0.0),
+                Some(&Extent1d::from_min_max(0.0, 1.0)),
+            )
+            .unwrap(),
+        );
+        brep.face_mut(face).unwrap().surface = Some(Surface::from(huge_plane));
+        for &eu in &face_eus {
+            brep.edgeuse_mut(eu).unwrap().uv_trim_curve = Some(huge_uv.clone());
+        }
+        assert_eq!(
+            find_edge_proved_along(&k, &brep, face, &query, &[e], None).unwrap(),
+            None
+        );
+    }
+
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

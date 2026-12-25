@@ -36,12 +36,13 @@
 use crate::blend::fillet_section::certificate::{
     curve_derivs_over, curve_derivs_over_about, NurbsCurve,
 };
-use crate::blend::fillet_section::interval::{round_up, Ivl};
+use crate::blend::fillet_section::interval::{box3, round_up, Ivl};
 use crate::blend::fillet_section::series::V3;
+use crate::blend::fillet_section::station::as_b_spline;
 use crate::curve::curve::CurveKind;
 use crate::error::offset::OffsetFailure;
 use crate::error::Failure;
-use crate::error::{Result, SolidError};
+use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::certified;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::vector3d::{sqrt, Vec3};
@@ -51,21 +52,26 @@ use crate::math::{Point2, EFF_ZERO};
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface::p2::IsoCurveOptions;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::nurbs::crv_basic::Curve as NlCurve;
+use crate::nurbs::knots::Side;
 use crate::nurbs::math::{CPoint, NOW, NOZ};
 use crate::nurbs::nurbs_crv::create_bez_segments;
-use crate::surface::extend::{ExtendedSides, SideExtension};
+use crate::surface::extend::TorusForm;
+use crate::surface::extend::{round_the_axis, ExtendedSides, SideExtension};
 use crate::surface::implicit::{self, AnalyticSupport, Implicit};
+use crate::surface::recognise::analytic_of;
 use crate::surface::side::BoxSide;
 use crate::surface::surface::{Surface, SurfaceKind};
-use crate::topology::edgeuse::{p1 as eu, p3 as eu3};
+use crate::topology::edgeuse::{p1 as eu, p2 as eu2, p3 as eu3};
 use crate::topology::{edge, loopuse, Brep, EdgeuseId, FaceId, FaceuseId};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod net;
 mod opening;
+mod opening_sides;
 mod quadric;
 
-pub use opening::opening_crossing;
+pub(in crate::offset) use opening::{opening_crossing, smooth_openings, Held};
 
 const OP: &str = "offset::offset_executive::reach::extension_reach";
 const LOCAL_OP: &str = "offset::offset_executive::reach::local_extension_reach";
@@ -251,7 +257,7 @@ pub fn extension_reach(
 ///
 /// Those of the extension, but its refusal of the larger distance asked again (a surface
 /// that cannot go that far keeps what it has).
-pub(super) fn extended_by_margin(k: &Kernel, base: &Surface, margin: f64) -> Result<Surface> {
+pub(crate) fn extended_by_margin(k: &Kernel, base: &Surface, margin: f64) -> Result<Surface> {
     if margin == 0.0 {
         return Ok(base.clone());
     }
@@ -276,6 +282,536 @@ pub(super) fn extended_by_margin(k: &Kernel, base: &Surface, margin: f64) -> Res
         }
     }
     Ok(made.surface)
+}
+
+/// How many reaches round a torus's tube are tried, each shorter than the last.
+const ROUND_TRIES: usize = 8;
+
+/// The part of the turn a torus's tube leaves open that each of its two ends may carry on
+/// into: just under half, so the ends never meet, and never lap each other.
+const TUBE_SHARE: f64 = 0.49;
+
+/// The part of a full turn that the two ends of a torus carried on once already leave between them
+/// when they carry on again ([`tube_share`]): the 0.02 [`TUBE_SHARE`] leaves of a whole turn.
+const TUBE_GAP: f64 = 1.0 - 2.0 * TUBE_SHARE;
+
+/// `base` extended as [`extended_by_margin`] does, for a local operation (Offset Face,
+/// Transform Face), where a face that stays carries on to meet the one that moves: a torus
+/// carries on round its own tube, as a cylinder or a sphere carries on as itself, not straight
+/// along its end tangent (#36429). So does a torus held as a revolution or a B-spline
+/// ([`as_torus`]), which is what an earlier move leaves it as. Its two ends share the turn its
+/// tube leaves open ([`TUBE_SHARE`]): an end that ran past the other would lap it, and the face
+/// moved to it would be cut twice. Not for a shell's walls, whose rounds end straight (#32441),
+/// and not where a moved face runs on smoothly into a face beside it (`round` false,
+/// [`carries_round`]): then as [`extended_by_margin`].
+///
+/// # Errors
+///
+/// Those of [`extended_by_margin`]; for a torus only a cancellation.
+pub(super) fn carried_on_by_margin(
+    k: &Kernel,
+    base: &Surface,
+    margin: f64,
+    round: bool,
+) -> Result<Surface> {
+    if margin == 0.0 || !round {
+        return extended_by_margin(k, base, margin);
+    }
+    let Some(torus) = as_torus(k, base)? else {
+        return extended_by_margin(k, base, margin);
+    };
+    let share = match torus_of(&torus) {
+        Some((carrier, minor)) => {
+            let tube = carrier.step_uv_domain().v_interval().length().to_radians();
+            TUBE_SHARE * minor * (core::f64::consts::TAU - tube).max(0.0)
+        }
+        None => match TorusForm::read(k, &torus) {
+            Ok(Some(form)) => return carried_on_form(k, &torus, &form, margin),
+            Err(e) if e.is_cancelled() => return Err(e),
+            _ => margin,
+        },
+    };
+    if margin <= share {
+        return carried_round(k, &torus, &BoxSide::ALL, margin);
+    }
+    // the tube's ends as far as they may go, then the sides round the axis, if it is not a
+    // full turn, by the whole margin
+    let (axis, tube): (Vec<BoxSide>, Vec<BoxSide>) = BoxSide::ALL.iter().partition(|&&side| {
+        torus_of(&torus).is_some_and(|(carrier, _)| round_the_axis(carrier, side) == Some(true))
+    });
+    let grown = carried_round(k, &torus, &tube, share)?;
+    match as_torus(k, &grown)? {
+        Some(grown) => carried_round(k, &grown, &axis, margin),
+        None => Ok(grown),
+    }
+}
+
+/// How far each end of the tube of `form`, a torus carried on once already, may go: half of what
+/// is left open but for [`TUBE_GAP`] of a turn, or a quarter of it where that is more, which is
+/// what any B-spline round a circle is given. The gap after one move is what the next one finds,
+/// so a share of it alone would close it to nothing in a few moves.
+fn tube_share(form: &TorusForm) -> f64 {
+    let left = form.tube_open_length();
+    let gap = TUBE_GAP * core::f64::consts::TAU * form.minor();
+    (0.5 * (left - gap)).max(0.25 * left)
+}
+
+/// `torus`, a torus with no label (`form` read off it), carried on round its tube and its axis by
+/// `margin` as a labelled one is ([`carried_on_by_margin`]). Extended as any B-spline it went a
+/// quarter of the open turn at each end of its tube, however far it was asked, and a face moved a
+/// second time could lie past that: the wall no longer met it on the inside of the lip (#38230).
+/// Where the ring refuses to go on at all, it is extended as any B-spline is.
+///
+/// # Errors
+///
+/// Only a cancellation.
+fn carried_on_form(k: &Kernel, torus: &Surface, form: &TorusForm, margin: f64) -> Result<Surface> {
+    let (axis, tube): (Vec<BoxSide>, Vec<BoxSide>) = BoxSide::ALL
+        .iter()
+        .partition(|&&side| form.round_the_axis(side));
+    let by = |base: &Surface, sides: &[BoxSide], margin: f64| {
+        as_far_as_it_goes(margin, &|asked| form.extended(k, base, sides, asked))
+    };
+    // (a wall left as it is meets nothing: the lip goes, with no refusal)
+    let grown = match by(torus, &tube, margin.min(tube_share(form)))? {
+        Some(grown) => by(&grown, &axis, margin)?,
+        None => None,
+    };
+    match grown {
+        Some(grown) => Ok(grown),
+        None => carried_round(k, torus, &BoxSide::ALL, margin),
+    }
+}
+
+/// The largest angle, in degrees, between a moved face and one beside it that counts as running
+/// on smoothly ([`carries_round`]): the angle Offset Face takes a blend beside it by.
+const SMOOTH_DEG: f64 = crate::offset::offset_faces::TANGENCY_TOL_DEG;
+
+/// Where along an edge the two faces' normals are compared ([`carries_round`]).
+const SMOOTH_AT: [f64; 3] = [0.25, 0.5, 0.75];
+
+/// Whether a local operation that moves the faces `moved` of `b` carries a torus that stays on
+/// round its tube ([`carried_on_by_margin`]): only where each moved face meets every face beside
+/// it that stays at an angle. A round that is tangent to the moved face turns back into the part
+/// past their edge, so carried on it cuts the moved face's new surface a second time inside, and
+/// a wall is built there (a block's top moved in below the rounds round it, their corners quarter
+/// tori). A torus that stands past the moved face ([`stands_past`]) is no such round, however
+/// small the angle: it turns back before their edge, and the face moved in meets it again on the
+/// inside of the lip that is left (#38230). An edge whose angle cannot be read counts as smooth.
+///
+/// # Errors
+///
+/// Those of the topology's queries; a cancellation.
+pub(super) fn carries_round(k: &Kernel, b: &mut Brep, moved: &[FaceId]) -> Result<bool> {
+    for &face in moved {
+        for e in crate::topology::face::p4::edges(b, face, None, false, None)? {
+            for beside in edge::faces(b, e, None)? {
+                if moved.contains(&beside) {
+                    continue;
+                }
+                match meet_at_an_angle(k, b, e, [face, beside]) {
+                    Ok(true) => continue,
+                    Err(e) if e.is_cancelled() => return Err(e),
+                    Ok(false) => {}
+                    Err(_) => return Ok(false),
+                }
+                match stands_past(k, b, e, [face, beside]) {
+                    Ok(true) => {}
+                    Err(e) if e.is_cancelled() => return Err(e),
+                    Ok(false) | Err(_) => return Ok(false),
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Whether the torus of the second of `faces` stands past the flat first one at their edge `e`,
+/// as a lip round it: the plane is square to the torus's axis, the tube's top (or bottom) is
+/// farther from its centre than the plane by more than the body's tolerance, and the two faces
+/// meet there in a concave edge, so that the wall runs from the edge over that top. A round that
+/// ends on the plane where it is tangent to it has its top there, and one that ends short of its
+/// top meets the plane in a convex edge: neither stands past it. `false` for any other surfaces.
+///
+/// # Errors
+///
+/// Those of the surfaces' classes, of the topology's queries and of the edge's binormals.
+fn stands_past(
+    k: &Kernel,
+    b: &mut Brep,
+    e: crate::topology::EdgeId,
+    [face, beside]: [FaceId; 2],
+) -> Result<bool> {
+    let tolerance = b.tolerance();
+    let (Some(flat), Some(wall)) = (
+        crate::topology::face::p2::surface(b, face)?,
+        crate::topology::face::p2::surface(b, beside)?,
+    ) else {
+        return Ok(false);
+    };
+    let Some(Exact::Plane(flat)) = exact_class(k, flat, tolerance)? else {
+        return Ok(false);
+    };
+    // (after an earlier move the wall is held as a revolution: recognised, not read off its label)
+    let Some(ring) = analytic_of(k, wall, 0.0)?.filter(|found| found.exact) else {
+        return Ok(false);
+    };
+    let Implicit::Torus {
+        centre,
+        axis,
+        minor,
+        ..
+    } = ring.implicit
+    else {
+        return Ok(false);
+    };
+    if flat.normal.cross(axis).length() > EFF_ZERO {
+        return Ok(false);
+    }
+    let lip = minor.abs() - flat.normal.dot(flat.point - centre).abs();
+    if lip.is_nan() || lip <= tolerance {
+        return Ok(false);
+    }
+    // on the outside of the part, where the faces' normals point out of it
+    let outside = crate::topology::face::p2::outer_faceuse(b, face)?;
+    for edgeuse in edge::edgeuses(b, e, None, None)? {
+        if outside.is_some() && eu::faceuse(b, edgeuse)? == outside {
+            return Ok(!eu2::is_convex_radial_sector(k, b, edgeuse, 1, false, 0.0)?);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the surfaces of the faces `faces` of edge `e` are more than [`SMOOTH_DEG`] apart at
+/// each of [`SMOOTH_AT`] along it, whichever way their normals point.
+///
+/// # Errors
+///
+/// Those of the evaluations and drops.
+fn meet_at_an_angle(
+    k: &Kernel,
+    b: &Brep,
+    e: crate::topology::EdgeId,
+    faces: [FaceId; 2],
+) -> Result<bool> {
+    use crate::surface::surface::p4::NoObject;
+    use crate::surface::surface::p5::DropPointOptions;
+    let limit = det::cos(SMOOTH_DEG.to_radians());
+    let Some(curve) = edge::curve(b, e)? else {
+        return Ok(false);
+    };
+    let interval = edge::interval(b, e)?;
+    for t in SMOOTH_AT {
+        let p = curve.evaluate_point(k, interval.evaluate(t))?;
+        let mut normals = Vec::new();
+        for face in faces {
+            let Some(surface) = crate::topology::face::p2::surface(b, face)? else {
+                return Ok(false);
+            };
+            let domain = surface.natural_uv_domain_with_nurb(k)?;
+            let on = surface.drop_point::<NoObject>(k, p, &domain, &DropPointOptions::default())?;
+            if !on.success {
+                return Ok(false);
+            }
+            normals.push(surface.evaluate_normal(k, on.result_uv, Side::Left, Side::Left)?);
+        }
+        let [a, c] = normals.as_slice() else {
+            return Ok(false);
+        };
+        // (a cosine that is not a number is not an angle)
+        let cos = a.dot(*c).abs() / (a.length() * c.length());
+        if cos.is_nan() || cos >= limit {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The torus `surface` is, or is the offset of, and its minor radius; `None` where it is held as
+/// anything else.
+fn torus_of(surface: &Surface) -> Option<(&Surface, f64)> {
+    let mut carrier = surface;
+    while let SurfaceKind::OffsetSurface(o) = carrier.kind() {
+        carrier = o.base_surface();
+    }
+    if !matches!(carrier.kind(), SurfaceKind::Torus(_)) {
+        return None;
+    }
+    match AnalyticSupport::of(carrier)?.implicit() {
+        Implicit::Torus { minor, .. } => Some((carrier, minor)),
+        _ => None,
+    }
+}
+
+/// `torus` with `sides` carried on round it by `margin`, or as far as they go where that is less.
+/// `torus` itself where they go nowhere: straight on is never the torus.
+///
+/// # Errors
+///
+/// Only a cancellation.
+fn carried_round(k: &Kernel, torus: &Surface, sides: &[BoxSide], margin: f64) -> Result<Surface> {
+    let made = as_far_as_it_goes(margin, &|asked| {
+        let made = torus.extended_sides_keeping_parameters(
+            k,
+            sides,
+            crate::surface::extend::Continuity::Natural,
+            asked,
+        )?;
+        Ok(made.surface)
+    })?;
+    Ok(made.unwrap_or_else(|| torus.clone()))
+}
+
+/// A torus as `extend` carries it on by `margin`, or by the longest of [`ROUND_TRIES`] shorter
+/// reaches it is not refused at; `None` where there is none.
+///
+/// # Errors
+///
+/// Only a cancellation.
+fn as_far_as_it_goes(
+    margin: f64,
+    extend: &dyn Fn(f64) -> Result<Surface>,
+) -> Result<Option<Surface>> {
+    let mut asked = margin;
+    for _ in 0..ROUND_TRIES {
+        match extend(asked) {
+            Err(SolidError::ExtendRefused { distance, .. }) => {
+                // as far as the refusal says it goes, else half as far
+                asked = distance
+                    .filter(|&d| d > 0.0 && d < 0.99 * asked)
+                    .unwrap_or(0.5 * asked);
+            }
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(_) => break,
+            Ok(made) => return Ok(Some(made)),
+        }
+    }
+    Ok(None)
+}
+
+/// `base`, or the surface it is the offset of, as a torus: `base` itself where that is one, or a
+/// surface of revolution or a B-spline proved to be one to its rounding ([`analytic_of`], exact),
+/// a torus carried on round its tube once being kept as one of those. Such a `base` comes back as
+/// the torus on its own parameters where its form proves that too, so that it is carried on from
+/// the torus and not from its last span. `None` for any other surface, and where the recognition fails: the
+/// surface is then taken as it is held.
+///
+/// # Errors
+///
+/// Only a cancellation.
+fn as_torus<'a>(k: &Kernel, base: &'a Surface) -> Result<Option<std::borrow::Cow<'a, Surface>>> {
+    use std::borrow::Cow;
+    let mut carrier = base;
+    while let SurfaceKind::OffsetSurface(o) = carrier.kind() {
+        carrier = o.base_surface();
+    }
+    match carrier.kind() {
+        SurfaceKind::Torus(_) => return Ok(Some(Cow::Borrowed(base))),
+        SurfaceKind::BSpline(_) | SurfaceKind::SurfOfRevolution(_) => {}
+        _ => return Ok(None),
+    }
+    let found = match analytic_of(k, carrier, 0.0) {
+        Ok(Some(found)) => found,
+        Err(e) if e.is_cancelled() => return Err(e),
+        _ => return Ok(None),
+    };
+    if !found.exact || !matches!(found.implicit, Implicit::Torus { .. }) {
+        return Ok(None);
+    }
+    if let (false, Some(support)) = (
+        matches!(base.kind(), SurfaceKind::OffsetSurface(_)),
+        found.support,
+    ) {
+        let torus = match as_b_spline(k, base) {
+            Ok(Some(form)) => support.build(k, form.into_owned()),
+            Err(e) => Err(e),
+            Ok(None) => return Ok(Some(Cow::Borrowed(base))),
+        };
+        match torus {
+            Ok(torus) => return Ok(Some(Cow::Owned(torus))),
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(_) => {}
+        }
+    }
+    Ok(Some(Cow::Borrowed(base)))
+}
+
+/// Whether a move of the faces `moved` (each with its new surface) out of `b` would make a wall
+/// beside it run on straight where it ought to go on curving: a face that stays, held as a net,
+/// that is neither a plane, a quadric nor proved a torus ([`exact_class_reading`]), beside a face
+/// that does not move into the body as a plane. Moved in, such a wall only gets shorter.
+///
+/// # Errors
+///
+/// Those of the topology's queries, the classes and the outward normal.
+pub fn lengthens_a_net(k: &Kernel, b: &Brep, moved: &[(FaceId, &Surface)]) -> Result<bool> {
+    let tolerance = b.tolerance();
+    for &(face, new) in moved {
+        let inward = match (
+            AnalyticSupport::of(new).map(|s| s.implicit()),
+            crate::offset::offset_faces::outward_normal(k, b, face)?,
+        ) {
+            (Some(Implicit::Plane { origin, normal }), Some((at, out))) => {
+                let across = normal.dot(out);
+                across != 0.0 && (origin - at).dot(normal) / across <= 0.0
+            }
+            _ => false,
+        };
+        if inward {
+            continue;
+        }
+        for e in crate::topology::face::p4::edges(b, face, None, false, None)? {
+            for beside in edge::faces(b, e, None)? {
+                if moved.iter().any(|(f, _)| *f == beside) {
+                    continue;
+                }
+                let Some(surface) = crate::topology::face::p2::surface(b, beside)? else {
+                    continue;
+                };
+                match exact_class_reading(k, surface, tolerance, true)? {
+                    Some(Exact::Plane(_) | Exact::Quadric(_) | Exact::Torus(_)) => {}
+                    Some(Exact::Net(_)) | None => return Ok(true),
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Where along each edge its place after the move is worked out ([`moved_edge_points`]).
+const MOVED_AT: [f64; 3] = [0.25, 0.5, 0.75];
+
+/// Where the edges between the faces `moved` (each with its new surface) and the tori beside them
+/// must lie once they have moved: at [`MOVED_AT`] of each edge, the point of its meridian's circle
+/// the new plane meets on the side the old one met it. A plane meets that circle twice, and where a
+/// wall leans over the moved end the two are near each other: the other one cuts the wall's lip
+/// off. `None` where one can't be told: a moved face that is no plane, a plane that touches the
+/// circle, or one that misses it.
+///
+/// # Errors
+///
+/// Those of the topology's queries, the classes and the evaluations.
+pub fn moved_edge_points(
+    k: &Kernel,
+    b: &Brep,
+    moved: &[(FaceId, &Surface)],
+) -> Result<Option<Vec<Vec3>>> {
+    let tolerance = b.tolerance();
+    let plane = |s: &Surface| match AnalyticSupport::of(s).map(|s| s.implicit()) {
+        Some(Implicit::Plane { origin, normal }) => Some((origin, normal)),
+        _ => None,
+    };
+    let mut points = Vec::new();
+    for &(face, new) in moved {
+        let Some(old) = crate::topology::face::p2::surface(b, face)? else {
+            return Ok(None);
+        };
+        for e in crate::topology::face::p4::edges(b, face, None, false, None)? {
+            for beside in edge::faces(b, e, None)? {
+                if moved.iter().any(|(f, _)| *f == beside) {
+                    continue;
+                }
+                let Some(surface) = crate::topology::face::p2::surface(b, beside)? else {
+                    continue;
+                };
+                let Some(Exact::Torus(torus)) = exact_class_reading(k, surface, tolerance, true)?
+                else {
+                    continue;
+                };
+                let (Some(old), Some(new), Some(curve)) =
+                    (plane(old), plane(new), edge::curve(b, e)?)
+                else {
+                    return Ok(None);
+                };
+                let interval = edge::interval(b, e)?;
+                for t in MOVED_AT {
+                    let at = curve.evaluate_point(k, interval.evaluate(t))?;
+                    let Some(point) = moved_on_circle(&torus, at, old.1, new) else {
+                        return Ok(None);
+                    };
+                    points.push(point);
+                }
+            }
+        }
+    }
+    Ok(Some(points))
+}
+
+/// Where the plane `new` (a point and its normal) meets the circle of `torus` in the half-plane
+/// of `at`, on the side the plane of normal `old` through `at` met it: the circle's radius there
+/// points the same way along the plane's trace. `None` where it touches or misses the circle.
+fn moved_on_circle(torus: &Implicit, at: Vec3, old: Vec3, new: (Vec3, Vec3)) -> Option<Vec3> {
+    let &Implicit::Torus {
+        centre,
+        axis,
+        major,
+        minor,
+    } = torus
+    else {
+        return None;
+    };
+    let axis = axis.unitize().ok()?;
+    let from = at - centre;
+    let height = from.dot(axis);
+    let out = (from - axis * height).unitize().ok()?;
+    // in the half-plane, from the circle's centre: (away from the axis, along it)
+    let (x, y) = (from.dot(out) - major, height);
+    let (was, is) = (
+        (old.dot(out), old.dot(axis)),
+        (new.1.dot(out), new.1.dot(axis)),
+    );
+    let same_way = if was.0 * is.0 + was.1 * is.1 < 0.0 {
+        -1.0
+    } else {
+        1.0
+    };
+    let size = (is.0 * is.0 + is.1 * is.1).sqrt();
+    let is = (same_way * is.0 / size, same_way * is.1 / size);
+    let side = y * was.0 - x * was.1;
+    let depth = same_way * (new.0 - centre).dot(new.1) / size - is.0 * major;
+    let half = (minor * minor - depth * depth).sqrt();
+    // (not a number where the plane misses the circle)
+    let told = side.abs() > 1e-9 * minor && half > 1e-9 * minor;
+    let along = half * side.signum();
+    let (x, y) = (is.0 * depth - is.1 * along, is.1 * depth + is.0 * along);
+    (told && major + x > 0.0).then(|| centre + out * (major + x) + axis * y)
+}
+
+/// Whether an edge of `b` passes each of `points`, within the body's tolerance.
+///
+/// # Errors
+///
+/// Those of the topology's queries and the drops.
+pub fn edges_pass(k: &Kernel, b: &Brep, points: &[Vec3]) -> Result<bool> {
+    use crate::geom::global_solver::SolverOperation;
+    let tolerance = b.tolerance();
+    let edges = crate::topology::brep::p1::edges(b, None)?;
+    for &point in points {
+        let mut passed = false;
+        for &e in &edges {
+            let Some(curve) = edge::curve(b, e)? else {
+                continue;
+            };
+            let interval = edge::interval(b, e)?;
+            let dropped = curve.drop_point(
+                k,
+                &interval,
+                point,
+                None,
+                f64::MAX,
+                None,
+                SolverOperation::Minimize,
+            )?;
+            passed = dropped.success && dropped.distance <= tolerance;
+            if passed {
+                break;
+            }
+        }
+        if !passed {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// A lower bound of the distance from each extended side of `base`'s B-spline to the same
@@ -410,7 +946,9 @@ fn corner_of(a: Tangent, b: Tangent, c: Tangent, tangent_sine: f64) -> Option<Ve
 /// A class a local operation's reach is bounded on: a plane, or a cone (a cylinder for
 /// `tan_angle = 0`) or a sphere, as [`Implicit`] holds them, a bare B-spline net or the offset
 /// of one ([`net::Net`]), or a torus ([`Implicit::Torus`]), whose sections are quartics: it is
-/// bounded only kept, beside a moved plane ([`plane_torus_piece`]), and refused anywhere else.
+/// bounded beside a plane ([`plane_torus_piece`]), beside a quadric or another torus and at a
+/// corner with a plane and a quadric ([`quadric::meet`]), and its move where it is a ring
+/// ([`torus_distance`]); refused anywhere else.
 #[derive(Debug, Clone)]
 enum Exact {
     Plane(Tangent),
@@ -421,18 +959,41 @@ enum Exact {
 
 /// `surface`'s class: its analytic label (a plane, cylinder, cone or sphere) with its NURBS
 /// form proved on that label's implicit equation ([`implicit::lies_on`], the owner's rule
-/// for an exact class at bound 0); a B-spline surface, extrusion or surface of revolution
-/// with no label and no definition, or an offset surface of one, is a bare net where
-/// [`net::Net::of`] takes it (a revolution's turn continued only within `tolerance` of its
-/// end), a plane stored as a NURBS among them. A torus label proved on its form is
-/// [`Exact::Torus`]. `None` for any other kind, a net [`net::Net::of`] turns away, or a form
-/// not proved on its label.
+/// for an exact class at bound 0). [`net::Net::of`] supplies the other exact nets, including
+/// a round whose form is proved to be its definition and a plane stored as a NURBS.
+/// A revolution's turn continues only within `tolerance` of its end. A torus label proved
+/// on its form is [`Exact::Torus`]. Returns `None` when neither the label nor the net
+/// supplies an exact form.
 fn exact_class(k: &Kernel, surface: &Surface, tolerance: f64) -> Result<Option<Exact>> {
+    exact_class_reading(k, surface, tolerance, false)
+}
+
+/// [`exact_class`]; with `tori`, a net proved to be a torus to its rounding ([`analytic_of`],
+/// exact) is that torus and not a net (#38089). A torus's wall an earlier move carried on round
+/// its tube is held as such a net, one that runs on past the wall's edges, so they lie along its
+/// inner knots, where a meeting on a net is not bounded.
+///
+/// # Errors
+///
+/// Those of the net and the recognition.
+fn exact_class_reading(
+    k: &Kernel,
+    surface: &Surface,
+    tolerance: f64,
+    tori: bool,
+) -> Result<Option<Exact>> {
+    if tori && AnalyticSupport::of(surface).is_none() {
+        if let Some(found) = analytic_of(k, surface, 0.0)? {
+            if found.exact && matches!(found.implicit, Implicit::Torus { .. }) {
+                return Ok(Some(Exact::Torus(found.implicit)));
+            }
+        }
+    }
     let Some(support) = AnalyticSupport::of(surface) else {
         return Ok(net::Net::of(k, surface, tolerance)?.map(|n| Exact::Net(std::rc::Rc::new(n))));
     };
     let equation = support.implicit();
-    let Some(form) = crate::blend::fillet_section::station::as_b_spline(k, surface)? else {
+    let Some(form) = as_b_spline(k, surface)? else {
         return Ok(None);
     };
     if !implicit::lies_on(&form, &equation)? {
@@ -575,6 +1136,29 @@ pub fn beyond_surface(
     }
 }
 
+/// Whether the plane `flat` touches the torus `ring` along a circle: square to its axis within
+/// `tangent_sine`, and at its tube's top or bottom, where the tube's circle meets the plane at
+/// an angle of sine at most `2 tangent_sine` (its cosine is `h / r`, for the plane's height
+/// `h` over the torus's centre and the minor radius `r`) or the plane passes within `tolerance`
+/// of there. Any other plane meets a torus along a curve at an angle, or touches it in points.
+fn plane_touches_torus(flat: Tangent, ring: &Implicit, tangent_sine: f64, tolerance: f64) -> bool {
+    let Implicit::Torus {
+        centre,
+        axis,
+        minor,
+        ..
+    } = *ring
+    else {
+        return false;
+    };
+    let n = flat.normal;
+    if n.cross(axis).length() > tangent_sine * axis.length() {
+        return false;
+    }
+    let sine = (2.0 * tangent_sine).min(1.0);
+    n.dot(flat.point - centre).abs() + tolerance >= minor.abs() * sqrt(1.0 - sine * sine)
+}
+
 /// How far the plane `old` of a moved face could move and still meet the quadric `q` beside
 /// it, when its new plane `new` (parallel to it) passes the quadric's extent along their
 /// normal and `old` cut the quadric at an angle (strictly inside that extent, by more than
@@ -633,14 +1217,220 @@ fn past_extent(old: Tangent, new: Tangent, q: &Implicit, tolerance: f64) -> Opti
     }
 }
 
+/// Whether the offset plane and cylinder cannot meet in a ball that contains the
+/// entire original edge, its tolerance, the offset distance and the extension
+/// margin. The separation and the edge's reach from the ball centre are both
+/// enclosed, so an empty intersection search alone never identifies a pair as apart.
+pub(super) fn plane_cylinder_apart_near_edge(
+    k: &Kernel,
+    b: &Brep,
+    edge: crate::topology::EdgeId,
+    plane: &Surface,
+    cylinder: &Surface,
+    offset_distance: f64,
+    margin: f64,
+) -> Result<bool> {
+    let tolerance = b.edge(edge)?.tolerance.max(b.tolerance());
+    let (Some(Exact::Plane(plane)), Some(Exact::Quadric(cylinder))) = (
+        exact_class(k, plane, tolerance)?,
+        exact_class(k, cylinder, tolerance)?,
+    ) else {
+        return Ok(false);
+    };
+    let Some(vertex) = edge::start_vertex(b, edge)? else {
+        return Ok(false);
+    };
+    let centre = b.vertex(vertex)?.point;
+    let Some(reach) = edge_hull_radius(k, b, edge, centre)? else {
+        return Ok(false);
+    };
+    let radius =
+        (Ivl::from(reach) + Ivl::from(tolerance) + Ivl::from(offset_distance) + Ivl::from(margin))
+            .hi;
+    Ok(quadric::plane_cylinder_apart_in_ball(
+        plane.point,
+        plane.raw,
+        &cylinder,
+        centre,
+        radius,
+    ))
+}
+
+/// (not in the fork, solidcraft#32232) Whether two walls that hang from the face `face`, on
+/// its side away from `beyond`, meet only beyond it as far as can be told: their meeting is
+/// enclosed, and no point of it is proved to lie under the face. A hole's wall and a side
+/// drafted until its edge with the face touches the hole's rim are such walls: they meet in
+/// an ellipse that touches the face from beyond at the point where the rims touch (`at`), so
+/// under the face the two stay apart and solid remains on both sides of that point.
+///
+/// Decided for a plane face, one wall a plane ([`plane_of_class`]) and the other a cylinder on
+/// its own equation ([`exact_class`], with `tolerance`), in rounded interval arithmetic, from
+/// the least height of the walls' meeting over the face, along `beyond`
+/// ([`quadric::plane_cylinder_rise`]):
+/// - its enclosure reaches no farther under the face than the contact tolerance, so a
+///   meeting too wide an enclosure says nothing of is not taken;
+/// - its upper end is not under the face by more than the rounding of the walls: two copies
+///   of one geometry differ by the rounding `within_contact_tol` allows at a tolerance of
+///   zero (`docs/booleans.md` section 6, with the largest coordinate of `at` for the size),
+///   and a wall moved by that much moves the height by `|u|` times it
+///   ([`quadric::Rise::gain`]: a side leaning 0.2 per unit of height turns a hair between
+///   the rims into a dip five times as deep). A meeting proved to dip deeper passes through
+///   the body there, however little, and the walls are cut along it as before;
+/// - it rises more than the contact tolerance over its least height (a wall along the face
+///   meets the cylinder in a curve along it);
+/// - the plane wall makes more than the kernel's angle for parallel directions with the
+///   cylinder's axis: nearer it the two walls are tangent as far as the kernel tells, and
+///   meet along a line.
+///
+/// `false` for any other faces, or where a step is not decided.
+///
+/// # Errors
+///
+/// Those of the surfaces' exact classes.
+pub(crate) fn walls_meet_beyond_face(
+    k: &Kernel,
+    face: &Surface,
+    beyond: Vec3,
+    walls: [&Surface; 2],
+    at: Vec3,
+    tolerance: f64,
+) -> Result<bool> {
+    let Some(top) = plane_of_class(k, face, exact_class(k, face, tolerance)?.as_ref())? else {
+        return Ok(false);
+    };
+    let (mut side, mut bore) = (None, None);
+    for wall in walls {
+        match exact_class(k, wall, tolerance)? {
+            Some(Exact::Quadric(q @ Implicit::Cone { tan_angle: 0.0, .. })) => bore = Some(q),
+            class => match plane_of_class(k, wall, class.as_ref())? {
+                Some(plane) => side = Some(plane),
+                None => return Ok(false),
+            },
+        }
+    }
+    let (Some(side), Some(bore)) = (side, bore) else {
+        return Ok(false);
+    };
+    // the face's normal as its label gives it, turned to point beyond the face
+    let along = top.normal.dot(beyond);
+    let out = if along > 0.0 {
+        top.raw
+    } else if along < 0.0 {
+        top.raw * -1.0
+    } else {
+        return Ok(false);
+    };
+    let Some(rise) = quadric::plane_cylinder_rise((top.point, out), (side.point, side.raw), &bore)
+    else {
+        return Ok(false);
+    };
+    let contact = crate::geom::tol::contact_tol_3d(k);
+    let size = at.x.abs().max(at.y.abs()).max(at.z.abs());
+    let sine = det::sin(crate::geom::tol::ANG_TOL_DEG.to_radians());
+    let dip = -rise.least.hi / rise.gain.max(1.0);
+    Ok(rise.steep > sine
+        && rise.least.lo >= -contact
+        && crate::geom::tol::within_contact_tol(dip, 0.0, size)
+        && rise.swing.lo > contact)
+}
+
+/// The plane a surface of exact class `class` ([`exact_class`]) is proved to be: its
+/// label's, with its form proved on it, or, of a surface kept as a bare net (a moved plane
+/// face is one once the local operation has extended it), the plane that net is proved to
+/// lie on ([`implicit::plane_of_net`]). `None` for any other surface.
+///
+/// # Errors
+///
+/// Those of the surface's form.
+fn plane_of_class(k: &Kernel, surface: &Surface, class: Option<&Exact>) -> Result<Option<Tangent>> {
+    match class {
+        Some(Exact::Plane(plane)) => Ok(Some(*plane)),
+        Some(Exact::Net(_)) => {
+            let Some(form) = as_b_spline(k, surface)? else {
+                return Ok(None);
+            };
+            let Some(Implicit::Plane { origin, normal }) = implicit::plane_of_net(&form)? else {
+                return Ok(None);
+            };
+            Ok(Some(Tangent {
+                point: origin,
+                normal: normal.unitize()?,
+                raw: normal,
+            }))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Bound the edge by the whole native spline's positive-weight control hull. Use
+/// `X - w * centre` in one rounding before dividing by `w`, so a translation
+/// does not inflate the rounding bound of the relative control points.
+fn edge_hull_radius(
+    k: &Kernel,
+    b: &Brep,
+    id: crate::topology::EdgeId,
+    centre: Vec3,
+) -> Result<Option<f64>> {
+    let Some(curve) = edge::curve(b, id)? else {
+        return Ok(None);
+    };
+    let line;
+    let base = if let CurveKind::Line(c) = curve.kind() {
+        line = c.base_with_nurb()?;
+        Some(&*line)
+    } else {
+        curve.b_spline_base()
+    };
+    let Some(nurb) = base.and_then(|c| c.gw_nurb()) else {
+        return Ok(None);
+    };
+    let (Some(&lo), Some(&hi)) = (
+        nurb.knots().get(nurb.degree()),
+        nurb.knots().get(nurb.cpts().len()),
+    ) else {
+        return Ok(None);
+    };
+    let interval = edge::interval(b, id)?;
+    if nurb.cpts().is_empty() || !(lo <= interval.min() && interval.max() <= hi) {
+        return Ok(None);
+    }
+    let mut radius = 0.0_f64;
+    for cp in nurb.cpts() {
+        k.check_cancelled(LOCAL_OP)?;
+        let w = if cp.w == NOW { 1.0 } else { cp.w };
+        if !w.is_finite() || w <= 0.0 || cp.z == NOZ {
+            return Ok(None);
+        }
+        let delta = |x: f64, anchor: f64| {
+            let shifted = (-anchor).mul_add(w, x);
+            Ivl::outward_ulp(shifted, shifted).div_ulp(Ivl::from(w))
+        };
+        let length = box3::norm([
+            delta(cp.x, centre.x),
+            delta(cp.y, centre.y),
+            delta(cp.z, centre.z),
+        ]);
+        if !length.is_finite() {
+            return Ok(None);
+        }
+        radius = radius.max(length.hi);
+    }
+    Ok(Some(radius))
+}
+
 /// A certified upper bound on the distance from `x` to the surface of class `c` at a point
 /// (a moved surface's move at a vertex); `None` for a net, whose move is bounded by the
-/// meetings on it, and for a torus, which is not bounded moved.
+/// meetings on it, and for a torus whose distance is not known ([`torus_distance`]: one
+/// that is not a ring, or a point on its axis or its centre circle).
 fn point_distance(x: Vec3, c: &Exact) -> Option<f64> {
     match c {
         Exact::Plane(t) => Some(plane_distance(x, *t)),
         Exact::Quadric(q) => Some(round_up(quadric_gap(q, Dv::constant(x)).hi)),
-        Exact::Net(_) | Exact::Torus(_) => None,
+        Exact::Torus(t) => {
+            let far = round_up(quadric_gap(t, Dv::constant(x)).hi);
+            far.is_finite().then_some(far)
+        }
+        Exact::Net(_) => None,
     }
 }
 
@@ -756,13 +1546,44 @@ fn quadric_pair(a: &Implicit, b: &Implicit, tolerance: f64) -> Option<PlanePair>
     }
 }
 
-/// The ball a near-parallel pair's decision ([`near_parallel_cones`]) holds in: every point
-/// within `radius` of `pivot`. [`local_extension_reach`] takes the decision only where the
-/// face's extension lies inside it.
+/// The ball a near-parallel pair's decision holds in: every point within `radius` of
+/// `pivot`. [`local_extension_reach`] takes the decision only where the face's extension
+/// lies inside it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Horizon {
     pivot: Vec3,
     radius: f64,
+}
+
+/// A ball about `a`'s origin in which the planes are separated. On `a` the height
+/// `b.raw · (x − b.point)` starts at `h` and changes by at most
+/// `|a.raw × b.raw| / |a.raw|` per unit of distance. Leave one tolerance on each plane.
+/// A small angle alone proves nothing: a real crossing limits the radius, which must
+/// cover the *whole extended face* before the corner can be omitted.
+fn planes_apart_near(a: Tangent, b: Tangent, tolerance: f64) -> Option<Horizon> {
+    use crate::geom::expansion;
+    let (na, nb) = (Dv::constant(a.raw), Dv::constant(b.raw));
+    let h = Dv::constant(a.point).sub(Dv::constant(b.point)).dot(nb).v;
+    let room = Ivl::from(h.mig()) - Ivl::from(2.0 * tolerance) * nb.dot(nb).v.sqrt();
+    if !(room.lo > 0.0 && room.is_finite()) {
+        return None;
+    }
+    if expansion::cross(a.raw, b.raw)?
+        .iter()
+        .all(|c| expansion::is_zero(c))
+    {
+        return Some(Horizon {
+            pivot: a.point,
+            radius: f64::INFINITY,
+        });
+    }
+    let cross = na.cross(nb);
+    let slope = cross.dot(cross).v.sqrt() / na.dot(na).v.sqrt();
+    let radius = (room / Ivl::from(slope.hi)).lo;
+    (radius > 0.0 && radius.is_finite()).then_some(Horizon {
+        pivot: a.point,
+        radius,
+    })
 }
 
 /// [`quadric_pair`]'s decision (holding everywhere), else [`near_parallel_cones`]'s (holding
@@ -1102,30 +1923,92 @@ fn edge_pieces(b: &Brep, e: crate::topology::EdgeId) -> Result<Option<Vec<Piece>
     let Some(nurb) = nurb else {
         return Ok(None);
     };
-    let control = |c: CPoint| {
-        if c.w == NOW {
-            [c.x, c.y, c.z, 1.0]
-        } else {
-            [c.x, c.y, c.z, c.w]
-        }
-    };
+    curve_pieces(nurb, edge::interval(b, e)?, None)
+}
+
+fn curve_pieces(
+    nurb: &NlCurve,
+    interval: crate::geom::extent1d::Extent1d,
+    frame: Option<(&Kernel, Vec3)>,
+) -> Result<Option<Vec<Piece>>> {
     if nurb.cpts().iter().any(|c| c.z == NOZ) {
         return Ok(None);
     }
-    // every coefficient made from the curve's is a convex combination of them, so no
-    // larger: each combination rounds by `gamma_3` of this
-    let size = nurb
-        .cpts()
-        .iter()
-        .flat_map(|&c| control(c))
-        .fold(0.0_f64, |m, x| m.max(x.abs()));
-    // the Bézier extraction inserts up to `p + 1` knots into each span
-    #[allow(clippy::cast_precision_loss)] // a degree
-    let extraction = (nurb.degree() + 2) as f64 * certified::gamma(4) * size;
-    let interval = edge::interval(b, e)?;
+    // Translate the homogeneous source before the first knot insertion. Each
+    // coordinate takes one rounding of the local value, even far from the origin.
+    let mut local;
+    let nurb = if let Some((k, about)) = frame {
+        // A ratio uses knots at most a degree apart. Adjacent spans can be
+        // finite even when the difference across the whole knot vector overflows.
+        let knots = nurb.knots();
+        let mut later = knots.iter().skip(nurb.degree().max(1));
+        let mut previous = f64::NEG_INFINITY;
+        for &knot in knots {
+            k.check_cancelled(LOCAL_OP)?;
+            if !knot.is_finite()
+                || knot < previous
+                || later.next().is_some_and(|last| !(last - knot).is_finite())
+            {
+                return Ok(None);
+            }
+            previous = knot;
+        }
+        local = nurb.clone();
+        for c in local.cpts_mut() {
+            k.check_cancelled(LOCAL_OP)?;
+            let w = if c.w == NOW { 1.0 } else { c.w };
+            *c = CPoint::new(
+                (-about.x).mul_add(w, c.x),
+                (-about.y).mul_add(w, c.y),
+                (-about.z).mul_add(w, c.z),
+                c.w,
+            );
+            if c.z == NOZ {
+                return Ok(None);
+            }
+        }
+        &local
+    } else {
+        nurb
+    };
+    let control = |c: &CPoint| [c.x, c.y, c.z, if c.w == NOW { 1.0 } else { c.w }];
+    let mut size = 0.0_f64;
+    for c in nurb.cpts() {
+        let cp = control(c);
+        if let Some((k, _)) = frame {
+            k.check_cancelled(LOCAL_OP)?;
+            if cp.iter().any(|x| !x.is_finite()) {
+                return Ok(None);
+            }
+        }
+        size = cp.into_iter().fold(size, |m, x| m.max(x.abs()));
+    }
+
+    let segments = create_bez_segments(nurb).map_err(SolidError::nurbs_routine(LOCAL_OP))?;
+    let degree = nurb.degree();
+    let err = if frame.is_some() {
+        // Extraction carries points between spans, through at most 1 + ... + (p - 1)
+        // insertion levels (the same chain as in implicit::off_surface_bound).
+        // Two de Casteljau trims add at most 2p levels. Each convex blend takes
+        // gamma_8. The fused translation, intermediate scale and bound itself add
+        // four roundings. Allow one subnormal step per rounding for underflow.
+        let levels = degree * degree.saturating_sub(1) / 2 + 2 * degree;
+        let count = 8 * levels + 4;
+        #[allow(clippy::cast_precision_loss)] // bounded by the checked spline degree
+        let underflow = count as f64 * f64::from_bits(1);
+        let error = certified::gamma(count) * size + underflow;
+        Ivl::outward_ulp(error, error).hi
+    } else {
+        #[allow(clippy::cast_precision_loss)] // a degree
+        let extraction = (degree + 2) as f64 * certified::gamma(4) * size;
+        extraction + 2.0 * certified::gamma(3) * size
+    };
     let (lo, hi) = (interval.min(), interval.max());
     let mut pieces = Vec::new();
-    for seg in create_bez_segments(nurb).map_err(SolidError::nurbs_routine(LOCAL_OP))? {
+    for seg in segments {
+        if let Some((k, _)) = frame {
+            k.check_cancelled(LOCAL_OP)?;
+        }
         let (Some(&k0), Some(&k1)) = (seg.knots().first(), seg.knots().last()) else {
             continue;
         };
@@ -1133,20 +2016,18 @@ fn edge_pieces(b: &Brep, e: crate::topology::EdgeId) -> Result<Option<Vec<Piece>
         if !(a < c && k0 < k1) {
             continue;
         }
-        let cp: Vec<[f64; 4]> = seg.cpts().iter().map(|&p| control(p)).collect();
-        let s0 = (a - k0) / (k1 - k0);
-        let s1 = (c - k0) / (k1 - k0);
-        let (_, right) = split_at(&cp, s0);
-        let cp = if s0 < 1.0 {
-            split_at(&right, (s1 - s0) / (1.0 - s0)).0
+        let cp: Vec<[f64; 4]> = seg.cpts().iter().map(control).collect();
+        let start = (a - k0) / (k1 - k0);
+        let (_, right) = split_at(&cp, start);
+        let cp = if frame.is_some() {
+            split_at(&right, (c - a) / (k1 - a)).0
+        } else if start < 1.0 {
+            let end = (c - k0) / (k1 - k0);
+            split_at(&right, (end - start) / (1.0 - start)).0
         } else {
             right
         };
-        pieces.push(Piece {
-            cp,
-            err: extraction + 2.0 * certified::gamma(3) * size,
-            depth: 0,
-        });
+        pieces.push(Piece { cp, err, depth: 0 });
     }
     Ok(Some(pieces))
 }
@@ -1455,7 +2336,7 @@ fn line_of(
 }
 
 /// `F(x0 + τ u) = A τ² + B τ + C` for the quadric's implicit function `F` (a cone's
-/// `|P v|² − (r + t z)²`, `v = x − origin`, `z = v·a`, `P` the projection off the axis; a
+/// `v.v − z² − (r + t z)²`, `v = x − origin`, `z = v·a`; a
 /// sphere's `|v|² − r²`), with the cone's radius `r0 + rd τ` along the line (a sphere has
 /// no nappe: `cone` false) and the discriminant `B² − 4 A C`; `None` for any other kind.
 #[derive(Debug, Clone, Copy)]
@@ -1523,20 +2404,31 @@ fn along_line(q: &Implicit, line: &Trace) -> Option<AlongLine> {
             radius,
             tan_angle,
         } => {
+            let defect = quadric::norm_defect(axis)?;
             let axis = Dv::constant(axis);
             let v = line.x0.sub(Dv::constant(origin));
             let (z0, zd) = (v.dot(axis), line.u.dot(axis));
             let (p0, pd) = (v.sub(axis.scale(z0)), line.u.sub(axis.scale(zd)));
             let t = Di::constant(tan_angle);
             let (r0, rd) = (Di::constant(radius) + t * z0, t * zd);
-            Some(AlongLine::new(
+            let (mut a, mut b, mut c) = (
                 pd.dot(pd) - rd * rd,
                 two * (p0.dot(pd) - r0 * rd),
                 p0.dot(p0) - r0 * r0,
-                r0,
-                rd,
-                true,
-            ))
+            );
+            // Match quadric::evaluate: |v - axis*z|² needs (1 - axis.axis)*z²
+            // to equal v.v - z². Expand z = z0 + s*zd, preserving the previous
+            // operations bit for bit when the axis is exactly unit.
+            if defect.lo != 0.0 || defect.hi != 0.0 {
+                let defect = Di {
+                    v: defect,
+                    d: Ivl::from(0.0),
+                };
+                a = a + defect * zd * zd;
+                b = b + two * defect * z0 * zd;
+                c = c + defect * z0 * z0;
+            }
+            Some(AlongLine::new(a, b, c, r0, rd, true))
         }
         Implicit::Sphere { centre, radius } => {
             let v = line.x0.sub(Dv::constant(centre));
@@ -1556,7 +2448,8 @@ fn along_line(q: &Implicit, line: &Trace) -> Option<AlongLine> {
 
 /// The distance from points of `x` to the quadric `q`, enclosed: a cone's (a cylinder's)
 /// from its generator in the meridian half-plane, `|ρ − (r + t z)| / √(1 + t²)`; a sphere's
-/// `||v| − r|`. The whole line for any other kind.
+/// `||v| − r|`; a ring torus's `|dist(x, C) − r|` ([`torus_distance`]). The whole line for
+/// any other kind, and where a torus's is not known.
 fn quadric_gap(q: &Implicit, x: Dv) -> Ivl {
     let signed = match *q {
         Implicit::Cone {
@@ -1577,7 +2470,8 @@ fn quadric_gap(q: &Implicit, x: Dv) -> Ivl {
             let v = x.sub(Dv::constant(centre));
             v.dot(v).v.sqrt() - Ivl::from(radius)
         }
-        _ => Ivl::whole(),
+        Implicit::Torus { .. } => torus_distance(q, x).map_or_else(Ivl::whole, |g| g.v),
+        Implicit::Plane { .. } => Ivl::whole(),
     };
     Ivl::new(signed.mig(), signed.mag())
 }
@@ -1806,12 +2700,348 @@ fn torus_gap2(torus: &Implicit, x: Dv) -> Option<Di> {
     else {
         return None;
     };
+    let r = Di::constant(minor);
+    Some(torus_circle2(centre, axis, major, x) - r * r)
+}
+
+/// `dist(x, C)²` of the points `x` from the circle `C` of radius `R` about `c` square to
+/// `a`, and its rate along the edge, enclosed: `(ρ − R)² + h²`, as [`torus_gap2`] takes it.
+/// Nothing is known (the whole line) at a point not proved off the axis.
+fn torus_circle2(centre: Vec3, axis: Vec3, major: f64, x: Dv) -> Di {
     let y = x.sub(Dv::constant(centre));
     let a = Dv::constant(axis);
     let along = y.dot(a);
     let h2 = along * along / a.dot(a);
     let rho = (y.dot(y) - h2).sqrt() - Di::constant(major);
-    Some(rho * rho + h2 - Di::constant(minor * minor))
+    rho * rho + h2
+}
+
+/// The signed distance of the points `x` from the ring torus `(c, a, R, r)`, `R > r > 0`,
+/// and its rate along the edge, enclosed: `dist(x, C) − r` (`C` its centre circle,
+/// [`torus_circle2`]), negative inside the tube. The point of `C` nearest a point off the
+/// axis is the one in its meridian half-plane, `c0`, and the torus is the points at `r`
+/// from their own; the point at `r` from `c0` on the ray from `c0` through `x` stays in
+/// that half-plane (`ρ ≥ R − r > 0`), so it is on the torus, `|dist(x, C) − r|` from `x`.
+/// The ring is measured about the stored axis's direction, and the enclosure is widened by
+/// how far the torus's equation can lie from that ring ([`torus_axis_slack`]: nothing for
+/// an axis of length 1 exactly), so its size bounds the distance from the equation's
+/// surface, which the class is proved on ([`exact_class`]). `None` for any other kind, for a
+/// torus that is not a ring (`R ≤ r`: its tube passes the axis) and for a slack not
+/// bounded. Nothing is known (the whole line) at a point not proved off the axis and off
+/// `C`.
+fn torus_distance(torus: &Implicit, x: Dv) -> Option<Di> {
+    let Implicit::Torus {
+        centre,
+        axis,
+        major,
+        minor,
+    } = *torus
+    else {
+        return None;
+    };
+    // (a NaN fails the test)
+    if !(minor > 0.0 && major > minor) {
+        return None;
+    }
+    let slack = torus_axis_slack(axis, major, minor)?;
+    let signed = torus_circle2(centre, axis, major, x).sqrt() - Di::constant(minor);
+    Some(Di {
+        v: signed.v + Ivl::new(-slack, slack),
+        d: signed.d,
+    })
+}
+
+/// The distance from every point of `x` to the surface `c`, from below: a plane's height
+/// over its normal's length; a cylinder's, a sphere's and a ring's distance
+/// ([`quadric_gap`], a cylinder's less [`cylinder_axis_slack`]). 0 (nothing known) for a cone, whose own nappe that distance is not
+/// measured to, for a net, and where the enclosure is not finite.
+fn surface_gap(c: &Exact, x: Dv) -> f64 {
+    let far = match c {
+        Exact::Plane(flat) => {
+            let n = Dv::constant(flat.raw);
+            let height = x.sub(Dv::constant(flat.point)).dot(n).v / n.dot(n).v.sqrt();
+            Ivl::new(height.mig(), height.mag())
+        }
+        Exact::Quadric(q @ Implicit::Cone { tan_angle: 0.0, .. }) => {
+            let far = quadric_gap(q, x);
+            let Some(slack) = cylinder_axis_slack(q, x, far.hi) else {
+                return 0.0;
+            };
+            far - Ivl::from(slack)
+        }
+        Exact::Quadric(q @ Implicit::Sphere { .. }) | Exact::Torus(q) => quadric_gap(q, x),
+        Exact::Quadric(_) | Exact::Net(_) => return 0.0,
+    };
+    if far.is_finite() {
+        far.lo.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// How much nearer to the points `x` than [`quadric_gap`] says, `far` at the most, the
+/// equation of the cylinder `c` can be, `|v|² − (v·a)² = r²` on its axis `a` as stored
+/// (`|a|² = 1 + δ`), rounded up: `|δ| (|v| + (|v| + far)² / r)`, 0 for `δ = 0`. With `h` the
+/// height along `a`'s direction and `ρ` the distance from the axis the equation is
+/// `ρ² = r² + δ h²`, so its surface at the height `h` is at most `|δ| h² / r` from the radius
+/// `r`, and a point of it nearer than `far` to `x` is at most `|v| + far` high. The projection
+/// [`quadric_gap`] measures is `v` less `(v·a) a`, at most `|δ h|` off the one square to the
+/// axis. `None` for any other kind, a radius that is not positive and a slack not bounded.
+fn cylinder_axis_slack(c: &Implicit, x: Dv, far: f64) -> Option<f64> {
+    let Implicit::Cone {
+        origin,
+        axis,
+        radius,
+        tan_angle: 0.0,
+    } = *c
+    else {
+        return None;
+    };
+    let delta = quadric::norm_defect(axis)?.mag();
+    if delta == 0.0 {
+        return Some(0.0);
+    }
+    if radius.is_nan() || radius <= 0.0 {
+        return None;
+    }
+    let v = x.sub(Dv::constant(origin));
+    let high = Ivl::from(v.dot(v).v.sqrt().mag());
+    let past = high + Ivl::from(far);
+    let slack = (Ivl::from(delta) * (high + past * past / Ivl::from(radius))).hi;
+    slack.is_finite().then_some(slack)
+}
+
+/// Whether the ring torus `ring` is proved farther than `tolerance` from every surface of
+/// `others`, each taken whole. Every point of the torus's equation is within
+/// `r + slack` of the ring's centre circle `C` ([`torus_axis_slack`]), so the torus is clear
+/// of a surface that every point of `C` is farther than `r + slack + tolerance` from. `C`
+/// is covered by boxes, halved from the cube about it: a box that holds no point of `C`
+/// (its distance from `C` proved positive) is dropped, one whose every
+/// point is proved that far from a surface ([`surface_gap`]) is done for it, any other is
+/// halved. Not proved, `false`: a cone, a net, a torus that is no ring, a box that cannot be
+/// halved, and more than [`MAX_INTERVALS`] boxes.
+///
+/// # Errors
+///
+/// A cancel.
+fn ring_clear_of(k: &Kernel, ring: &Implicit, others: &[Exact], tolerance: f64) -> Result<bool> {
+    let Implicit::Torus {
+        centre,
+        axis,
+        major,
+        minor,
+    } = *ring
+    else {
+        return Ok(false);
+    };
+    // (a NaN fails the test)
+    if !(minor > 0.0 && major > minor) {
+        return Ok(false);
+    }
+    let Some(slack) = torus_axis_slack(axis, major, minor) else {
+        return Ok(false);
+    };
+    let reach = round_up(round_up(minor + slack) + tolerance);
+    let side = round_up(major);
+    let down = crate::blend::fillet_section::interval::round_down;
+    let span = |c: f64| Ivl::new(down(c - side), round_up(c + side));
+    let still = V3 {
+        x: Ivl::from(0.0),
+        y: Ivl::from(0.0),
+        z: Ivl::from(0.0),
+    };
+    let whole = V3 {
+        x: span(centre.x),
+        y: span(centre.y),
+        z: span(centre.z),
+    };
+    let mut boxes: Vec<(V3<Ivl>, Vec<usize>)> = vec![(whole, (0..others.len()).collect())];
+    let mut seen = 0_usize;
+    while let Some((x, open)) = boxes.pop() {
+        k.check_cancelled(LOCAL_OP)?;
+        seen += 1;
+        if seen > MAX_INTERVALS {
+            return Ok(false);
+        }
+        let at = Dv::of(x, still);
+        // the box's squared distance from `C`, `(ρ − R)² + h²`, from below (`ρ²` and `h²`
+        // are not negative, whatever their enclosures)
+        let (y, a) = (at.sub(Dv::constant(centre)), Dv::constant(axis));
+        let h2 = y.dot(a).v.square() / a.dot(a).v;
+        let rho2 = y.dot(y).v - h2;
+        let rho = Ivl::new(rho2.lo.max(0.0), rho2.hi.max(0.0)).sqrt() - Ivl::from(major);
+        if (rho.square() + h2).lo > 0.0 {
+            continue;
+        }
+        let open: Vec<usize> = open
+            .into_iter()
+            .filter(|&i| others.get(i).is_none_or(|c| surface_gap(c, at) <= reach))
+            .collect();
+        if open.is_empty() {
+            continue;
+        }
+        // halve the longest side
+        let width = |i: Ivl| i.hi - i.lo;
+        let (wx, wy, wz) = (width(x.x), width(x.y), width(x.z));
+        let halves = |i: Ivl| {
+            let m = i.lo + 0.5 * (i.hi - i.lo);
+            (i.lo < m && m < i.hi).then(|| (Ivl::new(i.lo, m), Ivl::new(m, i.hi)))
+        };
+        let parts = if wx >= wy && wx >= wz {
+            halves(x.x).map(|(a, b)| (V3 { x: a, ..x }, V3 { x: b, ..x }))
+        } else if wy >= wz {
+            halves(x.y).map(|(a, b)| (V3 { y: a, ..x }, V3 { y: b, ..x }))
+        } else {
+            halves(x.z).map(|(a, b)| (V3 { z: a, ..x }, V3 { z: b, ..x }))
+        };
+        let Some((a, b)) = parts else {
+            return Ok(false);
+        };
+        boxes.push((a, open.clone()));
+        boxes.push((b, open));
+    }
+    Ok(true)
+}
+
+/// (solidcraft#32412) Whether the moved face `own`, whose new surface `new` is a ring torus
+/// or a sphere, is proved clear of the faces that are not its neighbours: farther than
+/// `tolerance` from the surface, taken whole, of every face that shares no edge with a
+/// face on `new` (a ring's or a ball's face split along its seams is one surface in two
+/// faces). A ring by [`ring_clear_of`]; a sphere by its centre's distance from the surface
+/// ([`surface_gap`]) against its radius, and only beside a torus, where its move was
+/// refused before and no edge's bound is asked otherwise. A face with no exact class is
+/// not proved clear.
+///
+/// # Errors
+///
+/// Those of [`exact_class`]; a cancel; [`SolidError::NotFound`] for a dangling id.
+fn moved_face_clear(
+    k: &Kernel,
+    b: &Brep,
+    own: FaceId,
+    new: &Exact,
+    moved: &[(FaceId, &Surface)],
+    kept: &[(FaceId, &Surface)],
+    tolerance: f64,
+) -> Result<bool> {
+    let class = |g: FaceId| -> Result<Option<Exact>> {
+        let given = moved.iter().chain(kept).find(|(f, _)| *f == g);
+        match given {
+            Some((_, s)) => exact_class(k, s, tolerance),
+            None => match crate::topology::face::p2::surface(b, g)? {
+                Some(s) => exact_class(k, s, tolerance),
+                None => Ok(None),
+            },
+        }
+    };
+    moved_face_clear_by(k, b, own, new, &class, tolerance)
+}
+
+/// [`moved_face_clear`], the faces' classes read by `class`. A ball's neighbours are read
+/// first, and no other face where none of them is a torus.
+fn moved_face_clear_by(
+    k: &Kernel,
+    b: &Brep,
+    own: FaceId,
+    new: &Exact,
+    class: &dyn Fn(FaceId) -> Result<Option<Exact>>,
+    tolerance: f64,
+) -> Result<bool> {
+    let same = |c: &Exact| match (new, c) {
+        (Exact::Torus(a), Exact::Torus(b)) | (Exact::Quadric(a), Exact::Quadric(b)) => a == b,
+        _ => false,
+    };
+    let around = |f: FaceId| -> Result<Vec<FaceId>> {
+        let mut near = Vec::new();
+        for e in crate::topology::face::p4::edges(b, f, None, false, None)? {
+            near.extend(edge::faces(b, e, None)?);
+        }
+        Ok(near)
+    };
+    if !matches!(new, Exact::Torus(_)) {
+        // a ball with no ring beside it is moved as it was: the faces around its piece of the
+        // surface are read, and around each further piece they lead to. (A piece no edge leads
+        // to is a moved face too, and is asked about itself.)
+        let (mut on, mut seen, mut beside) = (vec![own], vec![own], false);
+        while let Some(f) = on.pop() {
+            for g in around(f)? {
+                if seen.contains(&g) {
+                    continue;
+                }
+                seen.push(g);
+                match class(g)? {
+                    Some(Exact::Torus(_)) => beside = true,
+                    Some(c) if same(&c) => on.push(g),
+                    _ => {}
+                }
+            }
+        }
+        if !beside {
+            return Ok(true);
+        }
+    }
+    // the faces on this surface, and the others with their classes
+    let (mut on, mut off) = (vec![own], Vec::new());
+    for g in b.faces().ids().collect::<Vec<_>>() {
+        if g == own {
+            continue;
+        }
+        match class(g)? {
+            Some(c) if same(&c) => on.push(g),
+            c => off.push((g, c)),
+        }
+    }
+    let mut near: Vec<FaceId> = Vec::new();
+    for f in &on {
+        near.extend(around(*f)?);
+    }
+    let beside_a_torus = off
+        .iter()
+        .any(|(g, c)| near.contains(g) && matches!(c, Some(Exact::Torus(_))));
+    let mut far: Vec<Exact> = Vec::new();
+    for (g, c) in off {
+        if near.contains(&g) {
+            continue;
+        }
+        match c {
+            Some(c) => far.push(c),
+            None => return Ok(!matches!(new, Exact::Torus(_)) && !beside_a_torus),
+        }
+    }
+    match new {
+        Exact::Torus(ring) => ring_clear_of(k, ring, &far, tolerance),
+        Exact::Quadric(Implicit::Sphere { centre, radius }) if beside_a_torus => {
+            let reach = round_up(radius.abs() + tolerance);
+            let at = Dv::constant(*centre);
+            Ok(far.iter().all(|c| surface_gap(c, at) > reach))
+        }
+        _ => Ok(true),
+    }
+}
+
+/// How far a point of the ring `(R, r)` about the direction of the stored axis `a` can lie
+/// from the torus's equation on `a` as stored ([`Implicit::Torus`], `|a|² = 1 + δ`), rounded
+/// up: `|δ| (r + 2 r² / (R − r))`, 0 for `δ = 0`. With `h` the height along `a`'s direction
+/// and `ρ` the distance from the axis, the equation holds wherever
+/// `(ρ̃ − R)² + (1 + δ) h² = r²`, `ρ̃² = ρ² − δ h²`. The ring's point `(R + r cos θ, r sin θ)`
+/// and the equation's point `ρ̃ = R + r cos θ`, `h = r sin θ / √(1 + δ)` are in one meridian,
+/// `|Δh| = r |sin θ| |1 − 1/√(1 + δ)| ≤ r |δ|` and `|Δρ| = |δ| h² / (ρ + ρ̃) ≤
+/// 2 |δ| r² / (R − r)` apart, for `|δ| ≤ 1/2` (so `h² ≤ 2 r²`) and `2 |δ| r² ≤ (R − r)²`
+/// (so `ρ` is real). `None` outside those, or where the defect is not known.
+fn torus_axis_slack(axis: Vec3, major: f64, minor: f64) -> Option<f64> {
+    let delta = quadric::norm_defect(axis)?.mag();
+    if delta == 0.0 {
+        return Some(0.0);
+    }
+    let (delta, r, two) = (Ivl::from(delta), Ivl::from(minor), Ivl::from(2.0));
+    let room = Ivl::from(major) - r;
+    // (a NaN fails each test)
+    let small = delta.hi <= 0.5 && room.lo > 0.0 && (two * delta * r * r).hi <= (room * room).lo;
+    if !small {
+        return None;
+    }
+    let slack = (delta * (r + two * r * r / room)).hi;
+    slack.is_finite().then(|| round_up(slack))
 }
 
 /// The parameter of the point of the line `x0 + τ u` on the torus near `x0`, predicted in
@@ -1870,8 +3100,19 @@ fn torus_root_near(torus: &Implicit, x0: Vec3, u: Vec3) -> Option<f64> {
     tau.is_finite().then_some(tau)
 }
 
-/// The certified upper bound of the reach over a piece where a moved plane `(o, ν)` meets
-/// a kept torus in the edge's normal sections ([`local_extension_reach`]). The plane's trace
+/// The parameter [`plane_torus_piece`] looks for the meeting about: [`torus_root_near`] on
+/// the plane's trace in the piece's middle section. `None` where the plane has no trace
+/// there or the meeting is not predicted (the trace runs across the meridian, or its foot is
+/// above or below the tube): a plane along the torus's axis, which is met as a quadric is
+/// ([`quadric_pair_piece`]).
+fn plane_torus_root(mid: (Dv, Dv), plane: Tangent, torus: &Implicit) -> Option<f64> {
+    let line = plane_trace(mid.0, mid.1, plane.point, plane.raw)?;
+    let middle = |d: Dv| Vec3::new(d.x.v.mid(), d.y.v.mid(), d.z.v.mid());
+    torus_root_near(torus, middle(line.x0), middle(line.u))
+}
+
+/// The certified upper bound of the reach over a piece where a plane `(o, ν)` meets
+/// a torus in the edge's normal sections ([`local_extension_reach`]). The plane's trace
 /// there `x0 + τ u` (its foot and squared distance by their mean-value forms over the
 /// piece) is a quartic's line on the torus, so its meeting is not solved but certified:
 /// [`torus_root_near`] predicts it at `τm` in the middle section, and [`torus_gap2`]
@@ -1898,7 +3139,7 @@ fn plane_torus_piece(
         return PieceBound::Unknown;
     };
     let middle = |d: Dv| Vec3::new(d.x.v.mid(), d.y.v.mid(), d.z.v.mid());
-    let Some(tau) = torus_root_near(torus, middle(mline.x0), middle(mline.u)) else {
+    let Some(tau) = plane_torus_root(mid, plane, torus) else {
         return PieceBound::Unknown;
     };
     // the gap at `τ` over the piece, by its mean-value form about the middle section's
@@ -2025,11 +3266,7 @@ fn radical_piece(
 ) -> PieceBound {
     let mut found = PieceBound::Apart;
     for radical in planes {
-        let trace = |p: Dv, t: Dv| {
-            let (nu, h) = radical.over(p);
-            section_trace(p, t, nu, h)
-        };
-        let piece = trace_quadric_piece(over, mid, dt, &trace, radical.quadric(), tolerance);
+        let piece = radical_plane_piece(over, mid, dt, radical, tolerance);
         found = match (found, piece) {
             (PieceBound::Unknown, _) | (_, PieceBound::Unknown) => PieceBound::Unknown,
             (
@@ -2054,6 +3291,147 @@ fn radical_piece(
         };
     }
     found
+}
+
+/// One radical plane's [`trace_quadric_piece`]. A skewed plane (two cylinders whose axes
+/// differ within rounding, [`quadric::Radical::is_skewed`]) holds the meeting only with an
+/// allowance near the edge: the bound found on the bare plane is found again with the plane
+/// widened for every meeting within twice that bound and the tolerance of the piece's points
+/// ([`quadric::Radical::allowance`]), and kept only where it stays within that reach.
+/// Otherwise, or apart on the bare plane (the allowance grows without end along the line),
+/// the piece is not decided here.
+fn radical_plane_piece(
+    over: (Dv, Dv),
+    mid: (Dv, Dv),
+    dt: Ivl,
+    radical: &quadric::Radical,
+    tolerance: f64,
+) -> PieceBound {
+    let piece = |half: f64| {
+        let trace = |p: Dv, t: Dv| {
+            let (nu, h) = radical.widened(p, half);
+            section_trace(p, t, nu, h)
+        };
+        trace_quadric_piece(over, mid, dt, &trace, radical.quadric(), tolerance)
+    };
+    let bare = piece(0.0);
+    if !radical.is_skewed() {
+        return bare;
+    }
+    let PieceBound::Value { upper, .. } = bare else {
+        return PieceBound::Unknown;
+    };
+    let reach = 2.0 * upper + tolerance;
+    let Some(half) = radical.allowance(over.0, reach) else {
+        return PieceBound::Unknown;
+    };
+    match piece(half) {
+        PieceBound::Value {
+            upper,
+            lower,
+            crosses,
+        } if upper <= reach => PieceBound::Value {
+            upper,
+            lower,
+            crosses,
+        },
+        _ => PieceBound::Unknown,
+    }
+}
+
+/// (solidcore#3710) Whether two cylinders on parallel axes that met along the old edge through
+/// `at` (the faces' supports `before`) now cross (`after`) on two rulings proved to lie one on
+/// each side of that edge: farther than `tolerance` from it along `across`, a binormal at `at`
+/// (square to the axis). Two cylinders on one axis direction meet on the rulings through the
+/// points where their radical plane's trace in a section square to the axis meets either of
+/// them ([`cylinder_section`]); the section is the same at every point of the axis, so the
+/// one at `at` decides for the whole length of the edge. Before, the two are proved to meet
+/// in it nowhere farther than `tolerance` from `at`: they touched along the edge (two rounds
+/// across an S-bend), rather than crossing on it at a small angle with their second meeting
+/// beside it. `false` for any other pair, or where these are not decided in rounded interval
+/// arithmetic.
+pub(crate) fn cylinders_cross_apart(
+    k: &Kernel,
+    before: [&Surface; 2],
+    after: [&Surface; 2],
+    at: Vec3,
+    across: Vec3,
+    tolerance: f64,
+) -> Result<bool> {
+    let at = Dv::constant(at);
+    let Some((_, old, old_along)) = cylinder_section(k, before, at, tolerance)? else {
+        return Ok(false);
+    };
+    // the old meeting: its two roots `t = (−b ± √disc) / 2a` along the trace, whose point
+    // `x0` is `√foot2` from `at` (a disc below zero: no meeting, the nearest point at `−b / 2a`)
+    let two_a = Ivl::from(2.0) * old_along.a.v;
+    if !two_a.is_positive() {
+        return Ok(false);
+    }
+    let spread = Ivl::from(old_along.disc.v.hi.max(0.0)).sqrt() / two_a;
+    let middle = Ivl::from((old_along.b.v / two_a).mag());
+    let reach = old.foot2.v.sqrt() + (middle + spread) * old.u.dot(old.u).v.sqrt();
+    if reach.hi.is_nan() || reach.hi > tolerance {
+        return Ok(false);
+    }
+    let Some((axis, line, along)) = cylinder_section(k, after, at, tolerance)? else {
+        return Ok(false);
+    };
+    if !discriminant(&along).v.is_positive() {
+        return Ok(false);
+    }
+    let [Some(a), Some(b)] = roots(&along, None) else {
+        return Ok(false);
+    };
+    let across = Dv::constant(across);
+    // a root's height along `across` over `at`, square to the axis
+    let side = |t: Di| {
+        let d = line.x0.add(line.u.scale(t)).sub(at);
+        d.sub(axis.scale(d.dot(axis))).dot(across).v
+    };
+    let margin = (across.dot(across).v.sqrt() * Ivl::from(tolerance)).hi;
+    let (a, b) = (side(a), side(b));
+    Ok((a.lo > margin && b.hi < -margin) || (b.lo > margin && a.hi < -margin))
+}
+
+/// Of two supports proved on cylinders ([`exact_class`]) whose axes have one stored line
+/// direction ([`quadric::Radical::of`]) of unit length exactly (the cylinder's polynomial
+/// [`along_line`] takes): the axis, their radical plane's trace in the section square to it
+/// at `at`, and the first cylinder along that trace. `None` for any other pair, or a trace
+/// not certified (coaxial cylinders have no radical plane).
+fn cylinder_section(
+    k: &Kernel,
+    [first, second]: [&Surface; 2],
+    at: Dv,
+    tolerance: f64,
+) -> Result<Option<(Dv, Trace, AlongLine)>> {
+    let mut cylinders = Vec::new();
+    for surface in [first, second] {
+        match exact_class(k, surface, tolerance)? {
+            Some(Exact::Quadric(q @ Implicit::Cone { tan_angle: 0.0, .. })) => cylinders.push(q),
+            _ => return Ok(None),
+        }
+    }
+    let [first @ Implicit::Cone { axis, .. }, second] = cylinders.as_slice() else {
+        return Ok(None);
+    };
+    if !quadric::norm_defect(*axis).is_some_and(|d| d.lo == 0.0 && d.hi == 0.0) {
+        return Ok(None);
+    }
+    let Some(radical) = quadric::Radical::of(first, second) else {
+        return Ok(None);
+    };
+    // a skewed plane holds the meeting only with an allowance, and the section is not the same
+    // all along the edge
+    if radical.is_skewed() {
+        return Ok(None);
+    }
+    let axis = Dv::constant(*axis);
+    let (normal, height) = radical.over(at);
+    let Some(line) = section_trace(at, axis, normal, height) else {
+        return Ok(None);
+    };
+    Ok(along_line(radical.quadric(), &line).map(|along| (axis, line, along)))
 }
 
 /// The certified upper bound of the reach over a piece where a plane `(o, ν)` and a bare
@@ -2192,6 +3570,93 @@ fn quadric_net_piece(
     })
 }
 
+/// The certified upper bound of the reach over a piece of an edge that two nets join along,
+/// each running on into the other (`rows`, [`net::joined_rows`]): their new surfaces hold one
+/// row, the new edge, so every point `p(t)` of the piece is within
+/// `|row − p(t_m)| + |p(t) − p(t_m)|` of it, the second term by the mean-value form. The first
+/// term alone steers the halving. `None` where the nets share no row at the piece's middle:
+/// one of them moved without the other, or they meet at an angle. `rows` carries the rows
+/// from piece to piece, so they are proved one curve once.
+///
+/// # Errors
+///
+/// A cancel.
+fn joined_nets_piece(
+    k: &Kernel,
+    over: (Dv, Dv),
+    mid: (Dv, Dv),
+    dt: Ivl,
+    (a, b): (&net::Net, &net::Net),
+    rows: &std::cell::Cell<Option<[usize; 2]>>,
+    tolerance: f64,
+) -> Result<Option<PieceBound>> {
+    let (p, at_middle) = (over.0, mid.0);
+    let at = Vec3::new(
+        at_middle.x.v.mid(),
+        at_middle.y.v.mid(),
+        at_middle.z.v.mid(),
+    );
+    let joined = if let Some(joined) = rows.get() {
+        joined
+    } else {
+        let Some(joined) = net::joined_rows(k, a, b, at, tolerance)? else {
+            return Ok(None);
+        };
+        rows.set(Some(joined));
+        joined
+    };
+    let Some(distance) = net::joined_row_distance(a, b, joined, at)? else {
+        return Ok(Some(PieceBound::Unknown));
+    };
+    let along = net::length_bound([
+        at_middle.x.v - Ivl::from(at.x) + p.x.d * dt,
+        at_middle.y.v - Ivl::from(at.y) + p.y.d * dt,
+        at_middle.z.v - Ivl::from(at.z) + p.z.d * dt,
+    ]);
+    Ok(Some(PieceBound::Value {
+        upper: round_up(distance + along),
+        lower: distance,
+        crosses: false,
+    }))
+}
+
+/// A piece's point and tangent with their rates, as the net certificates take them.
+fn moving_of((p, t): (Dv, Dv)) -> net::Moving {
+    net::Moving {
+        p: [p.x.v, p.y.v, p.z.v],
+        p_rate: [p.x.d, p.y.d, p.z.d],
+        t: [t.x.v, t.y.v, t.z.v],
+        t_rate: [t.x.d, t.y.d, t.z.d],
+    }
+}
+
+/// The certified bound over a piece where two nets meet in the edge's normal sections: along
+/// the boundary row they share where they are tangent, or where they cross
+/// ([`net::section_nets_meet`]).
+///
+/// # Errors
+///
+/// A cancel.
+fn net_pair_piece(
+    over: (Dv, Dv),
+    mid: (Dv, Dv),
+    dt: Ivl,
+    first: &net::Net,
+    second: &net::Net,
+    guess: &std::cell::Cell<Option<[f64; 2]>>,
+) -> Result<PieceBound> {
+    let found =
+        net::section_nets_meet(first, second, &moving_of(over), &moving_of(mid), dt, guess)?;
+    Ok(match found {
+        Some((upper, lower, crosses)) => PieceBound::Value {
+            upper,
+            lower,
+            crosses,
+        },
+        None => PieceBound::Unknown,
+    })
+}
+
 /// Two quadrics met in every normal section of an edge piece, proved by the shared
 /// three-equation certificate. The midpoint's root only guides refinement; an unproved
 /// section stays unknown and is subdivided, never classified as apart.
@@ -2255,9 +3720,10 @@ fn attained(line: &Trace, q: &AlongLine, quadric: &Implicit, tolerance: f64) -> 
         .map_or(0.0, |lo| sqrt(lo.max(0.0)))
 }
 
-/// The certified upper bound of the distance of a piece of the edge from a quadric (a
-/// moved surface's move): the signed `ρ − (r + t z)` (a cone's, scaled by `1 / √(1 + t²)`)
-/// or `|v| − r` (a sphere's), by its mean-value form.
+/// The certified upper bound of the distance of a piece of the edge from a quadric or a
+/// ring torus (a moved surface's move): the signed `ρ − (r + t z)` (a cone's, scaled by
+/// `1 / √(1 + t²)`), `|v| − r` (a sphere's) or `dist(x, C) − r` (a ring torus's,
+/// [`torus_distance`]), by its mean-value form.
 fn quadric_distance_piece(over: Dv, mid: Dv, dt: Ivl, quadric: &Implicit) -> PieceBound {
     let signed = |p: Dv| -> Option<(Di, f64)> {
         match *quadric {
@@ -2280,7 +3746,8 @@ fn quadric_distance_piece(over: Dv, mid: Dv, dt: Ivl, quadric: &Implicit) -> Pie
                 let v = p.sub(Dv::constant(centre));
                 Some((v.dot(v).sqrt() - Di::constant(radius), 1.0))
             }
-            _ => None,
+            Implicit::Torus { .. } => torus_distance(quadric, p).map(|g| (g, 1.0)),
+            Implicit::Plane { .. } => None,
         }
     };
     let (Some((g, scale)), Some((m, _))) = (signed(over), signed(mid)) else {
@@ -2295,6 +3762,188 @@ fn quadric_distance_piece(over: Dv, mid: Dv, dt: Ivl, quadric: &Implicit) -> Pie
     PieceBound::Value {
         upper: round_up(enclosed.mag() / root),
         lower: m.v.mig() / root,
+        crosses: false,
+    }
+}
+
+/// A circle edge about a cone's axis ([`coaxial_circle`]): the distance `rho` of its
+/// points from the axis and their height `h` along it over the cone's origin, the same at
+/// every point, each enclosed with the rounding of the point it is read from and of the
+/// proof that the edge holds it.
+#[derive(Debug, Clone, Copy)]
+struct Coaxial {
+    rho: Ivl,
+    h: Ivl,
+}
+
+/// `x` widened by `slack` on both sides.
+fn widened(x: Ivl, slack: f64) -> Ivl {
+    x + Ivl::new(-slack, slack)
+}
+
+/// The edge `e` as a circle about the axis of the cone (or cylinder) `quadric`
+/// ([`Coaxial`]): an elliptic edge whose curve is proved on the cylinder of radius `ρ₀`
+/// about the axis through its start and on the plane across the axis there, at height `h₀`
+/// ([`implicit::curve_distance_bound`], which accepts it where [`implicit::curve_lies_on`]
+/// does), so that every point of it is as far from the axis and as high along it as the
+/// start, to what that proof allows. The proof accepts each Bernstein coefficient of the
+/// equation within its rounding, not zero, so a point may lie off the plane by `dh` and off
+/// the cylinder by `dr`, radially at its height, both from [`implicit::curve_distance_bound`]
+/// (the coefficients' rounding over the least weight, and the Bézier decomposition's);
+/// with `|a|² = 1 + δ` for the stored axis `a` the cylinder's radius at height `s` is
+/// `√(ρ₀² + δ s²)` ([`implicit::distance_bound`]). So every point's height is in
+/// `h₀ ± dh` and its distance from the axis in `√(ρ₀² + δ s²) ± dr`, `s` over those heights,
+/// each widened by the rounding of a height over the axis as a unit normal
+/// ([`height_rounding`]) at the start's distance from the cone's origin. `None` for any
+/// other edge or quadric, a start on the axis, or a curve not proved on both.
+fn coaxial_circle(
+    b: &Brep,
+    e: crate::topology::EdgeId,
+    quadric: &Implicit,
+) -> Result<Option<Coaxial>> {
+    let Implicit::Cone { origin, axis, .. } = *quadric else {
+        return Ok(None);
+    };
+    let Some(curve) = edge::curve(b, e)? else {
+        return Ok(None);
+    };
+    let CurveKind::Ellipse(circle) = curve.kind() else {
+        return Ok(None);
+    };
+    let Some(cn) = edge_nurbs(b, e)? else {
+        return Ok(None);
+    };
+    let start = edge::interval(b, e)?.min();
+    let Some((p, _)) = point_and_tangent(&cn, Ivl::from(start))? else {
+        return Ok(None);
+    };
+    let a = Dv::constant(axis);
+    let v = p.sub(Dv::constant(origin));
+    let h = v.dot(a);
+    let pv = v.sub(a.scale(h));
+    let size = round_up(sqrt(v.dot(v).v.hi.max(0.0)));
+    let (rho0, h0) = (pv.dot(pv).sqrt().v.mid(), h.v.mid());
+    if !(rho0 > 0.0 && rho0.is_finite() && h0.is_finite()) {
+        return Ok(None);
+    }
+    let across = Implicit::Plane {
+        origin: origin + axis * h0,
+        normal: axis,
+    };
+    let around = Implicit::Cone {
+        origin,
+        axis,
+        radius: rho0,
+        tan_angle: 0.0,
+    };
+    // `norm_defect` is `−δ`
+    let Some(defect) = quadric::norm_defect(axis) else {
+        return Ok(None);
+    };
+    let base = circle.base();
+    let off = |a: &Implicit, delta: [f64; 2]| {
+        implicit::curve_distance_bound(base, a, delta)
+            .ok()
+            .flatten()
+    };
+    let (Some(dh), Some(dr)) = (
+        off(&across, [0.0, 0.0]),
+        off(&around, [-defect.hi, -defect.lo]),
+    ) else {
+        return Ok(None);
+    };
+    let slack = round_up(height_rounding() * size) + f64::from_bits(1);
+    let h = widened(Ivl::from(h0), round_up(dh + slack));
+    let delta = Ivl::new(-defect.hi, -defect.lo);
+    let radius = (Ivl::from(rho0).square() + delta * h.square()).sqrt();
+    let rho = widened(radius, round_up(dr + slack));
+    Ok((rho.lo > 0.0 && rho.is_finite() && h.is_finite()).then_some(Coaxial { rho, h }))
+}
+
+/// [`quadric_distance_piece`] of every piece of a circle about the cone's axis: its
+/// `ρ − (r + t h)`, scaled by `1 / √(1 + t²)`, is the same all round.
+fn coaxial_shift(circle: Coaxial, quadric: &Implicit) -> PieceBound {
+    let Implicit::Cone {
+        radius, tan_angle, ..
+    } = *quadric
+    else {
+        return PieceBound::Unknown;
+    };
+    let g = circle.rho - (Ivl::from(radius) + Ivl::from(tan_angle) * circle.h);
+    let root = Ivl::from(1.0 + tan_angle * tan_angle).sqrt().lo;
+    if !(g.is_finite() && root > 0.0) {
+        return PieceBound::Unknown;
+    }
+    PieceBound::Value {
+        upper: round_up(g.mag() / root),
+        lower: g.mig() / root,
+        crosses: false,
+    }
+}
+
+/// [`plane_quadric_piece`] of every piece of a circle about the cone's axis, beside a plane
+/// across that axis (its normal's cross product with the axis zero). The circle's normal
+/// section is the plane through the axis, where the plane's trace is the radial line at
+/// the plane's height `hp` and the cone's section the lines at `±ρc` from the axis,
+/// `ρc = r + t hp`: for `ρc > 0` both roots are on the nappe, the nearest
+/// `√((hp − h)² + (ρc − ρ)²)` from the circle, the same all round, and the two cross.
+/// `Unknown` (left to the pieces) for any other plane, or the plane at or past the apex.
+fn coaxial_plane_meeting(circle: Coaxial, plane: Tangent, quadric: &Implicit) -> PieceBound {
+    let Implicit::Cone {
+        origin,
+        axis,
+        radius,
+        tan_angle,
+    } = *quadric
+    else {
+        return PieceBound::Unknown;
+    };
+    let tilt = plane.normal.cross(axis);
+    if tilt.x != 0.0 || tilt.y != 0.0 || tilt.z != 0.0 {
+        return PieceBound::Unknown;
+    }
+    let v = Dv::constant(plane.point).sub(Dv::constant(origin));
+    let size = round_up(sqrt(v.dot(v).v.hi.max(0.0)));
+    let slack = round_up(height_rounding() * size) + f64::from_bits(1);
+    let hp = widened(v.dot(Dv::constant(axis)).v, slack);
+    let across = Ivl::from(radius) + Ivl::from(tan_angle) * hp;
+    if !(across.lo > 0.0 && across.is_finite() && hp.is_finite()) {
+        return PieceBound::Unknown;
+    }
+    let d2 = (hp - circle.h).square() + (across - circle.rho).square();
+    PieceBound::Value {
+        upper: round_up(sqrt(d2.hi.max(0.0))),
+        lower: sqrt(d2.lo.max(0.0)),
+        crosses: true,
+    }
+}
+
+/// The bound over a piece of an edge beside two surfaces turned about one line, where they
+/// meet on `circle` ([`net::Net::meeting_circle`]): the distance of the edge's point from
+/// that circle, `√((h − h*)² + (ρ − ρ*)²)` for its height `h` along the axis and distance
+/// `ρ` from it, its square enclosed by its mean-value form over the piece.
+fn coaxial_net_piece(over: Dv, mid: Dv, dt: Ivl, circle: &net::MeetingCircle) -> PieceBound {
+    let still = |v: Ivl| Di {
+        v,
+        d: Ivl::from(0.0),
+    };
+    let square = |x: Dv| {
+        let a = Dv::constant(circle.axis);
+        let v = x.sub(Dv::constant(circle.origin));
+        let h = v.dot(a);
+        let radial = v.sub(a.scale(h));
+        let up = h - still(circle.h);
+        let out = radial.dot(radial).sqrt() - still(circle.rho);
+        up * up + out * out
+    };
+    let at = square(mid);
+    let enclosed = mean_value(square(over), at, dt);
+    if !enclosed.hi.is_finite() {
+        return PieceBound::Unknown;
+    }
+    PieceBound::Value {
+        upper: round_up(sqrt(enclosed.hi.max(0.0))),
+        lower: sqrt(at.v.lo.max(0.0)),
         crosses: false,
     }
 }
@@ -2423,8 +4072,8 @@ fn bound_inputs(
 }
 
 /// The bits of a surface's exact class an edge's bound is of ([`EdgeBounds`]): a tag for
-/// its kind, then its data; `None` for a class no edge's bound by pieces is of (a plane as
-/// an [`Implicit`], a torus), which is then bounded and not recorded.
+/// its kind, then its data; `None` for a class no edge's bound by pieces is of (a plane or a
+/// torus as a quadric's [`Implicit`]), which is then bounded and not recorded.
 fn exact_bits(c: &Exact) -> Option<Vec<u64>> {
     let v = |p: Vec3| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()];
     let mut bits = Vec::new();
@@ -2453,6 +4102,17 @@ fn exact_bits(c: &Exact) -> Option<Vec<u64>> {
         }
         Exact::Net(n) => {
             bits.extend(n.bits());
+        }
+        Exact::Torus(Implicit::Torus {
+            centre,
+            axis,
+            major,
+            minor,
+        }) => {
+            bits.push(4);
+            bits.extend(v(*centre));
+            bits.extend(v(*axis));
+            bits.extend([major.to_bits(), minor.to_bits()]);
         }
         Exact::Quadric(Implicit::Plane { .. } | Implicit::Torus { .. }) | Exact::Torus(_) => {
             return None;
@@ -2597,7 +4257,9 @@ fn spans(cn: &NurbsCurve, interval: crate::geom::extent1d::Extent1d) -> Vec<(f64
 /// for the same quantity `of` where everything it is a function of has the same bits
 /// ([`bound_inputs`]: the curve, interval, tolerance, and `surfaces`, the bits of the
 /// surfaces `f` is of). With no `surfaces` the edge is bounded and nothing recorded.
+#[allow(clippy::too_many_arguments)] // kernel, edge, certificate and cache
 fn edge_interval_maximum(
+    k: &Kernel,
     b: &Brep,
     e: crate::topology::EdgeId,
     f: &dyn Fn((Dv, Dv), (Dv, Dv), Ivl) -> Result<PieceBound>,
@@ -2606,7 +4268,17 @@ fn edge_interval_maximum(
     of: EdgeQuantity,
     surfaces: Option<&[u64]>,
 ) -> Result<Option<(f64, bool, bool)>> {
-    edge_interval_maximum_to(b, e, f, tolerance, Slack::Tolerance, bounds, of, surfaces)
+    edge_interval_maximum_to(
+        k,
+        b,
+        e,
+        f,
+        tolerance,
+        Slack::Tolerance,
+        bounds,
+        of,
+        surfaces,
+    )
 }
 
 /// How near the largest bound found must come to the largest value attained before the
@@ -2625,11 +4297,20 @@ enum Slack {
     /// tighten a length nothing measures, and on a helical edge, whose reach is the same
     /// all along it, it halves every piece down to [`MAX_INTERVALS`].
     Attained,
+    /// Within a sixteenth of the value attained, or the tolerance where that is more: for a
+    /// moved torus's move, its meeting with a plane, and any torus's meeting with a curved
+    /// surface beside it, proved piece by piece on its quartic; and for a quadric moved
+    /// beside a kept net, its move there and their meeting. Those bounds too are only
+    /// lengths to extend by, and a ring's edge is as far from its moved surfaces all along
+    /// it, as a spring's edge is from its moved wall, so halving on to the tolerance halves
+    /// every piece down to [`MAX_INTERVALS`] as well.
+    Part,
 }
 
 /// [`edge_interval_maximum`] halving to `slack`.
 #[allow(clippy::too_many_arguments)] // the edge, the bound, its slack and its record
 fn edge_interval_maximum_to(
+    k: &Kernel,
     b: &Brep,
     e: crate::topology::EdgeId,
     f: &dyn Fn((Dv, Dv), (Dv, Dv), Ivl) -> Result<PieceBound>,
@@ -2644,22 +4325,27 @@ fn edge_interval_maximum_to(
     };
     let interval = edge::interval(b, e)?;
     let Some(surfaces) = surfaces else {
-        return interval_maximum(&cn, interval, f, tolerance, slack);
+        return interval_maximum(k, &cn, interval, f, tolerance, slack);
     };
     let mut on = bound_inputs(&cn, interval, tolerance, surfaces);
-    on.push(u64::from(slack == Slack::Attained));
+    on.push(match slack {
+        Slack::Tolerance => 0,
+        Slack::Attained => 1,
+        Slack::Part => 2,
+    });
     if let Some(found) = bounds.held.get(&(e, of)) {
         if found.on == on {
             return Ok(found.bound);
         }
     }
-    let bound = interval_maximum(&cn, interval, f, tolerance, slack)?;
+    let bound = interval_maximum(k, &cn, interval, f, tolerance, slack)?;
     bounds.held.insert((e, of), EdgeBound { on, bound });
     Ok(bound)
 }
 
 /// [`edge_interval_maximum`]'s bound over `interval` of the curve `cn`.
 fn interval_maximum(
+    k: &Kernel,
     cn: &NurbsCurve,
     interval: crate::geom::extent1d::Extent1d,
     f: &dyn Fn((Dv, Dv), (Dv, Dv), Ivl) -> Result<PieceBound>,
@@ -2669,6 +4355,7 @@ fn interval_maximum(
     let mut undecided = spans(cn, interval);
     // the bound on a piece; a bound that is not finite bounds nothing
     let bound_of = |t0: f64, t1: f64| -> Result<PieceBound> {
+        k.check_cancelled(LOCAL_OP)?;
         let tm = 0.5 * (t0 + t1);
         let over = point_and_tangent(cn, Ivl::new(t0, t1))?;
         let mid = point_and_tangent(cn, Ivl::from(tm))?;
@@ -2724,6 +4411,7 @@ fn interval_maximum(
         let within = match slack {
             Slack::Tolerance => tolerance,
             Slack::Attained => tolerance.max(best),
+            Slack::Part => tolerance.max(best / 16.0),
         };
         let Some(tm) = tm.filter(|_| top.halvable && top.upper > best + within) else {
             return Ok(Some((top.upper, apart, crosses && !apart)));
@@ -2802,12 +4490,16 @@ fn corner_with_quadric(
 }
 
 /// Where the plane `a` and two cylinders on one axis direction, `q` and another (or a
-/// cylinder `q` and a cone on its axis line), meet at a corner, from the vertex `p`: where
+/// cylinder `q` and a cone on its axis line, or equal-absolute-slope cones), meet at a
+/// corner, from the vertex `p`: where
 /// the line of `a` and their radical plane `radical` meets `q` ([`quadric::Radical`],
 /// [`corner_with_quadric`]). The radical plane is no face,
 /// so a plane a small angle off it still meets it on a line, however far from the vertex
 /// (the tangency tolerance does not apply); a line not established on the enclosures (the
 /// two planes' determinant not certified apart from zero) is not decided, never nowhere.
+/// A skewed plane ([`quadric::Radical::is_skewed`]) is widened as [`radical_plane_piece`]
+/// widens it, its meeting kept only within that reach, and nowhere is not decided for it
+/// ([`corner_missed_near`] proves it within a ball).
 fn corner_with_cylinders(
     p: Vec3,
     a: Tangent,
@@ -2818,10 +4510,77 @@ fn corner_with_cylinders(
     let pv = Dv::constant(p);
     let na = Dv::constant(a.raw);
     let ha = Dv::constant(a.point).sub(pv).dot(na);
-    match line_of(pv, (na, ha), radical.over(pv), None) {
+    let meeting = |half: f64| match line_of(pv, (na, ha), radical.widened(pv, half), None) {
         Some(line) => line_with_quadric(Some(line), q, tolerance),
         None => CornerMeeting::Uncertified,
+    };
+    let bare = meeting(0.0);
+    if !radical.is_skewed() {
+        return bare;
     }
+    let CornerMeeting::Within(upper) = bare else {
+        return CornerMeeting::Uncertified;
+    };
+    let reach = 2.0 * upper + tolerance;
+    let Some(half) = radical.allowance(pv, reach) else {
+        return CornerMeeting::Uncertified;
+    };
+    match meeting(half) {
+        CornerMeeting::Within(upper) if upper <= reach => CornerMeeting::Within(upper),
+        _ => CornerMeeting::Uncertified,
+    }
+}
+
+/// (solidcraft#29697) The ball about the vertex `p` in which the plane `a` and the two quadrics
+/// of a skewed radical plane ([`quadric::Radical::is_skewed`]) are proved to share no point:
+/// a hole's wall that stops short of a shelled part's side, whose stored axis is a rounding
+/// off the hole's. [`corner_with_cylinders`] cannot say so, since the allowance grows with the
+/// distance from `p`; the ball says how far it was counted. `None` for a plane that is not
+/// skewed, or where nothing is proved.
+///
+/// The line of `a` and the bare radical plane passes `q` by `gap` beyond the tolerance.
+/// Raising the radical plane by `d` moves that line within `a`, across itself, by
+/// `d |n_a| / |n_a × n|`, and the distance from `q` changes by no more, so half of `gap`
+/// leaves the height `room = gap |n_a × n| / (2 |n_a|)`. The allowance is quadratic in the
+/// distance with no negative coefficient, so where `reach` spends `spent` of it,
+/// `reach √(room / spent)` spends at most `room` (for `spent ≤ room`). This only picks the
+/// radius: the proof is the last step, the line with the plane widened for the whole ball
+/// still apart from `q`.
+fn corner_missed_near(
+    p: Vec3,
+    a: Tangent,
+    radical: &quadric::Radical,
+    q: &Implicit,
+    tolerance: f64,
+) -> Option<Horizon> {
+    if !radical.is_skewed() {
+        return None;
+    }
+    let pv = Dv::constant(p);
+    let na = Dv::constant(a.raw);
+    let ha = Dv::constant(a.point).sub(pv).dot(na);
+    let (n, h) = radical.over(pv);
+    let line = line_of(pv, (na, ha), (n, h), None)?;
+    let along = along_line(q, &line)?;
+    if !along.a.excludes_zero() {
+        return None;
+    }
+    // the line's point nearest the quadric's axis
+    let nearest = (Di::constant(0.0) - along.b) / (Di::constant(2.0) * along.a);
+    let gap = quadric_gap(q, line.x0.add(line.u.scale(nearest))) - Ivl::from(tolerance);
+    let cross = na.cross(n);
+    let lean = cross.dot(cross).v.sqrt() / na.dot(na).v.sqrt();
+    let room = (Ivl::from(gap.lo) * lean * Ivl::from(0.5)).lo;
+    let reach = round_up(sqrt(line.foot2.v.hi.max(0.0))) + tolerance;
+    let spent = radical.allowance(pv, reach)?;
+    if !(room > 0.0 && spent > 0.0) {
+        return None;
+    }
+    let radius = reach * sqrt(room / spent);
+    let half = radical.allowance(pv, radius)?;
+    let widened = line_of(pv, (na, ha), radical.widened(pv, half), None)?;
+    (line_with_quadric(Some(widened), q, tolerance) == CornerMeeting::Nowhere)
+        .then_some(Horizon { pivot: p, radius })
 }
 
 /// [`corner_with_quadric`] on the line where two planes meet near the vertex, `None` where
@@ -2871,33 +4630,8 @@ fn straight_edges_between(
     g: FaceId,
     tolerance: f64,
 ) -> Result<Vec<StraightEdge>> {
-    use crate::topology::{vertex as vx, vertexuse as vu};
-    let mut seen: Vec<crate::topology::EdgeId> = Vec::new();
     let mut found = Vec::new();
-    for use_ in vx::vertexuses(b, vertex)? {
-        if !vu::is_edge_vertexuse(b, use_)? {
-            continue;
-        }
-        let Some(edgeuse) = vu::edgeuse(b, use_)? else {
-            continue;
-        };
-        let Some(e) = eu::edge(b, edgeuse)? else {
-            continue;
-        };
-        if seen.contains(&e) {
-            continue;
-        }
-        seen.push(e);
-        let this = eu::face(b, edgeuse)?;
-        let across = match eu::radial(b, edgeuse)? {
-            Some(r) if r != edgeuse => eu::face(b, r)?,
-            _ => None,
-        };
-        let between = matches!((this, across), (Some(x), Some(y))
-            if (x == f && y == g) || (x == g && y == f));
-        if !between {
-            continue;
-        }
+    for e in vertex_edges_between(b, vertex, f, g)? {
         let Some(pieces) = edge_pieces(b, e)? else {
             continue;
         };
@@ -2927,6 +4661,171 @@ fn straight_edges_between(
         }
     }
     Ok(found)
+}
+
+/// Edges shared by the two faces at this vertex, each once in vertex-use order.
+fn vertex_edges_between(
+    b: &Brep,
+    vertex: crate::topology::VertexId,
+    f: FaceId,
+    g: FaceId,
+) -> Result<Vec<crate::topology::EdgeId>> {
+    use crate::topology::{vertex as vx, vertexuse as vu};
+    let mut seen: Vec<crate::topology::EdgeId> = Vec::new();
+    let mut found = Vec::new();
+    for use_ in vx::vertexuses(b, vertex)? {
+        if !vu::is_edge_vertexuse(b, use_)? {
+            continue;
+        }
+        let Some(edgeuse) = vu::edgeuse(b, use_)? else {
+            continue;
+        };
+        let Some(e) = eu::edge(b, edgeuse)? else {
+            continue;
+        };
+        if seen.contains(&e) {
+            continue;
+        }
+        seen.push(e);
+        let this = eu::face(b, edgeuse)?;
+        let across = match eu::radial(b, edgeuse)? {
+            Some(r) if r != edgeuse => eu::face(b, r)?,
+            _ => None,
+        };
+        let between = matches!((this, across), (Some(x), Some(y))
+            if (x == f && y == g) || (x == g && y == f));
+        if between {
+            found.push(e);
+        }
+    }
+    Ok(found)
+}
+
+/// A kept spline and quadric with a common rail. Lift the net's own UV trim to its
+/// boundary row and prove that row on the quadric to rounding. Bound a crossing of
+/// the moved plane inside the trim.
+fn kept_rail_corner(
+    k: &Kernel,
+    b: &Brep,
+    at: &Corner,
+    p: Vec3,
+    (quadric, face, net): (FaceId, FaceId, &net::Net),
+    plane: Tangent,
+    support: &Implicit,
+) -> Result<Option<f64>> {
+    k.check_cancelled(LOCAL_OP)?;
+    let Some(surface) = crate::topology::face::p2::surface(b, face)? else {
+        return Ok(None);
+    };
+    let Some(form) = as_b_spline(k, surface)? else {
+        return Ok(None);
+    };
+    if !net.keeps_trim_parameters(&form) {
+        return Ok(None);
+    }
+    let mut nearest = None;
+    for e in vertex_edges_between(b, at.vertex, quadric, face)? {
+        k.check_cancelled(LOCAL_OP)?;
+        for eu in edge::edgeuses(b, e, None, Some(EntityRef::Face(face)))? {
+            k.check_cancelled(LOCAL_OP)?;
+            let (Some(trim), _) = eu::uv_trim_curve(b, eu)? else {
+                continue;
+            };
+            let Some((rail, interval)) = net.boundary_trim(trim)? else {
+                continue;
+            };
+            let Some(nurb) = rail.gw_nurb() else {
+                continue;
+            };
+            if !implicit::curve_lies_on(&rail, support)? {
+                continue;
+            }
+            let Some(pieces) = curve_pieces(nurb, interval, Some((k, p)))? else {
+                continue;
+            };
+            for piece in pieces {
+                k.check_cancelled(LOCAL_OP)?;
+                if let Some(reach) = rail_piece_crossing(piece, plane, p, support) {
+                    nearest = Some(nearest.map_or(reach, |old: f64| old.min(reach)));
+                }
+            }
+        }
+    }
+    Ok(nearest)
+}
+
+/// Opposite endpoint signs prove a point of the trimmed Bézier piece lies on the
+/// moved plane. Keep a bracket by halving, and bound its distance by the convex hull.
+fn rail_piece_crossing(
+    mut piece: Piece,
+    plane: Tangent,
+    p: Vec3,
+    support: &Implicit,
+) -> Option<f64> {
+    let normal = Dv::constant(plane.raw);
+    let normal_length = normal.dot(normal).v.sqrt();
+    let origin = Dv::constant(plane.point).sub(Dv::constant(p));
+    let side = |&(point, error): &(Vec3, f64)| {
+        let h = Dv::constant(point).sub(origin).dot(normal).v;
+        let slack = (Ivl::from(error) * normal_length).hi;
+        if h.lo > slack {
+            Some(true)
+        } else if h.hi < -slack {
+            Some(false)
+        } else {
+            None
+        }
+    };
+    let points = euclidean(&piece)?;
+    let first = side(points.first()?)?;
+    if side(points.last()?)? == first {
+        return None;
+    }
+    let size = piece
+        .cp
+        .iter()
+        .flatten()
+        .map(|x| x.abs())
+        .fold(0.0, f64::max);
+    let split_rounding = certified::gamma(piece.cp.len().saturating_mul(3)) * size;
+    for _ in 0..MAX_HALVINGS {
+        let (left, right) = split_at(&piece.cp, 0.5);
+        let err = round_up(piece.err + split_rounding);
+        let left = Piece {
+            cp: left,
+            err,
+            depth: piece.depth + 1,
+        };
+        let Some(middle) = euclidean(&left).and_then(|points| side(points.last()?)) else {
+            break;
+        };
+        piece = if middle == first {
+            Piece { cp: right, ..left }
+        } else {
+            left
+        };
+    }
+    let points = euclidean(&piece)?;
+    let bounds = points
+        .iter()
+        .map(|&(v, error)| {
+            let slack = Ivl::checked(-error, error);
+            [v.x, v.y, v.z].map(|x| Ivl::from(x) + slack)
+        })
+        .reduce(|[a, b, c], [d, e, f]| [a.hull(d), b.hull(e), c.hull(f)])?;
+    // The implicit cone equation also contains the opposite nappe.
+    let [x, y, z] = bounds;
+    let bounds = [x + Ivl::from(p.x), y + Ivl::from(p.y), z + Ivl::from(p.z)];
+    if !quadric::on_nappe(support, bounds) {
+        return None;
+    }
+    let reach = points
+        .into_iter()
+        .map(|(point, error)| {
+            round_up(net::length_bound([point.x, point.y, point.z].map(Ivl::from)) + error)
+        })
+        .reduce(f64::max)?;
+    reach.is_finite().then_some(reach)
 }
 
 /// Where the line of a kept straight edge ([`StraightEdge`]) meets the plane `(o, ν)`,
@@ -3164,8 +5063,17 @@ fn kept_straight_edge_corner(
 /// line meets a net ([`corner_with_net`]), a plane meets a quadric and a net, or two
 /// nets, and two quadrics meet a net ([`net::plane_quadric_and_net_meet`],
 /// [`net::plane_and_nets_meet`], [`net::quadrics_and_net_meet`]), each at a point proved
-/// the same way; two quadrics that are one surface or parallel (a thread's root cylinder in
-/// half-turn pieces) meet a net in no one point, and the edges' meetings stand.
+/// the same way. When only the plane moves across the kept edge shared by the quadric
+/// and the net, its lifted UV trim can bound the corner ([`kept_rail_corner`]). Two quadrics that
+/// are one surface or parallel (a thread's root cylinder in half-turn pieces) meet a net
+/// in no one point, and the edges' meetings stand.
+///
+/// Two offset nets that run on into each other across an edge (a helical wall stored in
+/// half-turn pieces) store no row in common, and are tangent along it: where the normal
+/// sections prove nothing, both hold the row they are proved to join along, so where both
+/// moved alike the new edge is that row ([`net::joined_rows`], [`joined_nets_piece`]), and at
+/// the edge's end a quadric meets them where the row, continued, crosses it
+/// ([`net::quadric_and_joined_nets_meet`]).
 ///
 /// A quadric and a net: the edge's normal section, the plane through `p` across the edge's
 /// tangent, meets both at a point proved by Krawczyk's operator for every section of a piece
@@ -3175,19 +5083,33 @@ fn kept_straight_edge_corner(
 /// also the offset of one ([`net::Net`]): a moved B-spline face's new surface is the
 /// `OffsetSurface` of its net, a thread's flank moved beside its root and crest cylinders.
 ///
-/// A moved plane beside a kept torus at an edge: in each normal section the plane's trace
+/// A plane beside a torus at an edge: in each normal section the plane's trace
 /// meets the torus between two points where the tube's gap has opposite signs
 /// ([`plane_torus_piece`]), and past the tube's top or bottom (a plane square to its axis)
-/// nowhere, refused naming the room ([`past_extent`]).
+/// nowhere, refused naming the room ([`past_extent`]); where that meeting is not predicted
+/// in the meridian (a plane along the torus's axis: an elbow's end face), the plane is met
+/// as a quadric is, its height in a quadric's equation's place ([`quadric_pair_piece`]).
+/// A torus beside a quadric or another
+/// torus: the edge's normal section meets both at a point proved by Krawczyk's operator for
+/// every section of a piece, as two quadrics' ([`quadric_pair_piece`]); a tangent meeting (a
+/// round beside the wall it is tangent to) is not proved there. A moved ring torus's move is
+/// the edge's distance from it, `|dist(x, C) − r|` from its centre circle `C`, by its
+/// mean-value form ([`quadric_distance_piece`], [`torus_distance`]).
 ///
 /// Anything else beside an edge or at a vertex where something moves (two curved
-/// quadrics without a certified meeting, a net beside a net, any
+/// quadrics without a certified meeting, any
 /// three faces at the vertex but those above, even three that all stay, a net
-/// [`net::Net::of`] turns away, a torus moved or beside anything but a plane, or one of
-/// three faces at a vertex, a blend or sweep, a plane not proved on its label,
+/// [`net::Net::of`] turns away, a torus beside a net or tangent to its neighbour, moved and
+/// not a ring, or at a vertex with a net, a blend or sweep, a plane not proved on its label,
 /// an edge curve with no NURBS form), a meeting with a net that is not proved, and a piece
 /// left undecided past the caps, has no certified bound here:
 /// [`OffsetFailure::ReachUncertified`].
+///
+/// A surface of revolution beside a plane, cylinder, cone, sphere or torus turned about the
+/// same line, crossing it along the edge (not tangent), where those sections are not proved:
+/// they meet on a circle about that line,
+/// proved once on the surface's own net, and the edge's distance from the circle bounds the
+/// reach.
 ///
 /// An edge's bound by pieces is taken from `bounds` where the operation already found it from
 /// the edge's other face ([`EdgeBounds`]), and recorded there otherwise.
@@ -3215,13 +5137,17 @@ pub fn local_extension_reach(
         &[],
         tangency_tol_radians,
         bounds,
+        true,
+        false,
     )
 }
 
 /// [`local_extension_reach`] where the move leaves out the faces `bands` (each with its two
 /// neighbours: a band the move closes, `set_eliminated_bands`): across an edge onto such a
 /// band, the surface met is the band's other neighbour's, which the face's new surface meets
-/// directly once the band is gone (solidcraft#19904).
+/// directly once the band is gone (solidcraft#19904). `round`: whether the operation carries
+/// tori on round their tubes ([`carries_round`]). `tori`: whether a face held as a net that is a
+/// torus is read as that torus ([`exact_class_reading`]).
 ///
 /// # Errors
 ///
@@ -3236,6 +5162,8 @@ pub fn local_extension_reach_across(
     bands: &[(FaceId, [FaceId; 2])],
     tangency_tol_radians: f64,
     bounds: &mut EdgeBounds,
+    round: bool,
+    tori: bool,
 ) -> Result<Option<LocalReach>> {
     let tangent_sine = det::sin(tangency_tol_radians.abs().min(crate::math::PI / 2.0));
     let tolerance = b.tolerance();
@@ -3265,12 +5193,19 @@ pub fn local_extension_reach_across(
             .chain(kept)
             .find(|(f, _)| *f == face)
             .map(|(_, s)| *s);
-        let c = match given {
-            Some(s) => exact_class(k, s, tolerance)?,
-            None => match crate::topology::face::p2::surface(b, face)? {
-                Some(s) => exact_class(k, s, tolerance)?,
-                None => None,
+        let surface = match given {
+            Some(s) => Some(s),
+            None => crate::topology::face::p2::surface(b, face)?,
+        };
+        let c = match surface {
+            Some(s) => match exact_class_reading(k, s, tolerance, tori)? {
+                // (solidcraft#11377) a swept wall the move keeps, a spring's flank beside
+                // a moved wall: the executive extends its net
+                None if !is_moved(Some(face)) => net::Net::of_kept_sweep(k, s, tolerance)?
+                    .map(|n| Exact::Net(std::rc::Rc::new(n))),
+                found => found,
             },
+            None => None,
         };
         classes.push((face, c.clone()));
         c.ok_or_else(uncertified)
@@ -3291,6 +5226,19 @@ pub fn local_extension_reach_across(
         return Ok(None);
     }
     let own_moved = is_moved(own_face);
+    // (solidcraft#32412) a moved ring, or a ball moved beside a ring, that reaches a face
+    // which is not its neighbour grows onto that face between its edges, which no edge's
+    // bound sees. Its new surface is proved clear of every such face's surface
+    // ([`moved_face_clear`]), or the move stays refused, as it was.
+    if let Some((own, s)) = own_face.and_then(|face| moved.iter().find(|(f, _)| *f == face)) {
+        if let Some(new @ (Exact::Torus(_) | Exact::Quadric(Implicit::Sphere { .. }))) =
+            exact_class(k, s, tolerance)?
+        {
+            if !moved_face_clear(k, b, *own, &new, moved, kept, tolerance)? {
+                return Err(uncertified());
+            }
+        }
+    }
     let mut found = LocalReach::default();
     // the balls the near-parallel pairs' decisions hold in, checked against the face's
     // extension once its margin is known
@@ -3358,7 +5306,7 @@ pub fn local_extension_reach_across(
                              surfaces: Option<&[u64]>|
              -> Result<(f64, bool, bool)> {
                 let found =
-                    edge_interval_maximum_to(b, e, f, tolerance, slack, bounds, of, surfaces)?;
+                    edge_interval_maximum_to(k, b, e, f, tolerance, slack, bounds, of, surfaces)?;
                 k.check_cancelled(LOCAL_OP)?;
                 found.ok_or_else(uncertified)
             };
@@ -3367,36 +5315,56 @@ pub fn local_extension_reach_across(
                           of: EdgeQuantity,
                           surfaces: Option<&[u64]>|
              -> Result<(f64, bool, bool)> {
-                let found = edge_interval_maximum(b, e, f, tolerance, bounds, of, surfaces)?;
+                let found = edge_interval_maximum(k, b, e, f, tolerance, bounds, of, surfaces)?;
                 k.check_cancelled(LOCAL_OP)?;
                 found.ok_or_else(uncertified)
             };
             // a moved net's move is bounded by the meetings on it, below
-            let shift_of =
-                |c: &Exact, face: Option<FaceId>, bounds: &mut EdgeBounds| -> Result<Option<f64>> {
-                    match c {
-                        Exact::Plane(t) => hull(&|x| plane_distance(x, *t)).map(Some),
-                        Exact::Quadric(q) => {
-                            let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
-                                Ok(quadric_distance_piece(over.0, mid.0, dt, q))
-                            };
-                            let surfaces = exact_bits(c);
-                            let of = EdgeQuantity::Shift(face);
-                            Ok(Some(pieces(&piece, bounds, of, surfaces.as_deref())?.0))
-                        }
-                        Exact::Net(_) => Ok(None),
-                        // a moved torus's move is not bounded here
-                        Exact::Torus(_) => Err(uncertified()),
+            let shift_of = |c: &Exact,
+                            beside_net: bool,
+                            face: Option<FaceId>,
+                            bounds: &mut EdgeBounds|
+             -> Result<Option<f64>> {
+                match c {
+                    Exact::Plane(t) => hull(&|x| plane_distance(x, *t)).map(Some),
+                    Exact::Quadric(q) | Exact::Torus(q) => {
+                        // a circle about a cone's axis is as far from it all round
+                        let circle = coaxial_circle(b, e, q)?;
+                        let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
+                            Ok(match circle {
+                                Some(circle) => coaxial_shift(circle, q),
+                                None => quadric_distance_piece(over.0, mid.0, dt, q),
+                            })
+                        };
+                        let surfaces = exact_bits(c);
+                        let of = EdgeQuantity::Shift(face);
+                        // a torus's move, and a quadric's along a net (a spring's wall
+                        // along its flank), to within a part of it ([`Slack::Part`])
+                        let slack = if beside_net || matches!(c, Exact::Torus(_)) {
+                            Slack::Part
+                        } else {
+                            Slack::Tolerance
+                        };
+                        Ok(Some(
+                            pieces_to(&piece, slack, bounds, of, surfaces.as_deref())?.0,
+                        ))
                     }
-                };
+                    Exact::Net(_) => Ok(None),
+                }
+            };
+            let other = match radial {
+                Some(_) => Some(class_of(b, other_face)?),
+                None => None,
+            };
             let mut net_moved = false;
             if own_moved {
-                match shift_of(&own, own_face, bounds)? {
+                let beside_net = matches!(other, Some(Exact::Net(_)));
+                match shift_of(&own, beside_net, own_face, bounds)? {
                     Some(shift) => found.shift = found.shift.max(shift),
                     None => net_moved = true,
                 }
             }
-            if radial.is_none() {
+            let Some(other) = other else {
                 // a moved net's move is bounded by its meetings with its neighbours; across a
                 // seam the face meets itself, its own surface on both sides, so the seam adds
                 // no meeting to bound (#22809: a drafted extrusion's closed side), but a lamina
@@ -3405,14 +5373,71 @@ pub fn local_extension_reach_across(
                     return Err(uncertified());
                 }
                 continue;
-            }
-            let other = class_of(b, other_face)?;
+            };
             if other_moved {
-                match shift_of(&other, other_face, bounds)? {
+                let beside_net = matches!(own, Exact::Net(_));
+                match shift_of(&other, beside_net, other_face, bounds)? {
                     Some(shift) => found.shift = found.shift.max(shift),
                     None => net_moved = true,
                 }
             }
+            // surfaces turned about one line, where the normal sections are not proved: they
+            // meet on a circle about it, which the edge is as far from however it is turned
+            let coaxial = |q: &Implicit,
+                           n: &net::Net,
+                           bounds: &mut EdgeBounds|
+             -> Result<Option<(f64, bool, bool)>> {
+                let Some(cn) = edge_nurbs(b, e)? else {
+                    return Ok(None);
+                };
+                let interval = edge::interval(b, e)?;
+                let middle = 0.5 * (interval.min() + interval.max());
+                let Some((p, _)) = point_and_tangent(&cn, Ivl::from(middle))? else {
+                    return Ok(None);
+                };
+                // only where the faces as they stand cross along the edge: moved off a
+                // tangency, they cross or part, and which side the faces keep is not
+                // proved here
+                let standing = |face: Option<FaceId>| -> Result<Option<Exact>> {
+                    let Some(face) = face else {
+                        return Ok(None);
+                    };
+                    match crate::topology::face::p2::surface(b, face)? {
+                        Some(s) => exact_class(k, s, tolerance),
+                        None => Ok(None),
+                    }
+                };
+                let (Some(first), Some(second)) = (standing(own_face)?, standing(other_face)?)
+                else {
+                    return Ok(None);
+                };
+                let ((Exact::Net(net), beside) | (beside, Exact::Net(net))) = (first, second)
+                else {
+                    return Ok(None);
+                };
+                let beside = match beside {
+                    Exact::Plane(t) => Implicit::Plane {
+                        origin: t.point,
+                        normal: t.raw,
+                    },
+                    Exact::Quadric(s) | Exact::Torus(s) => s,
+                    Exact::Net(_) => return Ok(None),
+                };
+                let at_edge = Vec3::new(p.x.v.mid(), p.y.v.mid(), p.z.v.mid());
+                if !net.crosses_at(&beside, at_edge, tangent_sine)? {
+                    return Ok(None);
+                }
+                let Some(circle) = n.meeting_circle(k, q, [p.x.v, p.y.v, p.z.v])? else {
+                    return Ok(None);
+                };
+                let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
+                    Ok(coaxial_net_piece(over.0, mid.0, dt, &circle))
+                };
+                let pair =
+                    EdgeQuantity::Meeting(own_face.min(other_face), own_face.max(other_face));
+                // a length to extend by ([`Slack::Part`]), not recorded
+                pieces_to(&piece, Slack::Part, bounds, pair, None).map(Some)
+            };
             let (reach, apart, crosses) = match (&own, &other) {
                 (&Exact::Plane(a), &Exact::Plane(c)) => {
                     match plane_pair(a, c, tangent_sine, tolerance) {
@@ -3460,8 +5485,15 @@ pub fn local_extension_reach_across(
                             }
                         }
                     }
+                    // a circle about a cone's axis beside a plane across it meets it as far
+                    // all round
+                    let closed = coaxial_circle(b, e, q)?
+                        .map(|circle| coaxial_plane_meeting(circle, plane, q))
+                        .filter(|bound| *bound != PieceBound::Unknown);
                     let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
-                        Ok(plane_quadric_piece(over, mid, dt, plane, q, tolerance))
+                        Ok(closed.unwrap_or_else(|| {
+                            plane_quadric_piece(over, mid, dt, plane, q, tolerance)
+                        }))
                     };
                     let pair =
                         EdgeQuantity::Meeting(own_face.min(other_face), own_face.max(other_face));
@@ -3476,9 +5508,9 @@ pub fn local_extension_reach_across(
                 }
                 (&Exact::Plane(plane), Exact::Torus(torus))
                 | (Exact::Torus(torus), &Exact::Plane(plane)) => {
-                    // the torus stays (a moved one is refused above, by its move): a moved
-                    // plane past the tube's top or bottom meets it nowhere, refused naming
-                    // how far it could move
+                    // a moved plane past the tube's top or bottom meets the torus nowhere,
+                    // refused naming how far it could move (measured on the torus as it is
+                    // given: a moved torus's tube where it now is)
                     let (plane_face, torus_face) = if matches!(own, Exact::Plane(_)) {
                         (own_face, other_face)
                     } else {
@@ -3503,16 +5535,139 @@ pub fn local_extension_reach_across(
                             }
                         }
                     }
-                    let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
-                        Ok(plane_torus_piece(over, mid, dt, plane, torus, tolerance))
+                    // a moved torus that touched the plane along the edge (its tube's top or
+                    // bottom circle on the plane, a round's rim): the new surfaces cross on
+                    // both sides of that circle or part, and which side the faces keep is
+                    // not proved here; refused, as every moved torus was
+                    if is_moved(torus_face) {
+                        let class = |f: FaceId| -> Result<Option<Exact>> {
+                            match crate::topology::face::p2::surface(b, f)? {
+                                Some(s) => exact_class(k, s, tolerance),
+                                None => Ok(None),
+                            }
+                        };
+                        let touched = match (plane_face, torus_face) {
+                            (Some(face), Some(side)) => match (class(face)?, class(side)?) {
+                                (Some(Exact::Plane(flat)), Some(Exact::Torus(ring))) => {
+                                    plane_touches_torus(flat, &ring, tangent_sine, tolerance)
+                                }
+                                _ => true,
+                            },
+                            _ => true,
+                        };
+                        if touched {
+                            return Err(uncertified());
+                        }
+                    }
+                    // where the trace's meeting is not predicted (a plane along the tube's
+                    // axis, an elbow's end face, runs across its meridians), the plane is
+                    // met as a quadric is, by the three-equation certificate; a piece with
+                    // a prediction is bounded as before, and halved where that fails
+                    let flat = Implicit::Plane {
+                        origin: plane.point,
+                        normal: plane.raw,
                     };
-                    // a torus's bound is not recorded: it carries no bits to key it on
+                    let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
+                        if plane_torus_root(mid, plane, torus).is_some() {
+                            Ok(plane_torus_piece(over, mid, dt, plane, torus, tolerance))
+                        } else {
+                            quadric_pair_piece(k, over, mid, dt, &flat, torus)
+                        }
+                    };
                     let pair =
                         EdgeQuantity::Meeting(own_face.min(other_face), own_face.max(other_face));
-                    pieces(&piece, bounds, pair, None)?
+                    // the plane's, then the torus's: the same from either face
+                    let surfaces = exact_bits(&Exact::Plane(plane))
+                        .zip(exact_bits(&Exact::Torus(*torus)))
+                        .map(|(mut a, c)| {
+                            a.extend(c);
+                            a
+                        });
+                    // a moved torus's meeting to within a part of the reach
+                    // ([`Slack::Part`]); a kept one's as before
+                    let slack = if is_moved(torus_face) {
+                        Slack::Part
+                    } else {
+                        Slack::Tolerance
+                    };
+                    pieces_to(&piece, slack, bounds, pair, surfaces.as_deref())?
                 }
-                (Exact::Torus(_), _) | (_, Exact::Torus(_)) | (Exact::Net(_), Exact::Net(_)) => {
-                    return Err(uncertified())
+                // a torus beside a quadric or another torus: their meeting in every normal
+                // section of a piece, proved by the three-equation certificate as for two
+                // quadrics ([`quadric::meet`] takes a torus's quartic as a quadric's
+                // equation), on the faces in id order: the same from either face. A tangent
+                // meeting is not proved there and stays refused
+                (Exact::Quadric(a) | Exact::Torus(a), Exact::Torus(c))
+                | (Exact::Torus(a), Exact::Quadric(c)) => {
+                    let (q, r) = if own_face <= other_face {
+                        (a, c)
+                    } else {
+                        (c, a)
+                    };
+                    // one torus in two faces (a ring's face split along its seams) is met
+                    // where it stands, as far as it is from the edge, as one quadric in two
+                    // faces is
+                    let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
+                        if q == r {
+                            Ok(quadric_distance_piece(over.0, mid.0, dt, q))
+                        } else {
+                            quadric_pair_piece(k, over, mid, dt, q, r)
+                        }
+                    };
+                    let pair =
+                        EdgeQuantity::Meeting(own_face.min(other_face), own_face.max(other_face));
+                    let (first, second) = if own_face <= other_face {
+                        (&own, &other)
+                    } else {
+                        (&other, &own)
+                    };
+                    let surfaces = exact_bits(first).zip(exact_bits(second)).map(|(mut a, c)| {
+                        a.extend(c);
+                        a
+                    });
+                    // to within a part of the reach ([`Slack::Part`])
+                    pieces_to(&piece, Slack::Part, bounds, pair, surfaces.as_deref())?
+                }
+                (Exact::Net(a), Exact::Net(c)) => {
+                    // two nets (the drafted walls of an extruded outline, each moved to its
+                    // own certified net): the meeting is bounded in the normal sections,
+                    // along the row they share where they are tangent, in the pair's id order
+                    let guess = std::cell::Cell::new(None);
+                    let rows = std::cell::Cell::new(None);
+                    let (first, second) = if own_face <= other_face {
+                        (a, c)
+                    } else {
+                        (c, a)
+                    };
+                    let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
+                        let found = net_pair_piece(over, mid, dt, first, second, &guess)?;
+                        // offset nets share no stored row (a helical wall in half-turn
+                        // pieces, every piece moved): the row they are proved to join along
+                        if !(matches!(found, PieceBound::Unknown)
+                            && (first.is_offset() || second.is_offset()))
+                        {
+                            return Ok(found);
+                        }
+                        let nets = (&**first, &**second);
+                        let joined = joined_nets_piece(k, over, mid, dt, nets, &rows, tolerance)?;
+                        Ok(joined.unwrap_or(found))
+                    };
+                    let pair =
+                        EdgeQuantity::Meeting(own_face.min(other_face), own_face.max(other_face));
+                    let mut surfaces = first.bits();
+                    surfaces.extend(second.bits());
+                    let slack = if net_moved {
+                        Slack::Attained
+                    } else {
+                        Slack::Tolerance
+                    };
+                    pieces_to(&piece, slack, bounds, pair, Some(surfaces.as_slice()))?
+                }
+                (Exact::Torus(q), Exact::Net(n)) | (Exact::Net(n), Exact::Torus(q)) => {
+                    match coaxial(q, n, bounds)? {
+                        Some(found) => found,
+                        None => return Err(uncertified()),
+                    }
                 }
                 (&Exact::Plane(plane), Exact::Net(n)) | (Exact::Net(n), &Exact::Plane(plane)) => {
                     let guess = std::cell::Cell::new(None);
@@ -3527,7 +5682,25 @@ pub fn local_extension_reach_across(
                         b.extend(n.bits());
                         b
                     });
-                    pieces(&piece, bounds, pair, surfaces.as_deref())?
+                    // a moved net's reach to within the move ([`Slack::Attained`])
+                    let slack = if net_moved {
+                        Slack::Attained
+                    } else {
+                        Slack::Tolerance
+                    };
+                    match pieces_to(&piece, slack, bounds, pair, surfaces.as_deref()) {
+                        Err(err) if reach_uncertified(&err) => {
+                            let flat = Implicit::Plane {
+                                origin: plane.point,
+                                normal: plane.raw,
+                            };
+                            match coaxial(&flat, n, bounds)? {
+                                Some(found) => found,
+                                None => return Err(err),
+                            }
+                        }
+                        found => found?,
+                    }
                 }
                 (Exact::Quadric(q), Exact::Net(n)) | (Exact::Net(n), Exact::Quadric(q)) => {
                     let guess = std::cell::Cell::new(None);
@@ -3543,13 +5716,21 @@ pub fn local_extension_reach_across(
                         b.extend(n.bits());
                         b
                     });
-                    // a moved net's reach to within the move ([`Slack::Attained`])
+                    // a moved net's reach to within the move ([`Slack::Attained`]); a kept
+                    // one's, beside a moved quadric (a spring's flank beside its wall, their
+                    // edge a helix), to within a part of the reach ([`Slack::Part`])
                     let slack = if net_moved {
                         Slack::Attained
                     } else {
-                        Slack::Tolerance
+                        Slack::Part
                     };
-                    pieces_to(&piece, slack, bounds, pair, surfaces.as_deref())?
+                    match pieces_to(&piece, slack, bounds, pair, surfaces.as_deref()) {
+                        Err(err) if reach_uncertified(&err) => match coaxial(q, n, bounds)? {
+                            Some(found) => found,
+                            None => return Err(err),
+                        },
+                        found => found?,
+                    }
                 }
                 (Exact::Quadric(a), Exact::Quadric(c)) => {
                     let pair =
@@ -3594,12 +5775,33 @@ pub fn local_extension_reach_across(
                         // their two planes' meetings with the cylinder (one moves: a moved
                         // one tangent to a kept one is not decided there)
                         _ => {
+                            // (solidcraft#18252) a moved quadric that passes the kept one
+                            // beside it near an end of their edge: said so
+                            let misses = |err: SolidError| -> Result<SolidError> {
+                                let (start, end) = edge::start_end_vertices(b, e)?;
+                                let sides = [(own_face, a), (other_face, c)];
+                                let named = side_misses_face(b, sides, &[start, end], &is_moved)?;
+                                Ok(named.unwrap_or(err))
+                            };
                             if let Some(planes) = quadric::Radical::planes(q, r, false) {
-                                let piece = |over, mid, dt| {
-                                    Ok(radical_piece(over, mid, dt, &planes, tolerance))
+                                // a skewed plane's piece it does not decide goes to the
+                                // certificate, as the pair would without the plane
+                                let skewed = planes.iter().any(quadric::Radical::is_skewed);
+                                let piece = |over, mid, dt| match radical_piece(
+                                    over, mid, dt, &planes, tolerance,
+                                ) {
+                                    PieceBound::Unknown if skewed => {
+                                        quadric_pair_piece(k, over, mid, dt, a, c)
+                                    }
+                                    found => Ok(found),
                                 };
                                 let (reach, apart, crosses) =
-                                    pieces(&piece, bounds, pair, surfaces.as_deref())?;
+                                    match pieces(&piece, bounds, pair, surfaces.as_deref()) {
+                                        Err(err) if skewed && reach_uncertified(&err) => {
+                                            return Err(misses(err)?);
+                                        }
+                                        found => found?,
+                                    };
                                 // a sphere and a cylinder: crossing at an angle where they
                                 // were tangent along their axis circle exactly (the old edge
                                 // on it, the new circles one on each side) and are met in
@@ -3617,14 +5819,8 @@ pub fn local_extension_reach_across(
                                 let piece =
                                     |over, mid, dt| quadric_pair_piece(k, over, mid, dt, a, c);
                                 match pieces(&piece, bounds, pair, surfaces.as_deref()) {
-                                    // (solidcraft#18252) a moved quadric that passes the
-                                    // kept one beside it near an end of their edge: said so
                                     Err(err) if reach_uncertified(&err) => {
-                                        let (start, end) = edge::start_end_vertices(b, e)?;
-                                        let sides = [(own_face, a), (other_face, c)];
-                                        let named =
-                                            side_misses_face(b, sides, &[start, end], &is_moved)?;
-                                        return Err(named.unwrap_or(err));
+                                        return Err(misses(err)?);
                                     }
                                     found => found?,
                                 }
@@ -3649,7 +5845,7 @@ pub fn local_extension_reach_across(
     if !horizons.is_empty() {
         let face = own_face.ok_or_else(uncertified)?;
         let given: Vec<(FaceId, &Surface)> = moved.iter().chain(kept).copied().collect();
-        let within = extension_within(k, b, face, &given, &found, tolerance)?;
+        let within = extension_within(k, b, face, &given, &found, tolerance, round)?;
         // a decision taken where the extension could leave its ball has no bound here
         if !horizons
             .iter()
@@ -3701,6 +5897,7 @@ fn extension_within(
     given: &[(FaceId, &Surface)],
     found: &LocalReach,
     tolerance: f64,
+    round: bool,
 ) -> Result<Option<impl Fn(Vec3) -> f64>> {
     let Some(surface) = crate::topology::face::p2::surface(b, face)? else {
         return Ok(None);
@@ -3711,7 +5908,8 @@ fn extension_within(
         .find(|(f, _)| *f == face)
         .map_or(surface, |(_, s)| *s);
     // the executive's margin for the face (`record_extension_reach`) and its extension
-    let extension = extended_by_margin(k, new, (found.reach + found.shift).max(tolerance))?;
+    let extension =
+        carried_on_by_margin(k, new, (found.reach + found.shift).max(tolerance), round)?;
     let extended_domain = extension.natural_uv_domain_with_nurb(k)?;
     let net_box = |s: &Surface, d: &Extent2d| -> Result<Option<[f64; 6]>> {
         Ok(s.calculate_bounding_box(k, d, [true, false, false], false)?
@@ -3796,7 +5994,7 @@ fn form_gap_from(k: &Kernel, surface: &Surface, class: &Surface) -> Result<Optio
     let Some(support) = AnalyticSupport::of(class) else {
         return Ok(Some(0.0));
     };
-    let Some(form) = crate::blend::fillet_section::station::as_b_spline(k, surface)? else {
+    let Some(form) = as_b_spline(k, surface)? else {
         return Ok(None);
     };
     let equation = support.implicit();
@@ -3845,7 +6043,7 @@ fn two_parallel(quadrics: &[Implicit], tolerance: f64, p: Vec3) -> Option<Vec<Ho
 
 /// Whether `e` is the reach's refusal without a reason of its own
 /// ([`OffsetFailure::ReachUncertified`]).
-fn reach_uncertified(e: &SolidError) -> bool {
+pub fn reach_uncertified(e: &SolidError) -> bool {
     matches!(
         e.offset_failure(),
         Some(OffsetFailure::ReachUncertified { .. })
@@ -3922,6 +6120,137 @@ fn corner_refusal(
         return Ok(None);
     };
     side_misses_face(b, [first, second], &[Some(vertex)], is_moved)
+}
+
+/// (not in the fork, solidcraft#29693) How far the plane `old` of a moved face could move towards
+/// its new plane `new` before the two kept cones `a` and `c` (a cylinder is one with
+/// `tan_angle = 0`), which cross in `old`, no longer meet in it, where `new` is at or past
+/// that: a notch in a cone's top rim ends in the cone's side at some height, and a top raised
+/// past it has no corner there.
+///
+/// With both axes square to the plane, each is a circle in it, about a fixed centre, whose
+/// radius changes linearly with the plane's height `s`: `r + m s`. The circles cross while
+/// `|r_a - r_c| < d < r_a + r_c`, `d` the distance between the axes, so they part at the
+/// nearest root of `r_a + r_c = d` or `r_a - r_c = ±d` on the side the plane moves to.
+/// Neither radius reaches zero before it, as circles one of which is a point do not cross.
+/// `None` for other surfaces, a plane that turns, an axis tilted by more than what moves a
+/// point by `tolerance` over the sizes in play, circles that do not cross in `old`, or a
+/// plane that stops short of where they part by more than `tolerance`.
+fn sections_part(
+    old: Tangent,
+    new: Tangent,
+    a: &Implicit,
+    c: &Implicit,
+    tolerance: f64,
+) -> Option<f64> {
+    let n = new.normal;
+    if old.normal.cross(n).length() > EFF_ZERO {
+        return None;
+    }
+    // the circle in the old plane: its centre, its radius, the radius's change per unit of height
+    let section = |q: &Implicit| match *q {
+        Implicit::Cone {
+            origin,
+            axis,
+            radius,
+            tan_angle,
+        } => {
+            let along = (old.point - origin).dot(n) / axis.dot(n);
+            let centre = origin + axis * along;
+            let scale = [origin, centre, old.point]
+                .iter()
+                .flat_map(|v| [v.x.abs(), v.y.abs(), v.z.abs()])
+                .fold(radius.abs(), f64::max);
+            let square = n.cross(axis).length() * scale <= tolerance;
+            let slope = tan_angle / axis.dot(n);
+            square.then_some((centre, radius + tan_angle * along, slope))
+        }
+        _ => None,
+    };
+    let (centre_a, ra, ma) = section(a)?;
+    let (centre_c, rc, mc) = section(c)?;
+    let between = centre_c - centre_a;
+    let d = (between - n * between.dot(n)).length();
+    let crossing = (ra - rc).abs() < d && d < ra + rc;
+    if !crossing {
+        return None;
+    }
+    let moved = n.dot(new.point) - n.dot(old.point);
+    let largest = [
+        (d - ra - rc) / (ma + mc),
+        (d - ra + rc) / (ma - mc),
+        (-d - ra + rc) / (ma - mc),
+    ]
+    .into_iter()
+    .filter(|s| s.is_finite() && s * moved > 0.0)
+    .map(f64::abs)
+    .min_by(f64::total_cmp)?;
+    // within the tolerance of where they part they touch: no corner to resolve there either
+    (moved.abs() >= largest - tolerance).then_some(largest)
+}
+
+/// (not in the fork, solidcraft#29693) The reason a corner of a plane and two quadrics, the
+/// `three` surfaces of `faces`, has no proved meeting, where the plane's face moves and the
+/// quadrics' stay, and the two no longer meet in the moved plane ([`sections_part`]):
+/// [`OffsetFailure::PastSide`], naming the quadric of the smaller section (the notch) and how
+/// far the plane could move. `None` otherwise.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id; those of the old plane's exact class.
+fn corner_sections_part(
+    k: &Kernel,
+    b: &Brep,
+    faces: [Option<FaceId>; 3],
+    three: [&Exact; 3],
+    is_moved: &dyn Fn(Option<FaceId>) -> bool,
+    tolerance: f64,
+) -> Result<Option<SolidError>> {
+    let mut plane = None;
+    let mut walls = Vec::new();
+    for (&f, c) in faces.iter().zip(three) {
+        let Some(f) = f else {
+            return Ok(None);
+        };
+        match c {
+            Exact::Plane(t) if is_moved(Some(f)) => plane = Some((f, *t)),
+            Exact::Quadric(q) if !is_moved(Some(f)) => walls.push((f, q)),
+            _ => return Ok(None),
+        }
+    }
+    let (Some((face, new)), &[(first, a), (second, c)]) = (plane, walls.as_slice()) else {
+        return Ok(None);
+    };
+    let old = match crate::topology::face::p2::surface(b, face)? {
+        Some(s) => exact_class(k, s, tolerance)?,
+        None => None,
+    };
+    let Some(Exact::Plane(old)) = old else {
+        return Ok(None);
+    };
+    let Some(largest) = sections_part(old, new, a, c, tolerance) else {
+        return Ok(None);
+    };
+    let radius = |q: &Implicit| match *q {
+        Implicit::Cone {
+            origin,
+            axis,
+            radius,
+            tan_angle,
+        } => radius + tan_angle * (old.point - origin).dot(axis),
+        _ => f64::INFINITY,
+    };
+    let side = if radius(a) <= radius(c) {
+        first
+    } else {
+        second
+    };
+    let why = OffsetFailure::PastSide {
+        face,
+        side,
+        largest,
+    };
+    Ok(Some(Failure::new(LOCAL_OP, why).into_error()))
 }
 
 /// (not in the fork, solidcraft#18252) The reason a corner of two planes and a cone or
@@ -4022,18 +6351,22 @@ struct Corner {
 /// The reach and the move at a vertex of the face ([`local_extension_reach`]): where a face
 /// there moves, every face there must be of a class (`class_of`), and the meetings of the
 /// face's surface with every two others (three planes; two planes and a quadric or a net; a
-/// plane, a quadric and a net; a plane and two nets; two quadrics and a net, nowhere for
+/// plane, a quadric and a net; a plane and two nets; a quadric and two nets that share a
+/// boundary row; two quadrics and a net, nowhere for
 /// one or parallel quadrics; a plane and two quadrics, on a kept
 /// straight edge where present and its third's new surface a plane, nowhere for parallel
 /// quadrics, on the radical plane of two
 /// cylinders on one axis direction or of a cone and a cylinder on one axis line, or the farther
 /// of the two of a sphere and a cylinder whose axis holds its centre
 /// ([`quadric::Radical::planes`]), otherwise by [`quadric::meet`];
-/// three quadrics nowhere where two are parallel;
+/// three quadrics nowhere where two are parallel; a torus with a plane and a quadric, with
+/// two planes (nowhere for parallel planes), with a plane and another torus or with two more
+/// curved surfaces (nowhere for two parallel quadrics), and three quadrics no two of which
+/// are parallel, by [`quadric::meet`], one torus in two faces and a third nowhere;
 /// anything else, or a meeting with a net not proved, is `refuse`d), and each moved
 /// surface's distance from the vertex (a moved net's: the farthest meeting found on it
-/// there), are taken into `found`; the balls near-parallel quadrics' decisions hold in into
-/// `horizons`.
+/// there), are taken into `found`. Decisions about near-parallel pairs record their
+/// balls of validity in `horizons`.
 #[allow(clippy::too_many_arguments)] // the corner's context and its two outputs
 fn corner(
     k: &Kernel,
@@ -4063,16 +6396,12 @@ fn corner(
         if is_moved(Some(f)) {
             match point_distance(p, &c) {
                 Some(shift) => found.shift = found.shift.max(shift),
+                // a moved torus whose distance from the vertex is not known has no bound
+                None if matches!(c, Exact::Torus(_)) => return Err(refuse()),
                 None => moved_nets.push(Some(f)),
             }
         }
         others.push((f, c));
-    }
-    // a torus is bounded only kept and beside one plane at an edge: moved, or one of three
-    // surfaces at a corner, it has no bound here
-    let torus_moved = |f: Option<FaceId>, c: &Exact| matches!(c, Exact::Torus(_)) && is_moved(f);
-    if torus_moved(at.own, &a) || others.iter().any(|(f, c)| torus_moved(Some(*f), c)) {
-        return Err(refuse());
     }
     // one face besides the own one (a seam's end, the own face on both sides of the seam):
     // no three surfaces meet here, only the two along the edges through the vertex, whose
@@ -4086,9 +6415,6 @@ fn corner(
     for (i, (fc, c)) in others.iter().enumerate() {
         for (fd, d) in others.iter().skip(i + 1) {
             let three = [&a, c, d];
-            if three.iter().any(|x| matches!(x, Exact::Torus(_))) {
-                return Err(refuse());
-            }
             let planes: Vec<Tangent> = three
                 .iter()
                 .filter_map(|x| match x {
@@ -4110,9 +6436,114 @@ fn corner(
                     _ => None,
                 })
                 .collect();
+            // a torus is bounded at a corner with a plane and a quadric, with two planes, with
+            // a plane and another torus, or with two more curved surfaces, below
+            let tori: Vec<Implicit> = three
+                .iter()
+                .filter_map(|x| match x {
+                    Exact::Torus(t) => Some(*t),
+                    _ => None,
+                })
+                .collect();
+            // one torus in two faces (a ring's face split along its seams) and a plane or a
+            // quadric meet in no one point: the edges' meetings stand, as for one quadric in
+            // two faces below
+            let one_torus = tori
+                .iter()
+                .enumerate()
+                .any(|(i, t)| tori.iter().skip(i + 1).any(|u| u == t));
+            if one_torus && nets.is_empty() {
+                continue;
+            }
+            let torus_corner = matches!(
+                (planes.len(), quadrics.len(), nets.len(), tori.len()),
+                (1, 1, 0, 1)
+                    | (2, 0, 0, 1)
+                    | (1, 0, 0, 2)
+                    | (0, 2, 0, 1)
+                    | (0, 1, 0, 2)
+                    | (0, 0, 0, 3)
+            );
+            if !tori.is_empty() && !torus_corner {
+                return Err(refuse());
+            }
+            // three surfaces that all stay meet at the vertex as it stands: they add nothing,
+            // as a corner of faces that all stay (#29698: a square pad's two kept sides, whose
+            // edge runs within tolerance of a kept cylinder and parallel to its axis, meet the
+            // cylinder along the whole edge, and their line with it has no certified plan)
+            if !(is_moved(at.own) || is_moved(Some(*fc)) || is_moved(Some(*fd))) {
+                continue;
+            }
             let reach = match (planes.as_slice(), quadrics.as_slice(), nets.as_slice()) {
                 (&[x, y, z], [], []) => corner_of(x, y, z, at.tangent_sine)
                     .map(|meeting| corner_distance(p, meeting, [x, y, z])),
+                // a plane, a torus and a quadric (solidcraft#29694: a notch across the rim
+                // of a half torus's flat face): where the torus and the quadric meet in the
+                // plane, proved by Krawczyk's operator as for two quadrics
+                (&[plane], [q], []) => {
+                    let [t] = tori.as_slice() else {
+                        return Err(refuse());
+                    };
+                    let section = quadric::Section::corner(p, plane.point, plane.raw);
+                    match quadric::meet(k, t, q, section, section, Ivl::from(0.0))? {
+                        Some(meeting) => Some(meeting.distance.hi),
+                        None => return Err(refuse()),
+                    }
+                }
+                // two planes and a torus (a ring through a block's edge): where the torus
+                // meets the planes' line, proved the same way with the first plane in the
+                // quadric's place; planes that meet in no line near the vertex meet the
+                // torus in no one point, as they do a quadric ([`corner_with_quadric`])
+                (&[x, y], [], []) => {
+                    let [t] = tori.as_slice() else {
+                        return Err(refuse());
+                    };
+                    if planes_line(p, x, y, at.tangent_sine).is_none() {
+                        None
+                    } else {
+                        let flat = Implicit::Plane {
+                            origin: x.point,
+                            normal: x.raw,
+                        };
+                        let section = quadric::Section::corner(p, y.point, y.raw);
+                        match quadric::meet(k, t, &flat, section, section, Ivl::from(0.0))? {
+                            Some(meeting) => Some(meeting.distance.hi),
+                            None => return Err(refuse()),
+                        }
+                    }
+                }
+                // a plane and two tori (two rings crossing in a flat face): where the tori
+                // meet in the plane, proved the same way
+                (&[plane], [], []) => {
+                    let [t, u] = tori.as_slice() else {
+                        return Err(refuse());
+                    };
+                    let section = quadric::Section::corner(p, plane.point, plane.raw);
+                    match quadric::meet(k, t, u, section, section, Ivl::from(0.0))? {
+                        Some(meeting) => Some(meeting.distance.hi),
+                        None => return Err(refuse()),
+                    }
+                }
+                // three curved surfaces, a torus among them (a ring where two bosses cross):
+                // where all three meet, proved the same way with the third's equation in the
+                // plane's place; two parallel quadrics meet the torus in no one point, and
+                // the edges' meetings stand
+                (&[], _, []) if !tori.is_empty() => {
+                    let curved: Vec<Implicit> = quadrics.iter().chain(&tori).copied().collect();
+                    let [a, c, e] = curved.as_slice() else {
+                        return Err(refuse());
+                    };
+                    if let Some(near) = two_parallel(&quadrics, at.tolerance, p) {
+                        horizons.extend(near);
+                        None
+                    } else {
+                        let section = quadric::Section::surfaces(p, *e);
+                        match quadric::meet(k, a, c, section, section, Ivl::from(0.0))? {
+                            Some(meeting) => Some(meeting.distance.hi),
+                            None => return Err(refuse()),
+                        }
+                    }
+                }
                 (&[x, y], [q], []) => {
                     let meeting = corner_with_quadric(p, x, y, q, at.tangent_sine, at.tolerance);
                     match meeting {
@@ -4145,18 +6576,59 @@ fn corner(
                     }
                 }
                 (&[x, y], [], [n]) => {
-                    match corner_with_net(p, x, y, n, at.tangent_sine, at.tolerance)? {
+                    let hit = corner_with_net(p, x, y, n, at.tangent_sine, at.tolerance, horizons)?;
+                    match hit {
                         CornerMeeting::Within(reach) => Some(reach),
                         CornerMeeting::Nowhere => None,
                         CornerMeeting::Uncertified => return Err(refuse()),
                     }
                 }
                 (&[x], [q], [n]) => {
-                    let meeting = net::plane_quadric_and_net_meet(n, q, x.point, x.raw, p)?;
-                    Some(meeting.ok_or_else(refuse)?)
+                    let mut quadric = None;
+                    let mut net = None;
+                    for (face, surface) in [at.own, Some(*fc), Some(*fd)].into_iter().zip(three) {
+                        match surface {
+                            Exact::Quadric(_) if !is_moved(face) => quadric = face,
+                            Exact::Net(_) if !is_moved(face) => net = face,
+                            _ => {}
+                        }
+                    }
+                    // Opposite signs on the shared trim identify a corner on the kept edge.
+                    let rail = match (quadric, net, others.len()) {
+                        (Some(qf), Some(nf), 2) => {
+                            kept_rail_corner(k, b, at, p, (qf, nf, n), x, q)?
+                        }
+                        _ => None,
+                    };
+                    Some(match rail {
+                        Some(reach) => reach,
+                        None => net::plane_quadric_and_net_meet(n, q, x.point, x.raw, p)?
+                            .ok_or_else(refuse)?,
+                    })
                 }
                 (&[x], [], [m, n]) => {
                     let meeting = net::plane_and_nets_meet(m, n, x.point, x.raw, p)?;
+                    // two nets tangent along the row they share: the row crosses the plane
+                    // at the corner
+                    let meeting = if let Some(reach) = meeting {
+                        Some(reach)
+                    } else {
+                        let mut nearest: Option<f64> = None;
+                        for side in m.shared_rows(n, at.tolerance) {
+                            if let Some(reach) = m.row_meets(side, x.point, x.raw, p)? {
+                                nearest = Some(nearest.map_or(reach, |d| d.min(reach)));
+                            }
+                        }
+                        nearest
+                    };
+                    Some(meeting.ok_or_else(refuse)?)
+                }
+                // a quadric and two nets that run on into each other (solidcraft#11377: a
+                // spring's helical walls, stored in half-turn pieces, at the seam between two
+                // of them): where the row the nets share crosses the quadric; nets that share
+                // no row at the vertex stay refused
+                (&[], [q], [m, n]) => {
+                    let meeting = net::quadric_and_joined_nets_meet(m, n, q, p, at.tolerance)?;
                     Some(meeting.ok_or_else(refuse)?)
                 }
                 // two quadrics and a net: where the net crosses the quadrics' meeting; one
@@ -4167,9 +6639,12 @@ fn corner(
                 // the vertex beside the net bound it over their whole length, ends included
                 // (a moved net's shift is the reach of an edge beside it)
                 (&[], [a, c], [n]) => {
-                    if quadric_pair(a, c, at.tolerance).is_some()
-                        && quadric_pair(c, a, at.tolerance).is_some()
-                    {
+                    // (#30105) parallel as the edges and the corners of quadrics take it: a
+                    // piece's axis a few roundings off its neighbour's (the root of a thread on
+                    // a tilted rod, or of an M16 thread along Z) is one surface within the ball
+                    // its decision holds in
+                    if let Some(near) = two_parallel(&[*a, *c], at.tolerance, p) {
+                        horizons.extend(near);
                         for (on, which) in on_nets.iter_mut().zip(&moved_nets) {
                             if which.is_none_or(|w| w == *fc || w == *fd) {
                                 *on = Some(on.unwrap_or(0.0));
@@ -4211,12 +6686,20 @@ fn corner(
                             // The edges' meetings stand, as for a net beside one quadric in
                             // pieces
                             (&[], [_, _, _], None) => {
-                                match two_parallel(&quadrics, at.tolerance, p) {
-                                    Some(near) => {
-                                        horizons.extend(near);
-                                        None
-                                    }
-                                    None => return Err(refuse()),
+                                if let Some(near) = two_parallel(&quadrics, at.tolerance, p) {
+                                    horizons.extend(near);
+                                    None
+                                } else {
+                                    // no two parallel: where the three meet, proved by the
+                                    // certificate with the third's equation in the plane's
+                                    // place ([`quadric::Section::surfaces`])
+                                    let [a, c, e] = quadrics.as_slice() else {
+                                        return Err(refuse());
+                                    };
+                                    let section = quadric::Section::surfaces(p, *e);
+                                    let meeting =
+                                        quadric::meet(k, a, c, section, section, Ivl::from(0.0))?;
+                                    Some(meeting.ok_or_else(refuse)?.distance.hi)
                                 }
                             }
                             (&[plane], [a, c], _) => {
@@ -4226,13 +6709,17 @@ fn corner(
                                     .iter()
                                     .zip(three)
                                     .all(|(&f, x)| !matches!(x, Exact::Quadric(_)) || !is_moved(f));
-                                if let Some(planes) = quadric::Radical::planes(a, c, kept) {
-                                    // two cylinders on one axis direction, or a cone and a
-                                    // cylinder on one axis line: where the plane's line with
-                                    // their radical plane meets the (first) cylinder; a sphere
-                                    // and a cylinder whose axis holds its centre: the farther
-                                    // of their two planes' meetings
-                                    let meeting = planes
+                                // two cylinders on one axis direction, or a cone and a
+                                // cylinder on one axis line: where the plane's line with
+                                // their radical plane meets the (first) cylinder; a sphere
+                                // and a cylinder whose axis holds its centre: the farther
+                                // of their two planes' meetings
+                                let planes = quadric::Radical::planes(a, c, kept);
+                                let skewed = planes.as_ref().is_some_and(|planes| {
+                                    planes.iter().any(quadric::Radical::is_skewed)
+                                });
+                                let decided = planes.as_ref().map(|planes| {
+                                    planes
                                         .iter()
                                         .map(|radical| {
                                             let on = radical.quadric();
@@ -4244,25 +6731,65 @@ fn corner(
                                                 at.tolerance,
                                             )
                                         })
-                                        .fold(CornerMeeting::Nowhere, CornerMeeting::either);
-                                    match meeting {
-                                        CornerMeeting::Within(reach) => Some(reach),
-                                        CornerMeeting::Nowhere => None,
-                                        CornerMeeting::Uncertified => return Err(refuse()),
-                                    }
+                                        .fold(CornerMeeting::Nowhere, CornerMeeting::either)
+                                });
+                                if let Some(CornerMeeting::Within(reach)) = decided {
+                                    Some(reach)
+                                } else if decided == Some(CornerMeeting::Nowhere) {
+                                    None
+                                } else if decided.is_some() && !skewed {
+                                    return Err(refuse());
                                 } else {
+                                    // no plane, or a skewed plane's meeting not decided: the
+                                    // certificate, as the pair would go without the plane
                                     let section =
                                         quadric::Section::corner(p, plane.point, plane.raw);
                                     let meeting =
                                         quadric::meet(k, a, c, section, section, Ivl::from(0.0))?;
                                     // (solidcraft#18252) none: the corner's own reason,
                                     // where one is proved
-                                    let Some(meeting) = meeting else {
+                                    if let Some(meeting) = meeting {
+                                        Some(meeting.distance.hi)
+                                    } else {
                                         let named =
                                             corner_refusal(b, at.vertex, faces, three, is_moved)?;
-                                        return Err(named.unwrap_or_else(refuse));
-                                    };
-                                    Some(meeting.distance.hi)
+                                        // (solidcraft#29693) or the moved plane past where
+                                        // the two kept walls cross
+                                        let named = match named {
+                                            Some(named) => Some(named),
+                                            None => corner_sections_part(
+                                                k,
+                                                b,
+                                                faces,
+                                                three,
+                                                is_moved,
+                                                at.tolerance,
+                                            )?,
+                                        };
+                                        if let Some(named) = named {
+                                            return Err(named);
+                                        }
+                                        // (solidcraft#29697) or nowhere within a ball, as
+                                        // nowhere on a plane that is not skewed
+                                        let near = planes
+                                            .iter()
+                                            .flatten()
+                                            .map(|radical| {
+                                                let on = radical.quadric();
+                                                corner_missed_near(
+                                                    p,
+                                                    plane,
+                                                    radical,
+                                                    on,
+                                                    at.tolerance,
+                                                )
+                                            })
+                                            .collect::<Option<Vec<_>>>()
+                                            .filter(|near| !near.is_empty())
+                                            .ok_or_else(refuse)?;
+                                        horizons.extend(near);
+                                        None
+                                    }
                                 }
                             }
                             _ => return Err(refuse()),
@@ -4290,14 +6817,14 @@ fn corner(
 }
 
 /// Where the planes `a` and `b` and the net `n` meet at a corner, from the vertex `p`: within
-/// a certified distance of it, nowhere near (the planes parallel), or not proved
+/// a certified distance of it, nowhere near, or not proved
 /// ([`CornerMeeting`]). Where a boundary row of the net lies on one of the planes and passes
-/// the vertex (each within the B-rep's `tolerance`, [`net::Net::rows_through`]), that row is
-/// where the plane and the net
-/// meet, to that tolerance (as two planes within it are one, [`PlanePair::One`]), and the
-/// corner is where it crosses the other plane ([`net::Net::row_meets`]): the
-/// planes' line may run along the net there (a plane tangent to the net along the row,
-/// which the net's extension past the row continues). Else the planes' line meets the net
+/// the vertex (each within the B-rep's `tolerance`, [`net::Net::rows_through`]), that row
+/// is where the plane and the net meet to that tolerance. The corner is where the row
+/// crosses the other plane ([`net::Net::row_meets`]); the planes' line itself may run
+/// along the net. There is no crossing if the planes are separated over the entire row,
+/// including its continuation ([`planes_apart_near`]); a finite separation ball must also
+/// cover the extended face. Without such a row, intersect the planes' line with the net
 /// ([`net::line_meets`]).
 ///
 /// # Errors
@@ -4310,6 +6837,7 @@ fn corner_with_net(
     n: &net::Net,
     tangent_sine: f64,
     tolerance: f64,
+    horizons: &mut Vec<Horizon>,
 ) -> Result<CornerMeeting> {
     let mut through = n
         .rows_through(a, tolerance, p)?
@@ -4322,6 +6850,15 @@ fn corner_with_net(
             .map(|side| (side, a)),
     );
     if let Some(&(side, other)) = through.first() {
+        if let Some(ball) = planes_apart_near(a, b, tolerance) {
+            if ball.radius.is_infinite() {
+                return Ok(CornerMeeting::Nowhere);
+            }
+            if n.closed_row_within(side, ball)? {
+                horizons.push(ball);
+                return Ok(CornerMeeting::Nowhere);
+            }
+        }
         return Ok(match n.row_meets(side, other.point, other.raw, p)? {
             Some(reach) if reach.is_finite() => CornerMeeting::Within(reach),
             _ => CornerMeeting::Uncertified,

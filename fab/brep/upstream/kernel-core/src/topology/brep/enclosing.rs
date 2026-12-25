@@ -81,8 +81,13 @@ fn put_enclosing_shells_first_with_bbox(
                 Err(_) => {}
             }
         }
-        // stable: equal boxes keep the data's order
-        candidates.sort_by(|a, c| c.0.partial_cmp(&a.0).unwrap_or(core::cmp::Ordering::Equal));
+        // stable: equal boxes keep the data's order; NaN volumes sort last
+        candidates.sort_by(|a, c| match (a.0.is_nan(), c.0.is_nan()) {
+            (true, false) => core::cmp::Ordering::Greater,
+            (false, true) => core::cmp::Ordering::Less,
+            (true, true) => core::cmp::Ordering::Equal,
+            (false, false) => c.0.total_cmp(&a.0),
+        });
         for &(_, candidate) in &candidates {
             let mut encloses = true;
             for &s in &shells {

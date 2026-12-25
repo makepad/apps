@@ -1,17 +1,17 @@
 Solidsync-Patch: 0030 ball-regular-wall-plane
 Crate: upstream/blend
 What: `ball_is_regular` judges a constant ball on a closed edge between a plane and its extruded wall by the wall's least inward radius from patch 0026.
-Refreshed-At: 643b185a3f785f4c4a860adfb9b38850d3d722bc
+Refreshed-At: 0db854caa3cfd1ff76abb815bbcfdec08e13965e
 Why: The scan and its dip pass solve 148 ball sections to answer what the profile's curvature settles (performance).
 Guard: makepad-csg-brep-model/lib::ellipse_and_circle_extrude_top_bevel_fast_and_watertight; makepad-csg-brep-model/lib::ellipse_near_curvature_limit_builds_compact_and_overflow_refuses_instantly
 Upstreamable: yes: the exact answer for this pair; every other pair is scanned as before
-Files: src/blend/fillet_executive/session/ball_regular.rs base=c544e30ebbdfd8327e5e527822418341ed2efaa3e8db0f7b3b068da4f0a1f5f0 result=d30adffca3a344cfe1c4aa3e593b5d2850bc59528dbaced8b3296dcc47c6e977
+Files: src/blend/fillet_executive/session/ball_regular.rs base=5751a1d99b47d87f3a22422d666fdd9e02a94a3bf6b88496bbee3916dff9afed result=82fe0a5527ad21b8df288e4f69fafb271d23cd69894f73c6c7466cf91d5a4c17
 ---
 diff --git a/src/blend/fillet_executive/session/ball_regular.rs b/src/blend/fillet_executive/session/ball_regular.rs
-index cc7eb96..2eb406c 100644
+index dac0d75..bb99969 100644
 --- a/src/blend/fillet_executive/session/ball_regular.rs
 +++ b/src/blend/fillet_executive/session/ball_regular.rs
-@@ -1028,6 +1028,9 @@ pub fn ball_is_regular(
+@@ -2131,6 +2131,9 @@ pub fn ball_is_regular(
      target: &mut Brep,
      solver: &mut SolverObject,
  ) -> Result<BallStation> {
@@ -21,7 +21,7 @@ index cc7eb96..2eb406c 100644
      let first = ball_is_regular_scan(k, target, solver)?;
      let (rolls, on_edge) = rolls_a_ball(solver);
      if !rolls
-@@ -1043,6 +1046,75 @@ pub fn ball_is_regular(
+@@ -2146,6 +2149,75 @@ pub fn ball_is_regular(
      dip_pass(k, target, solver, first)
  }
  

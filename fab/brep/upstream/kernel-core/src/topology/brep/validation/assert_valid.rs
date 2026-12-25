@@ -52,6 +52,7 @@ mod edge;
 mod face;
 mod loops;
 mod seams;
+pub(crate) use face::assert_test_face34;
 mod shell;
 mod tangent_sections;
 mod vertex;
@@ -63,6 +64,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
     object_info, validate_pointers_excluding, validate_pointers_traced, Object, PointerCheck,
+    UV_TRIM_SPACE,
 };
 use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::assert_array::{
@@ -499,7 +501,7 @@ pub fn check_brep_local(
         }
     }
     let mut reports = AssertArray::new();
-    let index = base::Index::new(b);
+    let index = base::Index::for_local(b, &face_list, &edge_list, &vertex_list);
     let mut cx = Cx {
         rep: Rep {
             array: Some(&mut reports),
@@ -510,6 +512,8 @@ pub fn check_brep_local(
         given: &BTreeSet::new(),
         index,
         edge_sets: edge::EdgeSets::default(),
+        net_gaps: NetGapCache::default(),
+        face_surfaces: FaceSurfaceCache::default(),
     };
     // the tolerance pass on the edges' uses, where the whole check runs it: before the walk
     let mut ok = brep::edge_tolerances(k, b, &mut cx, &edge_list)?;
@@ -574,6 +578,8 @@ pub(crate) fn edges_read_in_radial_order(
         given: &BTreeSet::new(),
         index,
         edge_sets: edge::EdgeSets::default(),
+        net_gaps: NetGapCache::default(),
+        face_surfaces: FaceSurfaceCache::default(),
     };
     let mut ok = true;
     for &e in edges {
@@ -665,11 +671,25 @@ fn check_with_keys_counted(
     // tests of entities whose neighbourhoods passed them before are skipped, and a body
     // found valid with no report at all leaves its neighbourhoods clean
     let salt = check_memo::salt(k, scope == ValidityScope::Stitched);
+    let may_lack_trims = standing.is_some();
+    // not upstream: with the memo on, a body that has its trims is checked on a copy too. A
+    // check run on the body itself leaves there what it measured and linked (the gaps it caches
+    // on the uses, its surfaces' owners), and one that skips the neighbourhoods an earlier check
+    // found clean leaves none of it, so the body, and every operation after it, would depend on
+    // whether, and when, another check had met them: a design's checks run beside its
+    // evaluation and share one memo, and the same design gave other last bits from one run to
+    // the next. On the copy, `b` keeps nothing of any check, as it keeps nothing of one that
+    // builds missing trims (above).
+    if standing.is_none() && salt.is_some() {
+        standing = Some(b.clone_standing_for_self_keeping_definitions()?);
+    }
+    let stars = |b: &Brep, salt| {
+        check_memo::Stars::of(b, salt, level.code(), |f| {
+            !may_lack_trims || trims_present(b, f)
+        })
+    };
     if let Some(salt) = salt {
-        check_memo::begin(
-            k,
-            check_memo::Stars::of(standing.as_ref().unwrap_or(b), salt, level.code()),
-        );
+        check_memo::begin(k, stars(standing.as_ref().unwrap_or(b), salt));
     }
     let stamps = salt.map(|_| standing.as_ref().unwrap_or(b).write_stamps());
     let ran = match give_face_trims(k, standing.as_mut()) {
@@ -693,10 +713,7 @@ fn check_with_keys_counted(
         {
             // a check that wrote nothing left the digests it began with
             let written = stamps.as_ref() != Some(&b.write_stamps());
-            (
-                true,
-                written.then(|| check_memo::Stars::of(b, salt, level.code())),
-            )
+            (true, written.then(|| stars(b, salt)))
         }
         _ => (false, None),
     };
@@ -936,6 +953,8 @@ fn assert_valid_with(
         given,
         index,
         edge_sets: edge::EdgeSets::default(),
+        net_gaps: NetGapCache::default(),
+        face_surfaces: FaceSurfaceCache::default(),
     };
     brep::brep(k, b, &mut cx, walk, pointers)
 }
@@ -1050,6 +1069,78 @@ pub fn curve_assert_valid(
     )
 }
 
+/// Per-run upper bounds computed via certified B-spline nets during a validate-only
+/// `AssertValid` run, reused across `brep::tolerances`, Edge test 13, and Vertex test 1 so
+/// exact procedural definitions `S` need not be solved when the net triangle inequality
+/// already bounds the check.
+///
+/// `certified_vertex_face` holds exact single-point proofs (`|V - N(uv)| + bound`) keyed per
+/// vertex use so one use's certificate never masks another use's cached or uncached gap on
+/// the same `(vertex, face)`.
+/// `sampled_edge_face` holds sampled measurements over the same 20 sample parameters as
+/// `GapFunction::crv_srf_gap`, bounded per sample via `N` + `bound` — it is NOT a full-span
+/// curve-to-surface certificate (`docs/validity-and-tolerances.md` §10).
+#[derive(Default)]
+pub(super) struct NetGapCache {
+    pub(super) sampled_edge_face: BTreeMap<crate::topology::EdgeuseId, f64>,
+    pub(super) certified_vertex_face: BTreeMap<crate::topology::VertexuseId, f64>,
+    pub(super) certified_vertex_edge:
+        BTreeMap<(crate::topology::VertexId, crate::topology::EdgeId), f64>,
+}
+
+/// Per-face `(natural_uv_domain, closed_u, closed_v)` cached for one `AssertValid` run
+/// while the B-rep's face arena is untouched (`Brep::faces_write_stamp`).
+#[derive(Default)]
+pub(super) struct FaceSurfaceCache {
+    origin: Option<crate::topology::stamped::Origin>,
+    faces_writes: u64,
+    entries: BTreeMap<FaceId, (crate::geom::extent2d::Extent2d, bool, bool)>,
+}
+
+impl FaceSurfaceCache {
+    pub(super) fn get_or_compute(
+        &mut self,
+        k: &Kernel,
+        b: &Brep,
+        f: FaceId,
+    ) -> Result<Option<(crate::geom::extent2d::Extent2d, bool, bool)>> {
+        let (cur_origin, cur_writes) = b.faces_write_stamp();
+        if self.origin.as_ref() != Some(cur_origin) || self.faces_writes != cur_writes {
+            self.entries.clear();
+            self.origin = Some(cur_origin.clone());
+            self.faces_writes = cur_writes;
+        }
+        if let Some(&cached) = self.entries.get(&f) {
+            return Ok(Some(cached));
+        }
+        let Some(s) = b.face(f)?.surface.as_ref() else {
+            return Ok(None);
+        };
+        let domain = s.natural_uv_domain_with_nurb(k)?;
+        let closed_u = s
+            .is_closed(
+                k,
+                &domain,
+                crate::nurbs::b_spline_surface::SurfParamType::U,
+                None,
+                false,
+            )?
+            .0;
+        let closed_v = s
+            .is_closed(
+                k,
+                &domain,
+                crate::nurbs::b_spline_surface::SurfParamType::V,
+                None,
+                false,
+            )?
+            .0;
+        let val = (domain, closed_u, closed_v);
+        self.entries.insert(f, val);
+        Ok(Some(val))
+    }
+}
+
 /// The state of one `AssertValid` run: the reports, the requested level, the geometry
 /// owner identities and the list membership index.
 struct Cx<'a> {
@@ -1060,6 +1151,8 @@ struct Cx<'a> {
     given: &'a BTreeSet<FaceId>,
     index: base::Index,
     edge_sets: edge::EdgeSets,
+    net_gaps: NetGapCache,
+    face_surfaces: FaceSurfaceCache,
 }
 
 impl Cx<'_> {
@@ -1081,6 +1174,62 @@ struct Rep<'a> {
 /// identity space and index.
 fn geometry_key(space: u64, index: u32) -> ObjectKey {
     ObjectKey((space << 32) | u64::from(index))
+}
+
+/// Identity given to the UV spline while the validator checks an edge use.
+fn uv_trim_reporter(edge_use: crate::topology::EdgeuseId) -> ObjectKey {
+    geometry_key(UV_TRIM_SPACE, edge_use.index())
+}
+
+impl BrepCheck {
+    /// Locate a tight-but-nonzero UV spline radius refusal in the same B-rep this
+    /// check inspected. Return the edge of that trim, not an arena index from the
+    /// diagnostic text. An edge's trims on its two faces draw one curve, so both may
+    /// be refused: they name their one edge. Other findings are left unnamed.
+    #[must_use]
+    pub fn tight_uv_trim_edge(&self, brep: &Brep) -> Option<crate::topology::EdgeId> {
+        // (a count past the reports: a check that failed without one)
+        if !self.pointers.is_passed()
+            || self.assert_valid.is_none()
+            || self.failure_count() != self.failures().count()
+        {
+            return None;
+        }
+        let mut edges = self
+            .failures()
+            .map(|failure| Self::tight_uv_trim_edge_of(failure, brep));
+        let edge = edges.next()??;
+        edges.all(|other| other == Some(edge)).then_some(edge)
+    }
+
+    /// The edge of the UV trim whose tight radius `failure` reports.
+    fn tight_uv_trim_edge_of(
+        failure: &AssertReport,
+        brep: &Brep,
+    ) -> Option<crate::topology::EdgeId> {
+        if failure.test_index != 13
+            || obj_type_string(failure.reporting_type) != "SmBSplineCurve"
+            || failure.name != "Bad CurveCusp"
+            || !failure.value.is_finite()
+            || !failure.tol3d.is_finite()
+            || failure.value <= 0.0
+            || failure.value >= failure.tol3d
+        {
+            return None;
+        }
+        let key = failure.owner?;
+        let mut edges = crate::topology::brep::p2::edgeuses(brep, None)
+            .ok()?
+            .into_iter()
+            .filter(|id| uv_trim_reporter(*id) == key)
+            .filter_map(|id| {
+                let use_ = brep.edgeuse(id).ok()?;
+                use_.uv_trim_curve.as_ref()?;
+                use_.edge
+            });
+        let edge = edges.next()?;
+        edges.next().is_none().then_some(edge)
+    }
 }
 
 /// One report of the release macros: who runs it, about which object, and its

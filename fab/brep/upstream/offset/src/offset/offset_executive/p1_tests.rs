@@ -13,6 +13,123 @@
     use crate::surface::side::BoxSide;
     use crate::topology::{Edge, Edgeuse, Face, Faceuse, ShellId, Vertex, Vertexuse};
 
+    /// A net's sliver end is the end spans whose control rows all lie within the tolerance of the
+    /// row at that end: with knots `0, 0, 0, h, 1, 1, 1` (degree 2) and rows at `x`, the first
+    /// span's three rows within the tolerance end the net at `h`, and one of them past it keeps
+    /// the whole net. The same from the high end; and a net all of whose rows coincide keeps its
+    /// domain.
+    #[test]
+    fn a_sliver_end_is_a_span_whose_rows_lie_within_the_tolerance() {
+        let rows = |xs: &[f64]| -> Vec<Vec<Vec3>> {
+            xs.iter()
+                .map(|&x| vec![Vec3::new(x, 0.0, 0.0), Vec3::new(x, 1.0, 0.0)])
+                .collect()
+        };
+        let low = [0.0, 0.0, 0.0, 1e-6, 1.0, 1.0, 1.0];
+        let high = [0.0, 0.0, 0.0, 1.0 - 1e-6, 1.0, 1.0, 1.0];
+        let ends = |knots: &[f64], xs: &[f64]| without_sliver_ends(knots, 2, &rows(xs), 1e-5);
+        assert_eq!(ends(&low, &[0.0, 4e-6, 9e-6, 1.0]), (1e-6, 1.0));
+        assert_eq!(ends(&low, &[0.0, 4e-6, 2e-5, 1.0]), (0.0, 1.0));
+        assert_eq!(ends(&high, &[0.0, 1.0 - 9e-6, 1.0, 1.0]), (0.0, 1.0 - 1e-6));
+        assert_eq!(ends(&high, &[0.0, 1.0 - 2e-5, 1.0, 1.0]), (0.0, 1.0));
+        assert_eq!(ends(&low, &[0.0, 0.0, 0.0, 0.0]), (0.0, 1.0));
+    }
+
+    #[test]
+    fn planar_inset_reports_a_trim_build_failure() {
+        use crate::error::topology::TopologyFailure;
+        use crate::primitive::api_primitives::create_box;
+
+        let mut kernel = Kernel::default();
+        let mut body = create_box(&mut kernel, Vec3::ZERO, 2.0, 3.0, 4.0).unwrap();
+        let face = body.face_list()[0];
+        let faceuse = crate::topology::face::p2::upward_faceuse(&body, face)
+            .unwrap()
+            .unwrap();
+        let boundary = eu::faceuse_loopuses(&body, faceuse, false, None).unwrap()[0];
+        let edgeuse = eu::loopuse_edgeuses(&body, boundary).unwrap()[0];
+        eu::delete_uv_trim_curve(&mut body, edgeuse).unwrap();
+        // Leave the use in the boundary walk but break its link back to the face.
+        body.edgeuse_mut(edgeuse).unwrap().owner = crate::topology::EdgeuseOwner::Shell(None);
+
+        let Err(error) = planar_inset_ready_for_stitch(&kernel, &body, &Relation::default()) else {
+            panic!("the trim build failure was lost");
+        };
+        assert_eq!(
+            error.topology_failure(),
+            Some(&TopologyFailure::EdgeUseNotOnFace)
+        );
+    }
+
+    #[test]
+    fn planar_inset_propagates_a_stop_from_trim_creation() {
+        use crate::kernel::CancelToken;
+        use crate::primitive::api_primitives::create_box;
+
+        let mut kernel = Kernel::default();
+        let mut body = create_box(&mut kernel, Vec3::ZERO, 2.0, 3.0, 4.0).unwrap();
+        let face = body.face_list()[0];
+        let faceuse = crate::topology::face::p2::upward_faceuse(&body, face)
+            .unwrap()
+            .unwrap();
+        let boundary = eu::faceuse_loopuses(&body, faceuse, false, None).unwrap()[0];
+        let edgeuse = eu::loopuse_edgeuses(&body, boundary).unwrap()[0];
+        let edge = eu::edge(&body, edgeuse).unwrap().unwrap();
+        let surface = body.face(face).unwrap().surface.as_ref().unwrap();
+        let SurfaceKind::Plane(plane) = surface.kind() else {
+            panic!("the box face should be planar");
+        };
+        let record = body.edge(edge).unwrap();
+        // The drop is inside the edge's zone but far enough to check a trim tolerance raise.
+        let shift = plane.position().z_axis() * (0.75 * record.tolerance);
+        let interval = record.interval;
+        let curve = record.curve.as_ref().unwrap();
+        let start = curve.evaluate_point(&kernel, interval.min()).unwrap() + shift;
+        let end = curve.evaluate_point(&kernel, interval.max()).unwrap() + shift;
+        let mut shifted = Line::from_points(start, end, 3);
+        shifted.edit_parameterization(&interval).unwrap();
+        eu::delete_uv_trim_curve(&mut body, edgeuse).unwrap();
+        body.edge_mut(edge).unwrap().curve = Some(Curve::from(shifted));
+
+        // Allow the selection scans and then the poll before building the first face's trim.
+        // With certification off, the tolerance raise polls while sampling the new trim.
+        kernel.certify_geometry = false;
+        let before_trim = (body.face_list().len() + body.edge_list().len() + 1) as u64;
+        kernel.set_cancel_token(CancelToken::after_polls(before_trim + 1));
+        let Err(error) = planar_inset_ready_for_stitch(&kernel, &body, &Relation::default()) else {
+            panic!("trim creation should stop");
+        };
+        assert_eq!(error, SolidError::cancelled("topology::edgeuse::p3"));
+    }
+
+    #[test]
+    fn a_planar_trim_past_the_support_line_needs_intersection() {
+        let kernel = Kernel::default();
+        let support = Plane::new(
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0),
+        );
+        let tol = 1e-5;
+        let segments = |bottom| {
+            let a = (Vec3::new(0.0, 0.0, bottom), 0.0);
+            let b = (Vec3::new(1.0, 0.0, bottom), 0.0);
+            let c = (Vec3::new(1.0, 0.0, 1.0), 0.0);
+            let d = (Vec3::new(0.0, 0.0, 1.0), 0.0);
+            [[a, b], [b, c], [c, d], [d, a]]
+        };
+        assert!(matches!(
+            patch_contact(&kernel, &segments(0.0), &support, tol).unwrap(),
+            PatchContact::Boundary(_)
+        ));
+        assert!(matches!(
+            patch_contact(&kernel, &segments(-tol / 4.0), &support, tol).unwrap(),
+            PatchContact::Undecided
+        ));
+    }
+
     /// A radial or face use missing from an edge use of the input is the caller's input
     /// (the conversion guide, rule 9): a caller can build such a body with the public record
     /// mutators, so each names its cause, not a defect.
@@ -2808,7 +2925,9 @@
             .unwrap()
             .first_deriv
             .unwrap();
-        assert_eq!(stalled.length(), 0.0);
+        // no speed there: what is left is the direction the use leaves the point in, at the
+        // length a zero tangent is given (#33566)
+        assert!(stalled.length() < 1e-10, "{stalled:?}");
         keep_source_tolerances(&k, &original, u, e, &mut result, u, e, 1e-6).unwrap();
         assert_eq!(edge::tolerance(&result, e).unwrap(), 5e-4);
         assert_eq!(vertex::tolerance(&result, start).unwrap(), 1e-3);
@@ -2980,6 +3099,209 @@
         assert_eq!(
             (b.faces().len(), b.edges().len(), b.vertices().len()),
             (6, 12, 8)
+        );
+    }
+
+    #[test]
+    fn rim_vertex_move_fits_certifies_bspline_and_cone_neighbours() {
+        let mut k = Kernel::default();
+        let origin = crate::math::Point3::new(100_000.0, -200_000.0, 50_000.0);
+        let mut cyl =
+            crate::primitive::api_primitives::create_cylinder(&mut k, origin, 20_000.0, 30_000.0)
+                .unwrap();
+        let side = crate::query::api_queries::get_faces(&cyl)
+            .unwrap()
+            .into_iter()
+            .find(|&f| {
+                matches!(
+                    cyl.face(f).unwrap().surface.as_ref().unwrap().kind(),
+                    SurfaceKind::Cone(_)
+                )
+            })
+            .unwrap();
+        let seam = face_edges(&cyl, side)
+            .unwrap()
+            .into_iter()
+            .find(|&e| {
+                edge::faces(&cyl, e, None)
+                    .unwrap()
+                    .iter()
+                    .all(|&g| g == side)
+            })
+            .unwrap();
+        let (Some(v), _) = edge::start_end_vertices(&cyl, seam).unwrap() else {
+            panic!("cylinder seam must have start vertex");
+        };
+        let rim = vertex::edges(&cyl, v, None)
+            .unwrap()
+            .into_iter()
+            .find(|&e| e != seam)
+            .unwrap();
+        let other = edge::faces(&cyl, rim, None)
+            .unwrap()
+            .into_iter()
+            .find(|&g| g != side)
+            .unwrap();
+
+        // Convert the adjacent cap face to an explicit B-spline surface so `rim_vertex_move_fits`
+        // must project and certify against a B-spline neighbour far from the origin.
+        let orig = cyl.face(other).unwrap().surface.as_ref().unwrap().clone();
+        let bs = crate::blend::fillet_section::station::as_b_spline(&k, &orig)
+            .unwrap()
+            .unwrap()
+            .into_owned();
+        let bs_domain = bs.natural_uv_domain();
+        {
+            let rec = cyl.face_mut(other).unwrap();
+            rec.surface = Some(Surface::from(bs));
+            rec.uv_domain = bs_domain;
+        }
+        vertex::set_tolerance(&mut cyl, v, 1e-4, true, true).unwrap();
+        edge::set_tolerance(&mut cyl, seam, 1e-4, true, true).unwrap();
+        edge::set_tolerance(&mut cyl, rim, 1e-4, true, true).unwrap();
+
+        let p0 = vertex::point(&cyl, v).unwrap();
+        // Small tangential shift on the B-spline cap stays within tolerance and is certified.
+        let p_near = Vec3::new(p0.x + 2e-9, p0.y, p0.z);
+        assert!(
+            rim_vertex_move_fits(&k, &cyl, side, seam, v, p_near).unwrap(),
+            "B-spline neighbour within tolerance must be certified"
+        );
+        // Shift normal to the B-spline cap past tolerance must be refused.
+        let p_far = Vec3::new(p0.x, p0.y, p0.z + 1e-3);
+        assert!(
+            !rim_vertex_move_fits(&k, &cyl, side, seam, v, p_far).unwrap(),
+            "B-spline neighbour outside tolerance must be refused"
+        );
+    }
+
+    /// (#36794) No net is fitted for a face whose offset is proved to fold: the parabola
+    /// `(-10, 0), (0, 10), (10, 0)`, its apex radius 10, offset by 11 towards its centre. Away
+    /// from it the same distance does not fold, and its net is fitted and kept.
+    #[test]
+    fn a_folding_face_is_not_fitted_before_it_is_refused() {
+        use crate::nurbs::b_spline_surface::p1::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as Nurb;
+        use crate::offset::construction::sheets::sampled_net_memo_stats;
+        use crate::offset::offset_executive::p2::{offset_brep_simple, OffsetOptions};
+        let rows = [(-10.0, 0.0), (0.0, 10.0), (10.0, 0.0)]
+            .map(|(x, y)| [0.0, 20.0].map(|z| CPoint::new(x, y, z, 1.0)).to_vec())
+            .to_vec();
+        let net = Nurb::new(
+            rows,
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let surface = Surface::from(BSplineSurface::from_nurb(net, false));
+        // a sheet has no outside: which way a distance's sign goes is the offset's to say, so the
+        // offset itself is asked whether it folds
+        let mut folding = 0;
+        for distance in [11.0, -11.0, 9.0, -9.0] {
+            let mut k = Kernel::default();
+            let (mut sheet, _) =
+                crate::topology::brep::sheet::sheet_of(&mut k, surface.clone(), &[], &[], 1e-6)
+                    .unwrap();
+            let coarse = runaway_fit_tolerance(&k, &sheet, distance, true, &[]).unwrap();
+            assert_eq!(coarse, None);
+            let fitted = sampled_net_memo_stats(&k).0;
+            let options = OffsetOptions {
+                distance,
+                extend_convex_edges: true,
+                merge_results: true,
+            };
+            let made = offset_brep_simple(&mut k, &mut sheet, options);
+            let folds = made.is_err_and(|e| {
+                matches!(
+                    e.root_cause().failure().map(|f| &f.reason),
+                    Some(crate::error::Reason::Offset(OffsetFailure::Folds { largest, .. }))
+                        if (largest - 10.0).abs() < 1e-9
+                )
+            });
+            assert_eq!(fitted, usize::from(!folds), "an offset by {distance}");
+            folding += usize::from(folds);
+        }
+        assert_eq!(folding, 1, "only 11 towards the centre passes the radius");
+    }
+
+    /// "Certify geometry" off, the net standing in for an implicit offset is sampled, as a
+    /// shell's sheets are; on, it is proved. On a degree (12, 4) loft through elliptical
+    /// sections whose two spans join `C1` (multiplicity 11), offset by -1.2 at 1e-4: the
+    /// certified net's bound is proved again from its numbers (`sheet_bound`) within the
+    /// tolerance, and the two nets agree within the sum of their bounds at 41 × 41 points.
+    #[test]
+    fn a_fast_offset_net_is_sampled_and_agrees_with_the_certified_one() {
+        use crate::math::Point2;
+        use crate::nurbs::b_spline_surface::p1::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as Nurb;
+        use solidcore_kernel::math::det::DetMath;
+        let stations = [
+            (-100.0, 300.0, 355.0, 0.0),
+            (250.0, 330.0, 370.0, 20.0),
+            (600.0, 360.0, 400.0, 60.0),
+            (950.0, 320.0, 360.0, 10.0),
+            (1100.0, 290.0, 330.0, 0.0),
+        ];
+        let rows: Vec<Vec<CPoint>> = (0..24)
+            .map(|i| {
+                let th = -std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * f64::from(i) / 23.0;
+                stations
+                    .iter()
+                    .map(|&(x, a, b, c)| {
+                        CPoint::new(x, a * th.det_sin(), b * th.det_cos() + c, 1.0)
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut uk = vec![0.0; 13];
+        uk.extend([0.5; 11]);
+        uk.extend([1.0; 13]);
+        let mut vk = vec![0.0; 5];
+        vk.extend([1.0; 5]);
+        let base = Surface::from(BSplineSurface::from_nurb(
+            Nurb::new(rows, 12, 4, uk, vk).unwrap(),
+            false,
+        ));
+        let (d, tol) = (-1.2, 1e-4);
+        let certified_kernel = Kernel::default();
+        let fast_kernel = Kernel {
+            certify_geometry: false,
+            ..Kernel::default()
+        };
+        let offset = OffsetSurface::new(&certified_kernel, d, base.clone(), true, 0).unwrap();
+        let (certified, certified_bound) =
+            certified_offset_surface(&certified_kernel, &offset, tol).unwrap();
+        let (fast, fast_bound) = certified_offset_surface(&fast_kernel, &offset, tol).unwrap();
+        assert!(
+            certified_bound <= tol && fast_bound <= tol,
+            "{certified_bound} {fast_bound}"
+        );
+        let SurfaceKind::BSpline(net) = certified.kind() else {
+            panic!("the certified sheet is a B-spline net")
+        };
+        let proved =
+            crate::surface::offset_definition::sheet_bound(&certified_kernel, &base, net, d)
+                .unwrap();
+        assert!(
+            proved <= tol,
+            "the certified net proves {proved}, not within {tol}"
+        );
+        let mut gap: f64 = 0.0;
+        for i in 0..=40 {
+            for j in 0..=40 {
+                let uv = Point2::new(f64::from(i) / 40.0, f64::from(j) / 40.0);
+                let a = certified.evaluate_point(&certified_kernel, uv).unwrap();
+                let b = fast.evaluate_point(&fast_kernel, uv).unwrap();
+                gap = gap.max(a.distance(b));
+            }
+        }
+        assert!(
+            gap <= certified_bound + fast_bound + 1e-9,
+            "the nets are {gap} apart"
         );
     }
 

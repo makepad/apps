@@ -349,4 +349,74 @@
         assert!(srf_piece_box(&open, (0.1, 0.4), (0.1, 0.4)).is_none());
     }
 
+    #[test]
+    fn a_band_inside_one_span_is_the_surface_there_as_a_bezier_across_it() {
+        for s in [bicubic(), rational_patch(1.0, 3.0)] {
+            let (u0, u1) = (s.u_knots()[0], *s.u_knots().last().unwrap());
+            let (v0, v1) = (s.v_knots()[0], *s.v_knots().last().unwrap());
+            for (dir, (a, b)) in [
+                (Direction::U, (0.0, 0.2)),
+                (Direction::U, (0.1, 0.3)),
+                (Direction::U, (0.75, 1.0)),
+                (Direction::V, (0.0, 0.25)),
+                (Direction::V, (0.6, 0.9)),
+                (Direction::V, (0.8, 1.0)),
+            ] {
+                let band = srf_band_bezier(&s, a, b, dir).unwrap();
+                let (deg, knots) = match dir {
+                    Direction::U => (band.p(), band.u_knots()),
+                    _ => (band.q(), band.v_knots()),
+                };
+                assert_eq!(knots.len(), 2 * deg + 2, "{dir:?} {a} {b}");
+                assert!(knots[..=deg].iter().all(|&t| t == a), "{dir:?} {a} {b}");
+                assert!(knots[deg + 1..].iter().all(|&t| t == b), "{dir:?} {a} {b}");
+                let (u, v) = match dir {
+                    Direction::U => ((a, b), (v0, v1)),
+                    _ => ((u0, u1), (a, b)),
+                };
+                let ours = surface_samples(&band, u, v);
+                for (x, y) in surface_samples(&s, u, v).into_iter().zip(ours) {
+                    assert!((x - y).length() < 1e-13, "{dir:?} {a} {b}: {x:?} {y:?}");
+                }
+            }
+        }
+        // Across a knot, empty, not finite, or both directions: no band.
+        let s = bicubic();
+        for (dir, a, b) in [
+            (Direction::U, 0.3, 0.5),
+            (Direction::V, 0.4, 0.6),
+            (Direction::U, 0.2, 0.2),
+            (Direction::U, 0.3, 0.2),
+            (Direction::V, f64::NAN, 0.2),
+            (Direction::U, -0.1, 0.2),
+            (Direction::UV, 0.1, 0.2),
+        ] {
+            assert!(srf_band_bezier(&s, a, b, dir).is_none(), "{dir:?} {a} {b}");
+        }
+    }
+
+    /// #28777 (review): a knot span whose width or whose ratio to the band's offset overflows
+    /// gives no band, not control points of NaN.
+    #[test]
+    fn a_band_over_a_span_of_overflowing_width_is_none() {
+        let net = (0..2)
+            .map(|i| {
+                (0..2)
+                    .map(|j| CPoint::weighted(Vec3::new(f64::from(i), f64::from(j), 0.0), 1.0))
+                    .collect()
+            })
+            .collect();
+        let big = 1e308;
+        let s = Surface::new(
+            net,
+            1,
+            1,
+            vec![-big, -big, big, big],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        assert!(srf_band_bezier(&s, 0.0, big, Direction::U).is_none());
+        assert!(srf_band_bezier(&s, 0.0, 0.5, Direction::V).is_some());
+    }
+
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

@@ -1,6 +1,6 @@
 
     use super::*;
-    use crate::nurbs::math::NOW;
+    use crate::nurbs::math::{NOW, NOZ};
 
     fn pt(x: f64, y: f64, z: f64) -> CPoint {
         CPoint::new(x, y, z, NOW)
@@ -159,6 +159,82 @@
             c.elevate_degree(15),
             Err(ref e) if matches!(e.nurbs_failure(), Some(NurbsFailure::Degree))
         ));
+    }
+
+    /// Elevation is exact: the raised curve is the same curve. With interior knots
+    /// a few ulps apart A5.9's knot removal divided by that span and moved the curve
+    /// by about 0.3 (found by SCX's truth catalogue).
+    #[test]
+    fn elevation_keeps_the_curve_when_knots_are_ulps_apart() {
+        use crate::nurbs::nurbs_crv::crv_eval;
+        let a = 0.5_f64;
+        let b = f64::from_bits(a.to_bits() + 3);
+        let pts = [
+            (0.0, 0.0, 0.0, 1.0),
+            (1.0, 2.0, 0.0, 1.0),
+            (2.0, -1.0, 1.0, 2.0),
+            (3.0, 2.0, 0.0, 0.5),
+            (4.0, 0.0, 2.0, 1.0),
+            (5.0, 1.0, 0.0, 3.0),
+            (6.0, 0.0, 0.0, 1.0),
+        ];
+        let u = vec![0.0, 0.0, 0.0, 0.0, 0.3, a, b, 1.0, 1.0, 1.0, 1.0];
+        for rational in [false, true] {
+            let pw = pts
+                .iter()
+                .map(|&(x, y, z, w)| {
+                    if rational {
+                        CPoint::new(x * w, y * w, z * w, w)
+                    } else {
+                        CPoint::new(x, y, z, NOW)
+                    }
+                })
+                .collect();
+            let c = Curve::new(pw, 3, u.clone()).unwrap();
+            for t in 1..=3 {
+                let e = c.elevate_degree(t).unwrap();
+                assert_eq!(e.degree(), 3 + t);
+                assert_eq!(e.cpts().first(), c.cpts().first());
+                assert_eq!(e.cpts().last(), c.cpts().last());
+                // (the ends are the end control points, compared above; crv_eval
+                // leaves them to its caller)
+                for i in 1..400 {
+                    let s = f64::from(i) / 400.0;
+                    for side in [Side::Left, Side::Right] {
+                        let p = crv_eval(&c, s, side).unwrap();
+                        let q = crv_eval(&e, s, side).unwrap();
+                        assert!(
+                            (p - q).length() < 1e-12,
+                            "t {t} rational {rational} at {s}: {p:?} vs {q:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A C0 joint (a knot of multiplicity p) stays a control point, copied exactly.
+    #[test]
+    fn elevation_copies_the_points_at_full_multiplicity_knots() {
+        let pw = (0..7)
+            .map(|i| {
+                CPoint::new(
+                    0.1 * f64::from(i * i),
+                    crate::math::det::sin(f64::from(i)),
+                    NOZ,
+                    NOW,
+                )
+            })
+            .collect();
+        let u = vec![0.0, 0.0, 0.0, 0.0, 0.4, 0.4, 0.4, 1.0, 1.0, 1.0, 1.0];
+        let c = Curve::new(pw, 3, u).unwrap();
+        let e = c.elevate_degree(2).unwrap();
+        assert_eq!(
+            e.knots(),
+            &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.4, 0.4, 0.4, 0.4, 0.4, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+        );
+        assert_eq!(e.cpts().get(5), c.cpts().get(3));
+        assert!(e.cpts().iter().all(|p| p.z == NOZ && p.w == NOW));
     }
 
     #[test]

@@ -30,13 +30,16 @@ fn at_wires(plains: &[Plain], gs: &[f64]) -> Result<Vec<Point3>> {
 
 /// `station` moved so that its points guided by three or more rails (`pairs`: each guided
 /// point, at wire parameter `gs`, with its rail's point) land on the rails. `normal` is the
-/// station's plane's unit normal and `size` the loft's size (module docs).
+/// station's plane's unit normal and `size` the loft's size (module docs). `leaning` counts each
+/// guided point's part along the normal twice, as it was before that was mended, for a caller
+/// that keeps an older loft's shape.
 pub(super) fn warp_station(
     station: &[Plain],
     gs: &[f64],
     pairs: &[(Point3, Point3)],
     normal: Vec3,
     size: f64,
+    leaning: bool,
 ) -> Result<Vec<Plain>> {
     let n = pairs.len() as f64;
     let (a_sum, q_sum) = pairs
@@ -53,7 +56,10 @@ pub(super) fn warp_station(
         .unitize()
         .map_err(|_| invalid("a station's plane"))?;
     let e2 = normal.cross(e1);
-    // Least squares for the images U, V of e1, e2: q - q_mid ~ s U + t V.
+    // Least squares for the images U, V of e1, e2: q - q_mid - normal (d . normal) ~ s U + t V.
+    // `affine` keeps each point's part along the normal, so the fit leaves it out: fitted too, it
+    // was counted twice where the guided points lean across the normal (a 3D section's normal is
+    // the loft's direction there), and a station beside a section was leant off it.
     let (mut ss, mut st, mut tt) = (0.0, 0.0, 0.0);
     let (mut bs, mut bt) = (Vec3::ZERO, Vec3::ZERO);
     for (p, q) in pairs {
@@ -62,8 +68,13 @@ pub(super) fn warp_station(
         ss += s * s;
         st += s * t;
         tt += t * t;
-        bs += (*q - q_mid) * s;
-        bt += (*q - q_mid) * t;
+        let across = if leaning {
+            *q - q_mid
+        } else {
+            *q - q_mid - normal * d.dot(normal)
+        };
+        bs += across * s;
+        bt += across * t;
     }
     let det = ss * tt - st * st;
     if det <= 1e-10 * det::powi(ss + tt, 2).max(1e-300) {

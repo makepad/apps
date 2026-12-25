@@ -44,6 +44,33 @@
     }
 
     #[test]
+    fn nan_curve_ends_skip_the_edge_lookup() {
+        let k = Kernel::default();
+        let (geometry, _) = setup(&k, &[0.0, 1.0]);
+        let missing_edge = H(1, ClassObjectKind::Edge);
+        let edge_curve = &geometry.0[0];
+        let curve = Curve::from(Line::from_points(
+            Point3::new(-f64::MAX, 0.0, 0.0),
+            Point3::new(f64::MAX, 0.0, 0.0),
+            3,
+        ));
+        let interval = Extent1d::from_min_max(0.0, 1.0);
+        let a = curve.evaluate_point(&k, interval.min()).unwrap();
+        let b = curve.evaluate_point(&k, interval.max()).unwrap();
+        assert!(a.distance(b).is_nan());
+        let runs = curve_piece_runs_along_edge(
+            &k,
+            &geometry,
+            (missing_edge, edge_curve),
+            &curve,
+            &interval,
+            1e-5,
+        )
+        .unwrap();
+        assert!(!runs);
+    }
+
+    #[test]
     fn find_interval_inside_and_boundary() {
         let k = Kernel::default();
         let (geo, cc) = setup(&k, &[0.0, 1.0, 2.0]);
@@ -101,6 +128,158 @@
             .find_interval(&k, &geo, near, BIG_DOUBLE, tol)
             .expect("near");
         assert_eq!((r.index, r.position), (0, IntervalPosition::End));
+    }
+
+    /// #31831: on an interval shorter than `EFF_ZERO_PARAM` (e.g. a 1e-4 seam stub on an
+    /// `R = 10_000` sphere), `param == ivl.min()` lies within `EFF_ZERO_PARAM` of `ivl.max()`
+    /// too, and must match `Start` rather than `End`.
+    #[test]
+    fn find_interval_prefers_nearer_end_on_short_interval() {
+        let k = Kernel::default();
+        let line = Line::from_points(
+            Point3::new(0.0, 0.0, -10_000.0),
+            Point3::new(0.0, 0.0, 10_000.0),
+            3,
+        );
+        let geo = Geo(vec![Curve::from(line)]);
+        let mut cc = CurveClassification::<H>::new(&k);
+        cc.set_curve(Some(H(0, ClassObjectKind::Curve)), false);
+        cc.set_size(&k, 2).expect("size");
+        let stub = 3.5e-9;
+        assert!(stub < crate::math::EFF_ZERO_PARAM);
+        cc.at_mut(0).expect("stub").interval = Extent1d::from_min_max(0.0, stub);
+        cc.at_mut(1).expect("rest").interval = Extent1d::from_min_max(stub, 1.0);
+        let tol = 1e-5;
+        let r0 = cc
+            .find_interval(&k, &geo, 0.0, BIG_DOUBLE, tol)
+            .expect("start");
+        assert_eq!((r0.index, r0.position), (0, IntervalPosition::Start));
+        let r1 = cc
+            .find_interval(&k, &geo, stub, BIG_DOUBLE, tol)
+            .expect("end");
+        assert_eq!((r1.index, r1.position), (0, IntervalPosition::End));
+    }
+
+    /// #31831: inserting a sub-`EFF_ZERO_PARAM` interior vertex before the endpoint vertex
+    /// must split the short interval in monotone parameter order without inverting endpoints
+    /// or overlapping intervals.
+    #[test]
+    fn insert_point_class_keeps_monotone_intervals_for_reversed_presnap_vertices() {
+        let k = Kernel::default();
+        let mut brep = crate::topology::Brep::new();
+        let mut add_v = |x: f64| {
+            brep.add_vertex_record(crate::topology::Vertex {
+                point: Point3::new(x, 0.0, 0.0),
+                tolerance: 1e-5,
+                ..Default::default()
+            })
+            .expect("vertex")
+        };
+        let v_start = add_v(0.0);
+        let v_near_start = add_v(2e-5);
+        let v_near_end = add_v(10_000.0 - 2e-5);
+        let v_end = add_v(10_000.0);
+        let line = Line::from_points(
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(10_000.0, 0.0, 0.0),
+            3,
+        );
+        let geo = EditedBox {
+            brep,
+            curve: Curve::from(line),
+            records: crate::topology::topology::NotifyRecords::default(),
+            attributes: crate::geom::attribute::AttributeStore::default(),
+        };
+        let mut cc = CurveClassification::<T>::new(&k);
+        cc.set_curve(Some(T::Curve), false);
+        cc.set_size(&k, 1).expect("size");
+        cc.at_mut(0).expect("ivl").interval = Extent1d::from_min_max(0.0, 1.0);
+        let make_pc = |v: VertexId, t: f64| {
+            let mut pc = PointClassification::new(1e-5);
+            pc.set_class_object(
+                PointClassType::Vertex,
+                Some(T::Entity(EntityRef::Vertex(v))),
+            );
+            pc.set_pre_snap_param(t);
+            pc
+        };
+        let dt = 2e-9;
+        assert!(dt < crate::math::EFF_ZERO_PARAM);
+        // Insert inner vertices first (snapping to 0.0 and 1.0), then endpoint vertices.
+        cc.insert_point_class(&k, &geo, &make_pc(v_near_start, dt), dt, BIG_DOUBLE, false)
+            .expect("near start");
+        cc.insert_point_class(
+            &k,
+            &geo,
+            &make_pc(v_near_end, 1.0 - dt),
+            1.0 - dt,
+            BIG_DOUBLE,
+            false,
+        )
+        .expect("near end");
+        cc.insert_point_class(&k, &geo, &make_pc(v_start, 0.0), 0.0, BIG_DOUBLE, false)
+            .expect("start");
+        cc.insert_point_class(&k, &geo, &make_pc(v_end, 1.0), 1.0, BIG_DOUBLE, false)
+            .expect("end");
+
+        assert_eq!(cc.size(), 3);
+        let ivls: Vec<_> = (0..cc.size()).map(|i| *cc.at(i).expect("ivl")).collect();
+        assert_eq!(ivls[0].interval.min(), 0.0);
+        assert_eq!(ivls[0].interval.max(), dt);
+        assert_eq!(
+            ivls[0].start.object(),
+            Some(T::Entity(EntityRef::Vertex(v_start)))
+        );
+        assert_eq!(
+            ivls[0].end.object(),
+            Some(T::Entity(EntityRef::Vertex(v_near_start)))
+        );
+        assert_eq!(ivls[1].interval.min(), dt);
+        assert_eq!(ivls[1].interval.max(), 1.0 - dt);
+        assert_eq!(
+            ivls[1].start.object(),
+            Some(T::Entity(EntityRef::Vertex(v_near_start)))
+        );
+        assert_eq!(
+            ivls[1].end.object(),
+            Some(T::Entity(EntityRef::Vertex(v_near_end)))
+        );
+        assert_eq!(ivls[2].interval.min(), 1.0 - dt);
+        assert_eq!(ivls[2].interval.max(), 1.0);
+        assert_eq!(
+            ivls[2].start.object(),
+            Some(T::Entity(EntityRef::Vertex(v_near_end)))
+        );
+        assert_eq!(
+            ivls[2].end.object(),
+            Some(T::Entity(EntityRef::Vertex(v_end)))
+        );
+
+        // A rejected reversed boundary split (mid already classified to another object)
+        // must leave the interval bounds and existing boundary classification unchanged.
+        let mut rejected = CurveClassification::<T>::new(&k);
+        rejected.set_curve(Some(T::Curve), false);
+        rejected.set_size(&k, 1).expect("size");
+        {
+            let slot = rejected.at_mut(0).expect("ivl");
+            slot.interval = Extent1d::from_min_max(dt, 1.0);
+            slot.start = make_pc(v_near_start, dt);
+            slot.mid.set_class_object(
+                PointClassType::Vertex,
+                Some(T::Entity(EntityRef::Vertex(v_end))),
+            );
+        }
+        let inserted = rejected
+            .insert_point_class(&k, &geo, &make_pc(v_start, 0.0), 0.0, BIG_DOUBLE, false)
+            .expect("rejected start");
+        assert!(!inserted);
+        assert_eq!(rejected.size(), 1);
+        let unchanged = *rejected.at(0).expect("ivl");
+        assert_eq!(unchanged.interval.min(), dt);
+        assert_eq!(
+            unchanged.start.object(),
+            Some(T::Entity(EntityRef::Vertex(v_near_start)))
+        );
     }
 
     #[test]
@@ -402,6 +581,340 @@
         );
         let edge = geo.handle(EntityRef::Edge(edge));
         (k, geo, cc, edge)
+    }
+
+    /// A handle that is its entity (the vertices and edges a split makes have theirs), or
+    /// the classification's curve.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum T {
+        Entity(EntityRef),
+        Curve,
+    }
+
+    impl ClassObject for T {
+        fn class_kind(&self) -> ClassObjectKind {
+            match self {
+                Self::Entity(EntityRef::Vertex(_)) => ClassObjectKind::Vertex,
+                Self::Entity(EntityRef::Edge(_)) => ClassObjectKind::Edge,
+                Self::Entity(_) => ClassObjectKind::Face,
+                Self::Curve => ClassObjectKind::Curve,
+            }
+        }
+    }
+
+    /// A unit box that a classification's merges edit, and the classification's curve.
+    struct EditedBox {
+        brep: crate::topology::Brep,
+        curve: Curve,
+        records: crate::topology::topology::NotifyRecords,
+        attributes: crate::geom::attribute::AttributeStore,
+    }
+
+    fn entity_key(e: EntityRef) -> crate::geom::object::ObjectRef {
+        let (kind, index) = match e {
+            EntityRef::Brep(v) => (16011, v.index()),
+            EntityRef::Shell(v) => (16013, v.index()),
+            EntityRef::Face(v) => (16002, v.index()),
+            EntityRef::Loop(v) => (16003, v.index()),
+            EntityRef::Edge(v) => (16016, v.index()),
+            EntityRef::Vertex(v) => (16021, v.index()),
+            EntityRef::Region(v) => (16012, v.index()),
+            EntityRef::Faceuse(v) => (16022, v.index()),
+            EntityRef::Loopuse(v) => (16004, v.index()),
+            EntityRef::Edgeuse(v) => (16005, v.index()),
+            EntityRef::Vertexuse(v) => (16006, v.index()),
+        };
+        crate::geom::object::ObjectRef {
+            key: crate::geom::attribute::ObjectKey((kind as u64) << 32 | u64::from(index)),
+            type_code: kind,
+        }
+    }
+
+    fn edge_curve_key(e: crate::topology::EdgeId, kind: i64) -> crate::geom::object::ObjectRef {
+        crate::geom::object::ObjectRef {
+            key: crate::geom::attribute::ObjectKey((1 << 48) | u64::from(e.index())),
+            type_code: kind,
+        }
+    }
+
+    impl ClassGeometry<T> for EditedBox {
+        fn curve(&self, o: T) -> Option<&Curve> {
+            (o == T::Curve).then_some(&self.curve)
+        }
+        fn surface(&self, _: T) -> Option<&Surface> {
+            None
+        }
+        fn volume(&self, _: T) -> Option<&crate::surface::volume::Volume> {
+            None
+        }
+        fn point(&self, _: T) -> Option<Point3> {
+            None
+        }
+        fn topology_entity(&self, o: T) -> Option<(&crate::topology::Brep, EntityRef)> {
+            match o {
+                T::Entity(e) => Some((&self.brep, e)),
+                T::Curve => None,
+            }
+        }
+        fn topology_handle(&self, e: EntityRef) -> Option<T> {
+            Some(T::Entity(e))
+        }
+    }
+
+    impl crate::intersect::curve_class::p5::ClassGeometryMut<T> for EditedBox {
+        fn curve_mut(&mut self, o: T) -> Option<&mut Curve> {
+            (o == T::Curve).then_some(&mut self.curve)
+        }
+        fn topology_entity_mut(&mut self, o: T) -> Option<(&mut crate::topology::Brep, EntityRef)> {
+            match o {
+                T::Entity(e) => Some((&mut self.brep, e)),
+                T::Curve => None,
+            }
+        }
+    }
+
+    impl MergeIntervalBrep<T> for EditedBox {
+        fn merge_context(
+            &mut self,
+            o: T,
+        ) -> Option<crate::intersect::curve_class::p6::MergeContext<'_, T>> {
+            let T::Entity(target) = o else {
+                return None;
+            };
+            Some(crate::intersect::curve_class::p6::MergeContext {
+                brep: &mut self.brep,
+                target,
+                handle: Box::new(T::Entity),
+                notifications: topo_edge::NotifyEnv {
+                    records: &mut self.records,
+                    attributes: &mut self.attributes,
+                    context: None,
+                    key_of: &entity_key,
+                },
+                curve_ref: &edge_curve_key,
+            })
+        }
+    }
+
+    /// A curve along the unit box's top edge from (0, 0, 1) to (1, 0, 1), classified in `n`
+    /// intervals that all run along that edge, their inner ends on it; then those ends
+    /// merged in turn, each splitting the edge. Returns the polls the merges made, having
+    /// checked that every interval ended up on the piece of the edge between its own ends.
+    fn polls_of_splitting_an_edge_under(n: usize) -> u64 {
+        let mut k = Kernel::default();
+        let mut brep = crate::primitive::api_primitives::create_box(
+            &mut k,
+            Point3::new(0.0, 0.0, 0.0),
+            1.0,
+            1.0,
+            1.0,
+        )
+        .expect("box");
+        brep.set_editing_enabled(true);
+        let at = |p: Point3| {
+            crate::topology::brep::p1::vertices(&brep, None)
+                .expect("vertices")
+                .into_iter()
+                .find(|&v| topo_vertex::point(&brep, v).expect("point").distance(p) < 1e-12)
+                .expect("a vertex there")
+        };
+        let (from, to) = (
+            at(Point3::new(0.0, 0.0, 1.0)),
+            at(Point3::new(1.0, 0.0, 1.0)),
+        );
+        let ends_of = |b: &crate::topology::Brep, e| {
+            [
+                topo_edge::start_vertex(b, e).expect("vertex"),
+                topo_edge::end_vertex(b, e).expect("vertex"),
+            ]
+        };
+        let edge = crate::topology::brep::p1::edges(&brep, None)
+            .expect("edges")
+            .into_iter()
+            .find(|&e| {
+                let ends = ends_of(&brep, e);
+                ends.contains(&Some(from)) && ends.contains(&Some(to))
+            })
+            .expect("the top edge along x");
+        let faces_of = |v| topo_vertex::faces(&brep, v).expect("faces");
+        let far = at(Point3::new(0.0, 1.0, 1.0));
+        let face = faces_of(from)
+            .into_iter()
+            .find(|f| faces_of(to).contains(f) && faces_of(far).contains(f))
+            .expect("the top face");
+        // the classification's curve runs the way the edge does, over [0, 1]
+        let span = topo_edge::interval(&brep, edge).expect("interval");
+        let on_edge = |s: f64| span.evaluate(s);
+        let [origin, end] = [0.0, 1.0].map(|s| {
+            topo_edge::curve(&brep, edge)
+                .expect("curve")
+                .expect("a curve")
+                .evaluate_point(&k, on_edge(s))
+                .expect("point")
+        });
+        let (first, last) = if origin.distance(Point3::new(0.0, 0.0, 1.0)) < 1e-12 {
+            (from, to)
+        } else {
+            (to, from)
+        };
+        let mut geo = EditedBox {
+            curve: Curve::from(Line::from_points(origin, end, 3)),
+            brep,
+            records: crate::topology::topology::NotifyRecords::default(),
+            attributes: crate::geom::attribute::AttributeStore::default(),
+        };
+        let mut cc = CurveClassification::<T>::new(&k);
+        cc.set_curve(Some(T::Curve), false);
+        cc.set_face(Some(T::Entity(EntityRef::Face(face))));
+        cc.set_size(&k, n).expect("size");
+        let whole = T::Entity(EntityRef::Edge(edge));
+        let bound = |j: usize| j as f64 / n as f64;
+        for i in 0..n {
+            let ivl = cc.at_mut(i).expect("interval");
+            ivl.interval = Extent1d::from_min_max(bound(i), bound(i + 1));
+            ivl.mid.set_class_object(PointClassType::Edge, Some(whole));
+            if i == 0 {
+                let v = T::Entity(EntityRef::Vertex(first));
+                ivl.start.set_class_object(PointClassType::Vertex, Some(v));
+            } else {
+                ivl.start
+                    .set_class_object(PointClassType::Edge, Some(whole));
+                ivl.start.set_t_param(on_edge(bound(i)), false);
+            }
+            if i + 1 == n {
+                let v = T::Entity(EntityRef::Vertex(last));
+                ivl.end.set_class_object(PointClassType::Vertex, Some(v));
+            } else {
+                ivl.end.set_class_object(PointClassType::Edge, Some(whole));
+                ivl.end.set_t_param(on_edge(bound(i + 1)), false);
+            }
+        }
+
+        let counted = crate::kernel::CancelToken::after_polls(u64::MAX);
+        k.cancel = Some(counted.clone());
+        let mut pieces = Vec::new();
+        for index in 1..n {
+            cc.merge_point_class_mut(&mut k, &mut geo, index, Some(&mut pieces), None)
+                .expect("merge");
+        }
+        k.cancel = None;
+
+        // every interval runs along the piece between its own two ends
+        assert_eq!(pieces.len(), n, "the edge in {n} pieces");
+        for i in 0..n {
+            let ivl = cc.at(i).expect("interval");
+            assert_eq!(ivl.mid.point_class(), PointClassType::Edge, "interval {i}");
+            let Some(T::Entity(EntityRef::Edge(piece))) = ivl.mid.object() else {
+                panic!("interval {i} is on {:?}", ivl.mid.object());
+            };
+            let mut xs: Vec<f64> = ends_of(&geo.brep, piece)
+                .into_iter()
+                .map(|v| topo_vertex::point(&geo.brep, v.expect("an end")).expect("point"))
+                .map(|p| p.distance(origin))
+                .collect();
+            xs.sort_by(f64::total_cmp);
+            assert!(
+                (xs[0] - bound(i)).abs() < 1e-9 && (xs[1] - bound(i + 1)).abs() < 1e-9,
+                "interval {i} of {n} is on the piece from {} to {}",
+                xs[0],
+                xs[1]
+            );
+        }
+        counted.polls().expect("a counting token")
+    }
+
+    /// Merging the ends of a curve that runs along an edge in many intervals splits the edge
+    /// once per end. An interval's own ends say which piece it runs along, so a split does
+    /// not send every interval's midpoint through a closest-point solve against both
+    /// pieces (#29150: 191 intervals along a wall's top edge). The work grows with the
+    /// intervals, not with their square: four times the intervals poll about four times as
+    /// often, where it was eleven times (56 polls for 8 intervals, 620 for 32).
+    #[test]
+    fn splitting_an_edge_under_many_intervals_drops_none_of_them_again() {
+        let (few, many) = (
+            polls_of_splitting_an_edge_under(8),
+            polls_of_splitting_an_edge_under(32),
+        );
+        assert!(
+            many <= 6 * few.max(1),
+            "{few} polls for 8 intervals, {many} for 32"
+        );
+    }
+
+    /// #32351: a curve runs once round a cylinder's rim, a closed edge, in two intervals that
+    /// meet a third of the way round. Their other ends are at the rim's own vertex, which is
+    /// on the rim at both ends of its parameter range, and each is classified with the
+    /// parameter of the other interval's side. The split at the meeting point leaves two
+    /// pieces with the same two vertices; each interval is on the piece its middle is on,
+    /// not on the piece its end's parameter names.
+    #[test]
+    fn splitting_a_closed_edge_puts_each_interval_on_the_piece_it_runs_along() {
+        let mut k = Kernel::default();
+        let mut brep = crate::primitive::api_primitives::create_cylinder(
+            &mut k,
+            Point3::new(0.0, 0.0, 0.0),
+            12.2,
+            32.0,
+        )
+        .expect("cylinder");
+        brep.set_editing_enabled(true);
+        let rim = crate::topology::brep::p1::edges(&brep, None)
+            .expect("edges")
+            .into_iter()
+            .find(|&e| {
+                let start = topo_edge::start_vertex(&brep, e).expect("vertex");
+                start.is_some() && start == topo_edge::end_vertex(&brep, e).expect("vertex")
+            })
+            .expect("a rim");
+        let span = topo_edge::interval(&brep, rim).expect("interval");
+        let curve = topo_edge::curve(&brep, rim)
+            .expect("curve")
+            .expect("a curve")
+            .copy(&k)
+            .expect("copy");
+        let meet = span.evaluate(1.0 / 3.0);
+        let mut geo = EditedBox {
+            brep,
+            curve,
+            records: crate::topology::topology::NotifyRecords::default(),
+            attributes: crate::geom::attribute::AttributeStore::default(),
+        };
+        let whole = T::Entity(EntityRef::Edge(rim));
+        let mut cc = CurveClassification::<T>::new(&k);
+        cc.set_curve(Some(T::Curve), false);
+        cc.set_size(&k, 2).expect("size");
+        let pieces = [(span.min(), meet), (meet, span.max())];
+        for (i, (from, to)) in pieces.into_iter().enumerate() {
+            let ivl = cc.at_mut(i).expect("interval");
+            ivl.interval = Extent1d::from_min_max(from, to);
+            let (start, end) = if i == 0 {
+                (span.max(), meet)
+            } else {
+                (meet, span.min())
+            };
+            for pc in [&mut ivl.start, &mut ivl.mid, &mut ivl.end] {
+                pc.set_class_object(PointClassType::Edge, Some(whole));
+            }
+            ivl.start.set_t_param(start, false);
+            ivl.end.set_t_param(end, false);
+        }
+
+        cc.merge_point_class_mut(&mut k, &mut geo, 1, None, None)
+            .expect("merge");
+
+        for (i, (from, to)) in pieces.into_iter().enumerate() {
+            let Some(T::Entity(EntityRef::Edge(piece))) = cc.at(i).expect("interval").mid.object()
+            else {
+                panic!("interval {i} is on no edge");
+            };
+            let on = topo_edge::interval(&geo.brep, piece).expect("interval");
+            assert!(
+                (on.min() - from).abs() < 1e-9 && (on.max() - to).abs() < 1e-9,
+                "interval {i}, {from} to {to}, is on the piece from {} to {}",
+                on.min(),
+                on.max()
+            );
+        }
     }
 
     /// The curve `(x1 - len (1 - t), curv (len (1 - t))^2 / 2, 1)` over `[0, 1]`: a parabola
@@ -1423,6 +1936,213 @@
         let ivl = cc.at(0).expect("interval");
         assert_eq!(ivl.mid.point_class(), PointClassType::Unknown);
         assert_eq!(ivl.end.point_class(), PointClassType::Unknown);
+    }
+
+    /// The two classifications of `cleanup_degenerate_interval_*`: a circle arc of radius 5e-4
+    /// and sweep 3.6 degrees, split at its middle into two pieces whose ends are
+    /// 2 * 5e-4 * sin(0.9 deg) = 1.5707e-5 apart, shorter than `xsect_tol_3d` (the sum of the
+    /// zone tolerances) at both tolerances used. `a` lies on a face with an edge, a vertex and an
+    /// edge at its boundaries; `b` lies on another face at four distinct UV points. Both
+    /// classifications get `zone_tol` and the pair is cleaned (`b` first for `swap`).
+    fn cleaned_partner_pair(
+        zone_tol: f64,
+        swap: bool,
+    ) -> (CurveClassification<H>, CurveClassification<H>, Extent1d) {
+        use crate::curve::ellipse::{Ellipse, EllipseOptions};
+        use crate::math::Point2;
+        let mut k = Kernel::default();
+        let brep =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 1.0, 1.0)
+                .expect("box");
+        let mut entities = Vec::new();
+        for v in crate::topology::brep::p1::vertices(&brep, None).expect("vertices") {
+            entities.push(EntityRef::Vertex(v));
+        }
+        for e in crate::topology::brep::p1::edges(&brep, None).expect("edges") {
+            entities.push(EntityRef::Edge(e));
+        }
+        for f in crate::topology::brep::p1::faces(&brep, None).expect("faces") {
+            entities.push(EntityRef::Face(f));
+        }
+        let v0 = crate::topology::brep::p1::vertices(&brep, None).expect("vertices")[0];
+        let e0 = crate::topology::brep::p1::edges(&brep, None).expect("edges")[0];
+        let f0 = crate::topology::brep::p1::faces(&brep, None).expect("faces")[0];
+        let f1 = crate::topology::brep::p1::faces(&brep, None).expect("faces")[1];
+
+        let arc = Curve::from(
+            Ellipse::new_circle(
+                &k,
+                Point3::ZERO,
+                Vec3::X,
+                Vec3::Y,
+                Extent1d::from_raw(0.0, 3.6),
+                5.0e-4,
+                &EllipseOptions::default(),
+            )
+            .expect("arc"),
+        );
+        let nat = arc.natural_interval();
+        let mid = nat.mid();
+        let geo = BoxGeo {
+            brep,
+            entities,
+            curves: vec![arc],
+        };
+        let curve_h = H(geo.entities.len(), ClassObjectKind::Curve);
+        let v_h = geo.handle(EntityRef::Vertex(v0));
+        let e_h = geo.handle(EntityRef::Edge(e0));
+        let f0_h = geo.handle(EntityRef::Face(f0));
+        let f1_h = geo.handle(EntityRef::Face(f1));
+
+        let mut a = CurveClassification::<H>::new(&k);
+        a.set_curve(Some(curve_h), false);
+        a.set_face(Some(f0_h));
+        a.set_src_zone_tol_3d(zone_tol);
+        a.set_size(&k, 2).expect("size");
+        a.at_mut(0).expect("i0").interval = Extent1d::from_min_max(nat.min(), mid);
+        a.at_mut(0)
+            .expect("i0")
+            .start
+            .set_class_object(PointClassType::Edge, Some(e_h));
+        a.at_mut(0)
+            .expect("i0")
+            .mid
+            .set_class_object(PointClassType::Face, Some(f0_h));
+        a.at_mut(0)
+            .expect("i0")
+            .end
+            .set_class_object(PointClassType::Vertex, Some(v_h));
+        a.at_mut(1).expect("i1").interval = Extent1d::from_min_max(mid, nat.max());
+        a.at_mut(1)
+            .expect("i1")
+            .start
+            .set_class_object(PointClassType::Vertex, Some(v_h));
+        a.at_mut(1)
+            .expect("i1")
+            .mid
+            .set_class_object(PointClassType::Face, Some(f0_h));
+        a.at_mut(1)
+            .expect("i1")
+            .end
+            .set_class_object(PointClassType::Edge, Some(e_h));
+
+        let mut b = CurveClassification::<H>::new(&k);
+        b.set_curve(Some(curve_h), false);
+        b.set_face(Some(f1_h));
+        b.set_src_zone_tol_3d(zone_tol);
+        b.set_size(&k, 2).expect("size");
+        b.at_mut(0).expect("i0").interval = Extent1d::from_min_max(nat.min(), mid);
+        b.at_mut(0)
+            .expect("i0")
+            .start
+            .set_class_object(PointClassType::Face, Some(f1_h));
+        b.at_mut(0)
+            .expect("i0")
+            .start
+            .set_uv_param(Point2::new(0.1, 0.2));
+        b.at_mut(0)
+            .expect("i0")
+            .mid
+            .set_class_object(PointClassType::Face, Some(f1_h));
+        b.at_mut(0)
+            .expect("i0")
+            .end
+            .set_class_object(PointClassType::Face, Some(f1_h));
+        b.at_mut(0)
+            .expect("i0")
+            .end
+            .set_uv_param(Point2::new(0.3, 0.4));
+        b.at_mut(1).expect("i1").interval = Extent1d::from_min_max(mid, nat.max());
+        b.at_mut(1)
+            .expect("i1")
+            .start
+            .set_class_object(PointClassType::Face, Some(f1_h));
+        b.at_mut(1)
+            .expect("i1")
+            .start
+            .set_uv_param(Point2::new(0.3, 0.4));
+        b.at_mut(1)
+            .expect("i1")
+            .mid
+            .set_class_object(PointClassType::Face, Some(f1_h));
+        b.at_mut(1)
+            .expect("i1")
+            .end
+            .set_class_object(PointClassType::Face, Some(f1_h));
+        b.at_mut(1)
+            .expect("i1")
+            .end
+            .set_uv_param(Point2::new(0.5, 0.6));
+
+        if swap {
+            b.cleanup_and_validate(&k, &geo, &mut a).expect("cleanup");
+        } else {
+            a.cleanup_and_validate(&k, &geo, &mut b).expect("cleanup");
+        }
+        (a, b, nat)
+    }
+
+    /// tangency-labs/solidcore#3700: at zone tolerances of 1e-5 the two pieces of
+    /// `cleaned_partner_pair` are degenerate (1.5707e-5, under the sum 2e-5) but their ends are
+    /// two points (farther apart than every tolerance they carry, 1e-5), and their middles lie on
+    /// a face in both classifications, so `cleanup_and_validate` keeps both pieces with their
+    /// ends where they were ("One point or two", `docs/booleans.md`).
+    #[test]
+    fn cleanup_degenerate_interval_keeps_matched_partner_end() {
+        use crate::math::Point2;
+        // The rule's premise in closed form: the pieces' ends lie between the larger tolerance
+        // (1e-5) and the sum of the tolerances (2e-5).
+        let chord = 2.0 * 5.0e-4 * det::sin(0.9_f64.to_radians());
+        assert!(chord > 1.0e-5 && chord < 2.0e-5, "chord {chord}");
+        for swap in [false, true] {
+            let (a, b, nat) = cleaned_partner_pair(1.0e-5, swap);
+            let mid = nat.mid();
+            assert_eq!(a.size(), 2);
+            assert_eq!(b.size(), 2);
+            for cc in [&a, &b] {
+                assert_eq!(
+                    cc.at(0).expect("i0").interval,
+                    Extent1d::from_min_max(nat.min(), mid)
+                );
+                assert_eq!(
+                    cc.at(1).expect("i1").interval,
+                    Extent1d::from_min_max(mid, nat.max())
+                );
+            }
+            let a0 = a.at(0).expect("i0");
+            let a1 = a.at(1).expect("i1");
+            assert_eq!(a0.start.point_class(), PointClassType::Edge);
+            assert_eq!(a0.end.point_class(), PointClassType::Vertex);
+            assert_eq!(a1.start.point_class(), PointClassType::Vertex);
+            assert_eq!(a1.end.point_class(), PointClassType::Edge);
+            let b0 = b.at(0).expect("i0");
+            let b1 = b.at(1).expect("i1");
+            assert_eq!(b0.start.uv_param(), Point2::new(0.1, 0.2));
+            assert_eq!(b0.end.uv_param(), Point2::new(0.3, 0.4));
+            assert_eq!(b1.start.uv_param(), Point2::new(0.3, 0.4));
+            assert_eq!(b1.end.uv_param(), Point2::new(0.5, 0.6));
+        }
+    }
+
+    /// #30044: when `cleanup_and_validate` collapses a degenerate interval and one side picks
+    /// Start or End by strictly lower topology dimension while the partner ties in dimension
+    /// (for instance both ends on the same face at two distinct UV points), the tied partner
+    /// copies the same end so the surviving boundary stays a matched curve-parameter pair. At
+    /// zone tolerances of 2e-5 the pieces' ends (1.5707e-5 apart) are one point, so the squeeze
+    /// collapses the first piece (tangency-labs/solidcore#3700).
+    #[test]
+    fn cleanup_degenerate_interval_one_point_keeps_matched_partner_end() {
+        use crate::math::Point2;
+        for swap in [false, true] {
+            let (a, b, _) = cleaned_partner_pair(2.0e-5, swap);
+            assert_eq!(a.size(), 1);
+            assert_eq!(b.size(), 1);
+            assert_eq!(
+                a.at(0).expect("i0").start.point_class(),
+                PointClassType::Vertex
+            );
+            assert_eq!(b.at(0).expect("i0").start.uv_param(), Point2::new(0.3, 0.4));
+        }
     }
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

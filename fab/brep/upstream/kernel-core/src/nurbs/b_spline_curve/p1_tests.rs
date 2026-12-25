@@ -141,11 +141,67 @@
         );
         let exact = c.evaluate(0.0, 1, false, false).unwrap();
         assert_eq!(exact[1], Vec3::ZERO);
-        // One derivative: the recursion binds bNonZeroTangents = FALSE (as upstream).
-        let one = c.evaluate(0.0, 1, false, true).unwrap();
-        assert_eq!(one[1], Vec3::ZERO);
+        // The direction is the same however many derivatives are asked for (upstream gave
+        // zero with one), and from either side: only the right one exists at the start.
         let fixed = c.evaluate(0.0, 2, false, true).unwrap();
         assert!(fixed[1].length() > 0.0);
+        assert!(
+            fixed[1].x > 0.0 && fixed[1].x == fixed[1].y,
+            "{:?}",
+            fixed[1]
+        );
+        for from_left in [false, true] {
+            let one = c.evaluate(0.0, 1, from_left, true).unwrap();
+            assert_eq!(one[1], fixed[1]);
+        }
+    }
+
+    /// #33566: the cubic through (0,0) (1,1) (2,0) (2,0) (3,1) (4,0) with a double knot at
+    /// `k` has a cusp there (the repeated point), a zero first derivative from both sides.
+    /// With non-zero tangents asked it came back zero when one derivative was asked for, and
+    /// with two its sign went by the half of the interval `k` is in. The curve arrives along
+    /// (1, -1) and leaves along (1, 1), wherever the knot is and however many derivatives
+    /// are asked for. The direction goes with the piece the derivatives are of: `from_left`
+    /// is `Side::Left`, the span starting at the knot, so it is the leaving one.
+    #[test]
+    fn tangent_at_an_interior_cusp_is_the_way_the_curve_runs_on_each_side() {
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        for k in [0.25, 0.75] {
+            let pw = [
+                [0.0, 0.0],
+                [1.0, 1.0],
+                [2.0, 0.0],
+                [2.0, 0.0],
+                [3.0, 1.0],
+                [4.0, 0.0],
+            ]
+            .map(|[x, y]| CPoint::new(x, y, 0.0, NOW))
+            .to_vec();
+            let u = vec![0.0, 0.0, 0.0, 0.0, k, k, 1.0, 1.0, 1.0, 1.0];
+            let c = BSplineCurve::from_nurb(Curve::new(pw, 3, u).unwrap(), 3, false);
+            for num_derivs in 1..=3 {
+                for (from_left, want) in [(false, [h, -h]), (true, [h, h])] {
+                    let exact = c.evaluate(k, num_derivs, from_left, false).unwrap();
+                    assert_eq!(exact[1], Vec3::ZERO);
+                    let got = c.evaluate(k, num_derivs, from_left, true).unwrap();
+                    let dir = got[1] / got[1].length();
+                    assert!(
+                        (dir.x - want[0]).abs() < 1e-12
+                            && (dir.y - want[1]).abs() < 1e-12
+                            && dir.z == 0.0,
+                        "k {k}, {num_derivs} derivatives, from_left {from_left}: {:?}",
+                        got[1]
+                    );
+                    // the other derivatives are the exact ones
+                    assert_eq!(got[0], exact[0]);
+                    assert_eq!(got.get(2..), exact.get(2..));
+                    // and the curve does run that way just off the point
+                    let step = if from_left { 1e-3 } else { -1e-3 };
+                    let near = c.evaluate(k + step, 1, from_left, false).unwrap()[1];
+                    assert!(near.dot(got[1]) > 0.0, "{near:?} against {:?}", got[1]);
+                }
+            }
+        }
     }
 
     #[test]

@@ -7,8 +7,8 @@
 //! The bounds use Higham's `gamma_k = k u / (1 - k u)` (`u` the unit roundoff, half
 //! `f64::EPSILON`): `k` floating-point operations, each correctly rounded, move a
 //! result by at most `gamma_k` relative to the size of its terms. `cos`, `sin` and
-//! `atan2` are taken as within one ulp of the true value (the platform's libm; IEEE
-//! does not round them correctly), counted as two roundings each.
+//! `atan2` are taken as within one ulp of the true value (`det`'s, the same on every
+//! platform; IEEE does not round them correctly), counted as two roundings each.
 //!
 //! Not upstream. Deviations: none (no upstream counterpart). No recursion.
 
@@ -23,8 +23,79 @@ pub fn above(a: f64, b: f64) -> bool {
     matches!(a.partial_cmp(&b), Some(core::cmp::Ordering::Greater))
 }
 
-/// The next double above and below `x`, shared with the applications: `cad-nurbs`.
-pub use cad_nurbs::{next_down, next_up};
+/// The next double above and below `x`, shared with the applications: `solidcore-nurbs`.
+pub use solidcore_nurbs::{next_down, next_up};
+
+/// Directed enclosure of a rounded operation with finite inputs. If the
+/// operation overflowed, retain infinity on its exterior side and the
+/// largest finite value on its interior side.
+fn rounded_pair(x: f64) -> (f64, f64) {
+    (next_down(x), next_up(x))
+}
+
+/// Outward bounds for the exact sum of two finite doubles. When `TwoSum` is
+/// safe, its residual determines which side actually needs enlargement.
+#[must_use]
+pub fn sum_bounds(a: f64, b: f64) -> (f64, f64) {
+    if !a.is_finite() || !b.is_finite() {
+        return (f64::NAN, f64::NAN);
+    }
+    if a == 0.0 || b == 0.0 || a == -b {
+        let s = a + b;
+        return (s, s);
+    }
+    if a.abs().max(b.abs()) <= 1e300 {
+        let (s, e) = super::expansion::two_sum(a, b);
+        let lo = if e < 0.0 { next_down(s) } else { s };
+        let hi = if e > 0.0 { next_up(s) } else { s };
+        (lo, hi)
+    } else {
+        rounded_pair(a + b)
+    }
+}
+
+/// Outward bounds for the exact product of two finite doubles. A rounded
+/// zero from nonzero inputs retains an enclosure on the true sign side.
+#[must_use]
+pub fn product_bounds(a: f64, b: f64) -> (f64, f64) {
+    if !a.is_finite() || !b.is_finite() {
+        return (f64::NAN, f64::NAN);
+    }
+    let p = a * b;
+    if a == 0.0 || b == 0.0 || a.abs() == 1.0 || b.abs() == 1.0 {
+        return (p, p);
+    }
+    if p == 0.0 {
+        return signed_underflow(a, b);
+    }
+    rounded_pair(p)
+}
+
+/// Outward bounds for the exact quotient of finite doubles with nonzero
+/// divisor. Division by exactly ±1 preserves the exact value.
+#[must_use]
+pub fn quotient_bounds(a: f64, b: f64) -> (f64, f64) {
+    if !a.is_finite() || !b.is_finite() || b == 0.0 {
+        return (f64::NAN, f64::NAN);
+    }
+    let q = a / b;
+    if a == 0.0 || b.abs() == 1.0 {
+        return (q, q);
+    }
+    if q == 0.0 {
+        return signed_underflow(a, b);
+    }
+    rounded_pair(q)
+}
+
+fn signed_underflow(a: f64, b: f64) -> (f64, f64) {
+    let min_subnormal = f64::from_bits(1);
+    if a.is_sign_positive() == b.is_sign_positive() {
+        (0.0, min_subnormal)
+    } else {
+        (-min_subnormal, 0.0)
+    }
+}
 
 /// The answer of comparing a certified quantity with a tolerance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,4 +284,8 @@ pub fn scaled(x: Bounded, s: f64) -> Bounded {
 #[cfg(test)]
 #[path = "certified_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "certified__scalar_enclosure_tests.rs"]
+mod scalar_enclosure_tests;
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

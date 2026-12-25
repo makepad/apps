@@ -633,6 +633,18 @@ pub fn ray_meets_box(
     )
 }
 
+/// Whether `point` may lie within `reach` of a point the box from `min` to `max` holds up to the
+/// rounding of working it out, through [`Extent3d::may_reach_point`]: `false` only when it lies
+/// farther than that, with a margin for rounding, on some axis. Conservative (`true`) on an empty
+/// box, numbers that are not finite, a negative `reach` and huge coordinates.
+#[must_use]
+pub fn point_may_reach_box(min: [f64; 3], max: [f64; 3], point: [f64; 3], reach: f64) -> bool {
+    let [min_x, min_y, min_z] = min;
+    let [max_x, max_y, max_z] = max;
+    Extent3d::from_bounds(min_x, min_y, min_z, max_x, max_y, max_z)
+        .may_reach_point(vec3(point), reach)
+}
+
 /// Where the forward ray from `origin` along `direction` enters the box from `min` to `max`,
 /// inflated as [`ray_meets_box`] inflates it, through [`Extent3d::ray_entry`]: the distance
 /// along the ray (whatever the length of `direction`), 0 from inside, `None` exactly where
@@ -703,9 +715,9 @@ pub fn pivot_displacement(matrix: &Matrix, pivot: [f64; 3]) -> Result<[f64; 3]> 
     Ok(d)
 }
 
-/// Cosine of the angle between two directions, computed by the kernel.
+/// Cosine of the angle between two directions ([`cad_geom::affine::direction_cosine`]).
 pub fn direction_cosine(a: [f64; 3], b: [f64; 3]) -> Option<f64> {
-    vec3(a).direction_cosine(vec3(b), 1e-9)
+    cad_geom::affine::direction_cosine(a, b)
 }
 
 /// `direction`, reversed when it points more than a right angle away from `like`, through
@@ -715,6 +727,15 @@ pub fn direction_cosine(a: [f64; 3], b: [f64; 3]) -> Option<f64> {
 pub fn same_sense(direction: [f64; 3], like: [f64; 3]) -> Option<[f64; 3]> {
     let d = vec3(direction).with_sense_of(vec3(like))?;
     Some([d.x, d.y, d.z])
+}
+
+/// The least turn taking direction `from` onto `to`: the unit axis it turns about, along `from` ×
+/// `to`, and its angle, 0 to pi. Where they are parallel or opposite (the cross product no longer
+/// than 1e-9) the axis is one square to `from`, so a half turn about it reverses `from`. `None`
+/// when either has no length or a number not finite.
+pub fn turn_between(from: [f64; 3], to: [f64; 3]) -> Option<([f64; 3], f64)> {
+    let (axis, angle) = vec3(from).least_turn_to(vec3(to))?;
+    Some(([axis.x, axis.y, axis.z], angle))
 }
 
 /// Express a planar point in units of an axis-aligned chord, with its nose at x = 0, through the

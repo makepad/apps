@@ -214,6 +214,84 @@
             .is_none());
     }
 
+    /// An imported DXF's arc of radius 914 mm over 0.042 degrees, its middle point 2e-10 mm off
+    /// the chord's bisector (legs 4.1e-10 apart), extruded: a cylinder that lies on its form.
+    #[test]
+    fn a_nearly_straight_extruded_arc_is_a_cylinder_on_its_form() {
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as Nurb;
+        use crate::surface::implicit::{lies_on, AnalyticSupport};
+        let k = kernel();
+        let w = 0.999_999_932_288_002_3;
+        let arc = [
+            (-0.726_592_329_545_042, -0.663_054_545_454_542_7, 1.0),
+            (-0.957_803_291_296_617_6, -0.418_702_097_341_421_05, w),
+            (-1.189_194_034_090_625_5, -0.174_519_886_363_658_4, 1.0),
+        ];
+        let net = arc
+            .into_iter()
+            .map(|(x, y, w)| {
+                vec![
+                    CPoint::new(x * w, y * w, 0.6 * w, w),
+                    CPoint::new(x * w, y * w, w, w),
+                ]
+            })
+            .collect();
+        let length = 2.0 * 3.68e-4 * 914.0;
+        let nurb = Nurb::new(
+            net,
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, length, length, length],
+            vec![0.0, 0.0, 0.4, 0.4],
+        )
+        .unwrap();
+        let form = BSplineSurface::from_nurb(nurb, false);
+        let cone = Cone::is_nurb_surface_cylinder(&k, &form, 1.0)
+            .unwrap()
+            .expect("a cylinder");
+        let surface = crate::surface::surface::Surface::from(cone);
+        let support = AnalyticSupport::of(&surface).expect("an analytic surface");
+        assert!(lies_on(&form, &support.implicit()).unwrap(), "{support:?}");
+        let (AnalyticSupport::Cylinder { placement, radius }
+        | AnalyticSupport::Cone {
+            placement,
+            base_radius: radius,
+            ..
+        }) = support
+        else {
+            panic!("{support:?}");
+        };
+        assert!((radius - 914.0).abs() < 1.0, "{radius}");
+        let axis = placement.z_axis();
+        assert!(axis.x.abs() < 1e-15 && axis.y.abs() < 1e-15, "{axis:?}");
+    }
+
+    /// A rational quadratic of half sweep 78 degrees whose middle point is moved along the chord
+    /// by twice the point zero: within the chord test's bound, so the arc is recovered.
+    #[test]
+    fn a_wide_arc_with_its_middle_point_off_the_bisector_is_a_chord_arc() {
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::CPoint;
+        let k = kernel();
+        let (r, half) = (10.0_f64, 78.0_f64.to_radians());
+        let (sin, cos) = det::sin_cos(half);
+        let w = cos;
+        let (x, y) = (r * cos, r * sin);
+        let zero = EFF_ZERO * 100.0 * (1.0 + 2.0 * y);
+        let arc = [(x, -y, 1.0), (r / w, 2.0 * zero, w), (x, y, 1.0)];
+        let points = arc
+            .into_iter()
+            .map(|(x, y, w)| CPoint::new(x * w, y * w, 0.0, w))
+            .collect();
+        let nurb = NurbCurve::new(points, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
+        let curve = BSplineCurve::from_nurb(nurb, 3, false);
+        let arc = iso_arc_from_chord(&k, &curve, zero, Some(Vec3::new(0.0, 0.0, 1.0)))
+            .unwrap()
+            .expect("an arc");
+        assert!((arc.radius - r).abs() < 1e-9, "{}", arc.radius);
+    }
+
     /// #16488: a form whose rows are not exact translates. A unit-radius arc of 1 rad about
     /// the x axis, extruded 1 mm along x, whose top row is turned about the axis by `turn`.
     /// The recogniser holds the arcs' X axes to `EFF_ZERO_SQRT` radians, so a turn of half
@@ -315,6 +393,90 @@
             assert!((found.bot_radius() - cone.bot_radius()).abs() < 1e-9);
             assert!((found.top_radius() - cone.top_radius()).abs() < 1e-9);
             assert_eq!(found.rev().swap_uv(), swap);
+        }
+    }
+
+    /// A cone whose narrow end is 3.8e-6 from its apex (radius 3.76e-6, then 3.175 at 1.9077
+    /// up: a half-angle of 59 degrees), recognised from its own NURB at the origin, 100 mm and
+    /// 1,000 mm from it, with its axis along y and its x-axis along z. Its frame and the
+    /// angles of its parameters are taken where they keep their digits (the larger end
+    /// circle's x-axis; the larger end circle's sweep angles), so the recognised cone's
+    /// formula agrees with its own NURB at the converted parameters (test 8 of the surface
+    /// check) and with the input net, within that test's tolerance, wherever it sits. Taken
+    /// from the narrow end circle, whose x-axis and angles carry the coordinates' rounding
+    /// over 3.76e-6, the formula was 7.2e-9 from its own NURB at 100 mm (gate 1.05e-9).
+    #[test]
+    fn a_cone_ending_near_its_apex_is_recognised_wherever_it_sits() {
+        use crate::surface::surface::{Surface, SurfaceKind};
+        let k = kernel();
+        let (bot, top, height) = (3.760_021e-6, 3.175, 1.907_730_211);
+        // each orientation of the net, its parameters as made and stretched to [0, 1e9]
+        let forms = [false, true].into_iter().flat_map(|swap| {
+            [false, true]
+                .into_iter()
+                .flat_map(move |inside| [false, true].map(|stretched| (swap, inside, stretched)))
+        });
+        for (at, (swap, inside, stretched)) in [0.0, 100.0, 1000.0]
+            .into_iter()
+            .flat_map(|at| forms.clone().map(move |form| (at, form)))
+        {
+            let place = Axis2Placement::new(
+                Point3::new(-at, -1.05 * at, 0.76 * at),
+                Vec3::new(0.0, 0.0, 1.0),
+                Vec3::new(1.0, 0.0, 0.0),
+            );
+            let mut cone =
+                Cone::create_canonical(&k, &place, bot, top, height, swap, inside).unwrap();
+            if stretched {
+                cone.reparameterize(&k, &Extent2d::from_bounds(0.0, 0.0, 1.0e9, 1.0e9))
+                    .unwrap();
+            }
+            let net = cone.rev().base();
+            let found = Cone::is_nurb_surface_cone(&k, net, 1.0).unwrap().unwrap();
+            let s = Surface::new(SurfaceKind::Cone(Box::new(found)));
+            let SurfaceKind::Cone(c) = s.kind() else {
+                unreachable!()
+            };
+            let anal = c.rev().step_uv_domain();
+            for (fu, fv) in [(0.4567, 0.7654), (0.1, 0.05), (0.9, 0.95), (0.5, 0.5)] {
+                let step_uv = anal.evaluate(fu, fv);
+                let nurb_uv = s.convert_uv_from_step_to_nurbs(&k, step_uv).unwrap();
+                let p = s.evaluate_step_point(&k, step_uv).unwrap();
+                let gate = EFF_ZERO * 10.0 * (1.0 + p.max_dimension());
+                let own = p.distance(s.evaluate_point(&k, nurb_uv).unwrap());
+                let form = p.distance(net.evaluate_point(nurb_uv).unwrap());
+                let case = format!("{at} mm {swap} {inside} {stretched} ({fu}, {fv})");
+                assert!(own <= gate, "{case}: {own:e} from its NURB, gate {gate:e}");
+                assert!(
+                    form <= gate,
+                    "{case}: {form:e} from the input, gate {gate:e}"
+                );
+            }
+        }
+    }
+
+    /// A line through the axis sweeps a double cone: its end circles start half a turn apart,
+    /// which `twisted` refuses before either one's x-axis is taken, however narrow the near one.
+    #[test]
+    fn a_double_cone_through_its_apex_is_not_recognised_as_a_cone() {
+        use crate::curve::line::Line;
+        use crate::surface::surf_of_revolution::SurfOfRevolution;
+        let k = kernel();
+        let origin = Vec3::new(128.0, 0.0, 0.0);
+        for near in [1.0 / 262_144.0, 1.0] {
+            let mut l = Line::from_points(
+                origin + Vec3::new(near, 0.0, 0.0),
+                origin + Vec3::new(-4.0, 0.0, 2.0),
+                3,
+            );
+            l.make_nurb().unwrap();
+            let domain = Extent2d::from_bounds(0.0, 0.0, 360.0, 1.0);
+            let mut s =
+                SurfOfRevolution::new(&k, Curve::from(l), origin, Vec3::X, Vec3::Y, domain, false)
+                    .unwrap();
+            s.make_nurb(&k).unwrap();
+            let found = Cone::is_nurb_surface_cone(&k, s.base(), 1.0).unwrap();
+            assert!(found.is_none(), "near radius {near}");
         }
     }
 
@@ -1069,6 +1231,54 @@
         assert!(trunc.top_radius().abs() < 1e-12);
     }
 
+    /// tangency-labs/solidcraft#34135: the inner cone of a hollowed r 20000 cylinder, its rim
+    /// chamfered 3000 by 4000, 100 m from the origin and seamed at 0.6131 rad. The cone r
+    /// 20000 at height 26000 and 17000 at 30000 (0.75 in per unit up, its unit normal 0.8 out
+    /// and 0.6 up), offset 5999.99 inwards and trimmed to a band 0.004 high, is the cone of
+    /// radius `20000 - 0.8 * 5999.99 - 0.75 (h - (26000 - 0.6 * 5999.99))` at height `h`. The
+    /// move of its generator rounded the line's direction in far coordinates, and the band's
+    /// form, rebuilt from that line, was 1.9e-8 off.
+    #[test]
+    fn issue_34135_far_offset_cone_trimmed_to_a_band_stays_on_its_cone() {
+        let k = kernel();
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        for base in [Vec3::ZERO, Vec3::new(100_000.0, -200_000.0, 50_000.0)] {
+            for seam in [0.0, 0.6131] {
+                let x = Vec3::new(det::cos(seam), det::sin(seam), 0.0);
+                let frame = Axis2Placement::new(base + 26_000.0 * z, x, z.cross(x));
+                let cone =
+                    Cone::create_canonical(&k, &frame, 20_000.0, 17_000.0, 4_000.0, false, false)
+                        .unwrap();
+                let mut offset = cone
+                    .create_offset_surface(&k, -5_999.99, 1e-6)
+                    .unwrap()
+                    .unwrap();
+                let whole = offset.rev().base().natural_uv_domain();
+                let (lo, span) = (whole.min(), whole.v_interval().length());
+                let band = Extent2d::from_bounds(
+                    lo.x,
+                    lo.y + 0.4 * span,
+                    whole.max().x,
+                    lo.y + 0.400_001 * span,
+                );
+                offset.trim_with_domain(&k, &band).unwrap();
+                // the net's points on the surface: those of weight 1 (the arcs' ends)
+                let mut on = 0;
+                for p in offset.rev().base().gw_nurb().unwrap().rows().flatten() {
+                    if p.w == 1.0 {
+                        let d = Vec3::new(p.x, p.y, p.z) - base;
+                        let want =
+                            20_000.0 - 0.8 * 5_999.99 - 0.75 * (d.z - (26_000.0 - 0.6 * 5_999.99));
+                        let off = Vec3::new(d.x, d.y, 0.0).length() - want;
+                        assert!(off.abs() < 1e-9, "base {base:?} seam {seam}: {off:e} off");
+                        on += 1;
+                    }
+                }
+                assert!(on >= 4, "base {base:?} seam {seam}: {on} points");
+            }
+        }
+    }
+
     /// The offset of a cone truncated at its new apex is reparameterised to the matching
     /// part of this NURB domain, anchored at the end that survives (an inside-out cone's
     /// NURB runs the generator backwards), so a point of the kept cone keeps its
@@ -1207,14 +1417,13 @@
 
     /// solidcore#3472: [`Cone::moved_parameter_gap`] bounds how far the cone moved along its
     /// axis to its apex lies from this one moved, at the same parameters. On a full turn from
-    /// 0° (as built, swapped, inside out, or reversed and rebuilt) the moved cone is this
-    /// one's points moved, to the rounding. On a quarter turn, on a full turn that starts at
-    /// another angle, and on a full turn trimmed to a part, the moved cone is a full turn
-    /// reparameterised onto this cone's NURB domain, its parameters at other angles: the
-    /// bound is more than 1 (the points are up to about 8 apart, radii 4 and 2) or there is
-    /// none.
+    /// 0° (as built, swapped, inside out, or reversed and rebuilt), and (#31521) on a quarter
+    /// turn and a turn that starts at another angle, the moved cone is this one's points
+    /// moved, to the rounding; so it is where an arc's weight is a few last bits off the one
+    /// built for its angle. On a quarter turn whose arc has other weights (the same arc,
+    /// its parameters at other angles) there is no bound.
     #[test]
-    fn the_moved_cone_keeps_its_parameters_only_on_the_full_turn_it_is_built_as() {
+    fn the_moved_cone_keeps_its_parameters_on_the_sweep_it_is_built_as() {
         use crate::surface::surface::{Surface, SurfaceKind};
         let k = kernel();
         let bounded = |start: f64, end: f64, swap: bool, inside: bool| {
@@ -1238,6 +1447,10 @@
             canonical(&k, 4.0, 2.0, 2.0, false, false),
             canonical(&k, 2.0, 4.0, 2.0, true, true),
             bounded(0.0, 360.0, false, true),
+            bounded(0.0, 90.0, false, false),
+            bounded(0.0, 90.0, true, false),
+            bounded(30.0, 200.0, false, true),
+            bounded(-180.0, 180.0, false, false),
         ];
         for p in [SurfParamType::U, SurfParamType::V] {
             let mut s = Surface::from(canonical(&k, 4.0, 2.0, 2.0, false, false));
@@ -1247,37 +1460,37 @@
             };
             kept.push((**c).clone());
         }
-        let mut lost = vec![
-            bounded(0.0, 90.0, false, false),
-            bounded(0.0, 90.0, true, false),
-            bounded(30.0, 200.0, false, true),
-            bounded(-180.0, 180.0, false, false),
-        ];
-        let mut s = Surface::from(canonical(&k, 4.0, 2.0, 2.0, false, false));
-        let d = s.natural_uv_domain_with_nurb(&k).unwrap();
-        let mut part = Extent2d::from_bounds(0.1, d.min().y, 0.4, d.max().y);
-        s.trim_with_domain(&k, &mut part).unwrap();
-        let SurfaceKind::Cone(c) = s.kind() else {
-            panic!("not a cone");
+        // the quarter's three sweep rows scaled
+        let scaled = |scales: [f64; 3]| {
+            let mut c = bounded(0.0, 90.0, false, false);
+            let nurb = c.rev.base.nurb.as_mut().unwrap();
+            assert_eq!((nurb.n(), nurb.m()), (2, 1));
+            for (i, scale) in scales.into_iter().enumerate() {
+                for j in 0..=1 {
+                    let p = nurb.cpt_mut(i, j).unwrap();
+                    p.x *= scale;
+                    p.y *= scale;
+                    p.z *= scale;
+                    p.w *= scale;
+                }
+            }
+            c
         };
-        lost.push((**c).clone());
+        kept.push(scaled([1.0, 1.0 + 16.0 * f64::EPSILON, 1.0]));
+        // by 1, 2 and 4: the same arc, run otherwise
+        let lost = scaled([1.0, 2.0, 4.0]);
         for shift in [-4.2, 1.5] {
             for (n, cone) in kept.iter().enumerate() {
                 let moved = cone.moved_along_axis_to_apex(&k, shift).unwrap().unwrap();
                 let gap = cone.moved_parameter_gap(&moved, shift);
                 assert!(
                     gap.is_some_and(|g| g < 1e-12),
-                    "full turn {n}, shift {shift}: {gap:?}"
+                    "cone {n}, shift {shift}: {gap:?}"
                 );
             }
-            for (n, cone) in lost.iter().enumerate() {
-                let moved = cone.moved_along_axis_to_apex(&k, shift).unwrap().unwrap();
-                let gap = cone.moved_parameter_gap(&moved, shift);
-                assert!(
-                    gap.is_none_or(|g| g > 1.0),
-                    "part or other start {n}, shift {shift}: {gap:?}"
-                );
-            }
+            let moved = lost.moved_along_axis_to_apex(&k, shift).unwrap().unwrap();
+            let gap = lost.moved_parameter_gap(&moved, shift);
+            assert!(gap.is_none(), "other weights, shift {shift}: {gap:?}");
         }
     }
 
@@ -1290,7 +1503,8 @@
     /// alone, as for a full apex cone. The
     /// offset is `S + d n` at the same parameters, with the closed-form unit normal
     /// `(cos(semi) cos(t), cos(semi) sin(t), -sin(semi))` of the identity-placed cone.
-    /// The mirror cone (bot 2, top 1) collapses at its top by the same amount.
+    /// The mirror cone (bot 2, top 1) collapses at its top by the same amount. #31521: so it
+    /// is on a cone that sweeps less than a full turn or starts at another angle.
     #[test]
     fn offset_truncation_of_a_truncated_cone_keeps_its_slope() {
         let k = kernel();
@@ -1302,8 +1516,25 @@
         // unrounded height is 2.58474)
         assert!((kept_radius - 0.8616).abs() < 5e-5, "{kept_radius}");
         assert!((want_height - 2.5848).abs() < 3.0 * 5e-5, "{want_height}");
-        for (bot, top) in [(1.0, 2.0), (2.0, 1.0)] {
-            let cone = canonical(&k, bot, top, 3.0, false, false);
+        let sweeps = [(0.0, 360.0), (0.0, 90.0), (30.0, 200.0)];
+        for ((bot, top), (start, end)) in [(1.0, 2.0), (2.0, 1.0)]
+            .into_iter()
+            .flat_map(|radii| sweeps.map(|sweep| (radii, sweep)))
+        {
+            let mut cone = Cone::new_bounded(
+                Vec3::ZERO,
+                Vec3::X,
+                Vec3::Y,
+                bot,
+                top,
+                start,
+                end,
+                3.0,
+                false,
+                false,
+                false,
+            );
+            cone.make_nurb(&k).unwrap();
             let off = cone.create_offset_surface(&k, d, 1e-6).unwrap().unwrap();
             let height = off.height(&k).unwrap();
             assert!(
@@ -1339,7 +1570,7 @@
                 let want = s + d * n;
                 assert!(
                     o.distance(want) < 1e-12,
-                    "bot {bot} top {top} at {uv:?}: offset {o:?}, S + d n {want:?}"
+                    "bot {bot} top {top} over {start}..{end} at {uv:?}: offset {o:?}, S + d n {want:?}"
                 );
             }
         }
@@ -1734,6 +1965,249 @@
             assert!(
                 valid && failed.is_empty(),
                 "{origin:?} r={radius} end={end_ang}: {failed:?}"
+            );
+        }
+    }
+
+    /// #31451: a quarter cylinder turned and moved far from the origin, its net's coordinates
+    /// rounded there, is recognised with one radius at both ends. Its two end circles read radii
+    /// that differ by the coordinates' rounding (1e-10 at 2e5), which the test by radius alone
+    /// took for a taper: a cone with its apex 1e12 away. A real taper of 1e-7, some 300 times
+    /// that rounding at 2e5, stays a cone.
+    #[test]
+    fn a_turned_cylinder_far_from_the_origin_has_one_radius() {
+        let k = kernel();
+        let mut read_apart = 0;
+        for (n, at) in [1e4, 5e4, 2e5]
+            .into_iter()
+            .flat_map(|far| (0..8_u8).map(move |n| (n, far)))
+        {
+            let angle = 0.3 + 0.7 * f64::from(n);
+            let z = Vec3::new(det::cos(angle), 0.6, det::sin(angle))
+                .unitize()
+                .unwrap();
+            let x = z.cross(Vec3::new(0.2, -0.5, 0.8)).unitize().unwrap();
+            let origin = Point3::new(0.7 * at, -at, 0.4 * at);
+            let quarter = |top: f64| {
+                let mut cone = Cone::new_bounded(
+                    origin,
+                    x,
+                    z.cross(x),
+                    5.0,
+                    top,
+                    0.0,
+                    90.0,
+                    25.0,
+                    false,
+                    false,
+                    false,
+                );
+                cone.make_nurb(&k).unwrap();
+                cone.rev().base().clone()
+            };
+            let straight = quarter(5.0);
+            let found = Cone::is_nurb_surface_cone(&k, &straight, 1.0)
+                .unwrap()
+                .unwrap();
+            assert_eq!(found.bot_radius(), found.top_radius(), "{at} {n}");
+            assert!(found.is_cylinder(), "{at} {n}");
+            assert!((found.bot_radius() - 5.0).abs() < 1e-9, "{at} {n}");
+
+            // the net does read two radii apart by more than the test by radius allows
+            let uv = straight.natural_uv_domain();
+            let end = |v: f64| {
+                let p = straight.evaluate_point(Point2::new(uv.min().x, v)).unwrap();
+                let (radius, _) = line_point_distance(origin, z, p);
+                radius
+            };
+            if (end(uv.min().y) - end(uv.max().y)).abs() > EFF_ZERO * 6.0 {
+                read_apart += 1;
+            }
+
+            let tapered = Cone::is_nurb_surface_cone(&k, &quarter(5.0 - 1e-7), 1.0)
+                .unwrap()
+                .unwrap();
+            assert!(!tapered.is_cylinder(), "{at} {n}");
+        }
+        assert!(read_apart > 0);
+    }
+
+    /// #31451: a cone's distance along its own axis doesn't round its radii, so it doesn't make a
+    /// real taper look like rounding. 1e8 along the axis, where a coordinate's rounding step is
+    /// 1.5e-8, radii of 1000 and 1000 - 1e-7 stay apart, along each coordinate axis.
+    #[test]
+    fn a_taper_far_out_along_the_axis_stays_a_cone() {
+        let k = kernel();
+        for (z, x) in [(Vec3::X, Vec3::Y), (Vec3::Y, Vec3::Z), (Vec3::Z, Vec3::X)] {
+            let mut cone = Cone::new_bounded(
+                Vec3::ZERO + z * 1e8,
+                x,
+                z.cross(x),
+                1000.0,
+                1000.0 - 1e-7,
+                0.0,
+                90.0,
+                1000.0,
+                false,
+                false,
+                false,
+            );
+            cone.make_nurb(&k).unwrap();
+            let found = Cone::is_nurb_surface_cone(&k, cone.rev().base(), 1.0)
+                .unwrap()
+                .unwrap();
+            assert!(!found.is_cylinder(), "{z:?}");
+            let taper = found.bot_radius() - found.top_radius();
+            assert!((taper - 1e-7).abs() < 1e-11, "{z:?}: {taper:e}");
+        }
+    }
+
+    /// A tall small-radius cylinder or cone far from the origin (#29848): rational-weight
+    /// rounding on the arc's middle control point (`~1-2 ULP` of the world coordinate) is
+    /// divided by the small radius when forming `top.frame.x_axis()`, leaving a small
+    /// component along the axis. Keeping the canonical Z axis aligned with the ruling (and
+    /// the cone axis) prevents `new_cylinder_bounded` / `new_bounded` from tilting the
+    /// generator off the NURBS form over the tall height (`SmSurfOfRevolution::Test #10`).
+    #[test]
+    fn tall_thin_cylinder_and_cone_far_from_origin_keep_axis_and_pass_assert_valid() {
+        use crate::geom::assert_array::{AssertArray, ObjectKey};
+        use crate::surface::surface::Surface;
+
+        let k = kernel();
+        // Axis-aligned (from offsetting a r=3000.01 fillet inward by 3000.0 at 60 m scale)
+        // and oblique-axis tall thin cylinders.
+        let oblique_z = Vec3::new(0.6, 0.8, 0.0);
+        let oblique_x = Vec3::new(-0.8, 0.6, 0.0);
+        let oblique_y = oblique_z.cross(oblique_x);
+        let cases = [
+            (
+                "axis-aligned offset",
+                Point3::new(56999.99, 36999.99, 3000.0),
+                Vec3::X,
+                Vec3::Y,
+                Vec3::Z,
+            ),
+            (
+                "oblique offset",
+                Point3::new(56999.99, 36999.99, 3000.0),
+                oblique_x,
+                oblique_y,
+                oblique_z,
+            ),
+        ];
+        for (label, origin, x, y, expected_z) in cases {
+            let mut outer = Cone::new_cylinder_bounded(
+                origin, x, y, 3000.01, 0.0, 90.0, 22000.0, false, false, false,
+            );
+            outer.make_nurb(&k).unwrap();
+            let inner = outer
+                .create_offset_surface(&k, -3000.0, 0.0)
+                .unwrap()
+                .expect("offset cylinder");
+            let nurbs = inner.rev().base().clone();
+            let found = Cone::is_nurb_surface_cylinder(&k, &nurbs, 1.0)
+                .unwrap()
+                .expect("recognised cylinder");
+            let found_z = found.rev().position().z_axis();
+            assert!(
+                (found_z - expected_z).length() < 1e-12,
+                "{label}: axis tilted: {found_z:?} vs {expected_z:?}"
+            );
+            let surface = Surface::from(found);
+            let mut reports = AssertArray::new();
+            let valid = surface
+                .assert_valid(&k, Some(&mut reports), 3, ObjectKey(1))
+                .unwrap();
+            let failed: Vec<_> = reports.reports().iter().filter(|r| !r.ok).collect();
+            assert!(
+                valid && failed.is_empty(),
+                "{label}: assert_valid failed: {failed:?}"
+            );
+        }
+
+        // Tall narrow cone far from the origin recognised by `is_nurb_surface_cone`.
+        let mut outer_cone = Cone::new_bounded(
+            Point3::new(56999.99, 36999.99, 3000.0),
+            Vec3::X,
+            Vec3::Y,
+            3000.01,
+            3000.02,
+            0.0,
+            90.0,
+            22000.0,
+            false,
+            false,
+            false,
+        );
+        outer_cone.make_nurb(&k).unwrap();
+        let inner_cone = outer_cone
+            .create_offset_surface(&k, -3000.0, 0.0)
+            .unwrap()
+            .expect("offset cone");
+        let found_cone = Cone::is_nurb_surface_cone(&k, inner_cone.rev().base(), 1.0)
+            .unwrap()
+            .expect("recognised cone");
+        let found_cone_z = found_cone.rev().position().z_axis();
+        assert!(
+            (found_cone_z - Vec3::Z).length() < 1e-10,
+            "cone axis tilted: {found_cone_z:?}"
+        );
+        let cone_surface = Surface::from(found_cone);
+        let mut reports = AssertArray::new();
+        let valid = cone_surface
+            .assert_valid(&k, Some(&mut reports), 3, ObjectKey(1))
+            .unwrap();
+        let failed: Vec<_> = reports.reports().iter().filter(|r| !r.ok).collect();
+        assert!(
+            valid && failed.is_empty(),
+            "cone assert_valid failed: {failed:?}"
+        );
+    }
+
+    /// A near-apex cone whose end radius sits in the window between `scaled_zero / 100`
+    /// and `scaled_zero` (too small to fit as an arc, yet longer than the tighter
+    /// degeneracy tolerance) must still be recognised as an apex cone, while a real tiny
+    /// end circle far from the origin keeps its nonzero radius.
+    #[test]
+    fn near_apex_cone_within_scaled_zero_stays_recognised() {
+        let k = Kernel::default();
+        let pos = Axis2Placement::IDENTITY;
+        for t in [0.0, 3e-13, 3e-12, 3e-11] {
+            let top_tiny = Cone::create_canonical(&k, &pos, 2.0, t, 3.0, false, false).unwrap();
+            let got = Cone::is_nurb_surface_cone(&k, top_tiny.rev().base(), 1.0)
+                .unwrap()
+                .unwrap_or_else(|| panic!("cone with top radius {t:e} must be recognised"));
+            assert!(
+                (got.bot_radius() - 2.0).abs() < 1e-6 && got.top_radius() <= 1e-9,
+                "top t={t:e}: bot={} top={}",
+                got.bot_radius(),
+                got.top_radius()
+            );
+
+            let bot_tiny = Cone::create_canonical(&k, &pos, t, 2.0, 3.0, false, false).unwrap();
+            let got_bot = Cone::is_nurb_surface_cone(&k, bot_tiny.rev().base(), 1.0)
+                .unwrap()
+                .unwrap_or_else(|| panic!("cone with bot radius {t:e} must be recognised"));
+            assert!(
+                (got_bot.top_radius() - 2.0).abs() < 1e-6 && got_bot.bot_radius() <= 1e-9,
+                "bot t={t:e}: bot={} top={}",
+                got_bot.bot_radius(),
+                got_bot.top_radius()
+            );
+        }
+
+        // A real tiny-tip cone far from the origin whose tip radius sits below `scaled_zero`
+        // (|y| = 400_000 -> scaled_zero ~ 8e-5, r_top = 2e-5) must never be collapsed into a
+        // zero-radius apex cone.
+        let far_pos = Axis2Placement::new(Point3::new(0.0, 400_000.0, 0.0), Vec3::X, Vec3::Y);
+        let far = Cone::create_canonical(&k, &far_pos, 15.0, 2e-5, 20.0, false, false).unwrap();
+        if let Some(got_far) = Cone::is_nurb_surface_cone(&k, far.rev().base(), 1.0).unwrap() {
+            assert!(
+                (got_far.bot_radius() - 15.0).abs() < 1e-6
+                    && (got_far.top_radius() - 2e-5).abs() < 1e-9,
+                "far cone must keep its tip radius, not collapse to an apex: bot={} top={}",
+                got_far.bot_radius(),
+                got_far.top_radius()
             );
         }
     }

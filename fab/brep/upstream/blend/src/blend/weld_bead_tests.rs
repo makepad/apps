@@ -1,5 +1,24 @@
 
-    use super::{overlap_in_part, turned_gap, Profile};
+    use super::{kept_with_gaps, overlap_in_part, turned_gap, Profile};
+
+    /// A gap is told only between stretches that are kept: an end facing a stretch that is no
+    /// joint is where the bead stops (`CodeRabbit` on #29090).
+    #[test]
+    fn a_gap_is_only_between_stretches_kept() {
+        let flags = |keep: [bool; 3]| -> Vec<(usize, [bool; 2])> {
+            kept_with_gaps(vec![0, 1, 2], |&i| Ok(keep[i])).unwrap()
+        };
+        assert_eq!(
+            flags([true, true, true]),
+            vec![(0, [false, true]), (1, [true, true]), (2, [true, false])]
+        );
+        // the last stretch is no joint: the middle one stops at its end, with no gap there
+        assert_eq!(
+            flags([true, true, false]),
+            vec![(0, [false, true]), (1, [true, false])]
+        );
+        assert_eq!(flags([false, true, false]), vec![(1, [false, false])]);
+    }
     use crate::blend::foot_blend::WELD_FIT_TOLERANCE;
     use crate::geom::vector3d::{Point3, Vec3};
 
@@ -95,6 +114,43 @@
         assert!(!overlap(&first, &second) && !overlap(&second, &first));
         let (near, far) = (joint(0.0, 40.0), joint(60.0, 100.0));
         assert!(!overlap(&near, &far) && !overlap(&far, &near));
+    }
+
+    /// A sagitta refusal where no sagitta builds (a bound of 0, below or not a number) has no
+    /// fit, and the readers that look on from it (`beads_apart`'s edges after it, the shaped
+    /// ends of `ends_at_sagitta_fit`) read it as a sagitta of 0, as they read the fit of 0 it
+    /// gave before. A leg below the body's resolution names no fit and does not say that no
+    /// leg builds either.
+    #[test]
+    fn where_no_sagitta_builds_the_sagitta_read_on_is_0() {
+        use super::{no_leg_below_resolution, sagitta_fit_of, sagitta_refusal, OP};
+        use crate::error::blend::BlendFailure;
+        use crate::error::{Bound, Failure, Fit, FitMeasure};
+        let edge = crate::topology::EdgeId::from_index(2);
+        for bound in [0.0, -1.0, f64::NAN] {
+            let refused = sagitta_refusal(edge, bound);
+            assert_eq!(refused.fit(), None, "{bound}");
+            assert_eq!(refused.none_builds(), Some(FitMeasure::Sagitta), "{bound}");
+            assert_eq!(sagitta_fit_of(&refused), Some(0.0), "{bound}");
+        }
+        let below = f64::from_bits(1.5f64.to_bits() - 1);
+        assert_eq!(sagitta_fit_of(&sagitta_refusal(edge, 1.5)), Some(below));
+        let no_leg = Failure::new(OP, BlendFailure::NoRoom(super::NoRoomReason::NoToeAtLeg))
+            .with_fit(Fit::closed(0.0, FitMeasure::Leg, Bound::AtMost, None))
+            .into_error();
+        let kept = no_leg_below_resolution(1e-6, no_leg);
+        assert_eq!((kept.fit(), kept.none_builds()), (None, None));
+    }
+
+    #[test]
+    fn least_corner_point_treats_signed_zeros_as_equal_and_survives_nan() {
+        let p = Point3::new(0.0, 0.0, 0.0);
+        let q = Point3::new(-0.0, 0.001, 0.0);
+        assert_eq!(super::least_corner_point([p, q]).unwrap().y, 0.0);
+        assert_eq!(super::least_corner_point([q, p]).unwrap().y, 0.0);
+        let nan = Point3::new(f64::NAN, 0.0, 0.0);
+        assert_eq!(super::least_corner_point([nan, q, p]), Some(p));
+        assert_eq!(super::least_corner_point([p, q, nan]), Some(p));
     }
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

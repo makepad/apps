@@ -124,6 +124,85 @@
     }
 
     #[test]
+    fn small_closed_form_round_moved_far_from_origin_recertifies() {
+        let (k, faces, inputs) = blob_round();
+        let mut pb = built(&k, &faces, &inputs);
+        // Scale to 0.2x (size ~2.0, radius 0.2) like #29322 so moving >= 9000 mm puts
+        // world-coordinate rounding past LEADER_REL * local_size.
+        pb.transform_at_depth(
+            &k,
+            &crate::geom::axis2_placement::Axis2Placement::default(),
+            Some(Vec3::new(0.2, 0.2, 0.2)),
+            0,
+        )
+        .unwrap();
+        let rx = Vec3::new(0.6, 0.72, 0.348_711_915_483_253_86)
+            .unitize()
+            .unwrap();
+        let ry = Vec3::new(-0.72, 0.6, 0.0).unitize().unwrap();
+        for &(dx, dy, dz, rotated) in &[
+            (9.0e3, 0.0, 0.0, false),
+            (1.0e4, 0.0, 0.0, false),
+            (-1.0e4, 0.0, 0.0, false),
+            (0.0, 1.0e4, 0.0, false),
+            (0.0, 0.0, 1.0e4, false),
+            (1.0e5, 0.0, 0.0, false),
+            (1.0e4, -5.0e3, 3.0e3, true),
+            (1.0e5, -5.0e4, 3.0e4, true),
+        ] {
+            let mut moved = pb.clone();
+            let (xd, yd) = if rotated {
+                (rx, ry)
+            } else {
+                (Vec3::X, Vec3::Y)
+            };
+            let place = crate::geom::axis2_placement::Axis2Placement::from_stored(
+                Vec3::new(dx, dy, dz),
+                xd,
+                yd,
+            );
+            moved.transform_at_depth(&k, &place, None, 0).unwrap();
+            let proved = super::super::recertify::recertify(&k, &moved).unwrap_or_else(|e| {
+                panic!("moved ({dx}, {dy}, {dz}, rotated={rotated}) should recertify: {e}")
+            });
+            assert!(
+                proved <= moved.bound(),
+                "moved ({dx}, {dy}, {dz}, rotated={rotated}): proved {proved} > bound {}",
+                moved.bound()
+            );
+        }
+
+        // A genuinely perturbed leader at 10 000 mm is still refused.
+        let mut tampered = pb.clone();
+        let place = crate::geom::axis2_placement::Axis2Placement::from_stored(
+            Vec3::new(1.0e4, 0.0, 0.0),
+            Vec3::X,
+            Vec3::Y,
+        );
+        tampered.transform_at_depth(&k, &place, None, 0).unwrap();
+        let lc = tampered.def.leader.canonical().unwrap();
+        let mut pts = lc.control_points.clone();
+        let mid = pts.len() / 2;
+        pts[mid] += Vec3::new(1.0e-5, 0.0, 0.0);
+        tampered
+            .def
+            .leader
+            .set_canonical(&CanonicalData {
+                dim: lc.dim,
+                degree: lc.degree,
+                control_points: &pts,
+                form: lc.form,
+                knot_multiplicities: &lc.knot_multiplicities,
+                knots: &lc.knots,
+                knot_type: lc.knot_type,
+                weights: (!lc.weights.is_empty()).then_some(lc.weights.as_slice()),
+                trim: None,
+            })
+            .unwrap();
+        assert!(super::super::recertify::recertify(&k, &tampered).is_err());
+    }
+
+    #[test]
     fn a_closed_form_net_moved_off_its_definition_is_refused() {
         let (k, faces, inputs) = blob_round();
         let pb = built(&k, &faces, &inputs);

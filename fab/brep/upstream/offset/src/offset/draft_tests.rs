@@ -1,5 +1,6 @@
 
     use super::*;
+    use crate::math::Point2;
     use crate::primitive::api_primitives::{create_box, create_cylinder, create_sphere};
     use crate::query::api_queries::face_bounding_box;
     use crate::surface::procedural_blend::convert::{draft_to_record};
@@ -49,6 +50,102 @@
 
     fn up() -> Draft {
         Draft::new(Point3::ZERO, Vec3::Z, Vec3::Z, THETA).unwrap()
+    }
+
+    /// #29728: two cubic pieces on knots (0 x4, 1 x3, 2 x4), so the joint is point 3, with
+    /// spans 1 and 1: `a = b = 1/2`, `N = 1 + 1/4 + 1/4 = 3/2`. The points run along x with
+    /// point 4 raised `h` in y, so `e = P3 - (P2 + P4)/2 = (0, -h/2, 0)`. Point 2 moves by
+    /// `a e / N = e / 3`, point 3 by `-e / N = -2e/3` and point 4 by `e / 3`, giving y values
+    /// `-h/6`, `h/3` and `5h/6`. That makes point 3 the middle of 2 and 4, tangent continuous.
+    /// The second column is the first raised 10 in z and moves alike. A raise of 1 (a
+    /// corner: it would move 1/3) is past a limit of 1e-6 and stays.
+    #[test]
+    fn a_drafted_walls_kinked_joint_is_made_tangent_continuous() {
+        let knots = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0];
+        let net = |h: f64| -> Vec<Vec<CPoint>> {
+            (0..7)
+                .map(|i| {
+                    let x = f64::from(i);
+                    let y = if i == 4 { h } else { 0.0 };
+                    vec![CPoint::new(x, y, 0.0, NOW), CPoint::new(x, y, 10.0, NOW)]
+                })
+                .collect()
+        };
+        let h = 3e-7;
+        let mut rows = net(h);
+        assert!(smooth_joints(&mut rows, &knots, 3, 1e-6));
+        for (i, y) in [(2, -h / 6.0), (3, h / 3.0), (4, 5.0 * h / 6.0)] {
+            for (c, z) in [(0, 0.0), (1, 10.0)] {
+                let p = rows[i][c];
+                assert!(
+                    (p.y - y).abs() <= 1e-20,
+                    "point {i}, column {c}: {} vs {y}",
+                    p.y
+                );
+                assert_eq!((p.x, p.z), (net(h)[i][c].x, z));
+            }
+        }
+        for ((before, at), after) in rows[2].iter().zip(&rows[3]).zip(&rows[4]) {
+            let mid = 0.5 * (before.y + after.y);
+            assert!((at.y - mid).abs() <= 1e-20);
+        }
+        // the other points, off the joint, are untouched
+        for i in [0, 1, 5, 6] {
+            assert_eq!(rows[i], net(h)[i]);
+        }
+
+        let mut corner = net(1.0);
+        assert!(!smooth_joints(&mut corner, &knots, 3, 1e-6));
+        assert_eq!(corner, net(1.0));
+    }
+
+    /// #28777 (review): a wall whose section is a circle's arc, kept as a spline. Its offsets are
+    /// the turned ones, rational, so the drafted wall is rational too: drafted 5 degrees about
+    /// `z = 0`, the quarter cylinder of radius 10 is the cone of radius `10 - z tan 5 degrees`,
+    /// and narrows to either side of the neutral plane alike.
+    #[test]
+    fn a_spline_quarter_cylinder_drafts_to_its_cone() {
+        let k = Kernel::default();
+        let w = core::f64::consts::FRAC_1_SQRT_2;
+        let row = |x: f64, y: f64, w: f64| {
+            vec![
+                CPoint::new(x * w, y * w, 0.0, w),
+                CPoint::new(x * w, y * w, 20.0 * w, w),
+            ]
+        };
+        let net = Nurb::new(
+            vec![row(10.0, 0.0, 1.0), row(10.0, 10.0, w), row(0.0, 10.0, 1.0)],
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        for swapped in [false, true] {
+            let mut net = net.clone();
+            if swapped {
+                net.swap_uv();
+            }
+            let source = Surface::from(BSplineSurface::from_nurb(net, false));
+            // the net's normal is outward, its transpose's inward
+            let wall = drafted_extrusion(&k, &source, !swapped, &up())
+                .unwrap()
+                .unwrap();
+            let definition = DraftDefinition::create(&k, &source, !swapped, up()).unwrap();
+            assert!(definition.recertify(&k, &wall).unwrap() <= wall_target(&k));
+            let form = as_b_spline(&k, &wall).unwrap().unwrap();
+            for i in 0..=8 {
+                for j in 0..=4 {
+                    let (s, t) = (f64::from(i) / 8.0, f64::from(j) / 4.0);
+                    let (u, v) = if swapped { (t, s) } else { (s, t) };
+                    let p = form.evaluate_point(Point2::new(u, v)).unwrap();
+                    let want = 10.0 - p.z * det::tan(THETA);
+                    let got = det::hypot(p.x, p.y);
+                    assert!((got - want).abs() <= wall_target(&k), "{got} vs {want}");
+                    assert!((p.z - 20.0 * t).abs() <= 1e-12);
+                }
+            }
+        }
     }
 
     #[test]

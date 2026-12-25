@@ -1,7 +1,7 @@
 
     use super::{
-        foot_on_cell, least_bound, on_rim, part_bound, toe_bound_over, wrapped, ArcBound,
-        BoundPiece, BoundSide, Ft, PiecePath, StripCover,
+        foot_on_cell, joint_pair_clears, least_bound, on_rim, part_bound, strip_margin,
+        toe_bound_over, wrapped, ArcBound, BoundPiece, BoundSide, Ft, PiecePath, StripCover,
     };
     use crate::blend::fillet_section::certificate::NurbsCurve;
     use crate::blend::fillet_section::interval::Ivl;
@@ -10,6 +10,39 @@
     use crate::geom::extent2d::Extent2d;
     use crate::geom::vector2d::Point2;
     use crate::math::det;
+
+    /// A pair of the joint's own edge is cleared without the generic proof only where a point
+    /// taken the pad about the curve is still within the band's margin `η` of its root:
+    /// `pad (1 + |m| |e′| / (m·e′)) < η`. A straight joint (`m = e′ = x`) with an edge's pad of
+    /// `1e-4` clears at a leg of 1 (`η = 0.01`); a loose imported edge (pad `1e-3`) at a leg of
+    /// 0.01 (`η = 1.25e-3`) does not (reach `2e-3`), nor does a joint whose `e′` turns over the
+    /// hull (`m·e′ ≥ 0.2`, `|m| ≈ 1.4`: reach `8 pad`) at a pad of `2e-4` on that leg, though it
+    /// does on the leg of 1. A box with `m·e′` not positive never clears.
+    #[test]
+    fn a_joint_pair_is_cleared_only_where_the_pad_stays_inside_the_band() {
+        let at = |v: f64| Ivl::new(v, v);
+        let x = V3 {
+            x: at(1.0),
+            y: at(0.0),
+            z: at(0.0),
+        };
+        assert!(joint_pair_clears(x, x, 1e-4, strip_margin(1.0)));
+        assert!(joint_pair_clears(x, x, 1e-3, strip_margin(1.0)));
+        assert!(!joint_pair_clears(x, x, 1e-3, strip_margin(0.01)));
+        let turning = V3 {
+            x: Ivl::new(0.2, 1.0),
+            y: Ivl::new(0.0, 0.98),
+            z: at(0.0),
+        };
+        assert!(joint_pair_clears(turning, x, 2e-4, strip_margin(1.0)));
+        assert!(!joint_pair_clears(turning, x, 2e-4, strip_margin(0.01)));
+        let across = V3 {
+            x: Ivl::new(-0.1, 1.0),
+            y: at(1.0),
+            z: at(0.0),
+        };
+        assert!(!joint_pair_clears(across, x, 0.0, strip_margin(1.0)));
+    }
 
     /// The strip's enclosure clears an edge's points only where they lie farther than the pad
     /// (the edge's and the face's tolerances) and the form's distance from the support
@@ -801,7 +834,8 @@
     }
 
     /// A side's proof is not empty. In a square corner between two planes the first side's
-    /// feet at a leg of 5 are proved between three of its stations. With the last station's
+    /// feet at a leg of 5 are proved between three of its stations, one piece between each
+    /// two (a straight joint on a plane, [`FootBlend::long_piece`]). With the last station's
     /// foot moved onto the other branch (across the edge, on the plane's continuation) they
     /// are not: a piece stays unproved, a miss, not a pass. And a station of the net is
     /// solved from the proved pieces: it has the feet a search finds, and with a side's
@@ -822,8 +856,9 @@
         }
         let work = blend.side_work(&k, 0, law, &stations).unwrap().unwrap();
         let proved = blend.prove_work(&k, 0, law, work).unwrap();
-        let pieces = proved.as_ref().map(|p| p.pieces.len());
-        assert!(pieces.is_ok_and(|n| n >= 2), "{proved:?}");
+        // the joint is straight on a plane: each stretch between stations is one piece
+        let pieces = proved.as_ref().map(|p| (p.pieces.len(), p.halvings));
+        assert!(pieces.is_ok_and(|n| n == (2, 0)), "{proved:?}");
         let last = stations.last_mut().unwrap();
         let [foot, _] = last.feet;
         last.feet = [last.root - (foot - last.root); 2];

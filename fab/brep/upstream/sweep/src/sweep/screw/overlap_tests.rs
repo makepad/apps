@@ -242,4 +242,27 @@
         assert!(section.closes(2, 3).is_ok());
     }
 
+    #[test]
+    fn closes_uses_relative_shift_across_turns_near_tolerance() {
+        // H = 0.5, pitch = 0.49999 at tol = 1e-5: 0.5 - 0.49999 rounds to slightly over 1e-5, so
+        // the overlap cut is kept. Shifting both ends independently by m * pitch before subtracting
+        // cancels across turns and misclassifies the kept corner as a line touch.
+        let profile = polygon(&[(0.0, 6.0), (0.0, 9.0), (0.5, 9.0), (0.5, 6.0)]);
+        let section = arrange(
+            &Kernel::default(),
+            &profile,
+            Point3::ZERO,
+            Vec3::Z,
+            Vec3::X,
+            0.49999,
+            3.0,
+            1e-5,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(section.reach(), 1);
+        assert!(section.min_arc_span() > 1e-5);
+        assert!(section.closes(2, 2).is_ok());
+    }
+
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

@@ -1,6 +1,159 @@
 
     use super::*;
 
+    /// The circle gate of the tube check: a circle made as a conic (rational quadratic arcs) is
+    /// an exact circle about its axis; a polynomial curve near it (as an imported part's fitted
+    /// edge may be) is not, nor is the circle about another axis.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_fitted_circle_is_not_taken_as_an_exact_one() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::nurbs::b_spline_curve::{BSplineCurve, NurbCircleParam};
+        let mut frame = Axis2Placement::IDENTITY;
+        frame
+            .set_canonical(
+                Vec3::new(0.0, 0.0, 4.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+            )
+            .unwrap();
+        let (o, a) = (Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        for (from, to) in [(0.0, 360.0), (0.0, 90.0), (30.0, 250.0)] {
+            let c = BSplineCurve::create_circle_segment(
+                3,
+                &frame,
+                2.0,
+                from,
+                to,
+                NurbCircleParam::Quadratic,
+            )
+            .unwrap();
+            let cn = NurbsCurve::of(&c).unwrap();
+            assert!(exact_circle_about(&cn, o, a), "{from}..{to}");
+            // the same circle about another axis is not this one
+            assert!(
+                !exact_circle_about(&cn, Vec3::new(0.1, 0.0, 0.0), a),
+                "{from}..{to}"
+            );
+        }
+        // the same axis line through another of its points, and the circle far along it: the
+        // gate is the circle's, wherever the axis is read from
+        let c = BSplineCurve::create_circle_segment(
+            3,
+            &frame,
+            2.0,
+            0.0,
+            90.0,
+            NurbCircleParam::Quadratic,
+        )
+        .unwrap();
+        let cn = NurbsCurve::of(&c).unwrap();
+        assert!(exact_circle_about(&cn, Vec3::new(0.0, 0.0, 10000.0), a));
+        let mut far = Axis2Placement::IDENTITY;
+        far.set_canonical(
+            Vec3::new(0.0, 0.0, 10000.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        )
+        .unwrap();
+        let c_far = BSplineCurve::create_circle_segment(
+            3,
+            &far,
+            1.0,
+            0.0,
+            90.0,
+            NurbCircleParam::Quadratic,
+        )
+        .unwrap();
+        let mut cn_far = NurbsCurve::of(&c_far).unwrap();
+        assert!(exact_circle_about(&cn_far, o, a));
+        // its middle control point moved off the tangents by 1e-7 of the radius: not a circle
+        let w1 = cn_far.pw[7];
+        cn_far.pw[5] += 1e-7 * w1;
+        assert!(!exact_circle_about(&cn_far, o, a));
+        // a quarter circle's data on unclamped knots is another curve (not on the circle)
+        let mut loose = NurbsCurve::of(&c).unwrap();
+        assert_eq!(loose.n, 3, "one Bezier span");
+        loose.u = vec![-2.0, -1.0, 0.0, 1.0, 2.0, 3.0];
+        assert!(!exact_circle_about(&loose, o, a));
+        // a polynomial (non-rational) curve on the same control points, as a fit of the circle
+        // without its weights: within a few percent of the circle, its curvature moving along it
+        let c = BSplineCurve::create_circle_segment(
+            3,
+            &frame,
+            2.0,
+            0.0,
+            360.0,
+            NurbCircleParam::Quadratic,
+        )
+        .unwrap();
+        let mut cn = NurbsCurve::of(&c).unwrap();
+        for q in cn.pw.chunks_exact_mut(4) {
+            let w = q[3];
+            for x in q.iter_mut().take(3) {
+                *x /= w;
+            }
+            q[3] = 1.0;
+        }
+        assert!(!exact_circle_about(&cn, o, a));
+    }
+
+    /// Why a fitted circle must not take the five-point closed form: a cubic B-spline through
+    /// nine points of a circle of radius 2 (the kind of edge an imported part carries) has a
+    /// curvature that moves between the points the closed form reads (the edge's ends, quarters
+    /// and middle). Somewhere between them it is larger than the largest of the five
+    /// enclosures, so there are distances `d` with `d |k| < 1` at all five points (the closed
+    /// form would call the tube regular there, where the arc of normals holds the direction to
+    /// the axis) while `d |k| > 1` elsewhere on the edge (the tube folds).
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::disallowed_methods)]
+    fn a_fitted_circles_curvature_peaks_between_the_points_the_closed_form_reads() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_fit::p1::ParamMethod;
+        let pts: Vec<Vec3> = (0..=8)
+            .map(|i| {
+                let t = f64::from(i) * core::f64::consts::PI / 4.0;
+                Vec3::new(2.0 * det::cos(t), 2.0 * det::sin(t), 4.0)
+            })
+            .collect();
+        let fit = BSplineCurve::create_interpolating_curve(
+            ParamMethod::ChordLength,
+            3,
+            3,
+            &pts,
+            &[],
+            None,
+            false,
+        )
+        .unwrap();
+        let cn = NurbsCurve::of(&fit).unwrap();
+        let (t0, t1) = (cn.u[cn.p], cn.u[cn.n]);
+        // |k| enclosed at one parameter, as tube_bounds reads it
+        let kmag = |t: f64| -> Ivl {
+            let ders = curve_derivs_over(&cn, Ivl::from(t), 2, None).unwrap();
+            let (d1, d2) = (ders[1], ders[2]);
+            let (c1, c2) = ([d1.x, d1.y, d1.z], [d2.x, d2.y, d2.z]);
+            let speed2 = dot(c1, c1);
+            let along = dot(c2, c1) / speed2;
+            norm(scale(sub3(c2, scale(c1, along)), Ivl::from(1.0) / speed2))
+        };
+        let five = (0..=4u32)
+            .map(|j| kmag(t0 + (t1 - t0) * f64::from(j) / 4.0).hi)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let peak = (0..=400u32)
+            .map(|j| kmag(t0 + (t1 - t0) * f64::from(j) / 400.0).lo)
+            .fold(f64::NEG_INFINITY, f64::max);
+        // the closed form's limit 1 / five is past the fold at 1 / peak
+        assert!(peak > five * (1.0 + 1e-3), "peak {peak} five {five}");
+        assert!(1.0 / peak < 1.0 / five);
+        // and the gate turns the fit away, to the certificate
+        assert!(!exact_circle_about(
+            &cn,
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0)
+        ));
+    }
+
     thread_local! {
         /// How many samples [`crease_turns`]'s interval sampler has read on this thread.
         pub(super) static INTERVAL_SAMPLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -327,6 +480,32 @@
             &mut touch,
         );
         assert!(touch.iter().all(|&x| x == 0.5), "{touch:?}");
+    }
+
+    /// #33570: a root on a point a piece is split at came back from each piece that ends there:
+    /// (s - 1/2)(s - 3/4) gave 0.5 three times and 0.75 twice. Each root is given once, in rising
+    /// order; so are roots on the ends of the range.
+    #[test]
+    fn a_bernstein_root_on_a_split_point_is_given_once() {
+        let find = |c: &[f64]| {
+            let (mut roots, mut work) = (Vec::new(), MAX_SUBDIVISIONS);
+            let isolated = bernstein_roots(c, 0.0, 1.0, MAX_DEPTH, &mut work, &mut roots);
+            (isolated, roots)
+        };
+        // s^2 - (5/4) s + 3/8: 3/8, 3/8 - 5/8, 3/8 - 5/4 + 1
+        assert_eq!(find(&[0.375, -0.25, 0.125]), (true, vec![0.5, 0.75]));
+        // s (s - 1/2)(s - 1), roots on both ends and on the first split: 0, 1/6, -1/6, 0
+        assert_eq!(
+            find(&[0.0, 1.0 / 6.0, -1.0 / 6.0, 0.0]),
+            (true, vec![0.0, 0.5, 1.0])
+        );
+        // (s - 1/4)(s - 3/4), as before: neither root on the first split
+        assert_eq!(
+            find(&[0.1875, 0.1875 - 0.5, 0.1875]),
+            (true, vec![0.25, 0.75])
+        );
+        // the double root at 1/2: once
+        assert_eq!(find(&[0.25, -0.25, 0.25]).1, vec![0.5]);
     }
 
     /// `P(t) = -1 + (8/3) t^2` along one direction, `Q = 1`: at the 3 Chebyshev points of
@@ -711,6 +890,75 @@
         assert_eq!(seen, 3);
     }
 
+    /// #851's knife edge, the geometry of the kernel cases `fillets/851-*knife-edge-tip*`: a slab
+    /// 62 1/6 by 21 by 10 less a cylinder of radius 21 whose side runs out tangent into the
+    /// slab's back face at its far end, so along the tip's vertical edge the two faces are folded
+    /// back on each other (normals opposite, an angle of pi). At the smooth-edge test's angle
+    /// (0.5 degrees) every edge is decided in a few points and none is left undecided. Before, the
+    /// cusp's angle read `-pi` at every point (`atan2(-0.0, -1)`, [`angle_lower_end`]), no point
+    /// was a witness that the faces part, and the decision spent 90 105 points (about 1.1 s in a
+    /// release build) to leave the edge undecided.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_knife_edge_is_decided_not_tangent_in_few_points() {
+        use crate::boolean::api_brep::boolean;
+        use crate::geom::a_object::BooleanOperation;
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::{create_box, create_cylinder};
+        use crate::query::api_queries::get_edges;
+        let mut k = Kernel::default();
+        let tip = 62.0 + 1.0 / 6.0;
+        let slab = create_box(&mut k, Point3::new(0.0, -21.0, 0.0), tip, 21.0, 10.0).unwrap();
+        let disc = create_cylinder(&mut k, Point3::new(tip, -21.0, 0.0), 21.0, 10.0).unwrap();
+        let mut knife = boolean(&mut k, slab, disc, BooleanOperation::Difference)
+            .unwrap()
+            .result;
+        let (mut not_tangent, mut most) = (0, 0);
+        for e in get_edges(&knife).unwrap() {
+            let mut counts = Counts::default();
+            let got = decide(&k, &mut knife, e, 0.5_f64.to_radians(), &mut counts).unwrap();
+            assert!(
+                !matches!(got, Some(Tangency::Undecided { .. })),
+                "{e:?} left undecided after {} points",
+                counts.points
+            );
+            not_tangent += usize::from(got == Some(Tangency::NotTangent));
+            // a witness is a point evaluated: an edge decided not tangent counts at least it
+            if got == Some(Tangency::NotTangent) {
+                assert!(
+                    counts.points > 0,
+                    "{e:?}: not tangent, but no point counted"
+                );
+            }
+            most = most.max(counts.points);
+        }
+        // the slab's square edges, the cylinder's arcs against the top and bottom, and the cusp
+        assert!(not_tangent >= 9, "{not_tangent} edges not tangent");
+        assert!(most <= 1000, "an edge took {most} points");
+    }
+
+    /// [`angle_lower_end`] of normals exactly opposite is pi, whether `|P|`'s enclosure ends at
+    /// `+0`, `-0` or a hair under 0 (as rounding leaves it): never `-pi`, which no witness test
+    /// can read as the faces parting. Normals at a right angle keep their pi / 2.
+    #[test]
+    fn opposite_normals_are_pi_apart_whatever_the_sign_of_zero() {
+        use std::f64::consts::{FRAC_PI_2, PI};
+        let q = Ivl::from(-1.0);
+        for lo in [0.0, -0.0, -1e-300] {
+            let p = [Ivl::new(lo, 0.0), Ivl::from(0.0), Ivl::from(0.0)];
+            let got = angle_lower_end(p, q);
+            assert!(got > PI - 1e-12 && got <= PI, "|P| from {lo:e}: {got}");
+        }
+        let square = angle_lower_end(
+            [Ivl::from(1.0), Ivl::from(0.0), Ivl::from(0.0)],
+            Ivl::from(0.0),
+        );
+        assert!(
+            square > FRAC_PI_2 - 1e-12 && square <= FRAC_PI_2,
+            "{square}"
+        );
+    }
+
     /// `P` and `Q` constant and in proportion (`P = Q / 2`): `G` and `R` are 0, so the bound is
     /// their angle, atan(1/2), whatever the points' number and rounding `eta`, where the bound
     /// of `|P|` on its own is atan(L / 2) at the least. Never over it.
@@ -921,6 +1169,93 @@
             vec![0.5]
         );
         assert!(knot_lines(&[0.0, 0.0, 1.0, 1.0], 1).is_empty());
+    }
+
+    /// `basis_all_derivs` agrees with `basis2` on orders 0..=2 and its midpoint Taylor
+    /// expansion over a narrow cubic Bezier span (like a procedural blend's u-knots) strictly
+    /// encloses every sampled value and first derivative while staying orders of magnitude
+    /// tighter than unshifted interval Cox-de Boor.
+    #[test]
+    fn basis_all_derivs_matches_basis2_and_tightens_span_enclosure() {
+        let a = 1.317_931_311_342_172_2;
+        let b = 1.363_377_218_629_833_2;
+        let knots = [a - 0.05, a, a, a, b, b, b, b + 0.05];
+        let k = 3;
+        let p = 3;
+        let box_u = Ivl::new(a, b);
+        let mid = box_u.mid();
+        let all = basis_all_derivs(&knots, k, p, Ivl::from(mid)).unwrap();
+        let b2 = basis2(&knots, k, p, Ivl::from(mid)).unwrap();
+        for (m, b2_row) in b2.iter().enumerate() {
+            for (j, (&a_val, &b_val)) in all[m].iter().zip(b2_row).enumerate() {
+                assert!(
+                    (a_val.mid() - b_val.mid()).abs() < 1e-10 * (1.0 + b_val.mag()),
+                    "order {m} j={j}: {a_val:?} vs {b_val:?}"
+                );
+            }
+        }
+        // Cubic polynomial with control values [1.0, 1.2, 1.35, 1.4] on [a, b].
+        let cps = [1.0_f64, 1.2, 1.35, 1.4];
+        let mut d_mid = [Ivl::from(0.0); 4];
+        for (ord, slot) in d_mid.iter_mut().enumerate() {
+            for (&bi, &c) in all[ord].iter().zip(&cps) {
+                *slot = *slot + bi * Ivl::from(c);
+            }
+        }
+        let pows = taylor_powers(box_u - Ivl::from(mid), p);
+        let mut val_taylor = Ivl::from(0.0);
+        let mut der_taylor = Ivl::from(0.0);
+        for kt in 0..=p {
+            val_taylor = val_taylor + pows[kt] * d_mid[kt];
+            if kt < p {
+                der_taylor = der_taylor + pows[kt] * d_mid[kt + 1];
+            }
+        }
+        // Every sampled point in [a, b] lies inside both Taylor enclosures.
+        for s in 0..=32 {
+            let t = a + (b - a) * (f64::from(s) / 32.0);
+            let (nb, db) = basis(&knots, k, p, Ivl::from(t)).unwrap();
+            let mut v = Ivl::from(0.0);
+            let mut dv = Ivl::from(0.0);
+            for ((&bi, &di), &c) in nb.iter().zip(&db).zip(&cps) {
+                v = v + bi * Ivl::from(c);
+                dv = dv + di * Ivl::from(c);
+            }
+            assert!(
+                val_taylor.lo <= v.mid() && v.mid() <= val_taylor.hi,
+                "s={s}: {v:?} outside {val_taylor:?}"
+            );
+            assert!(
+                der_taylor.lo <= dv.mid() && dv.mid() <= der_taylor.hi,
+                "s={s}: {dv:?} outside {der_taylor:?}"
+            );
+        }
+        // Direct Cox-de Boor over [a, b] blows up compared to exact Taylor.
+        let (_, db_direct) = basis(&knots, k, p, box_u).unwrap();
+        let mut der_direct = Ivl::from(0.0);
+        for (&di, &c) in db_direct.iter().zip(&cps) {
+            der_direct = der_direct + di * Ivl::from(c);
+        }
+        let w_taylor = der_taylor.hi - der_taylor.lo;
+        let w_direct = der_direct.hi - der_direct.lo;
+        assert!(
+            w_taylor * 10.0 < w_direct,
+            "expected Taylor ({w_taylor:.3e}) much tighter than direct ({w_direct:.3e})"
+        );
+    }
+
+    #[test]
+    fn clamp_to_span_restricts_interior_box_and_keeps_exterior() {
+        let knots = [0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0];
+        let dom = domain(&knots, 2);
+        // Box [1.0, 2.0] meets span 2 ([0.0, 1.0]) only at 1.0, and span 4 ([1.0, 2.0]) on [1.0, 2.0].
+        let c_left = clamp_to_span(Ivl::new(1.0, 2.0), &knots, 2, dom);
+        assert_eq!((c_left.lo, c_left.hi), (1.0, 1.0));
+        let c_right = clamp_to_span(Ivl::new(1.0, 2.0), &knots, 4, dom);
+        assert_eq!((c_right.lo, c_right.hi), (1.0, 2.0));
+        // Box extending outside domain is left unclamped (for continued-net evaluation).
+        let c_out = clamp_to_span(Ivl::new(-0.5, 0.5), &knots, 2, dom);
+        assert_eq!((c_out.lo, c_out.hi), (-0.5, 0.5));
     }
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

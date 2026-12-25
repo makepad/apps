@@ -15,7 +15,11 @@
 //! the crossing by the least 3D step, not `OntoPlane`'s least uv step, and the curve ends
 //! there, not at the given point (#2907): a point within `tol` of both surfaces is what the
 //! vertices are, and the curve is held to the crossing itself. Not the fork's (#15767): a start
-//! tangent the heading orients out through an open side of the domain is reversed into it.
+//! tangent the heading orients out through an open side of the domain is reversed into it. A
+//! start within `tol` of that side, in 3D, is on it: an End's rib from a rail's end on the side
+//! of a round's section starts that close inside it, and where the rib turns back, its chord
+//! heads out (a cone's rim round running out into a chamfer's plane: the rib leaves the cone's
+//! rail up the ridge and turns back to the top's rail, 105 degrees off its chord).
 //! Not the fork's: the march's
 //! last step, onto the end, takes no turn test, so one turning past a right angle leaves the
 //! end's tangent reversed, and a span ending on it can't be fitted however often it is split
@@ -540,16 +544,25 @@ pub fn surface_plane_curve(
     // by more than `ang_tol` is the level line's other branch: the curve takes the one into
     // the domain. The chord heads the wrong way where the curve turns through more than a
     // half turn, as a round's end rib does where the round nearly fills the end face.
+    // A start within `tol` of a side, in 3D, is on it: the ends are placed to `tol`.
+    let (_, su0, sv0, _) = tr.eval(start_uv)?;
+    let side_pad = |pad: f64, speed: f64| {
+        if speed > 0.0 {
+            pad.max(tol / speed)
+        } else {
+            pad
+        }
+    };
+    let (su_pad, sv_pad) = (side_pad(pu, su0.length()), side_pad(pv, sv0.length()));
     let leaves = |rate: Point2| {
         let out = |at: f64, lo: f64, hi: f64, pad: f64, rate: f64| {
             (at <= lo + pad && rate < 0.0) || (at >= hi - pad && rate > 0.0)
         };
         (
-            !closed_u && out(start_uv.x, trace_lo.x, trace_hi.x, pu, rate.x),
-            !closed_v && out(start_uv.y, trace_lo.y, trace_hi.y, pv, rate.y),
+            !closed_u && out(start_uv.x, trace_lo.x, trace_hi.x, su_pad, rate.x),
+            !closed_v && out(start_uv.y, trace_lo.y, trace_hi.y, sv_pad, rate.y),
         )
     };
-    let (_, su0, sv0, _) = tr.eval(start_uv)?;
     let steep = |rate: Point2, (out_u, out_v): (bool, bool)| {
         (out_u && (rate.x * su0.length()).abs() > det::sin(ang_tol))
             || (out_v && (rate.y * sv0.length()).abs() > det::sin(ang_tol))

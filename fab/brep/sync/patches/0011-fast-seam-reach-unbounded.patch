@@ -1,17 +1,17 @@
 Solidsync-Patch: 0011 fast-seam-reach-unbounded
 Crate: upstream/kernel-core
 What: S3 returns an unproved intersection reach. Callers use their unbounded reach and the summed tolerance band.
-Refreshed-At: 643b185a3f785f4c4a860adfb9b38850d3d722bc
+Refreshed-At: 0db854caa3cfd1ff76abb815bbcfdec08e13965e
 Why: When Fast skips the normal-cone reach enclosure, callers use their existing unbounded reach.
 Guard: makepad-csg-brep-model/corpus::fast_gates_fire_and_exact_never_does
 Upstreamable: no: this opt-in modelling mode trades proofs for speed.
-Files: src/surface/normal_cone.rs base=5dc230dbfaa1864e4102d369a3c2f055522bafff08b7bb03d116670a186acba9 result=20d6fa0af0a77672763e4b290d248a9a6d8c61352f6115f5b65e5fda83e00032
+Files: src/surface/normal_cone.rs base=c0d788d32dbd8f4518736b912fdc3318721f60e85eaec18c9b88646050926e7e result=4aed52f02f1aba095d63ca7dbc9b75425876947985c444478bd744db5b54e8f4
 ---
 diff --git a/src/surface/normal_cone.rs b/src/surface/normal_cone.rs
-index 89a0027112..2297a0d9de 100644
+index 47d8733..5604725 100644
 --- a/src/surface/normal_cone.rs
 +++ b/src/surface/normal_cone.rs
-@@ -851,6 +851,10 @@ fn reach_of(
+@@ -987,6 +987,10 @@ fn reach_of(
      tolerance: f64,
      sweeps: bool,
  ) -> Result<Option<f64>> {

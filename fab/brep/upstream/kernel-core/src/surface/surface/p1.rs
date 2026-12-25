@@ -307,6 +307,13 @@ pub fn evaluate_1st_derivatives<S: SurfaceEvaluate + ?Sized>(
     u_side: Side,
     v_side: Side,
 ) -> Result<(Point3, Vec3, Vec3)> {
+    if let Some([point, du, dv]) = surface.first_partials(k, uv, u_side, v_side)? {
+        return Ok((point, du, dv));
+    }
+    let mut out = [[Vec3::ZERO; 4]; 4];
+    if surface.evaluate_upper_into(k, uv, 1, side_flags(u_side, v_side, true), &mut out)? {
+        return Ok((out[0][0], out[1][0], out[0][1]));
+    }
     let m = surface.evaluate(k, uv, 1, 1, side_flags(u_side, v_side, true))?;
     Ok((
         at_checked(&m, 0, 0)?,
@@ -346,6 +353,18 @@ pub fn evaluate_2nd_derivatives<S: SurfaceEvaluate + ?Sized>(
     u_side: Side,
     v_side: Side,
 ) -> Result<SecondDerivatives> {
+    let mut fast = [[Vec3::ZERO; 3]; 3];
+    if surface.second_partials_into(k, uv, u_side, v_side, true, &mut fast)? {
+        let [[point, dv, dvv], [du, duv, _], [duu, _, _]] = fast;
+        return Ok(SecondDerivatives {
+            point,
+            du,
+            dv,
+            duv,
+            duu,
+            dvv,
+        });
+    }
     let m = surface.evaluate(k, uv, 2, 2, side_flags(u_side, v_side, true))?;
     Ok(SecondDerivatives {
         point: at_checked(&m, 0, 0)?,
@@ -383,6 +402,35 @@ pub fn evaluate_directional_derivs<S: SurfaceEvaluate + ?Sized>(
     }
 
     // make the surface evaluation
+    let mut out = [[Vec3::ZERO; 4]; 4];
+    if surface.evaluate_upper_into(
+        k,
+        uv,
+        highest_deriv,
+        side_flags(u_side, v_side, false),
+        &mut out,
+    )? {
+        let dir = uv_dir.unitize().unwrap_or(uv_dir);
+        let (x, y) = (dir.x, dir.y);
+        let d0 = out[0][0];
+        if highest_deriv == 0 {
+            return Ok(vec![d0]);
+        }
+        let d1 = x * out[1][0] + y * out[0][1];
+        if highest_deriv == 1 {
+            return Ok(vec![d0, d1]);
+        }
+        let d2 = x * x * out[2][0] + 2.0 * x * y * out[1][1] + y * y * out[0][2];
+        if highest_deriv == 2 {
+            return Ok(vec![d0, d1, d2]);
+        }
+        let d3 = x * x * x * out[3][0]
+            + 3.0 * x * x * y * out[2][1]
+            + 3.0 * x * y * y * out[1][2]
+            + y * y * y * out[0][3];
+        return Ok(vec![d0, d1, d2, d3]);
+    }
+
     let m = surface.evaluate(
         k,
         uv,
@@ -3831,8 +3879,6 @@ pub fn base_is_degenerate_curve(
         }
         Ok(Some(out))
     };
-    let flat = |d: &[[Vec3; 2]; 2]| d[1][0].is_parallel_to(d[0][1], angle_tol_deg);
-
     // Evaluate 1st derivatives at corner points
     let Some(d0) = eval4(&corners)? else {
         return Ok(false);
@@ -3840,6 +3886,52 @@ pub fn base_is_degenerate_curve(
     let mut d1: Option<[[[Vec3; 2]; 2]; 4]> = None;
     let mut d2: Option<[[[Vec3; 2]; 2]; 4]> = None;
     let mut d3: Option<[[Vec3; 2]; 2]> = None;
+
+    // pick a tangent tolerance: a derivative is zero within the caller's tolerance (at
+    // least SM_EFF_ZERO), or within the scaled zero of the two corners when the length
+    // it spans across the domain side, `|S_u| * u-side` or `|S_v| * v-side`, is too
+    // (#18634: upstream takes the derivative alone against `max(tol, SM_EFF_ZERO * (1 +
+    // max |P|))`, which called a unit-speed side 5e3 long at 1e12 from the origin zero;
+    // every derivative zero here is zero upstream too)
+    let tol = opt_3d_tol.max(EFF_ZERO);
+    let tol_square = tol * tol;
+    let scaled_zero =
+        EFF_ZERO * (1.0 + d0[0][0][0].max_dimension().max(d0[2][0][0].max_dimension()));
+    let scaled_zero_square = scaled_zero * scaled_zero;
+    let u_side = uv_domain.x_length();
+    let v_side = uv_domain.y_length();
+
+    // Nearly parallel nonzero derivatives collapse a surface onto a curve only when the
+    // cross-span width `min(|S_u| * du, |S_v| * dv) * |u_hat x v_hat|` fits inside the
+    // caller's 3D tolerance (plus translation-invariant cross-product rounding) (#32979).
+    // Zero-length derivatives are left to the consistent-direction zero loop below so a
+    // surface where `S_u` vanishes at one probe and `S_v` at another is not called a curve.
+    let flat = |d: &[[Vec3; 2]; 2]| {
+        let su = d[1][0];
+        let sv = d[0][1];
+        if !su.is_parallel_to(sv, angle_tol_deg) {
+            return false;
+        }
+        let su_len = su.length();
+        let sv_len = sv.length();
+        if !(su_len.is_finite()
+            && sv_len.is_finite()
+            && su_len > f64::MIN_POSITIVE
+            && sv_len > f64::MIN_POSITIVE)
+        {
+            return false;
+        }
+        let sin_theta = (su * (1.0 / su_len)).cross(sv * (1.0 / sv_len)).length();
+        if !sin_theta.is_finite() {
+            return false;
+        }
+        if sin_theta == 0.0 {
+            return true;
+        }
+        let short_span = (su_len * u_side).min(sv_len * v_side);
+        let width_tol = tol.max(16.0 * f64::EPSILON * short_span);
+        short_span * sin_theta <= width_tol
+    };
 
     // when the corner points are all dependentTangentPoints
     if d0.iter().all(flat) {
@@ -3867,18 +3959,6 @@ pub fn base_is_degenerate_curve(
             }
         }
     }
-
-    // pick a tangent tolerance: a derivative is zero within the caller's tolerance (at
-    // least SM_EFF_ZERO), or within the scaled zero of the two corners when the length
-    // it spans across the domain side, `|S_u| * u-side` or `|S_v| * v-side`, is too
-    // (#18634: upstream takes the derivative alone against `max(tol, SM_EFF_ZERO * (1 +
-    // max |P|))`, which called a unit-speed side 5e3 long at 1e12 from the origin zero;
-    // every derivative zero here is zero upstream too)
-    let tol = opt_3d_tol.max(EFF_ZERO);
-    let tol_square = tol * tol;
-    let scaled_zero =
-        EFF_ZERO * (1.0 + d0[0][0][0].max_dimension().max(d0[2][0][0].max_dimension()));
-    let scaled_zero_square = scaled_zero * scaled_zero;
 
     // Surface degenerates to Curve when all Su (then all Sv) values are zero
     for (i, j) in [(1, 0), (0, 1)] {
@@ -3938,6 +4018,12 @@ pub fn base_is_degenerate_curve(
 /// two crossings of the boundary of `trim_domain` (`FindUVCurveIvlInDomain`): the
 /// curve is split at its intersections with the four domain sides (2D lines).
 ///
+/// Not upstream (#36577): a curve that runs along a side, a hair outside it, passes the
+/// domain's corner just past the end of the next side, and no split is found there. The
+/// piece it is on then runs far out of the domain, and the edge was cut short at the last
+/// split before it. Such a piece is split again by the sides run on past the corners by the
+/// UV point tolerance ([`splits_past_corners`]).
+///
 /// # Errors
 ///
 /// Those of the intersections; `SM_ERR` when no piece contains `param_inside`.
@@ -3993,11 +4079,18 @@ pub fn find_uv_curve_ivl_in_domain<O: SolutionObject>(
             // became a point, and the body a chord polygon). "Wholly inside" is checked at
             // both ends and three points between: a piece whose midpoint alone is within the
             // tolerance can still run outside, and is kept as it was, never joined.
+            // "Inside" allows the kernel's UV point tolerance, `EFF_ZERO_SQRT * (1 + |uv|)`, the
+            // one the offset's caller accepts the same curve with (its midpoint test and
+            // `uv_piece_in_domain`), not the splits' `scaled_zero`: a fitted trim that runs
+            // along a side strays outside by its fitting noise (1e-10) between its knots, and
+            // cutting it there kept half its edge (#33275). A piece that leaves the domain by
+            // more is still kept alone.
             let inside = |a: f64, b: f64| -> Result<bool> {
                 for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
                     let q = uv_curve.evaluate_point(k, a + t * (b - a))?;
+                    let tolerance = EFF_ZERO_SQRT * (1.0 + q.max_dimension());
                     if !trim_domain
-                        .contains_point_dist(Point2::new(q.x, q.y), scaled_zero)
+                        .contains_point_dist(Point2::new(q.x, q.y), tolerance)
                         .0
                     {
                         return Ok(false);
@@ -4006,18 +4099,50 @@ pub fn find_uv_curve_ivl_in_domain<O: SolutionObject>(
                 Ok(true)
             };
             let (mut first, mut last) = (lo, hi);
-            if inside(lo, hi)? {
-                for &before in segments.get(..at).unwrap_or_default().iter().rev() {
-                    if !inside(before, first)? {
-                        break;
+            if !inside(lo, hi)? {
+                // the asked piece may itself run out past a corner: its part between the
+                // crossings there, where that lies inside
+                let cuts = splits_past_corners::<O>(k, uv_curve, lo, hi, trim_domain)?;
+                for c in cuts.windows(2) {
+                    let &[a, b] = c else { continue };
+                    if a <= param_inside && param_inside < b && inside(a, b)? {
+                        (first, last) = (a, b);
                     }
-                    first = before;
+                }
+            }
+            if inside(first, last)? {
+                for &before in segments.get(..at).unwrap_or_default().iter().rev() {
+                    if inside(before, first)? {
+                        first = before;
+                        continue;
+                    }
+                    if !leaves_side(k, uv_curve, first, true, trim_domain)? {
+                        let cuts =
+                            splits_past_corners::<O>(k, uv_curve, before, first, trim_domain)?;
+                        for &cut in cuts.iter().rev().skip(1) {
+                            if !inside(cut, first)? {
+                                break;
+                            }
+                            first = cut;
+                        }
+                    }
+                    break;
                 }
                 for &after in segments.get(at + 2..).unwrap_or_default() {
-                    if !inside(last, after)? {
-                        break;
+                    if inside(last, after)? {
+                        last = after;
+                        continue;
                     }
-                    last = after;
+                    if !leaves_side(k, uv_curve, last, false, trim_domain)? {
+                        let cuts = splits_past_corners::<O>(k, uv_curve, last, after, trim_domain)?;
+                        for &cut in cuts.iter().skip(1) {
+                            if !inside(last, cut)? {
+                                break;
+                            }
+                            last = cut;
+                        }
+                    }
+                    break;
                 }
             }
             let mut ivl = Extent1d::new();
@@ -4033,6 +4158,75 @@ pub fn find_uv_curve_ivl_in_domain<O: SolutionObject>(
             param: param_inside,
         },
     ))
+}
+
+/// The least slope, against its own length, at which a UV curve leaves a domain's side for
+/// good ([`leaves_side`]): a trim's fitting noise along a side (1e-9 over 1e-2) is far below.
+const LEAVES_SIDE_SLOPE: f64 = 1.0e-3;
+
+/// Whether `uv_curve` at `t`, on a side of `domain`, heads out through it, in the direction of
+/// falling parameters where `back`; `false` where it runs along the side. Not upstream.
+///
+/// # Errors
+///
+/// Those of the evaluation.
+fn leaves_side(
+    k: &Kernel,
+    uv_curve: &Curve,
+    t: f64,
+    back: bool,
+    domain: &Extent2d,
+) -> Result<bool> {
+    let at = uv_curve.evaluate(k, t, 1, !back, true)?;
+    let (Some(&q), Some(&d)) = (at.first(), at.get(1)) else {
+        return Ok(false);
+    };
+    let d = if back { -d } else { d };
+    let least = LEAVES_SIDE_SLOPE * d.length();
+    let near = EFF_ZERO_SQRT * (1.0 + q.max_dimension());
+    let (min, max) = (domain.min(), domain.max());
+    Ok((q.x - min.x <= near && -d.x > least)
+        || (max.x - q.x <= near && d.x > least)
+        || (q.y - min.y <= near && -d.y > least)
+        || (max.y - q.y <= near && d.y > least))
+}
+
+/// `a`, `b` and the parameters between them where `uv_curve` crosses the sides of `domain`,
+/// each side run on past its corners by the UV point tolerance, in order. Not upstream.
+///
+/// # Errors
+///
+/// Those of the intersections.
+fn splits_past_corners<O: SolutionObject>(
+    k: &Kernel,
+    uv_curve: &Curve,
+    a: f64,
+    b: f64,
+    domain: &Extent2d,
+) -> Result<Vec<f64>> {
+    let mut splits = vec![a, b];
+    let (min, max) = (domain.min(), domain.max());
+    let reach = |p: f64, q: f64| EFF_ZERO_SQRT * (1.0 + p.abs().max(q.abs()));
+    let (ru, rv) = (reach(min.x, max.x), reach(min.y, max.y));
+    let p = |x: f64, y: f64| Point3::new(x, y, 0.0);
+    let sides = [
+        (p(min.x, min.y - rv), p(min.x, max.y + rv)),
+        (p(min.x - ru, min.y), p(max.x + ru, min.y)),
+        (p(max.x, max.y + rv), p(max.x, min.y - rv)),
+        (p(max.x + ru, max.y), p(min.x - ru, max.y)),
+    ];
+    for (start, end) in sides {
+        intersect_curve_and_split::<O>(
+            k,
+            uv_curve,
+            &Extent1d::from_min_max(a, b),
+            &Line::from_points(start, end, 3),
+            &Extent1d::from_min_max(0.0, 1.0),
+            domain.scaled_zero(),
+            &mut splits,
+        )?;
+    }
+    Ok(splits)
 }
 
 /// The normal section of a surface evaluation in `direction`

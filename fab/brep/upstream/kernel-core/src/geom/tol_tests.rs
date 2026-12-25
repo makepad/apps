@@ -1,4 +1,25 @@
 
+
+    #[test]
+    fn a_lean_is_within_tolerance_by_how_far_it_moves_the_far_end_of_its_reach() {
+        let tol = 1.0e-5;
+        // a wall 1000 tall leaning 0.3 degrees: its top stands 5.24 off upright, far out
+        let s = det::sin(0.3_f64.to_radians());
+        assert!(1000.0 * s > 5.2);
+        assert!(!leans_within(s, 1000.0, tol));
+        // the same lateral miss (just under tol) over a short wall, and over the tall one
+        let lateral = 0.9 * tol;
+        assert!(leans_within(lateral / 10.0, 10.0, tol));
+        assert!(leans_within(lateral / 1000.0, 1000.0, tol));
+        assert!(!leans_within(2.0 * tol / 1000.0, 1000.0, tol));
+        // the old half-degree window held the 0.3 degree lean on any reach
+        assert!(s <= det::sin(0.5_f64.to_radians()));
+        // degenerate reaches
+        assert_eq!(lean_sine(0.0, tol), 1.0);
+        assert_eq!(lean_sine(f64::NAN, tol), 0.0);
+        assert_eq!(lean_sine(f64::INFINITY, tol), 0.0);
+        assert!(leans_within(-0.5 * tol, 1.0, tol));
+    }
     use super::*;
 
     // ---- the SmBrep overloads ----------------------------------------------------------

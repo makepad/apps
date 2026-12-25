@@ -1,6 +1,16 @@
 
     use super::*;
 
+    #[test]
+    fn circle_membership_checks_radius_and_plane() {
+        // A radius-five circle in the yz plane: 3² + 4² = 5².
+        let axes = [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]];
+        assert!(point_on_circle([0.0, 3.0, 4.0], axes, 5.0, 1e-9));
+        assert!(!point_on_circle([0.0, 3.0, 4.01], axes, 5.0, 1e-9));
+        assert!(!point_on_circle([0.01, 3.0, 4.0], axes, 5.0, 1e-9));
+        assert!(!point_on_circle([f64::NAN, 3.0, 4.0], axes, 5.0, 1e-9));
+    }
+
     /// A quarter of the unit circle about `o` in the plane z = o.z, rational quadratic.
     fn quarter(o: [f64; 3]) -> Curve {
         let h = std::f64::consts::FRAC_1_SQRT_2;

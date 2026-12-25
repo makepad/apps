@@ -334,7 +334,7 @@ impl SurfPtGlobalSolver<'_> {
         // Next try: Iter every ControlPoint and find the one closest to the target
         let rational = bspl.is_rational();
         let (num_u, num_v, cpts) = bspl
-            .control_points()
+            .control_rows()
             .map_err(|e| chained(OP_POLY, SurfaceFailure::NoControlPoints, e))?;
 
         let mut tied: Option<(usize, usize)> = None;
@@ -346,7 +346,7 @@ impl SurfPtGlobalSolver<'_> {
 
         for ii in 0..num_u {
             for jj in 0..num_v {
-                let this_pt = control_point(&cpts, num_v, ii, jj, rational)?;
+                let this_pt = control_point(&cpts, ii, jj, rational)?;
 
                 // the best dThisDist has the smallest signed value
                 let this_dist = if op == SolverOperation::Maximize {
@@ -1899,6 +1899,8 @@ impl SurfPtSolveStepper<'_> {
             // Near singularity, use the surface's own domain. [B50]
             let surface = self.base.surface();
             let srf_domain = surface.natural_uv_domain_with_nurb(k)?;
+            let solver_domain = *self.base.domain();
+            let maximize = op == SolverOperation::Maximize;
 
             // (not upstream: a maximize keeps the farthest drop, or its guess reported
             // unconverged, WR-57)
@@ -1908,9 +1910,61 @@ impl SurfPtSolveStepper<'_> {
                 &srf_domain,
                 prev.uv(),
                 self.base.tight_tol(),
-                op == SolverOperation::Maximize,
+                maximize,
             ) {
-                Ok(inverted) => {
+                Ok(mut inverted) => {
+                    // When the guess lies inside the caller's domain (e.g. a face's UV box) and
+                    // using the full surface natural domain pushes the singular answer outside it,
+                    // retry within the domain overlap and, if needed, clamp onto the caller domain
+                    // when doing so preserves the solved distance within tight_tol.
+                    if solver_domain.contains_point(prev.uv(), 0.0)
+                        && !solver_domain.contains_point(inverted.uv, 0.0)
+                    {
+                        let test_pt = self.base.test_point();
+                        let tight_tol = self.base.tight_tol();
+                        let preserves_distance = |cand_uv: Point2, orig_uv: Point2| -> bool {
+                            let (Ok(p_orig), Ok(p_cand)) = (
+                                surface.evaluate_point(k, orig_uv),
+                                surface.evaluate_point(k, cand_uv),
+                            ) else {
+                                return false;
+                            };
+                            if maximize {
+                                p_cand.distance(test_pt) + tight_tol >= p_orig.distance(test_pt)
+                            } else {
+                                p_cand.distance(test_pt) <= p_orig.distance(test_pt) + tight_tol
+                            }
+                        };
+                        if let Ok(overlap) = solver_domain.intersect(&srf_domain) {
+                            if !overlap.has_negative_area()
+                                && overlap.contains_point(prev.uv(), 0.0)
+                            {
+                                match surface.invert_point_near_singularity_for(
+                                    k,
+                                    test_pt,
+                                    &overlap,
+                                    prev.uv(),
+                                    tight_tol,
+                                    maximize,
+                                ) {
+                                    Ok(in_dom)
+                                        if solver_domain.contains_point(in_dom.uv, 0.0)
+                                            && preserves_distance(in_dom.uv, inverted.uv) =>
+                                    {
+                                        inverted = in_dom;
+                                    }
+                                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                                    Ok(_) | Err(_) => {}
+                                }
+                            }
+                        }
+                        if !solver_domain.contains_point(inverted.uv, 0.0) {
+                            let clamped = solver_domain.clamp_point(inverted.uv);
+                            if preserves_distance(clamped, inverted.uv) {
+                                inverted.uv = clamped;
+                            }
+                        }
+                    }
                     self.set_uv(inverted.uv);
                     // end iteration (upstream: always `FoundAnswerConverged`)
                     return Ok(inverted.reason);

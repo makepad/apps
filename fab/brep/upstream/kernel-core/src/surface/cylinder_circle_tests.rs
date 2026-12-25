@@ -330,4 +330,62 @@
         );
     }
 
+    #[test]
+    fn a_slanted_plane_cuts_the_cylinder_in_an_exact_elliptic_arc() {
+        let c = cylinder();
+        // The plane z = x tilts 45 degrees to the axis: its section is an ellipse.
+        let n = Vec3::new(1.0, 0.0, -1.0) * (1.0 / det::sqrt(2.0));
+        let (a, b) = (Vec3::new(2.0, 0.0, 2.0), Vec3::new(0.0, 2.0, 0.0));
+        let arc = c.plane_section(n, a, b, 1e-9).expect("an elliptic arc");
+        for i in 0..=16 {
+            let t = f64::from(i) / 16.0;
+            let basis = [(1.0 - t) * (1.0 - t), 2.0 * t * (1.0 - t), t * t];
+            let mut h = [0.0; 4];
+            for (row, bw) in arc.iter().zip(basis) {
+                for (x, r) in h.iter_mut().zip(row) {
+                    *x += bw * r;
+                }
+            }
+            let p = Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]);
+            assert!(c.on_wall(p, 1e-9), "{p:?} off the wall");
+            assert!((p.x - p.z).abs() <= 1e-9, "{p:?} off the plane");
+            assert!(p.x >= -1e-9 && p.y >= -1e-9, "{p:?} on the far side");
+        }
+        assert!(
+            c.plane_section(n, Vec3::new(2.0, 0.0, 0.0), Vec3::new(2.0, 0.0, 5.0), 1e-9)
+                .is_none(),
+            "a ruling"
+        );
+    }
+
+    /// The unit cylinder cut by the plane z = 4 x, a quarter turn from (0.6, -0.8, 2.4) to
+    /// (0.8, 0.6, 3.2): the tangent at the start points away from the chord (its dot with it is
+    /// -1.56), and the arc is still the short one between them.
+    #[test]
+    fn an_end_tangent_pointing_away_from_the_chord_still_gives_the_elliptic_arc() {
+        let c = Cylinder {
+            radius: 1.0,
+            ..cylinder()
+        };
+        let n = Vec3::new(4.0, 0.0, -1.0) * (1.0 / det::sqrt(17.0));
+        let (a, b) = (Vec3::new(0.6, -0.8, 2.4), Vec3::new(0.8, 0.6, 3.2));
+        let arc = c.plane_section(n, a, b, 1e-9).expect("an elliptic arc");
+        assert!(arc[1][3] > 0.0, "a positive middle weight");
+        for i in 0..=16 {
+            let t = f64::from(i) / 16.0;
+            let basis = [(1.0 - t) * (1.0 - t), 2.0 * t * (1.0 - t), t * t];
+            let mut h = [0.0; 4];
+            for (row, bw) in arc.iter().zip(basis) {
+                for (x, r) in h.iter_mut().zip(row) {
+                    *x += bw * r;
+                }
+            }
+            let p = Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]);
+            assert!(c.on_wall(p, 1e-9), "{p:?} off the wall");
+            assert!((p.z - 4.0 * p.x).abs() <= 1e-9, "{p:?} off the plane");
+            // the short way round: x stays at 0.6 or more
+            assert!(p.x >= 0.6 - 1e-9, "{p:?} the long way round");
+        }
+    }
+
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

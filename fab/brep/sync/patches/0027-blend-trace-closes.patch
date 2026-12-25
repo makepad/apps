@@ -1,17 +1,17 @@
 Solidsync-Patch: 0027 blend-trace-closes
 Crate: upstream/blend
 What: A traced blend that ends where it began, centre and rails within the tolerance, takes its first station's centre, and its direction where the two agree, as its last.
-Refreshed-At: 643b185a3f785f4c4a860adfb9b38850d3d722bc
+Refreshed-At: 0db854caa3cfd1ff76abb815bbcfdec08e13965e
 Why: The first and last stations of a closed trace are solved apart and differ by rounding. The curves fitted through them should close exactly, also where the blend has no definition for patch 0022 to close.
 Guard: makepad-csg-brep-model/lib::sweep_caps_fillet_chamfer_and_g2_watertight
 Upstreamable: yes: only a trace already closed within the tolerance changes
-Files: src/blend/fillet_intersector.rs base=4fb604bda8f37686360339d2f9ea6671ace9729b020d56e690833b3362953ab8 result=d484bd7c1743f5e2774c1faea0ba444817b56c7327082bf30cf7207245cf19ec
+Files: src/blend/fillet_intersector.rs base=a6e85f86e48eb13b568c2560ebd86aef28617232f1d16f8370548a7c2f29a105 result=bbf8cbbbbd2869cac40aa58791c07ae0727696a015d54b8c4f1f133210a79054
 ---
 diff --git a/src/blend/fillet_intersector.rs b/src/blend/fillet_intersector.rs
-index fc5df42..61b10e0 100644
+index 172b0ca..169eb0d 100644
 --- a/src/blend/fillet_intersector.rs
 +++ b/src/blend/fillet_intersector.rs
-@@ -2955,6 +2955,59 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
+@@ -3158,6 +3158,59 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
          // set the stored fillet-surface OffsetDistances to 0.0
          solver.set_surfaces_to_zero_offset()?;
  

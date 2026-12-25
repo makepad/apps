@@ -2,7 +2,6 @@
     use super::*;
     use crate::curve::curve::Curve;
     use crate::curve::line::{BoundedLineOptions, Line};
-    use crate::geom::extent1d::Extent1d;
     use crate::geom::vector2d::Vec2;
     use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
     use crate::surface::plane::Plane;
@@ -627,6 +626,7 @@
         b.face_mut(f).unwrap().surface = None;
         let mut cache = CurveOnClassifyCache {
             snapshot: Some(b.clone_standing_for_self().unwrap()),
+            ..CurveOnClassifyCache::default()
         };
         let result = crate::topology::vertexuse::calc_vertex_face_gap(
             &k,
@@ -850,6 +850,657 @@
         for eu in &loops[0].edges {
             assert_eq!(objects.curve(eu.edge.curve).unwrap().dim(), 3);
             assert_eq!(objects.curve(eu.trim_curve.unwrap()).unwrap().dim(), 2);
+        }
+    }
+
+    #[test]
+    fn face_vertex_index_stale_nan_and_miss_soundness() {
+        let k = Kernel::default();
+        let mut b = Brep::new();
+        let f = square(&mut b);
+        let index = FaceVertexIndex::new(&b, f).unwrap();
+        assert!(index.is_fresh(&b));
+
+        // Interior point misses every vertex via spatial index without fallback.
+        let mut pc = PointClassification::new(1e-5);
+        point_classify_indexed(
+            &k,
+            &mut b,
+            f,
+            Point2::new(0.5, 0.5),
+            &mut pc,
+            PointClassifyOptions::default(),
+            Some(&index),
+        )
+        .unwrap();
+        assert_eq!(pc.point_class(), PointClassType::Face);
+
+        // Mutating vertex tolerance invalidates the index; lookup falls back and hits!
+        let v0 = face_vertices(&b, f, false, None).unwrap()[0];
+        b.vertex_mut(v0).unwrap().tolerance = 0.25;
+        assert!(!index.is_fresh(&b));
+        let mut pc_grown = PointClassification::new(1e-5);
+        point_classify_indexed(
+            &k,
+            &mut b,
+            f,
+            Point2::new(0.1, 0.1),
+            &mut pc_grown,
+            PointClassifyOptions::default(),
+            Some(&index),
+        )
+        .unwrap();
+        assert_eq!(pc_grown.point_class(), PointClassType::Vertex);
+        assert_eq!(pc_grown.object(), Some(EntityRef::Vertex(v0)));
+
+        // A NaN vertex tolerance must not be masked by later finite tolerances.
+        b.vertex_mut(v0).unwrap().tolerance = f64::NAN;
+        let nan_index = FaceVertexIndex::new(&b, f).unwrap();
+        assert!(!nan_index.all_tols_finite);
+        assert!(nan_index.is_fresh(&b));
+        let mut pc_nan = PointClassification::new(1e-5);
+        point_classify_indexed(
+            &k,
+            &mut b,
+            f,
+            Point2::new(1.0, 0.0),
+            &mut pc_nan,
+            PointClassifyOptions::default(),
+            Some(&nan_index),
+        )
+        .unwrap();
+        assert_eq!(pc_nan.point_class(), PointClassType::Vertex);
+    }
+
+    #[test]
+    fn face_point_cache_matches_unindexed_on_collinear_rectangular_holes() {
+        use crate::primitive::api_curves::create_line_segment;
+        use crate::primitive::api_trim_ops::create_planar_faces;
+
+        let mut k = Kernel {
+            memoize_curve_caches: true,
+            ..Kernel::default()
+        };
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| -> Vec<Curve> {
+            let pts = [
+                Point3::new(x0, y0, 0.0),
+                Point3::new(x1, y0, 0.0),
+                Point3::new(x1, y1, 0.0),
+                Point3::new(x0, y1, 0.0),
+                Point3::new(x0, y0, 0.0),
+            ];
+            pts.windows(2)
+                .map(|w| Curve::from(create_line_segment(w[0], w[1]).unwrap()))
+                .collect()
+        };
+        // 4x4 grid of collinear square holes inside a 100x100 plate.
+        let mut curves = rect(0.0, 0.0, 100.0, 100.0);
+        for ix in 0..4 {
+            for iy in 0..4 {
+                let x = 10.0 + f64::from(ix) * 20.0;
+                let y = 10.0 + f64::from(iy) * 20.0;
+                curves.extend(rect(x, y, x + 8.0, y + 8.0));
+            }
+        }
+        k.work_counters.reset();
+        let mut b = create_planar_faces(&mut k, &curves).unwrap();
+        // 16 collinear rectangular holes placed in one call: 2 natural-face walks + 1 plate
+        // outer-loop walk per hole, 0 inner-hole walks (collinear Line holes excluded cleanly).
+        assert_eq!(k.work_counters.loop_walks(), 3 * 16);
+        let f = b.face_list()[0];
+        // Drop any stored TrimSrfCache so the direct FaceLoopIndex path runs on every sample.
+        if let Some(s) = b.face(f).unwrap().surface.as_ref() {
+            let _ = s.take_trim_cache();
+        }
+        let cache = FacePointCache::new(&k, &b, f, true, OP_CLASSIFY)
+            .unwrap()
+            .unwrap();
+        let surf = b
+            .face(f)
+            .unwrap()
+            .surface
+            .as_ref()
+            .unwrap()
+            .clone_for_evaluation()
+            .unwrap();
+        let dom = surf.natural_uv_domain_with_nurb(&k).unwrap();
+        let to_uv = |x: f64, y: f64| {
+            surf.drop_point::<crate::surface::surface::p4::NoObject>(
+                &k,
+                Point3::new(x, y, 0.0),
+                &dom,
+                &crate::surface::surface::p5::DropPointOptions::default(),
+            )
+            .unwrap()
+            .result_uv
+        };
+
+        // Sample points: plate interior collinear with hole rows/cols, hole centers,
+        // hole edges, hole vertices, and exterior points.
+        let samples = [
+            (5.0, 10.0, true),   // collinear with bottom row of 4 holes, in plate
+            (10.0, 5.0, true),   // collinear with left col of 4 holes, in plate
+            (14.0, 14.0, false), // inside hole (0,0) -> Unknown
+            (10.0, 14.0, false), // on edge of hole (0,0) -> Edge
+            (10.0, 10.0, false), // on vertex of hole (0,0) -> Vertex
+            (44.0, 44.0, true),  // in plate between holes -> Face
+            (50.0, 50.0, false), // on vertex of hole (2,2) -> Vertex
+            (-5.0, 50.0, false), // outside plate -> Unknown
+        ];
+        for (x, y, expect_outer_only) in samples {
+            let uv = to_uv(x, y);
+            let mut pc_cached = PointClassification::new(1e-5);
+            k.work_counters.reset();
+            point_classify_live_cached(
+                &k,
+                (&mut b).into(),
+                f,
+                uv,
+                &mut pc_cached,
+                PointClassifyOptions::default(),
+                None,
+                Some(&cache),
+            )
+            .unwrap();
+            let cached_walks = k.work_counters.loop_walks();
+
+            let k_off = Kernel {
+                memoize_curve_caches: false,
+                ..Kernel::default()
+            };
+            let mut pc_full = PointClassification::new(1e-5);
+            point_classify(
+                &k_off,
+                &mut b,
+                f,
+                uv,
+                &mut pc_full,
+                PointClassifyOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                pc_cached.point_class(),
+                pc_full.point_class(),
+                "pt=({x},{y})"
+            );
+            assert_eq!(pc_cached.object(), pc_full.object(), "pt=({x},{y})");
+
+            // Collinear interior point walks ONLY the outer loop (1 walk, 0 inner holes).
+            if expect_outer_only {
+                assert_eq!(
+                    cached_walks, 1,
+                    "collinear interior point ({x},{y}) should walk only outer loop"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn face_boundary_index_prunes_multi_hole_face_and_preserves_seam_and_big_gap_semantics() {
+        use crate::primitive::api_curves::{create_arc, create_line_segment};
+        use crate::primitive::api_trim_ops::create_planar_faces;
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum TestObj {
+            Source,
+            Topology(EntityRef),
+            EdgeCurve(EdgeId),
+            Trim(EdgeuseId),
+            Surface(FaceId),
+        }
+        impl ClassObject for TestObj {
+            fn class_kind(&self) -> ClassObjectKind {
+                match self {
+                    Self::Source | Self::EdgeCurve(_) | Self::Trim(_) => ClassObjectKind::Curve,
+                    Self::Surface(_) => ClassObjectKind::Surface,
+                    Self::Topology(e) => e.class_kind(),
+                }
+            }
+        }
+        struct DirectAdapter<'a> {
+            b: &'a mut Brep,
+            source: Curve,
+        }
+        impl ClassGeometry<TestObj> for DirectAdapter<'_> {
+            fn curve(&self, o: TestObj) -> Option<&Curve> {
+                match o {
+                    TestObj::Source => Some(&self.source),
+                    TestObj::EdgeCurve(e) => self.b.edge(e).ok()?.curve.as_ref(),
+                    TestObj::Trim(eu) => eu1::uv_trim_curve(self.b, eu).ok()?.0,
+                    _ => None,
+                }
+            }
+            fn surface(&self, o: TestObj) -> Option<&Surface> {
+                match o {
+                    TestObj::Surface(f) => self.b.face(f).ok()?.surface.as_ref(),
+                    _ => None,
+                }
+            }
+            fn volume(&self, _: TestObj) -> Option<&crate::surface::volume::Volume> {
+                None
+            }
+            fn point(&self, _: TestObj) -> Option<Point3> {
+                None
+            }
+            fn classification_vertex_point(&self, o: TestObj) -> Option<Point3> {
+                match o {
+                    TestObj::Topology(EntityRef::Vertex(v)) => {
+                        self.b.vertex(v).ok().map(|v| v.point)
+                    }
+                    _ => None,
+                }
+            }
+            fn topology_zone_tol_3d(&self, o: TestObj) -> Option<f64> {
+                match o {
+                    TestObj::Topology(EntityRef::Vertex(v)) => {
+                        self.b.vertex(v).ok().map(|v| v.tolerance)
+                    }
+                    TestObj::Topology(EntityRef::Edge(e)) => {
+                        self.b.edge(e).ok().map(|e| e.tolerance)
+                    }
+                    TestObj::Topology(EntityRef::Face(f)) => {
+                        self.b.face(f).ok().map(|f| f.tolerance)
+                    }
+                    _ => None,
+                }
+            }
+            fn topology_entity(&self, o: TestObj) -> Option<(&Brep, EntityRef)> {
+                match o {
+                    TestObj::Topology(e) => Some((self.b, e)),
+                    _ => None,
+                }
+            }
+            fn topology_handle(&self, e: EntityRef) -> Option<TestObj> {
+                Some(TestObj::Topology(e))
+            }
+        }
+        impl ClassGeometryMut<TestObj> for DirectAdapter<'_> {
+            fn curve_mut(&mut self, o: TestObj) -> Option<&mut Curve> {
+                match o {
+                    TestObj::Source => Some(&mut self.source),
+                    _ => None,
+                }
+            }
+            fn topology_entity_mut(&mut self, o: TestObj) -> Option<(&mut Brep, EntityRef)> {
+                match o {
+                    TestObj::Topology(e) => Some((self.b, e)),
+                    _ => None,
+                }
+            }
+        }
+        impl FaceBrep for DirectAdapter<'_> {
+            fn brep(&self) -> &Brep {
+                self.b
+            }
+        }
+        impl CurveOnClassifyObjects<TestObj> for DirectAdapter<'_> {
+            fn face(&self, f: FaceId) -> TestObj {
+                TestObj::Topology(EntityRef::Face(f))
+            }
+            fn vertex(&self, v: VertexId) -> TestObj {
+                TestObj::Topology(EntityRef::Vertex(v))
+            }
+            fn edge(&self, e: EdgeId) -> TestObj {
+                TestObj::Topology(EntityRef::Edge(e))
+            }
+            fn vertexuse(&self, vu: VertexuseId) -> TestObj {
+                TestObj::Topology(EntityRef::Vertexuse(vu))
+            }
+            fn edgeuse(&self, eu: EdgeuseId) -> TestObj {
+                TestObj::Topology(EntityRef::Edgeuse(eu))
+            }
+            fn edge_curve(&self, e: EdgeId) -> TestObj {
+                TestObj::EdgeCurve(e)
+            }
+            fn trim_curve(&self, eu: EdgeuseId) -> TestObj {
+                TestObj::Trim(eu)
+            }
+            fn face_surface(&self, f: FaceId) -> Option<TestObj> {
+                Some(TestObj::Surface(f))
+            }
+            fn loop_id(&self, o: TestObj) -> Option<LoopId> {
+                match o {
+                    TestObj::Topology(EntityRef::Loop(l)) => Some(l),
+                    _ => None,
+                }
+            }
+            fn direct_brep_boundary(&self) -> bool {
+                true
+            }
+        }
+        impl CurveOnClassifyBrep<TestObj> for DirectAdapter<'_> {
+            fn brep_mut(&mut self) -> &mut Brep {
+                self.b
+            }
+        }
+
+        let mut k = Kernel {
+            memoize_curve_caches: true,
+            ..Kernel::default()
+        };
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| -> Vec<Curve> {
+            let pts = [
+                Point3::new(x0, y0, 0.0),
+                Point3::new(x1, y0, 0.0),
+                Point3::new(x1, y1, 0.0),
+                Point3::new(x0, y1, 0.0),
+                Point3::new(x0, y0, 0.0),
+            ];
+            pts.windows(2)
+                .map(|w| Curve::from(create_line_segment(w[0], w[1]).unwrap()))
+                .collect()
+        };
+        let mut curves = rect(0.0, 0.0, 100.0, 100.0);
+        for ix in 0..4 {
+            for iy in 0..4 {
+                let x = 10.0 + f64::from(ix) * 20.0;
+                let y = 10.0 + f64::from(iy) * 20.0;
+                curves.extend(rect(x, y, x + 8.0, y + 8.0));
+            }
+        }
+        let mut b = create_planar_faces(&mut k, &curves).unwrap();
+        let f = b.face_list()[0];
+
+        // 1. Lazy 2nd-use promotion (`SeenOnce` -> `Indexed`) & small-face `TooSmall` bypass.
+        let mut map = BTreeMap::new();
+        assert!(
+            get_or_build_face_boundary(&mut map, &k, &b, f, false, false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            map.get(&f),
+            Some(FaceBoundaryCacheEntry::SeenOnce(_))
+        ));
+        let built = get_or_build_face_boundary(&mut map, &k, &b, f, false, false)
+            .unwrap()
+            .expect("second lookup on 68-edge face promotes to Indexed");
+        assert_eq!(built.vertices.len(), 68);
+        assert_eq!(built.edges.len(), 68);
+
+        let mut small_b = Brep::new();
+        let small_f = square(&mut small_b);
+        let mut small_map = BTreeMap::new();
+        assert!(
+            get_or_build_face_boundary(&mut small_map, &k, &small_b, small_f, true, false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            small_map.get(&small_f),
+            Some(FaceBoundaryCacheEntry::TooSmall(_))
+        ));
+
+        // 2. `clear_surface_owner`/`restore_surface_owner` preserves freshness; boundary edits
+        // invalidate immediately.
+        let idx = FaceBoundaryIndex::new(&k, &b, f, true).unwrap().unwrap();
+        assert!(idx.is_fresh(&b));
+        let rescue = clear_surface_owner(&mut b, f).unwrap();
+        assert!(idx.is_fresh(&b));
+        restore_surface_owner(&mut b, f, rescue).unwrap();
+        assert!(idx.is_fresh(&b));
+
+        // 3. Multi-curve parity vs unindexed (including lines, edges, vertices, exterior, arc).
+        let test_curves = [
+            Curve::from(
+                create_line_segment(Point3::new(22.0, 22.0, 0.0), Point3::new(26.0, 26.0, 0.0))
+                    .unwrap(),
+            ),
+            Curve::from(
+                create_line_segment(Point3::new(5.0, 14.0, 0.0), Point3::new(35.0, 14.0, 0.0))
+                    .unwrap(),
+            ),
+            Curve::from(
+                create_line_segment(Point3::new(10.0, 10.0, 0.0), Point3::new(18.0, 10.0, 0.0))
+                    .unwrap(),
+            ),
+            Curve::from(
+                create_line_segment(Point3::new(-20.0, 5.0, 0.0), Point3::new(-5.0, 5.0, 0.0))
+                    .unwrap(),
+            ),
+            Curve::from(create_arc(Point3::new(24.0, 24.0, 0.0), 3.0, 0.0, 180.0).unwrap()),
+        ];
+        // Verify candidate pruning is active on a short interior segment between holes.
+        let short_ivl = test_curves[0].natural_interval();
+        let cand_v = idx
+            .candidate_vertex_ordinals(&k, &test_curves[0], &short_ivl, 1e-5, false, None)
+            .unwrap();
+        let cand_e = idx
+            .candidate_edge_ordinals(&k, &test_curves[0], &short_ivl, 1e-5, None, false, None)
+            .unwrap();
+        assert!(
+            cand_v.len() < 8 && cand_e.len() < 8,
+            "expected tight pruning on 68-entity plate, got v={} e={}",
+            cand_v.len(),
+            cand_e.len()
+        );
+
+        let snapshot_cc = |cc: &CurveClassification<TestObj>| {
+            (0..cc.size())
+                .map(|i| {
+                    let ivl = cc.at(i).unwrap();
+                    (
+                        ivl.interval.min().to_bits(),
+                        ivl.interval.max().to_bits(),
+                        ivl.start.point_class(),
+                        ivl.start.object(),
+                        ivl.mid.point_class(),
+                        ivl.mid.object(),
+                        ivl.end.point_class(),
+                        ivl.end.object(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+
+        for has_big_gaps in [false, true] {
+            for (ci, crv) in test_curves.iter().enumerate() {
+                let ivl = crv.natural_interval();
+                let mut b_idx = b.clone_standing_for_self().unwrap();
+                let mut b_ref = b.clone_standing_for_self().unwrap();
+                let local_idx = FaceBoundaryIndex::new(&k, &b_idx, f, has_big_gaps)
+                    .unwrap()
+                    .unwrap();
+                let mut cc_idx =
+                    CurveClassification::with_curve_interval(&k, TestObj::Source, ivl, 1e-5);
+                let mut cc_ref =
+                    CurveClassification::with_curve_interval(&k, TestObj::Source, ivl, 1e-5);
+                let mut obj_idx = DirectAdapter {
+                    b: &mut b_idx,
+                    source: crv.clone(),
+                };
+                let mut obj_ref = DirectAdapter {
+                    b: &mut b_ref,
+                    source: crv.clone(),
+                };
+                curve_on_classify_mut_with_seams_and_own_edge_and_index(
+                    &k,
+                    f,
+                    &mut obj_idx,
+                    true,
+                    &mut cc_idx,
+                    has_big_gaps,
+                    false,
+                    true,
+                    Some(false),
+                    None,
+                    Some(&local_idx),
+                )
+                .unwrap();
+                curve_on_classify_mut_with_seams_and_own_edge_and_index(
+                    &k,
+                    f,
+                    &mut obj_ref,
+                    true,
+                    &mut cc_ref,
+                    has_big_gaps,
+                    false,
+                    true,
+                    Some(false),
+                    None,
+                    None,
+                )
+                .unwrap();
+                assert_eq!(
+                    snapshot_cc(&cc_idx),
+                    snapshot_cc(&cc_ref),
+                    "curve={ci} has_big_gaps={has_big_gaps}"
+                );
+            }
+        }
+
+        // 4. Seam-bearing bypass: when `face_has_seam_known` is `None` or `Some(true)`,
+        // pre-pruning is bypassed and `seam_tests` matches the unindexed path exactly.
+        for seam_flag in [None, Some(true)] {
+            let crv = &test_curves[0];
+            let ivl = crv.natural_interval();
+            let mut b_idx = b.clone_standing_for_self().unwrap();
+            let mut b_ref = b.clone_standing_for_self().unwrap();
+            let local_idx = FaceBoundaryIndex::new(&k, &b_idx, f, false)
+                .unwrap()
+                .unwrap();
+            let mut cc_idx =
+                CurveClassification::with_curve_interval(&k, TestObj::Source, ivl, 1e-5);
+            let mut cc_ref =
+                CurveClassification::with_curve_interval(&k, TestObj::Source, ivl, 1e-5);
+            k.work_counters.reset();
+            let mut obj_idx = DirectAdapter {
+                b: &mut b_idx,
+                source: crv.clone(),
+            };
+            curve_on_classify_mut_with_seams_and_own_edge_and_index(
+                &k,
+                f,
+                &mut obj_idx,
+                true,
+                &mut cc_idx,
+                false,
+                false,
+                true,
+                seam_flag,
+                None,
+                Some(&local_idx),
+            )
+            .unwrap();
+            let indexed_seams = k.work_counters.seam_tests();
+
+            k.work_counters.reset();
+            let mut obj_ref = DirectAdapter {
+                b: &mut b_ref,
+                source: crv.clone(),
+            };
+            curve_on_classify_mut_with_seams_and_own_edge_and_index(
+                &k,
+                f,
+                &mut obj_ref,
+                true,
+                &mut cc_ref,
+                false,
+                false,
+                true,
+                seam_flag,
+                None,
+                None,
+            )
+            .unwrap();
+            let ref_seams = k.work_counters.seam_tests();
+            assert_eq!(indexed_seams, ref_seams, "seam_flag={seam_flag:?}");
+            assert!(indexed_seams >= 68);
+        }
+
+        // 5. Mutating a vertex tolerance immediately invalidates `FaceBoundaryIndex::is_fresh`.
+        let v0 = b.vertex_list()[0];
+        b.vertex_mut(v0).unwrap().tolerance = 1e-3;
+        assert!(!idx.is_fresh(&b));
+    }
+
+    #[test]
+    fn incremental_vertex_and_loop_buckets_preserve_exact_order_and_logarithmic_count() {
+        use crate::primitive::api_curves::create_line_segment;
+        use crate::primitive::api_trim_ops::create_planar_faces;
+
+        let mut k = Kernel::default();
+        // Outer square plus 70 disjoint square holes (284 vertices total): crosses both
+        // `FaceVertexIndex::TAIL_FLUSH_LEN` (64) and `FaceLoopIndex::TAIL_FLUSH_LEN` (32)
+        // multiple times, triggering binary bucket merges.
+        let mut curves = Vec::new();
+        let outer = [
+            Point3::new(-10.0, -10.0, 0.0),
+            Point3::new(200.0, -10.0, 0.0),
+            Point3::new(200.0, 200.0, 0.0),
+            Point3::new(-10.0, 200.0, 0.0),
+            Point3::new(-10.0, -10.0, 0.0),
+        ];
+        for w in outer.windows(2) {
+            curves.push(Curve::from(create_line_segment(w[0], w[1]).unwrap()));
+        }
+        for i in 0..70usize {
+            let gx = (i % 10) as f64 * 15.0 + 5.0;
+            let gy = (i / 10) as f64 * 15.0 + 5.0;
+            let hole = [
+                Point3::new(gx, gy, 0.0),
+                Point3::new(gx + 4.0, gy, 0.0),
+                Point3::new(gx + 4.0, gy + 4.0, 0.0),
+                Point3::new(gx, gy + 4.0, 0.0),
+                Point3::new(gx, gy, 0.0),
+            ];
+            for w in hole.windows(2) {
+                curves.push(Curve::from(create_line_segment(w[0], w[1]).unwrap()));
+            }
+        }
+        let mut b = create_planar_faces(&mut k, &curves).unwrap();
+        let f = b.face_list()[0];
+        crate::topology::face::p3::create_uv_trim_curves(&k, &mut b, f, false, None).unwrap();
+        let up_fu = fp2::upward_faceuse(&b, f).unwrap().unwrap();
+        let all_lus = b.faceuse(up_fu).unwrap().loopuses.clone();
+        assert_eq!(all_lus.len(), 71);
+
+        // Seed indices with only the outer loop, then append all 70 holes one by one.
+        b.faceuse_mut(up_fu).unwrap().loopuses.truncate(1);
+        let mut vtx_idx = FaceVertexIndex::new(&b, f).unwrap();
+        let mut loop_idx = FaceLoopIndex::new(&k, &b, f).unwrap();
+        for &lu in &all_lus[1..] {
+            b.faceuse_mut(up_fu).unwrap().loopuses.push(lu);
+            vtx_idx.append_loopuse_vertices(&b, lu).unwrap();
+            loop_idx.append_inner_loopuse(&k, &b, lu).unwrap();
+        }
+
+        // Logarithmic bucket count: strictly fewer than 6 buckets for 284 vertices / 70 loops.
+        assert!(vtx_idx.buckets.len() <= 5);
+        assert!(loop_idx.bucket_count() <= 4);
+
+        // Exact face_vertices order preserved on both global and local queries.
+        let full_verts = face_vertices(&b, f, false, None).unwrap();
+        assert_eq!(vtx_idx.near(Point3::ZERO, f64::NAN), full_verts);
+        let local_hits = vtx_idx.near(Point3::new(50.0, 50.0, 0.0), 10.0);
+        let full_pos = |v: VertexId| full_verts.iter().position(|&x| x == v).unwrap();
+        assert!(local_hits
+            .windows(2)
+            .all(|w| full_pos(w[0]) < full_pos(w[1])));
+
+        // Exact ascending loop order preserved on inner-loop candidate queries across every
+        // bucket and the tail, matching a freshly built index.
+        let fresh_loop_idx = FaceLoopIndex::new(&k, &b, f).unwrap();
+        let full_loops = fp2::loops(&b, f, false, None).unwrap();
+        let full_loop_pos = |l: LoopId| full_loops.iter().position(|&x| x == l).unwrap();
+        for &lu_idx in &[1usize, 35, 70] {
+            let lu = all_lus[lu_idx];
+            let eu = loopuse::edgeuses(&b, lu, None, None).unwrap()[0];
+            let trim_pt = crate::topology::edgeuse::p3::normalized_evaluate(
+                &k, &mut b, eu, 0.5, true, false, false,
+            )
+            .unwrap()
+            .point;
+            let surface = b.face(f).unwrap().surface.as_ref().unwrap();
+            let excl =
+                WalkExclusion::at(&k, &b, f, surface, Point2::new(trim_pt.x, trim_pt.y)).unwrap();
+            let cands = loop_idx.candidate_inner_loops(&b, &excl);
+            let fresh_cands = fresh_loop_idx.candidate_inner_loops(&b, &excl);
+            assert!(!cands.is_empty());
+            assert_eq!(cands, fresh_cands);
+            assert!(cands
+                .windows(2)
+                .all(|w| full_loop_pos(w[0]) < full_loop_pos(w[1])));
         }
     }
 

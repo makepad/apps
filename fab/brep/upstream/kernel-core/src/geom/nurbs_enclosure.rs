@@ -230,8 +230,18 @@ pub(crate) fn middle_derivatives_into(
 }
 
 /// `Hm[a][b]` (x, y, z, w) of [`partials_over_piece`]: the homogeneous point derivatives of
-/// the piece (spans `ku`, `kv`) at `(um, vm)`, `a <= p`, `b <= q`, row by row.
-fn middle_derivatives(cn: &Nurbs, ku: usize, kv: usize, um: f64, vm: f64) -> Vec<[Ivl; 4]> {
+/// the piece (spans `ku`, `kv`) at `(um, vm)`, `a <= p`, `b <= q`, row by row. When `about` is
+/// given, each control point `(x, y, z, w)` is shifted to `(x − o_x w, y − o_y w, z − o_z w, w)`
+/// before summing the basis products, avoiding `O(|P| * eps)` rounding bloat for surfaces far
+/// from the origin.
+fn middle_derivatives(
+    cn: &Nurbs,
+    ku: usize,
+    kv: usize,
+    um: f64,
+    vm: f64,
+    about: Option<[f64; 3]>,
+) -> Vec<[Ivl; 4]> {
     let (la, lb) = (cn.p, cn.q);
     let nu_cols = la + 1;
     let nv_cols = lb + 1;
@@ -246,12 +256,34 @@ fn middle_derivatives(cn: &Nurbs, ku: usize, kv: usize, um: f64, vm: f64) -> Vec
             let mut h = [IZ; 4];
             for i in 0..=la {
                 let nui = nu.get(a * nu_cols + i).copied().unwrap_or(IZ);
+                if about.is_some() && is_iz(nui) {
+                    continue;
+                }
                 for j in 0..=lb {
+                    let nvj = nv.get(b * nv_cols + j).copied().unwrap_or(IZ);
+                    if about.is_some() && is_iz(nvj) {
+                        continue;
+                    }
                     // ku >= p and kv >= q (sm_Span)
                     let li = 4 * ((ku + i - la) * cn.nv + (kv + j - lb));
-                    let c = nui * nv.get(b * nv_cols + j).copied().unwrap_or(IZ);
-                    for (e, he) in h.iter_mut().enumerate() {
-                        *he = *he + c * Ivl::from(pw_at(&cn.pw, li + e));
+                    let c = nui * nvj;
+                    if let Some(o) = about {
+                        let w = pw_at(&cn.pw, li + 3);
+                        let w_ivl = Ivl::from(w);
+                        for (e, (he, &oe)) in h.iter_mut().zip(&o).enumerate() {
+                            let x = Ivl::from(pw_at(&cn.pw, li + e));
+                            let shifted = if w == 1.0 {
+                                x - Ivl::from(oe)
+                            } else {
+                                x - Ivl::from(oe) * w_ivl
+                            };
+                            *he = add_nz(*he, c * shifted);
+                        }
+                        h[3] = add_nz(h[3], c * w_ivl);
+                    } else {
+                        for (e, he) in h.iter_mut().enumerate() {
+                            *he = *he + c * Ivl::from(pw_at(&cn.pw, li + e));
+                        }
                     }
                 }
             }
@@ -321,6 +353,10 @@ pub enum Shift {
     None,
     /// `about`: the partials of `S − about` ([`nurbs_partials_over_piece_about`]).
     About([f64; 3]),
+    /// `about`: the partials of `S − about`, with each control point shifted by `−about * w`
+    /// before summing the basis products so a surface far from the origin does not incur
+    /// `O(|P| * eps)` rounding bloat in the point enclosure.
+    ControlAbout([f64; 3]),
     /// The surface's point at the box's middle `o`, added back: the partials of `S`
     /// (`nurbs_partials_within_span_centred` of the blend's certificate).
     Middle,
@@ -390,9 +426,10 @@ pub(crate) fn partials_over_piece_memo(
     let (la, lb) = (cn.p, cn.q);
     let hm_cols = lb + 1;
     // homogeneous point derivatives Hm[a][b] (x, y, z, w) at the middle
-    let mut hm = match memo {
-        None => middle_derivatives(cn, ku, kv, um, vm),
-        Some(memo) => {
+    let mut hm = match (shift, memo) {
+        (Shift::ControlAbout(o), _) => middle_derivatives(cn, ku, kv, um, vm, Some(o)),
+        (_, None) => middle_derivatives(cn, ku, kv, um, vm, None),
+        (_, Some(memo)) => {
             let key = [ku as u64, kv as u64, um.to_bits(), vm.to_bits()];
             let held = memo
                 .held
@@ -402,7 +439,7 @@ pub(crate) fn partials_over_piece_memo(
             if let Some(hm) = held {
                 (*hm).clone()
             } else {
-                let hm = middle_derivatives(cn, ku, kv, um, vm);
+                let hm = middle_derivatives(cn, ku, kv, um, vm, None);
                 // (a borrow refused keeps nothing: the next enclosure computes it again)
                 if let Ok(mut held) = memo.held.try_borrow_mut() {
                     if held.len() >= MIDDLE_MEMO_CAP {
@@ -416,7 +453,7 @@ pub(crate) fn partials_over_piece_memo(
     };
     // the point the quotient is taken about, and whether it is added back to P[0][0]
     let (about, add_back) = match shift {
-        Shift::None => (None, false),
+        Shift::None | Shift::ControlAbout(_) => (None, false),
         Shift::About(o) => (Some(o), false),
         Shift::Middle => {
             // the surface's point at the middle, as doubles: any finite point is sound,
@@ -713,6 +750,27 @@ pub fn nurbs_partials_over_box_about(
     about: [f64; 3],
 ) -> Result<Partials<Ivl>> {
     over_box(cn, ua, ub, va, vb, lk, continuity, Shift::About(about))
+}
+
+/// [`nurbs_partials_over_box`], each piece's rational quotient taken about the surface's
+/// point at that piece's middle ([`Shift::Middle`]): far narrower than from the origin where
+/// a rational surface stands far from it and its weights vary, with the same contract on knot
+/// lines. Not upstream.
+///
+/// # Errors
+///
+/// As [`nurbs_partials_over_box`].
+#[allow(clippy::too_many_arguments)]
+pub fn nurbs_partials_over_box_centred(
+    cn: &Nurbs,
+    ua: f64,
+    ub: f64,
+    va: f64,
+    vb: f64,
+    lk: usize,
+    continuity: usize,
+) -> Result<Partials<Ivl>> {
+    over_box(cn, ua, ub, va, vb, lk, continuity, Shift::Middle)
 }
 
 /// [`nurbs_partials_over_box_about`] with each piece's middle taken from `memo`: the same

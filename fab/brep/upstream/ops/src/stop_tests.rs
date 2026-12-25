@@ -1,7 +1,7 @@
 
     use super::*;
     use crate::sweep::{extrude, Curve, DraftCorner};
-    use crate::{make_box, session};
+    use crate::{make_box, make_cone, make_cylinder, session};
 
     fn all_fixes() {
         session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
@@ -365,6 +365,82 @@
         }
     }
 
+    /// The sheet 0..20 x 0..20 at z = 0 extended to x = 100 meets the box x 30..34, y 5..11,
+    /// z -2..2 (#31077) first on its face x = 30: that face alone, not its far face x = 34 (the
+    /// extension runs on past it) nor its sides y = 5 and y = 11 (the extension runs along
+    /// them), with points along x = 30 from y = 5 to 11. The extension meets only part of the
+    /// box, so [`stop_extension`] finds it missed; the face met first is the same for a box
+    /// across the whole edge. A box beside the extension is met nowhere.
+    #[test]
+    fn the_faces_an_extension_meets_first() {
+        all_fixes();
+        let across = [1.0, 0.0, 0.0];
+        let short = sheet([0.0; 3], [0.0, 20.0, 0.0], across, 20.0);
+        let long = sheet([0.0; 3], [0.0, 20.0, 0.0], across, 100.0);
+        let (_, order) = long.to_record().unwrap();
+        let inside = [[10.0, 10.0, 0.0]];
+        let faces = |m: &[MetFirst]| m.iter().map(|m| m.face).collect::<Vec<_>>();
+        let stop = make_box([30.0, 5.0, -2.0], [4.0, 6.0, 4.0]).unwrap();
+        let (_, stop_order) = stop.to_record().unwrap();
+        assert!(stop_extension(&long, &order, &short, &inside, &stop)
+            .unwrap()
+            .is_none());
+        let near = stop
+            .face_at(&stop_order, [30.0, 8.0, 0.0], 1e-6)
+            .unwrap()
+            .unwrap();
+        let met = faces_met_first(&long, &order, &short, &inside, &stop, &stop_order).unwrap();
+        assert_eq!(faces(&met), vec![near]);
+        let points = &met[0].points;
+        assert!(!points.is_empty());
+        for p in points {
+            assert!(
+                (p[0] - 30.0).abs() < 1e-9 && p[1] > 5.0 && p[1] < 11.0 && p[2].abs() < 1e-9,
+                "{p:?}"
+            );
+        }
+        let wide = make_box([30.0, -5.0, -2.0], [4.0, 30.0, 4.0]).unwrap();
+        let (_, wide_order) = wide.to_record().unwrap();
+        let near = wide
+            .face_at(&wide_order, [30.0, 8.0, 0.0], 1e-6)
+            .unwrap()
+            .unwrap();
+        let met = faces_met_first(&long, &order, &short, &inside, &wide, &wide_order).unwrap();
+        assert_eq!(faces(&met), vec![near]);
+        let aside = make_box([30.0, 40.0, -2.0], [4.0, 6.0, 4.0]).unwrap();
+        let (_, aside_order) = aside.to_record().unwrap();
+        let met = faces_met_first(&long, &order, &short, &inside, &aside, &aside_order).unwrap();
+        assert!(met.is_empty(), "{met:?}");
+        assert_eq!(
+            faces_met_first(&long, &order, &short, &[], &stop, &stop_order).unwrap_err(),
+            Error::Argument
+        );
+    }
+
+    /// A sheet that ends inside the extension cuts it only along a slit (the imprint places an
+    /// edge but cuts no face): the wall x = 30, y 5..11, z -2..2 in front of the same sheet is
+    /// still met first, on its one face, along x = 30. The side of the slit facing the sheet
+    /// counts; the other, facing away, does not keep it out.
+    #[test]
+    fn a_sheet_ending_inside_the_extension_is_met_first() {
+        all_fixes();
+        let across = [1.0, 0.0, 0.0];
+        let short = sheet([0.0; 3], [0.0, 20.0, 0.0], across, 20.0);
+        let long = sheet([0.0; 3], [0.0, 20.0, 0.0], across, 100.0);
+        let (_, order) = long.to_record().unwrap();
+        let inside = [[10.0, 10.0, 0.0]];
+        let wall = sheet([30.0, 5.0, -2.0], [30.0, 11.0, -2.0], [0.0, 0.0, 1.0], 4.0);
+        let (_, wall_order) = wall.to_record().unwrap();
+        let met = faces_met_first(&long, &order, &short, &inside, &wall, &wall_order).unwrap();
+        assert_eq!(met.iter().map(|m| m.face).collect::<Vec<_>>(), vec![0]);
+        for p in &met[0].points {
+            assert!(
+                (p[0] - 30.0).abs() < 1e-9 && p[1] > 5.0 && p[1] < 11.0,
+                "{p:?}"
+            );
+        }
+    }
+
     /// Hostile input is refused, not a crash.
     #[test]
     fn hostile_stops_are_refused() {
@@ -386,6 +462,202 @@
                 Error::Argument
             );
         }
+    }
+
+    /// What [`extrude_to_next`] kept, or the test fails with what it found.
+    fn next_of(prism: &Body, bodies: &[&Body], along: [f64; 3]) -> ToNext {
+        let (_, order) = prism.to_record().unwrap();
+        let orders: Vec<Order> = bodies.iter().map(|b| b.to_record().unwrap().1).collect();
+        let with: Vec<(&Body, &Order)> = bodies.iter().copied().zip(orders.iter()).collect();
+        extrude_to_next(prism, &order, &with, along).unwrap()
+    }
+
+    /// The kept solid's volume, its hit bodies and whether it started inside.
+    #[track_caller]
+    fn kept(t: ToNext) -> (f64, Vec<usize>, bool) {
+        let ToNext::Stopped(n) = t else {
+            panic!("not stopped: {t:?}");
+        };
+        let (b, _) = Body::from_record(&n.record, true).unwrap();
+        assert_eq!(n.from.len(), n.record.faces.len());
+        (b.volume(1e-9).unwrap(), n.hit, n.inside)
+    }
+
+    /// A 10 x 10 column from z = 0 run up To Next ends on the first face it meets: the volumes
+    /// are its section times the height up to that face.
+    #[test]
+    fn a_prism_to_next_ends_at_the_first_face_in_its_way() {
+        all_fixes();
+        let close = |a: f64, b: f64| (a - b).abs() <= 1e-6 * b.abs().max(1.0);
+        let up = [0.0, 0.0, 1.0];
+        let column = make_box([0.0; 3], [10.0, 10.0, 50.0]).unwrap();
+        // A slab across it at z = 20 to 22: 10 x 10 x 20, the end on the slab.
+        let slab = make_box([-1.0, -1.0, 20.0], [12.0, 12.0, 2.0]).unwrap();
+        let (v, hit, inside) = kept(next_of(&column, &[&slab], up));
+        assert!(close(v, 2000.0) && hit == [0] && !inside, "{v} {hit:?}");
+        // A nearer slab at z = 8 ends it there, whichever comes first.
+        let low = make_box([-1.0, -1.0, 8.0], [12.0, 12.0, 1.0]).unwrap();
+        let (v, hit, _) = kept(next_of(&column, &[&slab, &low], up));
+        assert!(close(v, 800.0) && hit == [1], "{v} {hit:?}");
+        let (v, hit, _) = kept(next_of(&column, &[&low, &slab], up));
+        assert!(close(v, 800.0) && hit == [0], "{v} {hit:?}");
+        // Run down from z = 30 over a block stepped from a top at 20 (x < 5) to one at 10:
+        // 5 x 10 x 10 + 5 x 10 x 20.
+        let down = [0.0, 0.0, -1.0];
+        let column = make_box([0.0, 0.0, -20.0], [10.0, 10.0, 50.0]).unwrap();
+        let step = union_all(vec![
+            make_box([-1.0, -1.0, 0.0], [12.0, 12.0, 10.0]).unwrap(),
+            make_box([-1.0, -1.0, 0.0], [6.0, 12.0, 20.0]).unwrap(),
+        ])
+        .unwrap();
+        let (v, hit, _) = kept(next_of(&column, &[&step], down));
+        assert!(close(v, 1500.0) && hit == [0], "{v} {hit:?}");
+        // A round column of radius 7 down from z = 30 onto a frustum, radius 10 at z = 0 to 5
+        // at z = 10 (its side at z = 2 (10 - r)): 20 x 25 pi = 500 pi over the top disc and
+        // 2 pi r (10 + 2 r) dr from 5 to 7 = 1592 pi / 3 over the ring, 3092 pi / 3 in all.
+        let round = make_cylinder([0.0, 0.0, -20.0], 7.0, 50.0).unwrap();
+        let cone = make_cone([0.0; 3], 10.0, 5.0, 10.0).unwrap();
+        let (v, hit, _) = kept(next_of(&round, &[&cone], down));
+        assert!(
+            close(v, 3092.0 * std::f64::consts::PI / 3.0) && hit == [0],
+            "{v}"
+        );
+        // The prism and the bodies are unchanged.
+        assert_eq!(slab.counts().unwrap()[0], 6);
+    }
+
+    /// A profile that starts inside a body runs on to the face it leaves by; one that starts
+    /// partly inside, or that meets no body somewhere, or that runs on past a body's side, is
+    /// refused.
+    #[test]
+    fn a_prism_to_next_from_inside_and_its_refusals() {
+        all_fixes();
+        let close = |a: f64, b: f64| (a - b).abs() <= 1e-6 * b.abs().max(1.0);
+        let up = [0.0, 0.0, 1.0];
+        let column = make_box([0.0; 3], [10.0, 10.0, 50.0]).unwrap();
+        // Inside a block from z = -5 to 15: kept up to 15, 10 x 10 x 15.
+        let block = make_box([-1.0, -1.0, -5.0], [12.0, 12.0, 20.0]).unwrap();
+        let (v, _, inside) = kept(next_of(&column, &[&block], up));
+        assert!(close(v, 1500.0) && inside, "{v}");
+        // Started on the block's bottom face, z = 0 to 15: the same.
+        let flush = make_box([-1.0, -1.0, 0.0], [12.0, 12.0, 15.0]).unwrap();
+        let (v, _, inside) = kept(next_of(&column, &[&flush], up));
+        assert!(close(v, 1500.0) && inside, "{v}");
+        // Inside a block under half of it only (x < 5): refused as mixed.
+        let half_in = make_box([-1.0, -1.0, -5.0], [6.0, 12.0, 20.0]).unwrap();
+        assert!(matches!(next_of(&column, &[&half_in], up), ToNext::Mixed));
+        // A slab over half of it only: the other half runs on to the far cap at z = 50.
+        let half = make_box([-1.0, -1.0, 20.0], [6.0, 12.0, 2.0]).unwrap();
+        match next_of(&column, &[&half], up) {
+            ToNext::Missed { near } => assert!(close(near[2], 50.0), "{near:?}"),
+            t => panic!("{t:?}"),
+        }
+        // That slab under a whole one at z = 30: the half beside the slab runs on past its
+        // side, over its top face (which faces away from the start). Refused, naming that face.
+        let lid = make_box([-1.0, -1.0, 30.0], [12.0, 12.0, 2.0]).unwrap();
+        let (record, order) = half.to_record().unwrap();
+        match next_of(&column, &[&half, &lid], up) {
+            ToNext::RunsOnPast { body, face } => {
+                assert_eq!(body, 0);
+                let angle = half
+                    .face_normal_angle_interval(&order, face, up)
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    angle[0] < std::f64::consts::FRAC_PI_2,
+                    "{angle:?} {}",
+                    record.faces.len()
+                );
+            }
+            t => panic!("{t:?}"),
+        }
+        // No body, or a direction of no length: an argument error.
+        let (_, order) = column.to_record().unwrap();
+        assert_eq!(
+            extrude_to_next(&column, &order, &[], up).unwrap_err(),
+            Error::Argument
+        );
+        let (_, border) = block.to_record().unwrap();
+        assert_eq!(
+            extrude_to_next(&column, &order, &[(&block, &border)], [0.0; 3]).unwrap_err(),
+            Error::Argument
+        );
+    }
+
+    /// A prism run perpendicular to a ring torus's axis stops on its near side and even at an
+    /// exact 90-degree tangent crest on a circular fillet blend, while a prism that runs past the
+    /// crest over the body is refused.
+    #[test]
+    fn a_prism_to_next_stops_on_a_ring_torus_and_its_tangent_crest() {
+        all_fixes();
+        let close = |a: f64, b: f64| (a - b).abs() <= 1e-5 * b.abs().max(1.0);
+        let right = [1.0, 0.0, 0.0];
+        // Box x -30..0, y -4..4, z 0.5..5.5 run +X onto the -X side of a ring torus about +Z
+        // (major 20, minor 6): integral over [-4, 4] x [0.5, 5.5] of
+        // 30 - sqrt((20 + sqrt(36 - z^2))^2 - y^2) = 208.535821...
+        let torus = crate::make_torus([0.0; 3], 20.0, 6.0).unwrap();
+        let column = make_box([-30.0, -4.0, 0.5], [30.0, 8.0, 5.0]).unwrap();
+        let (v, hit, inside) = kept(next_of(&column, &[&torus], right));
+        assert!(
+            close(v, 208.535_821_195) && hit == [0] && !inside,
+            "{v} {hit:?}"
+        );
+
+        // Cylinder r = 20, z 0..20 with its top edge rounded at R = 6 (ring torus major 14,
+        // minor 6, centred at z = 14). A horizontal cylinder of radius 6 centred at (y = 0,
+        // z = 14) run +X from x = -30 grazes the torus crest at (-14, 0, 20) where the outward
+        // normal is +Z (exact 90 degrees to +X): integral over the disc y^2 + (z - 14)^2 <= 36 of
+        // 30 - sqrt(r(z)^2 - y^2) with r(z) = 20 (z <= 14) and 14 + sqrt(36 - (z - 14)^2)
+        // (z > 14) = 1208.407224...
+        let filleted = make_cylinder([0.0; 3], 20.0, 20.0).unwrap();
+        let (rec, order) = filleted.to_record().unwrap();
+        let top_edges: Vec<usize> = (0..rec.edges.len())
+            .filter(|&e| (filleted.edge_middle(&order, e).unwrap()[2] - 20.0).abs() < 1e-6)
+            .collect();
+        assert!(!top_edges.is_empty());
+        crate::blend::blend_ordered(
+            &filleted,
+            &order,
+            crate::blend::Blend::Round,
+            &top_edges,
+            &vec![6.0; top_edges.len()],
+            &[],
+            crate::blend::Corners::Filled,
+            crate::blend::BlendOptions::default(),
+        )
+        .unwrap();
+        let horiz_cyl = |zc: f64, len: f64| {
+            let c = make_cylinder([0.0; 3], 6.0, len).unwrap();
+            c.transform(&[
+                [0.0, 0.0, -1.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+                [-30.0, 0.0, zc, 1.0],
+            ])
+            .unwrap();
+            c
+        };
+        let tangent_boss = horiz_cyl(14.0, 40.0);
+        let (v, hit, inside) = kept(next_of(&tangent_boss, &[&filleted], right));
+        assert!(
+            close(v, 1_208.407_224_228) && hit == [0] && !inside,
+            "{v} {hit:?}"
+        );
+
+        // Shifted up by 2 mm (top at z = 22 > 20), the boss runs over the torus crest: missed
+        // against the filleted cylinder alone, and runs-on-past when a backstop wall catches it
+        // behind the cylinder.
+        let high_boss = horiz_cyl(16.0, 40.0);
+        assert!(matches!(
+            next_of(&high_boss, &[&filleted], right),
+            ToNext::Missed { .. }
+        ));
+        let long_high_boss = horiz_cyl(16.0, 60.0);
+        let backstop = make_box([25.0, -15.0, 0.0], [5.0, 30.0, 30.0]).unwrap();
+        assert!(matches!(
+            next_of(&long_high_boss, &[&filleted, &backstop], right),
+            ToNext::RunsOnPast { body: 0, .. }
+        ));
     }
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

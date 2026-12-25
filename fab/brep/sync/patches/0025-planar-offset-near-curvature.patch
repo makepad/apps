@@ -1,17 +1,17 @@
 Solidsync-Patch: 0025 planar-offset-near-curvature
 Crate: upstream/kernel-core
 What: Lowers the least proved speed of a fitted planar offset, `MIN_SPEED_RATIO`, from 0.1 to 1e-3, and also proves that the fit itself runs forward.
-Refreshed-At: 643b185a3f785f4c4a860adfb9b38850d3d722bc
+Refreshed-At: 0db854caa3cfd1ff76abb815bbcfdec08e13965e
 Why: At 0.1 a bevel over 90% of the profile's least radius falls back to the trace, though Fab offers sizes up to that radius. The distance bound does not use the floor; the forward proof covers what a low floor leaves open.
 Guard: makepad-csg-brep-kernel-core/lib::an_offset_close_to_a_radius_of_curvature_is_fitted_and_runs_forward; makepad-csg-brep-kernel-core/lib::a_fit_that_turns_back_is_not_proved; makepad-csg-brep-model/lib::ellipse_near_curvature_limit_builds_compact_and_overflow_refuses_instantly
 Upstreamable: yes: the wall-and-plane blend is the only caller, and a refused fit still goes to the trace
-Files: src/nurbs/planar_offset.rs base=ef29310f773f71596bf4c61d71fd011420d2b2921859d0f87bd812b785849587 result=3ac631f6140fef3c07688e1d8b4910dc2a66e9d084ecc885291e33ebcc534a7e
+Files: src/nurbs/planar_offset.rs base=ae889413bc60bdb2b480e9183819eeb94a866f9f500e20c3cbd8abdb754f60ea result=d5c1b2405af6469ff8bacd8e8bdf4380e220f03c9e871c556947b7f0925b2e7d
 ---
 diff --git a/src/nurbs/planar_offset.rs b/src/nurbs/planar_offset.rs
-index 007d84d..dd14aaf 100644
+index c724bc1..c18cd62 100644
 --- a/src/nurbs/planar_offset.rs
 +++ b/src/nurbs/planar_offset.rs
-@@ -43,12 +43,14 @@
+@@ -44,12 +44,14 @@
  //! |B'|^3)` with `c = B' x B''`, so `O` runs the way `B` does wherever `1 + d c / |B'|^3`
  //! stays positive. A fit is refused (`None`) unless that factor is proved at least
  //! [`MIN_SPEED_RATIO`] everywhere: there the offset folds (the distance passes a radius of
@@ -28,7 +28,7 @@ index 007d84d..dd14aaf 100644
  
  /// The most spans a fit may have before it gives up (`None`).
  pub const MAX_OFFSET_SPANS: usize = 1024;
-@@ -259,7 +261,7 @@ fn dot_poly(a: &[Point2], b: &[Point2]) -> Vec<f64> {
+@@ -260,7 +262,7 @@ fn dot_poly(a: &[Point2], b: &[Point2]) -> Vec<f64> {
  
  /// The proved bound of `|F - O|` for the profile piece `bz` and the fitted piece `fz`, both
  /// on the same span (their own `[0, 1]`), offset `d`, split while it is over `tol`; `None` where `F` is not proved on the
@@ -37,7 +37,7 @@ index 007d84d..dd14aaf 100644
  fn piece_bound(
      bz: &[Point2],
      fz: &[Point2],
-@@ -310,7 +312,10 @@ fn piece_bound(
+@@ -311,7 +313,10 @@ fn piece_bound(
      // F on the offset's side: p d >= 0
      let pd = scale(&p, d);
      let side = coeff_min(&pd) >= 0.0;
@@ -49,7 +49,7 @@ index 007d84d..dd14aaf 100644
          return try_split(bz, fz);
      }
      let p2 = product(&p, &p);
-@@ -794,4 +799,45 @@ mod tests {
+@@ -843,4 +848,45 @@ mod tests {
              }
          }
      }

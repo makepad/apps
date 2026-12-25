@@ -19,6 +19,61 @@
         .unwrap()
     }
 
+    /// #12127: the chamfer's corner, the chord surface of the round's patch, on the #17346
+    /// corner (`O_r` = (28, 8, 10), r = 2, R = 5, P = (25, 5, 10)). Its `v = 0` edge is the arc on
+    /// Cr at depth R, its `v = 1` edge the apex P, every `u` section the straight segment between
+    /// them (an exact cone, apex P), its seams are `chord_seam_curve` pointwise, and along each
+    /// seam `dS/du` runs along the arc's tangent there, the wall's direction, and the tangent
+    /// plane's normal `dS/du x dS/dv` is the flanking chamfer plane's, `(n_i + n_F) / sqrt(2)`
+    /// (G1). Tolerances are 1e-12 at coordinates near 28: the surface is a rational quotient.
+    #[test]
+    fn chord_patch_is_the_cone_from_the_arc_to_the_apex_and_g1_to_its_flanks() {
+        let k = Kernel::default();
+        let n_f = Vec3::new(0.0, 0.0, 1.0);
+        let walls = [Vec3::new(0.0, -1.0, 0.0), Vec3::new(-1.0, 0.0, 0.0)];
+        let spec =
+            TightCornerSpec::new(Point3::new(28.0, 8.0, 10.0), n_f, walls, 2.0, 5.0).unwrap();
+        let p_apex = Point3::new(25.0, 5.0, 10.0);
+        assert!(spec.base_apex().unwrap().distance(p_apex) < 1e-12);
+        let patch = Surface::from(spec.chord_patch_for_rails(false).unwrap());
+        for iu in 0..=20 {
+            let u = f64::from(iu) / 20.0;
+            let top = patch.evaluate_point(&k, Point2::new(u, 0.0)).unwrap();
+            assert!((top.z - 15.0).abs() < 1e-12);
+            let radial = Vec3::new(top.x - 28.0, top.y - 8.0, 0.0);
+            assert!((radial.length() - 2.0).abs() < 1e-12, "u {u}");
+            let apex = patch.evaluate_point(&k, Point2::new(u, 1.0)).unwrap();
+            assert!(apex.distance(p_apex) < 1e-12, "u {u}");
+            for iv in 1..10 {
+                let v = f64::from(iv) / 10.0;
+                let p = patch.evaluate_point(&k, Point2::new(u, v)).unwrap();
+                let on_line = top + (p_apex - top) * v;
+                assert!(p.distance(on_line) < 1e-12, "u {u} v {v}");
+            }
+        }
+        let rulings = [Vec3::new(-1.0, 0.0, 0.0), Vec3::new(0.0, -1.0, 0.0)];
+        for ((side, ruling), n_i) in rulings.into_iter().enumerate().zip(walls) {
+            let u_const = f64::from(u8::try_from(side).unwrap());
+            let seam = Curve::from(spec.chord_seam_curve(side, true).unwrap());
+            let n_flank = (n_i + n_f).unitize().unwrap();
+            for iv in 0..=20 {
+                let v = f64::from(iv) / 20.0;
+                let eval = patch
+                    .evaluate(&k, Point2::new(u_const, v), 1, 1, EvaluateFlags::default())
+                    .unwrap();
+                let q = seam.evaluate_point(&k, v).unwrap();
+                assert!(eval[0][0].distance(q) < 1e-12, "side {side} v {v}");
+                // at the apex (v = 1) the cone's u-derivative vanishes
+                if iv < 20 {
+                    let du = eval[1][0].unitize().unwrap();
+                    assert!(du.cross(ruling).length() < 1e-12, "side {side} v {v}");
+                    let normal = eval[1][0].cross(eval[0][1]).unitize().unwrap();
+                    assert!(normal.cross(n_flank).length() < 1e-12, "side {side} v {v}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn right_angle_17346_points_and_exact_continuity() {
         let k = Kernel::default();

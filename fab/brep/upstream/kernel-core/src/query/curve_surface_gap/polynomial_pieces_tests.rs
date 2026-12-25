@@ -385,4 +385,76 @@
         }
     }
 
+    #[test]
+    fn poly_inline_and_heap_spill_match_reference_arithmetic() {
+        // Inline (len <= 16): (1 + 2x)^2 = 1 + 4x + 4x^2; exact-zero skip stays tighter
+        // than or equal to naive `zero() + a * b` while enclosing every exact value.
+        let p = Poly::from_slice(&[Ivl::from(1.0), Ivl::from(2.0)]);
+        assert!(matches!(p, Poly::Inline { len: 2, .. }));
+        let sq = mul(&p, &p);
+        let sq_fast = square_poly(&p);
+        assert!(matches!(sq, Poly::Inline { len: 3, .. }));
+        assert!(matches!(sq_fast, Poly::Inline { len: 3, .. }));
+        assert_eq!(sq.len(), 3);
+        assert_eq!(sq_fast.len(), 3);
+        let want0 = zero() + Ivl::from(1.0) * Ivl::from(1.0);
+        let want1 = zero() + Ivl::from(1.0) * Ivl::from(2.0) + Ivl::from(2.0) * Ivl::from(1.0);
+        let want2 = zero() + Ivl::from(2.0) * Ivl::from(2.0);
+        for (got, fast, want, exact) in [
+            (sq[0], sq_fast[0], want0, 1.0),
+            (sq[1], sq_fast[1], want1, 4.0),
+            (sq[2], sq_fast[2], want2, 4.0),
+        ] {
+            assert!(got.lo <= exact && exact <= got.hi);
+            assert!(want.lo <= got.lo && got.hi <= want.hi);
+            assert!(fast.lo <= exact && exact <= fast.hi);
+            assert!(want.lo <= fast.lo && fast.hi <= want.hi);
+        }
+
+        // Spill (> 16): multiply two 10-term polynomials -> 19-term Heap Poly.
+        let a_vec: Vec<Ivl> = (1..=10).map(|i| Ivl::from(f64::from(i))).collect();
+        let b_vec: Vec<Ivl> = (1..=10).map(|i| Ivl::from(f64::from(11 - i))).collect();
+        let prod = mul(&a_vec, &b_vec);
+        let a_sq = square_poly(&a_vec);
+        assert!(matches!(prod, Poly::Heap(_)));
+        assert!(matches!(a_sq, Poly::Heap(_)));
+        assert_eq!(prod.len(), 19);
+        assert_eq!(a_sq.len(), 19);
+        for k in 0..19 {
+            let mut exact_ab = 0.0_f64;
+            let mut exact_aa = 0.0_f64;
+            let mut want = zero();
+            for i in 0..10 {
+                if k >= i && k - i < 10 {
+                    exact_ab += f64::from((i + 1) as i32 * (10 - (k - i) as i32));
+                    exact_aa += f64::from((i + 1) as i32 * ((k - i) as i32 + 1));
+                    want = want + a_vec[i] * b_vec[k - i];
+                }
+            }
+            assert!(prod[k].lo <= exact_ab && exact_ab <= prod[k].hi);
+            assert!(want.lo <= prod[k].lo && prod[k].hi <= want.hi);
+            assert!(a_sq[k].lo <= exact_aa && exact_aa <= a_sq[k].hi);
+        }
+
+        // Inline -> Heap resize via add_scaled, plus exact 0 / +1 / -1 fast paths.
+        let mut acc = Poly::from_slice(&[Ivl::from(5.0)]);
+        assert!(matches!(acc, Poly::Inline { .. }));
+        add_scaled(&mut acc, &prod, Ivl::from(2.0));
+        assert!(matches!(acc, Poly::Heap(_)));
+        assert_eq!(acc.len(), 19);
+        assert_eq!(acc[0], Ivl::from(5.0) + prod[0] * Ivl::from(2.0));
+        assert_eq!(acc[18], prod[18] * Ivl::from(2.0));
+
+        // Clear & reuse preserves zero-len semantics, exact -1 negation, and exact 0 no-op.
+        acc.clear();
+        assert_eq!(acc.len(), 0);
+        add_scaled(&mut acc, &[Ivl::from(3.0)], Ivl::from(0.0));
+        assert_eq!(acc.len(), 0);
+        add_scaled(&mut acc, &[Ivl::from(3.0)], Ivl::from(-1.0));
+        assert_eq!(acc.len(), 1);
+        assert_eq!(acc[0], Ivl::from(-3.0));
+        add_scaled(&mut acc, &[Ivl::from(3.0)], Ivl::from(1.0));
+        assert!(acc[0].lo <= 0.0 && 0.0 <= acc[0].hi);
+    }
+
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

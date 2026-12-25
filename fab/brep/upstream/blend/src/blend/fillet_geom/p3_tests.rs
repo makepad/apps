@@ -396,7 +396,14 @@
 
         // uses without fillet geometry
         let err = fb
-            .calc_edge_fillet_int_fillet(&k, e, None, CornerLookup::default(), &[], &Brep::new())
+            .calc_edge_fillet_int_fillet(
+                &k,
+                e,
+                None,
+                CornerLookup::default(),
+                &[],
+                &mut Brep::new(),
+            )
             .unwrap_err();
         assert_eq!(
             failure(&err),
@@ -414,7 +421,14 @@
 
         // neither end processed
         let err = fb
-            .calc_edge_fillet_int_fillet(&k, e, None, CornerLookup::default(), &[], &Brep::new())
+            .calc_edge_fillet_int_fillet(
+                &k,
+                e,
+                None,
+                CornerLookup::default(),
+                &[],
+                &mut Brep::new(),
+            )
             .unwrap_err();
         assert_eq!(code(&err), Some(SM_ERR), "{err:?}");
         assert_eq!(
@@ -434,8 +448,14 @@
         fb.fillet_vertex_mut(a)
             .unwrap()
             .set_status(FilStatus::Processed);
-        let r =
-            fb.calc_edge_fillet_int_fillet(&k, e, None, CornerLookup::default(), &[], &Brep::new());
+        let r = fb.calc_edge_fillet_int_fillet(
+            &k,
+            e,
+            None,
+            CornerLookup::default(),
+            &[],
+            &mut Brep::new(),
+        );
         assert_ne!(
             r.as_ref().err().and_then(unit_of),
             Some("blend.fillet_geom_p5"),
@@ -447,7 +467,14 @@
             .unwrap()
             .set_status(FilStatus::Processed);
         let err = fb
-            .calc_edge_fillet_int_fillet(&k, e, None, CornerLookup::default(), &[], &Brep::new())
+            .calc_edge_fillet_int_fillet(
+                &k,
+                e,
+                None,
+                CornerLookup::default(),
+                &[],
+                &mut Brep::new(),
+            )
             .unwrap_err();
         assert_eq!(code(&err), Some(SM_ERR_NULL_POINTER), "{err:?}");
     }
@@ -781,7 +808,7 @@
             None,
             CornerLookup::default(),
             &solvers,
-            &Brep::new(),
+            &mut Brep::new(),
         )
         .unwrap();
 

@@ -12,6 +12,175 @@
         Kernel::default()
     }
 
+    /// #14073 review: a rail-limited pair off a tangent seam takes the crossing main took
+    /// whenever that one lies on the split end's face or no crossing does. Three crossings 1,
+    /// 2 and 3 from the old end (listed out of order): with every one on the face, or the
+    /// nearest on it, the pick is the nearest, as main's; with none on the face, the nearest
+    /// still where main's fallback is asked, none where it is not (the seam's own search);
+    /// with only the farthest on the face, that one, the face filter's own answer.
+    #[test]
+    fn a_rail_limited_end_takes_mains_crossing_unless_the_face_holds_another() {
+        let k = kernel();
+        let near = Point3::ZERO;
+        let at = |d: f64| Point3::new(d, 0.0, 0.0);
+        let crossings = || vec![(0.2, at(2.0)), (0.1, at(1.0)), (0.3, at(3.0))];
+        let pick = |or_nearest: bool, on: &[f64]| {
+            nearest_crossing_on_face(&k, crossings(), near, or_nearest, |q| Ok(on.contains(&q.x)))
+                .unwrap()
+        };
+        for or_nearest in [true, false] {
+            assert_eq!(pick(or_nearest, &[1.0, 2.0, 3.0]), Some(at(1.0)));
+            assert_eq!(pick(or_nearest, &[1.0]), Some(at(1.0)));
+            assert_eq!(pick(or_nearest, &[3.0]), Some(at(3.0)));
+            assert_eq!(pick(or_nearest, &[2.0, 3.0]), Some(at(2.0)));
+        }
+        assert_eq!(pick(true, &[]), Some(at(1.0)));
+        assert_eq!(pick(false, &[]), None);
+        assert_eq!(
+            nearest_crossing_on_face(&k, Vec::new(), near, true, |_| Ok(true)).unwrap(),
+            None
+        );
+        // off a tangent seam a failed face test reads as off the face, so the pick is
+        // main's; on the seam's own search it is the pick's error; a cancel always stops
+        let failed = |or_nearest: bool, on: Option<f64>| {
+            nearest_crossing_on_face(&k, crossings(), near, or_nearest, |q| {
+                if on == Some(q.x) {
+                    Ok(true)
+                } else {
+                    Err(SolidError::invalid_input(OP_INT_FILLET, "face test"))
+                }
+            })
+        };
+        assert_eq!(failed(true, None).unwrap(), Some(at(1.0)));
+        assert_eq!(failed(true, Some(3.0)).unwrap(), Some(at(3.0)));
+        let e = failed(false, None).unwrap_err();
+        assert!(!e.is_cancelled(), "{e:?}");
+        for or_nearest in [true, false] {
+            let e = nearest_crossing_on_face(&k, crossings(), near, or_nearest, |_| {
+                Err(SolidError::cancelled(OP_INT_FILLET))
+            })
+            .unwrap_err();
+            assert!(e.is_cancelled(), "{e:?}");
+        }
+    }
+
+    /// #14073 review: a refused rail-limited pair is built by main's route whatever refused
+    /// it, seam or not (an end off the seam whose crossing on its face is not main's), and
+    /// only a cancel, an unported call or a spent budget stops without it; a pair built
+    /// never runs main's route.
+    #[test]
+    fn a_refused_rail_limited_pair_is_built_by_mains_route() {
+        let mut ran = 0;
+        let refused = |why| {
+            Err::<i32, _>(SolidError::blend(
+                OP_INT_FILLET,
+                BlendFailure::SplitEndRailMissesFillet { tolerance: why },
+            ))
+        };
+        assert_eq!(
+            or_mains_route(refused(4e-5), || {
+                ran += 1;
+                Ok(2)
+            })
+            .unwrap(),
+            2
+        );
+        assert_eq!(
+            or_mains_route(Err(SolidError::invalid_input(OP_INT_FILLET, "ssi")), || {
+                ran += 1;
+                Ok(3)
+            })
+            .unwrap(),
+            3
+        );
+        assert_eq!(ran, 2);
+        // main's own refusal is the pair's
+        let e = or_mains_route(refused(4e-5), || refused(1e-3)).unwrap_err();
+        assert_eq!(
+            e.blend_failure(),
+            Some(&BlendFailure::SplitEndRailMissesFillet { tolerance: 1e-3 })
+        );
+        for stop in [
+            SolidError::cancelled(OP_INT_FILLET),
+            SolidError::unported("sm_SrfSrfIntersection", "fillet_geom"),
+        ] {
+            let e = or_mains_route(Err::<i32, _>(stop), || {
+                ran += 1;
+                Ok(4)
+            })
+            .unwrap_err();
+            assert!(e.is_unported_or_cancelled(), "{e:?}");
+        }
+        assert_eq!(
+            or_mains_route(Ok(1), || {
+                ran += 1;
+                Ok(5)
+            })
+            .unwrap(),
+            1
+        );
+        assert_eq!(ran, 2);
+    }
+
+    /// #14073 review (krev-n15): the split Turn's side cut is main's intersection with the
+    /// side face whatever refused its rib or the rib's inputs: the trim proof's refused
+    /// certificate for a measured gap past tolerance (`prove_rib_trims`), a rib point not
+    /// dropped and the defects of the section's other rail end (`section_other_rail_end`),
+    /// a broken link, an invalid input. Only a cancel, a spent fuel budget or an unported
+    /// call stops without it.
+    #[test]
+    fn a_refused_split_turn_rib_takes_mains_side_cut() {
+        use crate::error::blend::RibPoint;
+        let refusals = [
+            SolidError::blend(
+                OP_SIDE,
+                BlendFailure::NotCertified {
+                    halvings: 0,
+                    stations: 7,
+                },
+            ),
+            SolidError::blend(
+                OP_SIDE,
+                BlendFailure::RibPointNotDropped {
+                    point: RibPoint::TangentEnd,
+                    onto_end: false,
+                    tolerance: 1e-6,
+                },
+            ),
+            defect(OP_SIDE, "an end of the rib lies off the fillet"),
+            broken_link(OP_SIDE, SOLVER_NO_SURFACE),
+            SolidError::invalid_input(OP_SIDE, "rib"),
+        ];
+        for refused in refusals {
+            let mut ran = false;
+            let cut = or_mains_route(Err::<i32, _>(refused.clone()), || {
+                ran = true;
+                Ok(7)
+            });
+            assert_eq!(cut.ok(), Some(7), "{refused:?}");
+            assert!(ran, "{refused:?}");
+        }
+        let stops = [
+            SolidError::cancelled(OP_SIDE),
+            SolidError::OutOfFuel {
+                operation: OP_SIDE,
+                spent: 10,
+                limit: 10,
+            },
+            SolidError::unported("sm_SrfSrfIntersection", "fillet_geom"),
+        ];
+        for stop in stops {
+            let mut ran = false;
+            let e = or_mains_route(Err::<i32, _>(stop), || {
+                ran = true;
+                Ok(7)
+            })
+            .unwrap_err();
+            assert!(e.is_cancelled() || e.is_unported(), "{e:?}");
+            assert!(!ran, "{e:?}");
+        }
+    }
+
     fn fb_with_points(k: &Kernel, pts: &[Point3]) -> (FilletBrep, Vec<VertexId>) {
         let mut fb = FilletBrep::new();
         let mut ids = Vec::new();
@@ -21,6 +190,54 @@
             ids.push(v);
         }
         (fb, ids)
+    }
+
+    /// A failed split Turn rib leaves a cut through the two support planes' common segment.
+    #[test]
+    fn a_split_turn_rib_whose_trim_cannot_be_proved_uses_the_side_intersection() {
+        let k = kernel();
+        let [start, end] = [Point3::ZERO, Point3::X];
+        let (mut fb, ends) = fb_with_points(&k, &[start, end]);
+        let domain = Extent2d::from_bounds(-2.0, -2.0, 2.0, 2.0);
+        let plane = |v| {
+            Surface::from(Plane::new(
+                Point3::ZERO,
+                Vec3::X,
+                v,
+                Vec2::new(1.0, 1.0),
+                &domain,
+            ))
+        };
+        let tol = 1e-6;
+        let failed_trim = SolidError::blend(
+            OP_SIDE,
+            BlendFailure::NotCertified {
+                halvings: 0,
+                stations: 2,
+            },
+        );
+        let curves = or_mains_route(Err(failed_trim), || {
+            fb.side_face_intersection(
+                &k,
+                [ends[0], ends[1]],
+                &mut (end - start),
+                &plane(Vec3::Y),
+                Some(&plane(Vec3::Z)),
+                None,
+                &mut Brep::new(),
+                [tol; 2],
+            )
+        })
+        .unwrap();
+        let curve = curves.curve_3d.unwrap();
+        let span = curve.natural_interval();
+        for (t, want) in [
+            (span.min(), start),
+            (span.min().midpoint(span.max()), Point3::new(0.5, 0.0, 0.0)),
+            (span.max(), end),
+        ] {
+            assert!(curve.evaluate_point(&k, t).unwrap().distance(want) <= tol);
+        }
     }
 
     /// #21226 review: a side curve's pseudo edge use has no loop use, so no face to read a
@@ -197,7 +414,7 @@
         let k = kernel();
         let (mut fb, v) = fb_with_points(&k, &[Point3::ZERO]);
         let e = fb
-            .calc_fillet_int_fillet(&k, v[0], CornerLookup::default(), &[], &Brep::new())
+            .calc_fillet_int_fillet(&k, v[0], CornerLookup::default(), &[], &mut Brep::new())
             .unwrap_err();
         assert_eq!(
             failure(&e),
@@ -219,7 +436,7 @@
             .set_fillet_corner(Some(FilletCornerId(0)));
         // without a corner store: an empty table
         let e = fb
-            .calc_fillet_int_fillet(&k, v[0], CornerLookup::default(), &[], &Brep::new())
+            .calc_fillet_int_fillet(&k, v[0], CornerLookup::default(), &[], &mut Brep::new())
             .unwrap_err();
         // a typed blend failure keeps the status of the bare `Upstream` (#13790)
         assert_eq!(e.upstream_status(), Some(SM_ERR_NULL_POINTER));
@@ -233,7 +450,13 @@
             1e-3,
         )];
         let e = fb
-            .calc_fillet_int_fillet(&k, v[0], CornerLookup::table(&corners), &[], &Brep::new())
+            .calc_fillet_int_fillet(
+                &k,
+                v[0],
+                CornerLookup::table(&corners),
+                &[],
+                &mut Brep::new(),
+            )
             .unwrap_err();
         assert_eq!(
             failure(&e),
@@ -662,6 +885,52 @@
         assert!(snap(&fast, false, f64::NAN).is_nan());
     }
 
+    /// #32353: a rail of radius 2e-5 beside one of radius 4000, on one surface of revolution (a
+    /// full turn, u from 0 to 1, a knot at each quarter), so the other rail's end moves 2e8 times
+    /// as far as this one's. An end found 4e-6 along the small rail past the half turn stays: the
+    /// knot there is within the zone tolerance 1e-5 along that rail, but 800 away along the
+    /// other. One found 1e-11 along it (2e-3) stays too, and 2e-14 (4e-6) takes the knot. An end
+    /// 1e-12 along it from the rail's own end, within the point's rounding, is that end.
+    /// Where the part resolves nothing as wide as the other rail, every knot is taken.
+    #[test]
+    fn a_rail_far_shorter_than_the_other_takes_a_knot_only_with_the_whole_section() {
+        use crate::curve::line::Line;
+        use crate::nurbs::b_spline_surface::SurfParamType;
+        use crate::surface::surf_of_revolution::SurfOfRevolution;
+        let k = kernel();
+        let (r, far_r) = (2e-5, 4000.0);
+        let mut line = Line::from_points(Point3::new(r, 0.0, 1.0), Point3::new(far_r, 0.0, 0.0), 3);
+        line.make_nurb().unwrap();
+        let surface = Surface::from(
+            SurfOfRevolution::create_canonical(&k, Curve::from(line), Point3::ZERO, Vec3::Z, false)
+                .unwrap(),
+        );
+        let uv = surface.natural_uv_domain_with_nurb(&k).unwrap();
+        let rail = surface
+            .create_iso_parametric_curve(&k, SurfParamType::V, uv.min.y, 0.0, None, false)
+            .unwrap()
+            .curve;
+        let whole = rail.natural_interval();
+        assert_eq!((whole.min(), whole.max()), (0.0, 1.0));
+        let zone = 1e-5;
+        let snap = |start: bool, t: f64, app_tol: f64| {
+            let across = (&surface, uv.max.y);
+            snap_rail_end(&k, &rail, 0.0, &whole, zone, start, t, across, app_tol).unwrap()
+        };
+        let along = |d: f64| d / (2.0 * std::f64::consts::PI * r);
+        for d in [4e-6, 1e-11] {
+            assert_eq!(snap(false, 0.5 + along(d), zone), 0.5 + along(d));
+            assert_eq!(snap(true, 0.5 - along(d), zone), 0.5 - along(d));
+            assert_eq!(snap(false, 0.5 + along(d), 4000.0), 0.5);
+        }
+        assert_eq!(snap(false, 0.5 + along(2e-14), zone), 0.5);
+        assert_eq!(snap(true, 0.5 - along(2e-14), zone), 0.5);
+        // the rail's own ends (the point's rounding is 2e-12)
+        assert_eq!(snap(false, 1.0 - along(1e-12), zone), 1.0);
+        assert_eq!(snap(true, along(1e-12), zone), 0.0);
+        assert_eq!(snap(false, 1.0 - along(1e-10), zone), 1.0 - along(1e-10));
+    }
+
     /// The read-only pre-filter of the tangent-seam check on an extended edge: a box's
     /// edge meets its faces at 90 degrees, so it never can be a tangent seam and the
     /// B-rep is not copied for it; the edge where a round runs tangentially into a face
@@ -776,6 +1045,7 @@
                             [&cylinder, &plane],
                             1e-5,
                             2.0 * PI / 180.0,
+                            false,
                         )
                         .unwrap_or_else(|e| panic!("{what}: {e:?}"))
                         .unwrap_or_else(|| panic!("{what}: no curve"));

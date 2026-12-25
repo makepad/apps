@@ -275,4 +275,250 @@
         ));
     }
 
+    #[test]
+    fn clamped_collapsed_side_rational_and_nonrational_bounds() {
+        let x_far = f64::from(1_i32 << 27);
+        let gap = 1.0 / f64::from(1_i32 << 20);
+        let w_mid = std::f64::consts::FRAC_1_SQRT_2;
+
+        // Rational clamped net with VMin collapsed at x_far and distinct weights: exact
+        // collapse returns Some(p0), while a 2^-20 separation returns None.
+        let make_rat = |sep: f64| {
+            let weights = [1.0, w_mid, 1.0];
+            let xs = [x_far, x_far + 0.5 * sep, x_far + sep];
+            let net = (0..3)
+                .map(|i| {
+                    let w = weights[i];
+                    vec![
+                        CPoint::new(xs[i] * w, 0.0, 0.0, w),
+                        CPoint::new(xs[i] * w, w, 0.0, w),
+                    ]
+                })
+                .collect();
+            Surface::new(
+                net,
+                2,
+                1,
+                vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                vec![0.0, 0.0, 1.0, 1.0],
+            )
+            .unwrap()
+        };
+        let collapsed = make_rat(0.0);
+        assert_eq!(
+            collapsed.clamped_collapsed_side(NetSide::VMin, Some(0.0), 0.0),
+            Some(Vec3::new(x_far, 0.0, 0.0))
+        );
+        // Mismatched expected_param rejects an interior/trimmed slice.
+        assert_eq!(
+            collapsed.clamped_collapsed_side(NetSide::VMin, Some(0.25), 0.0),
+            None
+        );
+        assert_eq!(
+            collapsed.clamped_collapsed_sides(0.0),
+            [
+                None,
+                Some(Vec3::new(x_far, 0.0, 0.0)),
+                None,
+                Some(Vec3::new(x_far, 1.0, 0.0)),
+            ]
+        );
+        // 2^-20 separation on rational net at 2^27 is not collapsed.
+        let separated_rat = make_rat(gap);
+        assert_eq!(
+            separated_rat.clamped_collapsed_side(NetSide::VMin, Some(0.0), 1e-10),
+            None
+        );
+
+        // Non-rational net with 2^-20 separation at 2^27 keeps zero scale allowance.
+        let separated_nr = Surface::new(
+            vec![
+                vec![
+                    CPoint::from_point(Vec3::new(x_far, 0.0, 0.0)),
+                    CPoint::from_point(Vec3::new(x_far, 1.0, 0.0)),
+                ],
+                vec![
+                    CPoint::from_point(Vec3::new(x_far + gap, 0.0, 0.0)),
+                    CPoint::from_point(Vec3::new(x_far + gap, 1.0, 0.0)),
+                ],
+            ],
+            1,
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        assert_eq!(
+            separated_nr.clamped_collapsed_side(NetSide::VMin, Some(0.0), 1e-10),
+            None
+        );
+
+        // Unclamped v knot vector must return None even with identical boundary control points.
+        let unclamped = Surface::new(
+            vec![
+                vec![
+                    CPoint::from_point(Vec3::new(x_far, 0.0, 0.0)),
+                    CPoint::from_point(Vec3::new(x_far, 1.0, 0.0)),
+                ],
+                vec![
+                    CPoint::from_point(Vec3::new(x_far, 0.0, 0.0)),
+                    CPoint::from_point(Vec3::new(x_far, 1.0, 0.0)),
+                ],
+            ],
+            1,
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.25, 0.75, 1.0],
+        )
+        .unwrap();
+        assert_eq!(
+            unclamped.clamped_collapsed_side(NetSide::VMin, None, 1e-10),
+            None
+        );
+    }
+
+    #[test]
+    fn clamped_collapsed_side_exact_real_projective_and_rounding_rejection() {
+        let knots = [0.0, 0.0, 1.0, 1.0];
+        let w_mid = std::f64::consts::FRAC_1_SQRT_2;
+
+        // Distinct weights representing the exact point (1, 0, 0): 1 * w_mid is exact,
+        // so projective equality holds in real arithmetic.
+        let exact_unit = [
+            CPoint::new(1.0, 0.0, 0.0, 1.0),
+            CPoint::new(w_mid, 0.0, 0.0, w_mid),
+            CPoint::new(1.0, 0.0, 0.0, 1.0),
+        ];
+        assert_eq!(
+            clamped_collapsed_side_cpoint(
+                &knots,
+                1,
+                false,
+                None,
+                exact_unit.len(),
+                |i| exact_unit.get(i).copied(),
+                true,
+                CollapseBound::ExactReal,
+            ),
+            Some(CPoint::new(1.0, 0.0, 0.0, 1.0))
+        );
+
+        // Non-binary ratio 1/3 represented with weights 3 and 6: 1*6 == 2*3 exactly.
+        let exact_third = [
+            CPoint::new(1.0, 0.0, 0.0, 3.0),
+            CPoint::new(2.0, 0.0, 0.0, 6.0),
+        ];
+        assert_eq!(
+            clamped_collapsed_side_cpoint(
+                &knots,
+                1,
+                false,
+                None,
+                exact_third.len(),
+                |i| exact_third.get(i).copied(),
+                true,
+                CollapseBound::ExactReal,
+            ),
+            Some(CPoint::new(1.0, 0.0, 0.0, 3.0))
+        );
+
+        // Far-from-origin point (100000.3, 0, 0) scaled by 1/sqrt(2): fl(x * w_mid) has a
+        // non-zero rounding tail, so S(s, t_e) is not identically constant in real
+        // arithmetic. Tolerance(0.0) accepts it via the Higham rational bound, while
+        // ExactReal refuses it so interval proofs relying on S_s(s, t_e) == 0 stay sound.
+        let x_inexact = 100_000.3_f64;
+        let rounded_far = [
+            CPoint::new(x_inexact, 0.0, 0.0, 1.0),
+            CPoint::new(x_inexact * w_mid, 0.0, 0.0, w_mid),
+        ];
+        assert!(clamped_collapsed_side_cpoint(
+            &knots,
+            1,
+            false,
+            None,
+            rounded_far.len(),
+            |i| rounded_far.get(i).copied(),
+            true,
+            CollapseBound::Tolerance(0.0),
+        )
+        .is_some());
+        assert_eq!(
+            clamped_collapsed_side_cpoint(
+                &knots,
+                1,
+                false,
+                None,
+                rounded_far.len(),
+                |i| rounded_far.get(i).copied(),
+                true,
+                CollapseBound::ExactReal,
+            ),
+            None
+        );
+
+        // Over-clamped knot vector [0, 0, 0, 1, 1] at degree 1: row 0 has zero basis support
+        // at u = 0, so the start end must not be treated as a clamped boundary under either
+        // bound (while the valid end [1, 1] preceded by 0 < 1 still passes).
+        let over_clamped = [0.0, 0.0, 0.0, 1.0, 1.0];
+        assert_eq!(
+            clamped_collapsed_side_cpoint(
+                &over_clamped,
+                1,
+                false,
+                None,
+                exact_third.len(),
+                |i| exact_third.get(i).copied(),
+                true,
+                CollapseBound::ExactReal,
+            ),
+            None
+        );
+        assert_eq!(
+            clamped_collapsed_side_cpoint(
+                &over_clamped,
+                1,
+                false,
+                None,
+                exact_third.len(),
+                |i| exact_third.get(i).copied(),
+                true,
+                CollapseBound::Tolerance(1e-9),
+            ),
+            None
+        );
+        assert_eq!(
+            clamped_collapsed_side_cpoint(
+                &over_clamped,
+                1,
+                true,
+                None,
+                exact_third.len(),
+                |i| exact_third.get(i).copied(),
+                true,
+                CollapseBound::ExactReal,
+            ),
+            Some(CPoint::new(1.0, 0.0, 0.0, 3.0))
+        );
+
+        // Equal-weight rational side uses the exact Euclidean L2 limit (no sqrt(3) box-corner
+        // loosening): (0.76e-9, 0.76e-9, 0.76e-9) has L2 norm ~1.316e-9 > 1e-9.
+        let equal_w_diag = [
+            CPoint::new(0.0, 0.0, 0.0, 1.0),
+            CPoint::new(0.76e-9, 0.76e-9, 0.76e-9, 1.0),
+        ];
+        assert_eq!(
+            clamped_collapsed_side_cpoint(
+                &knots,
+                1,
+                false,
+                None,
+                equal_w_diag.len(),
+                |i| equal_w_diag.get(i).copied(),
+                true,
+                CollapseBound::Tolerance(1e-9),
+            ),
+            None
+        );
+    }
+
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

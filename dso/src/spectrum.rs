@@ -1,8 +1,10 @@
 //! Frequency analysis of the calibrated, uniformly spaced transferred samples.
-//! Acquisitions feed a latest-only work queue. A bounded history of completed FFTs
-//! lets the display catch up while preserving each sweep and its receipt time.
+//! Every distinct sweep is transformed, in order, at the rate it is captured. The work
+//! runs on a thread of its own on the efficiency cores. A bounded history of completed
+//! FFTs lets the display catch up while preserving each sweep and its receipt time.
 use crate::capture::{Channel, Coupling, Frame};
 use crate::host::Instant;
+use makepad_widgets::{log, Cx, CxThreadPriority};
 use std::{
     collections::VecDeque,
     sync::{Arc, Condvar, Mutex},
@@ -154,7 +156,8 @@ struct Mailbox {
     last: Option<(Calibration, u64, u64)>,
     display_calibration: Option<Calibration>,
     selection: FftSourceSelection,
-    pending: Option<Pending>,
+    /// Sweeps to analyze, oldest first.
+    pending: VecDeque<Pending>,
     completed: VecDeque<Arc<Spectrum>>,
     compare_mode: CompareMode,
     compare_epoch: u64,
@@ -173,17 +176,17 @@ impl Mailbox {
         (raw && frame.phase_raw.is_none()) || calibration == Calibration::for_frame(frame, raw)
     }
 
-    fn has_work(&self) -> bool { self.pending.is_some() || self.compare_refresh }
+    fn has_work(&self) -> bool { !self.pending.is_empty() || self.compare_refresh }
 
     fn take_work(&mut self) -> Option<Pending> {
         self.compare_refresh = false;
-        self.pending.take()
+        self.pending.pop_front()
     }
 
     fn reset(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.last = None;
-        self.pending = None;
+        self.pending.clear();
         self.completed.clear();
         self.comparison = None;
         self.compare_cleared = None;
@@ -205,12 +208,19 @@ enum Driver {
 struct Analysis {
     analyzer: Analyzer,
     accumulation: spectrum_compare::Accumulator,
+    /// The result that last left the history. The next one takes its place unless a reader holds it.
+    spare: Option<Arc<Spectrum>>,
 }
 
 impl Analysis {
     /// Publishes the spectrum of `pending`, then the comparison with the newest result.
     fn run(&mut self, mail: &Mutex<Mailbox>, pending: Option<Pending>) {
         if let Some((generation, frame, raw)) = pending {
+            let mut slot = self.spare.take().filter(|s| Arc::strong_count(s) == 1);
+            if let Some(old) = slot.as_mut().and_then(Arc::get_mut) {
+                self.analyzer.bins_dbv = std::mem::take(&mut old.bins_dbv);
+                self.analyzer.peaks = std::mem::take(&mut old.peaks);
+            }
             let result = self.analyzer.analyze_from(&frame, raw);
             let mut m = mail.lock().unwrap();
             if m.generation != generation || m.stopping { return; }
@@ -218,8 +228,12 @@ impl Analysis {
                 m.next_id = m.next_id.wrapping_add(1);
                 result.generation = generation;
                 result.result_id = m.next_id;
-                if m.completed.len() == COMPLETED_HISTORY { m.completed.pop_front(); }
-                m.completed.push_back(Arc::new(result));
+                if m.completed.len() == COMPLETED_HISTORY { self.spare = m.completed.pop_front(); }
+                let scan = match slot {
+                    Some(mut slot) => { *Arc::get_mut(&mut slot).unwrap() = result; slot }
+                    None => Arc::new(result),
+                };
+                m.completed.push_back(scan);
             } else {
                 m.completed.clear();
                 m.compare_epoch = m.compare_epoch.wrapping_add(1);
@@ -251,11 +265,16 @@ impl SpectrumWorker {
     pub fn new() -> Self {
         // A browser page has no worker thread here; the display's frames run the analysis.
         if cfg!(target_arch = "wasm32") { return Self::stepped(); }
-        let shared = Arc::new((Mutex::new(Mailbox::default()), Condvar::new()));
+        let shared = Arc::new((Mutex::new(Mailbox {
+            pending: VecDeque::with_capacity(COMPLETED_HISTORY),
+            completed: VecDeque::with_capacity(COMPLETED_HISTORY),
+            ..Default::default()
+        }), Condvar::new()));
         let state = shared.clone();
         let thread = thread::Builder::new().name("dso-spectrum".into()).spawn(move || {
             let (mail, ready) = &*state;
             let mut analysis = Analysis::default();
+            Cx::set_thread_priority(CxThreadPriority::Utility);
             loop {
                 let pending = {
                     let guard = mail.lock().unwrap();
@@ -320,6 +339,7 @@ impl SpectrumWorker {
         let display = Calibration::for_frame(&frame, false);
         let (mail, ready) = &*self.shared;
         let mut m = mail.lock().unwrap();
+        if m.stopping { return; }
         if m.display_calibration.is_some_and(|old| old != display)
             || m.last.is_some_and(|(_, hw, seq)| frame.hardware_frames < hw || frame.sequence < seq) {
             m.reset();
@@ -335,7 +355,14 @@ impl SpectrumWorker {
             else if frame.hardware_frames == hardware { return; }
         }
         m.last = Some((calibration, frame.hardware_frames, frame.sequence));
-        m.pending = Some((m.generation, frame, raw));
+        // Steps run between a page's frames, which cannot pay for every sweep.
+        if matches!(self.driver, Driver::Steps(_)) { m.pending.clear(); }
+        let generation = m.generation;
+        // A sweep is never skipped: the queue grows until the worker catches up.
+        if m.pending.len() == m.pending.capacity() && !m.pending.is_empty() {
+            log!("DSO spectrum is {} sweeps behind", m.pending.len());
+        }
+        m.pending.push_back((generation, frame, raw));
         ready.notify_one();
     }
 
@@ -377,7 +404,7 @@ impl SpectrumWorker {
     pub fn stop(&self) {
         let mut m = self.shared.0.lock().unwrap();
         m.stopping = true;
-        m.pending = None;
+        m.pending.clear();
         self.shared.1.notify_one();
     }
 }
@@ -397,6 +424,9 @@ struct Analyzer {
     coherent_sum: f64,
     data: Vec<f32>,
     fft: spectrum_fft::RealFft,
+    /// Storage for the next result.
+    bins_dbv: Vec<f32>,
+    peaks: Vec<SpectralPeak>,
 }
 
 impl Analyzer {
@@ -460,7 +490,9 @@ impl Analyzer {
         let powers = std::iter::once(dc * dc)
             .chain(self.fft.interior_powers(&self.data).map(|p| p * gain_squared))
             .chain(std::iter::once(nyquist_volts * nyquist_volts));
-        let mut bins_dbv = Vec::with_capacity(fft_points / 2 + 1);
+        let mut bins_dbv = std::mem::take(&mut self.bins_dbv);
+        bins_dbv.clear();
+        bins_dbv.reserve_exact(fft_points / 2 + 1);
         let mut peak_power = 0.0;
         let mut peak_index = 0;
         for (i, power) in powers.enumerate() {
@@ -470,7 +502,9 @@ impl Analyzer {
             }
             bins_dbv.push((10.0 * power.log10()) as f32);
         }
-        let peaks = if source.timed() { spectrum_peaks::strongest(&bins_dbv, bin_hz, resolution) } else { Vec::new() };
+        let mut peaks = std::mem::take(&mut self.peaks);
+        peaks.clear();
+        if source.timed() { spectrum_peaks::strongest(&bins_dbv, bin_hz, resolution, &mut peaks); }
         Some(Spectrum {
             source, peaks, generation: 0, result_id: 0, received_at: frame.received_at, sequence: frame.sequence,
             hardware_frames: frame.hardware_frames, channel: frame.channel, x_origin,
@@ -640,6 +674,71 @@ mod tests {
         let reset = wait(&read(1,0.1,2.),CompareMode::Average);
         assert_eq!(reset.count,1);
         assert!((reset.peak.unwrap().1+20.).abs()<0.01);
+    }
+
+    fn sweep(n: u64) -> Arc<Frame> {
+        let samples = (0..512).map(|i| (0.3 + n as f32 * 0.01) * (i as f32 * (0.05 + n as f32 * 0.003)).sin()).collect();
+        let mut f = frame(samples, n);
+        f.timed_samples = Some(true);
+        Arc::new(f)
+    }
+
+    fn assert_same(a: &Spectrum, b: &Spectrum) {
+        assert_eq!(a.hardware_frames, b.hardware_frames);
+        assert!(a.bins_dbv.iter().map(|v| v.to_bits()).eq(b.bins_dbv.iter().map(|v| v.to_bits())), "sweep {}", a.hardware_frames);
+        assert!(a.peaks.iter().map(|p| (p.hz.to_bits(), p.dbv.to_bits())).eq(b.peaks.iter().map(|p| (p.hz.to_bits(), p.dbv.to_bits()))));
+    }
+
+    #[test]
+    fn every_captured_sweep_is_analyzed_in_order_when_capture_outruns_the_worker() {
+        const SWEEPS: u64 = COMPLETED_HISTORY as u64 + 16;
+        let worker = SpectrumWorker::new();
+        worker.request_comparison(CompareMode::Average);
+        let last = (1..=SWEEPS).map(|n| { let f = sweep(n); worker.offer(f.clone()); f }).last().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        // The average counts each sweep it has seen, also those that left the history.
+        let count = loop {
+            if let Some(c) = worker.latest_for(&last).filter(|s| s.hardware_frames == SWEEPS)
+                .and_then(|s| worker.comparison_for(&s, CompareMode::Average)).filter(|c| c.result_id == SWEEPS) { break c.count; }
+            assert!(Instant::now() < deadline, "sweeps are missing");
+            thread::yield_now();
+        };
+        assert_eq!(count, SWEEPS);
+        let history = worker.history_for(&last);
+        assert!(history.iter().map(|s| (s.hardware_frames, s.result_id)).eq((17..=SWEEPS).map(|n| (n, n))));
+        let mut direct = Analyzer::default();
+        for scan in history.iter().step_by(9) { assert_same(scan, &direct.analyze(&sweep(scan.hardware_frames)).unwrap()); }
+    }
+
+    #[test]
+    fn results_reuse_the_storage_of_those_no_reader_holds() {
+        let mail = Mutex::new(Mailbox::default());
+        let mut analysis = Analysis::default();
+        let mut run = |n| {
+            analysis.run(&mail, Some((0, sweep(n), false)));
+            mail.lock().unwrap().completed.back().unwrap().clone()
+        };
+        let storage = |s: &Arc<Spectrum>| (Arc::as_ptr(s), s.bins_dbv.as_ptr(), s.peaks.as_ptr());
+        let first = storage(&run(1));
+        let held = run(2);
+        let full = COMPLETED_HISTORY as u64 + 1;
+        for n in 3..=full { run(n); }
+        let reused = run(full + 1);
+        assert_eq!(storage(&reused), first);
+        let mut direct = Analyzer::default();
+        assert_same(&reused, &direct.analyze(&sweep(full + 1)).unwrap());
+        assert_ne!(storage(&run(full + 2)), storage(&held));
+        assert_same(&held, &direct.analyze(&sweep(2)).unwrap());
+    }
+
+    #[test]
+    fn dropping_a_busy_worker_ends_its_thread_and_frees_its_sweeps() {
+        let worker = SpectrumWorker::new();
+        let shared = Arc::downgrade(&worker.shared);
+        let sweeps: Vec<_> = (1..=40).map(|n| { let f = sweep(n); worker.offer(f.clone()); Arc::downgrade(&f) }).collect();
+        drop(worker);
+        assert!(shared.upgrade().is_none(), "the thread still holds the mailbox");
+        assert!(sweeps.iter().all(|s| s.upgrade().is_none()), "a sweep outlived the worker");
     }
 
     #[test]

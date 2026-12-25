@@ -38,7 +38,7 @@ pub(crate) use preview_plot::DsoPreviewLayer;
 mod axis_navigation;
 #[path = "surface_plot.rs"]
 mod surface_plot;
-use surface_plot::PanelSurface;
+use surface_plot::{Camera, HistoryLayers, PanelSurface};
 #[path = "cursor_plot.rs"]
 mod cursor_plot;
 pub(crate) use cursor_plot::Cursors;
@@ -156,6 +156,9 @@ script_mod! {
         endpoints: texture_2d(float)
         // Texel size and the number of visible segments in this record.
         atlas: vec3(1.0, 1.0, 0.0)
+        // Core colour and the extra reach of the optical halo in points.
+        beam: vec4(0.0)
+        focus: varying(vec4f)
         vertex: fn() {
             let index = self.geom.pos.x
             if index >= self.atlas.z {
@@ -169,11 +172,23 @@ script_mod! {
             self.stroke_length = length(d)
             var tangent = vec2(1.0, 0.0)
             if self.stroke_length > 0.0 { tangent = d / self.stroke_length }
-            let pad = self.brush.x + self.brush.y
+            // Pairs are one sample period apart. Slow turns receive more light.
+            let dwell = 1.0 / (1.0 + 0.38 * self.stroke_length)
+            let pad = self.brush.x + self.brush.y + self.beam.w
             let row = floor(self.geom.pos.y * 0.5)
             let col = self.geom.pos.y - row * 2.0
             self.pos = vec2(mix(-pad, self.stroke_length + pad, col), (row*2.0 - 1.0)*pad)
             self.place(self.rect_pos + s.xy*self.rect_size + tangent*self.pos.x + vec2(-tangent.y,tangent.x)*self.pos.y)
+            let core = mix(self.ink.rgb, self.beam.rgb, 0.1 + 0.9 * dwell)
+            self.focus = vec4(core, 1.0) * (self.ink.a * (0.72 + 0.28 * dwell))
+        }
+        pixel: fn() {
+            if min(min(self.room.x, self.room.y), min(self.room.z, self.room.w)) < 0.0 { discard() }
+            let ends = self.ends
+            let edge = ends.w - length(vec2(max(max(ends.x, ends.y), 0.0), ends.z))
+            let core = smoothstep(0.0, 1.0, edge)
+            let halo = smoothstep(-0.5 * self.beam.w / self.brush.y, 0.65, edge)
+            return self.focus * core + self.tone * (0.28 * halo * (1.0 - core))
         }
     }
 
@@ -183,7 +198,9 @@ script_mod! {
         ink: #xffda85
         tail_ink: #xe383e8
         exposure: texture_2d(float)
-        hits: texture_2d(float)
+        detail: texture_2d(float)
+        // Most recent exposure and optical gain. Zero gain keeps dots discrete.
+        beam: vec2(0.0)
         // Number of observed acquisitions, last-only mask, brightness, legend.
         grade: vec4(0.0)
         palette: fn(f: f16) -> vec3h {
@@ -197,28 +214,34 @@ script_mod! {
         uv_window: vec4(0.0, 0.0, 1.0, 1.0)
         uv: varying(vec2f)
         now: varying(float)
+        gain: varying(float)
+        emission: fn(now: float, stamp: float) -> float {
+            if stamp <= 0.0 { return 0.0 }
+            if stamp == self.clock.z { return 1.0 }
+            if self.decay.x < 0.0 { return 0.48 }
+            let age = max(0.0, now - stamp)
+            if age >= self.decay.y { return 0.0 }
+            return exp2(-age / self.decay.x)
+        }
         vertex: fn() {
             self.vertex_pos = self.clip_and_transform_vertex(self.rect_pos, self.rect_size)
             self.uv = self.uv_window.xy + self.pos * self.uv_window.zw
             self.now = self.clock.x + (1.0 - self.clock.w) * max(0.0, self.draw_pass.time - self.clock.y)
+            self.gain = self.beam.y * self.emission(self.now, self.beam.x)
         }
         pixel: fn() {
             if self.grade.w > 0.0 { return self.widen(self.palette(f16(self.pos.x)), 1.0h) }
             let uv = self.uv
             let stamp = self.exposure.sample_nearest(uv).x
-            if stamp <= 0.0 { return vec4(0.0) }
-            let age = max(0.0, self.now - stamp)
-            var intensity = 0.48
-            if self.decay.x > 0.0 {
-                intensity = 0.0
-                if age < self.decay.y { intensity = exp2(-age / self.decay.x) }
-            }
-            if stamp == self.clock.z { intensity = 1.0 }
+            var glow = 0.0
+            if self.gain > 0.0 { glow = self.gain * self.detail.sample_lod(uv, 0.0).x }
+            if stamp <= 0.0 && glow <= 0.0 { return vec4(0.0) }
             if self.grade.y > 0.0 && stamp != self.clock.z { return vec4(0.0) }
+            var intensity = self.emission(self.now, stamp)
             if self.grade.x > 0.0 {
                 // BGRA8 stores a true unsigned 32-bit hit counter. Each byte
                 // is decoded before forming the approximate display ratio.
-                let bytes = floor(self.hits.sample_nearest(uv) * 255.0 + 0.5)
+                let bytes = floor(self.detail.sample_nearest(uv) * 255.0 + 0.5)
                 let count = dot(bytes, vec4(65536.0, 256.0, 1.0, 16777216.0))
                 let color = self.palette(f16(clamp(count / self.grade.x, 0.0, 1.0)))
                 let shade = mix(color, vec3h(1.0h), f16(max(0.0, self.grade.z - 1.0) * 0.55))
@@ -226,134 +249,120 @@ script_mod! {
                 let alpha = f16(min(1.0, self.grade.z) * intensity)
                 return self.widen(shade * alpha, alpha)
             }
+            let core = self.half3(self.ink.rgb)
+            let tail = self.half3(self.tail_ink.rgb)
             let alpha = f16(self.ink.a * intensity)
-            let color = mix(self.half3(self.tail_ink.rgb), self.half3(self.ink.rgb), f16(intensity * intensity))
-            return self.widen(color * alpha, alpha)
+            let halo = f16(self.ink.a * glow) * (1.0h - alpha)
+            let color = mix(tail, core, f16(intensity * intensity))
+            return self.widen(color * alpha + mix(core, tail, 0.58h) * halo, alpha + halo)
         }
     }
 
+    // The front plane is the calibrated 2D plot. The camera shears the time
+    // axis out of that plane. Depth is ordinal, even for coincident timestamps.
     set_type_default() do #(DrawWaterfall::script_shader(vm)){
         ..mod.draw.DrawQuad
+        alpha_blend: false
+        depth_write: true
         records: texture_2d(float)
         ink: #xffda85
-        tail_ink: #xe383e8
-        clock: vec4(0.0)
+        ground: uniform(#x191127)
+        valley: uniform(#x28bfcf)
+        slope: uniform(#xa479ff)
+        crest: uniform(#xffbe60)
+        camera: vec4(0.0)
         pair: vec4(0.0)
-        format: vec3(0.0)
-        style: vec4(0.0)
+        format: vec4(0.0)
         domain: varying(vec3f)
         facet: varying(vec4f)
-        age_depth: fn(now: float, stamp: float) -> float {
-            if stamp == self.clock.z { return 0.0 }
-            let age = max(0.0, now - stamp)
-            return age / (1.25 + age)
-        }
-        fetch_record: fn(bin: float, row: float) -> vec4 {
-            let u = clamp((bin + 0.5) * self.format.z, 0.5 * self.format.z, 1.0 - 0.5 * self.format.z)
-            return self.records.sample_nearest(vec2(u, row), 0.0)
-        }
-        knot: fn(index: float, row: float) -> vec3 {
-            let bin = floor(index * 0.5)
-            let rec = self.fetch_record(bin, row)
-            return vec3(mix(rec.xy, rec.zw, index - 2.0 * bin), step(0.0, rec.x))
-        }
-        vertex: fn() {
-            let bin = floor(self.geom.pos.x)
-            let right = step(0.5, fract(self.geom.pos.x))
-            let lane = self.geom.pos.y
-            let surface = self.format.y
-            let t = lane * surface
-            let row = mix(self.pair.x, self.pair.y, t)
-            let stamp = mix(self.pair.z, self.pair.w, t)
-            let now = self.clock.x + self.clock.w * max(0.0, self.draw_pass.time - self.clock.y)
-            let z = self.age_depth(now, stamp)
-            let scale = 1.0 / (1.0 + 2.65 * self.format.x * z)
-            let pivot = vec2(0.62, 0.015)
-            var at = vec2(0.0)
-            var valid = 1.0
-            var lighting = 0.8
-            var offset = vec2(0.0)
-            if surface < 0.5 {
-                // A true screen-space stroke between consecutive time-ordered
-                // extrema. Its antialiasing width is independent of peak slope.
-                let a = self.knot(bin, row)
-                let b = self.knot(bin + 1.0, row)
-                valid = min(a.z, b.z)
-                let delta = (b.xy - a.xy) * self.rect_size
-                let tangent = delta / max(length(delta), 0.000001)
-                let across = vec2(-tangent.y, tangent.x)
-                offset = across * (lane - 0.5) * (self.style.w + 1.3 * self.style.z) + tangent * (right - 0.5) * self.style.z
-                at = mix(a.xy, b.xy, right)
-            } else {
-                let rec = self.fetch_record(bin, row)
-                valid = step(0.0, rec.x)
-                at = mix(rec.xy, rec.zw, right)
-                if self.style.x > 0.5 {
-                    // Shade from a local slope field at the vertices. Adjacent
-                    // triangles interpolate that field across the measured mesh.
-                    let left = self.fetch_record(bin - 3.0, row)
-                    let other = self.fetch_record(bin + 3.0, row)
-                    let near = self.fetch_record(bin, self.pair.x)
-                    let far = self.fetch_record(bin, self.pair.y)
-                    let dz = self.age_depth(now, self.pair.w) - self.age_depth(now, self.pair.z)
-                    let dx_valid = step(0.0, min(left.x, other.x))
-                    let sx = dx_valid * (left.y + left.w - other.y - other.w) / max(12.0 * self.format.z, 0.032)
-                    let sz = (near.y + near.w - far.y - far.w) / max(2.0 * dz, 0.095)
-                    let normal = normalize(vec3(-0.35 * sx, 1.0, -0.52 * sz))
-                    lighting = max(0.0, dot(normal, vec3(-0.40, 0.82, 0.41)))
-                }
-            }
-            at = clamp(at, vec2(0.0), vec2(1.0))
-            let point = self.rect_pos + self.rect_size * mix(pivot, at, scale) + offset
+        tint: varying(vec3f)
+        mvp: uniform(mat4x4f(
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0
+        ))
+        project: fn(at: vec2, z: float, lane: float, light: float, major: float) -> vec4 {
+            let surface = self.format.x
+            let height = 1.0 - at.y
+            let elevation = height * (1.0 - lane * (1.0 - surface))
+            let point = self.rect_pos + self.rect_size * vec2(at.x, 1.0 - elevation) + self.camera.xy * z
             let clipped = clamp(clamp(point, self.draw_clip.xy, self.draw_clip.zw) + self.draw_list.view_shift,
                 self.draw_list.view_clip.xy, self.draw_list.view_clip.zw)
-            self.world = self.draw_list.view_transform * vec4(clipped.x, clipped.y, self.draw_depth + self.draw_call.zbias, 1.0)
-            self.vertex_pos = self.draw_pass.camera_projection * (self.draw_pass.camera_view * self.world)
-            self.domain = vec3(at.x, 1.0 - at.y, z)
-            self.facet = vec4(lane, valid, surface, lighting)
+            let low = mix(self.valley.rgb, self.slope.rgb, smoothstep(0.12, 0.57, height))
+            let high = mix(self.crest.rgb, self.ink.rgb, 0.32 * smoothstep(0.71, 1.0, height))
+            self.tint = mix(low, high, smoothstep(0.49, 0.85, height))
+            self.domain = vec3(at.x, elevation, z)
+            // Measure skirt distance in screen points so the line follows
+            // even steep edges. Surface edges use the interpolated strip lane.
+            self.facet = vec4(mix((height - elevation) * self.rect_size.y, lane, surface), light, major, height)
+            let depth = self.draw_depth + self.draw_call.zbias + (1.0 - z) * self.camera.z
+            return self.mvp * vec4(clipped, depth, 1.0)
         }
+        knot: fn(index: float, row: float) -> vec2 {
+            let bin = floor(index * 0.5)
+            let record = self.records.sample_nearest(vec2((bin + 0.5) * self.format.y, row), 0.0)
+            return mix(record.xy, record.zw, index - 2.0 * bin)
+        }
+        vertex: fn() {
+            let lane = self.geom.pos.y
+            let edge = lane * self.format.x
+            let row = mix(self.pair.x, self.pair.y, edge)
+            let z = mix(self.pair.z, self.pair.w, edge)
+            let x = self.geom.pos.x
+            let left = floor(x)
+            let right = step(0.5, fract(x))
+            let a = self.knot(left, row)
+            let b = self.knot(left + 1.0, row)
+            var at = mix(a, b, right)
+            // Collapse clipped intervals before rasterization. A transparent
+            // fragment would still write depth and mask the next sweep.
+            var valid = min(a.x, b.x)
+            if self.format.x > 0.5 {
+                let other = mix(self.pair.y, self.pair.x, edge)
+                valid = min(valid, min(self.knot(left, other).x, self.knot(left + 1.0, other).x))
+            }
+            if valid < 0.0 { at = vec2(0.0) }
+            self.vertex_pos = self.project(at, z, lane, -1.0, self.ink.a)
+        }
+        fragment: fn() { self.fb0 = self.pixel() }
         pixel: fn() {
-            if self.facet.y < 0.9999 { return vec4(0.0) }
-            let depth = self.domain.z
-            let green = mix(self.ink.rgb, self.tail_ink.rgb, smoothstep(0.0, 0.48, depth))
-            let color = mix(green, vec3(0.09, 0.38, 0.39), smoothstep(0.29, 0.94, depth))
-            if self.facet.z < 0.5 {
-                let coverage = 1.0 - smoothstep(0.32, 1.0, abs(2.0 * self.facet.x - 1.0))
-                let alpha = self.ink.a * coverage * (0.98 - 0.22 * depth)
-                return vec4(color * alpha, alpha)
+            let z = self.domain.z
+            let width = max(length(vec2(dFdx(self.facet.x), dFdy(self.facet.x))), 0.00001)
+            let distance = self.facet.x / width
+            let ridge = 1.0 - smoothstep(0.24, 1.25, distance / self.camera.w)
+            let haze = 1.0 - smoothstep(0.0, 4.0, distance)
+            let paper = step(0.5, self.ground.r)
+            let foreground = 1.0 - smoothstep(0.0, 0.035, z)
+            let wire = mix(self.tint, self.ink.rgb, 0.68 * foreground)
+            var wash = 0.0
+            if self.format.x > 0.5 {
+                var light = self.facet.y
+                if light < 0.0 {
+                    let n = cross(dFdx(self.domain), dFdy(self.domain))
+                    light = abs(dot(n, vec3(-0.43, 0.79, 0.44))) / max(length(n), 0.00000001)
+                }
+                let x = self.domain.x * 40.0
+                let dx = max(0.0001, abs(dFdx(x)) + abs(dFdy(x)))
+                let mesh = 1.0 - smoothstep(0.0, min(0.48, dx * 0.96), abs(fract(x + 0.5) - 0.5))
+                wash = 0.23 + 0.34 * light + 0.10 * mesh + 0.14 * haze + 0.09 * self.domain.y
+            } else {
+                let fade = self.domain.y / max(0.0001, self.facet.w)
+                wash = fade * (0.04 + 0.18 * self.domain.y) + 0.21 * haze
             }
-            var light = self.facet.w
-            if self.style.x < 0.5 {
-                let n = cross(dFdx(self.domain), dFdy(self.domain))
-                let normal = n / max(length(n), 0.00000001)
-                light = abs(dot(normal, vec3(-0.40, 0.82, 0.41)))
-            }
-            let width = max(abs(dFdx(self.facet.x)) + abs(dFdy(self.facet.x)), 0.001)
-            let ridge = 1.0 - smoothstep(0.0, min(width * 0.9, 0.32), self.facet.x)
-            let shade = 0.53 + 0.34 * light + ridge * (0.045 + 0.07 * self.style.y)
-            let alpha = self.ink.a * 0.98
-            return vec4(color * shade * alpha, alpha)
-        }
-    }
-
-    let SpectrumInk = {
-        fft_floor: uniform(#x191127)
-        fft_low: uniform(#x45356f)
-        fft_mid: uniform(#xbd56a3)
-        fft_high: uniform(#xffa77b)
-        fft_peak: uniform(#xfff4b5)
-        fft_color: fn(t: float) -> vec3 {
-            let p = mix(self.fft_floor.rgb, self.fft_low.rgb, smoothstep(0.0, 0.37, t))
-            let q = mix(p, self.fft_mid.rgb, smoothstep(0.30, 0.66, t))
-            let r = mix(q, self.fft_high.rgb, smoothstep(0.60, 0.87, t))
-            return mix(r, self.fft_peak.rgb, smoothstep(0.83, 1.0, t))
+            let fill = mix(self.ground.rgb, self.tint, wash * (1.0 - paper * 0.27))
+            let line = mix(wire, vec3(1.0), (1.0 - paper) * (0.07 + 0.14 * self.facet.z))
+            let color = mix(fill, line, ridge)
+            return vec4(mix(color, self.ground.rgb, z * (0.30 + 0.12 * z)), 1.0)
         }
     }
 
     set_type_default() do #(DrawSpectrumTrace::script_shader(vm)){
         ..mod.draw.DrawQuad,
-        ..SpectrumInk,
         ..HalfInk
+        fft_mid: uniform(#xc250af)
+        fft_high: uniform(#xffab75)
+        fft_peak: uniform(#xfff6d2)
         bins: texture_2d(float)
         levels: vec4(0.0)
         style: vec2(0.0)
@@ -364,7 +373,10 @@ script_mod! {
         vertex: fn() {
             self.vertex_pos = self.clip_and_transform_vertex(self.rect_pos, self.rect_size)
             let uv = mix(self.pos, vec2(1.0 - self.pos.y, 1.0 - self.pos.x), self.style.y)
-            self.spot = vec3(uv.x, uv.y, 0.17 * (1.0 - 0.55 * uv.y))
+            // Linear in the amplitude axis so the panel's separate fill
+            // and outline meshes meet at exactly the same intensity.
+            let wash = (0.50 - 0.44 * uv.y) * (1.0 - 0.50 * self.tint.w)
+            self.spot = vec3(uv.x, uv.y, wash)
         }
         pixel: fn() {
             // Each physical column retains both FFT extrema as well as the
@@ -387,7 +399,7 @@ script_mod! {
             let lo_y = (ref_db - band.w) * px_per_db
             let hi_y = (ref_db - band.z) * px_per_db
             // Whole fragment quads above and below the measured column need
-            // only the background or fill. Two physical pixels cover the widest AA stroke.
+            // only the background or fill. The glow fits inside the same AA band.
             if y < lo_y - 2.5 { return vec4(0.0) }
             if y > hi_y + 2.5 {
                 let fill = f16((1.0 - self.style.x) * wash * self.opacity)
@@ -396,7 +408,10 @@ script_mod! {
             let slope = (band.y - band.x) * px_per_db
             let gap = abs(y - line_y) / sqrt(1.0 + slope * slope)
             let extent = max(lo_y - y, y - hi_y)
-            let line = 1.0 - smoothstep(0.32 + self.style.x * 0.6, 1.28 + self.style.x * 0.8, max(gap, extent))
+            let distance = max(gap, extent)
+            let core = 1.0 - smoothstep(0.48 + self.style.x * 0.5, 1.38 + self.style.x * 0.7, distance)
+            let light = 1.0 - smoothstep(0.0, 2.5, distance)
+            let line = core + 0.32 * light * (1.0 - core)
             // Subpixel maxima/minima within a column still get a stroke.
             let tip = min((ref_db - band.x) * px_per_db, (ref_db - band.y) * px_per_db)
             let foot = max((ref_db - band.x) * px_per_db, (ref_db - band.y) * px_per_db)
@@ -404,8 +419,7 @@ script_mod! {
             let stroke = f16(max(line, smoothstep(-0.55, 0.45, whisker)))
             let fill = f16((1.0 - self.style.x) * wash * smoothstep(-0.5, 1.0, y - line_y))
             let ramp = mix(self.half3(self.fft_high.rgb), self.half3(self.fft_peak.rgb), f16(1.0 - uv.y))
-            let live = mix(ramp, color, own)
-            let tint = mix(live, vec3h(0.32h, 0.90h, 0.84h), f16(self.style.x))
+            let tint = mix(ramp, color, own)
             let alpha = stroke + (1.0h - stroke) * fill
             let shown = f16(self.opacity)
             return self.widen((tint * stroke + mid * fill * (1.0h - stroke)) * shown, alpha * shown)
@@ -434,7 +448,6 @@ script_mod! {
             let at = mix(self.pos, vec2(1.0 - self.pos.y, 1.0 - self.pos.x), step(1.5, self.ring.w))
             self.history_pos = vec2(at.x, at.y * self.ring.x + timeline_shift)
         }
-        color_at: fn(level: float) -> vec4 { return self.ramp.sample_nearest(vec2(level, 0.5)) }
         measured_level: fn(rank: float, u: float) -> float {
             if rank < -self.time_axis.w || rank >= self.ring.z { return 0.0 }
             // One extra stored row lets the oldest sweep leave the viewport
@@ -442,99 +455,22 @@ script_mod! {
             let row = fract((self.ring.y - max(rank, 0.0) + 0.5) / (self.ring.x + 1.0) + 1.0)
             return (self.history.sample_nearest(vec2(u, row)).x - self.levels.x) / self.levels.y
         }
-        pixel: fn() {
-            if self.ring.w > 0.5 && self.ring.w < 1.5 { return self.color_at(self.pos.x) }
+        visible_level: fn() -> float {
+            if self.ring.w > 0.5 && self.ring.w < 1.5 { return self.pos.x }
             let position = self.history_pos.y
             let edge = floor(position + 0.5)
             let from_edge = position - edge
-            // Fractional coverage of a moving pixel boundary. Both colors
-            // come from measured rows; the stored dB values remain discrete.
+            // Weight the visible fractions of adjacent rows before the single
+            // palette lookup. Clip each first so empty rows cannot drag a
+            // neighbouring peak below the visible range.
             if abs(from_edge) < self.scroll.w {
-                let before = self.color_at(self.measured_level(edge - 1.0, self.history_pos.x))
-                let after = self.color_at(self.measured_level(edge, self.history_pos.x))
+                let before = clamp(self.measured_level(edge - 1.0, self.history_pos.x), 0.0, 1.0)
+                let after = clamp(self.measured_level(edge, self.history_pos.x), 0.0, 1.0)
                 return mix(before, after, 0.5 + 0.5 * from_edge / self.scroll.w)
             }
-            return self.color_at(self.measured_level(floor(position), self.history_pos.x))
+            return self.measured_level(floor(position), self.history_pos.x)
         }
-    }
-
-    set_type_default() do #(DrawSpectrumFlyout::script_shader(vm)){
-        ..mod.draw.DrawQuad,
-        ..SpectrumInk
-        records: texture_2d(float)
-        axes: vec4(0.0)
-        atlas_pixel: vec2(0.0)
-        layers: vec4(0.0)
-        clock: vec4(0.0)
-        domain: varying(vec3f)
-        lane: varying(float)
-        ink: varying(vec4f)
-        projection: fn(edge: float) -> vec2 {
-            let phase = clamp(self.clock.x + max(0.0, self.draw_pass.time - self.clock.y) * self.clock.z, 0.0, 1.0)
-            let age = max(0.0, mix(self.layers.z, self.layers.w, edge) - (1.0 - phase) * self.clock.w)
-            let z = age / (1.25 + age)
-            return vec2(1.0 / (1.0 + 2.35 * self.axes.z * z), z)
-        }
-        knot: fn() -> vec3 {
-            // Each knot is one original FFT bin. Wrap wide spectra onto
-            // multiple physical atlas rows without filtering across a seam.
-            let bin = self.geom.pos.x
-            let edge = self.geom.pos.y
-            let row = mix(self.layers.x, self.layers.y, edge)
-            let packed = bin * self.atlas_pixel.x
-            let uv = vec2(fract(packed) + 0.5 * self.atlas_pixel.x, row + floor(packed) * self.atlas_pixel.y)
-            let db = self.records.sample_nearest(uv, 0.0).x
-            return vec3(bin, edge, db)
-        }
-        vertex: fn() {
-            let knot = self.knot()
-            let bin = knot.x
-            let edge = knot.y
-            let level = clamp((knot.z - self.axes.x) * self.axes.y, 0.0, 1.0)
-            let projection = self.projection(edge)
-            let scale = projection.x
-            let z = projection.y
-            let frequency = bin * self.axes.w
-            let xy = self.rect_pos + self.rect_size * mix(vec2(0.66, 0.045), vec2(frequency, 1.0 - level), scale)
-            let clipped = clamp(clamp(xy, self.draw_clip.xy, self.draw_clip.zw) + self.draw_list.view_shift,
-                self.draw_list.view_clip.xy, self.draw_list.view_clip.zw)
-            self.world = self.draw_list.view_transform * vec4(clipped.x, clipped.y, self.draw_depth + self.draw_call.zbias, 1.0)
-            self.vertex_pos = self.draw_pass.camera_projection * (self.draw_pass.camera_view * self.world)
-            self.domain = vec3(frequency, level, z)
-            self.lane = edge
-            // On the panel, interpolate palette and directional lighting over
-            // each filled triangle. The desktop uses its fragment normal below.
-            let light = (0.78 + 0.14 * (1.0 - edge)) * (1.0 - 0.20 * z)
-            let alpha = 0.98 * step(0.00001, level)
-            self.ink = vec4(self.fft_color(level) * light * alpha, alpha)
-        }
-        pixel: fn() {
-            if self.domain.y < 0.00001 { return vec4(0.0) }
-            let n = cross(dFdx(self.domain), dFdy(self.domain))
-            let normal = n / max(length(n), 0.00000001)
-            let light = abs(dot(normal, vec3(-0.35, 0.84, 0.41)))
-            let px = max(abs(dFdx(self.lane)) + abs(dFdy(self.lane)), 0.001)
-            let crest = 1.0 - smoothstep(0.0, min(1.2 * px, 0.42), self.lane)
-            let base = self.fft_color(self.domain.y)
-            let shade = (0.62 + 0.22 * light + 0.16 * crest) * (1.0 - 0.25 * self.domain.z)
-            let color = base * shade + self.fft_peak.rgb * (0.09 * crest)
-            return vec4(color * 0.96, 0.96)
-        }
-    }
-
-    set_type_default() do #(DrawSpectrumImage::script_shader(vm)){
-        ..mod.draw.DrawQuad
-        image: texture_2d(float)
-        clock: vec4(0.0)
-        view: vec4(0.0)
-        vertex: fn() {
-            let phase = clamp(self.clock.x + max(0.0, self.draw_pass.time - self.clock.y) * self.clock.z, 0.0, 1.0)
-            let scale = exp2(-self.view.y * (self.view.x - 1.0 + phase))
-            let origin = mix(vec2(0.66, 0.045), vec2(0.0, self.view.z), scale)
-            self.vertex_pos = self.clip_and_transform_vertex(self.rect_pos + self.rect_size * origin,
-                self.rect_size * vec2(1.0, self.view.w) * scale)
-        }
-        pixel: fn() { return self.image.sample(self.pos) }
+        pixel: fn() { return self.ramp.sample_nearest(vec2(self.visible_level(), 0.5)) }
     }
 
     mod.widgets.DsoPreviewLayer = set_type_default() do #(DsoPreviewLayer::register_widget(vm)){
@@ -543,67 +479,51 @@ script_mod! {
             pixel: fn() { return self.image.sample(self.pos) * self.color.a }
         }
     }
-    let PanelRibbon = {
-        knot: fn() -> vec3 {
-            let signed_bin = self.geom.pos.x
-            return vec3(abs(signed_bin) - 1.0, step(signed_bin, 0.0), self.geom.pos.y)
-        }
-    }
     mod.widgets.DsoPlot = set_type_default() do #(DsoPlot::register_widget(vm)){
         width: Fill height: Fill
         history_bins: 0
         draw_panel_surface +: {
             facets: vertex_buffer(mod.geom.IcoVertex, mod.geom.IcoGeom)
-            mvp: uniform(mat4x4f(
-                1.0, 0.0, 0.0, 0.0,
-                0.0, 1.0, 0.0, 0.0,
-                0.0, 0.0, 1.0, 0.0,
-                0.0, 0.0, 0.0, 1.0
-            ))
-            tint: varying(vec4f)
             vertex: fn() {
                 let at = self.facets.pos
-                let now = self.clock.x + self.clock.w * max(0.0, self.draw_pass.time - self.clock.y)
-                let meta = self.records.sample_nearest(vec2(self.facets.normal.w, 0.5), 0.0)
-                let front = self.age_depth(now, meta.x)
-                let back = self.age_depth(now, meta.y)
-                let z = mix(front, back, at.z)
-                let scale = 1.0 / (1.0 + 2.65 * self.format.x * z)
-                let point = self.rect_pos + self.rect_size * mix(vec2(0.62, 0.015), at.xy, scale)
-                let clipped = clamp(clamp(point, self.draw_clip.xy, self.draw_clip.zw) + self.draw_list.view_shift,
-                    self.draw_list.view_clip.xy, self.draw_list.view_clip.zw)
-                self.vertex_pos = self.mvp * vec4(clipped.x, clipped.y, self.draw_depth + self.draw_call.zbias, 1.0)
-                let n = self.facets.normal.xyz * vec3(back - front, back - front, 1.0)
-                let light = abs(dot(n, vec3(-0.40, 0.82, 0.41))) / max(length(n), 0.00000001)
-                self.facet = vec4(at.z, at.w, 0.53 + 0.34 * light, 0.045 + 0.07 * meta.z)
-                let green = mix(self.ink.rgb, self.tail_ink.rgb, smoothstep(0.0, 0.48, z))
-                let alpha = self.ink.a * 0.98
-                self.tint = vec4(mix(green, vec3(0.09, 0.38, 0.39), smoothstep(0.29, 0.94, z)) * alpha, alpha)
+                let slot = self.facets.normal.w
+                let rank = self.pair.x - slot
+                let front = rank + self.pair.y * step(0.5, -rank)
+                let dz = self.pair.z
+                let z = (front + at.z) * dz
+                let n = self.facets.normal.xyz * vec3(dz, dz, 1.0)
+                let light = abs(dot(n, vec3(-0.43, 0.79, 0.44))) / max(length(n), 0.00000001)
+                self.vertex_pos = self.project(at.xy, z, at.z, light, step(fract(slot * 0.25), 0.0))
             }
-            fragment: fn() {
-                self.fb0 = self.pixel()
-            }
-            pixel: fn() {
-                if self.facet.y < 0.9999 { return vec4(0.0) }
-                let width = max(abs(dFdx(self.facet.x)) + abs(dFdy(self.facet.x)), 0.001)
-                let ridge = 1.0 - smoothstep(0.0, min(width * 0.9, 0.32), self.facet.x)
-                return vec4(self.tint.rgb * (self.facet.z + ridge * self.facet.w), self.tint.a)
+        }
+        draw_fft_flyout +: {
+            // Centre of the first physical row, relative to a sweep centre.
+            atlas_pixel: uniform(vec3(0.0))
+            vertex: fn() {
+                let bin = self.geom.pos.x
+                let lane = self.geom.pos.y
+                let edge = lane * self.format.x
+                let row = mix(self.pair.x, self.pair.y, edge)
+                let column = bin * self.atlas_pixel.x
+                let uv = vec2(fract(column) + 0.5 * self.atlas_pixel.x,
+                    row + self.atlas_pixel.z + floor(column) * self.atlas_pixel.y)
+                let db = self.records.sample_nearest(uv, 0.0).x
+                let height = clamp((db - self.format.w) * self.format.z, 0.0, 1.0)
+                let z = mix(self.pair.z, self.pair.w, edge)
+                self.vertex_pos = self.project(vec2(bin * self.format.y, 1.0 - height), z, lane, -1.0, self.ink.a)
             }
         }
         draw_fft_panel +: {
-            ..PanelRibbon
-            projection: fn(edge: float) -> vec2 {
-                let phase = clamp(self.clock.x + max(0.0, self.draw_pass.time - self.clock.y) * self.clock.z, 0.0, 1.0)
-                return vec2(exp2(-self.axes.z * phase * edge), 0.0)
+            vertex: fn() {
+                let address = abs(self.geom.pos.x) - 1.0
+                let slot = floor(address / self.pair.w)
+                let bin = address - slot * self.pair.w
+                let edge = step(self.geom.pos.x, 0.0)
+                let rank = self.pair.x - slot
+                let z = (rank + self.pair.y * step(0.5, -rank) + edge) * self.pair.z
+                let height = clamp((self.geom.pos.y - self.format.w) * self.format.z, 0.0, 1.0)
+                self.vertex_pos = self.project(vec2(bin * self.format.y, 1.0 - height), z, edge, -1.0, 0.0)
             }
-            pixel: fn() {return self.ink}
-        }
-        draw_fft_block +: {
-            ..PanelRibbon
-            // This retained pass has no display-clock dependency. Both scales
-            // are fixed when the block is painted from the full-bin mesh.
-            projection: fn(edge: float) -> vec2 {return vec2(mix(self.layers.z, self.layers.w, edge), 0.0)}
-            pixel: fn() {return self.ink}
         }
         trace_color: #xffda85
         phosphor_tail_color: #xe383e8
@@ -652,6 +572,7 @@ pub struct DrawFadingStroke {
 pub struct DrawPhaseStroke {
     #[deref] draw_super: DrawMeterStroke,
     #[live] atlas: Vec3f,
+    #[live] beam: Vec4f,
 }
 
 #[derive(Script, ScriptHook)]
@@ -660,6 +581,7 @@ pub struct DrawPhosphor {
     #[deref] draw_super: DrawQuad,
     #[live] ink: Vec4f,
     #[live] tail_ink: Vec4f,
+    #[live] beam: Vec2f,
     #[live] grade: Vec4f,
     // Monotonic time at this draw, corresponding pass time, and the STOP-held stamp.
     #[live] clock: Vec4f,
@@ -673,15 +595,12 @@ pub struct DrawPhosphor {
 pub struct DrawWaterfall {
     #[deref] draw_super: DrawQuad,
     #[live] ink: Vec4f,
-    #[live] tail_ink: Vec4f,
-    // Plot time, reference pass time, front timestamp, animation rate.
-    #[live] clock: Vec4f,
-    // Atlas row and acquisition timestamp of each side of this strip.
+    // Sweep displacement in points, depth span and ridge width in pixels.
+    #[live] camera: Vec4f,
+    // Near and far texture rows, then their normalized acquisition ranks.
     #[live] pair: Vec4f,
-    // Perspective depth, surface selection and inverse bin count.
-    #[live] format: Vec3f,
-    // Smooth surface lighting, highlighted acquisition, physical pixel size and ridge width.
-    #[live] style: Vec4f,
+    // Surface flag, knot spacing, inverse dB range and dBV floor.
+    #[live] format: Vec4f,
 }
 
 #[derive(Script, ScriptHook)]
@@ -709,28 +628,6 @@ pub struct DrawSpectrogram {
     #[live] scroll: Vec4f,
 }
 
-#[derive(Script, ScriptHook)]
-#[repr(C)]
-pub struct DrawSpectrumFlyout {
-    #[deref] draw_super: DrawQuad,
-    // Floor dBV, inverse amplitude range, perspective depth, inverse last bin.
-    #[live] axes: Vec4f,
-    #[live] atlas_pixel: Vec2f,
-    // Texture row of each neighboring FFT; their observed ages in seconds.
-    #[live] layers: Vec4f,
-    // Bounded display-clock movement between two measured acquisitions.
-    #[live] clock: Vec4f,
-}
-
-#[derive(Script, ScriptHook)]
-#[repr(C)]
-pub struct DrawSpectrumImage {
-    #[deref] draw_super: DrawQuad,
-    #[live] clock: Vec4f,
-    // Rank of the block's front sweep, zoom rate, top and height within the plot.
-    #[live] view: Vec4f,
-}
-
 #[derive(Script, ScriptHook, Widget)]
 pub struct DsoPlot {
     #[uid] uid: WidgetUid,
@@ -750,15 +647,16 @@ pub struct DsoPlot {
     #[rust] appearance: crate::display_appearance::Appearance,
     #[live] draw_phosphor: DrawPhosphor,
     #[rust] phosphor: [Option<PhosphorHistory>; 4],
+    #[rust] camera: Camera,
+    #[rust] controls: surface_plot::HistoryControls,
+    #[rust] history_layers: HistoryLayers,
     #[live] draw_waterfall: DrawWaterfall,
     #[live] draw_panel_surface: DrawWaterfall,
     #[rust] waterfall_history: [Option<WaterfallHistory>; 4],
     #[live] draw_spectrum: DrawSpectrumTrace,
     #[live] draw_spectrogram: DrawSpectrogram,
-    #[live] draw_fft_flyout: DrawSpectrumFlyout,
-    #[live] draw_fft_panel: DrawSpectrumFlyout,
-    #[live] draw_fft_block: DrawSpectrumFlyout,
-    #[live] draw_fft_image: DrawSpectrumImage,
+    #[live] draw_fft_flyout: DrawWaterfall,
+    #[live] draw_fft_panel: DrawWaterfall,
     #[rust] spectrum_history: [Option<SpectrumHistory>; 4],
     #[rust] scroll_history: [Option<SpectrumHistory>; 4],
     #[rust] fft_inks: [Option<spectrum_plot::FftInk>; 4],
@@ -956,28 +854,23 @@ fn history_atlas(cx: &mut Cx, detail: HistoryDetail, rows: &[f32], capacity: usi
     })
 }
 
-// Surface stitches neighboring acquisitions together. Waterfall draws one
-// antialiased segment between each pair of time-ordered extrema within a row.
-fn history_geometry(cx: &mut Cx, surface: bool, detail: HistoryDetail) -> GeometryId {
-    let keys = if surface {
-        [id!(dso_surface_64), id!(dso_surface_128), id!(dso_surface_256), id!(dso_surface_512), id!(dso_surface_1024)]
-    } else {
-        [id!(dso_stroke_64), id!(dso_stroke_128), id!(dso_stroke_256), id!(dso_stroke_512), id!(dso_stroke_1024)]
-    };
+// Two independent endpoints per segment let the vertex shader collapse
+// missing intervals without discard, including on the sides of clipped peaks.
+fn history_geometry(cx: &mut Cx, detail: HistoryDetail) -> GeometryId {
+    let keys = [id!(dso_stroke_64), id!(dso_stroke_128), id!(dso_stroke_256), id!(dso_stroke_512), id!(dso_stroke_1024)];
     let bins = detail as usize;
     let key = keys[(bins / 64).ilog2() as usize];
     cx.shared_geometry(key, |cx| {
-        let elements = if surface { bins } else { 2 * bins - 1 };
+        let elements = 2 * bins - 1;
         let mut vertices = Vec::with_capacity(elements * 8);
-        let mut indices = Vec::with_capacity(elements * 12);
+        let mut indices = Vec::with_capacity(elements * 6);
         for bin in 0..elements {
             for x in [bin as f32 + 0.125, bin as f32 + 0.875] {
                 vertices.extend_from_slice(&[x, 0.0, x, 1.0]);
             }
         }
-        for knot in 0..2 * elements - 1 {
-            if !surface && knot % 2 != 0 { continue; }
-            let i = 2 * knot as u32;
+        for segment in 0..elements {
+            let i = 4 * segment as u32;
             indices.extend_from_slice(&[i, i + 1, i + 2, i + 2, i + 1, i + 3]);
         }
         let geometry = Geometry::new(cx);
@@ -993,7 +886,6 @@ struct WaterfallHistory {
     stored_rows: Vec<f32>,
     atlas: Texture,
     origin: Instant,
-    stopped_at: Option<Instant>,
     record: Option<WaveformRecord>,
     stamps: Vec<f32>,
     next: usize,
@@ -1006,7 +898,7 @@ impl WaterfallHistory {
             else if desktop { (DESKTOP_HISTORY_ROWS, 1024) } else { (DEVICE_HISTORY_ROWS, 256) };
         let stored_rows = vec![-1.0; stored_bins * capacity * 4];
         let atlas = history_atlas(cx, detail, &stored_rows, capacity);
-        Self { panel: None, calibration, detail, stored_rows, atlas, origin, stopped_at: None, record: None,
+        Self { panel: None, calibration, detail, stored_rows, atlas, origin, record: None,
             stamps: vec![0.0; capacity], next: 0, len: 0 }
     }
 
@@ -1019,13 +911,11 @@ impl WaterfallHistory {
     }
 
     fn slot(&self, age_order: usize) -> usize {
-        (self.next + self.stamps.len() - 1 - age_order) % self.stamps.len()
+        surface_plot::ring_slot(self.next, self.stamps.len(), age_order)
     }
 
     fn observe(&mut self, cx: &mut Cx, frame: &Frame) {
         let fresh = self.record != Some(frame.waveform_record());
-        if frame.running { self.stopped_at = None; }
-        else if fresh || self.stopped_at.is_none() { self.stopped_at = Some(Instant::now()); }
         if !fresh { return; }
         self.record = Some(frame.waveform_record());
         let stamp = frame.received_at.saturating_duration_since(self.origin).as_secs_f32();
@@ -1098,12 +988,13 @@ impl DsoPlot {
     }
 
     fn draw_history(&mut self, cx: &mut Cx2d, plot: Rect, frame: &Frame, pixel: f64, depth: f64, surface: bool, overlay: bool) {
-        let i = usize::from(frame.channel.number() - 1);
-        let (ink, tail) = self.waveform_colors(frame.channel);
+        let i = frame.channel.index();
+        let ink = self.waveform_colors(frame.channel).0;
+        let projection = self.camera.project(plot, depth);
         let calibration = PlotCalibration::new(plot, pixel, frame, self.wave_zoom);
         let preview = self.preview_kind != 0;
         let desktop = cfg!(target_os = "macos") || (pixel < 0.8 && calibration.columns >= 1200);
-        let ridge_weight = (self.line_weight() * 0.65).max(0.75 * pixel);
+        let ridge = (self.line_weight() * 0.65 / pixel).max(0.85) as f32;
         let active_channels = frame.channel_enabled.iter().filter(|&&on| on).count().max(1);
         let detail = if preview { HistoryDetail::Bins64 } else { HistoryDetail::select(calibration.columns, self.history_bins, desktop, active_channels) };
         if self.waterfall_history[i].as_ref().is_none_or(|h| h.calibration != calibration
@@ -1116,62 +1007,36 @@ impl DsoPlot {
         history.observe(cx, frame);
         if history.len > 1 {
             self.draw_rect.end_many_instances(cx);
+            let slots = history.stamps.len();
             let panel = !desktop && surface;
-            if panel && history.panel.is_none() {
-                history.panel = Some(PanelSurface::new(cx, history.stamps.len(), detail as usize));
-            }
-            let pass_time = cx.passes[cx.current_pass_id()].pass_uniforms.time;
-            let now = self.history_record.map(|_| frame.received_at).or(history.stopped_at).unwrap_or_else(Instant::now)
-                .saturating_duration_since(history.origin).as_secs_f32();
-            let front_stamp = history.stamps[history.slot(0)];
-            let clock = vec4f(now, pass_time, front_stamp, if frame.running && self.history_record.is_none() { 1.0 } else { 0.0 });
-            let format = vec3f(depth.clamp(0.2, 1.0) as f32, if surface { 1.0 } else { 0.0 }, 1.0 / detail as usize as f32);
+            let draw = if panel { &mut self.draw_panel_surface } else { &mut self.draw_waterfall };
+            let list = self.history_layers.begin(cx, draw, projection, ink, ridge, self.detached_preview);
+            draw.format = vec4f(if surface { 1.0 } else { 0.0 }, 1.0 / detail as usize as f32, 0.0, 0.0);
             if panel {
-                let mvp = Self::panel_surface_mvp(cx, plot);
-                let (geometry_id, meta_texture) = history.panel.as_mut().unwrap()
-                    .batch(cx, &history.stored_rows, &history.stamps, history.next, history.len);
-                let draw = &mut self.draw_panel_surface;
-                draw.ink = ink;
-                if overlay && surface { draw.ink.w *= 0.62; }
-                draw.tail_ink = tail;
-                draw.clock = clock;
-                draw.format = format;
-                draw.style = vec4f(0.0, 0.0, pixel as f32, ridge_weight as f32);
-                draw.pair = Vec4f::default();
-                draw.draw_vars.geometry_id = Some(geometry_id);
-                draw.draw_vars.set_texture(0, meta_texture);
-                draw.draw_vars.set_uniform(cx, id!(mvp), &mvp.v);
-                draw.draw_abs(cx, plot);
+                draw.pair = vec4f(history.slot(0) as f32, slots as f32, 1.0 / (history.len - 1) as f32, 0.0);
+                let panel = history.panel.get_or_insert_with(|| PanelSurface::new(cx, slots, detail as usize));
+                draw.draw_vars.geometry_id = Some(panel.batch(cx, &history.stored_rows, history.next, history.len));
+                draw.draw_abs(cx, projection.front);
             } else {
-                let draw = &mut self.draw_waterfall;
-                draw.draw_vars.geometry_id = Some(history_geometry(cx, surface, detail));
+                draw.draw_vars.geometry_id = Some(history_geometry(cx, detail));
                 draw.draw_vars.set_texture(0, &history.atlas);
-                draw.ink = ink;
-                if overlay && surface { draw.ink.w *= 0.62; }
-                draw.tail_ink = tail;
-                draw.clock = clock;
-                draw.format = format;
-                draw.begin_many_instances(cx);
-                // The static index buffer is instanced from the farthest pair
-                // forward for deterministic visibility without a UI depth buffer.
-                for rank in (1..history.len).rev() {
-                    let far = history.slot(rank);
-                    let near = if surface { history.slot(rank - 1) } else { far };
-                    let v = |slot: usize| (slot as f32 + 0.5) / history.stamps.len() as f32;
-                    draw.style = vec4f(if desktop { 1.0 } else { 0.0 }, if near % 4 == 0 { 1.0 } else { 0.0 }, pixel as f32, ridge_weight as f32);
-                    draw.pair = vec4f(v(near), v(far), history.stamps[near], history.stamps[far]);
-                    draw.draw_abs(cx, plot);
-                }
-                draw.end_many_instances(cx);
+                draw.strips(cx, projection.front, history.next, slots, history.len);
             }
+            list.end(cx);
             self.draw_rect.begin_many_instances(cx);
         }
-        // Calibrated full-resolution front edge exactly matches the labeled 2D
-        // axes; only the older records receive a perspective transformation.
-        if !overlay { self.live_trace(cx, plot, frame, pixel, ink); }
+        if !overlay { self.live_trace(cx, projection.front, frame, pixel, ink); }
     }
 
+}
 
+// A mixed pane needs a single calibrated grid for every live trace, even
+// when a secondary channel supplies the only history.
+fn spatial_wave(group: u8, primary: usize, preset: Preset, presets: &[Preset; 4]) -> bool {
+    preset.is_wave() && (0..4).any(|i| {
+        let mode = if i == primary { preset } else { presets[i] };
+        group & (1 << i) != 0 && matches!(mode, Preset::Wave(RenderMode::Surface | RenderMode::Waterfall))
+    })
 }
 
 fn uses_live_trace(mode: RenderMode, overlay: bool) -> bool {
@@ -1245,7 +1110,7 @@ impl DsoPlot {
         else { (dvec2(plot.pos.x + native_inset, plot.pos.y + 9.0), available) }
     }
 
-    fn annotations(&mut self, cx: &mut Cx2d, plot: Rect, mode: RenderMode, frame: Option<&Frame>, no_data: &str, channel_label: &str, at_window_origin: bool, bottom: f64) {
+    fn annotations(&mut self, cx: &mut Cx2d, plot: Rect, plane: Rect, mode: RenderMode, frame: Option<&Frame>, no_data: &str, channel_label: &str, at_window_origin: bool, bottom: f64) {
         let mode_name = Preset::Wave(mode).label();
         let (start, available) = Self::readout_line(plot, at_window_origin);
         let Some(f) = frame else {
@@ -1301,7 +1166,10 @@ impl DsoPlot {
         };
 
         if !self.appearance.show_scale { return; }
-        let voltage_ticks: &[i32] = if plot.size.y >= 430.0 { &[-3, -2, -1, 0, 1, 2, 3] } else { &[-2, 0, 2] };
+        let bottom_y = plot.pos.y + plot.size.y - 18.0;
+        let plot = plane;
+        let voltage_ticks: &[i32] = if plot.size.y >= 430.0 { &[-3, -2, -1, 0, 1, 2, 3] }
+            else if plot.size.y >= 76.0 { &[-2, 0, 2] } else { &[0] };
         for &div in voltage_ticks {
             let v = f.volts_per_div * f64::from(-div) - f.offset_volts;
             let text = amount(v, 3, f.unit);
@@ -1312,13 +1180,14 @@ impl DsoPlot {
                 self.annotation(cx, dvec2(plot.pos.x + 7.0, y.max(plot.pos.y + 2.0)), &text, width, false);
             }
         }
-        let time_ticks: &[i32] = if plot.size.x >= 780.0 { &[-5, -2, 0, 2, 5] } else { &[-5, 0, 5] };
+        let time_ticks: &[i32] = if plot.size.x >= 780.0 { &[-5, -2, 0, 2, 5] }
+            else if plot.size.x >= 220.0 { &[-5, 0, 5] } else if plot.size.x >= 160.0 { &[-5, 5] } else { &[0] };
         for &div in time_ticks {
             let text = seconds(f.delay_seconds + f64::from(div) * time_div, 3);
             let width = Self::text_width(&self.draw_text, cx, &text);
             let axis = plot.size.x * (0.5 + f64::from(div) / 10.0);
             let x = (axis - width * 0.5).clamp(7.0, (plot.size.x - width - 7.0).max(7.0));
-            self.annotation(cx, dvec2(plot.pos.x + x, plot.pos.y + plot.size.y - 18.0), &text, width, false);
+            self.annotation(cx, dvec2(plot.pos.x + x, bottom_y), &text, width, false);
         }
     }
 }
@@ -1386,7 +1255,7 @@ fn pane_rect(rect: Rect, layout: ChannelLayout, i: usize, count: usize, pixel: f
 /// Enough levels that neighbours differ by at most one step of a colour channel.
 const RAMP_TEXELS: usize = 2048;
 
-/// `SpectrumInk.fft_color` for every level of the spectrogram, as opaque BGRA texels.
+/// The spectrogram transfer function as opaque BGRA texels.
 fn ramp_texels(stops: [Vec4f; 5]) -> Vec<u32> {
     let smooth = |lo: f32, hi: f32, t: f32| { let s = ((t - lo) / (hi - lo)).clamp(0., 1.); s * s * (3. - 2. * s) };
     (0..RAMP_TEXELS).map(|i| {
@@ -1405,12 +1274,18 @@ impl DsoPlot {
         if self.applied_theme == Some(theme) { return; }
         self.applied_theme = Some(theme);
         let stops = theme.spectrum_ramp();
-        let uniforms = [id!(fft_floor), id!(fft_low), id!(fft_mid), id!(fft_high), id!(fft_peak)];
-        for vars in [&mut self.draw_spectrum.draw_vars,
-                     &mut self.draw_fft_flyout.draw_vars, &mut self.draw_fft_panel.draw_vars,
-                     &mut self.draw_fft_block.draw_vars] {
-            for (id, color) in uniforms.into_iter().zip(stops) {
-                vars.set_uniform(cx, id, &[color.x, color.y, color.z, color.w]);
+        let uniforms = [id!(fft_mid), id!(fft_high), id!(fft_peak)];
+        for (id, color) in uniforms.into_iter().zip(stops.into_iter().skip(2)) {
+            self.draw_spectrum.draw_vars.set_uniform(cx, id, &[color.x, color.y, color.z, color.w]);
+        }
+        let colors = match theme {
+            crate::display_appearance::Theme::Paper => [0x007983ff, 0x45478aff, 0xb43e18ff].map(Vec4f::from_u32),
+            crate::display_appearance::Theme::Graphite => [0x28d9d4ff, 0xa183ffff, 0xffc054ff].map(Vec4f::from_u32),
+            _ => [stops[2], theme.palette().tail, stops[3]],
+        };
+        for draw in [&mut self.draw_waterfall, &mut self.draw_panel_surface, &mut self.draw_fft_flyout, &mut self.draw_fft_panel] {
+            for (id, c) in [id!(ground), id!(valley), id!(slope), id!(crest)].into_iter().zip([stops[0], colors[0], colors[1], colors[2]]) {
+                draw.draw_vars.set_uniform(cx, id, &[c.x, c.y, c.z, c.w]);
             }
         }
         let format = TextureFormat::VecBGRAu8_32 { width: RAMP_TEXELS, height: 1, data: Some(ramp_texels(stops)), updated: TextureUpdated::Full };
@@ -1450,6 +1325,10 @@ impl DsoPlot {
 
     fn grid(&mut self, cx: &mut Cx2d, plot: Rect, pixel: f64) {
         self.paint_surface(cx, plot);
+        self.graticule(cx, plot, pixel);
+    }
+
+    fn graticule(&mut self, cx: &mut Cx2d, plot: Rect, pixel: f64) {
         self.draw_rect.begin_many_instances(cx);
         let a=self.appearance;
         if a.grid_brightness==0 || a.grid==crate::display_appearance::Grid::None {return;}
@@ -1644,7 +1523,10 @@ impl DsoPlot {
         if !context.enabled[index] { return; }
         if context.presets[first] != Preset::Wave(RenderMode::Multimeter) && first == index && index == state.selected_channel().index() {
             if let Some(digit) = digit {
-                if self.start_cursor_drag(state, pane, viewport, pos, digit) { return; }
+                let plane = if spatial_wave(group, first, context.presets[first], &context.presets) {
+                    self.camera.project(pane, state.waterfall_depth).front
+                } else { pane };
+                if self.start_cursor_drag(state, plane, viewport, pos, digit) { return; }
             }
         }
         self.clear_peer_swipe(cx);
@@ -1726,6 +1608,7 @@ impl DsoPlot {
     }
 
     fn cancel_plot_gesture(&mut self, cx: &mut Cx) {
+        self.controls.cancel();
         self.cursor_drag = None;
         self.bench_drag = None;
         if self.swipe.take().is_some() | self.peer_swipe.take().is_some() { self.area.redraw(cx); }
@@ -1774,7 +1657,7 @@ impl DsoPlot {
         self.draw_rect.end_many_instances(cx);
     }
 
-    fn waves(&mut self, cx: &mut Cx2d, plot: Rect, pixel: f64, group: u8, primary: usize, mode: RenderMode, data: &PlotReadings) {
+    fn waves(&mut self, cx: &mut Cx2d, plot: Rect, plane: Rect, pixel: f64, group: u8, primary: usize, mode: RenderMode, data: &PlotReadings) {
         let overlay = group.count_ones() > 1;
         // Members of a pane keep their own time-domain views.
         let modes: [RenderMode; 4] = std::array::from_fn(|i| match member_preset(data.presets[i], Preset::Wave(mode)) {
@@ -1791,7 +1674,7 @@ impl DsoPlot {
                     self.draw_history(cx, plot, f, pixel, data.depth, mode == RenderMode::Surface, overlay);
                 } else if mode == RenderMode::Phosphor || sampled && mode == RenderMode::Trace {
                     let duration = self.appearance.duration(mode);
-                    fronts[i] = self.phosphor_layer(cx, plot, f, pixel, duration);
+                    fronts[i] = self.phosphor_layer(cx, plane, f, pixel, duration);
                 }
             }
         }
@@ -1800,11 +1683,13 @@ impl DsoPlot {
             let ink = self.waveform_colors(CHANNELS[i]).0;
             let mode = modes[i];
             if uses_live_trace(mode, overlay) {
-                self.live_trace(cx, plot, f, pixel, ink);
+                self.live_trace(cx, plane, f, pixel, ink);
             } else if mode == RenderMode::Phosphor {
-                self.draw_front(cx, plot, f, pixel, ink, fronts[i]);
+                self.draw_front(cx, plane, f, pixel, ink, fronts[i]);
             }
-            if data.overlays_visible { self.markers(cx, plot, pixel, f, data.trigger); }
+            if data.overlays_visible {
+                self.markers(cx, plane, pixel, f, data.trigger);
+            }
         }
     }
 
@@ -1870,12 +1755,26 @@ impl DsoPlot {
             return;
         }
         let Preset::Wave(mode) = preset else { unreachable!() };
-        self.grid(cx, plot, pixel);
-        self.waves(cx, plot, pixel, group, primary, mode, data);
+        let projection = spatial_wave(group, primary, preset, &data.presets).then(|| self.camera.project(plot, data.depth));
+        let plane = projection.map_or(plot, |p| p.front);
+        if projection.is_some() && data.cursor.is_none_or(|o| o.channel.index() != primary) {
+            self.controls.orbit_area(plot, self.bench.map(|_| plane));
+        }
+        self.paint_surface(cx, plot);
+        self.graticule(cx, plane, pixel);
+        self.waves(cx, plot, plane, pixel, group, primary, mode, data);
         self.draw_rect.end_many_instances(cx);
-        let (named, bottom) = self.pane_overlays(cx, plot, pixel, primary, data);
+        if let Some(p) = projection.filter(|_| data.overlays_visible && self.appearance.show_scale) {
+            let count = (0..4).filter(|&i| group & (1 << i) != 0).filter_map(|i| {
+                let mode = if i == primary { preset } else { data.presets[i] };
+                matches!(mode, Preset::Wave(RenderMode::Surface | RenderMode::Waterfall))
+                    .then(|| self.waterfall_history[i].as_ref().map_or(0, |h| h.len))
+            }).max().unwrap_or(0);
+            self.history_scale(cx, plot, p, count, pixel);
+        }
+        let (named, bottom) = self.pane_overlays(cx, plane, pixel, primary, data);
         if let Some(cursor) = data.cursor.filter(|o| o.channel.index() == primary) {
-            self.draw_cursors(cx, plot, pixel, cursor, at_origin);
+            self.draw_cursors(cx, plane, pixel, cursor, at_origin);
         }
         if !data.overlays_visible {
             let has_real_frame = (0..4).any(|i| {
@@ -1901,16 +1800,19 @@ impl DsoPlot {
         let y = (bottom - 24.).min(plot.pos.y + plot.size.y - 42.);
         let top = (Self::readout_line(plot, at_origin).0.y + 21.).max(if plot.size.y < 260. { y } else { f64::MIN });
         let bottom = self.legend(cx, plot, y, -22., top, &entries).min(bottom);
-        self.annotations(cx, plot, mode, frame, &missing, &label, at_origin, bottom);
+        self.annotations(cx, plot, plane, mode, frame, &missing, &label, at_origin, bottom);
     }
 
 
 }
 
 impl Widget for DsoPlot {
-    fn handle_event(&mut self, _cx: &mut Cx, _event: &Event, _scope: &mut Scope) {}
+    fn handle_event(&mut self, cx: &mut Cx, event: &Event, _scope: &mut Scope) {
+        self.history_event(cx, event);
+    }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
+        self.controls.clear();
         let rect = cx.walk_turtle_with_area(&mut self.area, walk);
         if let Some((appearance,theme))=cx.get_global_ref::<Instrument>().map(|s| (s.appearance,s.theme)) {self.appearance=appearance;self.apply_plot_theme(cx, theme);}
         if self.meter_history_only {
@@ -1975,7 +1877,16 @@ impl Widget for DsoPlot {
             }
         }
         let frames = if self.history_record.is_some() { state.display_frames() } else { state.plot_frames() };
-        self.panes=panes;
+        self.panes = panes;
+        // The bench measures the front plane. Touch swipes keep the entire pane.
+        if bench.is_some() {
+            for (hit, group, first) in self.panes.iter_mut().flatten() {
+                if spatial_wave(*group, *first, context.presets[*first], &context.presets) {
+                    *hit = self.camera.project(*hit, state.waterfall_depth).front;
+                    if hit.size.y < 15. { hit.size.y = 0.; }
+                }
+            }
+        }
         let now = Instant::now();
         let trends = std::array::from_fn(|i| {
             let (current, preview) = visible[i];
@@ -2028,12 +1939,12 @@ impl Widget for DsoPlot {
             cx.get_global::<Instrument>().graded_acquisitions = [0; 4];
             self.grid(cx, rect, pixel);
             self.draw_rect.end_many_instances(cx);
-            if data.overlays_visible { self.annotations(cx, rect, modes[active], None, &data.status, "", bench.is_none(), f64::INFINITY); }
+            if data.overlays_visible { self.annotations(cx, rect, rect, modes[active], None, &data.status, "", bench.is_none(), f64::INFINITY); }
             else { self.empty_notice(cx, rect, bench.is_none(), if data.status.is_empty() { "Waiting for waveform" } else { &data.status }); }
             return DrawStep::done();
         }
         if count > 1 { self.paint_surface(cx, rect); }
-        for (plot, group, primary) in panes.into_iter().flatten() {
+        for (k, (plot, group, primary)) in panes.into_iter().flatten().enumerate() {
             if count > 1 { cx.begin_turtle(Walk::abs_rect(plot), Layout { clip_x: true, clip_y: true, ..Layout::default() }); }
             let at_origin = plot.pos == rect.pos && bench.is_none();
             if let Some(swipe) = slide.filter(|s| s.pane == plot) {
@@ -2058,8 +1969,11 @@ impl Widget for DsoPlot {
                 let group = if bench.is_some() && preset == Preset::Wave(RenderMode::Phase) { 1 << primary } else { group };
                 self.picture(cx, plot, pixel, group, primary, preset, at_origin, &data);
                 if let Some(bench) = bench.filter(|_| preset.is_wave()) {
-                    self.draw_references(cx, plot, pixel, group, primary, &data.frames);
-                    self.draw_trigger_tag(cx, bench, plot, pixel, group, &data.frames);
+                    let plane = self.panes[k].unwrap().0;
+                    if plane.size.y >= 15. {
+                        self.draw_references(cx, plane, pixel, group, primary, &data.frames);
+                        self.draw_trigger_tag(cx, bench, plane, pixel, group, &data.frames);
+                    }
                 }
             }
             if count > 1 {
@@ -2119,6 +2033,18 @@ impl DsoPlot {
 #[cfg(test)]
 mod pane_tests {
     use super::*;
+
+    #[test]
+    fn mixed_wave_panes_keep_a_shared_front_plane_during_a_swipe() {
+        let trace = Preset::Wave(RenderMode::Trace);
+        let surface = Preset::Wave(RenderMode::Surface);
+        let presets = [trace, surface, Preset::Meter, Preset::Wave(RenderMode::SpectrumFlyout)];
+        assert!(spatial_wave(3, 0, trace, &presets));
+        assert!(spatial_wave(3, 1, surface, &presets));
+        assert!(!spatial_wave(3, 1, trace, &presets));
+        assert!(!spatial_wave(3, 0, Preset::Meter, &presets));
+        assert!(!spatial_wave(9, 0, trace, &presets));
+    }
 
     #[test]
     fn hidden_channel_labels_stop_targeting_but_visible_fft_and_meter_bands_still_focus() {
@@ -2305,7 +2231,7 @@ mod pane_tests {
                 previous = Some(view);
                 data.frames[1] = Some(Arc::new(frame));
                 plot.draw_rect.begin_many_instances(&mut cx);
-                plot.waves(&mut cx, rect, 1., 2, 1, mode, &data);
+                plot.waves(&mut cx, rect, rect, 1., 2, 1, mode, &data);
                 plot.draw_rect.end_many_instances(&mut cx);
                 assert!(plot.live_records[1].is_some());
                 let records = sequence.min(3);
@@ -2385,6 +2311,10 @@ mod pane_tests {
             super::script_mod(vm);
             for backend in ["metal", "hlsl", "glsl", "wgsl"] {
                 for (name, value) in [
+                    ("history", script_eval!(vm, {mod.shader.test_compile_draw_source(mod.widgets.DsoPlot.draw_waterfall, #(backend.to_string()), false)})),
+                    ("fft history", script_eval!(vm, {mod.shader.test_compile_draw_source(mod.widgets.DsoPlot.draw_fft_flyout, #(backend.to_string()), false)})),
+                    ("fft ribbons", script_eval!(vm, {mod.shader.test_compile_draw_source(mod.widgets.DsoPlot.draw_fft_panel, #(backend.to_string()), false)})),
+                    ("facets", script_eval!(vm, {mod.shader.test_compile_draw_source(mod.widgets.DsoPlot.draw_panel_surface, #(backend.to_string()), false)})),
                     ("stroke", script_eval!(vm, {mod.shader.test_compile_draw_source(mod.draw.DsoStroke, #(backend.to_string()), false)})),
                     ("phase", script_eval!(vm, {mod.shader.test_compile_draw_source(mod.draw.DsoPhaseStroke, #(backend.to_string()), false)})),
                     ("fading", script_eval!(vm, {mod.shader.test_compile_draw_source(mod.widgets.DsoPlot.draw_fading_stroke, #(backend.to_string()), false)})),

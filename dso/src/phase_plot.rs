@@ -121,7 +121,10 @@ fn write_segments(axes: &[Axis<'_>; 2], segments: usize, texels: &mut [f32]) -> 
         let a = if i == last.0 { last.1 } else { position(i) };
         last = (i + 1, position(i + 1));
         if let Some((a, b)) = clip_segment(a, last.1) {
-            texels[4*visible..4*visible+4].copy_from_slice(&[a.x as f32, a.y as f32, b.x as f32, b.y as f32]);
+            let segment = [a.x as f32, a.y as f32, b.x as f32, b.y as f32];
+            // A stationary ADC run lights a single spot at maximum dwell.
+            if a == b && visible != 0 && texels[4*visible-4..4*visible] == segment { continue; }
+            texels[4*visible..4*visible+4].copy_from_slice(&segment);
             visible += 1;
         }
     }
@@ -157,6 +160,9 @@ impl DsoPlot {
         let segments = n.min(cap);
         let mut ink = self.waveform_colors(vertical).0;
         ink.w = if preview { 0.95 } else { 0.82 };
+        let core = self.beam_core(ink);
+        let paper = self.applied_theme == Some(crate::display_appearance::Theme::Paper);
+        let halo = if paper || preview { 0.42 } else { 1.8 };
         let weight = self.line_weight();
         let capacity = segments.next_power_of_two();
         let cache = &mut self.phase_records[pane];
@@ -176,6 +182,7 @@ impl DsoPlot {
         if record.visible > 0 {
             let draw = &mut self.draw_phase_stroke;
             draw.ink = ink;
+            draw.beam = vec4f(core.x, core.y, core.z, halo);
             draw.brush = vec2f((0.5 * weight.max(0.7 * pixel)) as f32, (0.58 * pixel) as f32);
             draw.atlas = vec3f(1.0/width as f32, 1.0/height as f32, record.visible as f32);
             draw.draw_vars.geometry_id = Some(record.geometry);
@@ -203,6 +210,18 @@ impl DsoPlot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stationary_xy_runs_rasterize_one_spot_per_position() {
+        let f = test_waveform(1);
+        let samples = [-1., -1., -1., -1., 1., 1., 1.];
+        let pair = [(); 2].map(|_| Axis { frame: &f, samples: &samples, step: 1.0, origin: 0.0 });
+        let mut output = [0.; 24];
+        assert_eq!(write_segments(&pair, samples.len() - 1, &mut output), 3);
+        assert_eq!(output[..4], [output[4], output[5], output[4], output[5]]);
+        assert_eq!(output[8..12], [output[6], output[7], output[6], output[7]]);
+        assert_ne!(output[4], output[6]);
+    }
+
     #[test]
     fn phase_endpoint_upload_preserves_adjacent_pairs_clipping_and_gaps() {
         let f = test_waveform(94);

@@ -1,5 +1,22 @@
 use super::SpectralPeak;
 
+impl SpectralPeak {
+    /// Label a measured family in amplitude order. Require a second or third
+    /// harmonic within half an unpadded bin. A stronger overtone can rank first.
+    pub(crate) fn harmonic_orders(peaks: &[Self], resolution_hz: f64) -> impl Iterator<Item = Option<u8>> + '_ {
+        let tolerance = 0.5 * resolution_hz;
+        let fundamental = peaks.iter().map(|p| p.hz)
+            .filter(|&f| f >= 2.0 * resolution_hz && peaks.iter().any(|p| {
+                (p.hz - 2.0 * f).abs() <= tolerance || (p.hz - 3.0 * f).abs() <= tolerance
+            }))
+            .reduce(f64::min);
+        peaks.iter().map(move |p| {
+            let f = fundamental?;
+            (1..=3).find(|&n| (p.hz - f64::from(n) * f).abs() <= tolerance)
+        })
+    }
+}
+
 // Inspect maxima of the measured, one-sided RMS spectrum. An isolated Hann
 // lobe spans two natural (unpadded) bins to its first zero. Its sidelobes
 // then fall within 1/(π x (x²−1)) of the main amplitude, x in natural bins.
@@ -46,5 +63,22 @@ pub(super) fn strongest(bins: &[f32], spacing: f64, natural: f64, peaks: &mut Ve
         }
         let Some(best)=best else { break; };
         peaks.push(best);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn harmonic_markers_follow_measured_frequency_instead_of_rank() {
+        let orders = |frequencies: [f64; 3]| {
+            let peaks = frequencies.map(|hz| SpectralPeak { hz, dbv: -3.0 });
+            SpectralPeak::harmonic_orders(&peaks, 10.0).collect::<Vec<_>>()
+        };
+        assert_eq!(orders([2004.0, 1000.0, 2997.0]), [Some(2), Some(1), Some(3)]);
+        assert_eq!(orders([0.0, 3000.0, 1000.0]), [None, Some(3), Some(1)]);
+        assert_eq!(orders([0.0, 1000.0, 2006.0]), [None; 3]);
+        assert_eq!(orders([8.0, 16.0, 24.0]), [None; 3]);
     }
 }

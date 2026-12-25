@@ -321,6 +321,7 @@ fn decode_single(reader: &mut impl Read, mut h: [u8; HEADER]) -> io::Result<Reco
         // The publisher and the viewer have different monotonic clock epochs.
         // The UI uses local receipt for freshness, and preamble times for the trace.
         source_elapsed_ns: Some(u64_at(24)),
+        trigger_clock: None,
         received_at: Instant::now(),
         channel,
         channel_enabled,

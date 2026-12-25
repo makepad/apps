@@ -838,7 +838,7 @@ pub(crate) mod lan_tests {
             dc_volts: f64::NAN, mean_volts: 0.0, rms_volts: 0.5, min_volts: -1.0, max_volts: 1.0, clipped: false,
             x_increment: 1e-6, adc_sample_rate_hz: 1e9, x_origin: -5e-4, volts_per_div, offset_volts: 0.0,
             seconds_per_div: 1e-4, delay_seconds: 0.0, coupling: Coupling::DC, trigger_status: TriggerStatus::Triggered,
-            trigger: Some(TRIGGER), running: true, trigger_level: TRIGGER.level_volts, source_elapsed_ns: None,
+            trigger: Some(TRIGGER), running: true, trigger_level: TRIGGER.level_volts, source_elapsed_ns: None, trigger_clock: None,
             received_at: Instant::now(), transfer_fps: 60.0, hardware_fps: 60.0, hardware_frames: sequence,
         })
     }

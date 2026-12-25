@@ -4,7 +4,10 @@
 use super::*;
 use crate::{
     usb_gadget_deck::{character, key, Deck, Mode, Output, Phase, ALT, CTRL, SHIFT},
+    usb_decode::{line_coding, Kind},
     usb_gadget_link::HardwareLink,
+    usb_passthrough::{Custom, Filter, Passthrough, UsbTrigger},
+    usb_sync,
 };
 use makepad_os_dwc3_gadget::{
     descriptors::outline,
@@ -18,7 +21,7 @@ use makepad_widgets::makepad_script::*;
 use panes::Panes;
 use std::collections::VecDeque;
 
-const MODES: [(LiveId, Mode); 7] = [
+const MODES: [(LiveId, Mode); 8] = [
     (id!(usb_piano), Mode::Piano),
     (id!(usb_keyboard), Mode::Keyboard),
     (id!(usb_touchpad), Mode::Touchpad),
@@ -26,9 +29,10 @@ const MODES: [(LiveId, Mode); 7] = [
     (id!(usb_serial), Mode::Serial),
     (id!(usb_media), Mode::Media),
     (id!(usb_composite), Mode::Composite),
+    (id!(usb_passthrough), Mode::Passthrough),
 ];
 /// The same devices on the settings sheet, where each has a name that fits its key.
-const SETTINGS_MODES: [(LiveId, Mode); 7] = [
+const SETTINGS_MODES: [(LiveId, Mode); 8] = [
     (id!(usb_as_piano), Mode::Piano),
     (id!(usb_as_keyboard), Mode::Keyboard),
     (id!(usb_as_touchpad), Mode::Touchpad),
@@ -36,6 +40,22 @@ const SETTINGS_MODES: [(LiveId, Mode); 7] = [
     (id!(usb_as_serial), Mode::Serial),
     (id!(usb_as_media), Mode::Media),
     (id!(usb_as_composite), Mode::Composite),
+    (id!(usb_as_passthrough), Mode::Passthrough),
+];
+const TRIGGERS: [(LiveId, UsbTrigger); 6] = [
+    (id!(usb_trig_off), UsbTrigger::Off),
+    (id!(usb_trig_setup), UsbTrigger::Setup),
+    (id!(usb_trig_out), UsbTrigger::Out),
+    (id!(usb_trig_in), UsbTrigger::In),
+    (id!(usb_trig_stall), UsbTrigger::Stall),
+    (id!(usb_trig_custom), UsbTrigger::Custom),
+];
+const FILTERS: [(LiveId, Option<Kind>); 5] = [
+    (id!(usb_show_all), None),
+    (id!(usb_show_setup), Some(Kind::Setup)),
+    (id!(usb_show_in), Some(Kind::In)),
+    (id!(usb_show_out), Some(Kind::Out)),
+    (id!(usb_show_stall), Some(Kind::Stall)),
 ];
 
 enum Link {
@@ -48,6 +68,19 @@ impl Link {
             Self::Hardware(link) => link,
             Self::Simulated(link) => &mut **link,
         }
+    }
+    /// Whether the port can forward a front device.
+    fn forwards(&self) -> bool {
+        match self {
+            Self::Hardware(link) => link.forwards(),
+            Self::Simulated(_) => true,
+        }
+    }
+    /// A simulated host, whose packets are on this process's clock.
+    fn simulated() -> Self {
+        let mut host = Simulator::default();
+        host.set_clock(usb_sync::now_ns);
+        Self::Simulated(Box::new(host))
     }
 }
 
@@ -256,6 +289,7 @@ pub struct Panel {
     pub(super) status: PortStatus,
     pub deck: Deck,
     pub console: Console,
+    pub passthrough: Passthrough,
     last_service: Instant,
     debug: bool,
     paused: bool,
@@ -274,6 +308,7 @@ impl Default for Panel {
             status: Default::default(),
             deck: Default::default(),
             console: Default::default(),
+            passthrough: Default::default(),
             last_service: Instant::now(),
             debug: false,
             paused: false,
@@ -293,7 +328,17 @@ impl Panel {
     fn simulated(&self) -> bool {
         matches!(self.link, Some(Link::Simulated(_)))
     }
+    /// The debug drawer is out. Passthrough has a log of its own.
+    fn drawer(&self) -> bool {
+        self.debug && self.deck.mode != Mode::Passthrough
+    }
+    fn forwards(&self) -> bool {
+        self.link.as_ref().is_none_or(Link::forwards)
+    }
     fn badge(&self) -> String {
+        if self.deck.mode == Mode::Passthrough {
+            return self.rear_badge();
+        }
         let speed = if self.status.speed == Speed::High { "HS" } else { "FS" };
         let state = match (self.status.state, self.status.error) {
             (_, Some(_)) => return "Port error".into(),
@@ -307,8 +352,26 @@ impl Panel {
         };
         format!("{state} · {speed}")
     }
+    /// How far the host on the rear port got with the forwarded device.
+    fn rear_badge(&self) -> String {
+        let speed = if self.status.speed == Speed::High { "HS" } else { "FS" };
+        let state = match (self.status.state, self.passthrough.forwarding()) {
+            _ if !self.passthrough.able => return "Not available".into(),
+            _ if self.passthrough.unplugged => return "Front unplugged".into(),
+            (_, None) if self.status.error.is_some() => return "Port error".into(),
+            (_, None) => return "Detached".into(),
+            (LinkState::Detached | LinkState::Attached, _) => return "Waiting for rear host".into(),
+            (LinkState::Suspended, _) => return "Host asleep".into(),
+            (LinkState::Default | LinkState::Addressed, _) => "Enumerating",
+            (LinkState::Configured, _) => "Configured",
+        };
+        format!("{state} · {speed}")
+    }
     /// Why the badge says what it says, for the debugger drawer.
     fn message(&self) -> &'static str {
+        if self.deck.mode == Mode::Passthrough && !self.forwards() {
+            return "This system image is too old to forward a front device. The other USB modes work as before; update MakepadOS for Passthrough.";
+        }
         match self.status.error {
             Some(_) => "The controller stopped. Connect to start it again.",
             None if self.simulated() && cfg!(makepad_os) => "This system image has no USB device port. A simulated host answers.",
@@ -362,9 +425,13 @@ impl Panel {
     }
     fn connect(&mut self) {
         self.console.pending.clear();
-        let (wanted, profile) = (self.wanted, self.deck.mode.profile());
+        let profile = self.deck.mode.profile().filter(|_| self.wanted);
         if let Some(link) = &mut self.link {
-            if wanted { link.port().connect(profile) } else { link.port().disconnect() };
+            match profile {
+                Some(profile) => link.port().connect(profile),
+                // Nothing goes to the host before the user picks a front device.
+                None => link.port().disconnect(),
+            };
         }
     }
     fn select(&mut self, mode: Mode) {
@@ -373,24 +440,43 @@ impl Panel {
             return;
         }
         self.release_inputs();
+        self.stop_passthrough();
         self.deck.set_mode(mode);
         self.connect();
+        self.start_passthrough();
+    }
+    fn start_passthrough(&mut self) {
+        if self.open && self.deck.mode == Mode::Passthrough {
+            self.passthrough.enter(self.forwards(), self.simulated(), self.status.sequence);
+        }
+    }
+    fn stop_passthrough(&mut self) {
+        if let Some(link) = &mut self.link {
+            self.passthrough.leave(link.port());
+        }
+    }
+    /// Work on the passthrough and the port together.
+    pub(super) fn with_passthrough<R>(&mut self, f: impl FnOnce(&mut Passthrough, &mut dyn GadgetLink, &PortStatus) -> R) -> Option<R> {
+        let link = self.link.as_mut()?;
+        Some(f(&mut self.passthrough, link.port(), &self.status))
     }
     fn open(&mut self) {
         if !std::mem::replace(&mut self.macros_loaded, true) {
             self.deck.load_macros(&display_appearance::load_usb_macros());
         }
         self.link.get_or_insert_with(|| {
-            HardwareLink::find().map_or_else(|| Link::Simulated(Default::default()), Link::Hardware)
+            HardwareLink::find().map_or_else(Link::simulated, Link::Hardware)
         });
         self.last_service = Instant::now();
         self.console.take_focus = self.deck.mode == Mode::Serial;
         self.open = true;
         self.connect();
+        self.start_passthrough();
     }
     pub(super) fn close(&mut self) {
         if self.open {
             self.release_inputs();
+            self.stop_passthrough();
             if let Some(link) = &mut self.link {
                 link.port().disconnect();
                 if let Link::Simulated(host) = link {
@@ -460,6 +546,7 @@ impl Panel {
                     self.console.pending.clear();
                 }
             }
+            Mode::Passthrough => self.passthrough.service(port, &self.status, now),
             _ => {}
         }
         if self.debug && !self.paused && self.seen != self.status.sequence {
@@ -477,6 +564,9 @@ impl Panel {
     fn click(&mut self, id: LiveId) {
         let c = &mut self.console;
         match id {
+            id!(usb_connect) if self.deck.mode == Mode::Passthrough => {
+                self.with_passthrough(|p, port, _| p.stop(port));
+            }
             id!(usb_connect) => {
                 self.wanted = self.status.state == LinkState::Detached;
                 self.release_inputs();
@@ -498,12 +588,56 @@ impl Panel {
             id!(usb_line_end) => c.line_end = c.line_end.next(),
             id!(usb_clear) => c.clear(),
             _ => {
-                let Some(mode) = choice_of(&MODES, id) else { return };
+                let Some(mode) = choice_of(&MODES, id) else { return self.click_passthrough(id) };
                 self.select(mode);
             }
         }
         // The buttons took the keyboard from the terminal.
         self.console.take_focus = self.deck.mode == Mode::Serial;
+    }
+    fn click_passthrough(&mut self, id: LiveId) {
+        if let Some(trigger) = choice_of(&TRIGGERS, id) {
+            self.with_passthrough(|p, port, _| p.set_trigger(port, trigger));
+            return;
+        }
+        let p = &mut self.passthrough;
+        if let Some(kind) = choice_of(&FILTERS, id) {
+            p.set_filter(Filter { kind, ..p.filter });
+            return;
+        }
+        let mut custom = p.custom;
+        match id {
+            id!(usb_auto) => p.set_auto(!p.auto()),
+            id!(usb_show_ep) => p.set_filter(Filter { endpoint: p.next_endpoint(p.filter.endpoint), ..p.filter }),
+            id!(usb_sync) => {
+                p.sync = !p.sync;
+                p.revision += 1;
+            }
+            id!(usb_hold) => {
+                p.paused = !p.paused;
+                p.revision += 1;
+            }
+            id!(usb_custom_ep) => custom.endpoint = p.next_endpoint(custom.endpoint),
+            id!(usb_custom_before) => custom.offset = custom.offset.saturating_sub(1),
+            id!(usb_custom_after) => custom.offset = custom.offset.saturating_add(1),
+            id!(usb_custom_less) => custom.byte = Some(custom.byte.unwrap_or(1).wrapping_sub(1)),
+            id!(usb_custom_more) => custom.byte = Some(custom.byte.map_or(0, |b| b.wrapping_add(1))),
+            id!(usb_custom_any) => custom.byte = None,
+            id!(usb_custom_copy) => {
+                if let Some(packet) = p.selection() {
+                    custom = Custom {
+                        endpoint: Some(crate::usb_decode::endpoint(&packet.event)),
+                        offset: custom.offset,
+                        byte: packet.event.preview().get(usize::from(custom.offset)).copied(),
+                    };
+                }
+            }
+            _ => {}
+        }
+        if custom != p.custom {
+            p.custom = custom;
+            self.with_passthrough(|p, port, _| p.set_trigger(port, UsbTrigger::Custom));
+        }
     }
     fn descriptor_summary(&self) -> String {
         let s = &self.status;
@@ -517,11 +651,6 @@ impl Panel {
         }
         lines.join("\n")
     }
-}
-fn line_coding(c: CdcLineCoding) -> String {
-    let parity = ["N", "O", "E", "M", "S"][usize::from(c.parity.min(4))];
-    let stops = ["1", "1.5", "2"][usize::from(c.stop_bits.min(2))];
-    format!("{} {}{parity}{stops}", c.baud, c.data_bits)
 }
 impl Instrument {
     pub(super) fn usb_channel(&mut self, on: bool) {
@@ -543,7 +672,8 @@ impl Instrument {
     }
 }
 pub(super) fn install(vm: &mut ScriptVm, module: ScriptObject) {
-    // The second argument names a device: piano, keyboard, touchpad, gamepad, serial, media or composite.
+    // The second argument names a device: piano, keyboard, touchpad, gamepad, serial, media,
+    // composite or passthrough.
     vm.add_method(module, id_lut!(usb_device_open), script_args!(open = NIL, device = NIL), |vm, args| {
         let Some(open) = vm.value(args, id!(open)).as_bool() else {
             return script_err_invalid_args!(vm.trap(), "Expected channel visibility");
@@ -573,7 +703,7 @@ pub(super) fn install(vm: &mut ScriptVm, module: ScriptObject) {
 pub(super) fn status(vm: &mut ScriptVm) -> ScriptValue {
     let Some((open, sim, badge, profile, message, seq)) = vm.with_cx(|cx| {
         let p = &cx.get_global_ref::<Instrument>()?.usb_gadget;
-        Some((p.open, p.simulated(), p.badge(), p.deck.mode.profile().product(), p.message(), p.status.sequence))
+        Some((p.open, p.simulated(), p.badge(), p.deck.mode.profile().map_or("Passthrough", |profile| profile.product()), p.message(), p.status.sequence))
     }) else {
         return NIL;
     };
@@ -591,13 +721,17 @@ pub(super) fn status(vm: &mut ScriptVm) -> ScriptValue {
 /// What the panel last showed, so a frame touches only what changed.
 #[derive(Default, PartialEq, Clone)]
 pub(super) struct Shown {
-    fit: Option<(Panes, bool)>,
+    fit: Option<(Panes, bool, bool, bool)>,
     bars: Option<Bars>,
     deck: u64,
     console: u64,
     log: u64,
     counters: (u64, u64),
+    passthrough: u64,
 }
+/// What the strips on the scope show: the first and last packet, the selected one, whether a
+/// trigger is armed and whether the capture has no time.
+pub(super) type StripStamp = (Option<(u32, u32)>, Option<u32>, bool, bool);
 #[derive(PartialEq, Clone)]
 struct Bars {
     mode: Mode,
@@ -635,6 +769,10 @@ impl App {
     pub(super) fn on_usb_control(&self, cx: &mut Cx, at: Vec2d) -> bool {
         if !inst(cx).usb_gadget.open { return false; }
         let mode = inst(cx).usb_gadget.deck.mode;
+        if mode == Mode::Passthrough {
+            let body = self.panel.view(cx, ids!(usb_forward));
+            return body.area().rect(cx).contains(at);
+        }
         let deck = self.panel.widget(cx, if mode == Mode::Serial { ids!(usb_soft_keys) } else { ids!(usb_deck) });
         let r = deck.area().rect(cx);
         deck.visible() && r.contains(at) && inst(cx).usb_gadget.deck.cell_at(at - r.pos).is_some()
@@ -647,11 +785,14 @@ impl App {
         /// Below this the keys are too flat to hit; the terminal keeps its last few lines.
         const LOW_KEYS: f64 = 176.;
         const LAST_LINES: f64 = 64.;
+        /// The front devices beside the log.
+        const FRONT: f64 = 330.;
         /// The controls' part of a pane that has the drawer below them.
         const CONTROLS: f64 = 0.6;
         let size = panes.usb_size;
         let (left, right) = panes.usb_inset;
-        let debug = inst(cx).usb_gadget.debug;
+        let p = &inst(cx).usb_gadget;
+        let (debug, forwarding, picked) = (p.drawer(), p.passthrough.forwarding().is_some(), p.passthrough.selected.is_some());
         let one_bar = size.x - left - right >= 900.;
         let stacked = size.x < 800.;
         let flow = |stack| if stack { Flow::Down } else { Flow::right() };
@@ -667,12 +808,29 @@ impl App {
         arrange(id!(usb_body), &|l| l.flow = flow(stacked));
         arrange(id!(usb_drawer_body), &|l| l.flow = flow(!stacked));
         arrange(id!(usb_console_bar), &|l| l.flow = flow(stacked || debug));
+        arrange(id!(usb_forward), &|l| l.flow = flow(stacked));
         let mut room = size.y - if one_bar { BAR } else { 2. * BAR };
         if stacked && debug {
             room *= CONTROLS;
         }
         room -= if stacked || debug { 80. } else { 40. };
         let fill = Walk::fill();
+        // Above the log the list is one row while a device goes or a packet is read, and otherwise
+        // ends in a part of a row that says it scrolls.
+        let rows = if forwarding || picked { 1. } else if size.y > 700. { 2.5 } else { 1.5 };
+        let (front, list) = if stacked { (Walk { height: Size::fit(), ..fill }, Walk { height: Size::Fixed(rows * usb_passthrough_widgets::DEVICE_ROW), ..fill }) }
+            else { (Walk { width: Size::Fixed((size.x * 0.34).clamp(FRONT, 420.)), ..fill }, fill) };
+        self.panel.view(cx, ids!(usb_front)).set_walk(cx, front);
+        self.panel.view(cx, ids!(usb_front_rows)).set_walk(cx, list);
+        for name in [id!(usb_trig_name), id!(usb_show_name), id!(usb_show_gap)] {
+            self.panel.widget(cx, &[name]).set_visible(cx, !stacked);
+        }
+        self.panel.ui(cx).text(id!(usb_trig_custom), if stacked { "Custom" } else { "Custom EP / Byte" })
+            .text(id!(usb_sync), if stacked { "Sync" } else { "Sync on Scope" });
+        let detail = if size.y < 480. || stacked { 92. } else { 148. };
+        // A narrow pane has room for the bytes once there are some.
+        self.panel.view(cx, ids!(usb_packet_detail)).set_visible(cx, !stacked || picked);
+        self.panel.view(cx, ids!(usb_packet_detail)).set_walk(cx, Walk { height: Size::Fixed(detail), ..fill });
         let part = |weight: f64| {
             let mut height = Size::fill();
             if let Size::Fill { weight: w, .. } = &mut height {
@@ -696,7 +854,7 @@ impl App {
             self.shown_usb = None;
             return;
         }
-        let fit = (panes, p.debug);
+        let fit = (panes, p.drawer(), p.passthrough.forwarding().is_some(), p.passthrough.selected.is_some());
         if self.shown_usb.get_or_insert_default().fit != Some(fit) {
             self.fit_usb(cx, panes);
         }
@@ -709,10 +867,10 @@ impl App {
             badge: p.badge(),
             live: status.configured(),
             detached: status.state == LinkState::Detached,
-            debug: p.debug,
+            debug: p.drawer(),
             paused: p.paused,
             message: p.message(),
-            descriptors: if p.debug { p.descriptor_summary() } else { String::new() },
+            descriptors: if p.drawer() { p.descriptor_summary() } else { String::new() },
             toggles: [p.console.keys, p.console.hex_view, p.console.echo, p.console.loopback],
             line_end: p.console.line_end,
             coding: status.coding,
@@ -724,8 +882,10 @@ impl App {
         let console_changed = std::mem::replace(&mut shown.console, p.console.revision) != p.console.revision;
         let log_changed = std::mem::replace(&mut shown.log, p.log_revision) != p.log_revision;
         let counters_changed = std::mem::replace(&mut shown.counters, counters) != counters;
+        let passthrough_changed = std::mem::replace(&mut shown.passthrough, p.passthrough.revision) != p.passthrough.revision;
         let ui = &mut self.panel.ui(cx);
         if bars_changed {
+            let forward = mode == Mode::Passthrough;
             let serial = mode == Mode::Serial;
             let [keys, hex, echo, loopback] = bars.toggles;
             let lamp = |on| if on { "●" } else { "○" };
@@ -738,7 +898,11 @@ impl App {
                 .show(id!(usb_message), !bars.message.is_empty())
                 .text(id!(usb_message), bars.message)
                 .active(id!(usb_pause), bars.paused)
-                .show(id!(usb_deck), !serial)
+                .show(id!(usb_deck), !serial && !forward)
+                .show(id!(usb_forward), forward)
+                // Its own log takes the place of the drawer, and each device has its button.
+                .show(id!(usb_connect), !forward)
+                .show(id!(usb_debug), !forward)
                 .show(id!(usb_console), serial)
                 .show(id!(usb_soft_keys), keys)
                 // The drawer has the counters, and the bar no room for both.
@@ -771,8 +935,93 @@ impl App {
                 ui.at(id).redraw(ui.cx);
             }
         }
+        if mode == Mode::Passthrough && (bars_changed || counters_changed || passthrough_changed) {
+            self.show_passthrough(cx);
+        }
+    }
+    /// Redraw the strips on the scope when a packet comes into their window or is selected.
+    pub(super) fn show_usb_strips(&mut self, cx: &mut Cx) {
+        let s = inst(cx);
+        let usb = &s.usb_gadget.passthrough;
+        if !usb.active && usb.log.is_empty() && self.shown_strip.is_none() {
+            return;
+        }
+        let frame = s.display_frames().iter().flatten().next().cloned();
+        let window = frame.as_deref().map(|f| crate::usb_passthrough::window_of(f, s.wave_zoom));
+        let strip = window.and_then(|w| s.usb_strip(frame.as_deref(), w));
+        let stamp = strip.map(|v| (v.marks.first().zip(v.marks.last()).map(|(a, b)| (a.seq, b.seq)), v.selected.map(|m| m.seq), v.armed, v.undated));
+        // Without a frame only the logic lanes have a time axis, and each packet counts.
+        let stamp = stamp.or_else(|| (frame.is_none() && usb.sync).then_some((Some((usb.revision as u32, 0)), usb.selected, false, true)));
+        if self.shown_strip != stamp {
+            self.shown_strip = stamp;
+            for id in [ids!(plot), ids!(logic_plot)] {
+                self.panel.widget(cx, id).redraw(cx);
+            }
+        }
+    }
+    /// The trigger page says when USB packets trigger the scope too, and can end it.
+    pub(super) fn show_usb_trigger(&self, cx: &mut Cx) {
+        let s = inst(cx);
+        let trigger = s.usb_gadget.passthrough.trigger;
+        let skew = s.usb_skew().map_or_else(String::new, |t| format!("   Δt = {}", usb_sync::signed_time(t)));
+        self.panel.ui(cx).show(id!(usb_trigger_row), trigger != UsbTrigger::Off)
+            .text(id!(usb_trigger_state), format_args!("USB packets: {}{skew}", trigger.name()));
+    }
+    fn show_passthrough(&self, cx: &mut Cx) {
+        let s = inst(cx);
+        let skew = s.usb_skew();
+        let normal = s.trigger().is_some_and(|t| matches!(t.sweep, TriggerSweep::Normal | TriggerSweep::Single));
+        let p = &s.usb_gadget;
+        let (usb, c, hint) = (&p.passthrough, p.passthrough.counters(&p.status), p.message());
+        let armed = usb.trigger != UsbTrigger::Off;
+        let live = match skew {
+            _ if !armed => String::new(),
+            Some(t) => format!("USB TRIG · Δt = {}", usb_sync::signed_time(t)),
+            None if normal || p.simulated() => format!("USB TRIG · waiting for {}", usb.trigger.name()),
+            None => "USB TRIG · Normal sweep holds its captures".into(),
+        };
+        let counts = format!("IN {} B  {} pkt   OUT {} B  {} pkt\nSETUP {}   STALL {}{}", c.tx_bytes, c.tx_packets, c.rx_bytes, c.rx_packets,
+            c.setup_count, usb.stalls, if usb.lost > 0 { format!("   missed {}", usb.lost) } else { String::new() });
+        let ep = |ep: Option<u8>| ep.map_or("EP any".into(), |ep| format!("EP{ep:02X}"));
+        let note = if usb.note.is_empty() || !usb.able { hint } else { &usb.note };
+        let (able, trigger, filter, custom, sync, auto, paused, selected) =
+            (usb.able, usb.trigger, usb.filter, usb.custom, usb.sync, usb.auto(), usb.paused, usb.selection().is_some());
+        let note = note.to_owned();
+        let ui = &mut self.panel.ui(cx);
+        ui.choose(&TRIGGERS, Some(trigger))
+            .choose(&FILTERS, Some(filter.kind))
+            .active(id!(usb_auto), auto)
+            .enable(id!(usb_auto), able)
+            .text(id!(usb_auto), if auto { "Auto-forward next · On" } else { "Auto-forward next" })
+            .text(id!(usb_front_counts), counts)
+            .show(id!(usb_front_note), !note.is_empty())
+            .text(id!(usb_front_note), note)
+            .show(id!(usb_custom_row), trigger == UsbTrigger::Custom)
+            .text(id!(usb_custom_ep), ep(custom.endpoint))
+            .text(id!(usb_custom_offset), format_args!("Byte {}", custom.offset))
+            .text(id!(usb_custom_byte), custom.byte.map_or("= any".into(), |b| format!("= {b:02X}")))
+            .active(id!(usb_custom_any), custom.byte.is_none())
+            .enable(id!(usb_custom_copy), selected)
+            .show(id!(usb_trig_live), armed)
+            .text(id!(usb_trig_live), live)
+            .text(id!(usb_show_ep), ep(filter.endpoint))
+            .active(id!(usb_show_ep), filter.endpoint.is_some())
+            .active(id!(usb_sync), sync)
+            .active(id!(usb_hold), paused);
+        for (id, _) in TRIGGERS {
+            ui.enable(id, able);
+        }
+        for id in [id!(usb_front_list), id!(usb_packet_log), id!(usb_packet_detail)] {
+            ui.at(id).redraw(ui.cx);
+        }
     }
     pub(crate) fn handle_usb_gadget(&mut self, cx: &mut Cx, actions: &Actions) {
+        if let Some(up) = self.panel.view(cx, ids!(logic_pane)).finger_up(actions).filter(app_actions::is_tap) {
+            let packet = self.panel.widget(cx, ids!(logic_plot)).borrow::<logic_plot::LogicPlot>().and_then(|plot| plot.usb_packet_at(up.abs));
+            if let Some(seq) = packet {
+                inst(cx).select_usb_packet(seq, true);
+            }
+        }
         for id in self.panel.clicks(cx, actions) {
             if matches!(id, id!(usb_link_show) | id!(usb_device_open)) {
                 inst(cx).show_usb_channel();
@@ -780,6 +1029,9 @@ impl App {
                 edit(cx).usb_gadget.select(mode);
             } else if inst(cx).usb_gadget.open {
                 match id {
+                    // These work on the scope's records too.
+                    id!(usb_packets_clear) => inst(cx).clear_usb_packets(),
+                    id!(usb_trigger_off) => edit(cx).usb_gadget.click_passthrough(id!(usb_trig_off)),
                     id!(usb_link_toggle) => edit(cx).usb_gadget.click(id!(usb_connect)),
                     id!(usb_link_debug) => edit(cx).usb_gadget.click(id!(usb_debug)),
                     _ => inst(cx).usb_gadget.click(id),
@@ -791,16 +1043,18 @@ impl App {
     pub(super) fn show_usb_settings(&self, cx: &mut Cx) {
         let p = &inst(cx).usb_gadget;
         let (open, mode, debug, note) = (p.open, p.deck.mode, p.debug, p.message());
+        let forward = mode == Mode::Passthrough;
         let detached = p.status.state == LinkState::Detached;
+        let forwarding = p.passthrough.forwarding().is_some();
         let badge = if open { p.badge() } else { "Off".into() };
         let ui = &mut self.panel.ui(cx);
         ui.choose(&SETTINGS_MODES, Some(mode))
             .text(id!(usb_link), badge)
             .text(id!(usb_link_note), if open { note } else { "Tap the USB tab again to switch the device on." })
-            .text(id!(usb_link_toggle), if detached { "Connect" } else { "Disconnect" })
-            .enable(id!(usb_link_toggle), open)
+            .text(id!(usb_link_toggle), if forward { "Stop forwarding" } else if detached { "Connect" } else { "Disconnect" })
+            .enable(id!(usb_link_toggle), open && (!forward || forwarding))
             .active(id!(usb_link_debug), debug)
-            .enable(id!(usb_link_debug), open);
+            .enable(id!(usb_link_debug), open && !forward);
     }
 }
 #[cfg(test)]
@@ -810,7 +1064,7 @@ mod tests {
     use makepad_os_dwc3_gadget::{telemetry::{Direction, Note}, usb2::MidiEventPacket};
 
     fn open(mode: Mode) -> Panel {
-        let mut p = Panel { link: Some(Link::Simulated(Default::default())), macros_loaded: true, reachable: true, debug: true, ..Default::default() };
+        let mut p = Panel { link: Some(Link::simulated()), macros_loaded: true, reachable: true, debug: true, ..Default::default() };
         p.open();
         p.select(mode);
         p.deck.resize(dvec2(1024., 556.));
@@ -833,10 +1087,10 @@ mod tests {
 
     #[test]
     fn every_mode_reaches_its_host_and_leaving_detaches() {
-        for (mode, name) in Mode::ALL {
+        for (mode, name) in Mode::ALL.into_iter().filter(|m| m.0 != Mode::Passthrough) {
             let mut p = open(mode);
             assert_eq!(p.badge(), "Simulated · HS", "{name}");
-            assert_eq!(p.status.profile, mode.profile());
+            assert_eq!(Some(p.status.profile), mode.profile());
             let before = p.status.counters.tx_packets;
             let role = match mode {
                 Mode::Piano | Mode::Composite => Role::Note(48),
@@ -845,6 +1099,7 @@ mod tests {
                 Mode::Gamepad => Role::Cross,
                 Mode::Serial => Role::Key(4),
                 Mode::Media => Role::Consumer(0xcd, "Play / Pause"),
+                Mode::Passthrough => unreachable!(),
             };
             tap(&mut p, role);
             assert!(p.status.counters.tx_packets > before, "{name}");
@@ -935,5 +1190,55 @@ mod tests {
         assert!(p.log.len() > lines);
         assert!(p.log.iter().all(|l| l.event.note != Note::Overflow && !l.event.note.error()));
         assert!(p.log.iter().any(|l| l.event.dir == Direction::Setup));
+    }
+    #[test]
+    fn a_port_from_before_the_front_one_keeps_its_devices() {
+        use crate::usb_gadget_link::old_port;
+        let mut p = Panel { link: Some(Link::Hardware(old_port::link())), macros_loaded: true, reachable: true, ..Default::default() };
+        let run = |p: &mut Panel| for _ in 0..3 {
+            old_port::tick();
+            p.service();
+        };
+        p.open();
+        run(&mut p);
+        assert_eq!(p.badge(), "Configured · HS");
+        p.select(Mode::Passthrough);
+        run(&mut p);
+        assert!(!p.passthrough.able && p.passthrough.devices.is_empty() && p.message().contains("too old"));
+        assert_eq!(p.badge(), "Not available");
+        for id in [id!(usb_trig_setup), id!(usb_auto), id!(usb_connect)] {
+            p.click(id);
+        }
+        p.select(Mode::Keyboard);
+        run(&mut p);
+        assert_eq!((p.badge().as_str(), p.message()), ("Configured · HS", ""));
+    }
+    #[test]
+    fn passthrough_follows_the_rear_host_and_ends_with_its_mode() {
+        use makepad_os_dwc3_gadget::front_sim::SIM_DUT;
+        let mut p = open(Mode::Passthrough);
+        assert_eq!((p.badge().as_str(), p.passthrough.devices.len()), ("Detached", 3));
+        p.with_passthrough(|usb, port, status| usb.toggle(port, status, SIM_DUT));
+        assert_eq!(p.badge(), "Waiting for rear host");
+        p.service();
+        p.service();
+        assert_eq!((p.badge().as_str(), p.status.passthrough), ("Configured · HS", SIM_DUT));
+        p.click(id!(usb_trig_setup));
+        p.click(id!(usb_custom_ep));
+        assert_eq!((p.passthrough.trigger, p.passthrough.custom.endpoint), (UsbTrigger::Custom, Some(0)));
+        p.click(id!(usb_custom_more));
+        p.click(id!(usb_custom_less));
+        p.click(id!(usb_custom_after));
+        assert_eq!((p.passthrough.custom.offset, p.passthrough.custom.byte), (1, Some(0xff)));
+        p.click(id!(usb_piano));
+        p.service();
+        assert_eq!((p.badge().as_str(), p.status.passthrough), ("Simulated · HS", 0));
+        assert_eq!(p.passthrough.trigger, UsbTrigger::Off);
+        // Its log stays to read, also through a visit to another mode.
+        assert!(!p.passthrough.log.is_empty());
+        p.click(id!(usb_passthrough));
+        assert_eq!(p.passthrough.lost, 0);
+        p.close();
+        assert!(!p.passthrough.active);
     }
 }

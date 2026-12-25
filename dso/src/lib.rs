@@ -55,6 +55,11 @@ mod usb_gadget_deck;
 mod usb_gadget_link;
 pub mod usb_gadget_panel;
 mod usb_gadget_widgets;
+mod usb_decode;
+mod usb_passthrough;
+mod usb_passthrough_widgets;
+mod usb_strip;
+mod usb_sync;
 mod audio_plot;
 mod fixture_drive;
 mod input_options;
@@ -473,6 +478,7 @@ pub struct App {
     #[rust] shown_theme: Option<display_appearance::Theme>,
     #[rust] appearance_page: display_appearance::Page,
     #[rust] shown_usb: Option<usb_gadget_panel::Shown>,
+    #[rust] shown_strip: Option<usb_gadget_panel::StripStamp>,
     #[rust] shown_panes: Option<panes::Panes>,
     #[rust] shown_audio: Option<audio_panel::Shown>,
     #[rust] settings_swipe: Option<settings_swipe::PageSwipe>,

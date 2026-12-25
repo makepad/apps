@@ -20,9 +20,10 @@ impl DsoPlot {
         (Vec4f::from_u32(math), Vec4f::from_u32(logic))
     }
 
-    /// Draws the overlays of a pane on its time axis. Returns their names, and the bottom of the
+    /// Draws the overlays of a pane on its time axis, which is `plot`'s: the front of a history in
+    /// perspective leaves a part of the pane free. Returns their names, and the bottom of the
     /// room that they leave for these.
-    pub(super) fn pane_overlays(&mut self, cx: &mut Cx2d, plot: Rect, pixel: f64, primary: usize, data: &PlotReadings) -> (Vec<Entry>, f64) {
+    pub(super) fn pane_overlays(&mut self, cx: &mut Cx2d, pane: Rect, plot: Rect, pixel: f64, primary: usize, data: &PlotReadings) -> (Vec<Entry>, f64) {
         let carrier = |kind: PaneOverlay| data.overlays[primary][kind as usize];
         let mut entries = Vec::new();
         let mut bottom = plot.pos.y + plot.size.y - if data.overlays_visible && self.appearance.show_scale { 20. } else { 3. };
@@ -42,9 +43,11 @@ impl DsoPlot {
         let strip = frame.and_then(|f| cx.get_global_ref::<crate::Instrument>()?.usb_strip(Some(f), crate::usb_passthrough::window_of(f, self.wave_zoom)));
         if let Some(strip) = strip {
             let skin = crate::usb_strip::Skin::new(self.applied_theme.unwrap_or_default());
-            let track = rectangle(plot.pos.x, bottom - crate::usb_strip::HEIGHT, plot.size.x, crate::usb_strip::HEIGHT);
-            crate::usb_strip::draw(cx, (&mut self.draw_rect, &mut self.draw_text), &skin, &strip, plot, track, pixel, &mut self.usb_targets);
-            bottom = track.pos.y;
+            // Over the time scale, which stands at the end of the pane, or over the digital lanes.
+            let below = if carrier(PaneOverlay::Logic).is_some() { 0. } else { pane.pos.y + pane.size.y - plot.pos.y - plot.size.y };
+            let track = rectangle(plot.pos.x, bottom + below - crate::usb_strip::HEIGHT, plot.size.x, crate::usb_strip::HEIGHT);
+            crate::usb_strip::draw(cx, (&mut self.draw_rect, &mut self.draw_text), &skin, &strip, [pane, plot, track], pixel, &mut self.usb_targets);
+            bottom = bottom.min(track.pos.y);
         }
         (entries, bottom)
     }

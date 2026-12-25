@@ -153,7 +153,7 @@ impl Widget for LogicPlot {
             let plot = Rect { pos: dvec2(x, top + 23.), size: dvec2(w, rect.size.y - 23.) };
             let track = Rect { pos: plot.pos, size: dvec2(w, usb_strip::HEIGHT) };
             let skin = usb_strip::Skin::new(theme);
-            usb_strip::draw(cx, (&mut self.draw_rect, &mut self.draw_text), &skin, &strip, plot, track, pixel, &mut self.usb_targets);
+            usb_strip::draw(cx, (&mut self.draw_rect, &mut self.draw_text), &skin, &strip, [plot, plot, track], pixel, &mut self.usb_targets);
         }
         DrawStep::done()
     }

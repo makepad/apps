@@ -11,6 +11,8 @@ use crate::{
 use makepad_widgets::*;
 
 pub const HEIGHT: f64 = 24.;
+/// The room of the voltage labels at the left of a pane.
+const SCALE: f64 = 68.;
 /// A finger is wider than a capsule.
 const REACH: f64 = 14.;
 
@@ -97,7 +99,8 @@ fn capsules(strip: &Strip, width: f64) -> Vec<Capsule> {
 }
 
 /// Draw the strip in `track`, and the cursor through `plot`, whose width is the strip's window.
-pub fn draw(cx: &mut Cx2d, (rect, text): (&mut DrawColor, &mut DrawText), skin: &Skin, strip: &Strip, plot: Rect, track: Rect, pixel: f64, targets: &mut Vec<(Rect, u32)>) {
+/// The readout beside the cursor stays in `pane`.
+pub fn draw(cx: &mut Cx2d, (rect, text): (&mut DrawColor, &mut DrawText), skin: &Skin, strip: &Strip, [pane, plot, track]: [Rect; 3], pixel: f64, targets: &mut Vec<(Rect, u32)>) {
     let old = (text.color, text.font_scale);
     text.font_scale = 1.;
     let width = |text: &DrawText, cx: &mut Cx2d, s: &str| crate::plot::DsoPlot::text_width(text, cx, s);
@@ -159,7 +162,7 @@ pub fn draw(cx: &mut Cx2d, (rect, text): (&mut DrawColor, &mut DrawText), skin: 
         let w = width(text, cx, &label) + 12.;
         let x = plot.pos.x + place.clamp(0., 1.) * plot.size.x;
         // The readout stands beside the cursor, on the side with room for it, clear of the strip.
-        let left = if x + w + 6. > plot.pos.x + plot.size.x { x - w - 4. } else { x + 4. }.max(plot.pos.x);
+        let left = if x + w + 6. > pane.pos.x + pane.size.x { x - w - 4. } else { x + 4. }.max(pane.pos.x + if inside { 0. } else { SCALE });
         let above = track.pos.y > plot.pos.y + plot.size.y * 0.5;
         let step = line + 6.;
         let rows = 1. + f64::from(u8::from(skew.is_some()));
@@ -169,7 +172,7 @@ pub fn draw(cx: &mut Cx2d, (rect, text): (&mut DrawColor, &mut DrawText), skin: 
         words.push((dvec2(left + 6., y + 2.), skin.on_ink(), label));
         if let Some(skew) = skew {
             let w = width(text, cx, &skew) + 12.;
-            let left = left.min(plot.pos.x + plot.size.x - w);
+            let left = left.min(pane.pos.x + pane.size.x - w);
             fill(cx, at(left, y + step, w, line + 4.), skin.card);
             words.push((dvec2(left + 6., y + step + 2.), skin.text, skew));
         }

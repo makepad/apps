@@ -1778,7 +1778,7 @@ impl DsoPlot {
             }).max().unwrap_or(0);
             self.history_scale(cx, plot, p, count, pixel);
         }
-        let (named, bottom) = self.pane_overlays(cx, plane, pixel, primary, data);
+        let (named, bottom) = self.pane_overlays(cx, plot, plane, pixel, primary, data);
         if let Some(cursor) = data.cursor.filter(|o| o.channel.index() == primary) {
             self.draw_cursors(cx, plane, pixel, cursor, at_origin);
         }

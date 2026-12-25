@@ -26,7 +26,7 @@ python3 apps/apps/dso/tools/dso-ai.py pair
 
 This finds the scope, then prints a 6-digit verification code. Ask the user to compare it with the code on the scope's screen and tap **Allow** there. Only they can do that: it takes a touch on the instrument. If the codes differ, they must tap **Deny**. Run `pair` in a way that lets the user see the code while the command waits.
 
-If discovery finds nothing, pass the address shown on the scope under **System → Network & SSH**: `dso-ai.py pair SCOPE_IP`. A user who prefers QR taps **Show QR Code** there and gives you the scanned link: `dso-ai.py pair --qr "makepad-scope://pair?..."`.
+If discovery finds nothing, pass the address shown on the scope under **System → Remote**: `dso-ai.py pair SCOPE_IP`. A user who prefers QR taps **Show QR Code** there and gives you the scanned link: `dso-ai.py pair --qr "makepad-scope://pair?..."`.
 
 The token is saved in `~/.config/makepad-dso/ai.json`, readable only by its owner. Never print it, copy it elsewhere or commit it. The user can revoke it on the scope at any time.
 

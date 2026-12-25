@@ -144,7 +144,7 @@ impl App {
             },
             Page::Logic if self.settings_bus => "Bus decode",
             Page::Trigger if self.trigger_page == TriggerPage::Conditions => "Trigger conditions",
-            Page::System if s.network.open => "Network & SSH",
+            Page::System if s.network.open => "Remote",
             Page::System if s.replay.open => "Waveform replay",
             Page::System if s.fra.open => "Frequency response",
             Page::System if s.generator_open => "Generator",

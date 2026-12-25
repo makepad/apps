@@ -1,4 +1,4 @@
-//! The network page's browser section: this panel's address on the local network, and a
+//! The Remote page's browser links: this panel's address on the local network, and a
 //! single-use link for a browser anywhere else.
 use super::*;
 use crate::{lan_api, qr_widget::DsoQrView, web_remote::{self, remote}};
@@ -12,9 +12,10 @@ pub(super) struct Shown {
     /// The page's address by name, while the network is told the name.
     named: Option<String>,
     link: Option<String>,
+    status: String,
     state: String,
     /// A link exists, waiting or in use.
-    active: bool,
+    pub(super) active: bool,
 }
 
 /// Where to open the panel from the same network. On the instrument its network service names
@@ -33,28 +34,44 @@ fn clock(until: Instant) -> String {
     format!("{}:{:02}", left / 60, left % 60)
 }
 
-/// What to say of a link, and whether one exists.
-fn describe(phase: &LinkPhase) -> (String, bool) {
+/// A link's state in a word, what to say of it, and whether one exists.
+fn describe(phase: &LinkPhase) -> (String, String, bool) {
     match phase {
-        LinkPhase::Off => ("A scanned link connects one browser directly to this instrument, encrypted end to end.".into(), false),
-        LinkPhase::Finding => ("Making a link…".into(), true),
-        LinkPhase::Waiting { until } => (format!("Opens in the first browser that connects. Valid for {}.", clock(*until)), true),
-        LinkPhase::Connected { browser } => (format!("Connected: {browser}"), true),
-        LinkPhase::Away { browser, until } => (format!("{browser} left. It can come back for {}.", clock(*until)), true),
-        LinkPhase::Expired => ("The link ran out. Make a new one to connect.".into(), false),
-        LinkPhase::Failed(why) => ((*why).into(), false),
+        LinkPhase::Off => ("OFF".into(), "Share live view and control from outside this network, encrypted end to end.".into(), false),
+        LinkPhase::Finding => ("● MAKING".into(), "Making a link…".into(), true),
+        LinkPhase::Waiting { until } => (format!("● WAITING · {}", clock(*until)),
+            "Opens in the first browser that connects, encrypted end to end.".into(), true),
+        LinkPhase::Connected { browser } => ("● CONNECTED".into(), format!("Connected: {browser}"), true),
+        LinkPhase::Away { browser, until } => (format!("● AWAY · {}", clock(*until)), format!("{browser} left and can come back until then."), true),
+        LinkPhase::Expired => ("EXPIRED".into(), "The link ran out. Make a new one to connect.".into(), false),
+        LinkPhase::Failed(why) => ("FAILED".into(), (*why).into(), false),
     }
 }
+
+/// The link as far as it may be read aloud: its secret follows the `#`.
+fn public_part(link: &str) -> String {
+    let link = link.trim_start_matches("https://");
+    link.split_once('#').map_or_else(|| link.into(), |(page, _)| format!("{page}#…"))
+}
+
+const NEEDS_TAP: &str = "Tap Show Link on the scope touchscreen to create a remote link";
 
 impl App {
     /// Marks the page for an update when the section would read differently.
     pub(super) fn tick_browser(&self, cx: &mut Cx) {
         let s = inst(cx);
-        if !s.network.open { return; }
+        if s.focus && !s.network.open { return; }
+        if !s.network.open {
+            // The System page names an active link.
+            let active = remote().link().is_some_and(|l| !matches!(l.phase, LinkPhase::Off | LinkPhase::Expired | LinkPhase::Failed(_)));
+            s.dirty |= s.network.browser.active != active;
+            s.network.browser.active = active;
+            return;
+        }
         let LinkState { phase, url } = remote().link().unwrap_or(LinkState { phase: LinkPhase::Off, url: None });
-        let (state, active) = describe(&phase);
+        let (status, state, active) = describe(&phase);
         let address = s.network.browser.address.clone();
-        let shown = Shown { address, named: named_address(), link: url, state, active };
+        let shown = Shown { address, named: named_address(), link: url, status, state, active };
         if s.network.browser != shown {
             s.network.browser = shown;
             s.dirty = true;
@@ -67,36 +84,54 @@ impl App {
         s.network.browser.address = address;
         // Only the DSO that reads the instrument has its stream to pass on.
         let viewer = s.viewer;
-        let Shown { address, named, link, state, active } = s.network.browser.clone();
+        let Shown { address, named, link, status, state, active } = s.network.browser.clone();
+        let foot = if !s.network.link_notice.is_empty() { s.network.link_notice.clone() }
+            else { "Valid for 10 min unused · Ends once revoked or closed".into() };
         let (main, other) = match (named, address) {
-            (Some(named), Some(address)) => (Some(named), format!("or {address}")),
-            (None, Some(address)) => (Some(address), "by this instrument's address".into()),
+            (Some(named), Some(address)) => (Some(named), address),
+            (None, address) => (address, String::new()),
             (named, None) => (named, String::new()),
         };
+        // A viewer has no stream of its own to pass on.
+        let (main, link) = if viewer { (None, None) } else { (main, link) };
         for (id, text) in [(ids!(web_url_qr), &main), (ids!(web_link_qr), &link)] {
             if let Some(mut qr) = self.panel.widget(cx, id).borrow_mut::<DsoQrView>() { qr.set_text(cx, text.as_deref()); }
         }
         self.panel.ui(cx)
-            .show(id!(web_section), !viewer)
             .show(id!(web_url_card), main.is_some())
-            .show(id!(web_url_note), main.is_some())
+            .show(id!(web_url_empty), main.is_none())
+            .show(id!(web_url_other), !viewer && !other.is_empty())
             .show(id!(web_link_card), link.is_some())
+            .show(id!(web_link_empty), link.is_none())
             .show(id!(web_link_end), active)
-            .text(id!(web_url), main.as_deref().unwrap_or("Not served on this network"))
+            .enable(id!(web_link_new), !viewer)
+            .text(id!(web_url), main.as_deref().unwrap_or(if viewer { "Viewing another scope" } else { "Not served on this network" }))
             .text(id!(web_url_other), other)
+            .text(id!(web_url_note), match (&main, viewer) {
+                (Some(_), _) => "Scan on the same network to view and control the live scope in any browser.",
+                (None, true) => "Open Remote on that scope to share it.",
+                (None, false) => "Connect the scope to a network to open it in a browser.",
+            })
+            .text(id!(web_link_status), status)
+            .text(id!(web_link_title), if active { "One browser · any network" } else { "No active link" })
             .text(id!(web_link_state), state)
-            .text(id!(web_link_new), if active { "New Link" } else { "Show Link" });
+            .text_or_hide(id!(web_link_url), link.as_deref().map(public_part))
+            .text(id!(web_link_new), if active { "New Link" } else { "Show Link" })
+            .text(id!(web_link_foot), foot);
     }
 
     /// On the instrument a link needs a tap on its own screen: it hands out control.
     pub(super) fn browser_click(&self, cx: &mut Cx, id: LiveId) -> bool {
         match id {
-            id!(web_link_end) => remote().end_link(),
+            id!(web_link_end) => {
+                inst(cx).network.link_notice.clear();
+                remote().end_link();
+            }
             id!(web_link_new) => {
-                if inst(cx).network.local && !self.accepts_network_tap(cx, id) { return true; }
-                let p = &mut inst(cx).network;
-                p.notice.clear();
-                if let Err(error) = remote().new_link(own_address(None)) { p.notice = format!("Browser link: {error}"); }
+                let allowed = !inst(cx).network.local || self.accepts_network_tap(cx, id);
+                inst(cx).network.link_notice = if !allowed { NEEDS_TAP.into() }
+                    else if let Err(error) = remote().new_link(own_address(None)) { format!("Browser link: {error}") }
+                    else { String::new() };
             }
             _ => return false,
         }

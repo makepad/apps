@@ -476,6 +476,8 @@ impl App {
         let s = inst(cx);
         let mut a = s.appearance;
         let (show_fps, display, numbers, theme, sync) = (s.show_fps, s.display_state, s.overlays_visible, s.theme, s.screen_sync_enabled);
+        let (link, running) = (s.network.link_active(), s.trigger().map(|t| t.status != TriggerStatus::Stopped));
+        let generating = s.snapshot.as_ref().and_then(|v| v.setup.generator).map(|g| g.on);
         let ui = &mut self.panel.ui(cx);
         ui.show(id!(system_setup), self.appearance_page == Page::System);
         for (page, controls, _) in PAGES { ui.show(controls, self.appearance_page == page); }
@@ -488,6 +490,26 @@ impl App {
                     .choose(&SYNC_BUTTONS, Some(sync))
                     .text(id!(screen_sync_state), sync_note(sync, screen_link::connected()));
                 for choice in Theme::ALL { ui.active(choice.entry().button, theme == choice); }
+                ui.text(id!(tool_remote), if link { "QR codes · Link active" } else { "QR codes & pairing" })
+                    .text(id!(tool_screen), match display {
+                        None => "Screen & touch",
+                        Some(DisplayState { monitor: false, .. }) => "HDMI unplugged",
+                        Some(d) => match d.output {
+                            HdmiOutputMode::Off => "HDMI · Off",
+                            HdmiOutputMode::Scope1080p => "HDMI · Scope 1080p",
+                            HdmiOutputMode::MakepadOsDesktop => "HDMI · Desktop",
+                        },
+                    })
+                    .text(id!(tool_acquisition), match running {
+                        None => "Run, autoset, record",
+                        Some(true) => "Running",
+                        Some(false) => "Stopped",
+                    })
+                    .text(id!(tool_generator), match generating {
+                        None => "Signal output",
+                        Some(true) => "Output on",
+                        Some(false) => "Output off",
+                    });
             }
             Page::Waveform => _ = ui.active(id!(style_vector), !a.sample_dots)
                 .active(id!(style_dots), a.sample_dots)
@@ -525,7 +547,6 @@ impl App {
             if let Some((page, ..)) = PAGES.into_iter().find(|(_, _, open)| *open == id) {
                 return self.open_system_page(cx, page);
             }
-            if id == id!(display_open) { return self.open_system_page(cx, Page::Screen); }
             self.appearance_click(cx, id);
         }
         for (id, v) in sliders {

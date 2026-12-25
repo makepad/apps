@@ -45,7 +45,7 @@ the vertical knobs. toggle_channel(channel) always toggles visibility.
 themes() lists available names. theme() reads the current theme.
 System → Numbers controls plot readouts. numbers_mode() returns "on" or "off".
 Use numbers_mode("off") or overlays_visible(false) to hide readouts. Single taps
-select the pane for the dials. Double-tapping the same pane opens Settings.
+select the pane for the dials. A double tap anywhere on the scope screen opens Settings.
 usb_device_open(true, "keyboard") turns the USB channel on: a pane beside the
 traces that is the device on the rear USB port. Devices are piano, keyboard,
 touchpad, gamepad, serial, media and composite. false detaches it.
@@ -298,7 +298,7 @@ Pair a computer over HTTPS
 
 Run dso-ai.py pair on the computer. It finds the scope (or takes its address),
 shows a 6-digit code and waits. Compare it with the code on the instrument and
-tap Allow there. Each computer gets its own token, which System → Network & SSH
+tap Allow there. Each computer gets its own token, which System → Remote
 can revoke. Show QR Code on that page offers a one-time link for
 dso-ai.py pair --qr LINK. Manual key shows a shared pin and access key for
 dso-ai.py pair --manual SCOPE_IP. The on-instrument admin commands dso-boot eval

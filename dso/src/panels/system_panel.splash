@@ -3,8 +3,11 @@ use mod.widgets.*
 use mod.dso.instrument_styles.*
 use mod.dso.panel_styles.*
 
-let Tool = SettingsLink{height: Fill}
-let Action = Opt{align: Align{x: 0.0 y: 0.5} padding: Inset{left: 14} draw_text.text_style: theme.font_regular{font_size: 14}}
+// A key with the tool's name over a word on its state. The labels take no input.
+let Tool = View{width: Fill height: Fill flow: Overlay}
+let ToolKey = SettingsLink{height: Fill text: ""}
+let ToolText = View{width: Fill height: Fill flow: Down spacing: 4 align: Align{y: 0.5} padding: Inset{left: 14 right: 28}}
+let ToolName = Ink{padding: 0 draw_text.text_style: theme.font_bold{font_size: 12}}
 let Name = LineName{width: 112}
 let SliderLine = PlotPercent{height: Fill{min: 50 max: 120}}
 
@@ -20,19 +23,29 @@ mod.dso.panels.system_panel = ScrollYView{visible: false width: Fill height: Fil
             }
             Line{LineName{width: 100 text: "Screen sync"} screen_sync_on := Opt{text: "On" a11y_name: "Screen sync on"} screen_sync_off := Opt{text: "Off" a11y_name: "Screen sync off"}
                 screen_sync_state := Note{width: Fill{weight: 150} padding: Inset{left: 8} text: ""}}
-            Line{
-                wave_open := SettingsLink{height: Fill width: Fill{weight: 118} text: "Waveform & phosphor"}
-                screen_open := SettingsLink{height: Fill text: "Displays & HDMI"}
-            }
         }
         Card{
             CardTitle{SectionTitle{width: Fill text: "Instrument & tools"}}
-            Line{acquisition_settings_open := Tool{text: "Acquisition"} history_settings_open := Tool{text: "History & cursors"}}
-            Line{auto_setup := Action{text: "Autoset"} quick_capture := Action{text: "Screenshot"}}
-            Line{generator_open := Tool{text: "Generator"} fra_open := Tool{text: "Freq. response" a11y_name: "Frequency response"}}
-            Line{replay_open := Tool{text: "Waveform replay"} audio_open := Tool{text: "Stereo audio"}}
-            Line{network_open := Tool{text: "Network & SSH"} display_open := Tool{text: "Displays & HDMI"}}
-            data_log_open := SettingsLink{visible: false height: Fill{min: 50 max: 120} text: "Data log"}
+            Line{
+                Tool{network_open := ToolKey{a11y_name: "Remote"} ToolText{ToolName{text: "Remote"} tool_remote := Note{text: "QR codes & pairing"}}}
+                Tool{screen_open := ToolKey{a11y_name: "Displays & HDMI"} ToolText{ToolName{text: "Displays & HDMI"} tool_screen := Note{text: "Screen & touch"}}}
+            }
+            Line{
+                Tool{wave_open := ToolKey{a11y_name: "Waveform & phosphor"} ToolText{ToolName{text: "Waveform & phosphor"} Note{text: "Trace, glow, grid"}}}
+                Tool{acquisition_settings_open := ToolKey{a11y_name: "Acquisition"} ToolText{ToolName{text: "Acquisition"} tool_acquisition := Note{text: "Run, autoset, record"}}}
+            }
+            Line{
+                Tool{history_settings_open := ToolKey{a11y_name: "History & cursors"} ToolText{ToolName{text: "History & cursors"} Note{text: "Time and voltage"}}}
+                Tool{generator_open := ToolKey{a11y_name: "Generator"} ToolText{ToolName{text: "Generator"} tool_generator := Note{text: "Signal output"}}}
+            }
+            Line{
+                Tool{fra_open := ToolKey{a11y_name: "Frequency response"} ToolText{ToolName{text: "Frequency response"} Note{text: "Gain and phase"}}}
+                Tool{replay_open := ToolKey{a11y_name: "Waveform replay"} ToolText{ToolName{text: "Waveform replay"} Note{text: "Capture to generator"}}}
+            }
+            Line{
+                Tool{audio_open := ToolKey{a11y_name: "Stereo audio"} ToolText{ToolName{text: "Stereo audio"} Note{text: "Loudness and RTA"}}}
+                data_log_tile := Tool{visible: false data_log_open := ToolKey{a11y_name: "Data log"} ToolText{ToolName{text: "Data log"} Note{text: "Readings to a file"}}}
+            }
         }
     }
     acquisition_settings := Cards{visible: false

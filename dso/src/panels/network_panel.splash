@@ -3,60 +3,88 @@ use mod.widgets.*
 use mod.dso.instrument_styles.*
 use mod.dso.panel_styles.*
 
-let PairRow = Row{visible: false height: 50 spacing: 8}
-let PairName = Ink{width: Fill padding: 0}
-let QrCard = RoundedView{visible: false width: Fit height: Fit padding: 6 draw_bg.color: #xffffff draw_bg.border_radius: 10.0}
-// Both codes are this size, whatever their text: a whole number of points for each module of the longest.
+let RemoteUrl = Value{width: Fill padding: 0 draw_text +: {color: #x86e6d2 wrap: Words}}
+let RemoteNote = Note{width: Fill draw_text.wrap: Words}
+let Heading = Ink{width: Fill padding: 0 draw_text.wrap: Words draw_text.text_style: theme.font_bold{font_size: 14}}
+let QrCard = RoundedView{width: Fit height: Fit padding: 6 draw_bg.color: #xffffff draw_bg.border_radius: 10.0}
+// Every code is this size, whatever its text: a whole number of points for each module of the longest.
 let Code = DsoQrView{width: 212 height: 212}
+// Stands where a code will be, so that nothing moves when it comes.
+let NoCode = RoundedView{width: 224 height: 224 padding: 18 align: Center draw_bg.color: #x00000038 draw_bg.border_radius: 10.0}
+let CodeRow = View{width: Fill height: Fit flow: Right spacing: 14 align: Align{y: 0.5}}
+let CodeText = View{width: Fill height: Fit flow: Down spacing: 8}
+let Strip = RoundedView{width: Fill height: 48 flow: Right align: Align{y: 0.5} padding: Inset{left: 12 right: 12}
+    draw_bg.color: #x00000038 draw_bg.border_radius: 8.0}
+let PairRow = Row{height: 50 spacing: 6}
+let PairName = Note{width: Fill draw_text.wrap: Words}
+let Revoke = Key{width: 78 height: 46 padding: 0 text: "Revoke"}
 
-mod.dso.panels.network_panel = ScrollYView{visible: false width: Fill height: Fill flow: Down spacing: 6
-    ControlGroup{network_title := SectionTitle{width: Fill text: "Connection"} network_refresh := Key{text: "Refresh"}}
-    // The space below keeps the next section's first line whole: on the next page of the 600 px panel.
-    web_section := View{visible: false width: Fill height: Fit flow: Down spacing: 6 padding: Inset{bottom: 14}
-        SectionTitle{text: "Open in a Browser"}
-        View{width: Fill height: Fit flow: Right spacing: 14
-            Section{spacing: 6
-                Caption{padding: 0 text: "On this network"}
-                web_url := Value{width: Fill padding: 0 text: ""}
-                web_url_other := Caption{width: Fill padding: 0 text: ""}
-                View{width: Fill height: Fit flow: Right spacing: 10 align: Align{y: 0.5}
-                    web_url_card := QrCard{web_url_qr := Code{}}
-                    web_url_note := Caption{visible: false width: Fill padding: 0 draw_text.wrap: Words text: "Anyone on this network can see and control the instrument there."}
-                }
-            }
-            Section{spacing: 6
-                Caption{padding: 0 text: "From anywhere"}
-                Value{width: Fill padding: 0 text: "Single-use link"}
-                Caption{width: Fill padding: 0 text: "for one browser on any network"}
-                View{width: Fill height: Fit flow: Right spacing: 10 align: Align{y: 0.5}
-                    web_link_card := QrCard{web_link_qr := Code{}}
-                    View{width: Fill height: Fit flow: Down spacing: 6
-                        web_link_state := Caption{width: Fill padding: 0 draw_text.wrap: Words text: ""}
-                        web_link_new := Choice{text: "Show Link"}
-                        web_link_end := Choice{visible: false text: "End Link"}
+mod.dso.panels.network_panel = ScrollYView{visible: false width: Fill height: Fill flow: Down spacing: 8
+    remote_cards := Cards{
+        Card{
+            CardTitle{SectionTitle{width: Fill text: "On this network"} Note{text: "LAN + PAIRING"}}
+            Choices{remote_lan := Choice{text: "LAN Browser"} remote_pair := Choice{text: "AI & Laptop Pairing"}}
+            web_section := View{width: Fill height: Fit flow: Down
+                web_lan_row := CodeRow{
+                    web_url_card := QrCard{visible: false web_url_qr := Code{}}
+                    web_url_empty := NoCode{RemoteNote{text: "The QR code comes with an address."}}
+                    CodeText{
+                        web_url := RemoteUrl{text: ""}
+                        web_url_other := Caption{width: Fill padding: 0 text: ""}
+                        web_url_note := RemoteNote{text: "Scan on the same network to view and control the live scope in any browser."}
                     }
                 }
             }
+            pair_section := View{visible: false width: Fill height: Fit flow: Down spacing: 6
+                pair_qr := CodeRow{visible: false
+                    pair_qr_card := QrCard{pair_qr_view := Code{}}
+                    CodeText{
+                        pair_qr_title := Heading{text: ""}
+                        pair_qr_hint := RemoteNote{text: ""}
+                        pair_qr_expires := RemoteNote{text: ""}
+                        pair_qr_new := Choice{text: "New Code"}
+                        pair_qr_hide := Choice{text: "Hide QR"}
+                    }
+                }
+                pair_list := View{width: Fill height: Fit flow: Down spacing: 6
+                    network_api_url := RemoteUrl{text: ""}
+                    pair_identity := RemoteNote{text: ""}
+                    pair_actions := Choices{pair_qr_show := Choice{text: "Show QR Code"} network_api_pair := Choice{text: "Manual key"}}
+                    network_api_code := Caption{visible: false width: Fill padding: 0 draw_text.wrap: Words text: ""}
+                    pair_none := RemoteNote{text: "No paired devices yet. On your laptop run  dso-ai.py pair  and compare the codes."}
+                    pair_devices := View{width: Fill height: Fit flow: Down spacing: 6
+                    PairRow{
+                        pair_row_0 := PairRow{visible: false pair_name_0 := PairName{} pair_revoke_0 := Revoke{}}
+                        pair_row_1 := PairRow{visible: false pair_name_1 := PairName{} pair_revoke_1 := Revoke{}}
+                    }
+                    pair_rows_2 := PairRow{visible: false
+                        pair_row_2 := PairRow{visible: false pair_name_2 := PairName{} pair_revoke_2 := Revoke{}}
+                        pair_row_3 := PairRow{visible: false pair_name_3 := PairName{} pair_revoke_3 := Revoke{}}
+                    }
+                    Choices{pair_more := Choice{visible: false text: ""} network_api_revoke := Choice{text: "Revoke All"}}
+                    }
+                }
+            }
+            View{width: Fill height: Fill{min: 0}}
+            Strip{pair_foot := RemoteNote{text: ""}}
         }
-        Rule{}
+        Card{
+            CardTitle{SectionTitle{width: Fill text: "Single-use remote link"} web_link_status := Note{text: "OFF"}}
+            web_link_row := CodeRow{
+                web_link_card := QrCard{visible: false web_link_qr := Code{}}
+                web_link_empty := NoCode{RemoteNote{text: "Tap Show Link for a QR code that admits one browser, once."}}
+                CodeText{
+                    web_link_title := Heading{text: "No active link"}
+                    web_link_state := RemoteNote{text: ""}
+                    web_link_url := RemoteUrl{visible: false text: ""}
+                }
+            }
+            Line{web_link_new := Opt{text: "Show Link"} web_link_end := Opt{width: Fill{weight: 50} visible: false text: "End Link"}}
+            Strip{web_link_foot := RemoteNote{text: ""}}
+        }
     }
-    pair_section := View{visible: false width: Fill height: Fit flow: Down spacing: 6
-        SectionTitle{text: "AI & Laptop Pairing"}
-        network_api_url := Value{width: Fill padding: 0 text: ""}
-        pair_identity := Caption{width: Fill padding: 0 draw_text.wrap: Words text: ""}
-        pair_hint := Caption{width: Fill padding: 0 draw_text.wrap: Words text: ""}
-        pair_actions := Choices{pair_qr_show := Choice{text: "Show QR Code"} network_api_pair := Choice{text: "Manual key"}}
-        network_api_code := Caption{visible: false width: Fill padding: 0 draw_text.wrap: Words text: ""}
-        Caption{padding: 0 text: "Paired devices"}
-        pair_none := Ink{width: Fill padding: 0 text: "None yet"}
-        pair_row_0 := PairRow{pair_name_0 := PairName{} pair_revoke_0 := Key{text: "Revoke"}}
-        pair_row_1 := PairRow{pair_name_1 := PairName{} pair_revoke_1 := Key{text: "Revoke"}}
-        pair_row_2 := PairRow{pair_name_2 := PairName{} pair_revoke_2 := Key{text: "Revoke"}}
-        pair_row_3 := PairRow{pair_name_3 := PairName{} pair_revoke_3 := Key{text: "Revoke"}}
-        pair_more := Choice{visible: false text: ""}
-        network_api_revoke := Choice{visible: false text: "Revoke All"}
-        Rule{}
-    }
+    network_admin := View{visible: false width: Fill height: Fit flow: Down spacing: 6
+    ControlGroup{SectionTitle{width: Fill text: "SSH & trusted networks"} network_refresh := Key{text: "Refresh"}}
     network_main := View{width: Fill height: Fit flow: Right spacing: 12
     Card{height: Fit spacing: 5
     network_login := Value{width: Fill padding: 0 text: "Waiting for the instrument IPv4 address"}
@@ -77,6 +105,7 @@ mod.dso.panels.network_panel = ScrollYView{visible: false width: Fill height: Fi
     network_ssh_actions := Choices{visible: false network_ssh := Choice{text: "SSH"} network_password := Choice{text: "Password login"}}
     network_ssh_review := Choice{visible: false text: "Review SSH changes…"}
     network_usb := Choice{visible: false text: "Import USB public key…"}
+    }
     }
     }
     network_editor := View{visible: false width: Fill height: Fit flow: Down spacing: 4

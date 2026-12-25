@@ -3,7 +3,7 @@
 use super::*;
 
 #[derive(Clone, Copy)]
-struct Panel {
+pub(super) struct Panel {
     parent: &'static [LiveId],
     slot: Option<LiveId>,
     name: LiveId,
@@ -38,7 +38,7 @@ const SHELL: &[Panel] = &[
     panel!(gallery_meters, gallery),
 ];
 const LOGIC: Panel = panel!(logic_pane, ids!(signal_panes), Some(id!(logic_mount)), "panels/logic_pane.splash");
-const METER: Panel = panel!(meter_panel, ids!(instrument_workspace), Some(id!(meter_mount)), "panels/meter_panel.splash");
+pub(super) const METER: Panel = panel!(meter_panel, ids!(instrument_workspace), Some(id!(meter_mount)), "panels/meter_panel.splash");
 const RAW: Panel = panel!(raw_workspace, ids!(instrument_workspace), Some(id!(raw_mount)), "panels/raw_workspace.splash");
 const FIXTURE: Panel = panel!(fixture_workspace, &[], Some(id!(fixture_mount)), "panels/fixture_workspace.splash");
 const USB: Panel = panel!(usb_gadget_workspace, ids!(scope_scene), Some(id!(usb_mount)), "usb_gadget.splash",
@@ -155,7 +155,7 @@ impl App {
         Some(widget)
     }
 
-    fn mount(&mut self, cx: &mut Cx, panel: Panel) {
+    pub(super) fn mount(&mut self, cx: &mut Cx, panel: Panel) {
         // A request between the mount and theme frames takes over that page.
         let widget = match &mut self.panel_prewarm {
             PanelPrewarmStep::ThemePage(i, pending) if PAGES[*i].name == panel.name => pending.take(),
@@ -190,7 +190,7 @@ impl App {
             if let Some(mut page) = page.borrow_mut::<View>() { page.layout.spacing = 6.; }
         }
         if panel.name == SYSTEM.name {
-            widget.widget(cx, ids!(data_log_open)).set_visible(cx, cfg!(target_os = "macos"));
+            widget.widget(cx, ids!(data_log_tile)).set_visible(cx, cfg!(target_os = "macos"));
             widget.widget(cx, ids!(desktop_navigation_hint)).set_visible(cx, matches!(cx.os_type(), OsType::Macos | OsType::Windows | OsType::LinuxWindow(_) | OsType::Web(_)));
         }
         if self.has_settings_modal {
@@ -494,6 +494,11 @@ fn glyph_chunks_cover_printable_ascii_and_symbols_once() {
     let mut expected: Vec<_> = (' '..='~').chain("−↑↓←→–›‹·µΩ×—…±°σ²".chars()).collect();
     expected.sort_unstable();
     assert_eq!(chars, expected);
+}
+
+#[cfg(test)]
+pub(super) fn source(name: &str) -> &'static str {
+    PAGES.iter().find(|p| p.name == LiveId::from_str(name)).unwrap().source
 }
 
 #[cfg(test)]

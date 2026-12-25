@@ -21,7 +21,7 @@ mod pwm_dshot;
 mod qspi;
 mod quadrature;
 pub mod signal;
-mod spi;
+pub(crate) mod spi;
 mod spi_sd;
 mod swd;
 #[cfg(test)]

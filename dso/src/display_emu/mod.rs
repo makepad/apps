@@ -83,7 +83,7 @@ pub struct DisplayStateSummary {
     pub details: Vec<(&'static str, String)>,
 }
 
-pub trait DisplayEmulator: Send {
+pub trait DisplayEmulator: Send + Sync {
     fn name(&self) -> &'static str;
     /// Width and height of the rendered picture.
     fn dimensions(&self) -> (u32, u32);
@@ -157,52 +157,21 @@ enum StoredKind {
 #[derive(Clone, Copy)]
 struct StoredPacket { time_s: f64, start: usize, end: usize, kind: StoredKind }
 
-/// The packets of a capture, with the screen at any time in it.
-///
-/// Snapshots of the controller are spaced by the bytes between them, a few screens' worth, so a
-/// seek replays little and the snapshots take less memory than the packets.
-pub struct DisplayTimeline {
+/// Packets in time order, their payloads side by side.
+#[derive(Default)]
+pub struct PacketLog {
     packets: Vec<StoredPacket>,
     bytes: Vec<u8>,
     colors: Vec<(u8, u8, u8, u8)>,
-    /// The controller before packet `.0`; the first is before packet 0.
-    snapshots: Vec<(usize, Box<dyn DisplayEmulator>)>,
-    since_snapshot: usize,
-    /// The controller after every packet.
-    live: Box<dyn DisplayEmulator>,
-    /// The controller before packet `.0`, where the last seek left it.
-    view: (usize, Box<dyn DisplayEmulator>),
 }
 
-impl DisplayTimeline {
-    pub fn new(display: Box<dyn DisplayEmulator>) -> Self {
-        Self {
-            packets: Vec::new(),
-            bytes: Vec::new(),
-            colors: Vec::new(),
-            snapshots: vec![(0, display.clone())],
-            since_snapshot: 0,
-            view: (0, display.clone()),
-            live: display,
-        }
-    }
-
+impl PacketLog {
     pub fn len(&self) -> usize { self.packets.len() }
     pub fn is_empty(&self) -> bool { self.packets.is_empty() }
-    /// The times of the first and last packet.
-    pub fn time_range(&self) -> Option<(f64, f64)> { Some((self.packets.first()?.time_s, self.packets.last()?.time_s)) }
-    /// The controller after every packet.
-    pub fn live(&self) -> &dyn DisplayEmulator { self.live.as_ref() }
 
     /// Adds the next packet. Packets come in time order; an earlier time counts as the last one.
     pub fn push(&mut self, time_s: f64, packet: DisplayBusPacket) {
-        let last = self.packets.last().map_or(f64::NEG_INFINITY, |p| p.time_s);
-        let time_s = time_s.max(last);
-        let (width, height) = self.live.dimensions();
-        if self.since_snapshot > (width as usize * height as usize * 16).max(16_384) {
-            self.snapshots.push((self.packets.len(), self.live.clone()));
-            self.since_snapshot = 0;
-        }
+        let time_s = time_s.max(self.packets.last().map_or(f64::NEG_INFINITY, |p| p.time_s));
         let mut store = |bytes: &[u8]| {
             let start = self.bytes.len();
             self.bytes.extend_from_slice(bytes);
@@ -219,8 +188,67 @@ impl DisplayTimeline {
             }
             DisplayBusPacket::ResetPulse => ((0, 0), StoredKind::Reset),
         };
-        self.since_snapshot += end - start + std::mem::size_of::<StoredPacket>();
         self.packets.push(StoredPacket { time_s, start, end, kind });
+    }
+
+    pub fn packets(&self) -> impl Iterator<Item = DisplayBusPacket<'_>> { self.range(0..self.len()) }
+
+    fn range(&self, range: std::ops::Range<usize>) -> impl Iterator<Item = DisplayBusPacket<'_>> {
+        self.packets[range].iter().map(|stored| {
+            let bytes = || &self.bytes[stored.start..stored.end];
+            match stored.kind {
+                StoredKind::I2c { addr } => DisplayBusPacket::I2cWrite { addr, bytes: bytes() },
+                StoredKind::Spi { dc, cs_deasserted } => DisplayBusPacket::SpiTransfer { dc, bytes: bytes(), cs_deasserted },
+                StoredKind::Parallel { rs, data, four_bit } => DisplayBusPacket::ParallelWrite { rs, data, four_bit },
+                StoredKind::Led => DisplayBusPacket::LedPixels { colors_rgbw: &self.colors[stored.start..stored.end] },
+                StoredKind::Reset => DisplayBusPacket::ResetPulse,
+            }
+        })
+    }
+}
+
+/// The packets of a capture, with the screen at any time in it.
+///
+/// Snapshots of the controller are spaced by the bytes between them, a few screens' worth, so a
+/// seek replays little and the snapshots take less memory than the packets.
+pub struct DisplayTimeline {
+    log: PacketLog,
+    /// The controller before packet `.0`; the first is before packet 0.
+    snapshots: Vec<(usize, Box<dyn DisplayEmulator>)>,
+    since_snapshot: usize,
+    /// The controller after every packet.
+    live: Box<dyn DisplayEmulator>,
+    /// The controller before packet `.0`, where the last seek left it.
+    view: (usize, Box<dyn DisplayEmulator>),
+}
+
+impl DisplayTimeline {
+    pub fn new(display: Box<dyn DisplayEmulator>) -> Self {
+        Self {
+            log: PacketLog::default(),
+            snapshots: vec![(0, display.clone())],
+            since_snapshot: 0,
+            view: (0, display.clone()),
+            live: display,
+        }
+    }
+
+    pub fn len(&self) -> usize { self.log.len() }
+    pub fn is_empty(&self) -> bool { self.log.is_empty() }
+    /// The times of the first and last packet.
+    pub fn time_range(&self) -> Option<(f64, f64)> { Some((self.log.packets.first()?.time_s, self.log.packets.last()?.time_s)) }
+    /// The controller after every packet.
+    pub fn live(&self) -> &dyn DisplayEmulator { self.live.as_ref() }
+
+    /// Adds the next packet. Packets come in time order; an earlier time counts as the last one.
+    pub fn push(&mut self, time_s: f64, packet: DisplayBusPacket) {
+        let (width, height) = self.live.dimensions();
+        if self.since_snapshot > (width as usize * height as usize * 16).max(16_384) {
+            self.snapshots.push((self.log.len(), self.live.clone()));
+            self.since_snapshot = 0;
+        }
+        self.log.push(time_s, packet);
+        self.since_snapshot += self.log.packets.last().map_or(0, |p| p.end - p.start) + std::mem::size_of::<StoredPacket>();
         self.live.feed_packet(packet);
     }
 
@@ -228,22 +256,13 @@ impl DisplayTimeline {
     ///
     /// Its dirty part means nothing after a seek: draw all of it.
     pub fn seek(&mut self, time_s: f64) -> &dyn DisplayEmulator {
-        let target = self.packets.partition_point(|p| p.time_s <= time_s);
+        let target = self.log.packets.partition_point(|p| p.time_s <= time_s);
         let nearest = self.snapshots.partition_point(|(at, _)| *at <= target) - 1;
         let (at, snapshot) = &self.snapshots[nearest];
         // Going on from the last seek is best when it lies between the snapshot and the target.
         if self.view.0 < *at || self.view.0 > target { self.view = (*at, snapshot.clone()) }
         let (at, view) = &mut self.view;
-        for stored in &self.packets[*at..target] {
-            let bytes = || &self.bytes[stored.start..stored.end];
-            view.feed_packet(match stored.kind {
-                StoredKind::I2c { addr } => DisplayBusPacket::I2cWrite { addr, bytes: bytes() },
-                StoredKind::Spi { dc, cs_deasserted } => DisplayBusPacket::SpiTransfer { dc, bytes: bytes(), cs_deasserted },
-                StoredKind::Parallel { rs, data, four_bit } => DisplayBusPacket::ParallelWrite { rs, data, four_bit },
-                StoredKind::Led => DisplayBusPacket::LedPixels { colors_rgbw: &self.colors[stored.start..stored.end] },
-                StoredKind::Reset => DisplayBusPacket::ResetPulse,
-            });
-        }
+        for packet in self.log.range(*at..target) { view.feed_packet(packet) }
         *at = target;
         &**view
     }

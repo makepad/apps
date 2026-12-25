@@ -374,6 +374,8 @@ impl App {
                     button.draw_icon.draw_vars.ensure_compiled(cx);
                 } else if let Some(mut input) = widget.borrow_mut::<TextInput>() {
                     input.draw_bg.draw_vars.ensure_compiled(cx);
+                } else if let Some(mut image) = widget.borrow_mut::<Image>() {
+                    image.draw_bg.draw_vars.ensure_compiled(cx);
                 } else {
                     // Toggle and slider keep their draw fields private. Compile
                     // the very same shader object into the VM shader cache.
@@ -467,7 +469,7 @@ const SHADERS: &[&[LiveId]] = &[
 // and DrawText. These page controls add their own shader prototypes.
 const PAGE_SHADERS: &[&[LiveId]] = &[
     ids!(theme_graphite), ids!(plot_trace_width), ids!(gen_wave_sine), ids!(pair_request),
-    ids!(pair_countdown), ids!(pair_allow), ids!(bus_query),
+    ids!(pair_countdown), ids!(pair_allow), ids!(bus_query), ids!(bus_screen),
 ];
 const FONT_FACES: &[&[LiveId]] = &[ids!(timing_open), ids!(tab_ch1), ids!(time_div)];
 const FONT_SIZES: &[f32] = &[10., 11., 12., 13., 14., 15., 16., 18., 22.];
@@ -620,6 +622,7 @@ fn assert_page_shader(widget: WidgetRef) {
     assert!(widget.borrow::<Button>().is_some_and(|b| b.draw_bg.draw_vars.draw_shader_id.is_some())
         || widget.borrow::<View>().is_some_and(|v| v.draw_bg.draw_vars.draw_shader_id.is_some())
         || widget.borrow::<TextInput>().is_some_and(|t| t.draw_bg.draw_vars.draw_shader_id.is_some())
+        || widget.borrow::<Image>().is_some_and(|i| i.draw_bg.draw_vars.draw_shader_id.is_some())
         // A slider keeps its shader private; the first draw of its page needs no new one.
         || widget.borrow::<slider::Slider>().is_some());
 }

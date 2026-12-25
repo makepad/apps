@@ -1,7 +1,8 @@
 //! Desktop scripting uses the same pinned record, decoder and index as touch.
 use crate::{
     bus_decode::{Config, PinSource, Protocol},
-    bus_panel,
+    bus_display,
+    bus_panel::{self, View},
     protocols::signal::pair_level,
     Instrument,
 };
@@ -51,7 +52,7 @@ fn integer(v: ScriptValue, lo: u32, hi: u32) -> Option<u32> {
         .map(|v| v as u32)
 }
 pub fn status(vm: &mut ScriptVm) -> ScriptValue {
-    let Some((c, spi, uart, level, r, selected, detail, message, query, busy)) = vm.with_cx(|cx| {
+    let Some((c, spi, uart, level, r, selected, detail, message, query, busy, live, readings, displays, display)) = vm.with_cx(|cx| {
         let b = &cx.get_global_ref::<Instrument>()?.bus;
         Some((
             b.config,
@@ -64,6 +65,10 @@ pub fn status(vm: &mut ScriptVm) -> ScriptValue {
             b.message.clone(),
             b.query.clone(),
             b.busy(),
+            b.live,
+            b.readings.iter().map(|(name, value)| format!("{name}: {value}")).collect::<Vec<_>>().join("; "),
+            b.displays.iter().map(bus_display::candidate_text).collect::<Vec<_>>().join("; "),
+            b.screen.as_ref().map_or_else(String::new, |s| format!("{} · {}", bus_display::spec_text(&s.spec), s.text())),
         ))
     }) else {
         return NIL;
@@ -85,6 +90,9 @@ pub fn status(vm: &mut ScriptVm) -> ScriptValue {
         (id_lut!(pins), &c.input_label()),
         (id_lut!(settings), &c.settings_label()),
         (id_lut!(measured), r.as_ref().map_or("", |r| &r.decoded.note)),
+        (id_lut!(measurements), &readings),
+        (id_lut!(displays), &displays),
+        (id_lut!(display), &display),
     ] {
         let v = vm.new_string(txt);
         vm.set_value_def(obj, id, v);
@@ -109,6 +117,7 @@ pub fn status(vm: &mut ScriptVm) -> ScriptValue {
     }
     for (id, v) in [
         (id_lut!(busy), busy),
+        (id_lut!(live), live),
         (id_lut!(detail), detail),
         (id_lut!(cs_high), spi.param("cs_high") != 0),
         (id_lut!(idle_low), uart.param("idle_low") != 0),
@@ -311,6 +320,47 @@ pub fn install(vm: &mut ScriptVm, module: ScriptObject) {
         let r = vm.with_cx_mut(bus_panel::capture);
         result(vm, r)
     });
+    vm.add_method(
+        module,
+        id_lut!(bus_view),
+        script_args!(name = NIL, live = NIL),
+        |vm, args| {
+            let name = vm.value(args, id!(name));
+            let name = vm.cast_to_string(name);
+            let live = vm.value(args, id!(live));
+            inspect(vm, |bus| {
+                bus.view = match name.as_str() {
+                    "events" => View::Events,
+                    "measurements" => View::Measurements,
+                    "display" => View::Display,
+                    _ => return Err("Expected events, measurements or display".into()),
+                };
+                bus.live = live.as_bool().unwrap_or(bus.live);
+                Ok(())
+            })
+        },
+    );
+    vm.add_method(module, id_lut!(bus_detect_display), script_args!(), |vm, _| {
+        let r = vm.with_cx_mut(bus_panel::detect_displays);
+        result(vm, r)
+    });
+    vm.add_method(
+        module,
+        id_lut!(bus_display),
+        script_args!(index = NIL),
+        |vm, args| {
+            let index = integer(vm.value(args, id!(index)), 1, u32::MAX);
+            let r = vm.with_cx_mut(|cx| {
+                let pool = cx.task_pool();
+                let s = cx.get_global::<Instrument>();
+                let found = index.and_then(|n| s.bus.displays.get(n as usize - 1)).ok_or("Expected the number of a display in status().bus.displays")?;
+                let spec = found.spec;
+                s.dirty = true;
+                s.bus.apply_display(&pool, spec)
+            });
+            result(vm, r)
+        },
+    );
     vm.add_method(
         module,
         id_lut!(bus_select),

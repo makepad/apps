@@ -1,19 +1,21 @@
 //! SPI in modes 0 to 3, one or both data directions, with or without a select line.
 use super::*;
 
-const MOSI: usize = 0;
-const CLK: usize = 1;
-const CS: usize = 2;
+pub const MOSI: usize = 0;
+pub const CLK: usize = 1;
+pub const CS: usize = 2;
 const MISO: usize = 3;
-const MODE: usize = 0;
-const SELECT: usize = 1;
-const BITS: usize = 2;
+/// Data (high) or command (low) on a display's bus. The decoder has no use for it.
+pub const DC: usize = 4;
+pub const MODE: usize = 0;
+pub const SELECT: usize = 1;
+pub const BITS: usize = 2;
 const ORDER: usize = 3;
 pub const SPEC: Spec = Spec {
     name: "SPI",
     aliases: &[],
     category: "Embedded",
-    pins: &[pin("MOSI", 0), pin("CLK", 1), optional("CS", PinSource::Logic(2)), optional("MISO", PinSource::Unassigned)],
+    pins: &[pin("MOSI", 0), pin("CLK", 1), optional("CS", PinSource::Logic(2)), optional("MISO", PinSource::Unassigned), optional("D/C", PinSource::Unassigned)],
     params: &[
         choice("mode", 0, &[(0, "Mode 0"), (1, "Mode 1"), (2, "Mode 2"), (3, "Mode 3")]),
         choice("cs_high", 0, &[(0, "CS low"), (1, "CS high")]),

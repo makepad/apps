@@ -102,6 +102,8 @@ mod bus_log;
 mod bus_record;
 mod bus_panel;
 mod bus_timeline;
+mod bus_measure;
+mod bus_display;
 mod protocols;
 mod record_history;
 mod raw_record;

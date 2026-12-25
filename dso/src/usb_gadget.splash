@@ -9,7 +9,7 @@ let Mono = Caption{padding: 0 margin: 0 draw_text.text_style: theme.font_code{fo
 let Plain = Caption{padding: 0 margin: 0 draw_text.text_style: theme.font_regular{font_size: 11}}
 let Plate = SolidView{align: Align{x: 0.5 y: 0.5} show_bg: true
     draw_bg +: {theme_glass: instance(#x3e2d51) pixel: fn(){
-        let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+        let sdf = Sdf2d.viewport_px(self.pos * self.rect_size, self.draw_pass.dpi_factor)
         sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, self.rect_size.y * 0.5)
         sdf.fill(vec4(self.theme_glass.rgb * 0.55, 1.0))
         return sdf.result

@@ -22,7 +22,7 @@ let GeneratorWaveKey = Choice{
                 let dist = length(vec2(p.x - x, (p.y - y) / sqrt(1.0 + slope * slope)))
                 return mix(face, ink, 1.0 - smoothstep(0.70, 1.70, dist))
             }
-            let sdf = Sdf2d.viewport(p)
+            let sdf = Sdf2d.viewport_px(p, self.draw_pass.dpi_factor)
             if self.wave_kind < 1.5 {
                 sdf.move_to(0.0,16.0) sdf.line_to(5.0,16.0) sdf.line_to(5.0,2.0)
                 sdf.line_to(18.0,2.0) sdf.line_to(18.0,16.0) sdf.line_to(29.0,16.0)

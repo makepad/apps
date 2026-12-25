@@ -87,6 +87,10 @@ mod fra_panel;
 mod fra_api;
 mod trigger_qualifier;
 mod gated_measurement;
+pub mod la_measure;
+pub mod math_channel;
+pub mod prefilter;
+pub mod display_emu;
 mod measurement_panel;
 mod logic_plot;
 mod bus_api;
@@ -279,7 +283,8 @@ struct Instrument {
     focus: bool,
     overlays_visible: bool,
     show_fps: bool,
-    hdmi_mode: display_appearance::HdmiOutputMode,
+    display: Option<display_appearance::DisplayPort>,
+    display_state: Option<display_appearance::DisplayState>,
     touch_locked: bool,
     requested_channel_tab: Option<Channel>,
     pending_plot_tap: Option<(Instant, Vec2d, Channel)>,
@@ -322,7 +327,7 @@ impl Default for Instrument {
             save_picture: false, confirm_default: false, logic_tab_requested: false,
             pending_layout: None, channel_meters: [false; 4], pane_channel: None, pending_channel_mask: None, peer_channel: None, peer_raw: None, screen_sync_enabled: true, screen_page: "ch1", screen_slide: None, focus: true, channel_modes: [RenderMode::Surface; 4], phase_inputs: [[Channel::Ch1, Channel::Ch2]; 4], fft_markers: [false; 4], fft_comparison: Default::default(), mode_detents: 0,
             view_groups: [0, 1, 2, 3], focus_order: CHANNELS,
-            overlays_visible: true, show_fps: false, hdmi_mode: Default::default(), touch_locked: false, requested_channel_tab: None, pending_plot_tap: None,
+            overlays_visible: true, show_fps: false, display: None, display_state: None, touch_locked: false, requested_channel_tab: None, pending_plot_tap: None,
             meter_history: Default::default(),
             meter_functions: [Some(component_meter::Mode::Resistance); 4],
             before_multimeter: [Preset::Wave(RenderMode::Trace); 4],
@@ -345,6 +350,9 @@ pub struct App {
     #[rust] panel: WidgetRef,
     #[rust] next: NextFrame,
     #[rust] display_service_timer: Timer,
+    /// Ticks while no display asks for frames (`unseen_tick`).
+    #[rust] unseen_timer: Timer,
+    #[rust] frame_ticked: Option<Instant>,
     #[rust] panel_has_scanout: bool,
     #[rust] custom_layout: bool,
     #[rust] panel_prewarm: panels::PanelPrewarmStep,
@@ -824,9 +832,12 @@ impl AppMain for App {
             if self.display_service_timer.is_empty() {
                 if let Some(frame) = self.next.is_event(event) {
                     let tick_start = Instant::now();
+                    self.frame_ticked = Some(tick_start);
                     self.next = cx.new_next_frame_app();
                     self.tick(cx, false);
                     self.prewarm_settings(cx, frame.frame, frame.time, tick_start);
+                } else if self.unseen_timer.is_event(event).is_some() {
+                    self.unseen_tick(cx);
                 } else if inst(cx).dirty {
                     self.tick(cx, true);
                 }

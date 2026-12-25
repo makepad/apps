@@ -23,7 +23,7 @@ script_mod! {
             edge: instance(#xffbf40)
             pixel: fn(){
                 let size = self.rect_size
-                let sdf = Sdf2d.viewport(self.pos * size)
+                let sdf = Sdf2d.viewport_px(self.pos * size, self.draw_pass.dpi_factor)
                 sdf.box(1.0, 1.0, size.x - 2.0, size.y - 2.0, 12.0)
                 let face = mix(self.fill.rgb, vec3(1.0), self.hover * 0.10) * (1.0 - self.down * 0.12)
                 sdf.fill_keep(vec4(face * (1.0 - self.disabled * 0.35), 1.0))

@@ -40,7 +40,7 @@ script_mod! {
         pixel: fn(){
             let size = self.rect_size
             let p = self.pos * size
-            let sdf = Sdf2d.viewport(p)
+            let sdf = Sdf2d.viewport_px(p, self.draw_pass.dpi_factor)
             let mid = size * 0.5
             let signal = self.accent.rgb
             match self.face {

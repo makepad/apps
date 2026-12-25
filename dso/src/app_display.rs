@@ -3,6 +3,8 @@ use super::*;
 /// The plot alone still shows its Settings button: in a window or on a web page nothing else
 /// tells of the double tap that opens the controls. On the scope it hides after its hint.
 const KEEPS_SETTINGS_BUTTON: bool = cfg!(any(target_os = "macos", target_arch = "wasm32"));
+/// How soon the app ticks by itself when no frame is asked for.
+const UNSEEN_TICK: Duration = Duration::from_millis(100);
 
 impl App {
     pub(super) fn handle_logic_actions(&mut self, cx: &mut Cx, actions: &Actions) {
@@ -129,7 +131,7 @@ impl App {
         state.theme=display_appearance::Theme::load();
         state.overlays_visible = display_appearance::load_numbers();
         state.show_fps = display_appearance::load_show_fps();
-        state.hdmi_mode = display_appearance::HdmiOutputMode::load();
+        state.display = display_appearance::display_port();
         #[cfg(all(target_os = "linux", target_arch = "aarch64", not(makepad_os)))]
         if std::env::var_os("MAKEPAD_DSO_PANEL").is_some() {
             if let Err(e) = makepad_widgets::makepad_platform::makepad_hal::backend::linux::direct::offer_output_lease(
@@ -178,6 +180,13 @@ impl App {
             }
         });
         self.next = cx.new_next_frame_app();
+        if cfg!(makepad_os) { self.unseen_timer = cx.start_interval(UNSEEN_TICK.as_secs_f64()); }
+    }
+
+    /// The scope's screen can be off while its HDMI output shows the desktop: no frame is asked
+    /// for then. The front-panel keys, the viewers' controls and the screen they share go on.
+    pub(super) fn unseen_tick(&mut self, cx: &mut Cx) {
+        if self.frame_ticked.is_none_or(|at| at.elapsed() >= UNSEEN_TICK) { self.tick(cx, false); }
     }
 
     pub(super) fn bind_panels(&mut self, cx: &mut Cx) {
@@ -432,6 +441,8 @@ impl App {
 
     pub(super) fn tick(&mut self, cx: &mut Cx, force: bool) {
         if inst(cx).focus { self.theme_palette_open = false; }
+        // A display that starts to show the scope has no picture of it yet.
+        if inst(cx).follow_display() { self.ui.redraw(cx); }
         self.sync_screen(cx);
         self.tick_network(cx);
         if force || inst(cx).dirty { self.load_visible_panels(cx); }

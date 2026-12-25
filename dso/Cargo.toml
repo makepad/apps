@@ -15,6 +15,7 @@ perf-trace = []
 
 [dependencies]
 makepad-os-dwc3-gadget = { path = "../../../os/platforms/rk3399/drivers/rk3399_dwc3_gadget" }
+makepad-os-driver-rk3399-display = { path = "../../../os/platforms/rk3399/drivers/rk3399_display" }
 makepad-zune-png = { path = "../../../libs/zune/zune-png" }
 makepad-micro-serde = { path = "../../../libs/micro_serde" }
 makepad-terminal-core = { path = "../../../libs/terminal_core" }

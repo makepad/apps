@@ -68,6 +68,7 @@ touchpad, gamepad, serial, media and composite. false detaches it.
   merge_channels(a, b)
   unmerge_channel(a)
   phase_inputs(view, x, y)
+  math(view, op, delay)
   trace_color(value)
   trace_weight(width)
   trace_style(style)
@@ -85,6 +86,11 @@ touchpad, gamepad, serial, media and composite. false detaches it.
   clear_phosphor()
   waterfall(value)
   waterfall_depth(value)
+
+math shows A op B in the X–Y pane of a channel, where A and B are that pane's phase_inputs. The
+operator is sub, add, mul, div, absdiff, derivative or integral, and false goes back to X–Y.
+B is delayed by the given seconds, down to parts of a sample. Units follow the operator:
+V, V², V/s or V·s.
 
 Channel and acquisition controls
 
@@ -106,6 +112,8 @@ use dsoctl --restore-ui.
   offset(value)
   channel_offset(number, value)
   channel_probe(number, ratio)
+  probe_type(number, kind, value)
+  prefilter(number, kind, first, second)
   channel_bandwidth(number, value)
   time_div(value)
   delay(value)
@@ -114,6 +122,16 @@ use dsoctl --restore-ui.
   autoset()
   clear_display()
   reset_setup()
+
+probe_type names what is on the input: "voltage" or "differential" with its ratio, or "current"
+with its volts per ampere, such as probe_type(2, "current", 0.1). A current probe makes the
+channel read in amperes. Without a kind it returns the present probe.
+
+prefilter works on every acquired record before it is drawn or measured, and changes nothing on
+the instrument. Bus decoding, the recorder and the RAW tools keep the unfiltered samples. The
+kinds are off, notch50, notch60, lowpass, highpass, bandpass, boxcar and median. first and second
+are its corner frequencies in Hz or its length in samples, and are optional. It returns the
+filter in use. Each screen has its own filters, probe kinds and math.
 
 Trigger and digital inputs
 
@@ -198,6 +216,19 @@ recorded bus.
   bus_find(query)
   bus_export()
   bus_event(index)
+  bus_view(name, live)
+  bus_detect_display()
+  bus_display(index)
+
+bus_view shows the "events", "measurements" or "display" of the captured record. With live true
+the last two follow each new acquisition. status().bus.measurements has the clock or bit rate,
+pulse widths, load, frames, acknowledges and errors.
+
+bus_detect_display names the display controllers the traffic could be for, the likeliest first,
+in status().bus.displays. bus_display(1) applies the first: status().bus.display then has its
+state, and the panel its picture. I2C, SPI, WS2812 and Parallel can drive a display. On SPI, an
+OLED or TFT also needs the D/C pin. A character LCD on Parallel needs clock on the falling edge
+of E and 5 or 9 bits, with RS as the highest.
 
 Protocols are I2C, SPI, UART, 1-Wire, CAN, LIN, I2S, SWD, WS2812, PWM/DShot, JTAG, USB,
 CAN FD, QSPI, Parallel, Quadrature, IR remote, Manchester, MDIO, Modbus RTU, DMX512, PS/2
@@ -281,10 +312,61 @@ connections and intended output before issuing these commands.
 
   generator_menu(open)
   generator_set(key, value, expected)
+  afg_sine(hz, vpp, offset)
+  afg_square(hz, vpp, offset, duty)
+  afg_ramp(hz, vpp, offset, symmetry)
+  afg_pulse(hz, vpp, offset, duty)
+  afg_noise(vpp, offset)
+  afg_dc(volts)
+  afg_arb(wave, hz, vpp, offset)
+  afg_output(on)
+  afg_level_cal(range, amp_per_volt, offset_zero, offset_per_volt)
+  afg_status()
   fixture_menu(open)
   fixture_mode(mode)
   fixture_arm()
   fixture_stop()
+
+The afg_ calls set the waveform and leave the output as it is: only afg_output(true) switches
+AFG OUT on. When the output is already on, a new waveform reaches the circuit at once. Duty and
+symmetry are percentages. afg_arb takes a list of 2 or more points from -1 to 1. afg_arb and
+afg_level_cal work where the app runs on the instrument. afg_level_cal sets the output stage's
+calibration, so leave it to the user.
+
+Bench scripts
+
+  bench_run(script, target)
+  bench_status()
+  bench_cancel()
+
+bench_run runs a function or source text in the background, one at a time. The target is a
+simulated circuit unless it is "scope": "loopback" (the default), "rc:1000" (a low-pass with its
+cutoff in Hz), "gain:2" or "clip:0.5". "scope" drives AFG OUT of the instrument the app runs on,
+so confirm the connections with the user first. However a run ends, AFG OUT is switched off.
+
+The script calls mod.bench:
+
+  sine square ramp noise dc arb output
+  wave_sine wave_square wave_ramp wave_pulse wave_chirp wave_multitone wave_am_fm wave_prbs
+  wave_uart wave_pwm_ramp wave_fn
+  channel(number, units_div, coupling, bandwidth, probe, kind)
+  time_div(seconds) capture(count) sleep(ms)
+  gain_db(input, out) phase_deg(input, out) thd_db(number)
+  sweep_point(hz, gain_db, phase_deg)
+  assert_in_range(name, measured, min, max, unit)
+  assert_below(name, measured, max, unit) assert_above(name, measured, min, unit)
+
+  mod.dso.bench_run(|| {
+      mod.bench.channel(1, 0.5)
+      mod.bench.sine(1000, 2)
+      mod.bench.output(true)
+      mod.bench.time_div(0.0005)
+      mod.bench.capture(4)
+      mod.bench.assert_below("THD", mod.bench.thd_db(1), -40, "dB")
+  }, "loopback")
+
+bench_status has running, ok, error, passed, failed, checks and sweep_points. bench_cancel stops
+the run, as does Cancel Bench on the Generator page.
 
 Runtime-owned hardware operations
 

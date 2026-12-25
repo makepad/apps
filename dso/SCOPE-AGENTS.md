@@ -77,8 +77,8 @@ Putting a new build on the scope is a separate step with its own rollback; follo
 
 The scope is connected to the user's real circuit.
 
-- **Ask before driving AFG OUT.** This covers `generator_set`, `fixture_arm` and fixture modes. Confirm what is connected and the voltage, frequency and load they expect.
+- **Ask before driving AFG OUT.** This covers `generator_set`, `afg_output(true)`, every other `afg_` setting while the output is on, `bench_run(..., "scope")`, `fixture_arm` and fixture modes. Confirm what is connected and the voltage, frequency and load they expect. `bench_run` without a target, or with a simulated one, drives nothing and needs no question. Leave `afg_level_cal` to the user.
 - **Ask before changes that lose work or state**: `reset_setup`, `autoset`, `clear_display`, clearing records or references, and overwriting saved replay slots.
-- Probe ratio, coupling and volts per division change what a reading means. Say what you changed, and restore it when you are done.
+- Probe ratio and type, prefilters, coupling and volts per division change what a reading means. Say what you changed, and restore it when you are done.
 - Leave SSH, network and boot settings to the user. Do not replace the startup scripts or firmware unless they ask for that.
 - Scope readings and waveform data are the user's. Do not send them to other services unless they ask.

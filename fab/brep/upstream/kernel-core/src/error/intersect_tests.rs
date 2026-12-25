@@ -6,6 +6,11 @@
     /// recorded with (#21871).
     #[test]
     fn intersect_causes_have_their_class_whatever_their_status() {
+        crate::error::tests::assert_reviewed_class(&[
+            (IntersectFailure::NoEndSector, ErrorKind::StageFailed),
+            (IntersectFailure::NoSectorEdgeuse, ErrorKind::StageFailed),
+            (IntersectFailure::SurfaceCacheNotBuilt, ErrorKind::Failed),
+        ]);
         crate::error::tests::assert_kind_of_cause(&[
             (IntersectFailure::ApproachHitBoundary, ErrorKind::Failed),
             (
@@ -38,11 +43,9 @@
                 IntersectFailure::NoDeltaStep { tries: 3 },
                 ErrorKind::Failed,
             ),
-            (IntersectFailure::NoEndSector, ErrorKind::Missing),
             (IntersectFailure::NoFoot, ErrorKind::Failed),
             (IntersectFailure::NoIntersection, ErrorKind::Failed),
             (IntersectFailure::NoKnots, ErrorKind::Failed),
-            (IntersectFailure::NoSectorEdgeuse, ErrorKind::Missing),
             (
                 IntersectFailure::NotClassifiedWithinSamples { limit: 8 },
                 ErrorKind::Failed,
@@ -75,6 +78,7 @@
                 ErrorKind::OutsideDomain,
             ),
             (IntersectFailure::SeamTouchOffSeam, ErrorKind::Failed),
+            (IntersectFailure::SectionNotClosed, ErrorKind::Failed),
             (
                 IntersectFailure::SphereTrimNotCertified {
                     why:
@@ -84,7 +88,6 @@
             ),
             (IntersectFailure::SqueezeStalled, ErrorKind::Failed),
             (IntersectFailure::StepTangentTooShort, ErrorKind::Failed),
-            (IntersectFailure::SurfaceCacheNotBuilt, ErrorKind::Missing),
             (IntersectFailure::Tangent, ErrorKind::Failed),
             (
                 IntersectFailure::ThroughPointNotEvaluated,
@@ -349,6 +352,7 @@
                 SM_ERR,
                 K::OutsideDomain,
             ),
+            (F::TraceStalled { points: 200 }, SM_ERR, K::Unsupported),
             (F::TraceTooLong { limit: 5000 }, SM_ERR, K::Unsupported),
             (F::PointCountNotTaken { given: 1 }, SM_ERR, K::InvalidInput),
             (
@@ -412,6 +416,12 @@
             assert!(!e.is_defect() && !e.is_refusal(), "{failure:?}");
             assert!(!e.to_string().is_empty());
         }
+        // one sentence, no run of spaces from a broken line continuation
+        assert_eq!(
+            F::TraceStalled { points: 200 }.to_string(),
+            "the trace's last 200 points go back and forth, walking ten times as far as they \
+             get: it no longer advances along the curve"
+        );
         // a cache build or a through point's evaluation keeps the error it chains as its
         // cause, which decides defect or not, and its own status
         let why = "a step the kernel got wrong";
@@ -458,19 +468,20 @@
                 SM_ERR,
                 K::InvalidInput,
             ),
-            (F::SurfaceCacheNotBuilt, SM_ERR_NULL_POINTER, K::Missing),
+            (F::SurfaceCacheNotBuilt, SM_ERR_NULL_POINTER, K::Failed),
             (
                 F::TouchesUnpaired { count: 3 },
                 SM_ERR_ASSERT_FAILURE,
                 K::Failed,
             ),
             (F::SeamTouchOffSeam, SM_ERR, K::Failed),
-            (F::NoSectorEdgeuse, SM_ERR_NULL_POINTER, K::Missing),
+            (F::SectionNotClosed, SM_ERR, K::Failed),
+            (F::NoSectorEdgeuse, SM_ERR_NULL_POINTER, K::StageFailed),
             (F::SqueezeStalled, SM_ERR, K::Failed),
             (F::RepairDidNotSettle { restarts: 4 }, SM_ERR, K::Failed),
             (F::IntervalEndMisplaced, SM_ERR, K::Failed),
             (F::PointClassNotInserted, SM_ERR, K::Failed),
-            (F::NoEndSector, SM_ERR_NULL_POINTER, K::Missing),
+            (F::NoEndSector, SM_ERR_NULL_POINTER, K::StageFailed),
             (
                 F::IntervalCountsDiffer { this: 2, other: 3 },
                 SM_ERR,
@@ -518,7 +529,12 @@
             );
             assert_eq!(e.kind(), kind, "{failure:?}");
             assert_eq!(e.intersect_failure(), Some(&failure));
-            assert!(!e.is_defect() && !e.is_refusal(), "{failure:?}");
+            assert_eq!(
+                e.is_defect(),
+                matches!(failure, F::NoEndSector | F::NoSectorEdgeuse),
+                "{failure:?}"
+            );
+            assert!(!e.is_refusal(), "{failure:?}");
         }
         // a cache or squeeze failure keeps the error it chains as its cause
         let why = "a step the kernel got wrong";

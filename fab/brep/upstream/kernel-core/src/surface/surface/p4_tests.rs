@@ -465,4 +465,66 @@
         assert!(distance <= 11.0 + 1e-6);
     }
 
+    #[test]
+    fn is_on_seam_uses_3d_tolerance_near_singular_pole_of_open_patch() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        use crate::surface::cone::Cone;
+
+        let k = Kernel::default();
+        let c = |x: f64, y: f64, z: f64| CPoint::new(x, y, z, 1.0);
+        // Open bilinear triangular fan: `v = 0` collapses to `(0, 0, 0)` while `v = 1` opens to
+        // width 2. Near the pole (`v = 0.001`), `|dS/du| = 0.002`, so `tol_2d_u = tol_3d / 0.002 = 5.0`
+        // would falsely declare the 2 mm opening closed in `U` if passed as `is_closed`'s 3D tol.
+        let pw = vec![
+            vec![c(0.0, 0.0, 0.0), c(-1.0, 10.0, 0.0)],
+            vec![c(0.0, 0.0, 0.0), c(1.0, 10.0, 0.0)],
+        ];
+        let open_fan = Surface::from(
+            BSplineSurface::from_data(
+                1,
+                1,
+                1,
+                1,
+                3,
+                3,
+                &pw,
+                &[0.0, 0.0, 1.0, 1.0],
+                &[0.0, 0.0, 1.0, 1.0],
+            )
+            .unwrap(),
+        );
+        let near_pole = open_fan
+            .is_on_seam(&k, Point2::new(0.5, 0.001), Some(1e-2))
+            .unwrap();
+        assert!(
+            !near_pole.on_seam,
+            "expected open fan not to report a seam: {near_pole:?}"
+        );
+
+        // A genuinely periodic cylinder still reports `on_seam: true` along its `u = 0` seam.
+        let placement = Axis2Placement::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(1.0, 0.0, 0.0),
+        );
+        let cyl = Surface::from(
+            Cone::create_canonical(&k, &placement, 5.0, 5.0, 10.0, false, false).unwrap(),
+        );
+        let u0 = cyl
+            .natural_uv_domain_with_nurb(&k)
+            .unwrap()
+            .u_interval()
+            .min();
+        let on_cyl_seam = cyl
+            .is_on_seam(&k, Point2::new(u0, 5.0), Some(1e-2))
+            .unwrap();
+        assert!(
+            on_cyl_seam.on_seam,
+            "expected cylinder seam at u={u0}: {on_cyl_seam:?}"
+        );
+        assert_eq!(on_cyl_seam.seam_dir, SurfParamType::U);
+    }
+
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

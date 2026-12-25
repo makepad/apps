@@ -14,8 +14,8 @@
 //!
 //! Also the small readings an application needs about one such face: which side its material
 //! lies on ([`material_toward_axis`]), the directions that stay on it from one of its points
-//! ([`round_directions`]), and one cylinder's axial range in another's coordinates
-//! ([`axial_range_in`]).
+//! ([`round_directions`]), the directions that stay inside the wall between two such faces
+//! ([`wall_steps`]), and one cylinder's axial range in another's coordinates ([`axial_range_in`]).
 //!
 //! Not upstream: no counterpart in SMLib. Deviations: none. No recursion.
 
@@ -173,6 +173,40 @@ pub fn round_directions(axis: Vec3, along: Vec3) -> Result<Vec<Vec3>> {
     let round = round.unitize()?;
     Ok(vec![u, -u, round, -round])
 }
+
+/// The unit directions to step along from a point inside a round wall (the material between two
+/// coaxial cylindrical faces) to keep, to first order, its distance from the axis: along the axis
+/// both ways, then round it both ways. `across` points from the point across the wall, at right
+/// angles to the axis (toward a face's nearest point): the direction round the axis is the unit
+/// axis crossed with it, made unit. A vector is made unit by dividing it by its length, which must
+/// be finite and more than a billionth ([`UNIT_MIN`]).
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for a vector that is not finite, an axis no longer than
+/// [`UNIT_MIN`], or an `across` that runs along the axis (their cross product no longer than it),
+/// where no direction round the axis follows.
+pub fn wall_steps(axis: Vec3, across: Vec3) -> Result<[Vec3; 4]> {
+    let bad = |reason| SolidError::InvalidInput {
+        operation: "surface::face_pair_cylinder::wall_steps",
+        reason,
+    };
+    if !(finite(axis) && finite(across)) {
+        return Err(bad(
+            "the axis and the direction across the wall must be finite",
+        ));
+    }
+    let unit = |v: Vec3| {
+        let length = v.length();
+        (length > UNIT_MIN && length.is_finite()).then(|| v / length)
+    };
+    let u = unit(axis).ok_or_else(|| bad("the axis must not be of zero length"))?;
+    let round = unit(u.cross(across))
+        .ok_or_else(|| bad("the direction across the wall must not run along the axis"))?;
+    Ok([u, -u, round, -round])
+}
+
+/// The shortest vector [`wall_steps`] makes unit (mm): a billionth.
+pub const UNIT_MIN: f64 = 1e-9;
 
 /// The axial range `range` of cylinder `b` (distances from its axis point along its unit axis)
 /// read in cylinder `a`'s axial coordinates (distances from `a`'s axis point along `a`'s unit

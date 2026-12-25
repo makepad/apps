@@ -133,6 +133,51 @@
         assert_eq!(e.kind(), crate::error::ErrorKind::InvalidInput);
     }
 
+    /// solidcraft#38403: a ray 1.089e-6 rad off a plane, 4.5e-5 above it at its start, comes down
+    /// through it after 4.5e-5 / 1.089e-6 = 41.32. Inside the plane's domain that is a crossing,
+    /// not a miss; where the domain ends before it, or for the ray fired the other way, it stays
+    /// a miss, and a line within the tolerance all along stays a coincident stretch.
+    #[test]
+    fn a_ray_almost_along_a_plane_that_comes_through_it_crosses_it() {
+        let p = Plane::new(
+            Point3::ZERO,
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(-62.0, -62.0, 62.0, 62.0),
+        );
+        let (height, slope) = (4.5e-5, 1.089e-6);
+        let fire = |reach: f64, way: f64, height: f64| {
+            let direction = Vec3::new(way, 0.0, -way * slope);
+            p.global_line_intersect::<NoObject>(
+                &Kernel::default(),
+                NoObject,
+                &Extent2d::from_bounds(-reach, -reach, reach, reach),
+                Point3::new(0.0, 0.0, height),
+                direction,
+                None,
+                true,
+                2e-5,
+            )
+            .unwrap()
+        };
+        let crossing = fire(62.0, 1.0, height);
+        assert_eq!(crossing.len(), 1);
+        let hit = &crossing.as_slice()[0];
+        assert_eq!(hit.solution_type, SolutionType::SingleValue);
+        let t = height / slope;
+        assert!((hit.start.parameters[0] - t).abs() < 1e-8, "{hit:?}");
+        assert!((hit.start.parameters[1] - t).abs() < 1e-8, "{hit:?}");
+        assert_eq!(fire(20.0, 1.0, height).len(), 0);
+        assert_eq!(fire(62.0, -1.0, height).len(), 0);
+        let along = fire(5.0, 1.0, 1e-6);
+        assert_eq!(along.len(), 1);
+        assert_eq!(
+            along.as_slice()[0].solution_type,
+            SolutionType::RangeOfValues
+        );
+    }
+
     /// A line square to a plane whose u and v scales are 1e-7 crosses it at a determinant
     /// of 1e-14, below the kernel's zero: the crossing is singular to solve for, with
     /// upstream's `SM_ERR`; the fast drop refuses an operation it does not take.
@@ -180,7 +225,7 @@
             e.surface_failure(),
             Some(&SurfaceFailure::OperationNotTaken)
         );
-        assert_eq!(e.kind(), crate::error::ErrorKind::InvalidInput);
+        assert_eq!(e.kind(), crate::error::ErrorKind::Unsupported);
     }
 
     #[test]

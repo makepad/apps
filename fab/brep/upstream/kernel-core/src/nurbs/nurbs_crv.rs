@@ -337,7 +337,9 @@ pub fn copy_nurb_curve(from: &Curve) -> Curve {
 /// Makes knots closer than the scaled zero of the end knots equal and spreads
 /// distinct knots closer than `tol2d` to `1.01 * tol2d` apart, about their midpoint
 /// (the end knots stay put) (`sm_FixupKnotVector`; upstream default
-/// `tol2d = SM_EFF_ZERO_PARAM`).
+/// `tol2d = SM_EFF_ZERO_PARAM`). Where the spread would put a knot at or past the next one
+/// (not upstream: several breaks, or one near an end, closer than the spread is wide), no
+/// knot is spread: the distinct knots keep their own values, so the knots never decrease.
 pub fn fixup_knot_vector(knots: &mut [f64], tol2d: f64) {
     fixup_knot_vector_impl(knots, tol2d, false);
 }
@@ -393,7 +395,80 @@ pub(crate) fn fixup_knot_vector_observed(knots: &mut [f64], tol2d: f64) -> bool 
     fixup_knot_vector_impl(knots, tol2d, true)
 }
 
+/// Whether [`fixup_knot_vector`] would leave `knots` bit for bit as they are (not
+/// upstream: a copy of a curve whose knots were already fixed up skips the work and
+/// its two allocations). Each consecutive pair is read as the fix-up reads it: a pair
+/// closer than `scaled_zero` is one knot, and the fix-up writes the first value over
+/// the second, a no-op only when the bits are equal; any other pair holds the last
+/// knots of two distinct runs (every run is constant when no write happens), which the
+/// fix-up spreads when they are closer than `tol2d`. When neither applies to any pair,
+/// the first pass writes no new value, the second moves no knot and the dump writes
+/// every run's own value back. A `NaN` difference takes the same branches as in the
+/// fix-up.
+fn knots_already_fixed(knots: &[f64], tol2d: f64, scaled_zero: f64) -> bool {
+    knots.windows(2).all(|w| {
+        let &[a, b] = w else {
+            return false;
+        };
+        let delta = b - a;
+        if delta < scaled_zero {
+            a.to_bits() == b.to_bits()
+        } else {
+            // (`delta < tol2d` is false, as for a NaN on either side)
+            !matches!(delta.partial_cmp(&tol2d), Some(core::cmp::Ordering::Less))
+        }
+    })
+}
+
+/// The first two consecutive knots of `knots` that [`fixup_knot_vector`] at `tol2d` would
+/// change (merge into one knot, or spread apart), or `None` when it leaves every knot bit for
+/// bit as it is (not upstream). The rule is [`knots_already_fixed`]'s, pair by pair, so a caller
+/// that must keep knots exactly (a surface made from a given net) refuses what the fix-up
+/// would move instead of building on other knots. A pair the fix-up leaves because it cannot
+/// spread the vector in order is still reported.
+#[must_use]
+pub fn knots_fixup_would_move(knots: &[f64], tol2d: f64) -> Option<[f64; 2]> {
+    let (Some(&u0), Some(&u1)) = (knots.first(), knots.last()) else {
+        return None;
+    };
+    let zero = scaled_zero2(&u0, &u1);
+    knots.windows(2).find_map(|w| {
+        let &[a, b] = w else {
+            return None;
+        };
+        (!knots_already_fixed(&[a, b], tol2d.abs(), zero)).then_some([a, b])
+    })
+}
+
+/// [`fixup_knot_vector`] on the knots of `c` (and, with `collect_source`, whether its
+/// writes preserved them, as [`fixup_knot_vector_observed`]). Not upstream: knots the
+/// fix-up would leave bit for bit as they are are read in place, so a copy that shares its
+/// knot storage with its source ([`copy_nurb_curve`]) keeps sharing it instead of copying
+/// the knots only to write nothing new.
+pub(crate) fn fixup_curve_knots(c: &mut Curve, tol2d: f64, collect_source: bool) -> bool {
+    let knots = c.knots();
+    let (Some(&u0), Some(&u1)) = (knots.first(), knots.last()) else {
+        return true;
+    };
+    if knots_already_fixed(knots, tol2d.abs(), scaled_zero2(&u0, &u1)) {
+        return true;
+    }
+    fixup_knot_vector_full(c.knots_mut(), tol2d, collect_source)
+}
+
 fn fixup_knot_vector_impl(knots: &mut [f64], tol2d: f64, collect_source: bool) -> bool {
+    let (Some(&u0), Some(&u1)) = (knots.first(), knots.last()) else {
+        return true;
+    };
+    if knots_already_fixed(knots, tol2d.abs(), scaled_zero2(&u0, &u1)) {
+        return true;
+    }
+    fixup_knot_vector_full(knots, tol2d, collect_source)
+}
+
+/// The fix-up itself, run on every knot vector ([`fixup_knot_vector_impl`] skips it
+/// where it would write nothing new).
+fn fixup_knot_vector_full(knots: &mut [f64], tol2d: f64, collect_source: bool) -> bool {
     let mut unchanged = true;
     let tol2d = tol2d.abs();
     let n_kts = knots.len();
@@ -433,6 +508,7 @@ fn fixup_knot_vector_impl(knots: &mut [f64], tol2d: f64, collect_source: bool) -
     kts.push(knots.last().copied().unwrap_or(u1));
 
     // Run the algorithm on the distinct knots.
+    let given = kts.clone();
     let num_distinct = kts.len();
     for i in 0..num_distinct.saturating_sub(1) {
         let (Some(&a), Some(&b)) = (kts.get(i), kts.get(i + 1)) else {
@@ -460,6 +536,12 @@ fn fixup_knot_vector_impl(knots: &mut [f64], tol2d: f64, collect_source: bool) -
                 }
             }
         }
+    }
+
+    // A spread wider than the room between the breaks moves a knot past its neighbour, or past
+    // the end: such knots stay as they were given.
+    if kts.windows(2).any(|w| w.first() >= w.get(1)) {
+        kts = given;
     }
 
     // Dump back into the knot vector.
@@ -1891,11 +1973,12 @@ pub fn basis_i_eval(knt: &KnotVector<'_>, i: usize, p: usize, u: f64, side: Side
         return Err(SolidError::nurbs(OP, NurbsFailure::Index));
     }
 
-    // Special cases for end values.
-    if u == get(uk, pi, OP)? {
+    // Special cases for end values, on clamped ends only (see
+    // [`crate::nurbs::knots::KnotVector::basis_eval_into`]).
+    if u == get(uk, pi, OP)? && get(uk, 0, OP)? == u {
         return Ok(if ii == 0 { 1.0 } else { 0.0 });
     }
-    if u == get(uk, m - pi, OP)? {
+    if u == get(uk, m - pi, OP)? && get(uk, m, OP)? == u {
         return Ok(if ii == n { 1.0 } else { 0.0 });
     }
 
@@ -2329,49 +2412,114 @@ pub(crate) fn crv_hull_points(cur: &Curve, ivl: &Extent1d) -> Option<Vec<(Vec3, 
 }
 
 /// The Euclidean control points of the piece of `cur` over `ivl` alone, each with the
-/// error bound of its coordinates: `cur` split at `ivl`'s ends (`crv_split`, skipped at an
-/// end of the natural domain), so the first and last points are the piece's end points
-/// and the piece lies in the convex hull of all of them. The bound is [`piece_slack`] of
-/// `cur`'s control points for the two splits (`p` convex-combination steps each), which
-/// also covers the division by the weight.
-///
-/// `None`, meaning no certified piece, when `cur` is not clamped, under the conditions of
-/// [`crv_hull_points`], when a knot-span subtraction is not finite, or when a split
-/// fails.
+/// error bound of its coordinates ([`CrvPieces::hull_points`], for one piece): `None`,
+/// meaning no certified piece, when [`CrvPieces::new`] or that refuses.
 ///
 /// Not upstream.
 #[must_use]
 pub fn crv_piece_hull_points(cur: &Curve, ivl: &Extent1d) -> Option<Vec<(Vec3, f64)>> {
-    let (p, n) = (cur.degree(), cur.n());
-    let knots = cur.knots();
-    nonempty_spans(knots, p, n)?;
-    let (lo, hi) = (ivl.min(), ivl.max());
-    let (first, last) = (*knots.get(p)?, *knots.get(n.checked_add(1)?)?);
-    let inside = lo.is_finite()
-        && hi.is_finite()
-        && (last - first).is_finite()
-        && first <= lo
-        && lo <= hi
-        && hi <= last;
-    if !inside || !is_clamped(knots, p) {
-        return None;
+    CrvPieces::new(cur)?.hull_points(ivl)
+}
+
+/// A curve whose pieces are enclosed one after another ([`CrvPieces::hull_points`]): what
+/// every piece needs of the whole curve, its checks and its rounding bound, is found once,
+/// so a piece costs a search of the knots and the points near it, not a pass over the curve
+/// (#27212: a proof that bounds a thousand pieces of a traced curve of thousands of points).
+///
+/// Not upstream.
+#[derive(Clone, Copy)]
+pub(crate) struct CrvPieces<'c> {
+    cur: &'c Curve,
+    /// The natural domain.
+    first: f64,
+    last: f64,
+    /// The error bound of every piece's points: [`piece_slack`] of all of `cur`'s control
+    /// points for the two splits (`p` convex-combination steps each), which also covers the
+    /// division by the weight.
+    slack: f64,
+}
+
+impl<'c> CrvPieces<'c> {
+    /// `None`, meaning no certified piece, when `cur` is not clamped, under the conditions of
+    /// [`crv_hull_points`], or when a knot-span subtraction is not finite.
+    pub(crate) fn new(cur: &'c Curve) -> Option<Self> {
+        let (p, n) = (cur.degree(), cur.n());
+        let knots = cur.knots();
+        nonempty_spans(knots, p, n)?;
+        let (first, last) = (*knots.get(p)?, *knots.get(n.checked_add(1)?)?);
+        if !(last - first).is_finite() || !is_clamped(knots, p) {
+            return None;
+        }
+        let slack = piece_slack(cur.cpts().iter().copied(), p.checked_mul(2)?)?;
+        Some(Self {
+            cur,
+            first,
+            last,
+            slack,
+        })
     }
-    let slack = piece_slack(cur.cpts().iter().copied(), p.checked_mul(2)?)?;
-    let mut piece = cur.clone();
-    if lo > first {
-        piece = crv_split(&piece, lo).ok()?.1;
+
+    /// The Euclidean control points of the piece over `ivl` alone, each with the error bound
+    /// of its coordinates: the curve split at `ivl`'s ends (`crv_split`, skipped at an end of
+    /// the natural domain), so the first and last points are the piece's end points and the
+    /// piece lies in the convex hull of all of them. `None` when `ivl` is not inside the
+    /// natural domain or a split fails.
+    ///
+    /// Only the control points about `ivl` are split ([`Self::about`]): a split reads the
+    /// knots and points within the degree of its parameter and copies the others, so the
+    /// piece is the whole curve's to the last bit.
+    pub(crate) fn hull_points(&self, ivl: &Extent1d) -> Option<Vec<(Vec3, f64)>> {
+        let (lo, hi) = (ivl.min(), ivl.max());
+        let inside =
+            lo.is_finite() && hi.is_finite() && self.first <= lo && lo <= hi && hi <= self.last;
+        if !inside {
+            return None;
+        }
+        let mut piece = self.about(lo, hi)?;
+        if lo > self.first {
+            piece = crv_split(&piece, lo).ok()?.1;
+        }
+        if hi < self.last {
+            piece = crv_split(&piece, hi).ok()?.0;
+        }
+        if !is_clamped(piece.knots(), piece.degree()) {
+            return None;
+        }
+        piece
+            .cpts()
+            .iter()
+            .map(|&c| Some((hull_point(c)?, self.slack)))
+            .collect()
     }
-    if hi < last {
-        piece = crv_split(&piece, hi).ok()?.0;
+
+    /// The curve's control points `a..=b` with their knots `a..=b + p + 1`, which hold all
+    /// that splits at `lo` and `hi` (inside the natural domain, `lo <= hi`) read.
+    ///
+    /// With `U[j]` the first knot not below `lo`, the split there reads the control points
+    /// from `j - 1 - p` on (those of the span before `lo` and, with `lo` a knot, of the spans
+    /// up to it). With `U[e]` the first knot above `hi`, the split there reads them up to
+    /// `e - 1`. The part's own domain, `U[a + p] = U[j - 1] < lo` to `U[b + 1] = U[e] > hi`,
+    /// holds both parameters inside it, so each split finds the same span and multiplicity
+    /// as on the whole curve. At an end of the natural domain the part runs to that end of
+    /// the curve, where nothing is split.
+    fn about(&self, lo: f64, hi: f64) -> Option<Curve> {
+        let (p, n) = (self.cur.degree(), self.cur.n());
+        let knots = self.cur.knots();
+        let a = if lo > self.first {
+            let j = knots.partition_point(|&u| u < lo);
+            j.checked_sub(p.checked_add(1)?)?
+        } else {
+            0
+        };
+        let b = if hi < self.last {
+            knots.partition_point(|&u| u <= hi).checked_sub(1)?
+        } else {
+            n
+        };
+        let points = self.cur.cpts().get(a..=b)?.to_vec();
+        let knots = knots.get(a..=b.checked_add(p)?.checked_add(1)?)?.to_vec();
+        Curve::new(points, p, knots).ok()
     }
-    if !is_clamped(piece.knots(), piece.degree()) {
-        return None;
-    }
-    piece
-        .cpts()
-        .iter()
-        .map(|&c| Some((hull_point(c)?, slack)))
-        .collect()
 }
 
 /// Rounding allowance for pieces made by `levels` convex-combination steps from

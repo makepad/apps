@@ -343,6 +343,29 @@ pub enum SweepFailure {
         /// The number of sections.
         sections: usize,
     },
+    /// A skin whose ends leave toward their neighbouring sections (the chord end condition,
+    /// [`crate::sweep::skin_ends`]) given fewer than two sections: an end has no neighbour.
+    /// [`ErrorKind::InvalidInput`].
+    LoftChordEndSections {
+        /// The number of sections given.
+        sections: usize,
+    },
+    /// A chord end whose section and neighbouring section have no parameter step between
+    /// them (not a positive finite number: sections that coincide, or parameters given out of
+    /// order), so the end has no leaving derivative ([`crate::sweep::skin_ends`]).
+    /// [`ErrorKind::InvalidInput`].
+    LoftChordEndNoStep {
+        /// 0 for the first section, 1 for the last.
+        end: usize,
+    },
+    /// A chord end whose leaving derivative (the step between the end section's control
+    /// points and its neighbour's over their parameter step) is not a finite number: the
+    /// sections' coordinates are too large for that step ([`crate::sweep::skin_ends`]).
+    /// [`ErrorKind::InvalidInput`].
+    LoftChordEndNotFinite {
+        /// 0 for the first section, 1 for the last.
+        end: usize,
+    },
     /// Loft sections whose match ([`crate::sweep::loft_sections`]) would give a section
     /// `segments` segments, more than the caller's bound `most`.
     LoftMatchTooLarge {
@@ -524,6 +547,9 @@ impl SweepFailure {
             | Self::LoftWallsFold { .. }
             | Self::LoftEndAngleWithHoles { .. }
             | Self::LoftEndDegree { .. }
+            | Self::LoftChordEndSections { .. }
+            | Self::LoftChordEndNoStep { .. }
+            | Self::LoftChordEndNotFinite { .. }
             | Self::LoftMatchTooLarge { .. }
             | Self::LoftSectionsTooLarge { .. }
             | Self::MergeOfTwoSweptEntities { .. }
@@ -592,6 +618,9 @@ impl SweepFailure {
             | Self::LoftWallsFold { .. }
             | Self::LoftEndAngleWithHoles { .. }
             | Self::LoftEndDegree { .. }
+            | Self::LoftChordEndSections { .. }
+            | Self::LoftChordEndNoStep { .. }
+            | Self::LoftChordEndNotFinite { .. }
             | Self::UntaggedEdge { .. }
             | Self::UntaggedFace { .. } => ErrorKind::InvalidInput,
             Self::AxisSideUndecided { .. }
@@ -644,6 +673,9 @@ impl SweepFailure {
                 | Self::LoftWallsFold { .. }
                 | Self::LoftEndAngleWithHoles { .. }
                 | Self::LoftEndDegree { .. }
+                | Self::LoftChordEndSections { .. }
+                | Self::LoftChordEndNoStep { .. }
+                | Self::LoftChordEndNotFinite { .. }
                 | Self::LoftMatchTooLarge { .. }
                 | Self::EdgeSweptOntoBody { .. }
                 | Self::FaceSweptIntoBody { .. }
@@ -944,6 +976,18 @@ impl core::fmt::Display for SweepFailure {
             Self::LoftEndDegree { degree, sections } => write!(
                 f,
                 "an angle or strength at a loft end needs the cubic loft across its {sections} sections, not degree {degree}"
+            ),
+            Self::LoftChordEndSections { sections } => write!(
+                f,
+                "a loft whose ends leave toward their neighbouring sections needs two sections, not {sections}"
+            ),
+            Self::LoftChordEndNoStep { end } => write!(
+                f,
+                "loft end {end}: no parameter step between the end section and its neighbour"
+            ),
+            Self::LoftChordEndNotFinite { end } => write!(
+                f,
+                "loft end {end}: the step toward the neighbouring section is not a finite number"
             ),
             Self::LoftMatchTooLarge { segments, most } => write!(
                 f,

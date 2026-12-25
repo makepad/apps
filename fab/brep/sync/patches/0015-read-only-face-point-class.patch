@@ -1,16 +1,16 @@
 Solidsync-Patch: 0015 read-only-face-point-class
 Crate: upstream/kernel-core
 What: The read-only adapter resolves the face in its owning B-rep and runs `sm_ComputeFacePointClass` using prepared classification. It builds no cache or UV trim.
-Refreshed-At: 643b185a3f785f4c4a860adfb9b38850d3d722bc
+Refreshed-At: 0db854caa3cfd1ff76abb815bbcfdec08e13965e
 Why: WR-647 reaches the read-only face point classification while shelling a box cut by a three-circle loft. Resolve the face and classify on its prepared B-rep.
 Guard: makepad-csg-brep-model/corpus::a_box_less_a_three_circle_loft_shells_open_at_its_floor
 Upstreamable: yes: a read-only twin of sm_ComputeFacePointClass on upstream's prepared classification; the head's diff does not touch the lines it edits
-Files: src/intersect/curve_class/p1.rs base=c4c0bacffea8b85096d63fd92e752d424ca31ce62a2a665395313e4ce5b65f41 result=43da671244f427f5c569213f0562f744b57d5a20d3b4995ad99a6bc73aa1fa4e
-Files: src/intersect/curve_class/p6.rs base=ee849c8bfcee940f59194dfde0c957d30abc7018917c946da4596bd6fac4f3cb result=b31e7451b9bd31243d64f21bef3f9e146af54887aa8815a28c69144767405fc2
-Files: src/kernel.rs base=1dd1a5c933191f6a1ac8085d730a3b2855a3d49e22d3b64793ddab5630b73942 result=783126d4bdecb408354cb46201d776e3a4a69e94aa6d39aa755e1ea97f644293
+Files: src/intersect/curve_class/p1.rs base=0fbc6b50ba86056d77278d330ae3f12f37177906ac3c50ec0791d95dbfdb8bab result=21f3c324468a0cdbfcde9e43cca7166c7be7a108d71aa92a13db58a16eea0da1
+Files: src/intersect/curve_class/p6.rs base=2832dfd2e501dad801244aad1b4f93846af16bef2aec4d69585a46cc1fef5cb5 result=ae76b577c9d40209aac8419f24b8de08e7105a79b0d1910961a5b6f9cc2e57d7
+Files: src/kernel.rs base=eef5106528d3b83d946b3e09e69129f86d73cf66886a12af1e876ab8f9ec92ce result=adc99f9ddbce319201f777ecf9b74f9bb4ebd7a22729da2372f9183bd8f35651
 ---
 diff --git a/src/intersect/curve_class/p1.rs b/src/intersect/curve_class/p1.rs
-index 46f20f6583..9eb0b588f4 100644
+index fc4d2d3..55574b9 100644
 --- a/src/intersect/curve_class/p1.rs
 +++ b/src/intersect/curve_class/p1.rs
 @@ -75,7 +75,7 @@
@@ -22,7 +22,7 @@ index 46f20f6583..9eb0b588f4 100644
  //! | [`xsect_tol_2d_or_3d_for_classify_pair`]               | `sm_GetXSectTol2dOr3d_ForClassifyPair`           |
  //! | [`object_dimension`]                                   | `sm_ObjectDimension` (static)                    |
  //!
-@@ -3046,9 +3046,9 @@ pub fn compute_face_point_class<O: ClassObject>(
+@@ -3171,9 +3171,9 @@ pub fn compute_face_point_class<O: ClassObject>(
  ) -> Result<()> {
      let _ = (point, src_zone_tol_3d, face, point_class);
      // UNPORTED(topology.face_p2): SmFace::GetSurface
@@ -35,7 +35,7 @@ index 46f20f6583..9eb0b588f4 100644
      Err(SolidError::unported(
          "SmFace::GetSurface",
          "topology.face_p2",
-@@ -3185,6 +3185,107 @@ pub fn compute_face_point_class_in(
+@@ -3310,6 +3310,107 @@ pub fn compute_face_point_class_in(
      Ok(())
  }
  
@@ -144,7 +144,7 @@ index 46f20f6583..9eb0b588f4 100644
  /// space the classification works in (`sm_GetXSectTol2dOr3d_ForClassifyPair`): for a
  /// 3D curve the intersection tolerance of the two zone tolerances; for a UV curve on
 diff --git a/src/intersect/curve_class/p6.rs b/src/intersect/curve_class/p6.rs
-index 79925a31cf..1d5c45d875 100644
+index 38fa594..75df85e 100644
 --- a/src/intersect/curve_class/p6.rs
 +++ b/src/intersect/curve_class/p6.rs
 @@ -49,8 +49,8 @@
@@ -158,7 +158,7 @@ index 79925a31cf..1d5c45d875 100644
  };
  use super::p3::{
      are_coincident_maybe, classify_crv_loc_by_index, connect_intervals, point_class_loc_by_index,
-@@ -1663,18 +1663,22 @@ impl<O: ClassObject, G: ClassGeometry<O>> Imprint<O> for ReadOnly<'_, G> {
+@@ -1708,18 +1708,22 @@ impl<O: ClassObject, G: ClassGeometry<O>> Imprint<O> for ReadOnly<'_, G> {
          face: O,
          pc: &mut PointClassification<O>,
      ) -> Result<()> {
@@ -190,18 +190,27 @@ index 79925a31cf..1d5c45d875 100644
      }
      fn set_do_filleting_geometry(
 diff --git a/src/kernel.rs b/src/kernel.rs
-index 47f89b958b..6da71929c3 100644
+index 38a9c91..e479803 100644
 --- a/src/kernel.rs
 +++ b/src/kernel.rs
-@@ -318,6 +318,7 @@ pub struct WorkCounters {
-     contact_stretch_certifications: Cell<u64>,
+@@ -573,7 +573,7 @@ impl Caches {
+ }
+ 
+ /// How many counters [`WorkCounters`] holds.
+-const COUNTERS: usize = 93;
++const COUNTERS: usize = 94;
+ 
+ /// Counts taken from a kernel's [`WorkCounters`] ([`WorkCounters::take_counted`]): each
+ /// counter that was not zero, by its place in the struct, with its count. Kept per answer
+@@ -704,6 +704,7 @@ pub struct WorkCounters {
      uv_trim_builds: Cell<u64>,
+     moved_edges_unproved: Cell<u64>,
      trim_deviation_bounds: Cell<u64>,
 +    read_only_face_point_classes: Cell<u64>,
      split_face_classifications: Cell<u64>,
+     split_face_definitions: Cell<u64>,
      fillet_split_face_classifications: Cell<u64>,
-     face_intersections: Cell<u64>,
-@@ -712,6 +713,12 @@ impl WorkCounters {
+@@ -1174,6 +1175,12 @@ impl WorkCounters {
          self.trim_deviation_bounds.get()
      }
  
@@ -214,15 +223,15 @@ index 47f89b958b..6da71929c3 100644
      /// Points a boolean's imprint classifies on the two faces a face was just split into,
      /// to tell which of them a definition still to be imprinted lies on
      /// (`ProtoTopologyManager::update_faces`): one for each classification past the faces'
-@@ -919,6 +926,7 @@ impl WorkCounters {
-         self.contact_stretch_certifications.set(0);
+@@ -1571,6 +1578,7 @@ impl WorkCounters {
          self.uv_trim_builds.set(0);
+         self.moved_edges_unproved.set(0);
          self.trim_deviation_bounds.set(0);
 +        self.read_only_face_point_classes.set(0);
          self.split_face_classifications.set(0);
+         self.split_face_definitions.set(0);
          self.fillet_split_face_classifications.set(0);
-         self.face_intersections.set(0);
-@@ -1028,6 +1036,12 @@ impl WorkCounters {
+@@ -1766,6 +1774,12 @@ impl WorkCounters {
              .set(self.trim_deviation_bounds.get().saturating_add(1));
      }
  
@@ -235,7 +244,23 @@ index 47f89b958b..6da71929c3 100644
      /// Counts one point classified on the two faces a face was split into.
      pub(crate) fn add_split_face_classification(&self) {
          self.split_face_classifications
-@@ -2443,9 +2457,10 @@ mod tests {
+@@ -2063,6 +2077,7 @@ impl WorkCounters {
+             uv_trim_builds,
+             moved_edges_unproved,
+             trim_deviation_bounds,
++            read_only_face_point_classes,
+             split_face_classifications,
+             split_face_definitions,
+             fillet_split_face_classifications,
+@@ -2158,6 +2173,7 @@ impl WorkCounters {
+             uv_trim_builds,
+             moved_edges_unproved,
+             trim_deviation_bounds,
++            read_only_face_point_classes,
+             split_face_classifications,
+             split_face_definitions,
+             fillet_split_face_classifications,
+@@ -3777,9 +3793,10 @@ mod tests {
                  w.merge_record_visits(),
                  w.infinite_region_searches(),
                  w.curved_edge_runs(),
@@ -247,7 +272,7 @@ index 47f89b958b..6da71929c3 100644
          w.add_face_pair();
          w.add_face_pair();
          w.add_loop_classified();
-@@ -2461,11 +2476,13 @@ mod tests {
+@@ -3795,11 +3812,13 @@ mod tests {
          w.add_infinite_region_search();
          w.add_infinite_region_search();
          w.add_curved_edge_run();

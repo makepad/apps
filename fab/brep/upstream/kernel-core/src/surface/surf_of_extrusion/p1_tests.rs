@@ -128,6 +128,105 @@
         Curve::from(BSplineCurve::from_nurb(cur, 3, false))
     }
 
+    #[test]
+    fn tangent_extrusions_share_only_the_common_ruling() {
+        use crate::surface::bspline_coincide::extrusion::tangent_end;
+        let k = k();
+        // Sweep along X. The profiles run in opposite parameter directions
+        // and their common edge only spans the overlap of the two sweeps.
+        let profile = |x: f64, mid: f64, width: f64, height: f64, reverse: bool| {
+            let mut poles = vec![
+                CPoint::new(x, 0., 0., NOW),
+                CPoint::new(x, mid, 0., NOW),
+                CPoint::new(x, width, height, NOW),
+            ];
+            if reverse {
+                poles.reverse();
+            }
+            let net = NurbCurve::new(poles, 2, vec![2., 2., 2., 4., 4., 4.]).unwrap();
+            Curve::from(BSplineCurve::from_nurb(net, 3, false))
+        };
+        let a = profile(0., 1., 2., 4., false);
+        let b = profile(3., 0.5, 1., 1.00003, true);
+        let x = Vec3::new(1., 0., 0.);
+        let tol = 5e-6;
+        assert_eq!(tangent_end(&a, x, &b, -x, tol), Some([2., 4.]));
+        assert_eq!(tangent_end(&b, -x, &a, x, tol), Some([4., 2.]));
+        // A shorter copy and a gap below tolerance cannot certify separation.
+        for h in [1., 1.000001] {
+            let close = profile(3., 0.5, 1., h, true);
+            assert_eq!(tangent_end(&a, x, &close, -x, tol), None);
+        }
+        // (u+u², 2.25u²) is tangent to z=y² at 0 but crosses again at u=1/2.
+        let crossing = profile(3., 0.5, 2., 2.25, false);
+        assert_eq!(tangent_end(&a, x, &crossing, -x, tol), None);
+
+        let domain = Extent2d::from_bounds(2., 0., 4., 2.);
+        let a = SurfOfExtrusion::new(&k, a, Vec3::ZERO, x, domain, false).unwrap();
+        let b = SurfOfExtrusion::new(&k, b, 3. * x, -x, domain, true).unwrap();
+        for (first, second) in [(&a, &b), (&b, &a)] {
+            let r = first
+                .intersect_with_surf_of_extrusion(&k, second, Some(tol))
+                .unwrap();
+            assert!(!r.needs_more_intersections);
+            assert_eq!(r.curve_types, [TsectCurveType::Tangent]);
+            let [line] = r.curves_3d.as_slice() else {
+                panic!("expected one ruling")
+            };
+            let span = line.natural_interval();
+            let start = line.evaluate_point(&k, span.min()).unwrap();
+            let end = line.evaluate_point(&k, span.max()).unwrap();
+            assert!((start == x && end == 2. * x) || (start == 2. * x && end == x));
+        }
+    }
+
+    /// The same walls as the plain B-spline surfaces a record holds (#36877).
+    #[test]
+    fn tangent_b_spline_walls_share_only_the_common_ruling() {
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+        use crate::surface::surf_of_extrusion::p2::tangent_ruling;
+        use crate::surface::surface::Surface;
+        let k = k();
+        // The profile (0, 0), (0, mid), (width, height) swept from x = from
+        // to x = from + 2.
+        let wall = |from: f64, mid: f64, width: f64, height: f64| {
+            let row = |x: f64| {
+                vec![
+                    CPoint::new(x, 0., 0., NOW),
+                    CPoint::new(x, mid, 0., NOW),
+                    CPoint::new(x, width, height, NOW),
+                ]
+            };
+            let net = NurbSurface::new(
+                vec![row(from), row(from + 2.)],
+                1,
+                2,
+                vec![0., 0., 1., 1.],
+                vec![0., 0., 0., 1., 1., 1.],
+            )
+            .unwrap();
+            Surface::from(BSplineSurface::from_nurb(net, false))
+        };
+        let a = wall(0., 1., 2., 4.);
+        // half as wide, 3e-5 above a's y^2 at its far end
+        let b = wall(1., 0.5, 1., 1.00003);
+        for (first, second) in [(&a, &b), (&b, &a)] {
+            let r = tangent_ruling(&k, first, second, Some(5e-6))
+                .unwrap()
+                .unwrap();
+            assert_eq!(r.curve_types, [TsectCurveType::Tangent]);
+            // the ruling y = z = 0 over the shared x in [1, 2]
+            let span = r.curves_3d[0].natural_interval();
+            let start = r.curves_3d[0].evaluate_point(&k, span.min()).unwrap();
+            let end = r.curves_3d[0].evaluate_point(&k, span.max()).unwrap();
+            assert_eq!(start.x.min(end.x), 1.);
+            assert_eq!(start.x.max(end.x), 2.);
+        }
+        // coincident walls have no certified gap
+        let same = wall(1., 0.5, 1., 1.);
+        assert!(tangent_ruling(&k, &a, &same, Some(5e-6)).unwrap().is_none());
+    }
+
     /// check-once: a face whose surface is an extrusion (a plane or cylinder fillet's round
     /// among them) has a content digest, so the incremental body check keeps it clean: the same
     /// for its copy, another for another extrusion.

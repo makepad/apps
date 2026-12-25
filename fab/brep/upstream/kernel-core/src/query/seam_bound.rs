@@ -142,9 +142,9 @@ pub struct SeamAngleEnclosure {
 /// twice with the same arguments (fact 4, then facts 1 and 2 where fact 4 does not close),
 /// and the value kept is the one computed afresh, bit for bit.
 struct Side {
-    net: NetSurface,
+    net: NetSurface<'static>,
     w: NurbsCurve,
-    collapsed: Vec<(bool, bool, V3<f64>)>,
+    collapsed: Vec<(bool, bool, V3<Ivl>)>,
     last_gap: core::cell::Cell<Option<([u64; 2], Option<f64>)>>,
     last_reach: core::cell::Cell<Option<([u64; 5], Option<f64>)>>,
 }
@@ -774,7 +774,7 @@ fn partials_hull_over(
 /// [`FOOT_GROWTHS`] strips.
 fn apex_cones(
     net: &NetSurface,
-    (across_u, at_max, apex): (bool, bool, V3<f64>),
+    (across_u, at_max, a): (bool, bool, V3<Ivl>),
     (wu, wv): (Ivl, Ivl),
     gap: f64,
     c: V3<Ivl>,
@@ -806,11 +806,6 @@ fn apex_cones(
     if !(w_off.is_finite() && w_across.lo >= across.lo && w_across.hi <= across.hi) {
         return Ok(None);
     }
-    let a = V3 {
-        x: Ivl::from(apex.x),
-        y: Ivl::from(apex.y),
-        z: Ivl::from(apex.z),
-    };
     let Some(ca) = norm_hi(v_sub(c, a)) else {
         return Ok(None);
     };
@@ -1386,6 +1381,7 @@ pub fn seam_angle_within(
         .collect();
     let mut spent = 0_usize;
     while let Some((a, b, depth)) = stack.pop() {
+        k.check_cancelled(OP)?;
         if spent >= budget {
             return Ok(false);
         }

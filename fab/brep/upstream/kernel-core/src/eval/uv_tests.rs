@@ -21,6 +21,22 @@
     }
 
     #[test]
+    fn domain_clamping_propagates_one_nan_bound_in_each_direction() {
+        for bad in 0..2 {
+            for range in [(f64::NAN, 2.0), (-2.0, f64::NAN)] {
+                let mut dom = Domain {
+                    range: [Some((0.0, 1.0)), Some((-2.0, 2.0))],
+                    period: [None, None],
+                };
+                dom.range[bad] = Some(range);
+                let actual = dom.clamp([3.0, -3.0]);
+                assert!(actual[bad].is_nan(), "{bad}: {range:?} gave {actual:?}");
+                assert_eq!(actual[1 - bad], [1.0, -2.0][1 - bad]);
+            }
+        }
+    }
+
+    #[test]
     fn domain_clamping_retains_valid_and_unclamped_ranges() {
         let mut dom = Domain {
             range: [Some((2.0, -2.0)), Some((0.0, 1.0))],
@@ -34,10 +50,9 @@
         dom.period = [None, Some(1.0)];
         assert_eq!(dom.clamp([3.0, -3.0]), [3.0, -3.0]);
 
-        // min/max retain the finite endpoint when just one bound is NaN.
         dom.range = [Some((f64::NAN, 2.0)), Some((-2.0, f64::NAN))];
         dom.period = [None, None];
-        assert_eq!(dom.clamp([3.0, -3.0]), [2.0, -2.0]);
+        assert!(dom.clamp([3.0, -3.0]).iter().all(|x| x.is_nan()));
         dom.range = [Some((f64::NEG_INFINITY, f64::INFINITY)); 2];
         assert_eq!(dom.clamp([3.0, -3.0]), [3.0, -3.0]);
     }
@@ -272,6 +287,78 @@
         let tau = std::f64::consts::TAU;
         assert!((unwrap(0.1, tau - 0.1, Some(tau)) - (tau + 0.1)).abs() < 1e-12);
         assert_eq!(unwrap(0.1, 6.0, None), 0.1);
+    }
+
+    #[test]
+    fn project_cached_nurbs_starts_and_nearest_fast_path_match_fresh() {
+        // Bi-quadratic curved NURBS patch: verify cached `Nurbs::starts()` + single-nearest
+        // fast path in `project_with` produce bit-identical UV to fresh `Starts::default()`.
+        let knots = [
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        ];
+        let mut ctrl = Vec::with_capacity(9);
+        for iv in 0..3 {
+            let v = f64::from(iv) * 0.5;
+            for iu in 0..3 {
+                let u = f64::from(iu) * 0.5;
+                let z = 0.4 * (u - 0.5) * (u - 0.5) - 0.3 * (v - 0.5) * (v - 0.5) + 0.15 * u * v;
+                ctrl.push([u * 10.0, v * 10.0, z * 10.0, 1.0]);
+            }
+        }
+        let s = EvalSurface::nurbs([2, 2], knots, [3, 3], ctrl);
+        let dom = domain(&s);
+        for &(u, v, dz) in &[
+            (0.12, 0.87, 0.0),
+            (0.53, 0.41, 1e-5),
+            (0.95, 0.05, -2e-4),
+            (0.31, 0.69, 0.25),
+        ] {
+            let (base, _, _) = s.derivs(u, v).expect("evaluates");
+            let p = Vec3::new(base.x, base.y, base.z + dz);
+            for accept in [1e-3, 1e-6, f64::INFINITY] {
+                let via_cached = project(&s, &dom, p, None, accept);
+                let fresh_starts = Starts::default();
+                let via_fresh = project_with(&s, &dom, &fresh_starts, p, None, accept);
+                assert_eq!(
+                    via_cached.map(|q| [q[0].to_bits(), q[1].to_bits()]),
+                    via_fresh.map(|q| [q[0].to_bits(), q[1].to_bits()]),
+                    "mismatch at ({u}, {v}, dz={dz}, accept={accept})"
+                );
+            }
+        }
+    }
+
+    /// The spline's kept grid covers its own domain only: a projection over a corner of it
+    /// first must not leave a later whole-domain projection with that corner's starts.
+    #[test]
+    fn a_restricted_projection_does_not_narrow_the_kept_grid() {
+        let knots = [vec![0.0, 0.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]];
+        let ctrl = vec![
+            [0.0, 0.0, 0.0, 1.0],
+            [10.0, 0.0, 0.0, 1.0],
+            [0.0, 10.0, 0.0, 1.0],
+            [10.0, 10.0, 5.0, 1.0],
+        ];
+        let s = EvalSurface::nurbs([1, 1], knots, [2, 2], ctrl);
+        let full = domain(&s);
+        let corner = Domain {
+            range: [Some((0.0, 0.0)), Some((0.0, 0.0))],
+            period: full.period,
+        };
+        let kept =
+            |s: &EvalSurface| matches!(s, EvalSurface::Nurbs(n) if n.starts().0.get().is_some());
+        let off = Vec3::new(3.0, 4.0, 1.0);
+        let _ = project(&s, &corner, off, None, 1e-12);
+        assert!(
+            !kept(&s),
+            "a corner's grid is not kept for the whole spline"
+        );
+        let (far, _, _) = s.derivs(0.9, 0.8).expect("evaluates");
+        let fresh = project_with(&s, &full, &Starts::default(), far, None, 1e-9);
+        assert!(fresh.is_some());
+        assert_eq!(project(&s, &full, far, None, 1e-9), fresh);
+        assert!(kept(&s), "the whole domain's grid is kept");
     }
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

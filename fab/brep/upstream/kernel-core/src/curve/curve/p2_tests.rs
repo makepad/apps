@@ -505,6 +505,88 @@
         );
     }
 
+    /// #28764 (review): a drop's side is a pole only where the surface's own singularity test finds
+    /// its row collapsed, wherever the part lies. A unit square moved 1e9 from the origin has no
+    /// pole (a tolerance growing with the distance from the origin, 15 there, called its unit
+    /// sides collapsed), and a patch whose `v = 0` row is one point has its pole there as well.
+    #[test]
+    fn a_pole_is_judged_by_the_surface_not_by_its_distance_from_the_origin() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        let k = Kernel::default();
+        for o in [Vec3::ZERO, Vec3::new(1e9, 1e9, 1e9)] {
+            let square = BSplineSurface::create_bilinear_surface(
+                o,
+                o + Vec3::X,
+                o + Vec3::Y,
+                o + Vec3::new(1.0, 1.0, 0.0),
+            )
+            .unwrap();
+            let (mut square_natural_domain, mut square_pole_sides) = (None, None);
+            for uv in [
+                Point2::new(0.5, 0.0),
+                Point2::new(0.0, 0.5),
+                Point2::new(1.0, 1.0),
+            ] {
+                assert!(
+                    !on_pole(
+                        &k,
+                        &square,
+                        &square.natural_uv_domain(),
+                        uv,
+                        &mut square_natural_domain,
+                        &mut square_pole_sides
+                    )
+                    .unwrap(),
+                    "square at {o:?}: {uv:?} called a pole"
+                );
+            }
+            let pole = BSplineSurface::create_bilinear_surface(
+                o,
+                o,
+                o + Vec3::Y,
+                o + Vec3::new(1.0, 1.0, 0.0),
+            )
+            .unwrap();
+            let (mut pole_natural_domain, mut pole_pole_sides) = (None, None);
+            assert!(
+                on_pole(
+                    &k,
+                    &pole,
+                    &pole.natural_uv_domain(),
+                    Point2::new(0.3, 0.0),
+                    &mut pole_natural_domain,
+                    &mut pole_pole_sides,
+                )
+                .unwrap(),
+                "pole at {o:?} missed"
+            );
+            assert!(
+                !on_pole(
+                    &k,
+                    &pole,
+                    &pole.natural_uv_domain(),
+                    Point2::new(0.3, 0.5),
+                    &mut pole_natural_domain,
+                    &mut pole_pole_sides,
+                )
+                .unwrap(),
+                "inside at {o:?} called a pole"
+            );
+            assert!(
+                !on_pole(
+                    &k,
+                    &pole,
+                    &pole.natural_uv_domain(),
+                    Point2::new(0.3, 1.0),
+                    &mut pole_natural_domain,
+                    &mut pole_pole_sides,
+                )
+                .unwrap(),
+                "far side at {o:?} called a pole"
+            );
+        }
+    }
+
     #[test]
     fn split_and_surface_distance() {
         let k = Kernel::default();
@@ -922,6 +1004,30 @@
                 opt_vectors: &vecs,
             };
             gs_on.solve_it(&req_on, &mut sols_on).unwrap();
+        }
+    }
+
+    #[test]
+    fn evaluate_into_line_matches_evaluate_bit_for_bit() {
+        let k = Kernel::default();
+        let line = Curve::from(Line::from_points(
+            Point3::new(1.25, -2.5, 3.75),
+            Point3::new(11.25, 7.5, -6.25),
+            3,
+        ));
+        for t in [0.0, 0.25, 0.5, 1.0] {
+            for nd in 0..=3 {
+                let want = line.evaluate(&k, t, nd, true, false).unwrap();
+                let mut got = vec![Vec3::new(99.0, 99.0, 99.0); nd + 1];
+                line.evaluate_into(&k, t, true, false, &mut got).unwrap();
+                assert_eq!(got.len(), want.len());
+                for (g, w) in got.iter().zip(&want) {
+                    assert_eq!(
+                        [g.x.to_bits(), g.y.to_bits(), g.z.to_bits()],
+                        [w.x.to_bits(), w.y.to_bits(), w.z.to_bits()]
+                    );
+                }
+            }
         }
     }
 

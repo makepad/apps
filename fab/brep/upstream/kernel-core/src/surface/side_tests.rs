@@ -9,6 +9,76 @@
         Kernel::default()
     }
 
+    /// [`cut`] as the textbook writes it, each level in a list of its own.
+    fn cut_by_levels(piece: &[[f64; 4]], lo: f64, hi: f64) -> Piece {
+        let split = |c: &[[f64; 4]], t: f64, left: bool| -> Piece {
+            let mut level = c.to_vec();
+            let (mut l, mut r) = (Vec::new(), Vec::new());
+            while let (Some(&f), Some(&e)) = (level.first(), level.last()) {
+                l.push(f);
+                r.push(e);
+                level = level
+                    .iter()
+                    .zip(level.iter().skip(1))
+                    .map(|(x, y)| {
+                        let mut c = [0.0; 4];
+                        for (ci, (xi, yi)) in c.iter_mut().zip(x.iter().zip(y)) {
+                            *ci = xi * (1.0 - t) + yi * t;
+                        }
+                        c
+                    })
+                    .collect();
+            }
+            r.reverse();
+            if left {
+                l
+            } else {
+                r
+            }
+        };
+        let mut c = if hi < 1.0 {
+            split(piece, hi, true)
+        } else {
+            piece.to_vec()
+        };
+        if lo > 0.0 {
+            c = split(&c, lo / hi, false);
+        }
+        c
+    }
+
+    #[test]
+    fn a_cut_written_over_itself_is_the_cut_level_by_level_to_the_bit() {
+        // points of mixed size and sign, so that a sum taken in another order would show
+        let point = |i: usize| {
+            let x = i as f64;
+            [
+                (x * x * 0.37).fract() * 2e3 - 1e3,
+                (x * 0.61).fract() / 7.0,
+                x * x / 3.0 - 11.0,
+                0.6 + (x * 0.29).fract(),
+            ]
+        };
+        let bits = |c: &[[f64; 4]]| c.iter().flatten().map(|x| x.to_bits()).collect::<Vec<_>>();
+        // one buffer for them all, longer and shorter pieces in turn
+        let mut kept = Piece::new();
+        for points in [4, 1, 9, 2, 6, 3, 0] {
+            let piece: Piece = (0..points).map(point).collect();
+            for (lo, hi) in [
+                (0.0, 1.0),
+                (0.0, 0.37),
+                (0.61, 1.0),
+                (0.1, 0.9),
+                (0.5, 0.5 + 1.0 / 4096.0),
+            ] {
+                let apart = cut_by_levels(&piece, lo, hi);
+                assert_eq!(bits(&cut(&piece, lo, hi)), bits(&apart));
+                cut_into(&piece, lo, hi, &mut kept);
+                assert_eq!(bits(&kept), bits(&apart), "{points} points, {lo} to {hi}");
+            }
+        }
+    }
+
     fn sphere(r: f64, lon: [f64; 2], lat: [f64; 2]) -> Surface {
         let opts = SphereOptions {
             swap_uv: false,

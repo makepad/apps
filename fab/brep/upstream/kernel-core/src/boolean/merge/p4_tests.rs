@@ -2,6 +2,163 @@
     use super::*;
 
     #[test]
+    fn boolean_live_faces_receive_decisions_on_both_operands() {
+        use crate::primitive::api_primitives::create_box;
+        let mut k = Kernel::default();
+        let mut outer = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let mut inner = create_box(&mut k, Point3::new(2.0, 2.0, 2.0), 2.0, 2.0, 2.0).unwrap();
+        let kernels = BooleanKernels {
+            primary: &mut k,
+            other: None,
+        };
+        let candidates = [
+            bp::faces(&outer, None).unwrap(),
+            bp::faces(&inner, None).unwrap(),
+        ];
+        let mut faces = Faces::default();
+        decide_live_faces(
+            &kernels,
+            &mut outer,
+            &mut inner,
+            BooleanOperation::Difference,
+            &mut faces,
+            &candidates,
+        )
+        .unwrap();
+        assert_eq!(faces.keep.len(), outer.face_list().len());
+        assert_eq!(faces.other_keep.len(), inner.face_list().len());
+        assert!(faces.delete.is_empty());
+        assert!(faces.other_delete.is_empty());
+        // A second completion pass preserves every existing decision.
+        let before = (faces.keep.clone(), faces.other_keep.clone());
+        decide_live_faces(
+            &kernels,
+            &mut outer,
+            &mut inner,
+            BooleanOperation::Difference,
+            &mut faces,
+            &candidates,
+        )
+        .unwrap();
+        assert_eq!((faces.keep, faces.other_keep), before);
+    }
+
+    /// #38338: two boxes that share a face, both faces undecided. Cut from each other they face
+    /// opposite ways, so the difference keeps one copy: the primary's, whether it was decided or
+    /// left undecided (it then stays), and the other's only where the primary's is deleted. With
+    /// both kept the wall would be there twice. Two that face the same way both go.
+    #[test]
+    fn a_coincident_pair_left_undecided_keeps_one_copy() {
+        use crate::primitive::api_primitives::create_box;
+        // the face of `b` in the plane x = 10
+        let at_ten = |k: &Kernel, b: &Brep| -> FaceId {
+            let faces = bp::faces(b, None).unwrap();
+            let on = |f: &FaceId| {
+                let points = face_boundary_points(k, b, *f).unwrap();
+                points.iter().all(|p| (p.x - 10.0).abs() < 1e-9)
+            };
+            faces.into_iter().find(on).unwrap()
+        };
+        let mut k = Kernel::default();
+        let mut a = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let mut beside = create_box(&mut k, Point3::new(10.0, 0.0, 0.0), 10.0, 10.0, 10.0).unwrap();
+        let mut inside = create_box(&mut k, Point3::new(5.0, 0.0, 0.0), 5.0, 10.0, 10.0).unwrap();
+        let (fa, fb, fi) = (at_ten(&k, &a), at_ten(&k, &beside), at_ten(&k, &inside));
+        let kernels = BooleanKernels {
+            primary: &mut k,
+            other: None,
+        };
+        let mut decided = |other: &mut Brep, candidates: [Vec<FaceId>; 2], mut faces: Faces| {
+            decide_live_faces(
+                &kernels,
+                &mut a,
+                other,
+                BooleanOperation::Difference,
+                &mut faces,
+                &candidates,
+            )
+            .unwrap();
+            faces
+        };
+
+        let both = decided(&mut beside, [vec![fa], vec![fb]], Faces::default());
+        assert_eq!(both.keep, vec![fa]);
+        assert!(both.delete.is_empty() && both.other_keep.is_empty());
+        assert_eq!(both.other_delete, vec![fb]);
+
+        let left = decided(&mut beside, [Vec::new(), vec![fb]], Faces::default());
+        assert!(left.keep.is_empty() && left.other_keep.is_empty());
+        assert_eq!(left.other_delete, vec![fb]);
+
+        let deleted = Faces {
+            delete: vec![fa],
+            ..Faces::default()
+        };
+        let made = decided(&mut beside, [vec![fa], vec![fb]], deleted);
+        assert_eq!((made.delete, made.other_keep), (vec![fa], vec![fb]));
+        assert!(made.keep.is_empty() && made.other_delete.is_empty());
+
+        let same = decided(&mut inside, [vec![fa], vec![fi]], Faces::default());
+        assert!(same.keep.is_empty() && same.other_keep.is_empty());
+        assert_eq!((same.delete, same.other_delete), (vec![fa], vec![fi]));
+    }
+
+    #[test]
+    fn live_face_completion_only_visits_candidates_and_preserves_inconclusive_faces() {
+        use crate::primitive::api_primitives::create_box;
+        let mut k = Kernel::default();
+        let mut outer = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let mut inner = create_box(&mut k, Point3::new(2.0, 2.0, 2.0), 2.0, 2.0, 2.0).unwrap();
+        let selected = outer.face_list()[0];
+        let inconclusive = outer.face_list()[1];
+        // A face whose interior cannot be computed supplies no additional proof.
+        outer.face_mut(inconclusive).unwrap().surface = None;
+        let kernels = BooleanKernels {
+            primary: &mut k,
+            other: None,
+        };
+        let candidates = [vec![selected, inconclusive], Vec::new()];
+        let mut faces = Faces::default();
+        decide_live_faces(
+            &kernels,
+            &mut outer,
+            &mut inner,
+            BooleanOperation::Difference,
+            &mut faces,
+            &candidates,
+        )
+        .unwrap();
+        assert_eq!(faces.keep, vec![selected]);
+        assert!(faces.delete.is_empty());
+        assert!(faces.other_keep.is_empty());
+        assert!(faces.other_delete.is_empty());
+        // Construction merges keep their existing policy, even with candidates.
+        let mut construction = Faces::default();
+        for operation in [
+            BooleanOperation::Union,
+            BooleanOperation::Intersection,
+            BooleanOperation::Merge,
+            BooleanOperation::PartialMerge,
+            BooleanOperation::Slice,
+            BooleanOperation::ExclusiveOr,
+        ] {
+            decide_live_faces(
+                &kernels,
+                &mut outer,
+                &mut inner,
+                operation,
+                &mut construction,
+                &candidates,
+            )
+            .unwrap();
+        }
+        assert!(construction.keep.is_empty());
+        assert!(construction.delete.is_empty());
+        assert!(construction.other_keep.is_empty());
+        assert!(construction.other_delete.is_empty());
+    }
+
+    #[test]
     fn paired_mark_contexts_survive_a_failing_action() {
         {
             let mut first = Kernel::default();
@@ -135,6 +292,113 @@
         // a boundary that reaches a quarter turn from its mean direction is not bounded
         let wide = on(5.0, 0.0, &[-1.6, 0.0, 1.6], &[0.0, 10.0]);
         assert_eq!(cone_box_gap(cylinder, tangent, &wide, 0.0), None);
+    }
+
+    /// The interior of a cubic with both ends on a plane need not lie on it. A
+    /// patch's certificate must enclose that bow, and must restrict the net to the
+    /// face's UV domain rather than bounding the whole parent surface.
+    #[test]
+    fn a_spline_patch_plane_bound_covers_the_interior_and_uses_the_face_domain() {
+        use crate::geom::extent2d::Extent2d;
+        use crate::nurbs::b_spline_curve::KnotType;
+        use crate::nurbs::b_spline_surface::p1::{BSplineSurfaceForm, CanonicalSurfaceData};
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::surface::surface::Surface;
+
+        let k = Kernel::default();
+        let make = |heights: [f64; 4]| {
+            let mut points = Vec::new();
+            for x in [0.0, 1.0] {
+                for (i, &z) in heights.iter().enumerate() {
+                    points.push(Point3::new(x, i as f64 / 3.0, z));
+                }
+            }
+            Surface::from(
+                BSplineSurface::create_canonical(&CanonicalSurfaceData {
+                    u_degree: 1,
+                    v_degree: 3,
+                    control_points: &points,
+                    form: BSplineSurfaceForm::Unspecified,
+                    u_multiplicities: &[2, 2],
+                    v_multiplicities: &[4, 4],
+                    u_knots: &[0.0, 1.0],
+                    v_knots: &[0.0, 1.0],
+                    knot_type: KnotType::PiecewiseBezierKnots,
+                    weights: None,
+                    uv_domain: None,
+                })
+                .unwrap(),
+            )
+        };
+        let full = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        // z(v) = 12e-6 v(1-v), whose maximum is 3e-6, not zero.
+        let bow = make([0.0, 4e-6, 4e-6, 0.0]);
+        let gap = spline_patch_gap_to_plane(&k, &bow, &full, Vec3::ZERO, Vec3::Z)
+            .unwrap()
+            .unwrap();
+        assert!((3e-6..5e-6).contains(&gap), "{gap}");
+        // z(v) = v^3; only the face v in [0, .01] lies within 1.01e-6.
+        let cubic = make([0.0, 0.0, 0.0, 1.0]);
+        let thin = Extent2d::from_bounds(0.0, 0.0, 1.0, 0.01);
+        let gap = spline_patch_gap_to_plane(&k, &cubic, &thin, Vec3::ZERO, Vec3::Z)
+            .unwrap()
+            .unwrap();
+        assert!((1e-6..1.01e-6).contains(&gap), "{gap}");
+        let whole = spline_patch_gap_to_plane(&k, &cubic, &full, Vec3::ZERO, Vec3::Z)
+            .unwrap()
+            .unwrap();
+        assert!(whole >= 1.0, "{whole}");
+    }
+
+    /// The profile has z(t) = 12e-6 t(1-t). Sweeping it through a full
+    /// turn leaves its interior maximum at 3e-6 although both rims have z = 0.
+    #[test]
+    fn a_revolution_face_gap_covers_the_spline_profile_between_its_rims() {
+        use crate::curve::curve::Curve;
+        use crate::nurbs::b_spline_curve::{
+            BSplineCurve, BSplineCurveForm, CanonicalData, KnotType,
+        };
+        use crate::surface::surf_of_revolution::SurfOfRevolution;
+        use crate::surface::surface::{Surface, SurfaceKind};
+
+        let k = Kernel::default();
+        let points = [
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(2.0, 0.0, 4e-6),
+            Point3::new(3.0, 0.0, 4e-6),
+            Point3::new(4.0, 0.0, 0.0),
+        ];
+        let profile = Curve::from(
+            BSplineCurve::create_canonical(&CanonicalData {
+                dim: 3,
+                degree: 3,
+                control_points: &points,
+                form: BSplineCurveForm::Unspecified,
+                knot_multiplicities: &[4, 4],
+                knots: &[0.0, 1.0],
+                knot_type: KnotType::PiecewiseBezierKnots,
+                weights: None,
+                trim: None,
+            })
+            .unwrap(),
+        );
+        for swap in [false, true] {
+            let surface = Surface::from(
+                SurfOfRevolution::create_canonical(&k, profile.clone(), Vec3::ZERO, Vec3::Z, swap)
+                    .unwrap(),
+            );
+            assert!(matches!(surface.kind(), SurfaceKind::SurfOfRevolution(_)));
+            let domain = surface.natural_uv_domain_with_nurb(&k).unwrap();
+            let gap = spline_patch_gap_to_plane(&k, &surface, &domain, Vec3::ZERO, Vec3::Z)
+                .unwrap()
+                .unwrap();
+            assert!((3e-6..5e-6).contains(&gap), "{gap}");
+            // A full revolution reaches x = -4 too, not only the profile at x > 0.
+            let radial = spline_patch_gap_to_plane(&k, &surface, &domain, Vec3::ZERO, Vec3::X)
+                .unwrap()
+                .unwrap();
+            assert!(radial >= 4.0, "{radial}");
+        }
     }
 
     /// #17118: a face counts as a copy of part of its partner only when its boundary lies within
@@ -272,6 +536,97 @@
         assert_eq!(faces.other_delete, [q2]);
         assert_eq!(faces.kept_patches, [(q1, kept)]);
         assert!(faces.tangent_patches.is_empty());
+        kernels
+            .mark_action(|contexts| lock.release(contexts))
+            .unwrap();
+    }
+
+    /// Reverse-order dependency chain and mixed forward/backward wakes match pass-by-pass
+    /// fixed-point order while resolving in O((P + F) log(P + F)) time (#35730).
+    #[test]
+    fn resolve_tangent_patches_matches_pass_order_on_reverse_chain() {
+        let mut first = Kernel::default();
+        let mut second = Kernel::default();
+        first.context.set_doing_boolean(true);
+        let mut kernels = BooleanKernels {
+            primary: &mut first,
+            other: Some(&mut second),
+        };
+        let mut lock = kernels
+            .mark_action(|contexts| MarkLock::new_pair(contexts, 0, 1))
+            .unwrap();
+        kernels
+            .mark_action(|contexts| lock.new_mark(contexts))
+            .unwrap();
+        let marks = (lock.mark_type1(), lock.mark_type2());
+
+        // Chain of alternating primary <-> other patches stored in reverse dependency order,
+        // plus an unresolvable patch, a `keep: None` patch, and a forward wake in pass 1.
+        let n = 500u32;
+        let mut patches = Vec::new();
+        for i in (0..n).rev() {
+            let p_cur = FaceId::from_index(i + 1);
+            let p_next = FaceId::from_index(i + 2);
+            let q_cur = FaceId::from_index(i + 1);
+            // p_cur depends on q_cur (reverse = false), q_cur depends on p_next (reverse = true)
+            patches.push(TangentPatch {
+                reverse: false,
+                pf: p_cur,
+                of: q_cur,
+                keep: Some(true),
+            });
+            patches.push(TangentPatch {
+                reverse: true,
+                pf: p_next,
+                of: q_cur,
+                keep: Some(true),
+            });
+        }
+        // Extra forward-wake pair: once p_1 resolves, q_extra (placed after it) wakes in the same pass.
+        let q_extra = FaceId::from_index(n + 10);
+        patches.push(TangentPatch {
+            reverse: true,
+            pf: FaceId::from_index(1),
+            of: q_extra,
+            keep: Some(false),
+        });
+        patches.push(TangentPatch {
+            reverse: false,
+            pf: FaceId::from_index(n + 20),
+            of: FaceId::from_index(n + 20),
+            keep: None,
+        });
+        patches.push(TangentPatch {
+            reverse: true,
+            pf: FaceId::from_index(n + 30),
+            of: FaceId::from_index(n + 31),
+            keep: Some(true),
+        });
+
+        let seed = FaceId::from_index(n + 1);
+        let mut state = ManifoldState::default();
+        let mut faces = Faces {
+            keep: vec![seed],
+            tangent_patches: patches,
+            ..Faces::default()
+        };
+        resolve_tangent_patches(&kernels, &mut state, &mut faces, marks);
+
+        // Seed is kept; each reverse=true patch with keep=true deletes q_i, which causes the
+        // reverse=false patch with keep=true to keep p_i in strict descending order n..=1.
+        let mut expected_keep = vec![seed];
+        for i in (1..=n).rev() {
+            expected_keep.push(FaceId::from_index(i));
+        }
+        let expected_other_delete: Vec<FaceId> = (1..=n).rev().map(FaceId::from_index).collect();
+        assert_eq!(faces.keep, expected_keep);
+        assert!(faces.delete.is_empty());
+        assert_eq!(faces.other_delete, expected_other_delete);
+        // p_1 is kept and keep=false -> q_extra is kept with partner p_1.
+        assert_eq!(faces.other_keep, vec![q_extra]);
+        assert_eq!(faces.kept_patches, vec![(q_extra, FaceId::from_index(1))]);
+        assert!(faces.tangent_patches.is_empty());
+
         kernels
             .mark_action(|contexts| lock.release(contexts))
             .unwrap();
@@ -492,6 +847,54 @@
             .filter(|x| !large_del.contains(x))
             .collect();
         assert_eq!(large_case, expected_large);
+    }
+
+    /// #35699: a merge that fails after leaving out an edge definition keeps the left-out
+    /// edge, caused by the imprint's error, at the root of its chain; the error keeps its
+    /// operation, reason, status, class and words before it. Nothing left out, or a drop
+    /// that is classed, leaves the error as it is.
+    #[test]
+    fn a_left_out_edge_roots_a_later_failure_and_changes_nothing_else() {
+        use crate::error::topology::TopologyFailure;
+        let dropped = SolidError::topology(
+            "topology::proto_topology::p2::imprint_edge_definition",
+            TopologyFailure::NoFinalVertexAtEnd,
+        );
+        let open = SolidError::boolean(OP, BooleanFailure::EdgeNotSplit);
+        let sector = Failure::new(
+            "boolean::merge::p2::make_faceuse",
+            BooleanFailure::NoRadialEdgeUse,
+        )
+        .caused_by(SolidError::topology(
+            "topology::edge",
+            TopologyFailure::NoRadialSectorBetween,
+        ))
+        .into_error();
+        for later in [open, sector] {
+            let rooted = rooted_in_left_out_edge(later.clone(), Some(dropped.clone()));
+            assert_ne!(rooted, later);
+            assert_eq!(rooted.operation(), later.operation());
+            assert_eq!(rooted.boolean_failure(), later.boolean_failure());
+            assert_eq!(rooted.sm_status(), later.sm_status());
+            assert_eq!(rooted.kind(), later.kind());
+            assert_eq!(rooted.class(), later.class());
+            assert_eq!(rooted.is_status_answer(), later.is_status_answer());
+            assert_eq!(rooted.is_port_failure(), later.is_port_failure());
+            assert_eq!(rooted.root_cause(), &dropped);
+            let left_out = std::iter::successors(Some(&rooted), |e| e.cause())
+                .find(|e| e.boolean_failure() == Some(&BooleanFailure::IntersectionEdgeLeftOut));
+            assert_eq!(left_out.and_then(SolidError::cause), Some(&dropped));
+            let text = rooted.to_string();
+            assert!(text.starts_with(&later.to_string()), "{text}");
+            assert!(
+                text.contains("could not be placed on the faces it lies in"),
+                "{text}"
+            );
+        }
+        let later = SolidError::boolean(OP, BooleanFailure::EdgeNotSplit);
+        assert_eq!(rooted_in_left_out_edge(later.clone(), None), later);
+        let defect = SolidError::boolean_defect(OP, BooleanStage::Merge, "a link is gone");
+        assert_eq!(rooted_in_left_out_edge(later.clone(), Some(defect)), later);
     }
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

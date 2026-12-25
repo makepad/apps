@@ -90,6 +90,26 @@ pub fn normal_section(d: &Partials, normal: Vec3, direction: Vec3) -> Option<Sec
     jet.values().iter().all(|x| x.is_finite()).then_some(jet)
 }
 
+/// The two principal curvatures `[k1, k2]` (1/mm, `k1 >= k2`) at the point of `d` (`d[i][j]` the
+/// derivative `i` times in u and `j` times in v), signed positive where the surface bends towards
+/// its natural normal `r_u × r_v`: the surface evaluator's own
+/// ([`crate::surface::surface::p2::evaluate_geometric`]), from the first and second derivatives.
+/// `None` where the normal is zero (a pole, a degenerate point), where the evaluator refuses the
+/// fundamental forms, or where a value is not finite.
+pub fn principal_curvatures(d: &Partials) -> Option<[f64; 2]> {
+    // Only the first and second derivatives; [2][2] is where the evaluator looks for a stored
+    // normal, which a table of partials does not hold.
+    let [[p, rv, rvv, ..], [ru, ruv, ..], [ruu, ..], ..] = *d;
+    let mut eval = [
+        [p, rv, rvv],
+        [ru, ruv, Vec3::ZERO],
+        [ruu, Vec3::ZERO, Vec3::ZERO],
+    ];
+    let g = crate::surface::surface::p2::evaluate_geometric(&mut eval).ok()?;
+    let k = [g.principle_curvature1, g.principle_curvature2];
+    k.iter().all(|x| x.is_finite()).then_some(k)
+}
+
 /// `Σ_{2 ≤ i+j ≤ 4} d[i][j] du^i dv^j / (i! j!)`, as a series in `x`.
 fn nonlinear(d: &Partials, du: &Series<f64>, dv: &Series<f64>) -> Option<Series<Vec3>> {
     let pu = powers(du);

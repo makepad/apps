@@ -1,6 +1,74 @@
 
     use super::*;
 
+    /// The control-point bound of a rail on its row's knots holds only for two polynomial curves
+    /// of one degree on one knot vector: a rational row, other knots or a 2D curve get none (the
+    /// caller then takes the certified Hausdorff distance).
+    #[test]
+    fn a_rail_is_bounded_by_its_points_only_on_its_rows_knots_and_weights() {
+        use crate::nurbs::crv_basic::Curve as NlCurve;
+        use crate::nurbs::math::{CPoint, NOW, NOZ};
+        let cubic = |pts: &[[f64; 4]], knots: &[f64]| {
+            NlCurve::new(
+                pts.iter()
+                    .map(|p| CPoint::new(p[0], p[1], p[2], p[3]))
+                    .collect(),
+                3,
+                knots.to_vec(),
+            )
+            .unwrap()
+        };
+        let knots = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let rail = cubic(
+            &[
+                [0.0, 0.0, 0.0, NOW],
+                [1.0, 1.0, 0.0, NOW],
+                [2.0, 1.0, 0.0, NOW],
+                [3.0, 0.0, 0.0, NOW],
+            ],
+            &knots,
+        );
+        let near = cubic(
+            &[
+                [0.0, 0.0, 0.0, NOW],
+                [1.0, 1.0, 1e-9, NOW],
+                [2.0, 1.0, 0.0, NOW],
+                [3.0, 0.0, 0.0, NOW],
+            ],
+            &knots,
+        );
+        let h = shared_knot_distance(&rail, &near).unwrap();
+        assert!((1e-9..1.1e-9).contains(&h), "{h}");
+        assert_eq!(shared_knot_distance(&rail, &rail), Some(0.0));
+        // a rational row of the same points: weights other than none, no such bound
+        let rational = cubic(
+            &[
+                [0.0, 0.0, 0.0, 1.0],
+                [2.0, 2.0, 0.0, 2.0],
+                [2.0, 1.0, 0.0, 1.0],
+                [3.0, 0.0, 0.0, 1.0],
+            ],
+            &knots,
+        );
+        assert_eq!(shared_knot_distance(&rail, &rational), None);
+        assert_eq!(shared_knot_distance(&rational, &rail), None);
+        // other knots, and a 2D curve
+        let split = NlCurve::new(
+            rail.cpts().to_vec(),
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 2.0, 2.0, 2.0, 2.0],
+        )
+        .unwrap();
+        assert_eq!(shared_knot_distance(&rail, &split), None);
+        let flat: Vec<CPoint> = rail
+            .cpts()
+            .iter()
+            .map(|p| CPoint::new(p.x, p.y, NOZ, NOW))
+            .collect();
+        let flat = NlCurve::new(flat, 3, knots.to_vec()).unwrap();
+        assert_eq!(shared_knot_distance(&flat, &flat), None);
+    }
+
     fn square(z: f64) -> BSplineSurface {
         BSplineSurface::create_bilinear_surface(
             Point3::new(0.0, 0.0, z),
@@ -196,12 +264,29 @@
             assert_eq!(chamfer_of_db(kind, sizes).unwrap(), c);
         }
         assert_eq!(local.scaled(3.0).constant_setback(), Some(3.0 * 0.2));
-        assert!(
-            ChamferDefinition::new(ChamferSize::Distances([0.2, 0.3]), wedge)
+        // two setbacks that differ are held at every station too (T-7073): code 7, kept
+        let two = ChamferDefinition::new(ChamferSize::Distances([0.2, 0.3]), wedge)
+            .unwrap()
+            .at_every_station()
+            .unwrap();
+        assert_eq!(two.constant_setback(), None);
+        assert_eq!(two.station_setbacks(), Some([0.2, 0.3]));
+        let (kind, sizes) = chamfer_to_db(&two);
+        assert_eq!((kind, sizes), (7, [0.2, 0.3, wedge]));
+        assert_eq!(chamfer_of_db(kind, sizes).unwrap(), two);
+        // a chord or a distance and an angle is not held station by station
+        for size in [
+            ChamferSize::Chord(0.2),
+            ChamferSize::DistanceAngle {
+                distance: 0.2,
+                angle: 0.25 * crate::math::PI,
+            },
+        ] {
+            assert!(ChamferDefinition::new(size, wedge)
                 .unwrap()
                 .at_every_station()
-                .is_err()
-        );
+                .is_err());
+        }
     }
 
     #[test]
@@ -213,8 +298,16 @@
             .at_every_station()
             .unwrap();
         let blend = chord(&k, 0, local.offsets().unwrap(), Some(local)).unwrap();
+        // two setbacks that differ are a station-by-station chamfer too (T-7073): changed to
+        // them, it is still one, and taken with their offsets (refused with the old ones)
+        let mut two = *blend.chamfer().unwrap();
+        two.size = ChamferSize::Distances([0.2, 0.3]);
+        assert!(chord(&k, 0, two.offsets().unwrap(), Some(two)).is_ok());
+        assert!(matches!(
+            chord(&k, 0, local.offsets().unwrap(), Some(two)),
+            Err(SolidError::InvalidInput { .. })
+        ));
         for size in [
-            ChamferSize::Distances([0.2, 0.3]),
             ChamferSize::Chord(0.2),
             ChamferSize::DistanceAngle {
                 distance: 0.2,
@@ -469,6 +562,34 @@
     }
 
     #[test]
+    fn certified_net_bound_rejects_uncertified_blend_and_covering_scope() {
+        let k = Kernel::default();
+        let mut pb = blend(&k, 1, [1.0, -1.0], [2.0, 2.0], 1e-6).unwrap();
+        let bound = pb.bound();
+        let certified_surf = Surface::from(pb.clone());
+        assert_eq!(
+            crate::heal::gap::certified_net_bound(&k, &certified_surf),
+            Some(bound)
+        );
+        // When the active NetScope already answers from the net, return None so callers
+        // do not re-enter NetScope redundantly.
+        assert_eq!(
+            NetScope::with_net(&k, || crate::heal::gap::certified_net_bound(
+                &k,
+                &certified_surf
+            )),
+            None
+        );
+        // An uncertified blend holds only an estimated bound and must fall through to exact S.
+        pb.mark_uncertified();
+        let uncertified_surf = Surface::from(pb);
+        assert_eq!(
+            crate::heal::gap::certified_net_bound(&k, &uncertified_surf),
+            None
+        );
+    }
+
+    #[test]
     fn the_crease_threshold_is_a_lower_bound_on_the_g1_sine() {
         let library = det::sin(crate::geom::tol::ANG_TOL_DEG * (std::f64::consts::PI / 180.0));
         let lower = sin_turn_lower();
@@ -549,6 +670,57 @@
             let low = segment_distance_lower(p, q);
             assert!(low <= d && low > d * (1.0 - 1e-14), "{p:?} {q:?} {low} {d}");
         }
+    }
+
+    /// A round's net bent at a station, its rails turning there: degree 1 along the rails,
+    /// so each interior knot is a C0 station. The knot is listed where the rails turn by
+    /// more than the check's [`crate::geom::tol::ANG_TOL_DEG`] (the 1.6 degrees of the arch
+    /// running into its leaning sides), and not where they run straight on or turn by less.
+    #[test]
+    fn a_round_is_split_where_its_rails_turn_past_the_checks_angle() {
+        use crate::nurbs::crv_basic::Curve as NlCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+        let k = Kernel::default();
+        let net = |degrees: f64| {
+            let (s, c) = det::sin_cos(degrees.to_radians());
+            let rail = NlCurve::new(
+                vec![
+                    CPoint::new(0.0, 0.0, 0.0, NOW),
+                    CPoint::new(5.0, 0.0, 0.0, NOW),
+                    CPoint::new(5.0 + 5.0 * c, 5.0 * s, 0.0, NOW),
+                ],
+                1,
+                vec![0.0, 0.0, 0.5, 1.0, 1.0],
+            )
+            .unwrap();
+            let mut rail = BSplineCurve::from_gw_nurb(3, &rail);
+            BSplineSurface::create_linear_sweep(&mut rail, Vec3::new(0.0, 0.0, 1.0)).unwrap()
+        };
+        let creases = |degrees: f64| {
+            let s0 = Surface::from(square(0.0));
+            let s1 = Surface::from(square(1.0));
+            let (leader, seed0, seed1) = (line(), line(), line());
+            let input = BlendDefinitionInput {
+                supports: [&s0, &s1],
+                sides: [1.0, 1.0],
+                offsets: [2.0, 2.0],
+                law: None,
+                order: 1,
+                thumbweight: 0.0,
+                leader: &leader,
+                seeds: [&seed0, &seed1],
+                bound: 1e-6,
+                chamfer: None,
+            };
+            let pb = ProceduralBlend::create(&k, &net(degrees), &input, |_, w| w < 1.0).unwrap();
+            let (u, v) = pb.rail_creases().unwrap();
+            u.into_iter().chain(v).collect::<Vec<f64>>()
+        };
+        assert_eq!(creases(1.6), [0.5]);
+        assert_eq!(creases(-1.6), [0.5]);
+        assert_eq!(creases(20.0), [0.5]);
+        assert_eq!(creases(0.0), Vec::<f64>::new());
+        assert_eq!(creases(0.1), Vec::<f64>::new());
     }
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

@@ -74,6 +74,126 @@
             .any(|&v| at(&b, v).distance(inner) < 1e-9));
     }
 
+    /// Review 6470677437 of #37141: only the faces next to a closed strip are made to meet on its
+    /// middle line. On a box, the faces next to its top are its four sides, not its bottom, and
+    /// not a side that closed too.
+    #[test]
+    fn the_faces_next_to_a_closed_face_are_those_that_met_it_in_the_input() {
+        use crate::primitive::api_primitives::create_box;
+
+        let mut kernel = Kernel::default();
+        let original = create_box(&mut kernel, Point3::ZERO, 10.0, 1.0, 10.0).unwrap();
+        let mut exec =
+            OffsetExecutive::new(OffsetOperation::LocalOperation, -0.2, original.tolerance());
+        let faces = bp1::faces(&original, None).unwrap();
+        for &f in &faces {
+            let (upper, lower) = face2::faceuses(&original, f).unwrap();
+            for fu in [upper, lower].into_iter().flatten() {
+                exec.relate_faceuse(fu, f);
+            }
+        }
+        let level = |z: f64| {
+            let whole = |f: &FaceId| {
+                face4::vertices(&original, *f, None, false, None)
+                    .unwrap()
+                    .iter()
+                    .all(|&v| (original.vertex(v).unwrap().point.z - z).abs() < 1e-9)
+            };
+            *faces.iter().find(|f| whole(f)).unwrap()
+        };
+        let (top, bottom) = (level(10.0), level(0.0));
+        let sides: Vec<FaceId> = faces
+            .iter()
+            .copied()
+            .filter(|&f| f != top && f != bottom)
+            .collect();
+        let next_to = |gone: &[FaceId]| {
+            let gone = gone.iter().copied().collect();
+            exec.faces_next_to(&original, &original, top, &gone)
+                .unwrap()
+        };
+        assert_eq!(next_to(&[top]), sides);
+        assert_eq!(next_to(&[top, sides[0]]), sides[1..]);
+    }
+
+    /// Review 6470677437 of #37141: a vertex at a closed strip's corner stays where it is on a
+    /// face that is not next to the strip, and one that moves drops the gaps its uses had stored.
+    #[test]
+    fn only_the_given_faces_move_to_the_middle_line_and_their_stored_gaps_are_dropped() {
+        use crate::geom::attribute::{AttributeStore, ObjectKey};
+        use crate::geom::object::ObjectRef;
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::{vertex, RegionId};
+
+        let mut kernel = Kernel::default();
+        let mut b = create_box(&mut kernel, Point3::ZERO, 10.0, 1.0, 10.0).unwrap();
+        b.set_editing_enabled(true);
+        let mut records = crate::topology::topology::NotifyRecords::new();
+        let mut attributes = AttributeStore::default();
+        let dummy = ObjectRef {
+            key: ObjectKey(1),
+            type_code: 0,
+        };
+        let key_of = |_: EntityRef| dummy;
+        let curve_ref = |_: EdgeId, _: i64| dummy;
+        let source_lists = |_: bool, _: RegionId| [dummy, dummy];
+        let mut notifications = OffsetNotifications {
+            records: &mut records,
+            attributes: &mut attributes,
+            original_key_of: &key_of,
+            result_key_of: &key_of,
+            original_curve_ref: &curve_ref,
+            result_curve_ref: &curve_ref,
+            boolean_source_lists: &source_lists,
+            result_brep: dummy,
+            merge_identities: None,
+        };
+        // the box's top as the strip, 1 wide
+        let end = |x: f64| {
+            let at = |y: f64| Point3::new(x, y, 10.0);
+            (at(0.0), at(1.0), at(0.5))
+        };
+        let ends = [end(0.0), end(10.0)];
+        let vertices = bp1::vertices(&b, None).unwrap();
+        let points = |b: &Brep| -> Vec<Point3> {
+            vertices
+                .iter()
+                .map(|&v| b.vertex(v).unwrap().point)
+                .collect()
+        };
+        let start = points(&b);
+        let at = |i: usize| start[i];
+        let corner = (0..start.len())
+            .find(|&i| at(i).distance(ends[0].0) < 1e-9)
+            .unwrap();
+        let uses = vertex::vertexuses(&b, vertices[corner]).unwrap();
+        for &vu in &uses {
+            vertexuse::calc_vertex_face_gap(&kernel, &mut b, vu, false, true).unwrap();
+        }
+        let stored = |b: &Brep| {
+            uses.iter()
+                .filter(|&&vu| b.vertexuse(vu).unwrap().vertex_face_gap.is_init())
+                .count()
+        };
+        assert!(stored(&b) > 0);
+
+        move_to_middle_line(&mut kernel, &mut b, &[], &ends, 10.0, &mut notifications).unwrap();
+        assert_eq!(points(&b), start, "no face next to the strip");
+        assert!(stored(&b) > 0);
+
+        let faces = bp1::faces(&b, None).unwrap();
+        move_to_middle_line(&mut kernel, &mut b, &faces, &ends, 10.0, &mut notifications).unwrap();
+        for (i, p) in points(&b).into_iter().enumerate() {
+            let want = if at(i).z > 9.0 {
+                Point3::new(at(i).x, 0.5, 10.0)
+            } else {
+                at(i)
+            };
+            assert!(p.distance(want) < 1e-9, "{p:?} for {want:?}");
+        }
+        assert_eq!(stored(&b), 0);
+    }
+
     fn mapped_gap() -> (
         OffsetExecutive,
         Brep,
@@ -255,6 +375,23 @@
         }
     }
 
+    /// Review of #26541 (CodeRabbit): the limit bounds the passes that close something. A
+    /// face that closes in exactly `MAX_GAP_PASSES` passes needs one more pass, to see that
+    /// nothing is left, and that pass is not refused; only a pass past it that closes
+    /// something again is.
+    #[test]
+    fn a_face_closed_in_the_last_allowed_pass_is_not_refused_for_the_pass_that_checks_it() {
+        assert!(
+            !gap_passes_exceeded(MAX_GAP_PASSES),
+            "the last closing pass"
+        );
+        assert!(
+            !gap_passes_exceeded(MAX_GAP_PASSES + 1),
+            "the pass that finds nothing left"
+        );
+        assert!(gap_passes_exceeded(MAX_GAP_PASSES + 2));
+    }
+
     #[test]
     fn a_gap_failure_maps_an_edgeuse_mate_to_the_input_edge() {
         let (mut executive, original, offset, face, edgeuse, _, input_edge) = mapped_gap();
@@ -382,7 +519,7 @@
                 sols[0].solution_value
             );
         }
-        assert!(!chord_on_surface(&k, &surface, &domain, &chord, tol).unwrap());
+        assert!(!chord_on_surface(&k, &surface, &domain, &chord, tol, false).unwrap());
 
         let ruling = BSplineCurve::create_line_segment(
             3,
@@ -390,7 +527,7 @@
             Point3::new(0.5, 0.5, 0.0),
         )
         .unwrap();
-        assert!(chord_on_surface(&k, &surface, &domain, &ruling, tol).unwrap());
+        assert!(chord_on_surface(&k, &surface, &domain, &ruling, tol, false).unwrap());
 
         let mut plane = Plane::new(
             Point3::new(0.0, 0.0, 0.0),
@@ -402,7 +539,7 @@
         plane.make_nurb().unwrap();
         let plane = Surface::from(plane);
         let plane_domain = plane.natural_uv_domain_with_nurb(&k).unwrap();
-        assert!(chord_on_surface(&k, &plane, &plane_domain, &chord, tol).unwrap());
+        assert!(chord_on_surface(&k, &plane, &plane_domain, &chord, tol, false).unwrap());
     }
 
     /// Review r4674266697: of a plane's sections through both ends, one held by the plane

@@ -8,6 +8,17 @@
     /// recorded with (#21871).
     #[test]
     fn topology_causes_have_their_class_whatever_their_status() {
+        crate::error::tests::assert_reviewed_class(&[
+            (
+                TopologyFailure::RadialFaceWithoutSurface,
+                ErrorKind::InvalidInput,
+            ),
+            (
+                TopologyFailure::RadialRimWithoutEdge,
+                ErrorKind::InvalidInput,
+            ),
+            (TopologyFailure::UvTrimCurveNotMade, ErrorKind::Failed),
+        ]);
         crate::error::tests::assert_kind_of_cause(&[
             (TopologyFailure::BinormalStaysZero, ErrorKind::Failed),
             (TopologyFailure::CoincidenceUndecided, ErrorKind::Failed),
@@ -43,17 +54,11 @@
             (TopologyFailure::NoStepInsideInterval, ErrorKind::Failed),
             (TopologyFailure::OutOfMemory("x"), ErrorKind::Failed),
             (TopologyFailure::RadialCapWithoutPlane, ErrorKind::Failed),
-            (
-                TopologyFailure::RadialFaceWithoutSurface,
-                ErrorKind::Missing,
-            ),
-            (TopologyFailure::RadialRimWithoutEdge, ErrorKind::Missing),
             (TopologyFailure::RadialRimsNotAnnulus, ErrorKind::Failed),
             (TopologyFailure::RadialRimsNotEllipses, ErrorKind::Failed),
             (TopologyFailure::RadialRimsOffEndPlane, ErrorKind::Failed),
             (TopologyFailure::RadialSweepNotOutward, ErrorKind::Failed),
             (TopologyFailure::RayFoundNoRegion, ErrorKind::Failed),
-            (TopologyFailure::RayHitsAtStart, ErrorKind::Failed),
             (TopologyFailure::SeamSplitFailed, ErrorKind::Failed),
             (TopologyFailure::SectionPlaneNotMade, ErrorKind::Failed),
             (TopologyFailure::SheetReoriented, ErrorKind::Failed),
@@ -62,7 +67,6 @@
             (TopologyFailure::TestVectorZero, ErrorKind::Failed),
             (TopologyFailure::TouchPointNotClassified, ErrorKind::Failed),
             (TopologyFailure::TrimBoundaryNotBuilt, ErrorKind::Failed),
-            (TopologyFailure::UvTrimCurveNotMade, ErrorKind::Missing),
             (TopologyFailure::UvTrimCurvesNotMade, ErrorKind::Failed),
             (TopologyFailure::ZeroSurfaceTangent, ErrorKind::Failed),
         ]);
@@ -255,7 +259,7 @@
             (
                 TopologyFailure::SurfaceWithoutNurbs { entity: None },
                 SM_ERR_NULL_POINTER,
-                K::Unsupported,
+                K::InvalidInput,
             ),
             (TopologyFailure::FaceWithoutEdges, SM_ERR, K::Unsupported),
             (TopologyFailure::VoidOwnerUndecided, SM_ERR, K::Unsupported),
@@ -313,12 +317,12 @@
             (
                 TopologyFailure::RadialFaceWithoutSurface,
                 SM_ERR_NULL_POINTER,
-                K::Missing,
+                K::InvalidInput,
             ),
             (
                 TopologyFailure::RadialRimWithoutEdge,
                 SM_ERR_NULL_POINTER,
-                K::Missing,
+                K::InvalidInput,
             ),
             (
                 TopologyFailure::RadialSweepNeedsCones,
@@ -561,6 +565,7 @@
                 K::Unsupported,
             ),
             (TopologyFailure::CurvesNotJoined, SM_ERR, K::Failed),
+            (TopologyFailure::CurvesNotOneCurve, SM_ERR, K::Unsupported),
             (
                 TopologyFailure::EdgeWithoutCurve,
                 SM_ERR_NULL_POINTER,
@@ -879,7 +884,6 @@
                 SM_ERR,
                 ErrorKind::Failed,
             ),
-            (TopologyFailure::RayHitsAtStart, SM_ERR, ErrorKind::Failed),
             (
                 TopologyFailure::TrimBoundaryNotBuilt,
                 SM_ERR,
@@ -914,7 +918,7 @@
             (
                 TopologyFailure::UvTrimCurveNotMade,
                 SM_ERR_NULL_POINTER,
-                ErrorKind::Missing,
+                ErrorKind::Failed,
             ),
         ];
         for (failure, status, kind) in cases {

@@ -117,4 +117,67 @@
         assert!(chamfer.offsets().is_err());
     }
 
+    /// A distance and an angle held at a station are, at its wedge, the chamfer of the two
+    /// setbacks they give there; their offsets' derivatives are the central differences.
+    #[test]
+    fn a_held_angle_s_offsets_are_its_setbacks_at_the_wedge() {
+        for second in [false, true] {
+            // (the angle is 34 degrees: at the first two wedges the chamfer leans back past
+            // square to the other support, and the offset on the distance's is negative)
+            for wedge in [35.0_f64, 55.0, 70.0, 87.0, 90.0, 120.0].map(f64::to_radians) {
+                let (distance, angle) = (0.4, 0.6);
+                let size = ChamferSize::DistanceAngle { distance, angle };
+                let held = ChamferDefinition::new(size, wedge)
+                    .unwrap()
+                    .angle_at_every_station(second)
+                    .unwrap();
+                let own = distance * det::sin(angle) / det::sin(wedge + angle);
+                let want = if second {
+                    [own, distance]
+                } else {
+                    [distance, own]
+                };
+                assert_eq!(held.setbacks(), want);
+                let station = held.station_size().unwrap();
+                let p = -det::cos(wedge);
+                let (r, dr) = station.offsets(p).unwrap();
+                let by_setbacks = held.at_wedge(wedge).unwrap();
+                assert_eq!(by_setbacks.station_size(), None);
+                for (a, b) in r.into_iter().zip(by_setbacks.offsets().unwrap()) {
+                    assert!(close(a, b), "{a} {b}");
+                }
+                assert_eq!(r[usize::from(second)] > 0.0, wedge + angle > PI / 2.0);
+                let scale = station.scale(p).unwrap();
+                assert_eq!(scale.radius, r[station.radius_support()]);
+                assert_eq!(scale.d_radius, dr[station.radius_support()]);
+                let h = 1e-6;
+                let (up, down) = (
+                    station.offsets(p + h).unwrap().0,
+                    station.offsets(p - h).unwrap().0,
+                );
+                let (wider, sharper) = (
+                    station.scale(p + h).unwrap().weights,
+                    station.scale(p - h).unwrap().weights,
+                );
+                for i in 0..2 {
+                    let slope = (up[i] - down[i]) / (2.0 * h);
+                    assert!((slope - dr[i]).abs() < 1e-7, "{slope} {}", dr[i]);
+                    assert!(close(scale.weights[i] * scale.radius, r[i]));
+                    let slope = (wider[i] - sharper[i]) / (2.0 * h);
+                    assert!((slope - scale.d_weights[i]).abs() < 1e-7);
+                }
+            }
+        }
+        // no chamfer meets both faces past pi less its angle, and from a right angle on no
+        // offset is positive all along
+        for (angle, wedge) in [(0.5, PI - 0.4), (1.7, 1.0)] {
+            let held = HeldAngle {
+                distance: 0.4,
+                angle,
+                second: false,
+            };
+            assert!(held.station_offsets(-det::cos(wedge)).is_err(), "{wedge}");
+        }
+    }
+
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

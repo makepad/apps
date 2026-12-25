@@ -760,6 +760,13 @@ impl DropPt {
         // `across` exceeds 1% of the boundary UV tolerance and flattening would induce a
         // curvature radius below `1e-4` of the along-axis domain extent (Test #13's cusp scale).
         // Apply that radius estimate only when `along` exceeds the parameter zero for its axis.
+        // Test #13 measures the radius on the surface: there it is `L_along^2 / L_across` times
+        // the (u, v) one and the cusp scale `L_along` times (`L` a parameter's speed), so where
+        // the surface is faster across the boundary than along it the (u, v) estimate
+        // overstates the radius by `L_across / L_along`. The UV tolerances give that ratio
+        // (`approx_tol_3d / (L + 1)` each): on a strongly uneven surface (that ratio at least
+        // `UNEVEN_SURFACE_RATIO`) the cusp scale is widened by `tol_along / tol_across`;
+        // elsewhere the (u, v) estimate stands.
         let h = end.t - start.t;
         let would_cusp_monotone_crossing =
             |c0: f64,
@@ -769,6 +776,7 @@ impl DropPt {
              lo: f64,
              hi: f64,
              tol: f64,
+             tol_along: f64,
              along: f64,
              along_dom: f64| {
                 if !(h.is_finite() && h > 0.0 && along_dom.is_finite() && along_dom > 0.0) {
@@ -783,9 +791,10 @@ impl DropPt {
                 }
                 let across = (c3 - c0).abs();
                 let along_zero = EFF_ZERO_PARAM * (1.0 + along_dom);
+                let widen = super::boundary_moves::uneven_widening(tol_along, tol).unwrap_or(1.0);
                 along > along_zero
                     && across > 1e-2 * tol
-                    && along * along < 6.0 * across * (along_dom * 1e-4)
+                    && along * along < 6.0 * across * (along_dom * 1e-4 * widen)
             };
         let mono_u = would_cusp_monotone_crossing(
             start.uv_pd[0].x,
@@ -795,6 +804,7 @@ impl DropPt {
             min.x,
             max.x,
             uv_tol_x,
+            uv_tol_y,
             v_step,
             max.y - min.y,
         );
@@ -806,6 +816,7 @@ impl DropPt {
             min.y,
             max.y,
             uv_tol_y,
+            uv_tol_x,
             u_step,
             max.x - min.x,
         );
@@ -1302,7 +1313,7 @@ pub struct IsoDrop {
 }
 
 impl IsoDrop {
-    const fn none() -> Self {
+    pub(super) const fn none() -> Self {
         Self {
             successful: false,
             max_drop_to_surf: 0.0,

@@ -171,6 +171,57 @@
         }
     }
 
+    /// The kernel's sides pass through: a loft of two lines is open, its sides the two lines and
+    /// no curve across; a loft of rings of points round the z-axis at z = 0, 10 and 20 (each 64
+    /// points of the circle of radius 10, its last point its first again) closes round, the
+    /// tube's ends the first and last ring.
+    #[test]
+    fn the_sides_the_kernel_placed_pass_through() {
+        let (_, open) = boundary_surface_with_sides(
+            &[
+                points([0.0, 0.0, 0.0], [10.0, 0.0, 0.0]),
+                points([0.0, 10.0, 5.0], [10.0, 10.0, 5.0]),
+            ],
+            &[],
+            0.01,
+            1e-4,
+        )
+        .unwrap();
+        let u = |index: usize| CurveId {
+            family: Family::U,
+            index,
+        };
+        assert_eq!(
+            open,
+            NetworkSides {
+                closed: false,
+                u_ends: [u(0), u(1)],
+                v_ends: None
+            }
+        );
+        let ring = |z: f64| {
+            BoundaryCurve::Points(
+                (0..=64)
+                    .map(|k| {
+                        let a = std::f64::consts::TAU * f64::from(k) / 64.0;
+                        [10.0 * a.cos(), 10.0 * a.sin(), z]
+                    })
+                    .collect(),
+            )
+        };
+        let (_, tube) =
+            boundary_surface_with_sides(&[ring(0.0), ring(10.0), ring(20.0)], &[], 0.01, 1e-4)
+                .unwrap();
+        assert_eq!(
+            tube,
+            NetworkSides {
+                closed: true,
+                u_ends: [u(0), u(2)],
+                v_ends: None
+            }
+        );
+    }
+
     /// A network whose last cross curve passes 2 mm above the last curve is refused as the
     /// kernel names it; a G1 chain of edges with no face beside it is an argument error.
     #[test]

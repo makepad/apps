@@ -1,4 +1,35 @@
 
+    /// The tensor product of basis tables is the de Casteljau value at every grid point, to a
+    /// few ULPs of the coefficients' size, for each degree pair up to cubic by quartic.
+    #[test]
+    fn values_on_a_grid_are_de_casteljau_s() {
+        let ts: [f64; 7] = core::array::from_fn(|i| (i as f64 + 0.5) / 7.0);
+        for du in 0..=3 {
+            for dv in 0..=4 {
+                let c: Vec<f64> = (0..(du + 1) * (dv + 1))
+                    .map(|k| ((k * 7919) % 101) as f64 * 0.37 - 15.0)
+                    .collect();
+                let scale = c.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+                let p = Bernstein2::new(du, dv, c).unwrap();
+                let (bu, bv) = (basis_table(du, &ts).unwrap(), basis_table(dv, &ts).unwrap());
+                let grid = p.values_on(&bu, &bv).unwrap();
+                for (i, row) in grid.iter().enumerate() {
+                    for (j, &x) in row.iter().enumerate() {
+                        let want = p.eval(ts[i], ts[j]);
+                        assert!(
+                            (x - want).abs() <= 1e-14 * scale.max(1.0),
+                            "{du} {dv} {i} {j}: {x} {want}"
+                        );
+                    }
+                }
+                // tables of other degrees are refused
+                assert!(p
+                    .values_on(&basis_table(du + 1, &ts).unwrap(), &bv)
+                    .is_none());
+            }
+        }
+    }
+
     use super::*;
     use crate::geom::expansion;
     use crate::math::det;

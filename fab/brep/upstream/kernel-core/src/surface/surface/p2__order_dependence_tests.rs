@@ -432,4 +432,324 @@
         assert!(failures.is_empty(), "{failures:#?}");
     }
 
+    /// `join_touching_loops` before its starts were memoized and its loops boxed: every pair
+    /// of loops compares every pair of starts, each evaluated again.
+    #[allow(clippy::too_many_arguments)]
+    fn join_touching_loops_reference(
+        k: &Kernel,
+        curves: &[Curve],
+        ordered: &mut Vec<usize>,
+        loop_counts: &mut Vec<usize>,
+        orients: &mut Vec<OrientType>,
+        outer_loop_counts: &mut Vec<usize>,
+        tol_3d: f64,
+    ) -> Result<()> {
+        let mut sets: Vec<Vec<Vec<(usize, OrientType)>>> = Vec::new();
+        let (mut curve, mut lp) = (0usize, 0usize);
+        for &loops in outer_loop_counts.iter() {
+            let mut set = Vec::new();
+            for _ in 0..loops {
+                let count = loop_counts[lp];
+                lp += 1;
+                let mut members = Vec::new();
+                for _ in 0..count {
+                    members.push((ordered[curve], orients[curve]));
+                    curve += 1;
+                }
+                set.push(members);
+            }
+            sets.push(set);
+        }
+        let start = |(index, orient): (usize, OrientType)| -> Result<Point3> {
+            let c = &curves[index];
+            let ivl = c.natural_interval();
+            let t = if orient == OrientType::Same {
+                ivl.min()
+            } else {
+                ivl.max()
+            };
+            c.evaluate_point(k, t)
+        };
+        let mut joined = false;
+        for set in &mut sets {
+            let mut found = true;
+            while found {
+                found = false;
+                let mut join = None;
+                'search: for (aa, loop_a) in set.iter().enumerate() {
+                    for (bb, loop_b) in set.iter().enumerate().skip(aa + 1) {
+                        for (ia, &curve_a) in loop_a.iter().enumerate() {
+                            let a = start(curve_a)?;
+                            for (ib, &curve_b) in loop_b.iter().enumerate() {
+                                if a.distance(start(curve_b)?) >= tol_3d {
+                                    continue;
+                                }
+                                join = Some((aa, bb, ia, ib));
+                                break 'search;
+                            }
+                        }
+                    }
+                }
+                if let Some((aa, bb, ia, ib)) = join {
+                    let loop_b = set.remove(bb);
+                    let loop_a = &mut set[aa];
+                    let rest = loop_a.split_off(ia);
+                    loop_a.extend(loop_b.iter().skip(ib).copied());
+                    loop_a.extend(loop_b.iter().take(ib).copied());
+                    loop_a.extend(rest);
+                    found = true;
+                    joined = true;
+                }
+            }
+        }
+        if !joined {
+            return Ok(());
+        }
+        ordered.clear();
+        orients.clear();
+        loop_counts.clear();
+        outer_loop_counts.clear();
+        for set in &sets {
+            outer_loop_counts.push(set.len());
+            for members in set {
+                loop_counts.push(members.len());
+                for &(index, orient) in members {
+                    ordered.push(index);
+                    orients.push(orient);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The memoized, boxed `join_touching_loops` joins exactly the loops (in the same order,
+    /// with the same outputs) its plain pairwise search joined: on a grid of separate square
+    /// holes (no join; the boxes pass most pairs over), on holes touching the outer loop or
+    /// each other at a corner (one or several joins, chained), on starts that are not
+    /// finite, and at tolerances where nothing may be passed over.
+    #[test]
+    fn join_touching_loops_matches_the_pairwise_search() {
+        type Case = (Vec<Curve>, Vec<Vec<Vec<(usize, OrientType)>>>);
+        let k = Kernel::default();
+        let line = |a: (f64, f64), b: (f64, f64)| {
+            Curve::from(
+                crate::primitive::api_curves::create_line_segment(
+                    Point3::new(a.0, a.1, 0.0),
+                    Point3::new(b.0, b.1, 0.0),
+                )
+                .unwrap(),
+            )
+        };
+        // a square loop's curves, counter-clockwise or clockwise (the orientations of a
+        // clockwise loop run every curve backwards)
+        let square = |curves: &mut Vec<Curve>, x: f64, y: f64, w: f64, cw: bool| {
+            let c = [(x, y), (x + w, y), (x + w, y + w), (x, y + w), (x, y)];
+            let mut members = Vec::new();
+            for s in c.windows(2) {
+                members.push((
+                    curves.len(),
+                    if cw {
+                        OrientType::Opposite
+                    } else {
+                        OrientType::Same
+                    },
+                ));
+                curves.push(line(s[0], s[1]));
+            }
+            if cw {
+                members.reverse();
+            }
+            members
+        };
+        let mut cases: Vec<(&str, Case)> = Vec::new();
+        // 1. an outer square with a 12 x 12 grid of separate holes, and a second set
+        {
+            let mut curves = Vec::new();
+            let mut set = vec![square(&mut curves, 0.0, 0.0, 100.0, false)];
+            for i in 0..12 {
+                for j in 0..12 {
+                    let (x, y) = (5.0 + 7.5 * f64::from(i), 5.0 + 7.5 * f64::from(j));
+                    set.push(square(&mut curves, x, y, 3.0, true));
+                }
+            }
+            let other = vec![
+                square(&mut curves, 200.0, 0.0, 10.0, false),
+                square(&mut curves, 202.0, 2.0, 2.0, true),
+            ];
+            cases.push(("grid", (curves, vec![set, other])));
+        }
+        // 2. holes touching the outer loop and each other at corners (chained joins)
+        {
+            let mut curves = Vec::new();
+            let mut set = vec![square(&mut curves, 0.0, 0.0, 30.0, false)];
+            set.push(square(&mut curves, 0.0, 0.0, 5.0, true)); // touches the outer loop
+            set.push(square(&mut curves, 20.0, 20.0, 5.0, true));
+            set.push(square(&mut curves, 25.0, 25.0, 5.0, true)); // touches the one before
+            set.push(square(&mut curves, 10.0, 10.0, 2.0, true));
+            for i in 0..40 {
+                set.push(square(
+                    &mut curves,
+                    12.0 + 0.3 * f64::from(i),
+                    2.0,
+                    0.1,
+                    true,
+                ));
+            }
+            cases.push(("touching", (curves, vec![set])));
+        }
+        // 3. a hole whose curve does not evaluate to a finite start (when such a line can be
+        //    made at all)
+        let nan_line = |a: (f64, f64), b: (f64, f64)| {
+            crate::primitive::api_curves::create_line_segment(
+                Point3::new(a.0, a.1, 0.0),
+                Point3::new(b.0, b.1, 0.0),
+            )
+            .ok()
+            .map(Curve::from)
+        };
+        if let (Some(c0), Some(c1)) = (
+            nan_line((f64::NAN, 1.0), (2.0, 2.0)),
+            nan_line((2.0, 2.0), (f64::NAN, 1.0)),
+        ) {
+            let mut curves = Vec::new();
+            let mut set = vec![square(&mut curves, 0.0, 0.0, 10.0, false)];
+            let i = curves.len();
+            curves.push(c0);
+            curves.push(c1);
+            set.push(vec![(i, OrientType::Same), (i + 1, OrientType::Same)]);
+            set.push(square(&mut curves, 4.0, 4.0, 1.0, true));
+            cases.push(("not finite", (curves, vec![set])));
+        }
+        for (name, (curves, sets)) in &cases {
+            for tol in [1e-6, 1e-3, 0.5, 0.0, -1.0, 1e-200, f64::NAN, f64::INFINITY] {
+                let mut outer: Vec<usize> = sets.iter().map(Vec::len).collect();
+                let mut counts: Vec<usize> = sets.iter().flatten().map(Vec::len).collect();
+                let mut ordered: Vec<usize> =
+                    sets.iter().flatten().flatten().map(|m| m.0).collect();
+                let mut orients: Vec<OrientType> =
+                    sets.iter().flatten().flatten().map(|m| m.1).collect();
+                let (mut o2, mut c2, mut d2, mut r2) = (
+                    outer.clone(),
+                    counts.clone(),
+                    ordered.clone(),
+                    orients.clone(),
+                );
+                let got = join_touching_loops(
+                    &k,
+                    curves,
+                    &mut ordered,
+                    &mut counts,
+                    &mut orients,
+                    &mut outer,
+                    tol,
+                );
+                let want = join_touching_loops_reference(
+                    &k, curves, &mut d2, &mut c2, &mut r2, &mut o2, tol,
+                );
+                assert_eq!(got.is_ok(), want.is_ok(), "{name} tol={tol}");
+                assert_eq!(
+                    (&ordered, &counts, &orients, &outer),
+                    (&d2, &c2, &r2, &o2),
+                    "{name} tol={tol}"
+                );
+            }
+        }
+        // the touching case does join (the test is not vacuous)
+        let (curves, sets) = &cases[1].1;
+        let mut outer: Vec<usize> = sets.iter().map(Vec::len).collect();
+        let mut counts: Vec<usize> = sets.iter().flatten().map(Vec::len).collect();
+        let mut ordered: Vec<usize> = sets.iter().flatten().flatten().map(|m| m.0).collect();
+        let mut orients: Vec<OrientType> = sets.iter().flatten().flatten().map(|m| m.1).collect();
+        join_touching_loops(
+            &k,
+            curves,
+            &mut ordered,
+            &mut counts,
+            &mut orients,
+            &mut outer,
+            1e-6,
+        )
+        .unwrap();
+        assert!(outer[0] < sets[0].len(), "{outer:?}");
+    }
+
+    #[test]
+    fn first_and_second_partials_fast_match_evaluate_bit_for_bit() {
+        use crate::surface::surface::p1::{evaluate_1st_derivatives, evaluate_2nd_derivatives};
+        use crate::surface::torus::TorusOptions;
+
+        let k = Kernel::default();
+        let frame = Axis2Placement::default();
+        let plane = Surface::from(Plane::from_normal(Point3::ZERO, Vec3::Z));
+        let sphere = Surface::from(Sphere::create_canonical(&k, &frame, 2.0).unwrap());
+        let torus = Surface::from(
+            Torus::create_canonical(&k, &frame, 4.0, 1.5, TorusOptions::default(), None).unwrap(),
+        );
+        let line = Curve::from(
+            Line::create_line_segment(
+                3,
+                Point3::new(2.0, 0.0, 0.0),
+                Point3::new(3.0, 0.0, 4.0),
+                None,
+            )
+            .unwrap(),
+        );
+        let rev = Surface::from(
+            SurfOfRevolution::create_canonical(&k, line, Point3::ZERO, Vec3::Z, false).unwrap(),
+        );
+        let bspline = match torus.kind() {
+            SurfaceKind::Torus(t) => Surface::from(t.base().base().clone()),
+            _ => panic!("torus kind"),
+        };
+        let surfaces = [
+            ("plane", plane),
+            ("sphere", sphere),
+            ("torus", torus),
+            ("rev", rev),
+            ("bspline", bspline),
+        ];
+        for (name, s) in &surfaces {
+            let dom = s.natural_uv_domain_with_nurb(&k).unwrap();
+            for &fu in &[0.1, 0.37, 0.72] {
+                for &fv in &[0.15, 0.48, 0.83] {
+                    let uv = dom.evaluate(fu, fv);
+                    let f1 = EvaluateFlags {
+                        u_side: Side::Left,
+                        v_side: Side::Right,
+                        only_upper_half: true,
+                        non_zero_tangents: true,
+                    };
+                    let e1 = s.evaluate(&k, uv, 1, 1, f1).unwrap();
+                    let (p, du, dv) =
+                        evaluate_1st_derivatives(&k, s, uv, Side::Left, Side::Right).unwrap();
+                    for (got, exp) in [(p, e1[0][0]), (du, e1[1][0]), (dv, e1[0][1])] {
+                        assert_eq!(
+                            [got.x.to_bits(), got.y.to_bits(), got.z.to_bits()],
+                            [exp.x.to_bits(), exp.y.to_bits(), exp.z.to_bits()],
+                            "{name} 1st mismatch at ({fu},{fv})"
+                        );
+                    }
+                    let e2 = s.evaluate(&k, uv, 2, 2, f1).unwrap();
+                    let d2 = evaluate_2nd_derivatives(&k, s, uv, Side::Left, Side::Right).unwrap();
+                    for (got, exp) in [
+                        (d2.point, e2[0][0]),
+                        (d2.du, e2[1][0]),
+                        (d2.dv, e2[0][1]),
+                        (d2.duv, e2[1][1]),
+                        (d2.duu, e2[2][0]),
+                        (d2.dvv, e2[0][2]),
+                    ] {
+                        assert_eq!(
+                            [got.x.to_bits(), got.y.to_bits(), got.z.to_bits()],
+                            [exp.x.to_bits(), exp.y.to_bits(), exp.z.to_bits()],
+                            "{name} 2nd mismatch at ({fu},{fv})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    
+
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

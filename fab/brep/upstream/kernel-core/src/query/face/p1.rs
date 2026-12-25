@@ -63,15 +63,15 @@ use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::math::{NOW, NOZ};
 use crate::query::brep::LazyBrep;
-use crate::query::face::p2::{face_surface_cache, FaceSurfaceCache};
+use crate::query::face::p2::{face_surface_cache, stored_face_surface_cache, FaceSurfaceCache};
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::surface::volume::Volume;
 use crate::topology::face::p2 as fp2;
 use crate::topology::shell::{self, ShellType};
 use crate::topology::{
-    edge, edgeuse::p1 as eu1, topology_traverser, vertex, Brep, EdgeId, EdgeuseId, FaceId, LoopId,
-    RegionId, ShellId,
+    edge, edgeuse::p1 as eu1, topology_traverser, vertex, Brep, BrepEdit, EdgeId, EdgeuseId,
+    FaceId, LoopId, LoopuseStart, RegionId, ShellId,
 };
 use crate::{EntityRef, Result, SolidError};
 
@@ -629,7 +629,7 @@ pub fn calculate_bounding_box_in(
     if tight {
         return tight_face_box(k, lb, f);
     }
-    loose_face_box(k, lb.get(), f, None)
+    loose_face_box(k, lb.get(), f, EdgeBoxLookup::None)
 }
 
 /// Loose face bounding box reusing edge loose boxes already computed by
@@ -640,14 +640,42 @@ pub(crate) fn calculate_bounding_box_with_edges(
     f: FaceId,
     edge_boxes: &std::collections::HashMap<EdgeId, Extent3d>,
 ) -> Result<Extent3d> {
-    loose_face_box(k, b, f, Some(edge_boxes))
+    loose_face_box(k, b, f, EdgeBoxLookup::Map(edge_boxes))
+}
+
+/// Loose face bounding box reusing unexpanded edge boxes indexed by `EdgeId::index()`
+/// (e.g., from [`crate::topology::brep_cache::BrepCache::build_trees`]).
+pub(crate) fn calculate_bounding_box_with_edge_slice(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    edge_boxes: &[Option<Extent3d>],
+) -> Result<Extent3d> {
+    loose_face_box(k, b, f, EdgeBoxLookup::Slice(edge_boxes))
+}
+
+#[derive(Clone, Copy)]
+enum EdgeBoxLookup<'a> {
+    None,
+    Map(&'a std::collections::HashMap<EdgeId, Extent3d>),
+    Slice(&'a [Option<Extent3d>]),
+}
+
+impl EdgeBoxLookup<'_> {
+    fn get(self, e: EdgeId) -> Option<Extent3d> {
+        match self {
+            Self::None => None,
+            Self::Map(map) => map.get(&e).copied(),
+            Self::Slice(slice) => slice.get(e.index() as usize).copied().flatten(),
+        }
+    }
 }
 
 fn loose_face_box(
     k: &Kernel,
     b: &Brep,
     f: FaceId,
-    edge_boxes: Option<&std::collections::HashMap<EdgeId, Extent3d>>,
+    edge_boxes: EdgeBoxLookup<'_>,
 ) -> Result<Extent3d> {
     let mut face_box = Extent3d::new();
 
@@ -658,29 +686,111 @@ fn loose_face_box(
     let v_deg = surface.degree_with_nurb(k, SurfParamType::V)?;
 
     // If one of the directions of the surface is linear we can compute the bounding box
-    // using the edges and vertices.
+    // using the edges and vertices. Walk the upward faceuse's loopuses directly without
+    // allocating intermediate vertex/edge lists (Extent3d::union is idempotent).
     if u_deg == 1 || v_deg == 1 {
-        for v in super::p2::face_vertices(b, f, false, None)? {
-            let mut v_box = Extent3d::from_point(vertex::point(b, v)?);
-            v_box.expand_absolute(vertex::tolerance(b, v)?);
-            face_box = face_box.union(&v_box);
-        }
+        if let Some(fu) = fp2::upward_faceuse(b, f)? {
+            let max_eus = b.edgeuses().len();
+            let loopuses = &b.faceuse(fu)?.loopuses;
 
-        // Now load the Edge Tree
-        for e in topology_traverser::face_edges(b, f)? {
-            if let Some(&cached) = edge_boxes.and_then(|map| map.get(&e)) {
-                if b.edge(e)?.curve.is_some() {
-                    let mut e_box = cached;
-                    e_box.expand_absolute(edge::tolerance(b, e)?);
-                    face_box = face_box.union(&e_box);
+            // Vertex pass (matching `face_vertices` error order)
+            for &lu in loopuses {
+                match b.loopuse(lu)?.start {
+                    LoopuseStart::Vertexuse(Some(vu)) => {
+                        let v = b.vertexuse(vu)?.vertex.ok_or_else(|| {
+                            SolidError::invalid_input(OP_FACE_BOX, "vertex use without vertex")
+                        })?;
+                        let mut v_box = Extent3d::from_point(vertex::point(b, v)?);
+                        v_box.expand_absolute(vertex::tolerance(b, v)?);
+                        face_box = face_box.union(&v_box);
+                    }
+                    LoopuseStart::Vertexuse(None) => {
+                        return Err(SolidError::invalid_input(
+                            OP_FACE_BOX,
+                            "vertex loop use without vertex use",
+                        ));
+                    }
+                    LoopuseStart::Edgeuse(Some(start)) => {
+                        let mut eu = Some(start);
+                        let mut steps = 0usize;
+                        while let Some(cur) = eu {
+                            if steps > max_eus {
+                                return Err(SolidError::invalid_input(
+                                    OP_FACE_BOX,
+                                    "loop use CCW chain does not close",
+                                ));
+                            }
+                            steps += 1;
+                            let eu_rec = b.edgeuse(cur)?;
+                            let vu = eu_rec.vertexuse.ok_or_else(|| {
+                                SolidError::invalid_input(
+                                    OP_FACE_BOX,
+                                    "edge use without vertex use",
+                                )
+                            })?;
+                            let v = b.vertexuse(vu)?.vertex.ok_or_else(|| {
+                                SolidError::invalid_input(OP_FACE_BOX, "vertex use without vertex")
+                            })?;
+                            let mut v_box = Extent3d::from_point(vertex::point(b, v)?);
+                            v_box.expand_absolute(vertex::tolerance(b, v)?);
+                            face_box = face_box.union(&v_box);
+                            eu = eu_rec.ccw;
+                            if eu == Some(start) {
+                                break;
+                            }
+                        }
+                    }
+                    LoopuseStart::Edgeuse(None) | LoopuseStart::Unknown => {}
                 }
-            } else if let Some(curve) = edge::curve(b, e)? {
-                let mut e_box = curve
-                    .calculate_bounding_box(k, &edge::interval(b, e)?, NORMAL_BOX, true)?
-                    .normal
-                    .ok_or_else(|| SolidError::invalid_input(OP_FACE_BOX, "missing edge box"))?;
-                e_box.expand_absolute(edge::tolerance(b, e)?);
-                face_box = face_box.union(&e_box);
+            }
+
+            // Edge pass (matching `face_edges`, reusing precomputed edge boxes when available)
+            for &lu in loopuses {
+                if let LoopuseStart::Edgeuse(Some(start)) = b.loopuse(lu)?.start {
+                    let mut eu = Some(start);
+                    let mut steps = 0usize;
+                    while let Some(cur) = eu {
+                        if steps > max_eus {
+                            return Err(SolidError::invalid_input(
+                                OP_FACE_BOX,
+                                "loop use CCW chain does not close",
+                            ));
+                        }
+                        steps += 1;
+                        let eu_rec = b.edgeuse(cur)?;
+                        let e = eu_rec.edge.ok_or_else(|| {
+                            SolidError::invalid_input(
+                                OP_FACE_BOX,
+                                "GetEdges: edge use without edge",
+                            )
+                        })?;
+                        if let Some(cached) = edge_boxes.get(e) {
+                            if b.edge(e)?.curve.is_some() {
+                                let mut e_box = cached;
+                                e_box.expand_absolute(edge::tolerance(b, e)?);
+                                face_box = face_box.union(&e_box);
+                            }
+                        } else if let Some(curve) = edge::curve(b, e)? {
+                            let mut e_box = curve
+                                .calculate_bounding_box(
+                                    k,
+                                    &edge::interval(b, e)?,
+                                    NORMAL_BOX,
+                                    true,
+                                )?
+                                .normal
+                                .ok_or_else(|| {
+                                    SolidError::invalid_input(OP_FACE_BOX, "missing edge box")
+                                })?;
+                            e_box.expand_absolute(edge::tolerance(b, e)?);
+                            face_box = face_box.union(&e_box);
+                        }
+                        eu = eu_rec.ccw;
+                        if eu == Some(start) {
+                            break;
+                        }
+                    }
+                }
             }
         }
     } else {
@@ -690,6 +800,29 @@ fn loose_face_box(
 
     // Set output and return
     Ok(face_box)
+}
+
+/// Not upstream: for a face whose surface is linear in one direction, the box of the surface over
+/// its UV domain (for a B-spline, its control net), grown by the face tolerance; `None` for any
+/// other face. [`calculate_bounding_box`] boxes such a face by its vertices and edges alone,
+/// which holds it only when the linear direction is one span: with an interior knot there, the
+/// surface can bulge between its edges (#30729 review: a quadratic-by-linear net raised at its
+/// middle control point reaches z = 1 while its edges stay at z = 0). The control net holds every
+/// point of the surface, so a box that must hold the whole face takes this one too.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for a face without surface; those of the surface's degree, its
+/// UV domain and its box.
+pub fn linear_face_surface_box(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Extent3d>> {
+    let surface = fp2::surface(b, f)?
+        .ok_or_else(|| SolidError::invalid_input(OP_FACE_BOX, "face without surface"))?;
+    let u_deg = surface.degree_with_nurb(k, SurfParamType::U)?;
+    let v_deg = surface.degree_with_nurb(k, SurfParamType::V)?;
+    if u_deg != 1 && v_deg != 1 {
+        return Ok(None);
+    }
+    surface_box(k, surface, &fp2::uv_domain(b, f)?, fp2::tolerance(b, f)?).map(Some)
 }
 
 /// (not upstream) The value of a step of a proof that is only ever a saving (a box that rules a
@@ -822,6 +955,108 @@ pub fn proved_bounding_box(
     // made on the copy by up to their own raise of that tolerance, are covered too
     bx.expand_absolute(zone_tol3d(k, 2.0 * tol));
     Ok(Some(bx))
+}
+
+/// A box that holds every point of face `f` of `b` within the tolerances of the face, its edges
+/// and its vertices, or `None` when none is proved. A face on a plane: its vertices and the
+/// certified boxes ([`Curve::certified_bounding_box`]) of its edges' curves over their
+/// intervals, grown by the zone tolerance of twice the largest of those tolerances (a region of
+/// a plane lies in the hull of its boundary); any other face: [`proved_bounding_box`]'s.
+/// `scratch` is that function's copy of `b`; where a face's UV trims are missing they are made
+/// on it, and the tolerances they can raise there are covered too.
+///
+/// # Errors
+///
+/// A cancellation. Any other failure gives `None`.
+pub fn proved_face_box(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    scratch: &mut Option<Brep>,
+) -> Result<Option<Extent3d>> {
+    let Some(Some(surface)) = probe(fp2::surface(b, f))? else {
+        return Ok(None);
+    };
+    if !matches!(surface.kind(), SurfaceKind::Plane(_)) {
+        // the net's box, grown by how far the definition it approximates may lie from it
+        let bound = surface.procedural_definition().map_or(0.0, |d| d.bound());
+        if !(bound.is_finite() && bound >= 0.0) {
+            return Ok(None);
+        }
+        return Ok(proved_bounding_box(k, b, f, scratch)?.map(|mut x| {
+            x.expand_absolute(bound);
+            x
+        }));
+    }
+    // the face's trims as they are, or, where an edge use lacks one, on `scratch` (a copy
+    // standing for `b`): a classification makes the missing ones, and a trim can raise its
+    // edge's tolerance, which the box must cover
+    let complete = probe(crate::topology::trimming_tools::face_uv_curves_present(
+        b, f,
+    ))? == Some(true);
+    let trims_on: &Brep = if complete {
+        b
+    } else {
+        if scratch.is_none() {
+            *scratch = probe(b.clone_for_trial())?;
+        }
+        match scratch.as_mut() {
+            Some(copy) => {
+                make_missing_uv_trims(k, copy, f)?;
+                copy
+            }
+            None => return Ok(None),
+        }
+    };
+    let Some(mut tol) = probe(fp2::tolerance(b, f))? else {
+        return Ok(None);
+    };
+    let mut held = Extent3d::new();
+    let Some(vertices) = probe(crate::query::face::p2::face_vertices(b, f, false, None))? else {
+        return Ok(None);
+    };
+    for v in vertices {
+        let Some(p) = probe(vertex::point(b, v))? else {
+            return Ok(None);
+        };
+        held.add_point(p);
+        for on in [b, trims_on] {
+            let Some(t) = probe(vertex::tolerance(on, v))? else {
+                return Ok(None);
+            };
+            tol = tol.max(t);
+        }
+    }
+    let Some(edges) = probe(topology_traverser::face_edges(b, f))? else {
+        return Ok(None);
+    };
+    for e in edges {
+        let (Some(Some(curve)), Some(interval)) =
+            (probe(edge::curve(b, e))?, probe(edge::interval(b, e))?)
+        else {
+            return Ok(None);
+        };
+        // (a box of an interval past the curve's own is of the clamped interval)
+        if !interval.is_contained_by(&curve.natural_interval(), 0.0) {
+            return Ok(None);
+        }
+        let Some(Some(x)) = probe(curve.certified_bounding_box(k, &interval))? else {
+            return Ok(None);
+        };
+        held = held.union(&x);
+        for on in [b, trims_on] {
+            let Some(t) = probe(edge::tolerance(on, e))? else {
+                return Ok(None);
+            };
+            tol = tol.max(t);
+        }
+    }
+    // a face with no vertex and no edge leaves the box as it began, inside out: no proof
+    if held.has_negative_volume() {
+        return Ok(None);
+    }
+    held.expand_absolute(zone_tol3d(k, 2.0 * tol));
+    Ok(Some(held))
 }
 
 /// Not upstream: a box of face `f`'s UV parameters that provably holds the face, or `None`
@@ -1258,6 +1493,32 @@ pub fn point_3d_classify(
     .map(|_| ())
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn point_3d_classify_cached(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    point: Point3,
+    src_zone_tol_3d: f64,
+    do_boundary_intersections: bool,
+    pc: &mut PointClassification<EntityRef>,
+    opts: Point3dClassifyOptions<'_>,
+    point_cache: Option<&super::p2::FacePointCache>,
+) -> Result<()> {
+    point_3d_classify_edit_cached(
+        k,
+        b.into(),
+        f,
+        point,
+        src_zone_tol_3d,
+        do_boundary_intersections,
+        pc,
+        opts,
+        point_cache,
+    )
+    .map(|_| ())
+}
+
 /// [`point_3d_classify`], also giving the face's (u, v) the point was dropped to and classified
 /// at: `None` where the drop found none or fell outside the UV domain (`pc` stays unknown).
 ///
@@ -1275,9 +1536,71 @@ pub fn point_3d_classify_at(
     pc: &mut PointClassification<EntityRef>,
     opts: Point3dClassifyOptions<'_>,
 ) -> Result<Option<Point2>> {
-    let uv_domain = fp2::uv_domain(b, f)?;
+    point_3d_classify_edit(
+        k,
+        b.into(),
+        f,
+        point,
+        src_zone_tol_3d,
+        do_boundary_intersections,
+        pc,
+        opts,
+    )
+}
+
+/// [`point_3d_classify_at`] on a B-rep lent as a [`BrepEdit`] (not upstream): it is written
+/// through [`BrepEdit::edit`] only where the classification makes a lazy edit, so under
+/// [`Brep::with_rollback_on_write`] a classification that makes none takes no snapshot.
+/// The face's trimmed surface cache the surface keeps is reused as it is without a write
+/// ([`stored_face_surface_cache`], the same steps as [`face_surface_cache`]'s for it); one
+/// made (with the face's missing UV trim curves) is a write, as are the UV trim curves
+/// [`super::p2::point_classify`] makes, while the ones that exist are read.
+///
+/// # Errors
+///
+/// Those of [`point_3d_classify_at`], among them those of [`Brep::snapshot`] at the first
+/// write.
+#[allow(clippy::too_many_arguments)]
+pub fn point_3d_classify_edit(
+    k: &Kernel,
+    b: BrepEdit<'_>,
+    f: FaceId,
+    point: Point3,
+    src_zone_tol_3d: f64,
+    do_boundary_intersections: bool,
+    pc: &mut PointClassification<EntityRef>,
+    opts: Point3dClassifyOptions<'_>,
+) -> Result<Option<Point2>> {
+    point_3d_classify_edit_cached(
+        k,
+        b,
+        f,
+        point,
+        src_zone_tol_3d,
+        do_boundary_intersections,
+        pc,
+        opts,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn point_3d_classify_edit_cached(
+    k: &Kernel,
+    mut b: BrepEdit<'_>,
+    f: FaceId,
+    point: Point3,
+    src_zone_tol_3d: f64,
+    do_boundary_intersections: bool,
+    pc: &mut PointClassification<EntityRef>,
+    opts: Point3dClassifyOptions<'_>,
+    point_cache: Option<&super::p2::FacePointCache>,
+) -> Result<Option<Point2>> {
+    let uv_domain = fp2::uv_domain(&b, f)?;
     // HANG-29: refuse coordinates the point classification cannot handle
-    crate::query::face::p3::check_face_coordinates(k, b, f, OP_POINT)?;
+    if !point_cache.is_some_and(|c| c.coords_verified_fresh(&b)) {
+        crate::query::face::p3::check_face_coordinates(k, &b, f, OP_POINT)?;
+    }
 
     // init output - SM_PC_UNKNOWN is used for OUTSIDE the face's trim boundary
     pc.set_class_object(PointClassType::Unknown, None);
@@ -1288,7 +1611,13 @@ pub fn point_3d_classify_at(
     // surface cache (built with its face containment when the face has loops), else
     // its surface cache. PointClassify below finds the trimmed one again
     // (SmCacheMgr::GetObjectCache) and classifies through its leaf nodes first.
-    let mut lease = FaceSurfaceCacheGuard(match face_surface_cache(k, b, f) {
+    // (the stored cache reused as it is writes nothing; a lookup that makes one writes)
+    let looked_up = match stored_face_surface_cache(&b, f) {
+        Ok(Some(lease)) => Ok(lease),
+        Ok(None) => face_surface_cache(k, b.edit()?, f),
+        Err(e) => Err(e),
+    };
+    let mut lease = FaceSurfaceCacheGuard(match looked_up {
         Ok(lease) => Some(lease),
         Err(e) if e.is_unported_or_cancelled() => return Err(e),
         Err(e) if e.upstream_status() == Some(crate::error::SM_ERR_NULL_POINTER) => {
@@ -1298,7 +1627,7 @@ pub fn point_3d_classify_at(
     });
 
     let uv = {
-        let surface = fp2::surface(b, f)?
+        let surface = fp2::surface(&b, f)?
             .ok_or_else(|| SolidError::invalid_input(OP_POINT, "face without surface"))?;
 
         // when given a hint - use it in LocalSolve
@@ -1347,10 +1676,11 @@ pub fn point_3d_classify_at(
         return Ok(None);
     }
 
-    // else pass the call along to PointClassify to classify the UVPoint
-    super::p2::point_classify(
+    // else pass the call along to PointClassify to classify the UVPoint (`point_classify`
+    // on the lent B-rep: the same call, no kept face cache)
+    super::p2::point_classify_live_cached(
         k,
-        b,
+        b.reborrow(),
         f,
         uv,
         pc,
@@ -1366,11 +1696,13 @@ pub fn point_3d_classify_at(
                 .as_mut()
                 .and_then(|l| l.trimmed.then_some(&mut l.cache)),
         },
+        None,
+        point_cache,
     )?;
 
     // PointClassify set the gap to that of the surface point; use the distance between
     // the 3D point and its surface point instead.
-    let surface = fp2::surface(b, f)?
+    let surface = fp2::surface(&b, f)?
         .ok_or_else(|| SolidError::invalid_input(OP_POINT, "face without surface"))?;
     if let Some(surface_point) = ignored(surface.evaluate_point(k, uv))? {
         pc.set_gap_3d(point.distance(surface_point));
@@ -1379,7 +1711,7 @@ pub fn point_3d_classify_at(
     // If we classified to something but not within the specified tolerance, return no
     // classification.
     if pc.point_class() != PointClassType::Unknown && pc.point_class() != PointClassType::Region {
-        let geometry = BrepGeometry { b };
+        let geometry = BrepGeometry { b: &b };
         let xsect_tol_3d =
             xsect_tol_3d_from_zones(k, src_zone_tol_3d, pc.obj_zone_tol_3d(k, &geometry)?);
         if pc.gap_3d(k, &geometry, None)? > xsect_tol_3d {
@@ -1431,6 +1763,35 @@ pub fn point_within_face_outline(
         ..Point3dClassifyOptions::default()
     };
     point_on_face_within(k, b, f, point, tolerance, opts)
+}
+
+/// (not upstream) Whether `point` lies on face `f` within `tolerance` away from its edges and
+/// vertices: [`point_on_face`], with the classification inside the face's trimmed area.
+///
+/// # Errors
+///
+/// Those of [`point_3d_classify_at`].
+pub fn point_inside_face(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    point: Point3,
+    tolerance: f64,
+) -> Result<bool> {
+    let mut pc = PointClassification::new(zone_tol3d(k, tolerance));
+    let opts = Point3dClassifyOptions::default();
+    let Some(uv) = point_3d_classify_at(k, b, f, point, tolerance, true, &mut pc, opts)? else {
+        return Ok(false);
+    };
+    if pc.point_class() != PointClassType::Face {
+        return Ok(false);
+    }
+    let surface = fp2::surface(b, f)?
+        .ok_or_else(|| SolidError::invalid_input(OP_POINT, "face without surface"))?;
+    let Some(nearest) = ignored(surface.evaluate_point(k, uv))? else {
+        return Ok(false);
+    };
+    Ok(point.distance(nearest) <= tolerance)
 }
 
 /// [`point_on_face`] with the classification's loop options `opts`.

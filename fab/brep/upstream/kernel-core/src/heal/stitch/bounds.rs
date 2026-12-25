@@ -114,6 +114,28 @@ fn norm(v: Box3) -> Result<f64> {
     Ok(length.hi.max(0.0))
 }
 
+fn norm_lower(v: Box3) -> Result<f64> {
+    if !v.into_iter().all(finite) {
+        return Err(invalid("gap enclosure is not finite"));
+    }
+    let scale = v.into_iter().map(Ivl::mag).fold(0.0_f64, f64::max);
+    if scale == 0.0 {
+        return Ok(0.0);
+    }
+    let inv = Ivl::from(scale);
+    let mut sum = Ivl::from(0.0);
+    for coordinate in v {
+        let scaled = coordinate / inv;
+        let m = Ivl::from(scaled.mig());
+        sum = sum + m * m;
+    }
+    let length = sum.sqrt() * inv;
+    if !finite(length) {
+        return Err(invalid("gap enclosure overflows"));
+    }
+    Ok(length.lo.max(0.0))
+}
+
 fn point_box(p: Point3) -> Result<Box3> {
     let coordinates = [p.x, p.y, p.z];
     if !coordinates.into_iter().all(f64::is_finite) {
@@ -137,6 +159,19 @@ fn difference(a: Box3, b: Box3) -> Box3 {
 /// Upper bound on the exact Euclidean distance between the stored points.
 pub(crate) fn points(a: Point3, b: Point3) -> Result<f64> {
     norm(difference(point_box(a)?, point_box(b)?))
+}
+
+/// Certified lower bound on the exact Euclidean distance between the stored points.
+pub(crate) fn points_lower(a: Point3, b: Point3) -> Result<f64> {
+    norm_lower(difference(point_box(a)?, point_box(b)?))
+}
+
+/// Certified lower bound on the distance from `p` to `curve` evaluated at `t`.
+pub(crate) fn point_at_curve_lower(p: Point3, curve: &Curve, t: f64) -> Result<f64> {
+    if !t.is_finite() {
+        return Err(invalid("non-finite curve parameter"));
+    }
+    norm_lower(difference(point_box(p)?, curve_box(curve, Ivl::from(t))?))
 }
 
 /// Upper bound on the positive increase between two stored tolerances.
@@ -188,6 +223,8 @@ fn homogeneous(c: CPoint) -> Result<Box4> {
 }
 
 fn validate(n: &Nurbs, range: Ivl) -> Result<()> {
+    #[cfg(test)]
+    tests::read_whole_spline();
     let p = n.degree();
     let count = n.cpts().len();
     if p > MAX_DEGREE + 1 || count <= p || count.checked_add(p + 1) != Some(n.knots().len()) {
@@ -198,12 +235,7 @@ fn validate(n: &Nurbs, range: Ivl) -> Result<()> {
     {
         return Err(invalid("invalid knot vector"));
     }
-    if at(n.knots(), p)? >= at(n.knots(), count)?
-        || range.lo < at(n.knots(), p)?
-        || range.hi > at(n.knots(), count)?
-    {
-        return Err(invalid("curve gap enclosure does not extrapolate"));
-    }
+    validate_range(n, range)?;
     let first = at(n.cpts(), 0)?;
     for &c in n.cpts() {
         if (c.w == NOW) != (first.w == NOW) || (c.z == NOZ) != (first.z == NOZ) {
@@ -214,18 +246,101 @@ fn validate(n: &Nurbs, range: Ivl) -> Result<()> {
     Ok(())
 }
 
-/// The exact rational polynomial on one nonempty knot span, evaluated in intervals.
-fn piece(n: &Nurbs, span: usize, t: Ivl) -> Result<Box3> {
+/// The part of [`validate`] that depends on `range`: the spline has a parameter
+/// interval and `range` lies in it. Of a spline whose storage [`validate`] accepted,
+/// this is all [`validate`] still decides.
+fn validate_range(n: &Nurbs, range: Ivl) -> Result<()> {
+    let p = n.degree();
+    let count = n.cpts().len();
+    if at(n.knots(), p)? >= at(n.knots(), count)?
+        || range.lo < at(n.knots(), p)?
+        || range.hi > at(n.knots(), count)?
+    {
+        return Err(invalid("curve gap enclosure does not extrapolate"));
+    }
+    Ok(())
+}
+
+/// The knot spans `span` whose `[knots[span], knots[span + 1]]` can meet `range`: every
+/// other span ends before it or starts after it. All spans when an end of `range` is
+/// not a number. `knots` is nondecreasing ([`validate`]), so the spans before `range`
+/// and after it are found by bisection, not by reading every knot.
+fn spans_meeting(knots: &[f64], range: Ivl) -> core::ops::Range<usize> {
+    if range.lo.is_nan() || range.hi.is_nan() {
+        return 0..knots.len().saturating_sub(1);
+    }
+    // A span whose upper knot is below `range` ends before it; one whose lower knot is
+    // above it starts after it.
+    let first = knots.partition_point(|&k| k < range.lo).saturating_sub(1);
+    let last = knots.partition_point(|&k| k <= range.hi);
+    first..last.min(knots.len().saturating_sub(1))
+}
+
+/// How many knots equal `k`, in a nondecreasing knot vector, by bisection.
+fn multiplicity(knots: &[f64], k: f64) -> usize {
+    knots
+        .partition_point(|&x| x <= k)
+        .saturating_sub(knots.partition_point(|&x| x < k))
+}
+
+/// Exact rational B-spline polynomial on one nonempty knot span `[a, b]`, evaluated in intervals
+/// over `t` after subtracting an `anchor` (either `shift` when supplied, or the first active
+/// control point when `shift` is `None`) via Boehm/de Boor blossoming (`t.lo` then `t.hi`
+/// inserted `p` times) so origin-distance rounding never bloats small spans.
+fn piece_blossom(n: &Nurbs, span: usize, t: Ivl, shift: Option<Point3>) -> Result<Box3> {
     let p = n.degree();
     let first = span
         .checked_sub(p)
         .ok_or_else(|| invalid("invalid spline span"))?;
+    let mut raw = Vec::new();
+    for j in 0..=p {
+        raw.push(homogeneous(at(n.cpts(), first + j)?)?);
+    }
+    let anchor = if let Some(origin) = shift {
+        origin
+    } else {
+        let h0 = at(&raw, 0)?;
+        let w0 = at(&h0, 3)?.lo;
+        Point3::new(
+            at(&h0, 0)?.lo / w0,
+            at(&h0, 1)?.lo / w0,
+            at(&h0, 2)?.lo / w0,
+        )
+    };
+    let anchor_box = point_box(anchor)?;
     let mut d = Vec::new();
     let mut min_weight = f64::INFINITY;
-    for j in 0..=p {
-        let h = homogeneous(at(n.cpts(), first + j)?)?;
-        min_weight = min_weight.min(at(&h, 3)?.lo);
-        d.push(h);
+    for h in raw {
+        let w = at(&h, 3)?;
+        min_weight = min_weight.min(w.lo);
+        let shifted = [
+            at(&h, 0)? - at(&anchor_box, 0)? * w,
+            at(&h, 1)? - at(&anchor_box, 1)? * w,
+            at(&h, 2)? - at(&anchor_box, 2)? * w,
+            w,
+        ];
+        d.push(shifted);
+    }
+    if p == 0 {
+        let h = at(&d, 0)?;
+        let w = at(&h, 3)?;
+        let local = [at(&h, 0)? / w, at(&h, 1)? / w, at(&h, 2)? / w];
+        let out = if shift.is_some() {
+            local
+        } else {
+            core::array::from_fn(|i| axis(anchor_box, i) + axis(local, i))
+        };
+        if !out.into_iter().all(finite) {
+            return Err(invalid("curve enclosure overflows"));
+        }
+        return Ok(out);
+    }
+    let u = Ivl::from(t.lo);
+    let v = Ivl::from(t.hi);
+    // 1. Insert `t.lo` `p` times into the span to get B-spline CPs `q` on `[t.lo, k_{span+1}]`.
+    let mut q = vec![[Ivl::from(0.0); 4]; p + 1];
+    if let (Some(slot), Some(&val)) = (q.get_mut(p), d.get(p)) {
+        *slot = val;
     }
     for r in 1..=p {
         for j in (r..=p).rev() {
@@ -235,7 +350,7 @@ fn piece(n: &Nurbs, span: usize, t: Ivl) -> Result<Box3> {
             if denominator.lo <= 0.0 {
                 return Err(invalid("unproved knot denominator"));
             }
-            let alpha = (t - Ivl::from(at(n.knots(), i)?)) / denominator;
+            let alpha = (u - Ivl::from(at(n.knots(), i)?)) / denominator;
             // On the selected span, the exact alpha is in [0, 1]. Intersecting
             // with that proved range removes rounding spill, not geometric error.
             let alpha = Ivl::new(alpha.lo.max(0.0), alpha.hi.min(1.0));
@@ -252,23 +367,81 @@ fn piece(n: &Nurbs, span: usize, t: Ivl) -> Result<Box3> {
             *d.get_mut(j)
                 .ok_or_else(|| invalid("invalid spline workspace"))? = value;
         }
+        if let (Some(slot), Some(&val)) = (q.get_mut(p - r), d.get(p)) {
+            *slot = val;
+        }
     }
-    let h = at(&d, p)?;
-    // Positive basis functions sum to one, so W is at least the least active weight.
-    let w = at(&h, 3)?;
-    let w = Ivl::new(w.lo.max(min_weight), w.hi);
-    if !finite(w) || w.lo <= 0.0 {
-        return Err(invalid("unproved spline denominator"));
+    // 2. Insert `t.hi` `p` times to read off the Bézier CPs of `[t.lo, t.hi]`.
+    let mut bezier = Vec::new();
+    bezier.push(at(&q, 0)?);
+    if t.lo < t.hi {
+        for r in 1..=p {
+            for j in (r..=p).rev() {
+                let k_right = at(n.knots(), span + j - r + 1)?;
+                let denominator = Ivl::from(k_right) - u;
+                let alpha = if denominator.lo <= 0.0 {
+                    Ivl::new(0.0, 1.0)
+                } else {
+                    let a = (v - u) / denominator;
+                    Ivl::new(a.lo.max(0.0), a.hi.min(1.0))
+                };
+                if !finite(alpha) {
+                    return Err(invalid("invalid spline parameter enclosure"));
+                }
+                let left = at(&q, j - 1)?;
+                let right = at(&q, j)?;
+                let value = core::array::from_fn(|axis| {
+                    let a = left.get(axis).copied().unwrap_or(Ivl::whole());
+                    let b = right.get(axis).copied().unwrap_or(Ivl::whole());
+                    let lo = Ivl::from(alpha.lo);
+                    let hi = Ivl::from(alpha.hi);
+                    let at_lo = (Ivl::from(1.0) - lo) * a + lo * b;
+                    let at_hi = (Ivl::from(1.0) - hi) * a + hi * b;
+                    Ivl::new(at_lo.lo.min(at_hi.lo), at_lo.hi.max(at_hi.hi))
+                });
+                *q.get_mut(j)
+                    .ok_or_else(|| invalid("invalid spline workspace"))? = value;
+            }
+            bezier.push(at(&q, r)?);
+        }
     }
-    let result = [at(&h, 0)? / w, at(&h, 1)? / w, at(&h, 2)? / w];
+    let mut hull: Option<Box3> = None;
+    for b in bezier {
+        let w = at(&b, 3)?;
+        let w = Ivl::new(w.lo.max(min_weight), w.hi);
+        if !finite(w) || w.lo <= 0.0 {
+            return Err(invalid("unproved spline denominator"));
+        }
+        let pt = [at(&b, 0)? / w, at(&b, 1)? / w, at(&b, 2)? / w];
+        hull = Some(match hull {
+            None => pt,
+            Some(old) => hull3(old, pt),
+        });
+    }
+    let local = hull.ok_or_else(|| invalid("invalid spline span"))?;
+    let result = if shift.is_some() {
+        local
+    } else {
+        core::array::from_fn(|i| axis(anchor_box, i) + axis(local, i))
+    };
     if !result.into_iter().all(finite) {
         return Err(invalid("curve enclosure overflows"));
     }
     Ok(result)
 }
 
+/// The exact rational polynomial on one nonempty knot span, evaluated in intervals.
+fn piece(n: &Nurbs, span: usize, t: Ivl) -> Result<Box3> {
+    piece_blossom(n, span, t, None)
+}
+
 fn spline_box(n: &Nurbs, range: Ivl) -> Result<Box3> {
     validate(n, range)?;
+    spline_box_valid(n, range)
+}
+
+/// [`spline_box`] of a spline [`validate`] accepted over `range`.
+fn spline_box_valid(n: &Nurbs, range: Ivl) -> Result<Box3> {
     let mut result: Option<Box3> = None;
     // A B-spline curve evaluation's end shortcut returns the end control point on a
     // natural end: the end piece's value there only on a clamped end (equal to it
@@ -283,14 +456,12 @@ fn spline_box(n: &Nurbs, range: Ivl) -> Result<Box3> {
             result = Some(result.map_or(point, |old| hull3(old, point)));
         }
     }
-    for (span, pair) in n.knots().windows(2).enumerate() {
-        let [a, b] = pair else {
-            continue;
-        };
-        if span < n.degree() || span >= n.cpts().len() || a >= b || *b < range.lo || *a > range.hi {
+    for span in spans_meeting(n.knots(), range) {
+        let (a, b) = (at(n.knots(), span)?, at(n.knots(), span + 1)?);
+        if span < n.degree() || span >= n.cpts().len() || a >= b || b < range.lo || a > range.hi {
             continue;
         }
-        let t = Ivl::new(range.lo.max(*a), range.hi.min(*b));
+        let t = Ivl::new(range.lo.max(a), range.hi.min(b));
         let part = piece(n, span, t)?;
         result = Some(match result {
             None => part,
@@ -1118,33 +1289,54 @@ fn hermite_rate(h: &HermiteCurve, t: Ivl) -> Result<Box3> {
 /// and the quotient rule ([`curve_derivs_over`]); `None` across a discontinuity.
 fn spline_rate(n: &Nurbs, t: Ivl) -> Result<Option<Box3>> {
     validate(n, t)?;
-    let p = n.degree();
-    let knots = n.knots();
-    let (first, last) = (at(knots, p)?, at(knots, n.cpts().len())?);
-    let multiplicity = |k: f64| knots.iter().filter(|&&x| x == k).count();
-    // Discontinuous where a knot inside the range, or at its upper end (the evaluation
-    // takes the next piece there), has multiplicity above the degree; and on an
-    // unclamped natural end, where the evaluation fails or is the end control point.
-    if knots
-        .iter()
-        .any(|&k| k > t.lo && k <= t.hi && k < last && multiplicity(k) > p)
-        || (t.lo <= first && multiplicity(first) <= p)
-        || (t.hi >= last && multiplicity(last) <= p)
-    {
-        return Ok(None);
-    }
+    spline_rate_valid(n, &spline_data(n)?, t)
+}
+
+/// A spline's data as [`curve_derivs_over`] reads it: its homogeneous control points.
+fn spline_data(n: &Nurbs) -> Result<NurbsCurve> {
+    #[cfg(test)]
+    tests::read_whole_spline();
     let mut pw = Vec::new();
     for &c in n.cpts() {
         let h = homogeneous(c)?;
         pw.extend(h.iter().map(|x| x.lo));
     }
-    let cn = NurbsCurve {
-        p,
+    Ok(NurbsCurve {
+        p: n.degree(),
         n: n.cpts().len(),
-        u: knots.to_vec(),
+        u: n.knots().to_vec(),
         pw,
+    })
+}
+
+/// [`spline_rate`] of a spline [`validate`] accepted over `t`, whose data is `cn`
+/// ([`spline_data`]).
+fn spline_rate_valid(n: &Nurbs, cn: &NurbsCurve, t: Ivl) -> Result<Option<Box3>> {
+    let p = n.degree();
+    let knots = n.knots();
+    let (first, last) = (at(knots, p)?, at(knots, n.cpts().len())?);
+    // The knots strictly above `t.lo` and up to `t.hi`, found by bisection (the knots are
+    // nondecreasing); none when an end of `t` is not a number, which no knot exceeds or
+    // reaches.
+    let inside = if t.lo.is_nan() || t.hi.is_nan() {
+        &[][..]
+    } else {
+        let from = knots.partition_point(|&k| k <= t.lo);
+        let to = knots.partition_point(|&k| k <= t.hi);
+        knots.get(from..to).unwrap_or(&[])
     };
-    let d = curve_derivs_over(&cn, t, 1, None).map_err(|_| invalid("unproved spline rate"))?;
+    // Discontinuous where a knot inside the range, or at its upper end (the evaluation
+    // takes the next piece there), has multiplicity above the degree; and on an
+    // unclamped natural end, where the evaluation fails or is the end control point.
+    if inside
+        .iter()
+        .any(|&k| k < last && multiplicity(knots, k) > p)
+        || (t.lo <= first && multiplicity(knots, first) <= p)
+        || (t.hi >= last && multiplicity(knots, last) <= p)
+    {
+        return Ok(None);
+    }
+    let d = curve_derivs_over(cn, t, 1, None).map_err(|_| invalid("unproved spline rate"))?;
     let rate = v3_box(
         d.get(1)
             .copied()
@@ -1327,6 +1519,58 @@ pub(crate) fn point_at_curve(point: Point3, curve: &Curve, parameter: f64) -> Re
 /// `[0, |p| + |q|]` even where `p = q`). The end boxes hold what the evaluation returns at a
 /// natural end, the end control point ([`spline_box`]), which no span holds on an unclamped end.
 pub(crate) fn curve_to_point(curve: &Curve, interval: &Extent1d, point: Point3) -> Result<f64> {
+    if !matches!(
+        curve.kind(),
+        CurveKind::Line(_)
+            | CurveKind::Conic(_)
+            | CurveKind::Hermite(_)
+            | CurveKind::Composite(_)
+            | CurveKind::CrvOnSurf(_)
+            | CurveKind::Iso(_)
+            | CurveKind::TangentField(_)
+    ) {
+        if let Some(n) = rational_base(curve)? {
+            let range = checked_range([interval.min(), interval.max()])?;
+            validate(n, range)?;
+            let p = point_box(point)?;
+            let mut far = 0.0_f64;
+            let count = n.cpts().len();
+            for (end, index) in [
+                (at(n.knots(), n.degree())?, 0),
+                (at(n.knots(), count)?, count - 1),
+            ] {
+                if range.lo <= end && end <= range.hi {
+                    let pt = control_point_box(at(n.cpts(), index)?)?;
+                    far = far.max(norm(difference(pt, p))?);
+                }
+            }
+            let mut covered = false;
+            for (span, pair) in n.knots().windows(2).enumerate() {
+                let [ka, kb] = pair else {
+                    continue;
+                };
+                if span < n.degree()
+                    || span >= count
+                    || ka >= kb
+                    || *kb < range.lo
+                    || *ka > range.hi
+                {
+                    continue;
+                }
+                covered = true;
+                let t = Ivl::new(range.lo.max(*ka), range.hi.min(*kb));
+                let delta = piece_blossom(n, span, t, Some(point))?;
+                far = far.max(norm(delta)?);
+            }
+            if !covered {
+                return Err(invalid("no knot span covers the curve interval"));
+            }
+            if !far.is_finite() {
+                return Err(invalid("non-finite curve-to-point bound"));
+            }
+            return Ok(far);
+        }
+    }
     let p = point_box(point)?;
     let ends = [interval.min(), interval.max()]
         .into_iter()
@@ -1353,6 +1597,67 @@ const CENTRED_CELLS: u32 = 32;
 const CENTRED_BUDGET: usize = 4096;
 const CENTRED_DEPTH: u32 = 24;
 
+/// Whether [`centred`] stops halving a cell whose derivative term is within the rounding
+/// of the difference at its middle. The bound always does ([`curves`]); the tests also
+/// halve such cells on, as the bound did before, to compare the two.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Halving {
+    StopsAtRounding,
+    #[cfg(test)]
+    PastRounding,
+}
+
+/// One curve of [`centred`]'s pair, ready to be enclosed on each of its cells. A spline
+/// (a curve [`curve_box`] and [`curve_rate`] enclose through [`spline_box`] and
+/// [`spline_rate`]) is checked by [`validate`] and has its data taken once, not again in
+/// every cell: both read every control point, where a cell's enclosure reads the `p + 1`
+/// of each span it meets. Any other curve, and a spline [`validate`] refuses, is enclosed
+/// on each cell by [`curve_box`] and [`curve_rate`] themselves.
+enum Celled<'a> {
+    Spline(&'a Nurbs, NurbsCurve),
+    Other(&'a Curve),
+}
+
+impl<'a> Celled<'a> {
+    fn of(curve: &'a Curve) -> Self {
+        if let Ok(Some(n)) = rational_base(curve) {
+            // At the start of the spline's interval [`validate`] decides on its storage
+            // alone: accepted there, it decides on any other range as [`validate_range`]
+            // does.
+            if let Ok(start) = at(n.knots(), n.degree()) {
+                if validate(n, Ivl::from(start)).is_ok() {
+                    if let Ok(cn) = spline_data(n) {
+                        return Celled::Spline(n, cn);
+                    }
+                }
+            }
+        }
+        Celled::Other(curve)
+    }
+
+    /// [`curve_box`] of the curve over `range`.
+    fn enclosure(&self, range: Ivl) -> Result<Box3> {
+        match self {
+            Celled::Spline(n, _) => {
+                validate_range(n, range)?;
+                spline_box_valid(n, range)
+            }
+            Celled::Other(curve) => curve_box(curve, range),
+        }
+    }
+
+    /// [`curve_rate`] of the curve over `t`, `None` where it fails.
+    fn rate(&self, t: Ivl) -> Option<(Box3, f64)> {
+        match self {
+            Celled::Spline(n, cn) => {
+                validate_range(n, t).ok()?;
+                spline_rate_valid(n, cn, t).ok().flatten().map(|r| (r, 0.0))
+            }
+            Celled::Other(curve) => curve_rate(curve, t, 0).ok().flatten(),
+        }
+    }
+}
+
 /// Bounds `|P(x(s)) - Q(y(s))|` over `s` in `[0, 1]`, `x` and `y` the affine maps from
 /// `a` and `b`, by a mean-value (centred) form on parameter cells: on a cell `S` with
 /// middle `m`, every coordinate of `g = P(x) - Q(y)` is `g(m) + g'(xi) (s - m)` for
@@ -1363,12 +1668,18 @@ const CENTRED_DEPTH: u32 = 24;
 /// and the plain difference of the cell's boxes, so it is never worse than the cell
 /// enclosure. Cells are refined level by level, in a fixed order (the result is
 /// deterministic and the loop bounded): a cell whose derivative term is not small
-/// against its bound and whose bound exceeds every accepted one is halved, while the
+/// against its bound, nor within the rounding of the difference at its middle (halving
+/// shrinks the derivative term but leaves that rounding, so where the curves agree to
+/// rounding no halving lowers the bound by more than the derivative term), and whose
+/// bound exceeds every accepted one is halved, while the
 /// cells enclosed stay within [`CENTRED_BUDGET`] and the halvings within
 /// [`CENTRED_DEPTH`]; every cell's bound is valid whether or not it is halved, so the
-/// largest bound of the cells kept is the result. A cell where either rate is not
+/// largest bound of the cells kept is the result, returned with the number of cells
+/// enclosed. A cell where either rate is not
 /// enclosed (a curve without one, or one discontinuous there) takes the plain bound and
-/// is halved like any other.
+/// is halved like any other. A cell whose bound is at most `enough` is not halved: a result
+/// of at most `enough` is a bound that halving might lower, one past `enough` is the same as
+/// without it, as long as the budget lasts.
 fn centred(
     first: &Curve,
     a: [f64; 2],
@@ -1376,7 +1687,8 @@ fn centred(
     second: &Curve,
     b: [f64; 2],
     br: Ivl,
-) -> Result<f64> {
+    (halving, enough): (Halving, f64),
+) -> Result<(f64, usize)> {
     let mapped = |range: [f64; 2], s: Ivl, clip: Ivl| {
         let x = Ivl::from(range[0]) * (Ivl::from(1.0) - s) + Ivl::from(range[1]) * s;
         // Clip only the rounding spill of the affine parameter map.
@@ -1384,21 +1696,19 @@ fn centred(
     };
     let da = Ivl::from(a[1]) - Ivl::from(a[0]);
     let db = Ivl::from(b[1]) - Ivl::from(b[0]);
+    let (p_curve, q_curve) = (Celled::of(first), Celled::of(second));
     let cell = |s0: f64, s1: f64| -> Result<(f64, bool)> {
         let s = Ivl::new(s0, s1);
         let (x, y) = (mapped(a, s, ar), mapped(b, s, br));
-        let plain = norm(difference(curve_box(first, x)?, curve_box(second, y)?))?;
+        let plain = norm(difference(p_curve.enclosure(x)?, q_curve.enclosure(y)?))?;
         let at_m = Ivl::from(0.5 * (s0 + s1));
-        let rates = (
-            curve_rate(first, x, 0).ok().flatten(),
-            curve_rate(second, y, 0).ok().flatten(),
-        );
+        let rates = (p_curve.rate(x), q_curve.rate(y));
         let (Some((p, sp)), Some((q, sq))) = rates else {
             return Ok((plain, false));
         };
         let gm = difference(
-            curve_box(first, mapped(a, at_m, ar))?,
-            curve_box(second, mapped(b, at_m, br))?,
+            p_curve.enclosure(mapped(a, at_m, ar))?,
+            q_curve.enclosure(mapped(b, at_m, br))?,
         );
         let ds = s - at_m;
         let slope: Box3 = core::array::from_fn(|i| (axis(p, i) * da - axis(q, i) * db) * ds);
@@ -1406,10 +1716,18 @@ fn centred(
         let w = ((Ivl::from(sp) + Ivl::from(sq)) * Ivl::from(2.0)).hi;
         let centred: Box3 =
             core::array::from_fn(|i| axis(gm, i) + axis(slope, i) + Ivl::new(-w, w));
+        // The rounding of the difference at the middle: a point's enclosure, as wide on
+        // every half as on the cell, so halving cannot take it out of the bound.
+        let rounding = (0..3)
+            .map(|i| 0.5 * (axis(gm, i).hi - axis(gm, i).lo))
+            .fold(0.0_f64, f64::max);
         Ok(match (norm(slope), norm(centred)) {
             (Ok(spread), Ok(centred)) => {
                 let bound = plain.min(centred);
-                (bound, spread <= 1.0e-3 * bound)
+                let settled = halving == Halving::StopsAtRounding
+                    && rounding.is_finite()
+                    && spread <= rounding;
+                (bound, spread <= 1.0e-3 * bound || settled)
             }
             _ => (plain, false),
         })
@@ -1431,7 +1749,7 @@ fn centred(
             used += 1;
             let (bound, small) = cell(s0, s1)?;
             let m = 0.5 * (s0 + s1);
-            if small || level == CENTRED_DEPTH || !(s0 < m && m < s1) {
+            if small || bound <= enough || level == CENTRED_DEPTH || !(s0 < m && m < s1) {
                 upper = upper.max(bound);
             } else {
                 split.push((s0, m, s1, bound));
@@ -1453,11 +1771,80 @@ fn centred(
             break;
         }
     }
-    Ok(upper)
+    Ok((upper, used))
+}
+
+/// Cells [`proved_apart`] encloses for one point before it gives the point up.
+const APART_BUDGET: usize = 256;
+
+/// Whether `first` over `a` is proved to leave `second` over `b` by more than `tol`: one of three
+/// points of `first` lies farther than `tol` from every point of `second`. `true` is a proof
+/// (every distance is a lower bound over a box of `second`), so every pairing of the two curves'
+/// points has a pair farther apart than `tol`, and no bound of [`curves`] over all of both, under
+/// any correspondence, is `tol` or less. `false` says nothing.
+///
+/// The cells of `second` that may come within `tol` of the point are halved, level by level. A
+/// cell wholly within `tol` of it ends the search for that point at once, so two curves that do
+/// lie together cost a few boxes, where the largest gap of two that do not is found by
+/// [`curves`] with thousands.
+pub(crate) fn proved_apart(
+    first: &Curve,
+    a: [f64; 2],
+    second: &Curve,
+    b: [f64; 2],
+    tol: f64,
+) -> Result<bool> {
+    let ar = checked_range(a)?;
+    let br = checked_range(b)?;
+    let (p_curve, q_curve) = (Celled::of(first), Celled::of(second));
+    'point: for s in [0.5, 0.25, 0.75] {
+        let along = |r: [f64; 2], clip: Ivl| (r[0] + (r[1] - r[0]) * s).max(clip.lo).min(clip.hi);
+        let p = p_curve.enclosure(Ivl::from(along(a, ar)))?;
+        // The point of `second` at the same share of its range is within `tol`: no proof here.
+        let paired = q_curve.enclosure(Ivl::from(along(b, br)))?;
+        if norm(difference(p, paired))? <= tol {
+            continue;
+        }
+        let mut used = 0_usize;
+        let mut cells = vec![(br.lo, br.hi)];
+        while !cells.is_empty() {
+            used += cells.len();
+            if used > APART_BUDGET {
+                continue 'point;
+            }
+            let mut near = Vec::new();
+            for (lo, hi) in cells {
+                let gap = difference(p, q_curve.enclosure(Ivl::new(lo, hi))?);
+                if norm_lower(gap)? > tol {
+                    continue;
+                }
+                let m = 0.5 * (lo + hi);
+                if norm(gap)? <= tol || !(lo < m && m < hi) {
+                    continue 'point;
+                }
+                near.extend([(lo, m), (m, hi)]);
+            }
+            cells = near;
+        }
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// Bounds both directed curve gaps under the stated endpoint correspondence.
 pub(crate) fn curves(first: &Curve, a: [f64; 2], second: &Curve, b: [f64; 2]) -> Result<f64> {
+    curves_within(first, a, second, b, f64::NEG_INFINITY)
+}
+
+/// [`curves`] for a caller that takes any bound of at most `enough` as readily as the
+/// tightest one: the mean-value form ([`centred`]) does not refine a cell already within it.
+pub(crate) fn curves_within(
+    first: &Curve,
+    a: [f64; 2],
+    second: &Curve,
+    b: [f64; 2],
+    enough: f64,
+) -> Result<f64> {
     let ar = checked_range(a)?;
     let br = checked_range(b)?;
     // With a common positive rational basis the difference is a convex combination
@@ -1518,12 +1905,21 @@ pub(crate) fn curves(first: &Curve, a: [f64; 2], second: &Curve, b: [f64; 2]) ->
             return norm(bernstein_hull(&delta)?);
         }
     }
-    // A curve on a surface or an iso curve: the mean-value form on bisected cells.
-    if [first, second]
+    // Curves without an affine parameter difference: the mean-value form on bisected cells
+    // cancels far-from-origin coordinates and rational weight dependency.
+    let conic = [first, second]
         .iter()
-        .any(|c| matches!(c.kind(), CurveKind::CrvOnSurf(_) | CurveKind::Iso(_)))
+        .any(|c| matches!(c.kind(), CurveKind::Conic(_)));
+    if !conic
+        && [first, second].iter().any(|c| {
+            matches!(
+                c.kind(),
+                CurveKind::CrvOnSurf(_) | CurveKind::Iso(_) | CurveKind::BSpline(_)
+            )
+        })
     {
-        return centred(first, a, ar, second, b, br);
+        let stop = (Halving::StopsAtRounding, enough);
+        return centred(first, a, ar, second, b, br, stop).map(|(u, _)| u);
     }
     // Affine curves attain the maximum norm of their difference at an endpoint.
     // Otherwise enclose every parameter cell, never only its sample stations.

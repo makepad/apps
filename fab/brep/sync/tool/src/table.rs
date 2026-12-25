@@ -26,6 +26,8 @@ pub struct CrateSpec {
     pub dev_dependencies: Vec<String>,
     pub dependencies: Vec<String>,
     pub path_only_dependencies: Vec<String>,
+    /// The dependencies of the `[target.*.dependencies]` tables. Each must be a dropped one.
+    pub target_dependencies: Vec<String>,
 }
 
 pub const LOCAL_FILES: [&str; 2] = ["Cargo.toml", "src/lib.rs"];
@@ -325,6 +327,9 @@ impl Table {
                         path_only_dependencies: if row.fields.contains_key("path_only_dependencies") {
                             row.strings("path_only_dependencies")?
                         } else { Vec::new() },
+                        target_dependencies: if row.fields.contains_key("target_dependencies") {
+                            row.strings("target_dependencies")?
+                        } else { Vec::new() },
                     };
                     relative(&spec.upstream, &at)?;
                     relative(&spec.dest, &at)?;
@@ -435,7 +440,7 @@ impl Table {
         let (workspace_manifest, root_files, shim_root, attribution_section) = workspace.ok_or_else(|| missing("workspace"))?;
         if crates.is_empty() { return Err(missing("[crate]")); }
         for spec in &crates {
-            for name in spec.dependencies.iter().chain(&spec.dev_dependencies) {
+            for name in spec.dependencies.iter().chain(&spec.dev_dependencies).chain(&spec.target_dependencies) {
                 if !dependencies.contains_key(name) { return Err(format!("{path}:1: {}: no dependency map for {name}", spec.upstream)); }
             }
             for name in &spec.path_only_dependencies {

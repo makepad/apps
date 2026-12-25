@@ -47,6 +47,7 @@ use crate::geom::extent1d::Extent1d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
 use crate::geom::tol::xsect_tol_3d_from_zones;
+use crate::intersect::curve_class::p3::curve_runs_along;
 use crate::kernel::Kernel;
 use crate::math::{EFF_ZERO, EFF_ZERO_SQ};
 use crate::nurbs::b_spline_curve::BoundingBoxRequest;
@@ -322,9 +323,15 @@ pub fn has_coincident_edges(
 
                 // check for coincidence
                 let range = |i: usize| types.get(i) == Some(&SolutionType::RangeOfValues);
-                if !additional_work_needed
+                if (!additional_work_needed
                     || (types.len() == 1 && range(0))
-                    || (types.len() == 2 && range(0) && range(1))
+                    || (types.len() == 2 && range(0) && range(1)))
+                    && !enclosures_part(
+                        k,
+                        (survive_curve, &survive_ivl),
+                        (delete_curve, &delete_ivl),
+                        xsect_tol,
+                    )?
                 {
                     out.found = true;
                     done = quit_early;
@@ -335,6 +342,37 @@ pub fn has_coincident_edges(
         }
     }
     Ok(out)
+}
+
+/// Not upstream (#30012): whether two edge curves the sampled coincidence check read as one
+/// place are not one by the enclosures the boolean decides it with. Both curves have certified
+/// hulls over their intervals ([`Curve::piece_hull_points`]: lines, B-splines and the conics
+/// on them), and [`curve_runs_along`] does not prove them within `tol` of each other as wholes.
+///
+/// The check samples the gap between the curves at a few points
+/// ([`Curve::curve_max_distance_between`]) and finds the curves coincident when no sample is
+/// past `tol`; a sample beside the largest gap reads it short. The boolean merges an
+/// intersection curve into an edge only when [`curve_runs_along`] proves it (the run along an
+/// edge of `classify_edge_interval`), so the edges it keeps apart are the ones that proof
+/// refuses. A boss overhanging a block's edge by 2e-5 at a tolerance sum of 2e-5 left the
+/// sliver of its bottom face (the arc 2.0000000000131e-5 from the block's edge at its apex),
+/// and the check, whose samples missed the apex by 1.7e-6 along the edge, read the gap as
+/// 1.99999997e-5 and refused the face (`SmFace` test 33). A pair either curve has no hull
+/// for keeps the sampled answer.
+///
+/// # Errors
+///
+/// Those of the evaluations and of the drops of [`curve_runs_along`].
+fn enclosures_part(
+    k: &Kernel,
+    (a, a_ivl): (&Curve, &Extent1d),
+    (b, b_ivl): (&Curve, &Extent1d),
+    tol: f64,
+) -> Result<bool> {
+    if a.piece_hull_points(a_ivl).is_none() || b.piece_hull_points(b_ivl).is_none() {
+        return Ok(false);
+    }
+    Ok(!curve_runs_along(k, a, a_ivl, b, b_ivl, tol)?)
 }
 
 /// `sm_AssertTestFace32` (no output lists): `true` when the face has no coincident
@@ -520,6 +558,7 @@ fn do_loops_intersect_in_uv(
     uv_tol: f64,
     counts: &mut Face38Counts,
 ) -> Result<bool> {
+    const EDGE_INDEX_THRESHOLD: usize = 8;
     let margin = (uv_tol.is_finite() && uv_tol >= 0.0).then_some(2.0 * uv_tol);
 
     // both loops read, every trim boxed, and the loops' boxes apart: no pair meets
@@ -535,22 +574,48 @@ fn do_loops_intersect_in_uv(
             continue; // inconclusive - nothing to intersect
         };
 
+        // Once loop2 has been read with a finite bbox, a trim of loop1 whose bbox is
+        // disjoint from all of loop2 cannot meet any trim of loop2: skip loop2 in O(1)
+        // so outer-vs-small-hole pairs stay linear in trims without building an index.
+        if loop2.read
+            && t1
+                .bbox
+                .zip(loop2.bbox)
+                .zip(margin)
+                .is_some_and(|((tb1, lb2), m)| tb1.are_disjoint(&lb2, m))
+        {
+            continue;
+        }
+
         // the first time: every Loop2 UVTrimCurve in order, as upstream reads them;
-        // later only those whose boxes come near this one, in order (a trim without
-        // box, or one that did not build, is always visited)
-        let candidates: Vec<usize> = match (loop2.read, t1.bbox, margin) {
-            (true, Some(bbox), Some(m)) => {
+        // later (for large loops) only those whose boxes come near this one, in order
+        // (a trim without box, or one that did not build, is always visited)
+        if loop2.read && loop2.edgeuses.len() > EDGE_INDEX_THRESHOLD {
+            if let (Some(bbox), Some(m)) = (t1.bbox, margin) {
                 let trims = &loop2.trims;
-                loop2
+                let candidates = loop2
                     .index
                     .get_or_insert_with(|| {
                         SpatialIndex::new(trims.iter().map(|t| t.as_ref().and_then(|t| t.bbox)))
                     })
-                    .boxes_in_box(&bbox, m)
+                    .boxes_in_box(&bbox, m);
+                for j in candidates {
+                    let Some(t2) = loop2.get(k, b, j)? else {
+                        continue; // inconclusive - nothing to intersect
+                    };
+                    counts.trim_pairs += 1;
+                    if !trims_near(t1, t2, margin) {
+                        continue; // boxes apart: no solution
+                    }
+                    counts.intersections += 1;
+                    if trims_intersect(k, t1, t2, uv_tol)? {
+                        return Ok(true);
+                    }
+                }
+                continue;
             }
-            _ => (0..loop2.edgeuses.len()).collect(),
-        };
-        for j in candidates {
+        }
+        for j in 0..loop2.edgeuses.len() {
             let Some(t2) = loop2.get(k, b, j)? else {
                 continue; // inconclusive - nothing to intersect
             };
@@ -565,6 +630,11 @@ fn do_loops_intersect_in_uv(
         }
         if !loop2.read {
             loop2.finish_read();
+            if let (Some(b1), Some(b2), Some(m)) = (loop1.bbox, loop2.bbox, margin) {
+                if b1.are_disjoint(&b2, m) {
+                    return Ok(false);
+                }
+            }
         }
     }
     if !loop1.read {
@@ -588,17 +658,70 @@ pub fn assert_test_face38(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<bool> {
     Ok(assert_test_face38_counted(k, b, f)?.0)
 }
 
+/// Checks whether loops `ii` and `jj` of `f` intersect in UV, lazily initializing their
+/// `LoopTrims` and the face's mapped UV tolerance on first use.
+#[allow(clippy::too_many_arguments)]
+fn check_face38_loop_pair(
+    k: &Kernel,
+    b: &mut Brep,
+    surface: &crate::surface::surface::Surface,
+    zone_tol_3d: f64,
+    loops: &[LoopId],
+    trims: &mut [Option<LoopTrims>],
+    uv_tol: &mut Option<f64>,
+    counts: &mut Face38Counts,
+    ii: usize,
+    jj: usize,
+) -> Result<bool> {
+    counts.loop_pairs += 1;
+    for (slot, &l) in [(ii, loops.get(ii)), (jj, loops.get(jj))]
+        .iter()
+        .filter_map(|&(i, l)| l.map(|l| (i, l)))
+    {
+        if let Some(t @ None) = trims.get_mut(slot) {
+            *t = Some(LoopTrims::new(b, l)?);
+        }
+    }
+    let tol = if let Some(tol) = *uv_tol {
+        tol
+    } else {
+        // UVTrimCurves are measured in UVSpace, so the 3d ZoneTol has to be mapped there
+        let mid = surface.natural_uv_domain_with_nurb(k)?.mid();
+        let tol = crate::surface::surface::p1::map_to_2d(k, zone_tol_3d, mid, surface)?;
+        *uv_tol.insert(tol)
+    };
+    // the second loop is taken out while the first is borrowed, then put back
+    let mut second = trims.get_mut(jj).and_then(Option::take);
+    let (Some(Some(l1)), Some(l2)) = (trims.get_mut(ii), second.as_mut()) else {
+        return Err(null("sm_AssertTestFace38: loop out of range"));
+    };
+    let met = do_loops_intersect_in_uv(k, b, l1, l2, tol, counts)?;
+    if let Some(slot) = trims.get_mut(jj) {
+        *slot = second;
+    }
+    Ok(met)
+}
+
 /// [`assert_test_face38`] with the work it did.
 pub fn assert_test_face38_counted(
     k: &Kernel,
     b: &mut Brep,
     f: FaceId,
 ) -> Result<(bool, Face38Counts)> {
+    const INNER_LOOP_INDEX_THRESHOLD: usize = 8;
+
     let mut counts = Face38Counts::default();
     let loops = crate::topology::face::p2::loops(b, f, false, None)?;
-    let surface = crate::topology::face::p2::surface(b, f)?
-        .ok_or_else(|| null("sm_AssertTestFace38: face without surface"))?
-        .clone();
+    let (surface, zone_tol_3d) = {
+        let s = crate::topology::face::p2::surface(b, f)?
+            .ok_or_else(|| null("sm_AssertTestFace38: face without surface"))?;
+        let copy = s.clone();
+        // Use the face's own zone tolerance only when finer than the copy's (main's) zone, so
+        // coarser-than-default imported parts do not get a stricter loop-touch check than main.
+        let zt = crate::surface::surface::p1::zone_tol_3d(k, s)?
+            .min(crate::surface::surface::p1::zone_tol_3d(k, &copy)?);
+        (copy, zt)
+    };
 
     // no work - a Face with fewer than 2 Loops has no Loop pair to intersect
     if loops.len() < 2 {
@@ -610,39 +733,91 @@ pub fn assert_test_face38_counted(
     let mut trims: Vec<Option<LoopTrims>> = loops.iter().map(|_| None).collect();
     let mut uv_tol = None;
 
-    // for every pair of Face Loops
-    for ii in 0..loops.len() {
-        for jj in ii + 1..loops.len() {
-            counts.loop_pairs += 1;
-            for (slot, &l) in [(ii, loops.get(ii)), (jj, loops.get(jj))]
+    // Pass ii == 0 (outer loop vs every inner loop) in exact upstream order, lazily
+    // populating every inner loop's trims and bounding box on first touch.
+    for jj in 1..loops.len() {
+        if check_face38_loop_pair(
+            k,
+            b,
+            &surface,
+            zone_tol_3d,
+            &loops,
+            &mut trims,
+            &mut uv_tol,
+            &mut counts,
+            0,
+            jj,
+        )? {
+            return Ok((false, counts));
+        }
+    }
+
+    // For faces with many inner loops, index inner-loop bounding boxes once so inner-vs-inner
+    // checks skip provably disjoint pairs (where `do_loops_intersect_in_uv` would immediately
+    // return false on its loop-box check) while visiting all candidates in ascending order.
+    let margin = uv_tol
+        .filter(|&tol| tol.is_finite() && tol >= 0.0)
+        .map(|tol| 2.0 * tol);
+    let inner_index = if loops.len() > INNER_LOOP_INDEX_THRESHOLD + 1
+        && margin.is_some()
+        && trims
+            .iter()
+            .skip(1)
+            .all(|t| t.as_ref().is_some_and(|t| t.read))
+    {
+        Some(SpatialIndex::new(
+            trims
                 .iter()
-                .filter_map(|&(i, l)| l.map(|l| (i, l)))
-            {
-                if let Some(t @ None) = trims.get_mut(slot) {
-                    *t = Some(LoopTrims::new(b, l)?);
+                .skip(1)
+                .map(|t| t.as_ref().and_then(|t| t.bbox)),
+        ))
+    } else {
+        None
+    };
+
+    // for every pair of inner Face Loops
+    for ii in 1..loops.len() {
+        if let (Some(index), Some(m), Some(b1)) = (
+            inner_index.as_ref(),
+            margin,
+            trims.get(ii).and_then(Option::as_ref).and_then(|t| t.bbox),
+        ) {
+            for slot in index.boxes_in_box(&b1, m) {
+                let jj = slot + 1;
+                if jj <= ii {
+                    continue;
+                }
+                if check_face38_loop_pair(
+                    k,
+                    b,
+                    &surface,
+                    zone_tol_3d,
+                    &loops,
+                    &mut trims,
+                    &mut uv_tol,
+                    &mut counts,
+                    ii,
+                    jj,
+                )? {
+                    return Ok((false, counts));
                 }
             }
-            let tol = if let Some(tol) = uv_tol {
-                tol
-            } else {
-                // UVTrimCurves are measured in UVSpace, so the 3d ZoneTol has to be
-                // mapped there
-                let zone_tol_3d = crate::surface::surface::p1::zone_tol_3d(k, &surface)?;
-                let mid = surface.natural_uv_domain_with_nurb(k)?.mid();
-                let tol = crate::surface::surface::p1::map_to_2d(k, zone_tol_3d, mid, &surface)?;
-                *uv_tol.insert(tol)
-            };
-            // the second loop is taken out while the first is borrowed, then put back
-            let mut second = trims.get_mut(jj).and_then(Option::take);
-            let (Some(Some(l1)), Some(l2)) = (trims.get_mut(ii), second.as_mut()) else {
-                return Err(null("sm_AssertTestFace38: loop out of range"));
-            };
-            let met = do_loops_intersect_in_uv(k, b, l1, l2, tol, &mut counts)?;
-            if let Some(slot) = trims.get_mut(jj) {
-                *slot = second;
-            }
-            if met {
-                return Ok((false, counts));
+        } else {
+            for jj in ii + 1..loops.len() {
+                if check_face38_loop_pair(
+                    k,
+                    b,
+                    &surface,
+                    zone_tol_3d,
+                    &loops,
+                    &mut trims,
+                    &mut uv_tol,
+                    &mut counts,
+                    ii,
+                    jj,
+                )? {
+                    return Ok((false, counts));
+                }
             }
         }
     }
@@ -667,9 +842,16 @@ pub fn assert_test_face38_counted(
 /// tolerance and intersection computations ([`SolidError::Unported`] included).
 pub fn loop_crosses_itself(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<bool> {
     let loops = crate::topology::face::p2::loops(b, f, false, None)?;
-    let surface = crate::topology::face::p2::surface(b, f)?
-        .ok_or_else(|| null("loop_crosses_itself: face without surface"))?
-        .clone();
+    let (surface, zone_tol_3d) = {
+        let s = crate::topology::face::p2::surface(b, f)?
+            .ok_or_else(|| null("loop_crosses_itself: face without surface"))?;
+        let copy = s.clone();
+        // Use the face's own zone tolerance only when finer than the copy's (main's) zone, so
+        // coarser-than-default imported parts do not get a stricter loop-touch check than main.
+        let zt = crate::surface::surface::p1::zone_tol_3d(k, s)?
+            .min(crate::surface::surface::p1::zone_tol_3d(k, &copy)?);
+        (copy, zt)
+    };
     let mut uv_tol = None;
     for l in loops {
         let mut trims = LoopTrims::new(b, l)?;
@@ -689,7 +871,6 @@ pub fn loop_crosses_itself(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<bool> 
         let tol = if let Some(tol) = uv_tol {
             tol
         } else {
-            let zone_tol_3d = crate::surface::surface::p1::zone_tol_3d(k, &surface)?;
             let mid = surface.natural_uv_domain_with_nurb(k)?.mid();
             let tol = crate::surface::surface::p1::map_to_2d(k, zone_tol_3d, mid, &surface)?;
             *uv_tol.insert(tol)

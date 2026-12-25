@@ -77,7 +77,8 @@ fn dep_attributes(value: Value) -> Result<BTreeMap<String, Value>, String> {
 fn dep_lines(row: &Row, workspace: Option<&Row>, spec: &CrateSpec, table: &Table, dev: bool) -> Result<String, String> {
     let mut lines = String::new();
     let deps = fields(row, workspace)?;
-    let expected = if dev { &spec.dev_dependencies } else { &spec.dependencies };
+    let expected = if dev { &spec.dev_dependencies }
+        else if row.name == "dependencies" { &spec.dependencies } else { &spec.target_dependencies };
     if deps.keys().collect::<BTreeSet<_>>() != expected.iter().collect() {
         return Err(format!("M1 {} [{}]: expected {:?}, found {:?}", spec.upstream, row.name, expected, deps.keys()));
     }
@@ -96,6 +97,10 @@ fn dep_lines(row: &Row, workspace: Option<&Row>, spec: &CrateSpec, table: &Table
                 }
                 base.insert("features".into(), Value::Strings(extra));
             }
+            // Repeating the workspace's own setting changes nothing.
+            if attrs.contains_key("default-features") && attrs.get("default-features") == base.get("default-features") {
+                attrs.remove("default-features");
+            }
             if !attrs.is_empty() { return Err(format!("M1 {name}: unsupported workspace override {:?}", attrs.keys())); }
             attrs = base;
         }
@@ -107,6 +112,8 @@ fn dep_lines(row: &Row, workspace: Option<&Row>, spec: &CrateSpec, table: &Table
         let mut wanted = if dev { map.dev_features.as_ref().unwrap_or(&map.features) } else { &map.features }.clone();
         wanted.sort();
         features.sort();
+        // A member may list a feature the workspace already gives it.
+        features.dedup();
         let path_only = !dev && spec.path_only_dependencies.contains(&name);
         let expected_version = (!path_only && !map.version.is_empty()).then(|| Value::Text(map.version.clone()));
         if !attrs.is_empty() || version != expected_version || path != map.path.clone().map(Value::Text)
@@ -115,6 +122,9 @@ fn dep_lines(row: &Row, workspace: Option<&Row>, spec: &CrateSpec, table: &Table
                 default-features {defaults:?}, features {features:?}, extra keys {:?}", spec.upstream, row.name, attrs.keys()));
         }
         let Some((package, dest)) = dependency_target(table, &name)? else { continue; };
+        if !dev && row.name != "dependencies" {
+            return Err(format!("M1 {} [{}] {name}: a target dependency must be dropped", spec.upstream, row.name));
+        }
         write!(lines, "{name} = {{ package = {package:?}, path = {:?}", relative(&spec.dest, &dest)).unwrap();
         // Sibling manifests expose the same features. The shims implement only
         // the checked upstream configuration and have no corresponding switches.
@@ -226,12 +236,15 @@ pub fn generate(tree: &Tree, spec: &CrateSpec, table: &Table, pin: &str) -> Resu
             }
             ("features", false) => {
                 for (name, (at, values)) in row.fields {
-                    let Value::Strings(values) = values else { return Err(format!("{at}: expected feature array")); };
+                    let Value::Strings(mut values) = values else { return Err(format!("{at}: expected feature array")); };
                     for dep in values.iter().filter_map(|v| v.split_once('/').map(|(d, _)| d)) {
-                        if !spec.dependencies.iter().any(|k| k == dep) || matches!(table.dependencies[dep].target, DepTarget::Drop) {
+                        if !spec.dependencies.iter().any(|k| k == dep) {
                             return Err(format!("{at}: unknown forwarded dependency {dep}"));
                         }
                     }
+                    // A dropped dependency takes the features forwarded to it along.
+                    values.retain(|v| v.split_once('/')
+                        .is_none_or(|(dep, _)| !matches!(table.dependencies[dep].target, DepTarget::Drop)));
                     writeln!(features, "{name} = {values:?}").unwrap();
                 }
             }
@@ -239,6 +252,9 @@ pub fn generate(tree: &Tree, spec: &CrateSpec, table: &Table, pin: &str) -> Resu
                 let dev = row.name == "dev-dependencies";
                 let output = dep_lines(&row, section("workspace.dependencies"), spec, table, dev)?;
                 if dev { dev_deps = output; } else { deps = output; }
+            }
+            (name, false) if name.starts_with("target.") && name.ends_with(".dependencies") => {
+                dep_lines(&row, section("workspace.dependencies"), spec, table, false)?;
             }
             ("lints", false) => {
                 if !row.boolean("workspace")? { return Err(format!("{}: expected workspace lints", row.location)); }
@@ -388,6 +404,57 @@ mod tests {
         assert!(!result.contains("[lints"), "copied the upstream lint tables");
         tree.insert("sample/Cargo.toml".into(), local.replace("deny", "allow").into_bytes());
         assert!(generate(&tree, &rules.crates[0], &rules, "pin").is_err(), "accepted a changed local lint");
+    }
+
+    #[test]
+    fn a_member_may_repeat_its_workspace_dependency() {
+        let mut rules = sample_rules();
+        let spec = &mut rules.crates[0];
+        spec.sections = ["package", "dependencies"].map(String::from).into();
+        spec.dependencies = vec!["dep".into()];
+        rules.dependencies.insert("dep".into(), DepMap {
+            target: DepTarget::Shim { package: "shim-dep".into(), shim: "dep".into() }, path: None,
+            version: "1".into(), default_features: false, features: vec!["a".into()], dev_features: None,
+        });
+        let workspace = "[workspace.dependencies]\ndep = { version = \"1\", default-features = false, features = [\"a\"] }\n";
+        let manifest = "[package]\nname = \"sample\"\nversion = \"1\"\nedition = \"2021\"\nrust-version = \"1.85\"\nlicense = \"Apache-2.0\"\n\
+            [dependencies]\ndep = { workspace = true, default-features = false, features = [\"a\"] }";
+        let mut tree = Tree::from([("Cargo.toml".into(), workspace.as_bytes().to_vec()),
+            ("LICENSE".into(), Vec::new()), ("NOTICE".into(), Vec::new()),
+            ("sample/Cargo.toml".into(), manifest.as_bytes().to_vec())]);
+        assert!(generate(&tree, &rules.crates[0], &rules, "pin").unwrap().contains("dep = { package = \"shim-dep\""));
+        for (old, new) in [("default-features = false", "default-features = true"), ("[\"a\"]", "[\"b\"]")] {
+            tree.insert("sample/Cargo.toml".into(), manifest.replace(old, new).into_bytes());
+            assert!(generate(&tree, &rules.crates[0], &rules, "pin").is_err(), "accepted {new}");
+        }
+    }
+
+    #[test]
+    fn a_dropped_dependency_leaves_its_target_table_and_features() {
+        let mut rules = sample_rules();
+        let name = "target.cfg(unix).dependencies";
+        let spec = &mut rules.crates[0];
+        spec.sections = ["package", "features", "dependencies", name].map(String::from).into();
+        spec.dependencies = vec!["trimmed".into()];
+        spec.target_dependencies = vec!["workers".into()];
+        for name in ["trimmed", "workers"] {
+            rules.dependencies.insert(name.into(), DepMap { target: DepTarget::Drop, path: None, version: "1".into(),
+                default_features: true, features: Vec::new(), dev_features: None });
+        }
+        let manifest = "[package]\nname = \"sample\"\nversion = \"1\"\nedition = \"2021\"\nrust-version = \"1.85\"\nlicense = \"Apache-2.0\"\n\
+            [features]\np = [\"trimmed/p\", \"q\"]\nq = []\n[dependencies]\ntrimmed = \"1\"\n[target.'cfg(unix)'.dependencies]\nworkers = \"1\"\n";
+        let mut tree = Tree::from([("Cargo.toml".into(), Vec::new()),
+            ("LICENSE".into(), Vec::new()), ("NOTICE".into(), Vec::new()),
+            ("sample/Cargo.toml".into(), manifest.as_bytes().to_vec())]);
+        let output = generate(&tree, &rules.crates[0], &rules, "pin").unwrap();
+        assert!(!output.contains("workers") && !output.contains("trimmed") && output.contains("p = [\"q\"]"), "{output}");
+        for (old, new) in [("trimmed/p", "other/p"), ("workers = \"1\"", "workers = \"2\""), ("workers", "others")] {
+            tree.insert("sample/Cargo.toml".into(), manifest.replace(old, new).into_bytes());
+            assert!(generate(&tree, &rules.crates[0], &rules, "pin").is_err(), "accepted {new}");
+        }
+        tree.insert("sample/Cargo.toml".into(), manifest.as_bytes().to_vec());
+        rules.dependencies.get_mut("workers").unwrap().target = DepTarget::Shim { package: "p".into(), shim: "p".into() };
+        assert!(generate(&tree, &rules.crates[0], &rules, "pin").err().unwrap().contains("must be dropped"));
     }
 
     #[test]

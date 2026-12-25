@@ -52,4 +52,58 @@
         assert!((theta - 0.75 * PI).abs() <= 1e-15, "{theta}");
     }
 
+    /// The circle certificate in the ball's frame (solidcraft#32235) still refuses an iso off
+    /// its plane. A half circle of radius 10 round `c` (two rational quarter arcs along u, their
+    /// middle points of weight 1/sqrt 2), lofted along v from `z = c.z` to `c.z + 2`, so its
+    /// u-iso at `v = 0.5` lies in the plane `z = c.z + 1`: certified at the origin and far out.
+    /// Then the first arc's middle point on the `v = 0` row is raised by `d`, so the iso's sits
+    /// `d / 2` off the plane: refused. By hand, the iso's ends and middle (10, 0, 1, 1),
+    /// (0, 10, 1, 1), (-10, 0, 1, 1) in the ball's frame give the minors m012 = 200 and
+    /// m013 = 200 (m023 = m123 = 0), so the raised point's determinant is -100 d w. The
+    /// budget it is held to is under 6e-9 at the origin and under 1e-5 far out (the stored
+    /// points' rounding, near 2e5 there), so d = 1e-8 at the origin and 1e-4 at both are past it
+    /// a hundred times or more.
+    #[test]
+    fn an_iso_off_its_plane_is_still_refused_in_the_balls_frame() {
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as Net;
+        let half = |c: Vec3, d: f64| -> BSplineSurface {
+            let h = std::f64::consts::FRAC_1_SQRT_2;
+            let arc = [
+                (10.0, 0.0, 1.0),
+                (10.0, 10.0, h),
+                (0.0, 10.0, 1.0),
+                (-10.0, 10.0, h),
+                (-10.0, 0.0, 1.0),
+            ];
+            let rows: Vec<Vec<CPoint>> = arc
+                .iter()
+                .enumerate()
+                .map(|(i, &(x, y, w))| {
+                    [0.0, 2.0]
+                        .iter()
+                        .enumerate()
+                        .map(|(j, &z)| {
+                            let z = if i == 1 && j == 0 { z + d } else { z };
+                            CPoint::new((c.x + x) * w, (c.y + y) * w, (c.z + z) * w, w)
+                        })
+                        .collect()
+                })
+                .collect();
+            let u = vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0];
+            let net = Net::new(rows, 2, 1, u, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+            BSplineSurface::from_gw_nurb(&net)
+        };
+        let middle = Point2::new(0.5, 0.5);
+        let far = Vec3::new(100_000.0, -200_000.0, 50_000.0);
+        for (c, raised) in [(Vec3::ZERO, &[1e-8, 1e-4][..]), (far, &[1e-4][..])] {
+            let flat = certify_circle_local(&half(c, 0.0), BoxSide::UMin, middle, c);
+            assert!(flat.is_ok(), "{c:?}: {flat:?}");
+            for &d in raised {
+                let off = certify_circle_local(&half(c, d), BoxSide::UMin, middle, c);
+                assert!(off.is_err(), "{c:?}, raised {d}: certified");
+            }
+        }
+    }
+
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

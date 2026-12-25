@@ -1982,6 +1982,93 @@ pub(crate) fn point_at_trim(
         .bound)
 }
 
+/// The parts [`certified_lift`] works out one after another before [`LiftAhead`] works parts
+/// out beside it: most lifts end within them, and there handing parts to the workers costs
+/// more than it saves.
+const LIFT_AHEAD_AFTER: usize = 16;
+
+/// The most parts [`LiftAhead`] works out together: the part needed now and those next on
+/// the stack.
+const LIFT_AHEAD_MOST: usize = 32;
+
+/// Not upstream: the parts [`certified_lift`] reaches next, worked out ahead on worker
+/// threads beside each other ([`crate::beside::work_beside`]). A part's enclosure is a
+/// function of its two ends alone (the curves and the net are read only), so the enclosure a
+/// worker works out is the one the lift would work out itself, bit for bit: the lift takes
+/// them in its own order and decides every close, halving and refusal as before. Parts worked
+/// out ahead that it never reaches (it refuses first) are dropped.
+struct LiftAhead<'k> {
+    k: &'k Kernel,
+    /// Enclosures worked out ahead, by the part's ends' bits.
+    ready: std::collections::HashMap<(u64, u64), Result<LiftPart>>,
+    /// Whether parts are worked out ahead: `None` while the first are worked out one after
+    /// another ([`LiftAhead::serial`] of them so far).
+    on: Option<bool>,
+    serial: usize,
+}
+
+impl<'k> LiftAhead<'k> {
+    fn new(k: &'k Kernel) -> Self {
+        Self {
+            k,
+            ready: std::collections::HashMap::new(),
+            on: crate::beside::declines(k).then_some(false),
+            serial: 0,
+        }
+    }
+
+    /// The enclosure of the part `[a, b]`: worked out ahead, or by `eval` itself. Where it
+    /// was not, the part and those next on `todo` (taken from its end) not yet worked out
+    /// are worked out together first.
+    fn take(
+        &mut self,
+        a: f64,
+        b: f64,
+        todo: &[(f64, f64, usize)],
+        eval: &(impl Fn(f64, f64) -> Result<LiftPart> + Sync),
+    ) -> Result<LiftPart> {
+        let key = |x: f64, y: f64| (x.to_bits(), y.to_bits());
+        if let Some(found) = self.ready.remove(&key(a, b)) {
+            return found;
+        }
+        match self.on {
+            Some(true) => {}
+            Some(false) => return eval(a, b),
+            None if self.serial < LIFT_AHEAD_AFTER => {
+                self.serial += 1;
+                return eval(a, b);
+            }
+            None => self.on = Some(true),
+        }
+        let mut batch = vec![(a, b)];
+        for &(x, y, _) in todo.iter().rev() {
+            if batch.len() >= LIFT_AHEAD_MOST {
+                break;
+            }
+            if !self.ready.contains_key(&key(x, y)) {
+                batch.push((x, y));
+            }
+        }
+        if batch.len() < 2 {
+            return eval(a, b);
+        }
+        let made = crate::beside::work_beside(self.k, batch.len(), |_, j| {
+            let &(x, y) = batch.get(j)?;
+            Some(eval(x, y))
+        });
+        let Some(made) = made else {
+            self.on = Some(false);
+            return eval(a, b);
+        };
+        for (&(x, y), (part, _)) in batch.iter().zip(made) {
+            if let Some(part) = part {
+                self.ready.insert(key(x, y), part);
+            }
+        }
+        self.ready.remove(&key(a, b)).unwrap_or_else(|| eval(a, b))
+    }
+}
+
 /// An upper bound, enclosed in outward-rounded [`Ivl`] arithmetic, on
 /// `sup_{t in ivl} |surface(uv(t)) - curve(t)|` (`docs/definitions-and-certificates.md`
 /// §4.4, §7.5).
@@ -2002,7 +2089,7 @@ pub(crate) fn point_at_trim(
 /// non-finite or negative `tol`, a lift proved farther than `tol` at an endpoint or a
 /// part's middle, or a part still above `tol` after [`LIFT_MAX_DEPTH`] halvings or past
 /// [`LIFT_MAX_PARTS`] parts; [`SolidError::PortInvariant`] for an empty or non-finite
-/// `ivl`; those of the enclosures.
+/// `ivl`; [`SolidError::Cancelled`] when the kernel is cancelled; those of the enclosures.
 pub fn certified_lift(
     k: &Kernel,
     surface: &Surface,
@@ -2011,6 +2098,7 @@ pub fn certified_lift(
     ivl: Extent1d,
     tol: f64,
 ) -> Result<f64> {
+    k.check_cancelled(OP)?;
     let (lo, hi) = (ivl.min(), ivl.max());
     if !(lo.is_finite() && hi.is_finite() && lo < hi) {
         return Err(SolidError::port_invariant(
@@ -2076,12 +2164,16 @@ pub fn certified_lift(
         })
         .collect();
     let (mut parts, mut worst) = (0_usize, 0.0_f64);
+    let mut ahead = LiftAhead::new(k);
     while let Some((a, b, depth)) = todo.pop() {
         parts += 1;
+        if parts % 64 == 0 {
+            k.check_cancelled(OP)?;
+        }
         if parts > LIFT_MAX_PARTS {
             return Err(lift_not_certified());
         }
-        let part = eval_span(a, b)?;
+        let part = ahead.take(a, b, &todo, &eval_span)?;
         if part.bound <= tol {
             worst = worst.max(part.bound);
             continue;
@@ -2103,4 +2195,4 @@ pub fn certified_lift(
 #[cfg(test)]
 #[path = "exact_pieces_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0032, T1.

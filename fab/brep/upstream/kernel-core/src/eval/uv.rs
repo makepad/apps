@@ -172,13 +172,13 @@ pub(crate) fn wrap_into(x: f64, (a, b): (f64, f64)) -> f64 {
 
 impl Domain {
     /// `uv` clamped into the bounded ranges of directions that are not periodic.
-    /// Two NaN bounds produce NaN in that direction instead of panicking.
+    /// Any NaN bound produces NaN in that direction instead of selecting the finite endpoint.
     #[must_use]
     pub fn clamp(&self, uv: [f64; 2]) -> [f64; 2] {
         let mut out = uv;
         for ((x, range), period) in out.iter_mut().zip(self.range).zip(self.period) {
             if let (Some((a, b)), None) = (range, period) {
-                *x = if a.is_nan() && b.is_nan() {
+                *x = if a.is_nan() || b.is_nan() {
                     f64::NAN
                 } else {
                     x.clamp(a.min(b), a.max(b))
@@ -289,6 +289,12 @@ pub fn project(
     hint: Option<[f64; 2]>,
     accept: f64,
 ) -> Option<[f64; 2]> {
+    if let EvalSurface::Nurbs(n) = s {
+        // The spline keeps one grid, over its own domain: a restricted domain gets its own.
+        if *dom == domain(s) {
+            return project_with(s, dom, n.starts(), p, hint, accept);
+        }
+    }
     project_with(s, dom, &Starts::default(), p, hint, accept)
 }
 
@@ -324,6 +330,36 @@ pub fn project_with(
         return None;
     }
     let grid = starts.of(s, dom);
+    if grid.is_empty() {
+        return best.filter(|(_, d)| *d <= accept).map(|(uv, _)| uv);
+    }
+    let by_distance = |a: &(f64, usize), b: &(f64, usize)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
+    // Fast path: when `accept.is_finite()`, try the single closest grid point first (exact same
+    // tie-break as sorting `near`) so the common case where the nearest start converges avoids
+    // allocating and partially sorting up to `MAX_STARTS` entries.
+    let mut tried_first: Option<usize> = None;
+    if accept.is_finite() {
+        let mut first_best: Option<(f64, usize)> = None;
+        for (i, (q, _)) in grid.iter().enumerate() {
+            let cand = ((*q - p).len2(), i);
+            if first_best.is_none_or(|cur| by_distance(&cand, &cur).is_lt()) {
+                first_best = Some(cand);
+            }
+        }
+        if let Some((_, idx)) = first_best {
+            tried_first = Some(idx);
+            if let Some((_, start)) = grid.get(idx) {
+                if let Some((uv, d)) = newton(s, dom, p, *start) {
+                    if best.is_none_or(|(_, bd)| d < bd) {
+                        best = Some((uv, d));
+                    }
+                }
+                if best.is_some_and(|(_, d)| d <= accept) {
+                    return best.map(|(uv, _)| uv);
+                }
+            }
+        }
+    }
     // The nearest starts first (in grid order where equally near), until one converges within
     // `accept`: where turns of a surface pass close to each other (a thread's root band a tenth
     // of a millimetre from the next turn's), the nearest few can all lie on the wrong turn.
@@ -332,16 +368,18 @@ pub fn project_with(
         .enumerate()
         .map(|(i, (q, _))| ((*q - p).len2(), i))
         .collect();
-    let by_distance = |a: &(f64, usize), b: &(f64, usize)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
     if near.len() > NEWTON_STARTS {
         near.select_nth_unstable_by(NEWTON_STARTS, by_distance);
         near.truncate(NEWTON_STARTS);
     }
     near.sort_by(by_distance);
-    for start in near
-        .iter()
-        .filter_map(|(_, i)| grid.get(*i).map(|(_, uv)| uv))
-    {
+    for (_, i) in &near {
+        if tried_first == Some(*i) {
+            continue;
+        }
+        let Some((_, start)) = grid.get(*i) else {
+            continue;
+        };
         if let Some((uv, d)) = newton(s, dom, p, *start) {
             if best.is_none_or(|(_, bd)| d < bd) {
                 best = Some((uv, d));

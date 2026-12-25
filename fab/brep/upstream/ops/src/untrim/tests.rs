@@ -10,6 +10,7 @@
 
 
 
+use super::*;
 
 
 
@@ -47,4 +48,27 @@
 
 
 
+
+
+
+
+/// Where the kernel cannot grow the face's surface (`closed_whole` fails as a call upstream
+/// would, `SM_ERR`), Full is refused and says why, pointing at the span; nothing grown is no
+/// refusal; a stop is the kernel's own error, never that refusal.
+#[test]
+fn a_surface_full_cannot_grow_is_refused_with_why() {
+    use solidcore::SolidError;
+    let refused = grown_or_refused(Err(SolidError::sm_err("closed_whole"))).unwrap();
+    let e = refused.err().unwrap();
+    assert_eq!(e, Error::Unsupported(NOT_GROWN));
+    assert_eq!(
+        e.to_string(),
+        "not supported yet: growing this face's surface to its full turn (outer: true restores its span)"
+    );
+    assert!(matches!(grown_or_refused(Ok(None)), Ok(Ok(None))));
+    assert!(matches!(
+        grown_or_refused(Err(SolidError::cancelled("closed_whole"))),
+        Err(SolidError::Cancelled { .. })
+    ));
+}
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): S1, O1.

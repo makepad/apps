@@ -1,6 +1,6 @@
 
     use super::*;
-    use crate::eval::plan::nurbs_derivs;
+    use solidcore_nurbs::plan::nurbs_derivs;
     type OwnedPiece = ([f64; 2], usize, Vec<f64>, Vec<[f64; 4]>);
     fn borrowed(sides: &[Vec<OwnedPiece>; 4]) -> [Vec<Piece<'_>>; 4] {
         sides.each_ref().map(|side| {
@@ -185,6 +185,7 @@
                     [u, v],
                     |h| *h,
                 )
+                .map(crate::geom::vector3d::from_plain3)
                 .unwrap()
                 .0;
                 assert!(actual.distance(expected) < 1e-11, "u={u},v={v}");
@@ -763,6 +764,7 @@
                 [0.5, 0.5],
                 |h| *h,
             )
+            .map(crate::geom::vector3d::from_plain3)
             .unwrap()
             .0;
             assert!(

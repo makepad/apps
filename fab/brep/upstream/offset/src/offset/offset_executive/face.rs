@@ -181,20 +181,7 @@ pub(super) fn build_local(
 ) -> Result<(Option<Surface>, SsiData<Curve>)> {
     let mut backend = FaceBrep {
         original,
-        // (not upstream) a bare B-spline net keeps its exact data: a fresh, unowned
-        // surface over an exact copy, not the copy constructor's near-coincident knot
-        // fix-up (the local operation's own-frame move promises knots unchanged). Any
-        // other provided surface takes the ordinary copy as it did.
-        surfaces: surfaces
-            .iter()
-            .map(|surface| match surface.kind() {
-                SurfaceKind::BSpline(net) if surface.procedural_definition().is_none() => {
-                    Surface::from(net.clone_exact())
-                }
-                _ => surface.clone(),
-            })
-            .map(Some)
-            .collect(),
+        surfaces: Vec::new(),
         curves: Vec::new(),
     };
     let creator = LocalOperationGeometryCreation::from_handles(
@@ -203,8 +190,31 @@ pub(super) fn build_local(
         faces.iter().map(|&f| Handle::SourceFace(f)).collect(),
         (0..surfaces.len()).map(Handle::NewSurface).collect(),
     );
-    let made = creator.faceuse_offset_with_backend(&mut backend, Handle::SourceFaceuse(faceuse))?;
-    backend.take_output(made)
+    let (selected, _) =
+        creator.faceuse_offset_with_backend(&mut backend, Handle::SourceFaceuse(faceuse))?;
+    let copied = selected
+        .map(|handle| {
+            let Handle::NewSurface(index) = handle else {
+                return Err(invalid_handle());
+            };
+            let surface = surfaces.get(index).ok_or_else(invalid_handle)?;
+            // This call transfers only the chosen face's surface. A bare net or a
+            // saved sweep label has no live definition for evaluation. Copy its
+            // knots exactly and retain any label on that same net.
+            let copied = match surface.kind() {
+                SurfaceKind::BSpline(net) if surface.procedural_definition().is_none() => {
+                    let mut copied = Surface::from(net.clone_exact());
+                    if let Some(sweep) = surface.kept_sweep() {
+                        copied.set_sweep_definition(sweep.clone());
+                    }
+                    copied
+                }
+                _ => surface.clone(),
+            };
+            Ok(copied)
+        })
+        .transpose()?;
+    Ok((copied, SsiData::default()))
 }
 
 #[cfg(test)]

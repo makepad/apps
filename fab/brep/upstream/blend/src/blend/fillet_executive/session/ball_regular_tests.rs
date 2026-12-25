@@ -24,7 +24,7 @@
 
     /// The support of a circle of radius 7 at z 10 over the fan from `normals`, and its pipe.
     fn circle_support(k: &Kernel, normals: [Vec3; 2]) -> (Surface, Surface) {
-        use crate::blend::edge_support::edge_support;
+        use crate::blend::edge_support::{edge_support, FanReach};
         use crate::curve::ellipse::Ellipse;
         use crate::geom::axis2_placement::Axis2Placement;
         use crate::geom::extent1d::Extent1d;
@@ -35,7 +35,7 @@
             .unwrap()
             .into();
         let ivl = Extent1d::from_min_max(0.0, 360.0);
-        let e = edge_support(k, &curve, ivl, normals, 0.0, 10.0)
+        let e = edge_support(k, &curve, ivl, normals, 0.0, 10.0, 1e-9, FanReach::Normals)
             .unwrap()
             .unwrap();
         let base = e.surface.clone();
@@ -270,6 +270,230 @@
                 );
             }
         }
+    }
+
+    #[test]
+    fn section_symmetry_recognizes_translational_and_rotational_spans() {
+        use crate::blend::fillet_custom_solver::{
+            ConstantRadiusAssistedFs, OffsetSurface as SolverOffset, SurfaceId,
+        };
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::math::CPoint;
+        use crate::surface::offset_surface::SS_UNKNOWN;
+        use crate::surface::plane::Plane;
+
+        let mut k = Kernel::default();
+        // Plane z = 0 and plane y = 0 meeting along the x-axis.
+        let p_xy = Surface::from(
+            Plane::create_canonical(&Axis2Placement::new(
+                Point3::new(0.0, 0.0, 0.0),
+                Vec3::X,
+                Vec3::Y,
+            ))
+            .unwrap(),
+        );
+        let p_xz = Surface::from(
+            Plane::create_canonical(&Axis2Placement::new(
+                Point3::new(0.0, 0.0, 0.0),
+                Vec3::X,
+                Vec3::Z,
+            ))
+            .unwrap(),
+        );
+        let make_solver = |k: &Kernel, a: Surface, b: Surface| -> SolverObject {
+            let s0 = Some(SolverOffset::new(k, 1.0, a, SurfaceId::Free(0), SS_UNKNOWN).unwrap());
+            let s1 = Some(SolverOffset::new(k, 1.0, b, SurfaceId::Free(1), SS_UNKNOWN).unwrap());
+            SolverObject::ConstantRadius(Box::new(ConstantRadiusAssistedFs::from_parts(
+                1e-6,
+                30.0_f64.to_radians(),
+                2.0_f64.to_radians(),
+                [1.0, 1.0],
+                [s0, s1],
+                [1.0, 1.0],
+                [None, None],
+            )))
+        };
+
+        // Two-span degree-2 rational B-spline:
+        // span [0, 1]: straight line from (-10, 0, 0) to (0, 0, 0)
+        // span [1, 2]: 90-degree circular arc of radius 5 centered at (0, 5, 0) in z = 0
+        let w_arc = std::f64::consts::FRAC_1_SQRT_2;
+        let cpts = vec![
+            CPoint::new(-10.0, 0.0, 0.0, 1.0),
+            CPoint::new(-5.0, 0.0, 0.0, 1.0),
+            CPoint::new(0.0, 0.0, 0.0, 1.0),
+            CPoint::new(5.0 * w_arc, 0.0, 0.0, w_arc),
+            CPoint::new(5.0, 5.0, 0.0, 1.0),
+        ];
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0];
+        let composite = Curve::from(BSplineCurve::from_data(3, 4, 7, 2, &cpts, &knots).unwrap());
+
+        let plane_solver = make_solver(&k, p_xy.clone(), p_xz);
+        let straight_ivl = Extent1d::from_min_max(0.0, 1.0);
+        let arc_ivl = Extent1d::from_min_max(1.0, 2.0);
+        let full_ivl = Extent1d::from_min_max(0.0, 2.0);
+        assert!(matches!(
+            section_symmetry(&plane_solver, &composite, &straight_ivl).unwrap(),
+            Some(SectionSymmetry::Translational)
+        ));
+        assert!(
+            section_symmetry(&plane_solver, &composite, &full_ivl)
+                .unwrap()
+                .is_none(),
+            "whole multi-span composite curve must not be treated as straight"
+        );
+
+        let (cyl, _) = wall(&mut k, 0.0, 5.0, 5.0, 0.0);
+        let cyl_solver = make_solver(&k, cyl, p_xy);
+        assert!(matches!(
+            section_symmetry(&cyl_solver, &composite, &arc_ivl).unwrap(),
+            Some(SectionSymmetry::Rotational { .. })
+        ));
+        assert!(
+            section_symmetry(&cyl_solver, &composite, &straight_ivl)
+                .unwrap()
+                .is_none(),
+            "straight span against cylinder has no rotational symmetry"
+        );
+    }
+
+    #[test]
+    fn nurb_is_coaxial_circle_accepts_exact_quarter_circle_and_rejects_axial_rise() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::math::CPoint;
+
+        let center = Point3::new(0.0, 0.0, 0.0);
+        let axis = Vec3::Z;
+        let knots = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+
+        // Exact unit quarter circle in z = 0 with standard weights (1, 1/sqrt(2), 1).
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let exact_std = BSplineCurve::from_data(
+            3,
+            2,
+            5,
+            2,
+            &[
+                CPoint::new(1.0, 0.0, 0.0, 1.0),
+                CPoint::new(w, w, 0.0, w),
+                CPoint::new(0.0, 1.0, 0.0, 1.0),
+            ],
+            &knots,
+        )
+        .unwrap();
+        assert!(nurb_is_coaxial_circle(
+            exact_std.nurb_ref().unwrap(),
+            center,
+            axis
+        ));
+
+        // Exact unit quarter circle in z = 0 with Mobius-reparameterized weights (1, 1, 2).
+        let exact_reparam = BSplineCurve::from_data(
+            3,
+            2,
+            5,
+            2,
+            &[
+                CPoint::new(1.0, 0.0, 0.0, 1.0),
+                CPoint::new(1.0, 1.0, 0.0, 1.0),
+                CPoint::new(0.0, 2.0, 0.0, 2.0),
+            ],
+            &knots,
+        )
+        .unwrap();
+        assert!(nurb_is_coaxial_circle(
+            exact_reparam.nurb_ref().unwrap(),
+            center,
+            axis
+        ));
+
+        // Weighted span with controls (1,0,0), (1,1,1e-9), (0,1,0) and weights (1, 1, 2):
+        // rises to z = 4e-10 at its midpoint (400x EFF_ZERO) and must be rejected.
+        let lifted = BSplineCurve::from_data(
+            3,
+            2,
+            5,
+            2,
+            &[
+                CPoint::new(1.0, 0.0, 0.0, 1.0),
+                CPoint::new(1.0, 1.0, 1.0e-9, 1.0),
+                CPoint::new(0.0, 2.0, 0.0, 2.0),
+            ],
+            &knots,
+        )
+        .unwrap();
+        assert!(
+            !nurb_is_coaxial_circle(lifted.nurb_ref().unwrap(), center, axis),
+            "span rising 4e-10 off the section plane must not pass coaxial circle check"
+        );
+    }
+
+    #[test]
+    fn symmetry_domains_enclosure_catches_mid_span_circular_peak_outside_plane_domain() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::math::CPoint;
+
+        // Quarter-circle arc of radius 10 centered at origin in z = 0 spanning [-45 deg, +45 deg],
+        // so its x coordinate peaks at x = 10 at the midpoint and its middle Bezier control sits
+        // at (10 * sqrt(2), 0, 0).
+        let s = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let arc = Curve::from(
+            BSplineCurve::from_data(
+                3,
+                2,
+                5,
+                2,
+                &[
+                    CPoint::new(s, -s, 0.0, 1.0),
+                    CPoint::new(10.0, 0.0, 0.0, w), // Euclidean (10 * sqrt(2), 0, 0)
+                    CPoint::new(s, s, 0.0, 1.0),
+                ],
+                &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap(),
+        );
+        let ivl = Extent1d::from_min_max(0.0, 1.0);
+        let sym = SectionSymmetry::Rotational {
+            center: Point3::new(0.0, 0.0, 0.0),
+            axis: Vec3::Z,
+        };
+        let p_mid = Point3::new(10.0, 0.0, 0.0);
+        let rail_mid = Point3::new(12.0, 0.0, 0.0);
+
+        let make_domains = |u_max: f64| SymmetryDomains {
+            checks: [
+                FaceDomainCheck::Plane {
+                    p_mid: rail_mid,
+                    uv_mid: Point2::new(12.0, 0.0),
+                    du: Vec3::X,
+                    dv: Vec3::Y,
+                    e: 1.0,
+                    f: 0.0,
+                    g: 1.0,
+                    inv_det: 1.0,
+                    domain: Extent2d::from_bounds(-20.0, -20.0, u_max, 20.0),
+                    natural_domain: Extent2d::from_bounds(-20.0, -20.0, u_max, 20.0),
+                },
+                FaceDomainCheck::CoaxialCone,
+            ],
+        };
+
+        // Tight domain cutting off the peak just below x = 12 (or below the hull control at
+        // 12 * sqrt(2) ~ 16.97) must NOT certify full-interval containment.
+        let cropped = make_domains(11.999);
+        assert!(
+            !cropped.contains_curve_enclosure(sym, &arc, &ivl, p_mid, [rail_mid, p_mid]),
+            "cropped plane domain must fail full-interval enclosure"
+        );
+
+        // Domain enclosing the transformed control polygon certifies containment for all t.
+        let enclosing = make_domains(17.5);
+        assert!(
+            enclosing.contains_curve_enclosure(sym, &arc, &ivl, p_mid, [rail_mid, p_mid]),
+            "enclosing plane domain should certify full-interval containment"
+        );
     }
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

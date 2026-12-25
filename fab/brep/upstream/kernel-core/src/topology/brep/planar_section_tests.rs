@@ -18,6 +18,43 @@
     }
 
     #[test]
+    fn selected_sections_keep_only_requested_faces_in_body_order() {
+        let mut k = Kernel::default();
+        let mut b = box_10(&mut k);
+        let mut opts = PlanarSectionOptions {
+            shared_for_each_face: true,
+            outputs: SectionOutputs {
+                curves_3d: true,
+                faces: true,
+                ..SectionOutputs::default()
+            },
+            ..PlanarSectionOptions::default()
+        };
+        let at = Point3::new(5.0, 5.0, 5.0);
+        let all = create_planar_section_curves(&k, &mut b, at, Vec3::X, &opts).unwrap();
+        let faces = all.faces.unwrap();
+        assert_eq!(faces.len(), 4);
+        let face = faces[2];
+        opts.subset_faces = Some(vec![face, face]);
+        let selected = create_planar_section_curves(&k, &mut b, at, Vec3::X, &opts).unwrap();
+        assert_eq!(selected.faces.unwrap(), vec![face]);
+        let curve = selected.curves_3d.unwrap().pop().unwrap();
+        let expected = &all.curves_3d.as_ref().unwrap()[2];
+        for t in [
+            curve.natural_interval().min(),
+            curve.natural_interval().max(),
+        ] {
+            assert_eq!(
+                curve.evaluate_point(&k, t).unwrap(),
+                expected.evaluate_point(&k, t).unwrap()
+            );
+        }
+        opts.subset_faces = Some(Vec::new());
+        let empty = create_planar_section_curves(&k, &mut b, at, Vec3::X, &opts).unwrap();
+        assert!(empty.curves_3d.unwrap().is_empty());
+    }
+
+    #[test]
     fn box_section_is_four_lines_ten_long() {
         let mut k = Kernel::default();
         let mut b = box_10(&mut k);

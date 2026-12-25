@@ -4,6 +4,44 @@
     use crate::math::Vec2;
     use crate::surface::plane::Plane;
 
+    /// #32976: the spans left unproved round by round, as measured on variable rounds. A proof
+    /// that does not close in is given up after three rounds of halving that did not help, or
+    /// two that nearly doubled them; one that closes is not, however many it starts from.
+    #[test]
+    fn a_proof_that_does_not_close_in_is_given_up() {
+        let stops_after = |rounds: &[usize]| {
+            let mut seen = UnprovedRounds::default();
+            rounds.iter().position(|&now| seen.stuck_after(now))
+        };
+        for (stuck, at) in [
+            // knife edges between two bars
+            (&[38, 67, 133, 265, 529][..], 2),
+            (&[36, 65, 116, 230, 460], 2),
+            (&[33, 46, 87, 172, 344], 3),
+            (&[34, 62, 89, 138, 261], 3),
+            (&[5, 6, 7, 13, 25, 48], 3),
+            (&[15, 2, 3, 4, 6, 9, 17, 30], 5),
+            (&[23, 35, 24, 19, 12, 12, 12, 14, 19], 7),
+        ] {
+            assert_eq!(stops_after(stuck), Some(at), "{stuck:?}");
+        }
+        for closes in [
+            // rims cut by notches
+            &[64, 0][..],
+            &[48, 0],
+            // half bores and knife edges
+            &[10, 0, 0, 0,],
+            &[22, 28, 30, 0, 0],
+            &[15, 22, 14, 5, 4, 2],
+            &[14, 22, 14, 10, 8, 5],
+            &[17, 14, 14, 6, 4, 2, 0],
+            &[22, 18, 13, 5, 2, 1, 1, 1, 1, 1],
+            &[21, 16, 13, 9, 5, 4, 1, 0],
+        ] {
+            assert_eq!(stops_after(closes), None, "{closes:?}");
+        }
+    }
+
     /// A curved patch: one bicubic span over [0, 1] x [0, 1].
     fn dome() -> Surface {
         use crate::nurbs::math::{CPoint, NOW};
@@ -316,8 +354,8 @@
 
     /// The certificate's work budget ([`GN_HALVING_BUDGET`], [`GN_HALVINGS_PER_SPAN`]): the
     /// ball of radius 2 at the root of a cylinder of radius 8 standing on a plane (as in
-    /// `tests/issue_2690_uv_bound_stretched_face.rs`), certified at 1e-3 after halving `h` = 15
-    /// spans of its one first span (measured). With a budget of exactly `h` (`h - 3` beyond the
+    /// `tests/issue_2690_uv_bound_stretched_face.rs`), certified at 1e-4 after halving `h` = 29
+    /// spans of its one first span (measured). With a budget of exactly `h` (`h - 15` beyond the
     /// per-span allowance) it builds the same certificate; with one less the round that would
     /// pass it is refused as not certified ([`BlendFailure::NotCertified`], status `SM_ERR`),
     /// and no fallback may swallow the refusal. On its own thread with a larger stack: the
@@ -326,14 +364,51 @@
     fn a_certificate_past_its_work_budget_is_refused_not_certified() {
         std::thread::Builder::new()
             .stack_size(64 << 20)
-            .spawn(|| work_budget_case(1, 1e-3))
+            .spawn(|| work_budget_case(1, 1e-4))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// #32976: a short proof builds the round to the same target, and is refused as not certified
+    /// once it has enclosed more pieces than it may.
+    #[test]
+    fn a_short_proof_builds_the_round_or_stops_at_its_pieces() {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| {
+                let k = Kernel::default();
+                let round = |short: Option<usize>| {
+                    let budget = GN_HALVING_BUDGET;
+                    round_at_cylinder_root_proved(&k, 1, 1e-4, 1.0, budget, &[0.0, 1.0], short)
+                };
+                let shortly =
+                    GnSectionFsg::circle(ArcSection::default()).proving_shortly(GN_SHORT_PIECES);
+                assert_eq!(shortly.short, Some(GN_SHORT_PIECES));
+                let (built, g) = round(shortly.short);
+                built.unwrap();
+                assert!(g.certified_bound <= 0.1 * 1e-4);
+                let needed = g.pieces;
+                assert!(needed > 4 && needed <= GN_SHORT_PIECES, "{needed}");
+                assert!(round(Some(needed)).0.is_ok());
+                let (refused, g) = round(Some(needed - 1));
+                assert!(g.pieces >= needed);
+                let error = refused.unwrap_err();
+                assert!(
+                    matches!(
+                        error.blend_failure(),
+                        Some(BlendFailure::NotCertified { .. })
+                    ),
+                    "{error:?}"
+                );
+            })
             .unwrap()
             .join()
             .unwrap();
     }
 
     /// A round that halves every first span through two full levels builds on the per-span
-    /// part of the budget alone ([`GN_HALVINGS_PER_SPAN`], three halvings per first span): the
+    /// part of the budget alone ([`GN_HALVINGS_PER_SPAN`], fifteen halvings per first span): the
     /// same ball with 15 knots inserted in its centre line (16 first spans, the same geometry)
     /// at 1e-6 halves each first span and then both its halves, 48 halvings, and builds with
     /// the fixed part [`GN_HALVING_BUDGET`] set to 0. That is the budget a round on many first
@@ -349,7 +424,7 @@
                 built.unwrap();
                 let first = g.certified_spans - g.halvings;
                 assert_eq!((first, g.halvings), (16, 3 * 16));
-                assert_eq!(GN_HALVINGS_PER_SPAN, 3);
+                assert_eq!(GN_HALVINGS_PER_SPAN, 15);
             })
             .unwrap()
             .join()
@@ -379,14 +454,57 @@
             .unwrap();
     }
 
-    /// The ball of radius 2 on the plane z = 0 and outside a cylinder of radius 8 about the z
-    /// axis, over a quarter turn, its centre line with `knots - 1` knots inserted, the model
-    /// and its tolerance scaled by `scale`, certified with a fixed part `budget`.
+    /// The fillet foot stays at z = 2 on the cylinder. Its knot at z = 5 is never crossed.
+    #[test]
+    fn a_fillet_foot_skips_the_turn_test_for_a_knot_line_it_never_crosses() {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| {
+                let k = Kernel::default();
+                let tol = 1e-3;
+                let (built, section) =
+                    round_at_cylinder_root(&k, 4, tol, 1.0, GN_HALVING_BUDGET, &[0.0, 0.5, 1.0]);
+                assert!(built.unwrap().procedural_blend().is_some());
+                assert!(section.certified_bound <= 0.1 * tol);
+                assert_eq!(k.work_counters.blend_knot_line_checks(), 0);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
     fn budget_round(
         knots: usize,
         tol: f64,
         scale: f64,
         budget: usize,
+    ) -> (Result<Surface>, GnSectionFsg) {
+        round_at_cylinder_root(&Kernel::default(), knots, tol, scale, budget, &[0.0, 1.0])
+    }
+
+    /// The ball of radius 2 on the plane z = 0 and outside a cylinder of radius 8 about the z
+    /// axis, over a quarter turn, its centre line with `knots - 1` knots inserted, the model
+    /// and its tolerance scaled by `scale`, certified with a fixed part `budget`.
+    fn round_at_cylinder_root(
+        k: &Kernel,
+        knots: usize,
+        tol: f64,
+        scale: f64,
+        budget: usize,
+        wall_knots: &[f64],
+    ) -> (Result<Surface>, GnSectionFsg) {
+        round_at_cylinder_root_proved(k, knots, tol, scale, budget, wall_knots, None)
+    }
+
+    /// [`round_at_cylinder_root`] with the short proof's pieces.
+    fn round_at_cylinder_root_proved(
+        k: &Kernel,
+        knots: usize,
+        tol: f64,
+        scale: f64,
+        budget: usize,
+        wall_knots: &[f64],
+        short: Option<usize>,
     ) -> (Result<Surface>, GnSectionFsg) {
         use crate::geom::vector3d::Point3;
         use crate::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};
@@ -409,17 +527,20 @@
             })
             .unwrap()
         };
-        let surface = |du: usize, dv: usize, cps: &[Point3], weights: Option<&[f64]>| {
+        let surface = |du: usize, v_knots: &[f64], cps: &[Point3], weights: Option<&[f64]>| {
+            let mut v_multiplicities = vec![1; v_knots.len()];
+            v_multiplicities[0] = 2;
+            *v_multiplicities.last_mut().unwrap() = 2;
             Surface::from(
                 BSplineSurface::create_canonical(&CanonicalSurfaceData {
                     u_degree: du,
-                    v_degree: dv,
+                    v_degree: 1,
                     control_points: cps,
                     form: BSplineSurfaceForm::Unspecified,
                     u_multiplicities: &[du + 1, du + 1],
-                    v_multiplicities: &[dv + 1, dv + 1],
+                    v_multiplicities: &v_multiplicities,
                     u_knots: &[0.0, 1.0],
-                    v_knots: &[0.0, 1.0],
+                    v_knots,
                     knot_type: KnotType::Unspecified,
                     weights,
                     uv_domain: None,
@@ -432,7 +553,7 @@
         let w = 20.0 * c;
         let plate = surface(
             1,
-            1,
+            &[0.0, 1.0],
             &[
                 Point3::new(-w, -w, 0.0),
                 Point3::new(-w, w, 0.0),
@@ -447,13 +568,12 @@
             .into_iter()
             .zip([1.0, h, 1.0])
         {
-            for z in [0.0, 10.0] {
-                cps.push(Point3::new(c * p.0, c * p.1, c * z));
+            for &v in wall_knots {
+                cps.push(Point3::new(c * p.0, c * p.1, c * (10.0 * v)));
                 ws.push(wi);
             }
         }
-        let cylinder = surface(2, 1, &cps, Some(&ws));
-        let k = Kernel::default();
+        let cylinder = surface(2, wall_knots, &cps, Some(&ws));
         let id = [1.0, 0.0];
         let mut center = quarter(3, rc * c, 2.0 * c, id, id);
         let inner: Vec<f64> = (1..knots).map(|i| i as f64 / knots as f64).collect();
@@ -473,8 +593,9 @@
         });
         assert_eq!(g.halving_budget, GN_HALVING_BUDGET);
         g.halving_budget = budget;
+        g.short = short;
         let built = g.build_with_radius(
-            &k,
+            k,
             &center,
             [&mut rail1, &mut rail2],
             tol * c,
@@ -484,6 +605,185 @@
             2.0 * c,
         );
         (built, g)
+    }
+
+    /// The walk takes a span's certificate worked out ahead only from the start it gives
+    /// the span, where the span reads its start, and from any start where it does not
+    /// (it inherits a level that covers it); the span's other certificates are dropped.
+    #[test]
+    fn the_walk_takes_a_span_worked_out_ahead_only_from_its_own_start() {
+        let made = |start: u32, bound: f64| {
+            (
+                SpanAhead {
+                    start,
+                    bound: Ok(bound),
+                    first: Some(start + 1),
+                    kept: None,
+                    pieces: 0,
+                    vary: None,
+                    counts: BlendCounts::default(),
+                },
+                Counted::default(),
+            )
+        };
+        let two = || BTreeMap::from([(3_usize, vec![made(0, 1.0), made(2, 2.0)])]);
+        let bound = |m: Option<(SpanAhead, Counted)>| m.map(|(s, _)| s.bound.unwrap());
+        let ahead = two();
+        assert!(has_ahead(&ahead, 3, 2, true));
+        assert!(!has_ahead(&ahead, 3, 1, true));
+        assert!(has_ahead(&ahead, 3, 1, false));
+        assert!(!has_ahead(&ahead, 4, 0, false));
+        // its own start: that one, the others dropped
+        let mut ahead = two();
+        assert_eq!(bound(take_ahead(&mut ahead, 3, 2, true)), Some(2.0));
+        assert!(ahead.is_empty());
+        // another start: none (the walk certifies the span itself)
+        let mut ahead = two();
+        assert_eq!(bound(take_ahead(&mut ahead, 3, 1, true)), None);
+        assert!(ahead.is_empty());
+        // a span that does not read its start: the first worked out
+        let mut ahead = two();
+        assert_eq!(bound(take_ahead(&mut ahead, 3, 1, false)), Some(1.0));
+        // another span's are not this one's
+        let mut ahead = two();
+        assert_eq!(bound(take_ahead(&mut ahead, 4, 0, false)), None);
+        assert_eq!(ahead.len(), 1);
+    }
+
+    /// "Certify geometry" off: a round's sampled span errors worked out ahead, beside each
+    /// other ([`sampled_errors_ahead`]), build what the walk builds sampling them one after
+    /// another: the same stations (the surface), or the same refusal, the same largest error
+    /// to the bit, the same spans, samplings and halvings, for rounds that build after
+    /// halving their spans and for one the budget refuses (16 first spans at 1e-6). The walk
+    /// alone is a kernel whose cancel token counts its polls, for which the helper works
+    /// nothing out beside ([`crate::beside::declines`]).
+    #[test]
+    fn sampled_spans_worked_out_ahead_build_as_the_walk_does() {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| {
+                let mut alone = Kernel {
+                    certify_geometry: false,
+                    ..Kernel::default()
+                };
+                alone.set_cancel_token(crate::kernel::CancelToken::after_polls(u64::MAX));
+                assert!(crate::beside::declines(&alone) && alone.uncertified());
+                let beside = Kernel {
+                    certify_geometry: false,
+                    ..Kernel::default()
+                };
+                if solidcore_par::threads() >= 2 {
+                    assert!(!crate::beside::declines(&beside));
+                }
+                let mut built_halved = 0;
+                for (knots, tol) in [(16, 1e-6), (3, 1e-7), (16, 1e-5), (16, 1e-4)] {
+                    let walk = round_at_cylinder_root(
+                        &alone,
+                        knots,
+                        tol,
+                        1.0,
+                        GN_HALVING_BUDGET,
+                        &[0.0, 1.0],
+                    );
+                    let ahead = round_at_cylinder_root(
+                        &beside,
+                        knots,
+                        tol,
+                        1.0,
+                        GN_HALVING_BUDGET,
+                        &[0.0, 1.0],
+                    );
+                    let (sw, gw) = walk;
+                    let (sa, ga) = ahead;
+                    if sw.is_ok() && gw.halvings > 0 {
+                        built_halved += 1;
+                    }
+                    assert_eq!(
+                        (
+                            ga.halvings,
+                            ga.certifications,
+                            ga.certified_spans,
+                            ga.certified_bound.to_bits()
+                        ),
+                        (
+                            gw.halvings,
+                            gw.certifications,
+                            gw.certified_spans,
+                            gw.certified_bound.to_bits()
+                        ),
+                        "{knots} {tol}"
+                    );
+                    assert_eq!(format!("{sa:?}"), format!("{sw:?}"), "{knots} {tol}");
+                }
+                assert!(built_halved > 0, "no round built after halving its spans");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// A round's spans worked out ahead, beside each other ([`SpanAhead`]), build what the
+    /// walk builds certifying them one after another: the same stations (the surface), the
+    /// same bound to the bit, the same spans, certifications and halvings. The walk alone is
+    /// a kernel whose cancel token counts its polls, for which the helper works nothing out
+    /// beside ([`crate::beside::declines`]). The ball at the root of the cylinder with 16
+    /// first spans at 1e-6 halves every first span through two levels (as
+    /// `a_round_halving_every_first_span_twice_builds_on_the_per_span_part_alone`): its later
+    /// rounds' spans inherit their parents' levels, its first round's take their start
+    /// levels from the span before.
+    #[test]
+    fn spans_worked_out_ahead_certify_as_the_walk_does() {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| {
+                let mut alone = Kernel::default();
+                alone.set_cancel_token(crate::kernel::CancelToken::after_polls(u64::MAX));
+                assert!(crate::beside::declines(&alone));
+                let beside = Kernel::default();
+                if solidcore_par::threads() >= 2 {
+                    assert!(!crate::beside::declines(&beside));
+                }
+                for (knots, tol) in [(16, 1e-6), (3, 1e-7)] {
+                    let walk = round_at_cylinder_root(
+                        &alone,
+                        knots,
+                        tol,
+                        1.0,
+                        GN_HALVING_BUDGET,
+                        &[0.0, 1.0],
+                    );
+                    let ahead = round_at_cylinder_root(
+                        &beside,
+                        knots,
+                        tol,
+                        1.0,
+                        GN_HALVING_BUDGET,
+                        &[0.0, 1.0],
+                    );
+                    let (sw, gw) = (walk.0.unwrap(), walk.1);
+                    let (sa, ga) = (ahead.0.unwrap(), ahead.1);
+                    assert!(gw.halvings > 0, "{knots} {tol}");
+                    assert_eq!(
+                        (
+                            ga.halvings,
+                            ga.certifications,
+                            ga.certified_spans,
+                            ga.certified_bound.to_bits()
+                        ),
+                        (
+                            gw.halvings,
+                            gw.certifications,
+                            gw.certified_spans,
+                            gw.certified_bound.to_bits()
+                        ),
+                        "{knots} {tol}"
+                    );
+                    assert_eq!(format!("{sa:?}"), format!("{sw:?}"), "{knots} {tol}");
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     fn work_budget_case(knots: usize, tol: f64) {

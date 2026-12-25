@@ -1,6 +1,45 @@
 
     use super::*;
 
+    #[test]
+    fn a_backtracking_hermite_reaches_its_inner_projected_maximum() {
+        use crate::curve::hermite_curve::HermiteCurve;
+
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        // z(t) = 4t - 3t², with its maximum at t = 2/3.
+        let curve = Curve::from(HermiteCurve::new(Vec3::ZERO, z * 4.0, z, z * -2.0, 3));
+        let [low, high] = curve
+            .directional_ends(
+                &Kernel::default(),
+                &curve.natural_interval(),
+                Vec3::new(1.0, 0.0, 1.0),
+            )
+            .unwrap();
+        assert_eq!(low, Vec3::ZERO);
+        assert!((high.z - 4.0 / 3.0).abs() <= 4.0 * f64::EPSILON, "{high:?}");
+    }
+
+    #[test]
+    fn a_spline_reaches_its_inner_projected_maximum() {
+        for (x, way) in [
+            (0.0, Vec3::new(1.0, 1e-14, 0.0)),
+            (9_007_199_254_740_992.0, Vec3::new(0.6, 0.8, 0.0)),
+        ] {
+            let c = out_of_bounds_quadratic(
+                &[[x, 0.0, 0.0], [x, 1.0, 1.0], [x, 0.0, 2.0]],
+                None,
+                vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            );
+            let [low, high] = c
+                .directional_ends(&Kernel::default(), &c.natural_interval(), way)
+                .unwrap();
+            assert!(
+                low.y.abs() < 1e-12 && (high.y - 0.5).abs() < 1e-12,
+                "{low:?} .. {high:?}"
+            );
+        }
+    }
+
     /// A piece over [0, 1] with numerator `coefs` (each within `err`), whose coordinate
     /// runs from 0 to 1 (so its hull is never flat).
     fn test_piece(coefs: Vec<f64>, err: f64) -> Piece {
@@ -308,7 +347,7 @@
             vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
         );
         let search = |hi: f64| {
-            let mut pt = crate::geom::vector3d::Vec3::UNDEF;
+            let mut pt = Vec3::UNDEF;
             c.add_turning_points(
                 &Kernel::default(),
                 &Extent1d::from_min_max(0.0, hi),
@@ -347,7 +386,7 @@
     /// The number of points [`Curve::add_turning_points`] adds over the natural interval.
     fn turning_calls(c: &Curve) -> Result<usize> {
         let mut calls = 0;
-        let mut pt = crate::geom::vector3d::Vec3::UNDEF;
+        let mut pt = Vec3::UNDEF;
         c.add_turning_points(
             &Kernel::default(),
             &c.natural_interval(),
@@ -403,7 +442,7 @@
         let c = Curve::from(BSplineCurve::from_nurb(nl, 3, false));
         let ivl = Extent1d::from_min_max(2.0, 3.0);
         let mut top = f64::NEG_INFINITY;
-        let mut pt = crate::geom::vector3d::Vec3::UNDEF;
+        let mut pt = Vec3::UNDEF;
         c.add_turning_points(&Kernel::default(), &ivl, &mut pt, &mut |p| {
             top = top.max(p.z);
         })
@@ -515,7 +554,7 @@
         let nl = NlCurve::new(pw, 2, vec![t0, t0, t0, t1, t1, t1]).unwrap();
         let c = Curve::from(BSplineCurve::from_nurb(nl, 3, true));
         let mut top = f64::NEG_INFINITY;
-        let mut pt = crate::geom::vector3d::Vec3::UNDEF;
+        let mut pt = Vec3::UNDEF;
         c.add_turning_points(
             &Kernel::default(),
             &Extent1d::from_raw(t0, t1),
@@ -560,7 +599,13 @@
     #[test]
     fn extraction_bounds_are_local() {
         // Degree 2, span [1, 2] of knots .., 0, 1, 2, 3, ..: u = U_{j-1} ..= U_{j+2}.
-        let got = bezier_points(&[1e-3, 2e-3, 3e-3], &[0.0, 1.0, 2.0, 3.0], 1.0, 2.0).unwrap();
+        let got = bezier_points(
+            &[(1e-3, 0.0), (2e-3, 0.0), (3e-3, 0.0)],
+            &[0.0, 1.0, 2.0, 3.0],
+            1.0,
+            2.0,
+        )
+        .unwrap();
         let want = [1.5e-3, 2e-3, 2.5e-3];
         for (&(v, e), w) in got.iter().zip(want) {
             assert!(
@@ -569,7 +614,13 @@
             );
         }
         // Full multiplicity: knots 1, 1, 2, 2 around the span [1, 2].
-        let got = bezier_points(&[7.0, 8.0, 9.0], &[1.0, 1.0, 2.0, 2.0], 1.0, 2.0).unwrap();
+        let got = bezier_points(
+            &[(7.0, 0.0), (8.0, 0.0), (9.0, 0.0)],
+            &[1.0, 1.0, 2.0, 2.0],
+            1.0,
+            2.0,
+        )
+        .unwrap();
         assert_eq!(got, vec![(7.0, 0.0), (8.0, 0.0), (9.0, 0.0)]);
     }
 
@@ -578,7 +629,7 @@
     fn an_inverted_interval_adds_nothing() {
         let c = two_segment(1.0, 2.0, 1.0);
         let mut calls = 0;
-        let mut pt = crate::geom::vector3d::Vec3::UNDEF;
+        let mut pt = Vec3::UNDEF;
         let r = c.add_turning_points(
             &Kernel::default(),
             &Extent1d::from_raw(2.0, 0.0),

@@ -169,4 +169,129 @@
             .is_err());
     }
 
+    #[test]
+    fn plane_certified_fast_path_matches_full_validator() {
+        let k = Kernel::default();
+        let make_plane = |size: f64, nurb: bool| -> Surface {
+            let dom = Extent2d::from_bounds(0.0, 0.0, size, size);
+            let mut p = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Y, Vec2::new(1.0, 1.0), &dom);
+            if nurb {
+                p.make_nurb().unwrap();
+            }
+            Surface::from(p)
+        };
+
+        // 1. Clean plane with NURB: fast path certifies valid, clears last_add, and matches
+        //    the reference validator (`memoize_curve_caches = false`) in verdict and reports.
+        let clean = make_plane(10.0, true);
+        let SurfaceKind::Plane(clean_p) = clean.kind() else {
+            panic!("expected plane");
+        };
+        assert!(clean_plane_with_nurb_valid(&k, &clean, clean_p).unwrap());
+        let mut list = AssertArray::new();
+        list.set_last_add(true);
+        let fast_ok = clean
+            .assert_valid(&k, Some(&mut list), 2, ObjectKey(1))
+            .unwrap();
+        let k_full = Kernel {
+            memoize_curve_caches: false,
+            ..Kernel::default()
+        };
+        let mut full_list = AssertArray::new();
+        full_list.set_last_add(true);
+        let full_ok = clean
+            .assert_valid(&k_full, Some(&mut full_list), 2, ObjectKey(1))
+            .unwrap();
+        assert!(fast_ok);
+        assert_eq!(fast_ok, full_ok);
+        assert!(list.is_empty());
+        assert_eq!(list.len(), full_list.len());
+        assert!(!list.last_add());
+        assert_eq!(list.last_add(), full_list.last_add());
+
+        // 1b. Cancellation is propagated before clearing last_add or returning valid.
+        let mut k_cancel = Kernel::default();
+        let cancel = crate::kernel::CancelToken::new();
+        cancel.cancel();
+        k_cancel.set_cancel_token(cancel);
+        let mut cancel_list = AssertArray::new();
+        cancel_list.set_last_add(true);
+        assert!(matches!(
+            clean.assert_valid(&k_cancel, Some(&mut cancel_list), 2, ObjectKey(1)),
+            Err(SolidError::Cancelled { .. })
+        ));
+        assert!(cancel_list.last_add());
+
+        // 2. Plane without NURB: fast path declines so lazy NURB creation still runs.
+        let no_nurb = make_plane(10.0, false);
+        let SurfaceKind::Plane(no_nurb_p) = no_nurb.kind() else {
+            panic!("expected plane");
+        };
+        assert!(!clean_plane_with_nurb_valid(&k, &no_nurb, no_nurb_p).unwrap());
+        assert!(no_nurb.assert_valid(&k, None, 2, ObjectKey(2)).unwrap());
+        assert!(no_nurb_p.base().gw_nurb().is_some());
+
+        // 3. Tiny plane: fast path declines; full validator runs.
+        let tiny = make_plane(1.0e-7, true);
+        let SurfaceKind::Plane(tiny_p) = tiny.kind() else {
+            panic!("expected plane");
+        };
+        assert!(!clean_plane_with_nurb_valid(&k, &tiny, tiny_p).unwrap());
+        let mut tiny_list = AssertArray::new();
+        let _ = tiny
+            .assert_valid(&k, Some(&mut tiny_list), 2, ObjectKey(3))
+            .unwrap();
+
+        // 4. Invalid owner type: fast path declines and full validator reports test 0.
+        let mut bad_owner = make_plane(10.0, true);
+        bad_owner.set_owner(Some(ObjectRef {
+            type_code: 999_999,
+            key: crate::geom::attribute::ObjectKey(7),
+        }));
+        let SurfaceKind::Plane(bad_owner_p) = bad_owner.kind() else {
+            panic!("expected plane");
+        };
+        assert!(!clean_plane_with_nurb_valid(&k, &bad_owner, bad_owner_p).unwrap());
+        let mut bad_list = AssertArray::new();
+        assert!(!bad_owner
+            .assert_valid(&k, Some(&mut bad_list), 2, ObjectKey(4))
+            .unwrap());
+        assert!(!bad_list.is_empty());
+
+        // 5. Negative UV scale: fast path declines and full validator fails test 3.
+        let neg_dom = Extent2d::from_bounds(0.0, 0.0, 10.0, 10.0);
+        let mut neg_plane =
+            Plane::new(Vec3::ZERO, Vec3::X, Vec3::Y, Vec2::new(-1.0, 1.0), &neg_dom);
+        neg_plane.make_nurb().unwrap();
+        let neg_scale = Surface::from(neg_plane);
+        let SurfaceKind::Plane(neg_p) = neg_scale.kind() else {
+            panic!("expected plane");
+        };
+        assert!(!clean_plane_with_nurb_valid(&k, &neg_scale, neg_p).unwrap());
+        assert!(!neg_scale.assert_valid(&k, None, 2, ObjectKey(5)).unwrap());
+
+        // 6. Mismatched NURB corner (translated NURB): fast path declines and full validator fails test 5.
+        let mut shifted_plane = Plane::new(
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(0.0, 0.0, 10.0, 10.0),
+        );
+        shifted_plane.make_nurb().unwrap();
+        shifted_plane
+            .base_mut()
+            .transform(
+                &Axis2Placement::new(Vec3::new(0.0, 0.0, 1.0), Vec3::X, Vec3::Y),
+                None,
+            )
+            .unwrap();
+        let shifted = Surface::from(shifted_plane);
+        let SurfaceKind::Plane(shifted_p) = shifted.kind() else {
+            panic!("expected plane");
+        };
+        assert!(!clean_plane_with_nurb_valid(&k, &shifted, shifted_p).unwrap());
+        assert!(!shifted.assert_valid(&k, None, 2, ObjectKey(6)).unwrap());
+    }
+
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

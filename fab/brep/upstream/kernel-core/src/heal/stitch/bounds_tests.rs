@@ -11,6 +11,252 @@
         BSplineCurve::from_nurb(Nurbs::new(points, degree, knots).unwrap(), 3, true).into()
     }
 
+    thread_local! {
+        /// Passes over every control point of a spline ([`validate`], [`spline_data`]) on
+        /// this thread.
+        static WHOLE_SPLINE_READS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    }
+
+    pub(super) fn read_whole_spline() {
+        WHOLE_SPLINE_READS.with(|n| n.set(n.get().saturating_add(1)));
+    }
+
+    fn whole_spline_reads() -> usize {
+        WHOLE_SPLINE_READS.with(core::cell::Cell::get)
+    }
+
+    /// A cubic of `count` control points on a wave, its interior knots `1, 2, ...` clamped
+    /// at both ends, each knot once more for each time it is in `extra` (four deep, a corner
+    /// the rate is not proved across), and the weights `weight(i)`.
+    fn wave(count: usize, weight: impl Fn(usize) -> f64, extra: &[usize]) -> Curve {
+        let points = (0..count)
+            .map(|i| {
+                let x = i as f64;
+                cp(x, ((7 * i) % 11) as f64 / 3.0 + 0.01 * x * x, weight(i))
+            })
+            .collect::<Vec<_>>();
+        let mut knots = vec![0.0; 4];
+        let mut interior = Vec::new();
+        for k in 1..count - 3 {
+            interior.push(k as f64);
+            for _ in extra.iter().filter(|&&e| e == k) {
+                interior.push(k as f64);
+            }
+        }
+        // As many interior knots as the control points take: the last ones go.
+        interior.truncate(count - 4);
+        knots.extend(interior);
+        let end = knots.last().copied().unwrap_or(0.0) + 1.0;
+        knots.extend([end; 4]);
+        spline(points, 3, knots)
+    }
+
+    /// A spline's cells in the centred pair bound are enclosed as checking it per cell
+    /// encloses them: every box and rate is the same, bit for bit, and so is every refusal,
+    /// over ranges inside spans, across knots, at the ends, past them and not a number.
+    #[test]
+    fn a_spline_checked_once_encloses_each_cell_as_checking_it_per_cell_does() {
+        let bits = |b: Box3| b.map(|i| (i.lo.to_bits(), i.hi.to_bits()));
+        let curves = [
+            wave(40, |_| NOW, &[]),
+            wave(40, |i| 1.0 + 0.25 * (i % 3) as f64, &[]),
+            wave(40, |_| NOW, &[7, 7, 7, 12]),
+            spline(
+                vec![
+                    cp(0.0, 0.0, NOW),
+                    cp(1.0, 2.0, NOW),
+                    cp(2.0, -1.0, NOW),
+                    cp(3.0, 0.5, NOW),
+                    cp(4.0, 0.0, NOW),
+                ],
+                2,
+                vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0],
+            ),
+        ];
+        let mut compared = 0;
+        for curve in &curves {
+            let celled = Celled::of(curve);
+            assert!(matches!(celled, Celled::Spline(..)));
+            let n = rational_base(curve).unwrap().unwrap();
+            let (lo, hi) = (n.knots()[n.degree()], n.knots()[n.cpts().len()]);
+            let mut ranges = vec![
+                Ivl::new(f64::NAN, hi),
+                Ivl::new(lo, f64::NAN),
+                Ivl::new(lo - 0.5, lo + 0.5),
+            ];
+            for i in 0..=80 {
+                let a = lo + (hi - lo) * f64::from(i) / 80.0;
+                for w in [0.0, 1e-9, 0.13, 1.0, 2.5] {
+                    ranges.push(Ivl::new(a, a + w));
+                    ranges.push(Ivl::new(a - w, a));
+                }
+            }
+            for &k in n.knots() {
+                ranges.push(Ivl::from(k));
+                ranges.push(Ivl::new(k - 0.5, k));
+                ranges.push(Ivl::new(k, k + 0.5));
+            }
+            for r in ranges {
+                let before = (
+                    curve_box(curve, r).map(bits).ok(),
+                    curve_rate(curve, r, 0).ok().flatten(),
+                );
+                let after = (celled.enclosure(r).map(bits).ok(), celled.rate(r));
+                assert_eq!(before.0, after.0, "box over {r:?}");
+                assert_eq!(
+                    before.1.map(|(b, s)| (bits(b), s.to_bits())),
+                    after.1.map(|(b, s)| (bits(b), s.to_bits())),
+                    "rate over {r:?}"
+                );
+                compared += 1;
+            }
+        }
+        assert!(compared > 3000, "{compared}");
+    }
+
+    /// The centred pair bound reads each spline's control points as a whole a fixed
+    /// number of times, not once per cell: a pair of 400-point splines, each cell's box and
+    /// rate reading only the spans the cell meets. It read them six times a cell before (four
+    /// boxes and two rates each checking the whole spline, the rates copying it too).
+    #[test]
+    fn the_centred_bound_reads_each_whole_spline_a_fixed_number_of_times() {
+        let first = wave(400, |_| NOW, &[]);
+        let second = wave(401, |_| NOW, &[]);
+        let before = whole_spline_reads();
+        let bound = curves(&first, [3.0, 390.0], &second, [3.0, 390.0]).unwrap();
+        let reads = whole_spline_reads() - before;
+        assert!(bound.is_finite(), "{bound}");
+        // Two checks of the pair's ranges, then one check and one data copy of each spline.
+        assert!(reads <= 6, "{reads} whole-spline reads");
+    }
+
+    /// [`centred`]'s bound of `first` over `a` against `second` over `b` and the cells it
+    /// enclosed, halving as `halving` says. With the rounding stop the bound is also
+    /// [`curves`]'s for the pair, which dispatches it to [`centred`].
+    fn centred_cells(
+        first: &Curve,
+        a: [f64; 2],
+        second: &Curve,
+        b: [f64; 2],
+        halving: Halving,
+    ) -> (f64, usize) {
+        let (ar, br) = (checked_range(a).unwrap(), checked_range(b).unwrap());
+        let all = f64::NEG_INFINITY;
+        let (bound, cells) = centred(first, a, ar, second, b, br, (halving, all)).unwrap();
+        if halving == Halving::StopsAtRounding {
+            let through = curves(first, a, second, b).unwrap();
+            assert_eq!(bound.to_bits(), through.to_bits(), "{a:?} {b:?}");
+        }
+        (bound, cells)
+    }
+
+    /// A polyline and the same polyline with a knot in the middle of each span, bounded
+    /// window by window between the knots of both, as a body's repair checks a trim it
+    /// cleaned against the original. The two agree to rounding on every window: each
+    /// window's bound stops halving at its 32 starting cells, where seven of the eight
+    /// went on to the 4,096-cell budget (4,064 cells), the derivative term never small
+    /// against a bound that is itself rounding.
+    #[test]
+    fn a_piece_against_itself_stops_halving_at_the_rounding_of_their_difference() {
+        let corners = [(0.1, 0.2), (1.3, 2.7), (3.1, 1.9), (4.7, 4.3), (6.1, 3.3)];
+        let first = spline(
+            corners.iter().map(|&(x, y)| cp(x, y, NOW)).collect(),
+            1,
+            vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0],
+        );
+        let mut halves = vec![cp(0.1, 0.2, NOW)];
+        for pair in corners.windows(2) {
+            let [(x0, y0), (x1, y1)] = [pair[0], pair[1]];
+            halves.push(cp(0.5 * (x0 + x1), 0.5 * (y0 + y1), NOW));
+            halves.push(cp(x1, y1, NOW));
+        }
+        let mut knots = vec![0.0, 0.0];
+        knots.extend((1..8).map(|k| 0.5 * f64::from(k)));
+        knots.extend([4.0, 4.0]);
+        let second = spline(halves, 1, knots);
+        let bound = |halving: Halving| {
+            (0..8)
+                .map(|k| {
+                    let range = [0.5 * f64::from(k), 0.5 * f64::from(k + 1)];
+                    centred_cells(&first, range, &second, range, halving)
+                })
+                .fold((0.0_f64, 0), |(u, n), (b, c)| (u.max(b), n + c))
+        };
+        let (settled, cells) = bound(Halving::StopsAtRounding);
+        let (halved, halved_cells) = bound(Halving::PastRounding);
+        // Both rounding (the corners reach 6.1), the halved one a little lower.
+        assert!(settled < 1.0e-13 && halved <= settled, "{settled} {halved}");
+        assert_eq!(cells, 8 * 32, "{cells} cells");
+        // Before, seven of the eight windows halved to the budget (4,064 cells each).
+        assert!(halved_cells >= 7 * 4064, "{halved_cells} cells before");
+    }
+
+    /// Where two curves are apart by more than rounding, every bound and every count of
+    /// cells is the same, bit for bit, whether halving stops at the rounding or not: a
+    /// cell's derivative term within rounding is already small against such a bound. The
+    /// pairs are a wave and itself a parameter `gap` later.
+    #[test]
+    fn curves_apart_are_bounded_as_before_the_rounding_stop() {
+        let curve = wave(40, |_| NOW, &[]);
+        let mut compared = 0;
+        for gap in [1.0e-3, 1.0e-6, 1.0e-9] {
+            for a in [
+                [0.0, 36.0],
+                [3.0, 9.5],
+                [16.0, 17.0],
+                [16.25, 16.75],
+                [20.0, 35.9],
+            ] {
+                let b = [a[0] + gap, a[1] + gap];
+                let (now, cells) = centred_cells(&curve, a, &curve, b, Halving::StopsAtRounding);
+                let (before, cells_before) =
+                    centred_cells(&curve, a, &curve, b, Halving::PastRounding);
+                assert!(now > 1.0e-12, "{gap} over {a:?}: {now}");
+                assert_eq!(now.to_bits(), before.to_bits(), "{gap} over {a:?}");
+                assert_eq!(cells, cells_before, "{gap} over {a:?}");
+                compared += 1;
+            }
+        }
+        assert_eq!(compared, 15);
+    }
+
+    /// A bound within `enough` is not refined: two curves about `1e-4` apart, asked about
+    /// within `1e-3`, are settled on the 32 starting cells, and the bound still holds. Asked
+    /// about within less than their distance, the bound is the refined one, bit for bit.
+    #[test]
+    fn a_bound_within_enough_is_not_refined_and_one_past_it_is_the_same() {
+        let curve = wave(40, |_| NOW, &[]);
+        let (a, b) = ([3.0, 3.25], [3.0 + 1.0e-4, 3.25 + 1.0e-4]);
+        let (ar, br) = (checked_range(a).unwrap(), checked_range(b).unwrap());
+        let asked = |enough: f64| {
+            let stop = (Halving::StopsAtRounding, enough);
+            let (bound, cells) = centred(&curve, a, ar, &curve, b, br, stop).unwrap();
+            let through = curves_within(&curve, a, &curve, b, enough).unwrap();
+            assert_eq!(bound.to_bits(), through.to_bits(), "within {enough}");
+            (bound, cells)
+        };
+        let k = Kernel::default();
+        let apart = (0..=200)
+            .map(|i| {
+                let t = a[0] + (a[1] - a[0]) * f64::from(i) / 200.0;
+                let p = curve.evaluate_point(&k, t).unwrap();
+                p.distance(curve.evaluate_point(&k, t + 1.0e-4).unwrap())
+            })
+            .fold(0.0_f64, f64::max);
+        let (refined, all) = asked(f64::NEG_INFINITY);
+        let (within, cells) = asked(1.0e-3);
+        assert!(refined < 1.0e-3 && within <= 1.0e-3, "{refined} {within}");
+        assert!(
+            apart <= within && refined <= within,
+            "{apart} {refined} {within}"
+        );
+        assert_eq!(cells, 32);
+        assert!(all > cells, "{all} cells refined");
+        let (past, past_cells) = asked(0.5 * apart);
+        assert_eq!(past.to_bits(), refined.to_bits());
+        assert_eq!(past_cells, all);
+    }
+
     fn cp(x: f64, y: f64, w: f64) -> CPoint {
         CPoint { x, y, z: 0.0, w }
     }
@@ -1002,6 +1248,105 @@
         assert!(curve_box_at(&c, t, MAX_GEOMETRY_NESTING - 1).is_ok());
         assert!(curve_box_at(&c, t, MAX_GEOMETRY_NESTING).is_err());
         assert!(curve_rate(&c, t, MAX_GEOMETRY_NESTING).is_err());
+    }
+    #[test]
+    fn tight_bounds_for_tiny_far_rational_subspans_and_spline_vs_line() {
+        use crate::curve::line::Line;
+        let origin_shift = Vec3::new(110.0, 117.0, 107.0);
+        // Quarter-arc rational spline shifted far from origin, evaluated over a tiny sub-span.
+        let r = 0.0005;
+        let w = core::f64::consts::FRAC_1_SQRT_2;
+        let p0 = origin_shift + Vec3::new(r, 0.0, 0.0);
+        let p1 = origin_shift + Vec3::new(r, r, 0.0);
+        let p2 = origin_shift + Vec3::new(0.0, r, 0.0);
+        let arc = spline(
+            vec![
+                CPoint {
+                    x: p0.x,
+                    y: p0.y,
+                    z: p0.z,
+                    w: 1.0,
+                },
+                CPoint {
+                    x: p1.x * w,
+                    y: p1.y * w,
+                    z: p1.z * w,
+                    w,
+                },
+                CPoint {
+                    x: p2.x,
+                    y: p2.y,
+                    z: p2.z,
+                    w: 1.0,
+                },
+            ],
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        );
+        let d = curve_to_point(&arc, &Extent1d::from_min_max(0.2, 0.4), p0).unwrap();
+        // C(0.4) is about 3.05e-4 from p0. The previous enclosure reached about 7.07e-4.
+        assert!(d < 5.0e-4, "expected tight arc-to-point bound, got {d}");
+        assert!(
+            d >= 3.0e-4,
+            "bound must cover C(0.4), about 3.05e-4 from p0, got {d}"
+        );
+        // Spline over [3.0, 3.035] vs coincident line over [0.0, 1.0] far from origin.
+        let q0 = origin_shift + Vec3::new(0.0, 0.0, 0.0);
+        let q1 = origin_shift + Vec3::new(0.5, 0.25, 0.0);
+        let seg = spline(
+            vec![
+                CPoint::from_point(q0),
+                CPoint::from_point((q0 + q1) * 0.5),
+                CPoint::from_point(q1),
+            ],
+            2,
+            vec![3.0, 3.0, 3.0, 3.035, 3.035, 3.035],
+        );
+        let line: Curve = Line::from_points(q0, q1, 3).into();
+        let gap = curves(&seg, [3.0, 3.035], &line, [0.0, 1.0]).unwrap();
+        assert!(
+            gap < 1.0e-9,
+            "expected tight spline-vs-line bound, got {gap}"
+        );
+    }
+
+    #[test]
+    fn tiny_arc_far_from_origin_stays_tight_to_chord_midpoint() {
+        use crate::curve::ellipse::{Ellipse, EllipseOptions};
+        use crate::eval::vec::VecExt;
+        let k = Kernel::default();
+        let circle: Curve = Ellipse::new_circle(
+            &k,
+            Point3::new(125.0, 110.0, 125.0),
+            Vec3::new(0.77, 0.0, -0.63).normalized().unwrap(),
+            Vec3::new(-0.63, 0.0, -0.77).normalized().unwrap(),
+            Extent1d::from_min_max(0.0, 360.0),
+            25.0,
+            &EllipseOptions::default(),
+        )
+        .unwrap()
+        .into();
+        let ivl = Extent1d::from_min_max(0.99953, 0.999543);
+        let p0 = circle.evaluate_point(&k, ivl.min()).unwrap();
+        let p1 = circle.evaluate_point(&k, ivl.max()).unwrap();
+        let mid = Point3::new(
+            0.5 * (p0.x + p1.x),
+            0.5 * (p0.y + p1.y),
+            0.5 * (p0.z + p1.z),
+        );
+        let chord = p0.distance(p1);
+        let bound = curve_to_point(&circle, &ivl, mid).unwrap();
+        assert!(
+            bound.is_finite() && bound <= 0.75 * chord,
+            "bound {bound:e} vs chord {chord:e}"
+        );
+        // the arc reaches both ends of the interval, so an enclosure covers the farther one; the
+        // allowance is a few rounding steps of coordinates near 125 mm
+        let reach = p0.distance(mid).max(p1.distance(mid));
+        assert!(
+            bound >= reach - 1e-12,
+            "bound {bound:e} does not reach the arc's ends, {reach:e} from the chord's midpoint"
+        );
     }
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

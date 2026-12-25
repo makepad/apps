@@ -1,25 +1,25 @@
 Solidsync-Patch: 0023 wall-plane-chamfer
 Crate: upstream/kernel-core
 What: Upstream's closed form for a round between a plane and a wall pushed straight out of it also builds and certifies a straight-chord chamfer.
-Refreshed-At: 643b185a3f785f4c4a860adfb9b38850d3d722bc
+Refreshed-At: 0db854caa3cfd1ff76abb815bbcfdec08e13965e
 Why: The traced chamfer of a spline rim has one Hermite piece per station: 3,254 control points where the closed form has 276.
 Guard: makepad-csg-brep-kernel-core/lib::a_closed_form_chamfer_is_proved_again_by_its_own_certificate; makepad-csg-brep-model/lib::ellipse_and_circle_extrude_top_bevel_fast_and_watertight
 Upstreamable: yes: the round's rows without the corner row, under the same certificate
-Files: src/blend/fillet_section/wall_plane.rs base=d03023e1e1ccfc72323d8dcd3593ee65362ccea41aa9c9616e4781a82eb3d922 result=83b89c2ff7e8dcac2763963718ecc67f604582c3068f2d236cd6349e87444ae0
+Files: src/blend/fillet_section/wall_plane.rs base=0bdf18ed9f297c27bd13d3468810656b0aa2a2ba16890d019eeddda340243dfa result=354a1916ce37a571b8630092cf303bbb0f630aa557d9bf8b510ea5c4824e281d
 ---
 diff --git a/src/blend/fillet_section/wall_plane.rs b/src/blend/fillet_section/wall_plane.rs
-index c3f4d46..b4f9643 100644
+index 6e418d0..dc9a0fb 100644
 --- a/src/blend/fillet_section/wall_plane.rs
 +++ b/src/blend/fillet_section/wall_plane.rs
-@@ -51,6 +51,7 @@ use crate::nurbs::planar_offset::{
-     bezier_pieces, certify_offset_piece, elevate_points, fit_planar_offset, profile_on_knots,
-     restrict, PlanarSpline, ProfilePiece,
+@@ -56,6 +56,7 @@ use crate::nurbs::planar_offset::{
+     bezier_pieces, certify_offset_piece, elevate_points, fit_planar_offset, nearest_on_pieces,
+     profile_on_knots, restrict, split_profile_at, PlanarSpline, ProfilePiece,
  };
 +use crate::surface::procedural_blend::chamfer::ChamferDefinition;
  use crate::surface::procedural_blend::{BlendDefinitionInput, ProceduralBlend};
  use crate::surface::surface::{Surface, SurfaceKind};
  
-@@ -255,18 +256,25 @@ struct ClosedForm {
+@@ -265,18 +266,24 @@ struct ClosedForm {
  }
  
  impl ClosedForm {
@@ -36,10 +36,9 @@ index c3f4d46..b4f9643 100644
 +    /// `side_plane r_plane`. The wall is `base(t) + lambda push`, `push = along n`, so its
      /// `S_u x S_v` is `base' x push = along (base' x n)`, and `base' x n` is the profile's
      /// right normal in the frame `(ex, ey, n)`; reversed where the wall's u is the push.
--    fn of(k: &Kernel, faces: [&Surface; 2], sides: [f64; 2], radius: f64) -> Result<Option<Self>> {
+-    fn of(faces: [&Surface; 2], sides: [f64; 2], radius: f64) -> Result<Option<Self>> {
 -        if !(radius > 0.0 && radius.is_finite()) || sides.iter().any(|s| s.abs() != 1.0) {
 +    fn of_offsets(
-+        k: &Kernel,
 +        faces: [&Surface; 2],
 +        sides: [f64; 2],
 +        offsets: [f64; 2],
@@ -50,7 +49,7 @@ index c3f4d46..b4f9643 100644
              return Ok(None);
          }
          let [f0, f1] = faces;
-@@ -284,14 +292,19 @@ impl ClosedForm {
+@@ -294,14 +301,19 @@ impl ClosedForm {
              return Ok(None);
          };
          let ey = plane.n.cross(ex);
@@ -73,7 +72,7 @@ index c3f4d46..b4f9643 100644
          // the wall's linear parameter there: on the wall
          let share = (h - (b0 - plane.o).dot(plane.n)) / along;
          if !(-SHAPE_REL..=1.0 + SHAPE_REL).contains(&share) {
-@@ -299,7 +312,7 @@ impl ClosedForm {
+@@ -309,7 +321,7 @@ impl ClosedForm {
          }
          let lin = wall.lin[0] + share * (wall.lin[1] - wall.lin[0]);
          let flip = if wall.swapped { -1.0 } else { 1.0 };
@@ -82,7 +81,7 @@ index c3f4d46..b4f9643 100644
          let to2 = |x: Point3| Point2::new((x - plane.o).dot(ex), (x - plane.o).dot(ey));
          let profile = PlanarSpline {
              degree: 3,
-@@ -353,7 +366,44 @@ pub fn wall_and_plane_round(
+@@ -392,7 +404,44 @@ pub fn wall_and_plane_round(
      uvs: [&mut BSplineCurve; 2],
      radius: f64,
  ) -> Result<Option<Surface>> {
@@ -128,25 +127,16 @@ index c3f4d46..b4f9643 100644
          return Ok(None);
      }
      let [f0, f1] = faces;
-@@ -383,7 +433,7 @@ pub fn wall_and_plane_round(
+@@ -422,7 +471,7 @@ pub fn wall_and_plane_round(
              -1.0
          };
      }
--    let Some(cf) = ClosedForm::of(k, faces, sides, radius)? else {
-+    let Some(cf) = ClosedForm::of_offsets(k, faces, sides, offsets)? else {
+-    let Some(cf) = ClosedForm::of(faces, sides, radius)? else {
++    let Some(cf) = ClosedForm::of_offsets(faces, sides, offsets)? else {
          return Ok(None);
      };
      let (ip, iw) = (cf.ip, 1 - cf.ip);
-@@ -395,7 +445,7 @@ pub fn wall_and_plane_round(
-         return Ok(None);
-     };
-     let (ta, tb) = (first.a, last.b);
--    // a closed profile, and a loop of the round that starts at its start and runs its way
-+    // a closed profile, and a loop of the blend that starts at its start and runs its way
-     let (Some(&p_start), Some(&p_second), Some(&p_end)) =
-         (first.cps.first(), first.cps.get(1), last.cps.last())
-     else {
-@@ -422,7 +472,7 @@ pub fn wall_and_plane_round(
+@@ -463,7 +512,7 @@ pub fn wall_and_plane_round(
      if dr.dot(d3) <= 0.0 {
          return Ok(None);
      }
@@ -155,7 +145,7 @@ index c3f4d46..b4f9643 100644
      let len = (d_prof.x * d_prof.x + d_prof.y * d_prof.y).sqrt();
      if len <= 0.0 {
          return Ok(None);
-@@ -459,9 +509,8 @@ pub fn wall_and_plane_round(
+@@ -500,9 +549,8 @@ pub fn wall_and_plane_round(
              }
          }
      }
@@ -166,7 +156,7 @@ index c3f4d46..b4f9643 100644
      let plane_row: Vec<Point3> = fit.curve.points.iter().map(|&p| cf.at(p, 0.0)).collect();
      let centre_row: Vec<Point3> = fit.curve.points.iter().map(|&p| cf.at(p, h)).collect();
      let (row0, row1) = if iw == 0 {
-@@ -469,28 +518,50 @@ pub fn wall_and_plane_round(
+@@ -510,28 +558,50 @@ pub fn wall_and_plane_round(
      } else {
          (&plane_row, &wall_row)
      };
@@ -239,7 +229,7 @@ index c3f4d46..b4f9643 100644
      // the uv curves: the wall's an iso line (its curved parameter t is linear in s: the
      // Greville abscissae of t's knots), the plane's the plane foot's own (u, v)
      let full_t: Vec<f64> = fit.curve.knots.clone();
-@@ -568,20 +639,28 @@ pub fn wall_and_plane_round(
+@@ -608,20 +678,28 @@ pub fn wall_and_plane_round(
      } else {
          (&new_plane_uv, &new_wall_uv)
      };
@@ -273,7 +263,7 @@ index c3f4d46..b4f9643 100644
          return Ok(None);
      };
      // the net against the definition at the middles of a few spans spread over it: within
-@@ -674,17 +753,20 @@ pub(super) fn closed_form_distance(
+@@ -752,19 +830,20 @@ pub(super) fn closed_form_distance(
  ) -> Result<Option<f64>> {
      use super::recertify::{extrapolate_curve, net_distance, pieces, precision_floor, Hpt};
      let def = pb.definition();
@@ -282,6 +272,8 @@ index c3f4d46..b4f9643 100644
 -        || def.chamfer.is_some()
 -        || def.offsets[0] != def.offsets[1]
 -        || !positive(bound)
+-        || !reach.is_finite()
+-        || reach < 0.0
 -    {
 +    let is_round = def.order == 1
 +        && def.law.is_none()
@@ -292,17 +284,17 @@ index c3f4d46..b4f9643 100644
 +        && def.chamfer.is_some()
 +        && positive(def.offsets[0])
 +        && positive(def.offsets[1]);
-+    if (!is_round && !is_chamfer) || !positive(bound) {
++    if (!is_round && !is_chamfer) || !positive(bound) || !reach.is_finite() || reach < 0.0 {
          return Ok(None);
      }
 -    let radius = def.offsets[0];
      let supports = pb.supports();
--    let Some(cf) = ClosedForm::of(k, supports, def.sides, radius)? else {
-+    let Some(cf) = ClosedForm::of_offsets(k, supports, def.sides, def.offsets)? else {
+-    let Some(cf) = ClosedForm::of(supports, def.sides, radius)? else {
++    let Some(cf) = ClosedForm::of_offsets(supports, def.sides, def.offsets)? else {
          return Ok(None);
      };
      // the leader: the profile at the centre's height, on an increasing affine map of its
-@@ -705,7 +787,7 @@ pub(super) fn closed_form_distance(
+@@ -785,7 +864,7 @@ pub(super) fn closed_form_distance(
          .zip(&lc.knot_multiplicities)
          .flat_map(|(&x, &m)| core::iter::repeat_n(x, m))
          .collect();
@@ -311,7 +303,7 @@ index c3f4d46..b4f9643 100644
      let mut off = 0.0_f64;
      let mut pts = Vec::new();
      for &x in &lc.control_points {
-@@ -765,15 +847,16 @@ pub(super) fn closed_form_distance(
+@@ -855,15 +934,16 @@ pub(super) fn closed_form_distance(
          return Ok(None);
      }
      // the net, piece by piece
@@ -332,7 +324,7 @@ index c3f4d46..b4f9643 100644
      let weight = |t: f64| 1.0 - 2.0 * (1.0 - c) * t * (1.0 - t);
      let mut achieved = 0.0_f64;
      for piece in &net_pieces {
-@@ -816,7 +899,7 @@ pub(super) fn closed_form_distance(
+@@ -906,7 +986,7 @@ pub(super) fn closed_form_distance(
          let mut h_net: Vec<Vec<Hpt>> = Vec::new();
          let mut rounding = 0.0_f64;
          for (&e, &f) in exact.iter().zip(&free) {
@@ -341,7 +333,7 @@ index c3f4d46..b4f9643 100644
                  .map(|j| {
                      let x = if j == jf {
                          f
-@@ -825,10 +908,12 @@ pub(super) fn closed_form_distance(
+@@ -915,10 +995,12 @@ pub(super) fn closed_form_distance(
                      } else {
                          cf.at(e, 0.0)
                      };
@@ -358,7 +350,7 @@ index c3f4d46..b4f9643 100644
                  })
                  .collect();
              if t0 == 0.0 && t1 == 1.0 {
-@@ -853,11 +938,16 @@ pub(super) fn closed_form_distance(
+@@ -943,11 +1025,16 @@ pub(super) fn closed_form_distance(
              dist += rounding * (2.0 + reach) / w_min;
          }
          // the plane row's share of H at t: N_j w_j / W
@@ -379,7 +371,7 @@ index c3f4d46..b4f9643 100644
          if t0 >= 0.0 && t1 <= 1.0 {
              share = share.min(1.0);
          }
-@@ -878,7 +968,7 @@ pub(super) fn closed_form_distance(
+@@ -968,7 +1055,7 @@ pub(super) fn closed_form_distance(
          }
          achieved = achieved.max(total);
      }
@@ -388,7 +380,7 @@ index c3f4d46..b4f9643 100644
      // bound; a check of the signs above, not the proof)
      if let Some(lp) = leader.first() {
          let s = 0.5 * (lp.a + lp.b);
-@@ -896,13 +986,16 @@ pub(super) fn closed_form_distance(
+@@ -986,13 +1073,16 @@ pub(super) fn closed_form_distance(
          }
          let o = Point2::new(p.x + cf.d * vy / len, p.y - cf.d * vx / len);
          let (foot_w, corner, foot_p) = (cf.at(p, cf.h), cf.at(p, 0.0), cf.at(o, 0.0));
@@ -410,7 +402,7 @@ index c3f4d46..b4f9643 100644
          let Ok(at) = super::definition::evaluate_definition(k, pb, s, 0.5, 0, 0, false) else {
              return Ok(None);
          };
-@@ -1072,4 +1165,30 @@ mod tests {
+@@ -1241,4 +1331,30 @@ mod tests {
          off.net = net;
          assert!(super::super::recertify::recertify(&k, &off).is_err());
      }

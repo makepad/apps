@@ -129,6 +129,7 @@
 use crate::error::nurbs::BSplineFailure;
 use crate::surface::surface_point_solve::cell_index::CellIndex;
 use core::sync::atomic::{AtomicBool, Ordering};
+use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
 
 use crate::error::{Result, SolidError, SM_ERR_NULL_POINTER};
@@ -472,6 +473,8 @@ pub(crate) struct NurbData {
     /// Whether the NURB is stored compactly with knots [`fixup_knot_vector`] leaves as they
     /// are, so that [`BSplineSurface::copy`] would make it value for value (read once).
     copies_as_is: OnceLock<bool>,
+    /// Content of this immutable NURB, independent of the surface that owns it.
+    content_id: OnceLock<Option<crate::geom::content::ContentId>>,
 }
 
 // Surface diagnostics describe the NURB itself, regardless of whether a query has built the index.
@@ -488,6 +491,7 @@ impl Clone for NurbData {
             value: self.value.clone(),
             cells: OnceLock::new(),
             copies_as_is: OnceLock::new(),
+            content_id: OnceLock::new(),
         }
     }
 }
@@ -532,6 +536,7 @@ impl NurbSlot {
         let data = Arc::make_mut(&mut self.0);
         data.cells.take();
         data.copies_as_is.take();
+        data.content_id.take();
         data
     }
 
@@ -546,6 +551,14 @@ impl NurbSlot {
         }
         let index = build()?.map(Box::new);
         Ok(self.0.cells.get_or_init(|| index).as_deref())
+    }
+
+    fn content_id(&self) -> Option<crate::geom::content::ContentId> {
+        let surface = self.as_ref()?;
+        *self
+            .0
+            .content_id
+            .get_or_init(|| crate::geom::content::content_id(surface))
     }
 
     /// Whether there is no NURB.
@@ -584,12 +597,14 @@ impl NurbSlot {
             return false;
         };
         *self.0.copies_as_is.get_or_init(|| {
-            let fixed = |knots: &[f64]| {
+            let fixed = |knots: &[f64], degree: usize| {
                 let mut k = knots.to_vec();
-                fixup_knot_vector_observed(&mut k, EFF_ZERO_PARAM)
-                    && k.iter().zip(knots).all(|(a, b)| a.to_bits() == b.to_bits())
+                (fixup_knot_vector_observed(&mut k, EFF_ZERO_PARAM)
+                    && k.iter().zip(knots).all(|(a, b)| a.to_bits() == b.to_bits()))
+                    || moves_a_full_break(&k, knots, degree)
             };
-            nurb.is_compact() && fixed(nurb.u_knots()) && fixed(nurb.v_knots())
+            let (p, q) = nurb.degrees();
+            nurb.is_compact() && fixed(nurb.u_knots(), p) && fixed(nurb.v_knots(), q)
         })
     }
 }
@@ -600,7 +615,38 @@ impl From<Option<Surface>> for NurbSlot {
             value: nurb.map_or_else(OnceLock::new, OnceLock::from),
             cells: OnceLock::new(),
             copies_as_is: OnceLock::new(),
+            content_id: OnceLock::new(),
         }))
+    }
+}
+
+/// Whether the clean-up that made `fixed` of `knots` moved or merged a full break: a knot
+/// repeated `degree` times or more, where the control points of two pieces meet. The points
+/// belong to the breaks they were made for, so such a net keeps its own knots.
+fn moves_a_full_break(fixed: &[f64], knots: &[f64], degree: usize) -> bool {
+    let mut fixed = fixed.iter();
+    knots
+        .chunk_by(|a, b| a.to_bits() == b.to_bits())
+        .any(|run| {
+            let moved = fixed
+                .by_ref()
+                .take(run.len())
+                .zip(run)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            moved > 0 && run.len() >= degree.max(2)
+        })
+}
+
+/// [`fixup_knot_vector`] on the knots of a net of this `degree`, left as they were where it
+/// would move a full break ([`moves_a_full_break`]).
+fn fixup_net_knots(knots: &mut [f64], degree: usize) {
+    let mut fixed = knots.to_vec();
+    fixup_knot_vector(&mut fixed, EFF_ZERO_PARAM);
+    if !moves_a_full_break(&fixed, knots, degree) {
+        for (knot, clean) in knots.iter_mut().zip(fixed) {
+            *knot = clean;
+        }
     }
 }
 
@@ -833,6 +879,9 @@ fn is_closed(
     Ok(crate::surface::surface::p7::base_is_closed(k, srf, domain, dir, None, false)?.0)
 }
 
+/// A control net read in place: its counts in u and v, and one row of points per `u`.
+type ControlRows<'a> = (usize, usize, Cow<'a, [Vec<CPoint>]>);
+
 impl BSplineSurface {
     /// `SmBSplineSurface_TYPE` (`SURF_BASE_TYPE + 2`).
     pub const TYPE: i64 = SURF_BASE_TYPE + 2;
@@ -936,6 +985,21 @@ impl BSplineSurface {
         }
     }
 
+    /// The surface over a compact copy of `gw_nurb` on its own knots, none merged or moved:
+    /// for a net whose control points were made for exactly those breaks.
+    #[must_use]
+    pub(crate) fn keeping_knots(gw_nurb: &Surface) -> Self {
+        Self {
+            nurb: Some(copy_nurb_surface(gw_nurb)).into(),
+            ..Self::new()
+        }
+    }
+
+    /// Whether the copy constructor leaves all inputs to the geometric queries unchanged.
+    pub(crate) fn copies_as_is_for_queries(&self) -> bool {
+        self.nurb.copies_as_is() && !self.continues_past_domain()
+    }
+
     /// A copy (copy constructor, `Copy`): out-of-bounds flag, knot type and form are
     /// copied; the NURB (if any) is copied compactly and its knots are fixed up; the
     /// copy owns its NURB.
@@ -952,8 +1016,9 @@ impl BSplineSurface {
                 .as_ref()
                 .map(|src| {
                     let mut nurb = copy_nurb_surface(src);
-                    fixup_knot_vector(nurb.u_knots_mut(), EFF_ZERO_PARAM);
-                    fixup_knot_vector(nurb.v_knots_mut(), EFF_ZERO_PARAM);
+                    let (p, q) = nurb.degrees();
+                    fixup_net_knots(nurb.u_knots_mut(), p);
+                    fixup_net_knots(nurb.v_knots_mut(), q);
                     nurb
                 })
                 .into()
@@ -1372,6 +1437,18 @@ impl BSplineSurface {
         let sur = self.nurb_or_err(OP_NET)?;
         let pts = sur.rows().flat_map(|row| row.iter().copied()).collect();
         Ok((sur.n() + 1, sur.m() + 1, pts))
+    }
+
+    /// The control point counts in u and v and the control points as stored, one row per
+    /// `u`, as [`BSplineSurface::control_points`] gives them but read in place: nothing is
+    /// copied unless a stored row holds more points than are in use.
+    ///
+    /// # Errors
+    ///
+    /// `SM_ERR` without NURB.
+    pub(crate) fn control_rows(&self) -> Result<ControlRows<'_>> {
+        let sur = self.nurb_or_err(OP_NET)?;
+        Ok((sur.n() + 1, sur.m() + 1, sur.cpts_borrowed()))
     }
 
     /// Whether the surface degenerates to a curve (`IsDegenerateCurve`): passed to
@@ -1816,7 +1893,9 @@ impl BSplineSurface {
     /// `InvalidInput` for a degree outside 1..=32, a weight count other than the point
     /// count, a point count other than the product of the counts the knots and degrees
     /// give, fewer multiplicities than knots or no control points; `SM_ERR` when NLib
-    /// fails.
+    /// fails, with NLib's failure as the cause:
+    /// [`NurbsFailure::Weight`](crate::error::nurbs::NurbsFailure::Weight) for a weight
+    /// outside `[WEIGHT_MIN, WEIGHT_MAX]` or NaN, among others.
     pub fn create_canonical(data: &CanonicalSurfaceData<'_>) -> Result<Self> {
         let u_degree = data.u_degree;
         let v_degree = data.v_degree;
@@ -1867,10 +1946,13 @@ impl BSplineSurface {
         }
 
         // when weights are all 1.0 within tolerance, make BSpline non-rational.
+        // A NaN weight counts as not 1.0 (upstream's `> EFF_ZERO` test alone is false
+        // for NaN and swapped NaN weights for 1.0): the weights then reach
+        // `iges_128_surface`, which refuses them.
         let mut non1_weight = false;
         if let Some(w) = data.weights {
             for &wi in w {
-                if (wi - 1.0).abs() > EFF_ZERO {
+                if wi.is_nan() || (wi - 1.0).abs() > EFF_ZERO {
                     non1_weight = true;
                 }
             }
@@ -1939,11 +2021,16 @@ impl BSplineSurface {
         })
         .map_err(SolidError::nurbs_routine(OP_CANON))?;
 
-        // build NMTlib SmBSpline from Nlib Nurb
-        let mut srf = Self::from_gw_nurb(&sur);
-        srf.form = data.form;
-        srf.knot_type = data.knot_type;
-        Ok(srf)
+        // Canonical knots and control points define one basis together. The legacy
+        // from_gw_nurb fixup moves close knots without transforming that net; for
+        // refined Hermite spans it can even merge two triple knots into six.
+        // Keep the supplied basis exactly, including short but nonzero spans.
+        Ok(Self {
+            nurb: Some(sur).into(),
+            form: data.form,
+            knot_type: data.knot_type,
+            ..Self::new()
+        })
     }
 
     /// `sm_CreateConePatch`: the cone (or cylinder) patch of [`create_cone_patch`]
@@ -2664,11 +2751,25 @@ fn polar_guess_basis(g: &PolarBox) -> Vec3 {
     }
 }
 
-/// Not upstream: the content digest ([`crate::geom::content`]). The NURB is written when
-/// present. Whether it is borrowed decides no evaluation, and the two out-of-bounds flags
-/// are a solve's scope on a shared surface, not the surface: they are left out.
-impl crate::geom::content::Content for BSplineSurface {
-    fn content(&self, d: &mut crate::geom::content::Digest) -> Option<()> {
+impl BSplineSurface {
+    /// Evaluation identity for point drops and edge gap checks. Evaluation copies
+    /// share the digest of the immutable NURB. Each copy contributes its own
+    /// surface form and knot type.
+    pub(crate) fn write_evaluation_content(
+        &self,
+        d: &mut crate::geom::content::Digest,
+    ) -> Option<()> {
+        self.write_content(d, |slot, _, d| {
+            d.hashed(&slot.content_id()?);
+            Some(())
+        })
+    }
+
+    fn write_content(
+        &self,
+        d: &mut crate::geom::content::Digest,
+        write_nurb: impl FnOnce(&NurbSlot, &Surface, &mut crate::geom::content::Digest) -> Option<()>,
+    ) -> Option<()> {
         let Self {
             nurb,
             nurb_is_borrowed: _,
@@ -2681,13 +2782,23 @@ impl crate::geom::content::Content for BSplineSurface {
         match nurb.as_ref() {
             Some(n) => {
                 d.bool(true);
-                n.content(d)?;
+                write_nurb(nurb, n, d)?;
             }
             None => d.bool(false),
         }
         d.hashed(knot_type);
         d.hashed(form);
         Some(())
+    }
+}
+
+/// The ordinary content digest writes the NURB directly. Borrowing and the two
+/// out-of-bounds flags describe how a solve uses the surface.
+impl crate::geom::content::Content for BSplineSurface {
+    fn content(&self, d: &mut crate::geom::content::Digest) -> Option<()> {
+        self.write_content(d, |_, nurb, d| {
+            crate::geom::content::Content::content(nurb, d)
+        })
     }
 }
 

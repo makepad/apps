@@ -443,6 +443,40 @@
         assert_eq!(st.split_tsect_pnt, None);
     }
 
+    /// #35160: a G1 knot of the edge's curve at or past an end of the trace's interval (the
+    /// curve runs on past the edge's end) is no through point: no cross-section is sought
+    /// there, so the collection ends as with no knot. A knot inside is sought (and fails
+    /// here, its edge use in no loop).
+    #[test]
+    fn a_g1_knot_outside_the_trace_interval_is_no_through_point() {
+        let k = Kernel::default();
+        let run = |knot: Option<f64>| {
+            let (mut tb, eus) = target(Some(line_curve([0.0, 0.0, 0.0], [2.0, 0.0, 0.0], 3)));
+            let (mut fb, _, _) = fillets(&k, ROWS);
+            let mut ops = solver(&k, eus);
+            let mut cx = Cx {
+                k: &k,
+                target: &mut tb,
+                fillets: &mut fb,
+                solvers: GeometrySolvers::Indexed(&[]),
+                error_info: None,
+            };
+            let mut st = c1_setup(&mut ops, &mut cx).unwrap();
+            let (low, high) = (st.ivl.min(), st.ivl.max());
+            if let Some(knot) = knot {
+                ops.0.g1_knots = vec![low + knot * (high - low)];
+            }
+            c1_collect_points(&mut ops, &mut cx, &mut st, 0).err()
+        };
+        let none = run(None);
+        let inside = run(Some(0.5)).unwrap();
+        assert_eq!(inside.operation(), "topology::edgeuse::p3");
+        assert_ne!(none.as_ref(), Some(&inside));
+        for knot in [0.0, 1.0, -0.5, 1.5] {
+            assert_eq!(run(Some(knot)), none, "knot at {knot} of the interval");
+        }
+    }
+
     /// A closed degree-1 B-spline triangle over [0,1] in the UV plane.
     fn closed_uv_curve() -> Curve {
         use crate::nurbs::math::CPoint;

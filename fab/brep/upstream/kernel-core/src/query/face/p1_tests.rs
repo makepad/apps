@@ -1,6 +1,98 @@
 
     use super::*;
     use crate::curve::line::Line;
+
+    /// #30729 review: a face quadratic in U and linear in V with an interior V knot at 0.5, its
+    /// 3 x 3 net flat at z = 0 but for the middle point at z = 2, reaches z = 1 at (0.5, 0.5)
+    /// (the quadratic Bernstein weights 1/4, 1/2, 1/4 times the middle V column) while its
+    /// four boundary curves stay at z = 0. The loose box, made of the edges and vertices of a
+    /// face linear in one direction, misses that point; the ray box holds it through the
+    /// surface's own box. On the old ray box (the loose one) a pick ray at z = 0.5 is culled.
+    #[test]
+    fn the_ray_box_holds_a_linear_face_that_bulges_between_interior_knots() {
+        use crate::geom::object::Shape;
+        use crate::geom::tol::USE_DEFAULT;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        use crate::query::api_queries::{mirror_face_boxes, mirror_image_off_faces};
+        use crate::query::brep::{BrepQuery, LiveBrepObjects};
+        use crate::surface::surface::Surface;
+        use crate::topology::brep::p2::ArenaNotifyState;
+        use crate::topology::brep::p3::new_brep;
+        use crate::topology::brep::p8::{create_face_from_surface, FaceBuildEnv};
+        use crate::topology::brep_cache::{arena_identity, CacheObject};
+        use crate::topology::topology_traverser::Marks;
+        use crate::topology::BrepId;
+        let point =
+            |i: u32, j: u32, z: f64| CPoint::new(f64::from(i) / 2.0, f64::from(j) / 2.0, z, 1.0);
+        let rows: Vec<Vec<CPoint>> = (0..3u32)
+            .map(|i| {
+                (0..3u32)
+                    .map(|j| point(i, j, if i == 1 && j == 1 { 2.0 } else { 0.0 }))
+                    .collect()
+            })
+            .collect();
+        let net = NlSurface::new(
+            rows,
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 0.5, 1.0, 1.0],
+        )
+        .unwrap();
+        let surface = Surface::from(BSplineSurface::from_nurb(net, false));
+        let mut k = Kernel::default();
+        let mut b = new_brep(&mut k, USE_DEFAULT, USE_DEFAULT).unwrap();
+        let mut state = ArenaNotifyState::new(&b);
+        let mut env = state.env(None);
+        let mut marks = Marks::default();
+        let keys = |f| arena_identity(CacheObject::Face(f));
+        let mut fenv = FaceBuildEnv {
+            env: &mut env,
+            marks: &mut marks,
+            this_face: &keys,
+        };
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let face =
+            create_face_from_surface(&mut k, &mut b, Some(surface), &domain, &mut fenv).unwrap();
+        let loose = calculate_bounding_box(&k, &b, face, false).unwrap();
+        assert!(
+            loose.max_at(2) < 0.5,
+            "the loose box stops at its edges: {loose:?}"
+        );
+        let ray = crate::query::api_queries::brep_ray_box(&k, &b).unwrap();
+        assert!(
+            ray.max_at(2) >= 1.0,
+            "the ray box holds the bulge at z = 1: {ray:?}"
+        );
+        let bulge = [0.5, 0.5, 1.0];
+        assert!(
+            bulge
+                .iter()
+                .enumerate()
+                .all(|(i, &c)| ray.min_at(i) <= c && c <= ray.max_at(i)),
+            "{ray:?}"
+        );
+        // #34228 review: the same face in the mirror check, with a reach of 0.05. The top of the
+        // bulge (0.5, 0.5, 1) is on the face, outside its loose box: not proved off. So is
+        // (0.5, 0.5, 1.8), which the control net's box (z to 2) holds and the face does not
+        // reach: the solve's far answer is not used outside the loose box. (0.5, 0.5, 5) is
+        // outside both boxes: proved off.
+        let id = BrepId::from_index(0);
+        let boxes = [mirror_face_boxes(&k, &b, face).unwrap()];
+        let shapes = [Some(
+            Shape::new(&mut k, &(id, &b), &[], &[(id, face)], &[], &[]).unwrap(),
+        )];
+        let query = BrepQuery::of_brep(&b);
+        let identity = query.effective_identity();
+        let objects = LiveBrepObjects::new(&mut b, &identity, None).unwrap();
+        for (z, off) in [(1.0, false), (1.8, false), (5.0, true)] {
+            let point = Point3::new(0.5, 0.5, z);
+            let proved =
+                mirror_image_off_faces(&k, &[(id, face)], &boxes, &shapes, &objects, point, 0.05);
+            assert_eq!(proved.unwrap(), off, "z = {z}");
+        }
+    }
     use crate::geom::extent2d::Extent2d;
     use crate::geom::vector2d::Vec2;
     use crate::math::det;

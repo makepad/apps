@@ -1119,6 +1119,255 @@
         assert_eq!(counts, vec![4, 5], "counts={:?}", r.loop_counts);
     }
 
+    /// solidcore#3659: a sketch region with an outline and a sliver hole, a triangle 20
+    /// long and 3e-6 wide, extruded from a sketch 10 mm above the origin. A loop whose
+    /// last curve ends 5e-6 from where its first starts closes (under the tolerance);
+    /// that miss must not tip the plane, wherever the plane lies, and a sliver whose
+    /// apex sits 5e-6 off the plane must not tip it either.
+    #[test]
+    fn issue_3659_sliver_holes_do_not_tip_the_plane() {
+        let k = Kernel::default();
+        let tol = 1e-5;
+        let outline = |z: f64| {
+            vec![
+                line3([-100.0, -100.0, z], [100.0, -100.0, z]),
+                line3([100.0, -100.0, z], [100.0, 100.0, z]),
+                line3([100.0, 100.0, z], [-100.0, 100.0, z]),
+                line3([-100.0, 100.0, z], [-100.0, -100.0, z]),
+            ]
+        };
+
+        // The sliver's last curve ends at (60, 20 + 5e-6, z), 5e-6 in y from its first
+        // curve's start (60, 20, z). Every point lies on the plane `z`, so about each
+        // loop's first point every difference has a z of exactly 0, every cross
+        // product an x and y of exactly 0, and so has the normal, at any height.
+        for z in [0.0, 10.0, 1.0e4] {
+            let mut cs = outline(z);
+            cs.extend([
+                line3([60.0, 20.0, z], [80.0, 20.0, z]),
+                line3([80.0, 20.0, z], [70.0, 20.0 + 3e-6, z]),
+                line3([70.0, 20.0 + 3e-6, z], [60.0, 20.0 + 5e-6, z]),
+            ]);
+            let r = order_curves_into_loops(&k, &cs, tol).unwrap();
+            assert!(r.status().is_ok(), "z={z}: {:?}", r.status());
+            assert_eq!(r.loop_counts, vec![4, 3], "z={z}");
+            let n = r.plane_normal;
+            assert!(n.x == 0.0 && n.y == 0.0 && n.z.abs() == 1.0, "z={z}: {n:?}");
+        }
+
+        // The sliver's apex is 5e-6 above the plane. Its area vector, doubled, is
+        // (b - a) x (c - a) = (20, 0, 0) x (10, 3e-6, 5e-6) = (0, -1e-4, 6e-5), of
+        // length under 1.2e-4, against the outline's (0, 0, 2 * 200 * 200). Each of the
+        // 14 point pairs adds terms of at most 2 * 200 * 200, so each sum rounds by at
+        // most 14 * 14 * 8e4 * EPSILON, and the plane tips by at most
+        // (1e-4 + rounding) / (8e4 - 1.2e-4 - rounding). The same holds with the
+        // sliver listed first, as the first loop that starts the sum.
+        let sliver = [
+            line3([60.0, 20.0, 10.0], [80.0, 20.0, 10.0]),
+            line3([80.0, 20.0, 10.0], [70.0, 20.0 + 3e-6, 10.0 + 5e-6]),
+            line3([70.0, 20.0 + 3e-6, 10.0 + 5e-6], [60.0, 20.0, 10.0]),
+        ];
+        let rounding = 14.0 * 14.0 * 8.0e4 * f64::EPSILON;
+        let bound = (1e-4 + rounding) / (8.0e4 - 1.2e-4 - rounding);
+        for (cs, counts) in [
+            ([outline(10.0), sliver.to_vec()].concat(), vec![4, 3]),
+            ([sliver.to_vec(), outline(10.0)].concat(), vec![3, 4]),
+        ] {
+            let r = order_curves_into_loops(&k, &cs, tol).unwrap();
+            assert!(r.status().is_ok(), "{:?}", r.status());
+            assert_eq!(r.loop_counts, counts);
+            let n = r.plane_normal;
+            assert!(
+                (n.x * n.x + n.y * n.y).sqrt() <= bound,
+                "{counts:?}: {n:?} tips more than {bound}"
+            );
+        }
+    }
+
+    /// solidcore#3659: two loops of different areas at a small angle, a 10 x 10 square
+    /// on `z = 0` and a 20 x 20 square tilted by `t` about the x axis. Their doubled
+    /// area vectors are `(0, 0, 200)` and `800 (0, -sin t, cos t)`, so the plane's
+    /// normal is along their sum `(0, -4 sin t, 1 + 4 cos t)`, tipped by about `0.8 t`
+    /// (the mean of the unit normals tips by `t / 2`, the larger loop alone by `t`, the
+    /// first loop alone not at all).
+    #[test]
+    fn issue_3659_loops_count_by_their_area() {
+        let k = Kernel::default();
+        let t: f64 = 1e-4;
+        let (s, c) = det::sin_cos(t);
+        let tilted = |y: f64, x: f64| [x, y * c, y * s];
+        let cs = vec![
+            line3([0.0, 0.0, 0.0], [10.0, 0.0, 0.0]),
+            line3([10.0, 0.0, 0.0], [10.0, 10.0, 0.0]),
+            line3([10.0, 10.0, 0.0], [0.0, 10.0, 0.0]),
+            line3([0.0, 10.0, 0.0], [0.0, 0.0, 0.0]),
+            line3(tilted(-10.0, 20.0), tilted(-10.0, 40.0)),
+            line3(tilted(-10.0, 40.0), tilted(10.0, 40.0)),
+            line3(tilted(10.0, 40.0), tilted(10.0, 20.0)),
+            line3(tilted(10.0, 20.0), tilted(-10.0, 20.0)),
+        ];
+        let r = order_curves_into_loops(&k, &cs, 1e-5).unwrap();
+        assert!(r.status().is_ok(), "{:?}", r.status());
+        assert_eq!(r.loop_counts, vec![4, 4]);
+        let want = Vec3::new(0.0, -4.0 * s, 1.0 + 4.0 * c);
+        let want = want * (1.0 / want.length());
+        let n = r.plane_normal * r.plane_normal.z.signum();
+        // The corners are rounded by at most 40 * EPSILON, which moves each doubled
+        // area by at most its perimeter, 80, times that; the sums round by at most
+        // sqrt(3) gamma(16 + 2 + 4) times the sum of |d1| |d2| over the 16 terms, each
+        // under 30 * 30. Against the sum's length, over 900, the normal turns by at
+        // most their sum over 900, and the unit vector by at most twice that.
+        let corners = 2.0 * 80.0 * 40.0 * f64::EPSILON;
+        let sums = 3.0_f64.sqrt() * crate::nurbs::math::gamma(22) * 16.0 * 900.0;
+        let bound = 2.0 * (corners + sums) / 900.0;
+        assert!((n - want).length() <= bound, "{n:?} against {want:?}");
+    }
+
+    /// solidcore#3659: two squares of side 7e76 on `z = 0`. Each term of their area sum
+    /// is finite, and so is the sum, about 2e154 long, but its squared length is not; the
+    /// normal is still the sum's direction, exactly `(0, 0, 1)` (every term's x and y
+    /// are exactly 0), not a zero vector refused as `NoCurveGiven`.
+    #[test]
+    fn issue_3659_an_area_sum_past_the_square_root_of_max_keeps_its_direction() {
+        let k = Kernel::default();
+        let s = 7e76;
+        let square = |x: f64| {
+            vec![
+                line3([x, 0.0, 0.0], [x + s, 0.0, 0.0]),
+                line3([x + s, 0.0, 0.0], [x + s, s, 0.0]),
+                line3([x + s, s, 0.0], [x, s, 0.0]),
+                line3([x, s, 0.0], [x, 0.0, 0.0]),
+            ]
+        };
+        let cs = [square(0.0), square(2.0 * s)].concat();
+        let r = order_curves_into_loops(&k, &cs, 1e-5).unwrap();
+        assert_eq!(r.loop_counts, vec![4, 4]);
+        let n = r.plane_normal;
+        assert!(n.x == 0.0 && n.y == 0.0 && n.z.abs() == 1.0, "{n:?}");
+    }
+
+    /// solidcore#3659: loops with no area between them keep upstream's plane. Each loop
+    /// runs from `P` to `Q` and back to 5e-6 past `P` along the line `y = z` on
+    /// `x = 10` (and on `x = 20`). Every difference about the first point is `(0, a, a)`,
+    /// so every cross product, and the sum, is exactly zero; the plane is then
+    /// upstream's, square to y, which the lines leave, so they are refused as off it.
+    /// (Upstream's Newell sum of a loop is `(-2.5e-11, -20 * 5e-6, 0)` on `x = 10` and
+    /// `(-2.5e-11, -40 * 5e-6, 0)` on `x = 20`: its x is under 1e-6 of its length.)
+    #[test]
+    fn issue_3659_loops_without_area_keep_upstreams_plane() {
+        let k = Kernel::default();
+        let mut cs = Vec::new();
+        for x in [10.0, 20.0] {
+            cs.push(line3([x, 0.0, 0.0], [x, 10.0, 10.0]));
+            cs.push(line3([x, 10.0, 10.0], [x, 5e-6, 5e-6]));
+        }
+        let r = order_curves_into_loops(&k, &cs, 1e-5).unwrap();
+        assert_eq!(r.loop_counts, vec![2, 2]);
+        assert!(r.closed && !r.on_plane, "{:?}", r.status());
+        let n = r.plane_normal;
+        assert!(n.x.abs() < 1e-6 && n.z.abs() < 1e-6, "{n:?}");
+    }
+
+    /// Issue #32151: a single-loop off-origin sliver with a sub-tolerance endpoint gap
+    /// must use the origin-invariant chord area sum instead of upstream's Newell sum
+    /// about the origin. On `z = c`, the 5e-6 gap in y adds `-2 c * 5e-6` to Newell's x
+    /// component, tilting the 7 x 1e-4 triangle off +Z at `z = 21` and `z = 1e4`; about
+    /// the loop's first point every term lies strictly along Z.
+    #[test]
+    fn issue_32151_single_loop_off_origin_sliver_keeps_plane_normal() {
+        let k = Kernel::default();
+        let tol = 1e-5;
+        for z in [0.0, 0.01, 21.0, 1.0e4, 1.0e6] {
+            let cs = vec![
+                line3([0.0, 0.0, z], [7.0, 0.0, z]),
+                line3([7.0, 0.0, z], [7.0, 1e-4, z]),
+                line3([7.0, 1e-4, z], [0.0, 5e-6, z]),
+            ];
+            let r = order_curves_into_loops(&k, &cs, tol).unwrap();
+            assert!(r.closed && r.on_plane, "z={z}: {:?}", r.status());
+            assert_eq!(r.loop_counts, vec![3], "z={z}");
+            let n = r.plane_normal;
+            assert!(n.x == 0.0 && n.y == 0.0 && n.z.abs() == 1.0, "z={z}: {n:?}");
+        }
+    }
+
+    /// Issue #32151: when a single off-origin sliver's Newell sum about the origin
+    /// cancels to zero across its sub-tolerance gap (here `(-0.0133 + 0.0133) = 0`),
+    /// the origin-invariant chord area sum still yields its exact plane normal.
+    #[test]
+    fn issue_32151_single_loop_sliver_where_newell_cancels_keeps_plane_normal() {
+        let k = Kernel::default();
+        let tol = 1e-5;
+        let cs = vec![
+            line3([0.0, -73.5, 0.0], [0.0, -66.5, 0.0]),
+            line3([0.0, -66.5, 0.0], [-1e-4, -66.5, 0.0]),
+            line3([-1e-4, -66.5, 0.0], [-5e-6, -73.5, 0.0]),
+        ];
+        let r = order_curves_into_loops(&k, &cs, tol).unwrap();
+        assert!(r.closed && r.on_plane, "{:?}", r.status());
+        assert_eq!(r.loop_counts, vec![3]);
+        let n = r.plane_normal;
+        assert!(n.x == 0.0 && n.y == 0.0 && n.z.abs() == 1.0, "{n:?}");
+    }
+
+    /// Issue #32151: single loops without area about their first point keep upstream's
+    /// plane/status (non-zero Newell sum gives `closed && !on_plane`, and a loop with
+    /// neither Newell normal nor chord area still returns `LoopWithoutNormal`).
+    #[test]
+    fn issue_32151_single_loop_without_area_keeps_upstreams_plane_or_refusal() {
+        let k = Kernel::default();
+        let collinear_off_origin = vec![
+            line3([10.0, 0.0, 0.0], [10.0, 10.0, 10.0]),
+            line3([10.0, 10.0, 10.0], [10.0, 5e-6, 5e-6]),
+        ];
+        let r = order_curves_into_loops(&k, &collinear_off_origin, 1e-5).unwrap();
+        assert_eq!(r.loop_counts, vec![2]);
+        assert!(r.closed && !r.on_plane, "{:?}", r.status());
+        let n = r.plane_normal;
+        assert!(n.x.abs() < 1e-6 && n.z.abs() < 1e-6, "{n:?}");
+
+        let zero_area_at_origin = vec![
+            line3([0.0, 0.0, 0.0], [10.0, 0.0, 0.0]),
+            line3([10.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+        ];
+        let err = order_curves_into_loops(&k, &zero_area_at_origin, 1e-5).unwrap_err();
+        assert_eq!(
+            err.topology_failure(),
+            Some(&TopologyFailure::LoopWithoutNormal),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    /// Issue #32151: an open single chain must not be closed implicitly via `loop_area`;
+    /// it keeps upstream's Newell normal and `LoopWithoutNormal` refusal.
+    #[test]
+    fn issue_32151_open_single_chain_keeps_upstreams_normal_and_refusal() {
+        let k = Kernel::default();
+        let open_l_at_origin = vec![
+            line3([0.0, 0.0, 0.0], [10.0, 0.0, 0.0]),
+            line3([10.0, 0.0, 0.0], [10.0, 10.0, 0.0]),
+        ];
+        let err = order_curves_into_loops(&k, &open_l_at_origin, 1e-5).unwrap_err();
+        assert_eq!(
+            err.topology_failure(),
+            Some(&TopologyFailure::LoopWithoutNormal),
+            "unexpected error: {err:?}"
+        );
+
+        let open_off_origin = vec![
+            line3([100.0, 0.0, 50.0], [100.0, 10.0, 50.0]),
+            line3([100.0, 10.0, 50.0], [100.0, 10.0, 60.0]),
+        ];
+        let r = order_curves_into_loops(&k, &open_off_origin, 1e-5).unwrap();
+        assert!(!r.closed, "{:?}", r.status());
+        assert_eq!(r.loop_counts, vec![2]);
+        let n = r.plane_normal;
+        assert!(
+            n.x.abs() < 0.99,
+            "open chain must keep upstream's Newell normal instead of closing to base: {n:?}"
+        );
+    }
+
     #[test]
     fn square_orders_into_one_loop() {
         let k = Kernel::default();
@@ -1332,6 +1581,128 @@
                 .sm_status(),
             Some(crate::error::SM_ERR)
         );
+    }
+
+    #[test]
+    fn order_curves_spatial_index_matches_linear_scan_with_ties_and_non_finite() {
+        use crate::topology::brep::validation::spatial::SpatialIndex;
+        let k = Kernel::default();
+
+        // 1. Direct parity on `find_first_point_within_tol_indexed` across ties,
+        //    near-tolerance distances, tiny underflow tolerances, and NaN/non-finite entries.
+        let pts = vec![
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1e-7, 0.0, 0.0),
+            Point3::new(0.0, 1e-7, 0.0), // exact distance tie with index 1 from index 0
+            Point3::new(-1e-7, 0.0, 0.0),
+            Point3::new(1e-200, 0.0, 0.0), // sub-underflow distance from index 0
+            Point3::new(10.0, 0.0, 0.0),
+            Point3::new(f64::NAN, 0.0, 0.0),
+            Point3::new(f64::INFINITY, 0.0, 0.0),
+        ];
+        let index = SpatialIndex::new(pts.iter().map(|&p| Some(Extent3d::from_point(p))));
+        for target in 0..pts.len() {
+            for tol in [
+                -1.0,
+                0.0,
+                1e-300,
+                1e-7,
+                crate::geom::certified::next_up(1e-7),
+                1e-5,
+                1.0,
+                1e60,
+                f64::INFINITY,
+                f64::NAN,
+            ] {
+                let linear = find_first_point_within_tol_indexed(&pts, target, tol, None).unwrap();
+                let indexed =
+                    find_first_point_within_tol_indexed(&pts, target, tol, Some(&index)).unwrap();
+                assert_eq!(indexed, linear, "target={target} tol={tol}");
+            }
+        }
+
+        // 2. Dense multi-loop curve set (>= ORDER_CURVES_SPATIAL_THRESHOLD = 32) including
+        //    touching loops at a shared corner (ties + `next_round_the_vertex` turn order).
+        let mut cs: Vec<Curve> = Vec::new();
+        // 10 disjoint squares (40 curves) with mixed edge orientations, plus 2 touching squares
+        // sharing the corner (0, 0, 0) (48 curves total > ORDER_CURVES_SPATIAL_THRESHOLD).
+        let mut push_square = |x0: f64, y0: f64, s: f64, flip_odd: bool| {
+            let p0 = [x0, y0, 0.0];
+            let p1 = [x0 + s, y0, 0.0];
+            let p2 = [x0 + s, y0 + s, 0.0];
+            let p3 = [x0, y0 + s, 0.0];
+            cs.push(line3(p0, p1));
+            if flip_odd {
+                cs.push(line3(p2, p1));
+            } else {
+                cs.push(line3(p1, p2));
+            }
+            cs.push(line3(p2, p3));
+            if flip_odd {
+                cs.push(line3(p0, p3));
+            } else {
+                cs.push(line3(p3, p0));
+            }
+        };
+        push_square(0.0, 0.0, 1.0, false);
+        push_square(-1.0, -1.0, 1.0, true); // touches first square at (0, 0, 0)
+        for i in 0..10u32 {
+            let x = 3.0 + 2.0 * f64::from(i);
+            push_square(x, 0.0, 1.0, i % 2 == 1);
+        }
+        assert!(cs.len() >= ORDER_CURVES_SPATIAL_THRESHOLD);
+
+        let r = order_curves_into_loops(&k, &cs, 1e-6).unwrap();
+        assert!(r.closed && r.on_plane, "{:?}", r.status());
+        assert_eq!(r.loop_counts, vec![4; 12]);
+        assert_eq!(r.ordered.len(), cs.len());
+        assert_eq!(r.orients.len(), cs.len());
+        assert!((r.plane_normal.z.abs() - 1.0).abs() < 1e-12);
+
+        // Verify `next_round_the_vertex` at the touching vertex (0, 0, 0) agrees between
+        // linear and indexed scans across every arriving end at that vertex.
+        let mut ends = Vec::with_capacity(cs.len() * 2);
+        for c in &cs {
+            let iv = c.natural_interval();
+            ends.push(eval_point(&k, c, iv.min()).unwrap());
+            ends.push(eval_point(&k, c, iv.max()).unwrap());
+        }
+        let end_index = SpatialIndex::new(ends.iter().map(|&p| Some(Extent3d::from_point(p))));
+        let turn_normal = loops_turn_normal(&k, &cs, r.curves_box.sphere_bound().center).unwrap();
+        let seen = vec![false; cs.len()];
+        for arrive in 0..ends.len() {
+            let found = find_first_point_within_tol_indexed(&ends, arrive, 1e-6, None)
+                .unwrap()
+                .unwrap();
+            let close = (arrive / 8) * 8;
+            let naive_next = next_round_the_vertex(
+                &k,
+                &cs,
+                &ends,
+                &seen,
+                turn_normal,
+                arrive,
+                close,
+                1e-6,
+                found,
+                None,
+            )
+            .unwrap();
+            let indexed_next = next_round_the_vertex(
+                &k,
+                &cs,
+                &ends,
+                &seen,
+                turn_normal,
+                arrive,
+                close,
+                1e-6,
+                found,
+                Some(&end_index),
+            )
+            .unwrap();
+            assert_eq!(indexed_next, naive_next, "arrive={arrive}");
+        }
     }
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

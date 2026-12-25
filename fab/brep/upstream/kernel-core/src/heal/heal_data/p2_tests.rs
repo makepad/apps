@@ -75,6 +75,267 @@
         assert!(b.remove(&arena, ids[1]).is_err());
     }
 
+    /// `PairProbArray::remove` as it was before #35833, shifting the list at each removal.
+    fn pair_remove_by_shifting<S: PropsStore<VertexPropsId, Props = VertexProps>>(
+        me: &mut PairProbArray<VertexPropsId, VertexFlag>,
+        store: &S,
+        e: VertexPropsId,
+    ) -> Result<bool> {
+        let flag = |store: &S, x: Option<VertexPropsId>| -> Result<u64> {
+            let x = x.ok_or_else(|| SolidError::invalid_input(OP_PAIR, "read past the end"))?;
+            let link = me
+                .base
+                .obj_prob_flag
+                .ok_or_else(|| SolidError::invalid_input(OP_PAIR, "no member flag"))?;
+            Ok(link.get(store.props(x)?))
+        };
+
+        // manage coin pairs
+        let mut curr_cnt: usize = 0;
+        let mut removed_pair = false;
+        let mut rtn = false;
+        let mut ii: usize = 0;
+        while ii < me.base.prob_array.len() + if removed_pair { 2 } else { 0 } {
+            if removed_pair {
+                ii -= 2;
+                removed_pair = false;
+            }
+            // when past the list of current problems
+            let size = me.base.prob_array.len();
+            if ii + 1 > size
+                || flag(store, me.base.prob_array.get(ii).copied())? != 1
+                || flag(store, me.base.prob_array.get(ii + 1).copied())? != 1
+            {
+                break;
+            }
+            curr_cnt += 1;
+
+            // when this coincident pair contains the TgtElement
+            if me.base.prob_array.get(ii) == Some(&e) || me.base.prob_array.get(ii + 1) == Some(&e)
+            {
+                me.base.prob_array.drain(ii..ii + 2);
+                curr_cnt -= 1;
+                removed_pair = true;
+                rtn = true;
+            }
+            ii += 2;
+        }
+
+        // manage fixed single entries
+        let mut ii = 2 * curr_cnt;
+        while ii < me.base.prob_array.len() {
+            // when this is the TgtElement
+            if me.base.prob_array.get(ii) == Some(&e) {
+                me.base.prob_array.remove(ii);
+                rtn = true;
+            }
+            ii += 1;
+        }
+        Ok(rtn)
+    }
+
+    /// The one-pass `remove` leaves the same list and answer as the shifting one it
+    /// replaces (#35833), the skip after a removed single member, repeats and errors
+    /// included: every list of up to six members drawn from two flagged and two unflagged
+    /// ids, removing each id.
+    #[test]
+    fn pair_remove_matches_the_shifting_remove() {
+        let mut arena: PropsArena<VertexPropsId, VertexProps> = PropsArena::default();
+        let ids: Vec<_> = (0..4).map(|_| arena.alloc(VertexProps::new())).collect();
+        let mut seed: PairProbArray<VertexPropsId, VertexFlag> =
+            PairProbArray::new(HealerOpType::None);
+        seed.base
+            .setup(HealerOpType::None, Some(VertexFlag::BadCoincidentVertex));
+        for (n, &i) in ids.iter().enumerate() {
+            seed.base.add(&mut arena, i, n < 2).unwrap();
+        }
+        let mut checked = 0;
+        for len in 0..=6u32 {
+            for code in 0..4usize.pow(len) {
+                let list: Vec<_> = (0..len).map(|k| ids[(code / 4usize.pow(k)) % 4]).collect();
+                for &e in &ids {
+                    let mut new = seed.clone();
+                    new.base.prob_array = list.clone();
+                    let mut old = new.clone();
+                    let new_result = new.remove(&arena, e);
+                    let old_result = pair_remove_by_shifting(&mut old, &arena, e);
+                    assert_eq!(
+                        new_result.as_ref().ok(),
+                        old_result.as_ref().ok(),
+                        "{list:?} {e:?}"
+                    );
+                    assert_eq!(new.base.prob_array, old.base.prob_array, "{list:?} {e:?}");
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(
+            checked,
+            4 * (1..=6).map(|n| 4usize.pow(n)).sum::<usize>() + 4
+        );
+    }
+
+    /// Removing several entries in one pass leaves what removing the first of each in turn left
+    /// (#35833), entries listed twice, asked for twice or not listed included: every list of up
+    /// to five entries and every request of up to three, from three values.
+    #[test]
+    fn remove_firsts_matches_removing_one_at_a_time() {
+        let words = |longest: u32| -> Vec<Vec<usize>> {
+            (0..=longest)
+                .flat_map(|len| (0..3usize.pow(len)).map(move |code| (len, code)))
+                .map(|(len, code)| (0..len).map(|k| code / 3usize.pow(k) % 3).collect())
+                .collect()
+        };
+        for list in words(5) {
+            for gone in words(3) {
+                let (mut one, mut all) = (list.clone(), list.clone());
+                let removed = gone.iter().filter(|x| remove_first(&mut one, x)).count();
+                assert_eq!(remove_firsts(&mut all, &gone), removed, "{list:?} {gone:?}");
+                assert_eq!(all, one, "{list:?} {gone:?}");
+            }
+        }
+    }
+
+    /// Removing and freeing several targets together leaves the whole of the heal data as
+    /// removing and freeing them one at a time did (#35833), in any order, and with the same error
+    /// where one is asked for twice (its record is freed) or a pair list ends in half a pair.
+    #[test]
+    fn removing_targets_together_matches_one_at_a_time() {
+        let (vs, es, fs): (Vec<_>, Vec<_>, Vec<_>) = (
+            (0..4).map(VertexId::from_index).collect(),
+            (0..4).map(EdgeId::from_index).collect(),
+            (0..4).map(FaceId::from_index).collect(),
+        );
+        let seed = |half_pair: bool| {
+            let mut h = HealData::<H>::with_targets(&vs, &es, &fs);
+            let (v, e, f) = (
+                h.tgt_vertex_props.clone(),
+                h.tgt_edge_props.clone(),
+                h.tgt_face_props.clone(),
+            );
+            for i in 0..4 {
+                h.vertex_props.get_mut(v[i]).unwrap().vertex = Some(vs[i]);
+                h.edge_props.get_mut(e[i]).unwrap().edge = Some(es[i]);
+                h.face_props.get_mut(f[i]).unwrap().props.face = Some(fs[i]);
+            }
+            h.bad_obj_props_back_pointers.prob_array = vec![
+                PropsRef::Face(f[1]),
+                PropsRef::Vertex(v[2]),
+                PropsRef::Edge(e[0]),
+                PropsRef::Vertex(v[0]),
+                PropsRef::Face(f[3]),
+            ];
+            h.bad_vertex_props_small_zone_tol_3d.prob_array = vec![v[2], v[0], v[2], v[3]];
+            h.warn_vertex_props_large_gap_3d.prob_array = vec![v[1]];
+            h.bad_edge_props_uncontained.prob_array = vec![e[3], e[1], e[1], e[0]];
+            h.bad_edge_props_degen_edges.prob_array = vec![e[2], e[3]];
+            h.not_yet_face_props.prob_array = vec![f[0], f[2]];
+            h.face_props_sheets.base.prob_array = vec![f[3], f[3], f[1]];
+            h.ran_face_props_split_face_at_seam.base.prob_array = vec![f[2], f[0], f[1]];
+            let half = usize::from(half_pair);
+            h.bad_vertex_props_coin_vertices
+                .base
+                .setup(HealerOpType::None, Some(VertexFlag::BadCoincidentVertex));
+            for &i in &[v[0], v[1], v[2], v[0], v[3]][..4 + half] {
+                h.bad_vertex_props_coin_vertices
+                    .base
+                    .add(&mut h.vertex_props, i, true)
+                    .unwrap();
+            }
+            h
+        };
+        let (mut failed, mut passed) = (0, 0);
+        for half_pair in [false, true] {
+            for order in [
+                vec![],
+                vec![1],
+                vec![0, 2],
+                vec![3, 1, 0],
+                vec![2, 0, 3, 1],
+                vec![1, 1],
+                vec![0, 3, 0, 2],
+            ] {
+                let (mut one, mut all) = (seed(half_pair), seed(half_pair));
+                let faces: Vec<_> = order.iter().map(|&i| one.tgt_face_props[i]).collect();
+                let edges: Vec<_> = order.iter().map(|&i| one.tgt_edge_props[i]).collect();
+                let vertices: Vec<_> = order.iter().map(|&i| one.tgt_vertex_props[i]).collect();
+                let by_one: [Result<()>; 3] = [
+                    faces.iter().try_for_each(|&id| {
+                        one.remove_face_props_from_lists(id)?;
+                        one.face_props.free(id);
+                        Ok(())
+                    }),
+                    edges.iter().try_for_each(|&id| {
+                        one.remove_edge_props_from_lists(id)?;
+                        one.edge_props.free(id);
+                        Ok(())
+                    }),
+                    vertices.iter().try_for_each(|&id| {
+                        one.remove_vertex_props_from_lists(id)?;
+                        one.vertex_props.free(id);
+                        Ok(())
+                    }),
+                ];
+                let together: [Result<()>; 3] = [
+                    all.remove_and_free_face_props(&faces),
+                    all.remove_and_free_edge_props(&edges),
+                    all.remove_and_free_vertex_props(&vertices),
+                ];
+                assert_eq!(
+                    format!("{together:?}"),
+                    format!("{by_one:?}"),
+                    "{order:?} {half_pair}"
+                );
+                assert_eq!(
+                    format!("{all:?}"),
+                    format!("{one:?}"),
+                    "{order:?} {half_pair}"
+                );
+                for r in &together {
+                    *(if r.is_ok() { &mut passed } else { &mut failed }) += 1;
+                }
+            }
+        }
+        assert!(
+            passed > 20 && failed > 10,
+            "{passed} passed, {failed} failed"
+        );
+    }
+
+    /// Indexing the targets once gives what searching them for each wanted target gave
+    /// (#35833): the props at a target's first place, in wanted order, repeats kept,
+    /// and nothing for a target not on the list or past the end of the props.
+    #[test]
+    fn props_for_targets_matches_a_search_per_target() {
+        let by_search = |targets: &[u32], props: &[char], wanted: &[u32]| -> Vec<char> {
+            wanted
+                .iter()
+                .filter_map(|w| targets.iter().position(|t| t == w))
+                .filter_map(|i| props.get(i).copied())
+                .collect()
+        };
+        let targets = [4, 2, 7, 2, 9, 4, 1];
+        let props = ['a', 'b', 'c', 'd', 'e', 'f'];
+        for wanted in [
+            vec![],
+            vec![2],
+            vec![1],
+            vec![8],
+            vec![4, 2, 4, 9, 7, 2, 8, 1, 1],
+            vec![9, 9, 7, 3, 4],
+        ] {
+            assert_eq!(
+                props_for_targets(&targets, &props, wanted.iter().copied()),
+                by_search(&targets, &props, &wanted),
+                "{wanted:?}"
+            );
+        }
+        assert_eq!(
+            props_for_targets(&targets, &props, [4, 2, 1].into_iter()),
+            vec!['a', 'b']
+        );
+    }
+
     #[test]
     fn fresh_heal_data_is_set_up() {
         let h: HealData<H> = HealData::with_targets(&[], &[], &[]);

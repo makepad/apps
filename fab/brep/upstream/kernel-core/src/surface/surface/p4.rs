@@ -101,7 +101,6 @@ use crate::geom::solution_array::{
     ObjectKind, OperandObject, Solution, SolutionArray, SolutionEnd, SolutionObject, MAX_TREES,
 };
 use crate::geom::tol::contact_tol_3d;
-use crate::geom::vector2d::Vec2;
 use crate::geom::vector3d::{asin, sqrt as sm_sqrt};
 use crate::kernel::Kernel;
 use crate::math::det;
@@ -118,8 +117,8 @@ use crate::surface::surface_point_solve::p3::{BoundedPointSolve, EmptyAnswer};
 use super::p1::get_surface_cache;
 use super::p1::{
     evaluate_1st_derivatives, evaluate_2nd_derivatives, evaluate_directional_derivs,
-    evaluate_normal_section, map_to_2d_dir, zone_tol_3d, CsIntersectEnfo, CsNormalizeEnfo,
-    SsNormalizeEnfo, SsiNormalizeEnfo, SspIntersectEnfo,
+    evaluate_normal_section, zone_tol_3d, CsIntersectEnfo, CsNormalizeEnfo, SsNormalizeEnfo,
+    SsiNormalizeEnfo, SspIntersectEnfo,
 };
 use super::p2::{
     convert_to_parameter_delta, evaluate_geometric, LocalSurfaceType, SurfaceEval, SurfaceKind,
@@ -1423,26 +1422,24 @@ impl Surface {
             None => zone_tol_3d(k, self)?,
         };
 
-        let tol_2d_u = map_to_2d_dir(k, tol_3d, uv, Vec2::new(1.0, 0.0), self)?;
-        let tol_2d_v = map_to_2d_dir(k, tol_3d, uv, Vec2::new(0.0, 1.0), self)?;
-
-        // see if surface is closed across point's boundary
+        // see if surface is closed across point's boundary: `is_closed` compares 3D distances
+        // between opposite boundaries against `tol_3d` (mm), not mapped UV parameter tolerances.
         let mut closed_u = false;
         let mut closed_v = false;
         if point_param == SurfParamType::Both {
             closed_u = self
-                .is_closed(k, &domain, SurfParamType::U, Some(tol_2d_u), false)?
+                .is_closed(k, &domain, SurfParamType::U, Some(tol_3d), false)?
                 .0;
             closed_v = self
-                .is_closed(k, &domain, SurfParamType::V, Some(tol_2d_v), false)?
+                .is_closed(k, &domain, SurfParamType::V, Some(tol_3d), false)?
                 .0;
         } else if point_param == SurfParamType::U {
             closed_u = self
-                .is_closed(k, &domain, SurfParamType::U, Some(tol_2d_u), false)?
+                .is_closed(k, &domain, SurfParamType::U, Some(tol_3d), false)?
                 .0;
         } else {
             closed_v = self
-                .is_closed(k, &domain, SurfParamType::V, Some(tol_2d_v), false)?
+                .is_closed(k, &domain, SurfParamType::V, Some(tol_3d), false)?
                 .0;
         }
 
@@ -2211,15 +2208,32 @@ pub fn classify_curve_surface_xsect_point_with(
         only_upper_half: true,
         non_zero_tangents: false, // exact tangent values
     };
-    let m = surface.evaluate(k, current_uv, 2, 2, flags)?;
     let mut pvv = [[Vec3::UNDEF; 3]; 3];
-    for (i, row) in pvv.iter_mut().enumerate() {
-        for (j, slot) in row.iter_mut().enumerate() {
-            if i + j <= 2 {
-                *slot =
-                    m.get(i).and_then(|r| r.get(j)).copied().ok_or_else(|| {
+    let mut fast = [[Vec3::ZERO; 3]; 3];
+    if surface.second_partials_fast_into(
+        k,
+        current_uv,
+        flags.u_side,
+        flags.v_side,
+        false,
+        &mut fast,
+    )? {
+        for (i, (row, fast_row)) in pvv.iter_mut().zip(&fast).enumerate() {
+            for (j, (slot, value)) in row.iter_mut().zip(fast_row).enumerate() {
+                if i + j <= 2 {
+                    *slot = *value;
+                }
+            }
+        }
+    } else {
+        let m = surface.evaluate(k, current_uv, 2, 2, flags)?;
+        for (i, row) in pvv.iter_mut().enumerate() {
+            for (j, slot) in row.iter_mut().enumerate() {
+                if i + j <= 2 {
+                    *slot = m.get(i).and_then(|r| r.get(j)).copied().ok_or_else(|| {
                         SolidError::invalid_input(OP_CLASSIFY, "short evaluation")
                     })?;
+                }
             }
         }
     }

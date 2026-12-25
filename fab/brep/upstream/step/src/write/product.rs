@@ -11,6 +11,18 @@
 //! `PRESENTATION_LAYER_ASSIGNMENT` of its solids and surface model. Identical geometric entities (points, directions,
 //! placements, curves, surfaces) are written once and referenced; ids are dense from `#1`.
 //!
+//! A body's physical material ([`Material`]) is written as the CAx-IF's recommended practices
+//! for material identification and density give it ("material as property", their section 4):
+//! a `PROPERTY_DEFINITION` named `material property` for its name, whose representation holds a
+//! `DESCRIPTIVE_REPRESENTATION_ITEM` (the material's id and name), and one for its density, whose
+//! representation holds a `MEASURE_REPRESENTATION_ITEM` named `density measure`, a
+//! `POSITIVE_RATIO_MEASURE` in grams per cubic centimetre (a `DERIVED_UNIT` of the gram and the
+//! centimetre). Both are properties of the part's `PRODUCT_DEFINITION` when every body of the
+//! part that is written has the same material; otherwise each body with a material has them on a
+//! `SHAPE_ASPECT` of the part's shape that its solids and surface model represent, as the
+//! practice gives for a part whose solids have materials of their own. A body with no material
+//! writes none of this.
+//!
 //! [`products`] writes products and assemblies, [`bodies`] the bodies of one part, and
 //! [`solidcore_bodies`] solidcore bodies (`solidcore_ops::Body`) as one part, in one call.
 //!
@@ -21,6 +33,7 @@ use std::fmt::Write as _;
 
 use solidcore_record::Vec3;
 use solidcore_record::brep::Brep;
+use solidcore_record::step::protocol::Ap242Edition;
 
 use super::{GeomWriter, Writer, string, topology};
 use crate::p21::Param;
@@ -53,10 +66,27 @@ pub struct ExportBody<'a> {
     /// The presentation layer the body is on, empty for none: bodies with the same layer name,
     /// in any product, are assigned to one `PRESENTATION_LAYER_ASSIGNMENT` named so.
     pub layer: String,
+    /// The body's physical material, if the file is to state one (see the module's note).
+    pub material: Option<Material>,
+}
+
+/// A physical material as a STEP file states it: its name and its density.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Material {
+    /// The material's name, written as both the id and the name of its
+    /// `DESCRIPTIVE_REPRESENTATION_ITEM`.
+    pub name: String,
+    /// Its density in grams per cubic centimetre: above 0 and finite, anything else is refused
+    /// ([`ExportError::Material`]).
+    pub density: f64,
 }
 
 /// A part or assembly: its own bodies and placed child products.
 pub struct ExportProduct<'a> {
+    /// `PRODUCT.id`; empty means no part number.
+    pub part_number: String,
+    /// `PRODUCT_DEFINITION_FORMATION.id`.
+    pub revision: String,
     /// The product's name; `Part` when blank.
     pub name: String,
     /// The product's own bodies, in its frame.
@@ -65,7 +95,7 @@ pub struct ExportProduct<'a> {
     pub children: Vec<(usize, [[f64; 4]; 4], String)>,
 }
 
-/// STEP text with the exact correspondence from input faces to written entities.
+/// STEP text with the exact correspondence from input faces and edges to written entities.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Exported {
     /// The complete Part 21 exchange structure.
@@ -73,7 +103,19 @@ pub struct Exported {
     /// `ADVANCED_FACE` entity ids, indexed by input product, body and record face.
     /// An unreachable product has no body maps; a face used by no shell has id 0.
     pub face_ids: Vec<Vec<Vec<u64>>>,
+    /// `EDGE_CURVE` entity ids, indexed as `face_ids` by product and body, then record edge.
+    /// An edge used by no written face has id 0, and so has a whole sphere's seam, unless it was
+    /// asked for ([`bodies_keeping_edges`]).
+    pub edge_ids: Vec<Vec<Vec<u64>>>,
+    /// `VERTEX_POINT` entity ids, indexed as `face_ids` by product and body, then record vertex.
+    /// A vertex no written edge ends at has id 0.
+    pub vertex_ids: Vec<Vec<Vec<u64>>>,
 }
+
+/// The FILE_NAME preprocessor version SolidCraft's exports write. The reader knows its own files
+/// by it: a surface model of closed shells only, in such a file, is a closed surface
+/// (`crate::topology`), where in another system's file it is taken as the solid it encloses.
+pub const PREPROCESSOR: &str = "SolidCraft";
 
 /// The application protocol the exchange declares: its `FILE_SCHEMA`, its application context
 /// and its protocol definition.
@@ -92,12 +134,12 @@ pub enum StepSchema {
 }
 
 impl StepSchema {
-    /// The `FILE_SCHEMA` name with its object identifier.
-    pub fn file_schema(self) -> &'static str {
+    /// The `FILE_SCHEMA` name with its object identifier; `edition` is AP242's.
+    pub fn file_schema(self, edition: Ap242Edition) -> String {
         match self {
-            Self::Ap242 => "AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF { 1 0 10303 442 1 1 4 }",
-            Self::Ap214 => "AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }",
-            Self::Ap203Ed2 => "AP203_CONFIGURATION_CONTROLLED_3D_DESIGN_OF_MECHANICAL_PARTS_AND_ASSEMBLIES_MIM_LF { 1 0 10303 403 1 1 4 }",
+            Self::Ap242 => edition.schema(),
+            Self::Ap214 => "AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }".to_owned(),
+            Self::Ap203Ed2 => "AP203_CONFIGURATION_CONTROLLED_3D_DESIGN_OF_MECHANICAL_PARTS_AND_ASSEMBLIES_MIM_LF { 1 0 10303 403 1 1 4 }".to_owned(),
         }
     }
 
@@ -110,10 +152,10 @@ impl StepSchema {
         }
     }
 
-    /// `APPLICATION_PROTOCOL_DEFINITION`'s schema name and year.
-    fn protocol(self) -> (&'static str, i64) {
+    /// `APPLICATION_PROTOCOL_DEFINITION`'s schema name and year; `edition` is AP242's.
+    fn protocol(self, edition: Ap242Edition) -> (&'static str, i64) {
         match self {
-            Self::Ap242 => ("ap242_managed_model_based_3d_engineering", 2014),
+            Self::Ap242 => ("ap242_managed_model_based_3d_engineering", edition.year()),
             Self::Ap214 => ("automotive_design", 2000),
             Self::Ap203Ed2 => ("ap203_configuration_controlled_3d_design_of_mechanical_parts_and_assemblies", 2011),
         }
@@ -130,6 +172,10 @@ impl StepSchema {
 pub struct Header {
     /// The application protocol the file is written as; AP242 by default.
     pub schema: StepSchema,
+    /// Part number for a single-part export; empty means unspecified.
+    pub part_number: String,
+    /// Revision in `PRODUCT_DEFINITION_FORMATION.id` for a single-part export; empty means unspecified.
+    pub revision: String,
     /// FILE_NAME name (the file's own name).
     pub file_name: String,
     /// FILE_NAME time stamp (ISO 8601), empty when unknown.
@@ -144,6 +190,9 @@ pub struct Header {
     pub preprocessor_version: String,
     /// FILE_NAME originating system: the system the model comes from.
     pub originating_system: String,
+    /// The AP242 edition an [`StepSchema::Ap242`] file declares. It changes the header and the protocol's year alone:
+    /// every record written here is one Edition 1 has and the later editions keep.
+    pub edition: Ap242Edition,
 }
 
 /// Why products could not be written.
@@ -183,6 +232,11 @@ pub enum ExportError {
         /// The body's name.
         name: String,
     },
+    /// A body's material with a density that is not a finite number above 0.
+    Material {
+        /// The body's name.
+        name: String,
+    },
     /// A face colour for a face the body's record does not have.
     Face {
         /// The body's name.
@@ -205,6 +259,7 @@ impl std::fmt::Display for ExportError {
             Self::Record { name, reason } => write!(f, "STEP export of '{name}': no record: {reason}"),
             Self::Colour { name } => write!(f, "STEP export of '{name}': a colour or opacity is not a number from 0 to 1"),
             Self::NotFinite { name } => write!(f, "STEP export of '{name}': its geometry holds a number that is not finite"),
+            Self::Material { name } => write!(f, "STEP export of '{name}': its material's density is not a number above 0"),
             Self::Face { name, face, faces } => write!(f, "STEP export of '{name}': face {face} has a colour, but the body has {faces} faces"),
         }
     }
@@ -260,7 +315,7 @@ pub fn products(products: &[ExportProduct], root: usize, header: &Header) -> Res
     products_with_face_ids(products, root, header).map(|written| written.text)
 }
 
-/// [`products`] with the written entity id of every input record face.
+/// [`products`] with the written entity id of every input record face and edge.
 ///
 /// # Errors
 ///
@@ -280,6 +335,19 @@ pub fn products_with_face_names(
     root: usize,
     header: &Header,
     face_name: impl Fn(usize, usize, usize) -> String,
+) -> Result<Exported> {
+    products_naming(products, root, header, face_name, |_, _, _| false)
+}
+
+/// [`products_with_face_names`], writing as an EDGE_CURVE each edge `keep_edge` picks (by product,
+/// body and record edge index) because something added to the file refers to it: a whole sphere's
+/// seam is otherwise left out ([`topology`]).
+fn products_naming(
+    products: &[ExportProduct],
+    root: usize,
+    header: &Header,
+    face_name: impl Fn(usize, usize, usize) -> String,
+    keep_edge: impl Fn(usize, usize, usize) -> bool,
 ) -> Result<Exported> {
     if products.is_empty() || root >= products.len() {
         return Err(ExportError::Nothing);
@@ -319,6 +387,9 @@ pub fn products_with_face_names(
         if b.record.vertices.iter().any(|v| v.point.iter().any(|x| !x.is_finite())) {
             return Err(ExportError::NotFinite { name: b.name.clone() });
         }
+        if b.material.as_ref().is_some_and(|m| !(m.density.is_finite() && m.density > 0.0)) {
+            return Err(ExportError::Material { name: b.name.clone() });
+        }
         let faces = b.record.faces.len();
         if let Some(&(face, _)) = b.faces.iter().find(|(i, _)| *i >= faces) {
             return Err(ExportError::Face { name: b.name.clone(), face, faces });
@@ -329,9 +400,9 @@ pub fn products_with_face_names(
     // good as it is and not as good as the loosest body beside it.
     let uncertainty = reached.iter().flat_map(|(_, p)| &p.bodies).map(|b| accuracy(b.record)).fold(MIN_UNCERTAINTY, f64::max);
 
-    let mut w = Writer::new();
+    let mut w = Writer::after(head(header));
     let app = w.add_distinct("APPLICATION_CONTEXT", &[s(header.schema.application())]);
-    let (protocol, year) = header.schema.protocol();
+    let (protocol, year) = header.schema.protocol(header.edition);
     w.add_distinct("APPLICATION_PROTOCOL_DEFINITION", &[s("international standard"), s(protocol), Param::Int(year), r(app)]);
     // AP203 edition 2 has no presentation: colours and layers are left out of it.
     let presentation = header.schema.presentation();
@@ -379,14 +450,26 @@ pub fn products_with_face_names(
     let mut styled = Vec::new();
     // Layers by name, in the order they are first met, with the items assigned to each.
     let mut layers: Vec<(&str, Vec<u64>)> = Vec::new();
+    // The density unit, written with the first material.
+    let mut density_unit: Option<u64> = None;
     let mut face_ids: Vec<Vec<Vec<u64>>> = products.iter().map(|_| Vec::new()).collect();
+    let mut edge_ids: Vec<Vec<Vec<u64>>> = products.iter().map(|_| Vec::new()).collect();
+    let mut vertex_ids: Vec<Vec<Vec<u64>>> = products.iter().map(|_| Vec::new()).collect();
     for &(pi, p) in &reached {
         let name = product_name(p);
-        let prod = w.add_distinct("PRODUCT", &[s(&name), s(&name), s(""), refs(&[pctx])]);
+        let prod = w.add_distinct("PRODUCT", &[s(&p.part_number), s(&name), s(""), refs(&[pctx])]);
         product_ids.push(prod);
-        let pdf = w.add_distinct("PRODUCT_DEFINITION_FORMATION", &[s(""), s(""), r(prod)]);
+        let pdf = w.add_distinct("PRODUCT_DEFINITION_FORMATION", &[s(&p.revision), s(""), r(prod)]);
         let d = w.add_distinct("PRODUCT_DEFINITION", &[s("design"), s(""), r(pdf), r(pdctx)]);
         let pds = w.add_distinct("PRODUCT_DEFINITION_SHAPE", &[s(""), s(""), r(d)]);
+        // A named property distinguishes an explicit identifier such as BODY-1 from a
+        // generated display name. An absent identifier stays empty in PRODUCT.id.
+        if !p.part_number.is_empty() {
+            let property = w.add_distinct("PROPERTY_DEFINITION", &[s("part_number"), s(""), r(d)]);
+            let item = w.add_distinct("DESCRIPTIVE_REPRESENTATION_ITEM", &[s(""), s(&p.part_number)]);
+            let rep = w.add_distinct("REPRESENTATION", &[s(""), refs(&[item]), r(ctx)]);
+            w.add_distinct("PROPERTY_DEFINITION_REPRESENTATION", &[r(property), r(rep)]);
+        }
         let mut items = vec![origin];
         items.extend(placements.get(pi).into_iter().flatten().copied());
         let srep = w.add_distinct("SHAPE_REPRESENTATION", &[s(&name), refs(&items), r(ctx)]);
@@ -405,14 +488,20 @@ pub fn products_with_face_names(
         // position), and a file whose bodies are all as accurate is written as it was.
         let (mut solid_runs, mut sheet_runs): (Vec<(u64, Vec<u64>)>, Vec<(u64, Vec<u64>)>) = (Vec::new(), Vec::new());
         let mut product_faces = Vec::new();
+        // Each written body's material, items and context, for its material property.
+        let mut materials: Vec<(&ExportBody, Vec<u64>, u64)> = Vec::new();
+        let mut product_edges = Vec::new();
+        let mut product_vertices = Vec::new();
         for (bi, b) in p.bodies.iter().enumerate() {
             let before = w.non_finite();
-            let written = topology::brep_with_face_names(&mut GeomWriter::new(&mut w), b.record, &b.name, &|fi| face_name(pi, bi, fi))
-                .map_err(|reason| ExportError::Body { name: b.name.clone(), reason })?;
+            let written = topology::brep_with_face_names(&mut GeomWriter::new(&mut w), b.record, &b.name, &|fi| face_name(pi, bi, fi), &|e| {
+                keep_edge(pi, bi, e)
+            })
+            .map_err(|reason| ExportError::Body { name: b.name.clone(), reason })?;
             if w.non_finite() != before {
                 return Err(ExportError::NotFinite { name: b.name.clone() });
             }
-            let items: Vec<u64> = written.solids.iter().copied().chain(written.sheets).collect();
+            let items: Vec<u64> = written.solids.iter().copied().chain(written.sheets).chain(written.closed_sheets).collect();
             if let Some(c) = b.color.as_ref().filter(|_| presentation) {
                 for item in &items {
                     styled.push(style(&mut w, *item, c));
@@ -432,6 +521,8 @@ pub fn products_with_face_names(
                 }
             }
             product_faces.push(written.faces);
+            product_edges.push(written.edges);
+            product_vertices.push(written.vertices);
             let own = accuracy(b.record);
             let body_ctx = if own < uncertainty {
                 match finer.iter().find(|(bits, _)| *bits == own.to_bits()) {
@@ -445,7 +536,11 @@ pub fn products_with_face_names(
             } else {
                 ctx
             };
-            for (runs, items) in [(&mut solid_runs, written.solids), (&mut sheet_runs, written.sheets.into_iter().collect())] {
+            if !items.is_empty() {
+                materials.push((b, items.clone(), body_ctx));
+            }
+            let surface_items: Vec<u64> = written.sheets.into_iter().chain(written.closed_sheets).collect();
+            for (runs, items) in [(&mut solid_runs, written.solids), (&mut sheet_runs, surface_items)] {
                 if items.is_empty() {
                     continue;
                 }
@@ -458,11 +553,31 @@ pub fn products_with_face_names(
         if let Some(slot) = face_ids.get_mut(pi) {
             *slot = product_faces;
         }
+        if let Some(slot) = edge_ids.get_mut(pi) {
+            *slot = product_edges;
+        }
+        if let Some(slot) = vertex_ids.get_mut(pi) {
+            *slot = product_vertices;
+        }
         let solids = solid_runs.into_iter().rev().map(|run| ("ADVANCED_BREP_SHAPE_REPRESENTATION", run));
         let sheets = sheet_runs.into_iter().rev().map(|run| ("MANIFOLD_SURFACE_SHAPE_REPRESENTATION", run));
         for (kind, (body_ctx, list)) in solids.chain(sheets) {
             let rep = w.add_distinct(kind, &[s(&name), refs(&[list, vec![origin]].concat()), r(body_ctx)]);
             w.add_distinct("SHAPE_REPRESENTATION_RELATIONSHIP", &[s(""), s(""), r(srep), r(rep)]);
+        }
+        // The part's material when all its written bodies share one, else each body's own.
+        let first = materials.first().and_then(|(b, _, _)| b.material.as_ref());
+        if let Some(m) = first.filter(|m| materials.iter().all(|(b, _, _)| b.material.as_ref() == Some(*m))) {
+            material_property(&mut w, &mut density_unit, d, m, ctx);
+        } else {
+            for (b, items, body_ctx) in &materials {
+                let Some(m) = &b.material else { continue };
+                let aspect = w.add_distinct("SHAPE_ASPECT", &[s(&b.name), s(""), r(pds), Param::Enum("F".into())]);
+                let shape = w.add_distinct("PROPERTY_DEFINITION", &[s(""), s(""), r(aspect)]);
+                let rep = w.add_distinct("SHAPE_REPRESENTATION", &[s(&b.name), refs(items), r(*body_ctx)]);
+                w.add_distinct("SHAPE_DEFINITION_REPRESENTATION", &[r(shape), r(rep)]);
+                material_property(&mut w, &mut density_unit, aspect, m, ctx);
+            }
         }
     }
     if !product_ids.is_empty() {
@@ -499,6 +614,13 @@ pub fn products_with_face_names(
         w.add_distinct("PRESENTATION_LAYER_ASSIGNMENT", &[s(name), s(""), refs(assigned)]);
     }
 
+    let mut text = w.into_text();
+    text.push_str("ENDSEC;\nEND-ISO-10303-21;\n");
+    Ok(Exported { text, face_ids, edge_ids, vertex_ids })
+}
+
+/// The file up to its first entity.
+fn head(header: &Header) -> String {
     let mut text = String::new();
     text.push_str("ISO-10303-21;\nHEADER;\n");
     let _ = writeln!(text, "FILE_DESCRIPTION(({}),'2;1');", string(&header.description));
@@ -512,10 +634,8 @@ pub fn products_with_face_names(
         string(&header.preprocessor_version),
         string(&header.originating_system)
     );
-    let _ = writeln!(text, "FILE_SCHEMA(({}));\nENDSEC;\nDATA;", string(header.schema.file_schema()));
-    text.push_str(&w.data());
-    text.push_str("ENDSEC;\nEND-ISO-10303-21;\n");
-    Ok(Exported { text, face_ids })
+    let _ = write!(text, "FILE_SCHEMA(({}));\nENDSEC;\nDATA;\n", string(&header.schema.file_schema(header.edition)));
+    text
 }
 
 /// A body's accuracy: the loosest tolerance of its record, edges and vertices, at least
@@ -542,6 +662,33 @@ fn context(w: &mut Writer, units: [u64; 3], uncertainty: f64, number: usize) -> 
         ("GLOBAL_UNIT_ASSIGNED_CONTEXT", vec![refs(&units)]),
         ("REPRESENTATION_CONTEXT", vec![s(&format!("Context #{number}")), s("3D Context with UNIT and UNCERTAINTY")]),
     ])
+}
+
+/// The material `m` as the properties of `of` (a part's `PRODUCT_DEFINITION` or a
+/// `SHAPE_ASPECT`): its name and its density in grams per cubic centimetre, the unit written once
+/// into `unit`. Their representations are in the context `ctx`.
+fn material_property(w: &mut Writer, unit: &mut Option<u64>, of: u64, m: &Material, ctx: u64) {
+    let unit = *unit.get_or_insert_with(|| {
+        let gram =
+            w.add_complex(&[("MASS_UNIT", vec![]), ("NAMED_UNIT", vec![Param::Derived]), ("SI_UNIT", vec![Param::Null, Param::Enum("GRAM".into())])]);
+        let cm = w.add_complex(&[
+            ("LENGTH_UNIT", vec![]),
+            ("NAMED_UNIT", vec![Param::Derived]),
+            ("SI_UNIT", vec![Param::Enum("CENTI".into()), Param::Enum("METRE".into())]),
+        ]);
+        let per_gram = w.add_distinct("DERIVED_UNIT_ELEMENT", &[r(gram), Param::Real(1.0)]);
+        let per_cm = w.add_distinct("DERIVED_UNIT_ELEMENT", &[r(cm), Param::Real(-3.0)]);
+        w.add_distinct("DERIVED_UNIT", &[refs(&[per_gram, per_cm])])
+    });
+    let named = w.add_distinct("PROPERTY_DEFINITION", &[s("material property"), s("material name"), r(of)]);
+    let item = w.add_distinct("DESCRIPTIVE_REPRESENTATION_ITEM", &[s(&m.name), s(&m.name)]);
+    let rep = w.add_distinct("REPRESENTATION", &[s("material name"), refs(&[item]), r(ctx)]);
+    w.add_distinct("PROPERTY_DEFINITION_REPRESENTATION", &[r(named), r(rep)]);
+    let density = w.add_distinct("PROPERTY_DEFINITION", &[s("material property"), s("density"), r(of)]);
+    let measure = Param::Typed("POSITIVE_RATIO_MEASURE".into(), vec![Param::Real(m.density)]);
+    let item = w.add_distinct("MEASURE_REPRESENTATION_ITEM", &[s("density measure"), measure, r(unit)]);
+    let rep = w.add_distinct("REPRESENTATION", &[s("density"), refs(&[item]), r(ctx)]);
+    w.add_distinct("PROPERTY_DEFINITION_REPRESENTATION", &[r(density), r(rep)]);
 }
 
 /// A product's name as written: `Part` when it is blank.
@@ -609,10 +756,14 @@ fn style(w: &mut Writer, item: u64, colour: &Colour) -> u64 {
     let fasc = w.add("FILL_AREA_STYLE_COLOUR", &[s(""), r(rgb)]);
     let fas = w.add("FILL_AREA_STYLE", &[s(""), refs(&[fasc])]);
     let ssfa = w.add("SURFACE_STYLE_FILL_AREA", &[r(fas)]);
-    // See-through looks add a transparency (1 = invisible) to the side style.
+    // A see-through look states its transparency (1 = invisible) as a rendering property:
+    // `SURFACE_STYLE_TRANSPARENT` belongs to the rendering properties, and readers that follow
+    // the schema read it from `SURFACE_STYLE_RENDERING_WITH_PROPERTIES`, not from the side
+    // style directly (#33772).
     let sides = if opacity < 1.0 {
         let tr = w.add("SURFACE_STYLE_TRANSPARENT", &[Param::Real((1.0 - opacity as f64).clamp(0.0, 1.0))]);
-        vec![ssfa, tr]
+        let rendering = w.add("SURFACE_STYLE_RENDERING_WITH_PROPERTIES", &[Param::Enum("NORMAL_SHADING".into()), r(rgb), refs(&[tr])]);
+        vec![ssfa, rendering]
     } else {
         vec![ssfa]
     };
@@ -631,7 +782,7 @@ pub fn bodies(bodies: Vec<ExportBody<'_>>, header: &Header) -> Result<String> {
     bodies_with_face_ids(bodies, header).map(|written| written.text)
 }
 
-/// [`bodies`] with face entity ids under its one product, in input body order.
+/// [`bodies`] with face and edge entity ids under its one product, in input body order.
 ///
 /// # Errors
 ///
@@ -646,10 +797,26 @@ pub fn bodies_with_face_ids(bodies: Vec<ExportBody<'_>>, header: &Header) -> Res
 ///
 /// As [`products`].
 pub fn bodies_with_face_names(bodies: Vec<ExportBody<'_>>, header: &Header, face_name: impl Fn(usize, usize) -> String) -> Result<Exported> {
+    bodies_keeping_edges(bodies, header, face_name, |_, _| false)
+}
+
+/// [`bodies_with_face_names`], with each edge `keep_edge` picks (by body and record edge index)
+/// written as an EDGE_CURVE even where it is a whole sphere's seam, for a caller that adds
+/// something to the file that refers to it (a dimension, a datum).
+///
+/// # Errors
+///
+/// As [`products`].
+pub fn bodies_keeping_edges(
+    bodies: Vec<ExportBody<'_>>,
+    header: &Header,
+    face_name: impl Fn(usize, usize) -> String,
+    keep_edge: impl Fn(usize, usize) -> bool,
+) -> Result<Exported> {
     let name =
         if header.file_name.is_empty() { "Part".to_string() } else { strip_suffix(strip_suffix(&header.file_name, ".step"), ".stp").to_string() };
-    let p = ExportProduct { name, bodies, children: Vec::new() };
-    products_with_face_names(&[p], 0, header, |_, body, face| face_name(body, face))
+    let p = ExportProduct { part_number: header.part_number.clone(), revision: header.revision.clone(), name, bodies, children: Vec::new() };
+    products_naming(&[p], 0, header, |_, body, face| face_name(body, face), |_, body, edge| keep_edge(body, edge))
 }
 
 /// `name` without every trailing `suffix`, compared without regard to ASCII case.
@@ -678,7 +845,14 @@ pub fn solidcore_bodies(named: &[(&str, &solidcore_ops::Body)], header: &Header)
     let list = named
         .iter()
         .zip(&records)
-        .map(|((name, _), record)| ExportBody { name: (*name).to_string(), record, color: None, faces: Vec::new(), layer: String::new() })
+        .map(|((name, _), record)| ExportBody {
+            name: (*name).to_string(),
+            record,
+            color: None,
+            faces: Vec::new(),
+            layer: String::new(),
+            material: None,
+        })
         .collect();
     bodies(list, header)
 }

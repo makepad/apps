@@ -1,5 +1,153 @@
 
     use super::*;
+    use crate::blend::fillet_geom::p1::{FilletSolverId, FilletVertex};
+    use crate::blend::fillet_solver::p1::FilletSolver;
+    use crate::topology::Vertex;
+
+    struct UnplacedSetback;
+
+    impl BallSolvers for UnplacedSetback {
+        fn solver_of_edgeuse(&self, _: EdgeuseId) -> Result<Option<FilletSolverId>> {
+            Err(SolidError::null_pointer("test"))
+        }
+
+        fn solver(&self, _: FilletSolverId) -> Result<&FilletSolver> {
+            Err(SolidError::null_pointer("test"))
+        }
+
+        fn solver_type(&self, _: FilletSolverId) -> Result<FilletSolverType> {
+            Err(SolidError::null_pointer("test"))
+        }
+
+        fn offset_radii_can_change(&self, _: FilletSolverId) -> Result<bool> {
+            Err(SolidError::null_pointer("test"))
+        }
+    }
+
+    impl SetbackSolvers for UnplacedSetback {
+        fn calc_set_back_vert(
+            &mut self,
+            _: &Kernel,
+            _: &Brep,
+            pseudo: &mut FilletBrep,
+            _: &FilletCorner,
+            vertex: VertexId,
+        ) -> Result<()> {
+            pseudo
+                .fillet_vertex_mut(vertex)?
+                .set_status(FilStatus::SolverNotConverge);
+            Ok(())
+        }
+    }
+
+    /// The refusal of a growth whose setback vertices are placed at no scale, held by
+    /// `rail_bound`, beside a curved face or not, and its corner's vertex.
+    fn unplaced_growth(rail_bound: Option<f64>, curved: bool) -> (SetbackRefusal, VertexId) {
+        let k = Kernel::default();
+        let mut target = Brep::new();
+        let vertex = target.add_vertex_record(Vertex::default()).unwrap();
+        let mut pseudo = FilletBrep::new();
+        let end_vertex = pseudo
+            .brep_mut()
+            .add_vertex_record(Vertex::default())
+            .unwrap();
+        let mut placed = FilletVertex::new(&k, None);
+        placed.set_status(FilStatus::Processed);
+        pseudo.insert_fillet_vertex(end_vertex, placed);
+        let mut corner = FilletCorner::new(
+            FilletCornerKind::NByTwo,
+            Some(vertex),
+            None,
+            None,
+            1e-5,
+            1e-4,
+        );
+        corner.vertices = vec![end_vertex; 3];
+        corner.setback = Some(SetbackCorner {
+            setbacks: vec![1.0],
+            ..SetbackCorner::default()
+        });
+        let planes = CornerPlanes {
+            faces: Vec::new(),
+            planes: vec![Face {
+                kind: FaceKind::Cylinder,
+                axis: Vec3::Z,
+                radius: 10.0,
+                ..Face::default()
+            }],
+            edges: vec![
+                Edge {
+                    away: Vec3::X,
+                    radius: 1.0,
+                    faces: [0, 0],
+                },
+                Edge {
+                    away: Vec3::Y,
+                    radius: 2.0,
+                    faces: [0, 0],
+                },
+            ],
+        };
+        let growth = Growth {
+            k: &k,
+            target: &target,
+            planes: &planes,
+            tol: corner.approx_tol_3d,
+            ordered_planar_g1: false,
+            lift_springs: true,
+            model_grown: false,
+            base: vec![1.0],
+            most: vec![1.25],
+            rail_bound,
+        };
+
+        let Err(refusal) = grow_curved(
+            &growth,
+            &mut pseudo,
+            &mut corner,
+            &mut UnplacedSetback,
+            None,
+            curved,
+            2.0,
+            None,
+        )
+        .unwrap() else {
+            panic!("a fill cannot certify without placed ends");
+        };
+        (refusal, vertex)
+    }
+
+    #[test]
+    fn unplaced_growth_preserves_the_typed_rail_reach_refusal() {
+        let reach = 1.25;
+        let (refusal, vertex) = unplaced_growth(Some(reach), true);
+        assert_eq!(
+            refusal.refusal,
+            Some(BlendRefusal::SetbackUncertifiedWithinRails { vertex, reach }),
+            "{}",
+            refusal.comment
+        );
+    }
+
+    /// A growth that certifies no fill, the rails' reach not holding it (here no scale places
+    /// the vertices), is refused at its vertex by the certificate asked for: convex between
+    /// planes, else no more concave than the faces.
+    #[test]
+    fn growth_that_certifies_nothing_is_refused_at_its_vertex() {
+        for (curved, why) in [
+            (true, SetbackUncertifiedWhy::ConcaveFill),
+            (false, SetbackUncertifiedWhy::ConvexFill),
+        ] {
+            let (refusal, vertex) = unplaced_growth(None, curved);
+            assert_eq!(refusal.fit_setback, Some(0.0));
+            assert_eq!(
+                refusal.refusal,
+                Some(BlendRefusal::SetbackUncertified { vertex, why }),
+                "{}",
+                refusal.comment
+            );
+        }
+    }
 
     /// A box with its first edge's curve taken away, the edge and its start vertex.
     fn box_with_curveless_edge() -> (Brep, EdgeId, VertexId) {
@@ -101,6 +249,28 @@
                 );
             }
         }
+    }
+
+    #[test]
+    fn beside_threads_is_disabled_when_polls_are_counted() {
+        use crate::kernel::CancelToken;
+
+        let mut k = Kernel::default();
+        k.set_cancel_token(CancelToken::with_fuel(u64::MAX));
+        assert!(!beside_threads(&k));
+
+        k.set_cancel_token(CancelToken::after_polls(u64::MAX));
+        assert!(!beside_threads(&k));
+
+        let joined = CancelToken::new().either(&CancelToken::with_fuel(u64::MAX));
+        k.set_cancel_token(joined);
+        assert!(!beside_threads(&k));
+
+        // A plain cancel token counts no polls, so it does not suppress the worker.
+        k.set_cancel_token(CancelToken::new());
+        let expected = !cfg!(target_arch = "wasm32")
+            && std::thread::available_parallelism().map_or(1, usize::from) >= 2;
+        assert_eq!(beside_threads(&k), expected);
     }
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

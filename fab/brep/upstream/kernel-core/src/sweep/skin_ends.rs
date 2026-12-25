@@ -25,6 +25,13 @@
 //! the skin's derivative there is `sum R[j](v) D[j]`, `R` the section's rational basis: along
 //! `direction` at every point of the section, never only at the control points.
 //!
+//! A control point of a circle's arc between the arc's ends lies off the circle, farther from
+//! its partner than the points of the arc are, so by that rule the wall leaves faster between
+//! the arcs' ends than at them: creased at the ends, and not round between two circles about
+//! one axis. Where the end section and its neighbour are each arcs of one circle, the speed is
+//! therefore measured between points of the curves (`end_speeds`), and the skin between such
+//! circles is a surface of revolution. [`EndTangent::by_control_points`] keeps the first rule.
+//!
 //! Every end condition is a field: one homogeneous derivative across the end section per
 //! control point of the compatible section (`skin_through_fields`, the one strip builder). The
 //! fields go to the interpolation of each column of control points with its end derivatives
@@ -66,7 +73,7 @@
 //! | [`skin_with_end_tangents`]  | (none; builds the `der`, `ts` of `N_CreateSkinSrfBoundaryContinuity`) |
 //! | [`skin_through_hermite`], [`hermite_knots`], [`SQUARE_MOST_ORDER`] | (none) |
 //! | [`skinned_surface_with_end_tangents`] | (none; the conversions of `CreateSkinnedSurface`) |
-//! | [`SkinEnd`], [`end_tangents_of`] | (none) |
+//! | [`SkinEnd`], [`end_tangents_of`], [`open_end_tangents`] | (none) |
 //! | [`Leave`], [`skin_leaving`], [`skinned_surface_leaving`] | (none) |
 //! | [`AngleFrame`], [`smooth`], [`GAUSS_8`], [`span_swept`] | (none) |
 
@@ -79,14 +86,17 @@ use crate::nurbs::b_spline_surface_n_lib::p1::create_nlib_curve;
 use crate::nurbs::crv_basic::{cross_bound_deriv_crv_non_rat_srf, Boundary, Curve};
 use crate::nurbs::crv_fit::p1::{DataDir, ParamMethod};
 use crate::nurbs::crv_fit::p2::{calc_matrix, MatrixEnds};
-use crate::nurbs::crv_tool::p2::{make_compatible_knot_tol_mapped, KnotMap};
+use crate::nurbs::crv_tool::p2::{
+    make_compatible_knot_tol_mapped, make_compatible_knots_resolved_mapped, KnotMap,
+};
 use crate::nurbs::geom::dist_pt_pt;
 use crate::nurbs::knots::{KnotVector, Side};
-use crate::nurbs::math::{CPoint, MatrixType, RealMatrix, MODEL_TOL, NOW};
+use crate::nurbs::math::{gamma, CPoint, MatrixType, RealMatrix, MODEL_TOL, NOW, NOZ};
 use crate::nurbs::srf_adv::p5::{matrix_ends, skin_column, skin_knots};
 use crate::nurbs::srf_basic::{Direction, Surface};
 use crate::nurbs::srf_fit::interp_params;
 use crate::nurbs::srf_tool::p4::remove_knots_constrained;
+use cad_geom::interval::{round_up, Ivl};
 
 const OP: &str = "sweep::skin_ends::skin_with_end_tangents";
 
@@ -136,6 +146,10 @@ pub struct EndTangent {
     /// (its lines along planes, its circle arcs along cones about their centres;
     /// [`SkinEnd::Drafted`]). 0 leaves along `direction` everywhere.
     pub angle: f64,
+    /// The speeds are measured between control points on circles too, as before
+    /// tangency-labs/solidcraft#38055: for a caller that keeps the shape of a loft it made then.
+    /// No effect on other sections, nor with a draft.
+    pub by_control_points: bool,
 }
 
 /// The largest draft a [`SkinEnd::Drafted`] end takes either way: 85 degrees, in radians.
@@ -181,6 +195,51 @@ impl Leave {
     }
 }
 
+/// Where a skin starts each closed section (not upstream).
+///
+/// [`SkinStarts::default`] is the skin as it was before this choice existed: a section whose
+/// plane turns from the one before (or faces back from it) has its start moved to the one
+/// nearest the section before, and a loop that is one full circle, after a full circle on a
+/// parallel section, is started at the angle the circle before starts at, so the wall between
+/// them does not twist (tangency-labs/solidcraft#33724).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SkinStarts {
+    /// The sections come matched, wound and started alike
+    /// ([`crate::sweep::loft_sections::match_loft_section_runs`]): every start is kept as given
+    /// (a turned section is only wound the way the one before winds), circles included.
+    pub matched: bool,
+    /// On sections not `matched`: a full circle after a full circle on a parallel section is
+    /// started at the angle the circle before starts at (`true`, the default). `false` keeps
+    /// each circle's start where it was drawn from, so a ruled skin between two circles drawn
+    /// from angles a quarter turn apart joins the point at angle θ on one to θ + 90° on the
+    /// other: a hyperboloid of one sheet, not a cylinder.
+    pub align_circle_seams: bool,
+    /// The sections are spaced as before #33625, by the distances between their homogeneous
+    /// control points, which moves a skin through arcs or conics with where it lies: for a
+    /// caller that keeps the shape of a loft it made then. No effect where the sections are
+    /// spaced by their planes, nor through sections of plain (not rational) curves.
+    pub homogeneous_spacing: bool,
+}
+
+impl SkinStarts {
+    /// Sections matched and started alike: every start kept.
+    pub const MATCHED: Self = Self {
+        matched: true,
+        align_circle_seams: true,
+        homogeneous_spacing: false,
+    };
+}
+
+impl Default for SkinStarts {
+    fn default() -> Self {
+        Self {
+            matched: false,
+            align_circle_seams: true,
+            homogeneous_spacing: false,
+        }
+    }
+}
+
 /// How a skin of planar sections leaves an end section.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum SkinEnd {
@@ -197,6 +256,8 @@ pub enum SkinEnd {
         weight: f64,
         /// The derivatives across the section fixed, 1 to [`SQUARE_MOST_ORDER`].
         order: usize,
+        /// Between circles, as before #38055 ([`EndTangent::by_control_points`]).
+        by_control_points: bool,
     },
     /// Along the section's drafted extrusion: each straight piece of the section leaves along
     /// the plane through it that leans `angle` (radians) from square to the section's plane,
@@ -250,7 +311,7 @@ pub(crate) fn end_tangents_of(
     let before_last = last.and_then(|l| l.checked_sub(1));
     let one = |end: SkinEnd, at: Option<usize>, beside: Option<usize>, arriving: bool| {
         let (weight, order, angle) = match end {
-            SkinEnd::Square { weight, order } => (weight, order, 0.0),
+            SkinEnd::Square { weight, order, .. } => (weight, order, 0.0),
             SkinEnd::Drafted {
                 angle,
                 weight,
@@ -283,12 +344,287 @@ pub(crate) fn end_tangents_of(
             weight,
             order,
             angle,
+            by_control_points: matches!(
+                end,
+                SkinEnd::Square {
+                    by_control_points: true,
+                    ..
+                }
+            ),
         }))
     };
     let [start, end] = ends;
     Ok([
         one(start, Some(0), Some(1), false)?,
         one(end, last, before_last, true)?,
+    ])
+}
+
+/// Certified plane and control-hull diameter of a B-spline section curve within `tol`, or `None`
+/// when the curve is not planar or spans no unique plane (a straight line or a point).
+///
+/// The plane is certified on the curve's Euclidean control hull with per-component rounding
+/// ([`crate::curve::plane_of::plane_of_points`]).
+///
+/// # Errors
+///
+/// Cancellation via `k.check_cancelled`, those of [`BSplineCurve::nurb_ref`] and
+/// [`crate::curve::plane_of::plane_of_points`], and `InvalidInput` for a non-positive weight.
+fn curve_plane_and_size(
+    k: &Kernel,
+    curve: &BSplineCurve,
+    tol: f64,
+) -> Result<Option<(crate::curve::plane_of::PlaneOf, Vec3, f64)>> {
+    const OP_PLANE: &str = "sweep::skin_ends::curve_section_plane";
+    let nurb = curve.nurb_ref()?;
+    let cpts = nurb.cpts();
+    let mut points = Vec::new();
+    for cp in cpts {
+        k.check_cancelled(OP_PLANE)?;
+        let z = if cp.z == NOZ { 0.0 } else { cp.z };
+        if cp.w == NOW {
+            points.push((Point3::new(cp.x, cp.y, z), Vec3::ZERO));
+        } else {
+            if !(cp.w.is_finite() && cp.w > 0.0) {
+                return Err(SolidError::invalid_input(OP_PLANE, "a weight not positive"));
+            }
+            let q = Point3::new(cp.x / cp.w, cp.y / cp.w, z / cp.w);
+            let e = Vec3::new(
+                gamma(1) * q.x.abs(),
+                gamma(1) * q.y.abs(),
+                gamma(1) * q.z.abs(),
+            );
+            points.push((q, e));
+        }
+    }
+    let Some(plane) = crate::curve::plane_of::plane_of_points(&points, tol)? else {
+        return Ok(None);
+    };
+    let origin_err = points.first().map_or(Vec3::ZERO, |&(_, e)| e);
+    let size = points.iter().fold(0.0_f64, |m, &(p, _)| {
+        let d = (p - plane.origin).length();
+        if d.is_finite() {
+            m.max(d)
+        } else {
+            m
+        }
+    });
+    Ok(Some((plane, origin_err, size)))
+}
+
+/// Certified plane and arc-length centroid interval box of a B-spline section curve, narrowed to
+/// `target_radius` in the curve's own frame, or `None` when the curve is not planar or spans no
+/// unique plane.
+#[cfg(test)]
+fn curve_section_plane_box(
+    k: &Kernel,
+    curve: &BSplineCurve,
+    tol: f64,
+    target_radius: f64,
+) -> Result<Option<([Ivl; 3], Vec3)>> {
+    let Some((plane, _, _)) = curve_plane_and_size(k, curve, tol)? else {
+        return Ok(None);
+    };
+    let centre_box =
+        crate::curve::length_bound::bspline_centroid_enclosure(k, curve, target_radius)?
+            .world_box()?;
+    Ok(Some((centre_box, plane.normal)))
+}
+
+/// The end tangents `ends` ask for of a skin whose sections are B-spline curves (`profiles`,
+/// without planar faces: open profiles or non-planar wires), certified against `tol`.
+///
+/// Each active end section and its neighbour must lie in a unique certified plane
+/// ([`crate::curve::plane_of::plane_of_points`]). The leaving side is decided by a certified
+/// interval enclosure of the neighbour's arc-length centroid height over the end section's
+/// certified plane origin ([`crate::curve::length_bound::bspline_centroid_enclosure`]): first at
+/// coarse width `1e-4` of the neighbour's size, refined to `0.05 * tol` only when the enclosure
+/// straddles `±tol`. A side not proved past `±tol` is refused, never guessed.
+///
+/// # Errors
+///
+/// Cancellation via `k.check_cancelled`, malformed/hostile curve errors (non-positive weights,
+/// non-finite coordinates, overflow), and the refusals of [`end_tangents_of`].
+pub(crate) fn open_end_tangents(
+    k: &Kernel,
+    profiles: &[BSplineCurve],
+    ends: [SkinEnd; 2],
+    tol: f64,
+) -> Result<[Option<EndTangent>; 2]> {
+    const OP_END: &str = "sweep::skin_ends::end_tangents_of";
+    const COARSE_SHARE: f64 = 1e-4;
+    struct CachedSection {
+        idx: usize,
+        plane: crate::curve::plane_of::PlaneOf,
+        origin_err: Vec3,
+        size: f64,
+        centroid: Option<(crate::curve::length_bound::CentroidEnclosure, bool)>,
+    }
+    let bad = |reason: &'static str| SolidError::invalid_input(OP_END, reason);
+    let needs_plane = |e: SkinEnd| matches!(e, SkinEnd::Square { .. } | SkinEnd::Drafted { .. });
+    let [start_end, end_end] = ends;
+    if !needs_plane(start_end) && !needs_plane(end_end) {
+        return Ok([None, None]);
+    }
+    let last = profiles.len().checked_sub(1);
+    let before_last = last.and_then(|l| l.checked_sub(1));
+    // Cache certified plane, origin rounding, size, and optional neighbour centroid (at most 4).
+    let mut cache: Vec<CachedSection> = Vec::new();
+    let get_plane = |cache: &mut Vec<CachedSection>, idx: Option<usize>| -> Result<usize> {
+        let Some(idx) = idx else {
+            return Err(bad("an end square to its section needs planar sections"));
+        };
+        if let Some(pos) = cache.iter().position(|entry| entry.idx == idx) {
+            return Ok(pos);
+        }
+        let Some(profile) = profiles.get(idx) else {
+            return Err(bad("an end square to its section needs planar sections"));
+        };
+        let Some((plane, origin_err, size)) = curve_plane_and_size(k, profile, tol)? else {
+            return Err(bad("an end square to its section needs planar sections"));
+        };
+        let pos = cache.len();
+        cache.push(CachedSection {
+            idx,
+            plane,
+            origin_err,
+            size,
+            centroid: None,
+        });
+        Ok(pos)
+    };
+    let ensure_centroid = |cache: &mut Vec<CachedSection>,
+                           pos: usize,
+                           fine_needed: bool|
+     -> Result<crate::curve::length_bound::CentroidEnclosure> {
+        let Some(entry) = cache.get_mut(pos) else {
+            return Err(bad("an end square to its section needs planar sections"));
+        };
+        let fine = 0.05 * tol;
+        if let Some((enc, is_fine)) = entry.centroid {
+            if !fine_needed || is_fine {
+                return Ok(enc);
+            }
+        }
+        let Some(profile) = profiles.get(entry.idx) else {
+            return Err(bad("an end square to its section needs planar sections"));
+        };
+        let target = if fine_needed {
+            fine
+        } else {
+            (COARSE_SHARE * entry.size).max(fine)
+        };
+        let enc = crate::curve::length_bound::bspline_centroid_enclosure(k, profile, target)?;
+        entry.centroid = Some((enc, fine_needed || target <= fine));
+        Ok(enc)
+    };
+    let signed_height = |plane_origin: Point3,
+                         plane_origin_err: Vec3,
+                         normal: Vec3,
+                         other_c: crate::curve::length_bound::CentroidEnclosure,
+                         arriving: bool| {
+        let axis_diff = |bo: f64, be: f64, ao: f64, ae: f64, bl: Ivl| {
+            let mut d = Ivl::from(bo) - Ivl::from(ao);
+            let err = round_up(be + ae);
+            if !err.is_finite() {
+                return Ivl::whole();
+            }
+            if err > 0.0 {
+                d = d + Ivl::checked(-err, err);
+            }
+            d + bl
+        };
+        let [bx, by, bz] = other_c.rel;
+        let dx = axis_diff(
+            other_c.origin.x,
+            other_c.origin_err.x,
+            plane_origin.x,
+            plane_origin_err.x,
+            bx,
+        );
+        let dy = axis_diff(
+            other_c.origin.y,
+            other_c.origin_err.y,
+            plane_origin.y,
+            plane_origin_err.y,
+            by,
+        );
+        let dz = axis_diff(
+            other_c.origin.z,
+            other_c.origin_err.z,
+            plane_origin.z,
+            plane_origin_err.z,
+            bz,
+        );
+        let h = dx.mul_f64(normal.x) + dy.mul_f64(normal.y) + dz.mul_f64(normal.z);
+        if arriving {
+            h.mul_f64(-1.0)
+        } else {
+            h
+        }
+    };
+    let mut one = |end: SkinEnd, at: Option<usize>, beside: Option<usize>, arriving: bool| {
+        let (weight, order, angle) = match end {
+            SkinEnd::Square { weight, order, .. } => (weight, order, 0.0),
+            SkinEnd::Drafted {
+                angle,
+                weight,
+                order,
+            } => (weight, order, angle),
+            SkinEnd::Free | SkinEnd::Leave(_) => return Ok(None),
+        };
+        let p_at = get_plane(&mut cache, at)?;
+        let p_beside = get_plane(&mut cache, beside)?;
+        let (plane_origin, plane_origin_err, normal) = {
+            let Some(entry_at) = cache.get(p_at) else {
+                return Err(bad("an end square to its section needs planar sections"));
+            };
+            (
+                entry_at.plane.origin,
+                entry_at.origin_err,
+                entry_at.plane.normal,
+            )
+        };
+        let beside_c = ensure_centroid(&mut cache, p_beside, false)?;
+        let mut side = signed_height(plane_origin, plane_origin_err, normal, beside_c, arriving);
+        // If the coarse enclosure straddles ±tol, refine the neighbour centroid before deciding.
+        let straddles = !(side.lo > tol || side.hi < -tol || (side.lo >= -tol && side.hi <= tol));
+        if straddles {
+            let beside_fine = ensure_centroid(&mut cache, p_beside, true)?;
+            side = signed_height(
+                plane_origin,
+                plane_origin_err,
+                normal,
+                beside_fine,
+                arriving,
+            );
+        }
+        let direction = if side.lo > tol {
+            normal
+        } else if side.hi < -tol {
+            -normal
+        } else {
+            return Err(bad(
+                "the next section's centre lies in the end section's plane: no side to leave to",
+            ));
+        };
+        Ok(Some(EndTangent {
+            direction,
+            weight,
+            order,
+            angle,
+            by_control_points: matches!(
+                end,
+                SkinEnd::Square {
+                    by_control_points: true,
+                    ..
+                }
+            ),
+        }))
+    };
+    Ok([
+        one(start_end, Some(0), Some(1), false)?,
+        one(end_end, last, before_last, true)?,
     ])
 }
 
@@ -336,6 +672,7 @@ pub(crate) fn skinned_surface_with_end_tangents(
     degree: usize,
     approx_tol: f64,
     section_params: Option<&[f64]>,
+    homogeneous_spacing: bool,
     want_maps: bool,
 ) -> Result<(BSplineSurface, Option<Vec<Option<KnotMap>>>)> {
     let mut curves: Vec<Curve> = cross_sections
@@ -355,6 +692,7 @@ pub(crate) fn skinned_surface_with_end_tangents(
         approx_tol,
         Direction::U,
         section_params,
+        homogeneous_spacing,
         maps.as_deref_mut(),
     )?;
     Ok((BSplineSurface::from_gw_nurb(&skin), maps))
@@ -375,6 +713,7 @@ pub(crate) fn skinned_surface_leaving(
     leaves: [Leave; 2],
     approx_tol: f64,
     section_params: Option<&[f64]>,
+    homogeneous_spacing: bool,
     want_maps: bool,
 ) -> Result<(BSplineSurface, Option<Vec<Option<KnotMap>>>)> {
     let today = natural.gw_nurb().ok_or(SolidError::PortInvariant {
@@ -397,6 +736,7 @@ pub(crate) fn skinned_surface_leaving(
         leaves,
         approx_tol,
         section_params,
+        homogeneous_spacing,
         maps.as_deref_mut(),
     )?;
     Ok((BSplineSurface::from_gw_nurb(&skin), maps))
@@ -410,12 +750,31 @@ pub(crate) fn skinned_surface_leaving(
 /// of a section goes through exactly the steps that section does (each step a linear map of
 /// a curve's homogeneous control points given its knots), so it stays on the section's
 /// compatible knots, the same linear image of the new control points ([`drafted_rider`]).
+///
+/// With `exact` the curves are made compatible on the union of their knots, so each stays the
+/// curve it was (not upstream, SolidCraft #15863), except that knots of different sections
+/// closer than the kernel's knot resolution (`EFF_ZERO_PARAM`) become the least of them
+/// ([`make_compatible_knots_resolved_mapped`]): a B-spline surface keeps no two distinct knots
+/// that close, so the skin keeps the knots it is made on. Without `exact` they are made as
+/// upstream's `N_CrvsMakeCompatibleKnotTol` makes them, which moves distinct knots of different
+/// sections within a thousandth of the range to one value and keeps the control points: every
+/// such section changes shape (by 33 µm on the six ellipses of #15863), and the skin passes
+/// through the changed sections. The union keeps short spans that upstream's tolerance merges.
 fn prepared(
     cur: &mut [Curve],
     params: Option<&[f64]>,
     maps: Option<&mut [Option<KnotMap>]>,
     riders: &mut Vec<Curve>,
+    exact: bool,
+    homogeneous_spacing: bool,
 ) -> Result<Vec<f64>> {
+    let compatible = |all: &mut [Curve], maps: Option<&mut [Option<KnotMap>]>| {
+        if exact {
+            make_compatible_knots_resolved_mapped(all, maps)
+        } else {
+            make_compatible_knot_tol_mapped(all, 0.0, maps)
+        }
+    };
     let bad = |reason: &'static str| SolidError::invalid_input(OP, reason);
     let sections = cur.len();
     let mut all: Vec<Curve> = cur.iter().cloned().chain(std::mem::take(riders)).collect();
@@ -435,7 +794,7 @@ fn prepared(
         }
     }
     if all.len() == sections {
-        make_compatible_knot_tol_mapped(&mut all, 0.0, maps)?;
+        compatible(&mut all, maps)?;
     } else {
         // (the riders map nowhere: the maps are the sections')
         let mut every: Option<Vec<Option<KnotMap>>> = maps.as_ref().map(|m| {
@@ -444,7 +803,7 @@ fn prepared(
                 .chain(std::iter::repeat_n(None, all.len() - sections))
                 .collect()
         });
-        make_compatible_knot_tol_mapped(&mut all, 0.0, every.as_deref_mut())?;
+        compatible(&mut all, every.as_deref_mut())?;
         if let (Some(maps), Some(every)) = (maps, every) {
             for (to, from) in maps.iter_mut().zip(every) {
                 *to = from;
@@ -461,15 +820,134 @@ fn prepared(
     let ts: Vec<f64> = match params {
         Some(p) if p.len() == cur.len() => p.to_vec(),
         Some(_) => return Err(bad("one skinning parameter for each section")),
+        None if homogeneous_spacing => crate::nurbs::srf_adv::p4::homogeneous_params(cur)?,
         None => {
-            let net: Vec<Vec<CPoint>> = cur.iter().map(|c| c.cpts().to_vec()).collect();
-            interp_params(&net, ParamMethod::ChordLength, DataDir::U)?
+            if let Some(pts) = crate::nurbs::srf_adv::p4::skin_sample_grid(cur)? {
+                interp_params(&pts, ParamMethod::ChordLength, DataDir::U)?
+            } else {
+                let net: Vec<Vec<CPoint>> = cur.iter().map(|c| c.cpts().to_vec()).collect();
+                interp_params(&net, ParamMethod::ChordLength, DataDir::U)?
+            }
         }
     };
     if ts.len() != cur.len() {
         return Err(bad("one skinning parameter for each section"));
     }
     Ok(ts)
+}
+
+/// The skin through B-spline `cross_sections` whose first and last ends, as `ends` asks, leave
+/// toward their neighbouring sections (the chord end condition, not upstream: SolidCraft
+/// #15863), the others free: at the first section each control point's derivative across it is
+/// the step to the same control point of the second section over their parameters' step, at
+/// the last the step from the one before, homogeneous. The sections are made compatible on the
+/// union of their knots ([`prepared`] exactly, at the kernel's knot resolution), so the skin
+/// passes through each section as it was and its ends are its end sections; the surface is
+/// wrapped on the sections' knots it was made on (no two distinct ones closer than that
+/// resolution, which the wrap's knot fix-up would move), and the maps say where they are. At `section_params`
+/// or, with `None`, the chord-length
+/// parameters (as before #33625 with `homogeneous_spacing`); `degree`, `approx_tol` and
+/// `want_maps` as
+/// [`skinned_surface_with_end_tangents`] takes them.
+///
+/// The free skin's ends follow its interpolant, which on sections that step far sideways for a
+/// small step along their normal can leave an end section backwards; here such an end leaves
+/// along the straight step to its neighbour, which moves on from the end section's plane
+/// wherever the neighbour lies beyond it.
+///
+/// # Errors
+///
+/// Named [`SweepFailure`] causes of class `InvalidInput`: fewer than two sections
+/// ([`SweepFailure::LoftChordEndSections`]), no parameter step between an end section and its
+/// neighbour ([`SweepFailure::LoftChordEndNoStep`]), a leaving derivative that is not finite
+/// ([`SweepFailure::LoftChordEndNotFinite`]); a [`SweepFailure::Defect`] for compatible
+/// sections that do not pair control point for control point; those of the curves'
+/// conversion, [`prepared`] and [`skin_through_fields`].
+pub(crate) fn skinned_surface_with_chord_ends(
+    cross_sections: &[BSplineCurve],
+    ends: [bool; 2],
+    degree: usize,
+    approx_tol: f64,
+    section_params: Option<&[f64]>,
+    homogeneous_spacing: bool,
+    want_maps: bool,
+) -> Result<(BSplineSurface, Option<Vec<Option<KnotMap>>>)> {
+    let sections = cross_sections.len();
+    if sections < 2 {
+        return Err(SolidError::sweep(
+            OP,
+            SweepFailure::LoftChordEndSections { sections },
+        ));
+    }
+    let mut curves: Vec<Curve> = cross_sections
+        .iter()
+        .map(create_nlib_curve)
+        .collect::<Result<_>>()?;
+    let mut maps: Option<Vec<Option<KnotMap>>> = want_maps.then(|| {
+        curves
+            .iter()
+            .map(|c| Some(KnotMap::identity(c.knots())))
+            .collect()
+    });
+    let ts = prepared(
+        &mut curves,
+        section_params,
+        maps.as_deref_mut(),
+        &mut Vec::new(),
+        true,
+        homogeneous_spacing,
+    )?;
+    // (two sections or more, checked above; [`prepared`] keeps one curve per section)
+    let k = sections.saturating_sub(1);
+    // The step from section `from` to section `to` at end `end`, control point by control
+    // point, over their parameters' step.
+    let chord = |end: usize, from: usize, to: usize| -> Result<Vec<CPoint>> {
+        let (Some(a), Some(b), Some(ta), Some(tb)) =
+            (curves.get(from), curves.get(to), ts.get(from), ts.get(to))
+        else {
+            return Err(SolidError::sweep_defect(
+                OP,
+                "the prepared sections or their parameters are fewer than the sections given",
+            ));
+        };
+        let dt = tb - ta;
+        if !(dt > 0.0 && dt.is_finite()) {
+            return Err(SolidError::sweep(
+                OP,
+                SweepFailure::LoftChordEndNoStep { end },
+            ));
+        }
+        if a.cpts().len() != b.cpts().len() {
+            return Err(SolidError::sweep_defect(
+                OP,
+                "sections made compatible do not have the same number of control points",
+            ));
+        }
+        a.cpts()
+            .iter()
+            .zip(b.cpts())
+            .map(|(p, q)| {
+                let d = CPoint::diff(*q, *p).scale(1.0 / dt);
+                if [d.x, d.y, d.z].iter().all(|c| c.is_finite()) && (d.w == NOW || d.w.is_finite())
+                {
+                    Ok(d)
+                } else {
+                    Err(SolidError::sweep(
+                        OP,
+                        SweepFailure::LoftChordEndNotFinite { end },
+                    ))
+                }
+            })
+            .collect()
+    };
+    let fields = [
+        ends[0].then(|| chord(0, 0, 1)).transpose()?,
+        ends[1]
+            .then(|| chord(1, k.saturating_sub(1), k))
+            .transpose()?,
+    ];
+    let skin = skin_through_fields(&curves, fields, degree, approx_tol, Direction::U, &ts)?;
+    Ok((BSplineSurface::from_gw_nurb(&skin), maps))
 }
 
 /// The skin through the compatible sections `cur[0..=k]` at the parameters `ts` that crosses
@@ -589,7 +1067,8 @@ fn fields_net(
 /// The sections are made compatible in place (and `maps`, one per section when given, composed
 /// with where each section's knots went). `params` are the sections' skinning parameters,
 /// increasing from 0 to 1; `None` takes the chord-length parameters of the compatible control
-/// points, as the skin without end conditions does. With [`Direction::U`] the sections are
+/// points, as the skin without end conditions does (as before #33625 with
+/// `homogeneous_spacing`). With [`Direction::U`] the sections are
 /// v-curves (skinning in u), with [`Direction::V`] u-curves.
 ///
 /// # Errors
@@ -605,6 +1084,7 @@ pub(crate) fn skin_with_end_tangents(
     es: f64,
     dir: Direction,
     params: Option<&[f64]>,
+    homogeneous_spacing: bool,
     maps: Option<&mut [Option<KnotMap>]>,
 ) -> Result<Surface> {
     let bad = |reason: &'static str| SolidError::invalid_input(OP, reason);
@@ -620,7 +1100,7 @@ pub(crate) fn skin_with_end_tangents(
     if start.is_none() && end.is_none() {
         return Err(bad("no end condition"));
     }
-    let leave = |e: Option<EndTangent>| -> Result<Option<(Vec3, f64, f64)>> {
+    let leave = |e: Option<EndTangent>| -> Result<Option<(Vec3, f64, f64, bool)>> {
         let Some(e) = e else { return Ok(None) };
         // (written to accept: a NaN weight or direction fails the comparison)
         if !(e.weight > 0.0 && e.weight.is_finite()) {
@@ -640,7 +1120,7 @@ pub(crate) fn skin_with_end_tangents(
             .ok()
             .filter(|u| u.x.is_finite() && u.y.is_finite() && u.z.is_finite())
             .ok_or_else(|| bad("an end condition's direction has no length"))?;
-        Ok(Some((unit, e.weight, e.angle)))
+        Ok(Some((unit, e.weight, e.angle, e.by_control_points)))
     };
     let orders = ends.map(|e| e.map_or(0, |e| e.order));
     let (start, end) = (leave(start)?, leave(end)?);
@@ -649,19 +1129,19 @@ pub(crate) fn skin_with_end_tangents(
     let mut riders = Vec::new();
     let mut rider_of = [None, None];
     for (slot, (e, at, toward)) in rider_of.iter_mut().zip([(start, 0, 1.0), (end, k, -1.0)]) {
-        if let Some((unit, _, angle)) = e.filter(|(_, _, a)| *a != 0.0) {
+        if let Some((unit, _, angle, _)) = e.filter(|(_, _, a, _)| *a != 0.0) {
             let section = cur.get(at).ok_or_else(|| bad("an end section"))?;
             *slot = Some(riders.len());
             riders.push(drafted_rider(section, unit, angle * toward)?);
         }
     }
-    let ts = prepared(cur, params, maps, &mut riders)?;
+    let ts = prepared(cur, params, maps, &mut riders, false, homogeneous_spacing)?;
 
     // The derivative field of an end: each control point's own derivative, homogeneous (the
     // section's point moved by it, less the point: the weight does not change across the end).
     let field = |at: usize,
                  beside: usize,
-                 (unit, weight, _): (Vec3, f64, f64),
+                 (unit, weight, _, by_control_points): (Vec3, f64, f64, bool),
                  last: bool,
                  rider: Option<usize>| {
         let section = cur.get(at).ok_or_else(|| bad("an end section"))?;
@@ -709,9 +1189,9 @@ pub(crate) fn skin_with_end_tangents(
             }
             return Ok(out);
         }
+        let speeds = end_speeds(section, neighbour, dt, by_control_points)?;
         let mut out = Vec::new();
-        for (p, q) in section.cpts().iter().zip(neighbour.cpts()) {
-            let speed = dist_pt_pt(p.to_euclid(), q.to_euclid()) / dt;
+        for (p, speed) in section.cpts().iter().zip(speeds) {
             // (a finite weight over a tiny step, or a point near the largest coordinate, can
             // still overflow: refused, never carried into the field)
             let length = weight * speed;
@@ -753,6 +1233,131 @@ pub(crate) fn skin_with_end_tangents(
         dir,
         &ts,
     )
+}
+
+/// The speed each control point of the end section `section` leaves at for a weight of 1:
+/// how far it is from the same control point of the compatible `neighbour`, over the step `dt`
+/// of the skinning parameter between them.
+///
+/// Where both sections are arcs of one circle each ([`on_one_circle`]) and not
+/// `by_control_points`, a control point off the curve takes the distance between the two
+/// curves' points at its Greville parameter instead. An arc's end, where the curve passes
+/// through the control point, takes the speeds of its two neighbours in the share it lies
+/// between them ([`joint_share`]; an open section's two ends keep their own). About one axis all
+/// these distances are one, the one between the arcs' ends, so the derivative's length is one
+/// all round (`sum R[j] D` is `D`) and the skin is a surface of revolution. Off one axis the
+/// control points of every row across the skin lie about an arc's end as the section's do, so
+/// the skin has no crease there where the two sections' arcs are split alike.
+///
+/// # Errors
+///
+/// Those of the curves' evaluation.
+fn end_speeds(
+    section: &Curve,
+    neighbour: &Curve,
+    dt: f64,
+    by_control_points: bool,
+) -> Result<Vec<f64>> {
+    let mut speeds: Vec<f64> = section
+        .cpts()
+        .iter()
+        .zip(neighbour.cpts())
+        .map(|(p, q)| dist_pt_pt(p.to_euclid(), q.to_euclid()) / dt)
+        .collect();
+    if by_control_points || !on_one_circle(section)? || !on_one_circle(neighbour)? {
+        return Ok(speeds);
+    }
+    let (p, knots) = (section.degree(), section.knots());
+    #[allow(clippy::cast_precision_loss)] // the degree
+    let over = 1.0 / p.max(1) as f64;
+    let mut joints = Vec::new();
+    for (j, speed) in speeds.iter_mut().enumerate() {
+        let window = knots.get(j + 1..=j + p).unwrap_or(&[]);
+        if window.first() == window.last() {
+            joints.push(j);
+            continue;
+        }
+        let greville = window.iter().sum::<f64>() * over;
+        let on = section.eval(greville, Side::Left)?;
+        let beside = neighbour.eval(greville, Side::Left)?;
+        *speed = dist_pt_pt(on, beside) / dt;
+    }
+    let points: Vec<Vec3> = section.cpts().iter().map(|c| c.to_euclid()).collect();
+    let closed = section.is_closed();
+    for j in joints {
+        let Some((before, after, share)) = joint_share(&points, j, closed) else {
+            continue;
+        };
+        let (Some(&a), Some(&b)) = (speeds.get(before), speeds.get(after)) else {
+            continue;
+        };
+        if let Some(speed) = speeds.get_mut(j) {
+            *speed = a * (1.0 - share) + b * share;
+        }
+    }
+    Ok(speeds)
+}
+
+/// The control points before and after `points[j]`, one the curve passes through smoothly, and
+/// the share of the way from the first to the second it lies at (between 0 and 1). The first
+/// and last control points of a `closed` curve are one point. `None` at an open curve's ends and
+/// where the point does not lie between the two.
+fn joint_share(points: &[Vec3], j: usize, closed: bool) -> Option<(usize, usize, f64)> {
+    let last = points.len().checked_sub(1)?;
+    if !closed && (j == 0 || j == last) {
+        return None;
+    }
+    let own = if j == 0 { last } else { j };
+    let before = own.checked_sub(1)?;
+    let after = if j == last { 1 } else { j + 1 };
+    let (a, at, b) = (*points.get(before)?, *points.get(j)?, *points.get(after)?);
+    let way = b - a;
+    let share = (at - a).dot(way) / way.dot(way);
+    (share > 0.0 && share < 1.0).then_some((before, after, share))
+}
+
+/// Whether `c` runs on one circle all along, an arc of it or the whole, within `MODEL_TOL`.
+/// Along a span of degree `p` the distance from the centre is that of a circle's points where a
+/// polynomial of degree `2 p` vanishes, so `2 p + 1` points of the span on the circle put the
+/// whole span on it.
+fn on_one_circle(c: &Curve) -> Result<bool> {
+    // (a polynomial curve is no circle)
+    if !c.is_rational() {
+        return Ok(false);
+    }
+    let p = c.degree();
+    let steps = 2 * p.max(1);
+    let mut points = Vec::new();
+    for pair in c.knots().get(p..=c.cpts().len()).unwrap_or(&[]).windows(2) {
+        let (Some(&a), Some(&b)) = (pair.first(), pair.get(1)) else {
+            continue;
+        };
+        if a < b {
+            for i in 0..=steps {
+                #[allow(clippy::cast_precision_loss)] // twice the degree at most
+                let t = i as f64 / steps as f64;
+                points.push(c.eval(a + (b - a) * t, Side::Left)?);
+            }
+        }
+    }
+    let third = points.len() / 3;
+    let (Some(&a), Some(&b), Some(&d)) = (points.first(), points.get(third), points.get(2 * third))
+    else {
+        return Ok(false);
+    };
+    let Some((centre, axis)) = circle_through(a, b, d) else {
+        return Ok(false);
+    };
+    let Ok(axis) = axis.unitize() else {
+        return Ok(false);
+    };
+    let radius = (a - centre).length();
+    Ok(radius > MODEL_TOL
+        && radius.is_finite()
+        && points.iter().all(|q| {
+            let r = *q - centre;
+            (r.length() - radius).abs() <= MODEL_TOL && r.dot(axis).abs() <= MODEL_TOL
+        }))
 }
 
 /// The knots across the sections of [`skin_through_hermite`]: degree `p`, the parameters `ts`
@@ -986,9 +1591,18 @@ const OP_LEAVE: &str = "sweep::skin_ends::skin_leaving";
 /// `h n + q`, `h` the mean of the two pieces' turned heights `h_i = H cos a - α_i sin a` and
 /// `q` in the plane with `q·N_i = h (α_i cos a + H sin a) / h_i`: both walls' tangent planes
 /// there turn by exactly `a`. The homogeneous derivative is `w L' + P l_w` with `l_w` kept, then
-/// scaled by the strength. Exact on straight pieces with corners alike on either side; on an
-/// arc the turn between control points falls short (about 4.5 degrees of 30 on a quarter
-/// circle).
+/// scaled by the strength. Exact on straight pieces with corners alike on either side.
+///
+/// On a rational section a control point off the curve does not take the unit normal `N`: it
+/// takes the control vector `M` of the normal at it (for an arc `(P - C) / r`, `C` the centre
+/// and `r` the radius: longer than 1 between two quarters' ends), and `α` is read along `M`
+/// (`α = L·M / M·M`, the change `α (cos a - 1) M + H sin a M` in the plane). On arcs about one
+/// axis with one `α` and `H` the turned field is then the turned direction at every point of
+/// the section, so the skin between coaxial circles is a surface of revolution. At a smooth
+/// joint of a rational section the joint's change is the one its two neighbours' changes make
+/// there (the joint's own for coaxial circles), so the skin stays tangent-continuous across
+/// the joint where today's is; for other sections the turn at the joint is then near `a`, not
+/// exactly `a`.
 ///
 /// At angle 0 and strength 1 on both ends the skin is `natural` to rounding: today's skin lies
 /// in the space of the conditioned one (its knots are among these, Schoenberg-Whitney holds) and
@@ -1009,6 +1623,7 @@ pub(crate) fn skin_leaving(
     leaves: [Leave; 2],
     es: f64,
     params: Option<&[f64]>,
+    homogeneous_spacing: bool,
     maps: Option<&mut [Option<KnotMap>]>,
 ) -> Result<Surface> {
     for (end, l) in leaves.iter().enumerate() {
@@ -1037,7 +1652,14 @@ pub(crate) fn skin_leaving(
         .checked_sub(1)
         .filter(|k| *k >= 1)
         .ok_or_else(|| SolidError::invalid_input(OP_LEAVE, "a loft end needs two sections"))?;
-    let ts = prepared(cur, params, maps, &mut Vec::new())?;
+    let ts = prepared(
+        cur,
+        params,
+        maps,
+        &mut Vec::new(),
+        false,
+        homogeneous_spacing,
+    )?;
     let not_today = || SolidError::PortInvariant {
         operation: OP_LEAVE,
         reason: "today's skin is a skin through the compatible sections, in u",
@@ -1156,6 +1778,63 @@ pub fn span_swept(
     Some((start - origin).cross(end - start).dot(n) + bulge)
 }
 
+/// The control vector of the section's unit normal at the control point `at` off the curve:
+/// `N + κ (at - X)`, `X` the curve's point at the control point's Greville parameter `u`, `N`
+/// the unit normal `outward` there and `κ` the curvature (positive where the curve turns away
+/// from `N`), in the plane of normal `n`. On an arc this is `(at - C) / r` from its centre `C`
+/// and radius `r`, on a straight piece `N`; on another curve, that of the circle which
+/// osculates it at `X`.
+fn normal_control(section: &Curve, u: f64, at: Vec3, outward: Vec3, n: Vec3) -> Option<Vec3> {
+    let d = section.derivs(u, Side::Left, 2).ok()?;
+    let (x, d1, d2) = (*d.first()?, *d.get(1)?, *d.get(2)?);
+    let curvature = -d2.dot(outward) / d1.dot(d1);
+    let m = outward + (at - x) * curvature;
+    let m = m - n * m.dot(n);
+    let size = m.dot(m);
+    (size > 0.0 && size.is_finite()).then_some(m)
+}
+
+/// Gives each smooth joint in `joints` the change (turned less today's, `turns` holding today's
+/// and the turned derivative per control point) that its two neighbours' changes make there: a
+/// joint at the share `s` of the way from one neighbour to the other takes `1 - s` of the first
+/// change and `s` of the second. The same relation holds between the control points, weights
+/// included, so the turn adds no crease across the joint. The first and last control points of
+/// a closed section are one joint.
+///
+/// From degree 2 on, no joint reads a change that another joint here has set. A joint `j` has its
+/// `p` knots `j + 1 ..= j + p` equal, so two joints side by side would share a knot and need one of
+/// multiplicity `p + 1`, which no valid knot vector has inside. Both ends of a closed section read
+/// the same two neighbours, which are not joints either. At degree 1 every control point is one:
+/// on a polyline of unequal weights (equal ones never come here), a joint in a straight run reads
+/// the change already set at the joint before it.
+fn join_turns(turns: &mut [(Vec3, Vec3)], joints: &[usize], points: &[Vec3]) {
+    let last = points.len().saturating_sub(1);
+    for &j in joints {
+        let prev = if j == 0 {
+            last.saturating_sub(1)
+        } else {
+            j - 1
+        };
+        let next = if j == last { 1 } else { j + 1 };
+        let (Some(&a), Some(&p), Some(&b)) = (points.get(prev), points.get(j), points.get(next))
+        else {
+            continue;
+        };
+        let chord = b - a;
+        let share = (p - a).dot(chord) / chord.dot(chord);
+        if !(share > 0.0 && share < 1.0) {
+            continue;
+        }
+        let change = |i: usize| turns.get(i).map(|(today, turned)| *turned - *today);
+        let (Some(from), Some(to)) = (change(prev), change(next)) else {
+            continue;
+        };
+        if let Some((today, turned)) = turns.get_mut(j) {
+            *turned = *today + from * (1.0 - share) + to * share;
+        }
+    }
+}
+
 /// The leaving derivatives `field` (homogeneous, one per control point of `section`, into the
 /// loft) turned by `angle` about the section's tangent ([`skin_leaving`]'s rule), for the end
 /// `end` (0 the first, 1 the last).
@@ -1205,7 +1884,17 @@ fn turned_field(section: &Curve, field: &[CPoint], angle: f64, end: usize) -> Re
     };
     let last = cpts.len().saturating_sub(1);
     let closed = section.is_closed();
-    let mut out = Vec::new();
+    // Unequal weights: the control points off the curve take the normal's control vector.
+    let weight = cpts.first().map_or(1.0, |c| point(c).1);
+    let rational = cpts.iter().any(|c| (point(c).1 - weight).abs() > 0.0);
+    // `inside` with the normal's control vector `m` for the unit normal.
+    let along = |l: Vec3, m: Vec3| {
+        let h = l.dot(n);
+        let al = (l - n * h).dot(m) / m.dot(m);
+        l - n * h + m * (al * (cos - 1.0) + h * sin) + n * (h * cos - al * sin)
+    };
+    let mut turns = Vec::new();
+    let mut joints = Vec::new();
     for (j, (l, cp)) in field.iter().zip(cpts).enumerate() {
         let window = knots.get(j + 1..=j + p).ok_or_else(off)?;
         let greville = window.iter().sum::<f64>() / p.max(1) as f64;
@@ -1233,6 +1922,9 @@ fn turned_field(section: &Curve, field: &[CPoint], angle: f64, end: usize) -> Re
             (t, t)
         };
         let ll = euclid(l, cp);
+        if rational && through && matches!((before, after), (Some(a), Some(b)) if smooth(a, b)) {
+            joints.push(j);
+        }
         let turned = match (before, after) {
             (Some(a), Some(b)) if !smooth(a, b) => {
                 let (n1, n2) = (outward(a), outward(b));
@@ -1258,8 +1950,21 @@ fn turned_field(section: &Curve, field: &[CPoint], angle: f64, end: usize) -> Re
                     n * mean + n1 * r1 + m * beta
                 }
             }
-            (a, b) => inside(ll, b.or(a).ok_or_else(off)?),
+            (a, b) => {
+                let t = b.or(a).ok_or_else(off)?;
+                if rational && !through {
+                    let m = normal_control(section, greville, point(cp).0, outward(t), n);
+                    along(ll, m.ok_or_else(off)?)
+                } else {
+                    inside(ll, t)
+                }
+            }
         };
+        turns.push((ll, turned));
+    }
+    join_turns(&mut turns, &joints, &points);
+    let mut out = Vec::new();
+    for ((l, cp), (_, turned)) in field.iter().zip(cpts).zip(turns) {
         // One rule for every point: the turned direction leaves into the loft.
         let height = turned.dot(n);
         if height.is_nan() || height <= 0.0 {
@@ -1480,14 +2185,11 @@ fn draft_piece(
     let (Some(&a), Some(&b), Some(&c)) = (samples.get(1), samples.get(4), samples.get(7)) else {
         return Err(bad("the section's pieces"));
     };
-    let (u, v) = (a - c, b - c);
-    let w = u.cross(v);
-    let ww = w.dot(w);
     let not_arc = || bad("a drafted end follows only lines and circle arcs about its direction");
-    if !(ww > 0.0 && ww.is_finite()) || w.cross(n).length() > 1e-9 * det::sqrt(ww) {
+    let (centre, w) = circle_through(a, b, c).ok_or_else(not_arc)?;
+    if w.cross(n).length() > 1e-9 * det::sqrt(w.dot(w)) {
         return Err(not_arc());
     }
-    let centre = c + (v * u.dot(u) - u * v.dot(v)).cross(w) * (0.5 / ww);
     let radius = (a - centre).length();
     if !(radius > MODEL_TOL && radius.is_finite())
         || samples.iter().any(|q| {
@@ -1507,6 +2209,18 @@ fn draft_piece(
         centre,
         radius,
         away,
+    })
+}
+
+/// The centre of the circle through three points and a normal of its plane (twice the
+/// triangle's area long); `None` for points on one line.
+fn circle_through(a: Vec3, b: Vec3, c: Vec3) -> Option<(Vec3, Vec3)> {
+    let (u, v) = (a - c, b - c);
+    let w = u.cross(v);
+    let ww = w.dot(w);
+    (ww > 0.0 && ww.is_finite()).then(|| {
+        let centre = c + (v * u.dot(u) - u * v.dot(v)).cross(w) * (0.5 / ww);
+        (centre, w)
     })
 }
 

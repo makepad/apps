@@ -447,12 +447,174 @@ pub fn find_edge_proved_along(
                 }
             }
         }
+        // When `e`'s stored tolerance exceeds the B-rep tolerance, its 3D curve may have
+        // drifted off `face`'s UV boundary by up to `stored_edge_tol` (for example after a
+        // grazing intersection mated `e` to an adjacent curved edge). On a planar face, if
+        // `query.curve` is proved within the order-independent threshold `tol` (less the
+        // planar lift's rounding bound) of the 3D image of `e`'s UV trim on `face` AND
+        // within `query.tolerance + stored_edge_tol` of `e`'s 3D curve, imprinting
+        // `query.curve` beside `e` would duplicate `face`'s existing UV boundary and create
+        // a zero-area sliver face.
+        if !together && !seam {
+            let stored_edge_tol = edge_tolerance(brep, e)?;
+            let tube_tol = query.tolerance + stored_edge_tol;
+            if stored_edge_tol.is_finite() && stored_edge_tol > edge_tol && tube_tol.is_finite() {
+                if let Some((trim_3d, trim_ivl, lift_round)) = plane_edge_trim_in_3d(brep, face, e)?
+                {
+                    let trim_tol = tol - lift_round;
+                    if trim_tol.is_finite()
+                        && trim_tol > 0.0
+                        && query.curve.proved_together(
+                            k,
+                            &query.interval,
+                            &trim_3d,
+                            &trim_ivl,
+                            trim_tol,
+                            &ends,
+                        )?
+                    {
+                        together = query.curve.proved_together(
+                            k,
+                            &query.interval,
+                            edge_curve(brep, e)?,
+                            &edge_ivl,
+                            tube_tol,
+                            &ends,
+                        )?;
+                    }
+                }
+            }
+        }
         balls = Some(ends);
         if together {
             return Ok(Some(ii));
         }
     }
     Ok(None)
+}
+
+/// 3D image of edge `e`'s UV trim curve on planar face `face` (if `face` lies on a
+/// [`crate::surface::plane::Plane`] and `e` carries a line or B-spline UV trim on `face`),
+/// together with its natural interval and an upper bound on the 3D Euclidean rounding error
+/// of lifting the trim onto `face`'s plane.
+fn plane_edge_trim_in_3d(
+    brep: &Brep,
+    face: FaceId,
+    e: EdgeId,
+) -> Result<Option<(Curve, Extent1d, f64)>> {
+    use crate::curve::curve::p2::CurveKind;
+    use crate::curve::line::Line;
+    use crate::math::Point2;
+    use crate::nurbs::b_spline_curve::BSplineCurve;
+    use crate::nurbs::math::NOW;
+    use crate::surface::surface::p2::SurfaceKind;
+    use crate::topology::edgeuse::p1 as eu1;
+
+    let Some(SurfaceKind::Plane(plane)) =
+        crate::topology::face::p2::surface(brep, face)?.map(Surface::kind)
+    else {
+        return Ok(None);
+    };
+    let mut uv_trim: Option<&Curve> = None;
+    for eu in crate::topology::edge::edgeuses(brep, e, None, None)? {
+        if eu1::face(brep, eu)? == Some(face) {
+            if let Some(uv) = eu1::uv_trim_curve(brep, eu)?.0 {
+                uv_trim = Some(uv);
+                break;
+            }
+        }
+    }
+    let Some(uv) = uv_trim else {
+        return Ok(None);
+    };
+    let o_len = plane.evaluate_point_fast(Point2::new(0.0, 0.0)).length();
+    let [_, du, dv] = plane.first_partials(Point2::new(0.0, 0.0));
+    let (du_len, dv_len) = (du.length(), dv.length());
+    if !(o_len.is_finite() && du_len.is_finite() && dv_len.is_finite()) {
+        return Ok(None);
+    }
+    let ivl = uv.natural_interval();
+    let mut lift_round = 0.0_f64;
+    let lifted = match uv.kind() {
+        CurveKind::Line(line) => {
+            let p0 = line.evaluate_point(ivl.min());
+            let p1 = line.evaluate_point(ivl.max());
+            if p0.x.is_finite() && p0.y.is_finite() && p1.x.is_finite() && p1.y.is_finite() {
+                let r0 = gamma(10) * (o_len + p0.x.abs() * du_len + p0.y.abs() * dv_len);
+                let r1 = gamma(10) * (o_len + p1.x.abs() * du_len + p1.y.abs() * dv_len);
+                lift_round = r0.max(r1);
+                let a = plane.evaluate_point_fast(Point2::new(p0.x, p0.y));
+                let b = plane.evaluate_point_fast(Point2::new(p1.x, p1.y));
+                if lift_round.is_finite()
+                    && a.x.is_finite()
+                    && a.y.is_finite()
+                    && a.z.is_finite()
+                    && b.x.is_finite()
+                    && b.y.is_finite()
+                    && b.z.is_finite()
+                {
+                    Line::create_line_segment(3, a, b, Some(&ivl))
+                        .ok()
+                        .map(Curve::from)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        CurveKind::BSpline(bsp) => {
+            if let Ok(nurb) = bsp.nurb_ref() {
+                let mut lifted = nurb.clone();
+                let mut ok = true;
+                for cp in lifted.cpts_mut() {
+                    if !(cp.x.is_finite() && cp.y.is_finite()) {
+                        ok = false;
+                        break;
+                    }
+                    if cp.w == NOW {
+                        let r = gamma(8) * (o_len + cp.x.abs() * du_len + cp.y.abs() * dv_len);
+                        let q = plane.evaluate_point_fast(Point2::new(cp.x, cp.y));
+                        if !(r.is_finite() && q.x.is_finite() && q.y.is_finite() && q.z.is_finite())
+                        {
+                            ok = false;
+                            break;
+                        }
+                        lift_round = lift_round.max(r);
+                        cp.x = q.x;
+                        cp.y = q.y;
+                        cp.z = q.z;
+                    } else if cp.w.is_finite() && cp.w > 0.0 {
+                        let w = cp.w;
+                        let (u, v) = (cp.x / w, cp.y / w);
+                        let r = gamma(12) * (o_len + u.abs() * du_len + v.abs() * dv_len);
+                        let q = plane.evaluate_point_fast(Point2::new(u, v));
+                        let (qx, qy, qz) = (q.x * w, q.y * w, q.z * w);
+                        if !(r.is_finite() && qx.is_finite() && qy.is_finite() && qz.is_finite()) {
+                            ok = false;
+                            break;
+                        }
+                        lift_round = lift_round.max(r);
+                        cp.x = qx;
+                        cp.y = qy;
+                        cp.z = qz;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                (ok && lift_round.is_finite())
+                    .then(|| Curve::from(BSplineCurve::from_nurb(lifted, 3, false)))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    Ok(lifted.map(|c| {
+        let natural = c.natural_interval();
+        (c, natural, lift_round)
+    }))
 }
 
 /// Not upstream: the balls of the query's two vertices for [`find_edge_proved_along`]: each

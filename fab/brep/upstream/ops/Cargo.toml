@@ -14,19 +14,24 @@ doctest = false
 
 [dependencies]
 cad-geom = { package = "makepad-csg-brep-cad-geom", path = "../cad-geom" }
-cad-nurbs = { package = "makepad-csg-brep-cad-nurbs", path = "../cad-nurbs" }
+cad-refusals = { package = "makepad-csg-brep-cad-refusals", path = "../cad-refusals" }
 serde = { package = "makepad-solidsync-serde", path = "../../sync/shims/serde" }
 solidcore = { package = "makepad-csg-brep", path = "../kernel" }
 solidcore-convert = { package = "makepad-csg-brep-convert", path = "../convert" }
+solidcore-failure = { package = "makepad-csg-brep-failure", path = "../failure" }
+solidcore-nurbs = { package = "makepad-csg-brep-nurbs", path = "../nurbs" }
 solidcore-record = { package = "makepad-csg-brep-record", path = "../record" }
+solidcore-weld-values = { package = "makepad-csg-brep-weld-values", path = "../weld-values" }
 
 [features]
+all-fixes = []
+attempts = ["solidcore/attempts"]
 profile = ["solidcore/profile"]
 
 [package.metadata.relax]
 app-scope = false
 
 [package.metadata.source]
-pin = "643b185a3f785f4c4a860adfb9b38850d3d722bc"
+pin = "0db854caa3cfd1ff76abb815bbcfdec08e13965e"
 path = "solidcore/crates/solidcore-ops"
 # Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): M1.

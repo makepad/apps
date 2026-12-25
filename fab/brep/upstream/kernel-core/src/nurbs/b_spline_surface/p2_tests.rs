@@ -386,6 +386,86 @@
         }
     }
 
+    /// Arc `i` of four of radius 2 about the origin, between the points at the polar angle
+    /// 40 degrees and the azimuths 90 `i` and 90 (`i` + 1) degrees; `reversed` runs it from
+    /// the second to the first.
+    fn loop_arc(i: usize, reversed: bool) -> SmCurve {
+        let theta = 40f64.to_radians();
+        let u = |i: usize| {
+            let phi = std::f64::consts::FRAC_PI_2 * i as f64;
+            [
+                det::sin(theta) * det::cos(phi),
+                det::sin(theta) * det::sin(phi),
+                det::cos(theta),
+            ]
+        };
+        let (a, b) = (u(i), u(i + 1));
+        let cos = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let c = [0, 1, 2].map(|j| 2.0 * (a[j] + b[j]) / (1.0 + cos));
+        let (a, b) = (a.map(|x| 2.0 * x), b.map(|x| 2.0 * x));
+        let w = det::cos(det::acos(cos) / 2.0);
+        if reversed {
+            arc3(b, c, w, a)
+        } else {
+            arc3(a, c, w, b)
+        }
+    }
+
+    /// #33152: four arcs given in any order and direction come back as one loop: each arc
+    /// once, each starting (as it is run) where the one before ends, counter-clockwise
+    /// about the direction from the centre out to them (+z here: the arcs lie about it at
+    /// z > 0, and the azimuth rises counter-clockwise about +z).
+    #[test]
+    fn four_arcs_come_back_as_a_counter_clockwise_loop() {
+        let k = Kernel::default();
+        for (order, reversed) in [
+            ([0, 1, 2, 3], [false; 4]),
+            ([0, 2, 1, 3], [false; 4]),
+            ([3, 1, 0, 2], [false, true, false, true]),
+            ([0, 1, 2, 3], [true; 4]),
+            ([2, 1, 0, 3], [true, false, false, true]),
+        ] {
+            let arcs: Vec<SmCurve> = order
+                .iter()
+                .zip(reversed)
+                .map(|(&i, r)| loop_arc(i, r))
+                .collect();
+            let made = BSplineSurface::create_sphere_from_arcs(&k, &arcs, 1e-6).unwrap();
+            let mut seen = made.ccw_arcs.clone();
+            seen.sort_unstable();
+            assert_eq!(seen, [0, 1, 2, 3], "{order:?} {reversed:?}");
+            assert_eq!(made.orients.len(), 4);
+            // each arc's start and end as the loop runs it
+            let runs: Vec<(Point3, Point3)> = made
+                .ccw_arcs
+                .iter()
+                .zip(&made.orients)
+                .map(|(&i, &o)| {
+                    let ivl = arcs[i].natural_interval();
+                    let s = arcs[i].evaluate_point(&k, ivl.min()).unwrap();
+                    let e = arcs[i].evaluate_point(&k, ivl.max()).unwrap();
+                    match o {
+                        OrientType::Same => (s, e),
+                        OrientType::Opposite => (e, s),
+                        OrientType::Unknown => panic!("{order:?} {reversed:?}: no direction"),
+                    }
+                })
+                .collect();
+            for i in 0..4 {
+                let (s, e) = runs[i];
+                assert!(
+                    e.distance(runs[(i + 1) % 4].0) < 1e-9,
+                    "{order:?} {reversed:?}: arc {i} of the loop does not meet the next"
+                );
+                // the azimuth rises along each arc: (s x e) . z > 0
+                assert!(
+                    s.x * e.y - s.y * e.x > 0.0,
+                    "{order:?} {reversed:?}: arc {i} of the loop runs clockwise"
+                );
+            }
+        }
+    }
+
     /// A biquadratic 3 x 3 patch over `[0, 2] x [0, 1]`.
     fn patch(rational: bool) -> BSplineSurface {
         let net = (0..3)
@@ -602,6 +682,31 @@
             "{e:?}"
         );
         assert_eq!(e.upstream_status(), Some(crate::error::SM_ERR));
+    }
+
+    #[test]
+    fn editing_control_points_scans_again_if_a_weight_is_cleared() {
+        let counters = WorkCounters::default();
+        let mut batched = patch(false);
+        let mut single = batched.clone();
+        let mut edit = batched.edit_control_points(Some(&counters));
+        let euclidean = ControlPointForm::EuclideanRational;
+        let homogeneous = ControlPointForm::HomogeneousRational;
+        let point = Point3::new(1.0, 2.0, 3.0);
+        for (form, i, j, weight) in [
+            (euclidean, 0, 0, 0.5),
+            (homogeneous, 1, 1, NOW),
+            (euclidean, 0, 1, 0.25),
+            (euclidean, 1, 2, 0.75),
+        ] {
+            edit.set_control_point(form, i, j, point, weight).unwrap();
+            single.set_control_point(form, i, j, point, weight).unwrap();
+        }
+        assert_eq!(counters.surface_control_net_weight_passes(), 2);
+        assert_eq!(
+            batched.control_point_net().unwrap(),
+            single.control_point_net().unwrap()
+        );
     }
 
     #[test]
@@ -972,6 +1077,197 @@
         let t = r.expect("plane");
         assert!(t.plane.is_bilinear());
         assert!(t.trimming_curves.is_empty());
+    }
+
+    /// #26246 keeps the recognisers as upstream's: a revolved vase's meridian, an arc of
+    /// radius 41.1 about a centre 16 past the axis, is recognised as a surface of
+    /// revolution, not as a spindle torus.
+    #[test]
+    fn a_revolved_arc_is_recognised_as_a_surface_of_revolution() {
+        use crate::surface::surface::SurfaceKind;
+        let k = Kernel::default();
+        let frame = Axis2Placement::new(Point3::new(-16.0, 0.0, 33.0), Vec3::X, Vec3::Z);
+        let meridian = BSplineCurve::create_circle_segment(
+            3,
+            &frame,
+            41.1,
+            -4.0,
+            41.0,
+            NurbCircleParam::Quadratic,
+        )
+        .unwrap();
+        let rev = BSplineSurface::create_surf_of_revolution(
+            &k,
+            &meridian,
+            Point3::ZERO,
+            Vec3::Z,
+            360.0,
+            false,
+            None,
+        )
+        .unwrap();
+        let found = rev.recognised_analytic(&k).unwrap().unwrap();
+        assert!(
+            matches!(found.kind(), SurfaceKind::SurfOfRevolution(_)),
+            "{}",
+            found.type_string()
+        );
+    }
+
+    /// Regression for #30054: revolving a generator by 359.995..359.9999 deg must keep the
+    /// end meridian open at the requested angle rather than snapping it onto the start
+    /// meridian via `DEFAULT_ANGLE_TOL = 0.01` deg, while 360 deg still closes exactly.
+    #[test]
+    fn revolved_surface_keeps_near_full_turn_open() {
+        let k = Kernel::default();
+        let line = BSplineCurve::create_line_segment(
+            3,
+            Point3::new(30.0, 0.0, -5.0),
+            Point3::new(30.0, 0.0, 5.0),
+        )
+        .unwrap();
+        for angle_deg in [359.995_f64, 359.999, 359.9999] {
+            let rev = BSplineSurface::create_surf_of_revolution(
+                &k,
+                &line,
+                Point3::ZERO,
+                Vec3::Z,
+                angle_deg,
+                false,
+                None,
+            )
+            .unwrap();
+            let dom = rev.natural_uv_domain();
+            let p_start = rev.evaluate_point(dom.evaluate(0.0, 0.5)).unwrap();
+            let p_end = rev.evaluate_point(dom.evaluate(1.0, 0.5)).unwrap();
+            let want_slit = 2.0 * 30.0 * det::sin((360.0 - angle_deg).to_radians() * 0.5);
+            let got_slit = p_start.distance(p_end);
+            assert!(
+                (got_slit - want_slit).abs() < 1e-10,
+                "angle {angle_deg}: slit {got_slit:e} != expected {want_slit:e}"
+            );
+        }
+        let full = BSplineSurface::create_surf_of_revolution(
+            &k,
+            &line,
+            Point3::ZERO,
+            Vec3::Z,
+            360.0,
+            false,
+            None,
+        )
+        .unwrap();
+        let dom = full.natural_uv_domain();
+        let p_start = full.evaluate_point(dom.evaluate(0.0, 0.5)).unwrap();
+        let p_end = full.evaluate_point(dom.evaluate(1.0, 0.5)).unwrap();
+        assert_eq!(p_start, p_end, "360 deg revolution must close exactly");
+    }
+
+    /// #30032: revolving a large semicircle whose south pole sits at the world origin (radius at
+    /// least 9900 mm) must collapse the south-pole control row cleanly to a zero-derivative pole
+    /// (`su = 0`, matching the same sphere centred at the origin), while a long thin rod
+    /// parallel to the axis (radius `1e-6` mm, length `100000` mm) must NOT be collapsed.
+    #[test]
+    fn revolved_surface_collapses_origin_pole_without_collapsing_thin_rod() {
+        let k = Kernel::default();
+        // Semicircle of radius 10000 centred at (0, 0, 10000) from -90 deg to +90 deg in XZ:
+        // its south pole sits at (~-1.84e-12, 0, 0), within O(eps * R) of the Z axis.
+        let frame = Axis2Placement::new(
+            Point3::new(0.0, 0.0, 10000.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        );
+        let meridian = BSplineCurve::create_circle_segment(
+            3,
+            &frame,
+            10000.0,
+            -90.0,
+            90.0,
+            NurbCircleParam::Quadratic,
+        )
+        .unwrap();
+        let rev = BSplineSurface::create_surf_of_revolution(
+            &k,
+            &meridian,
+            Point3::new(0.0, 0.0, 10000.0),
+            Vec3::Z,
+            360.0,
+            false,
+            None,
+        )
+        .unwrap();
+        let surf = crate::surface::surface::Surface::from(rev);
+        let uv0 = surf
+            .natural_uv_domain_with_nurb(&k)
+            .unwrap()
+            .evaluate(0.0, 0.0);
+        let sing = surf.is_singularity(&k, uv0, 1e-5, true).unwrap();
+        assert!(
+            sing.singular,
+            "south pole at origin must be singular: {sing:?}"
+        );
+
+        // Negative control: a 100 m tall vertical line at radial distance 1e-6 mm from Z must
+        // keep its cylinder radius (not collapse to the axis).
+        let thin_line = BSplineCurve::create_line_segment(
+            3,
+            Point3::new(1e-6, 0.0, 0.0),
+            Point3::new(1e-6, 0.0, 100_000.0),
+        )
+        .unwrap();
+        let tube = BSplineSurface::create_surf_of_revolution(
+            &k,
+            &thin_line,
+            Point3::ZERO,
+            Vec3::Z,
+            360.0,
+            false,
+            None,
+        )
+        .unwrap();
+        let tube_surf = crate::surface::surface::Surface::from(tube);
+        let uv_mid = tube_surf
+            .natural_uv_domain_with_nurb(&k)
+            .unwrap()
+            .evaluate(0.25, 0.5);
+        let pt = tube_surf.evaluate_point(&k, uv_mid).unwrap();
+        let radial = (pt.x * pt.x + pt.y * pt.y).sqrt();
+        assert!(
+            (radial - 1e-6).abs() < 1e-11,
+            "thin rod radius must stay 1e-6 mm, got {radial:e}"
+        );
+
+        // Negative control (mixed-radius generator): a line from (5e-5, 0, 0) to (1e8, 0, 1)
+        // revolved about Z through the origin has max_radius = 1e8, yet the first row's
+        // genuine r = 5e-5 circle must be preserved (reaching (-5e-5, 0, 0) at half turn).
+        let funnel_line = BSplineCurve::create_line_segment(
+            3,
+            Point3::new(5e-5, 0.0, 0.0),
+            Point3::new(1e8, 0.0, 1.0),
+        )
+        .unwrap();
+        let funnel = BSplineSurface::create_surf_of_revolution(
+            &k,
+            &funnel_line,
+            Point3::ZERO,
+            Vec3::Z,
+            360.0,
+            false,
+            None,
+        )
+        .unwrap();
+        let funnel_surf = crate::surface::surface::Surface::from(funnel);
+        let dom = funnel_surf.natural_uv_domain_with_nurb(&k).unwrap();
+        // v = 0 is the (5e-5, 0, 0) row; u = 0.5 is half turn (180 deg).
+        let half_turn = funnel_surf
+            .evaluate_point(&k, dom.evaluate(0.5, 0.0))
+            .unwrap();
+        assert!(
+            (half_turn.x - (-5e-5)).abs() < 1e-9
+                && half_turn.y.abs() < 1e-9
+                && half_turn.z.abs() < 1e-9,
+            "mixed-radius generator's r = 5e-5 row must reach (-5e-5, 0, 0) at half turn, got {half_turn:?}"
+        );
     }
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

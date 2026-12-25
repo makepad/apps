@@ -109,6 +109,46 @@
         assert_eq!(s_oblique.uv_pd[1].x, -0.01);
         assert_eq!(e_oblique.uv_pd[1].x, -0.01);
 
+        // A span leaving a C0 knot line of a face whose surface is 24 times faster across its
+        // u max than along v (T-5017's shell, the drop's UV tolerances 2.6e-7 in u and 6.4e-6
+        // in v): it moves 8.5e-8 across over 1.15e-5 along, a radius of 2.6e-4 in (u, v)
+        // against a cusp scale of 2.2e-4 there (v range 2.16), so the (u, v) estimate alone
+        // flattens it. Measured on the surface the radius's ratio to the cusp scale is 24
+        // times smaller (1.2 / 24 = 0.05): the traced tangents stay. With equal UV tolerances
+        // (an isotropic surface) it is flattened as before, and so it is on a mildly uneven
+        // surface (ratio 3.9, below `UNEVEN_SURFACE_RATIO`), where widening would have kept it.
+        let leaving = || {
+            let dom = Extent2d::from_bounds(
+                1.903_438_645_633e-3,
+                49.417_920_425_33,
+                0.997_492_337_207_1,
+                51.582_055_205_03,
+            );
+            let mut s = DropPt::new(0.0, None);
+            let mut e = DropPt::new(1.404_719_4e-5, None);
+            s.uv_pd = [
+                Point2::new(0.997_492_285_485_9, 50.0),
+                Vec2::new(-6.095_279_6e-3, 0.824_578_66),
+            ];
+            e.uv_pd = [
+                Point2::new(0.997_492_200_156_2, 50.000_011_543_58),
+                Vec2::new(-6.095_057_7e-3, 0.824_565_59),
+            ];
+            (dom, s, e)
+        };
+        let (dom, mut s_leave, mut e_leave) = leaving();
+        assert!(!s_leave.fix_boundary_tangents(&dom, &mut e_leave, 2.611e-7, 6.353e-6, 1e-4));
+        assert_eq!(s_leave.uv_pd[1].x, -6.095_279_6e-3);
+        assert_eq!(e_leave.uv_pd[1].x, -6.095_057_7e-3);
+        let (dom, mut s_iso, mut e_iso) = leaving();
+        assert!(s_iso.fix_boundary_tangents(&dom, &mut e_iso, 2.611e-7, 2.611e-7, 1e-4));
+        assert_eq!(s_iso.uv_pd[1].x, 0.0);
+        assert_eq!(e_iso.uv_pd[1].x, 0.0);
+        let (dom, mut s_mild, mut e_mild) = leaving();
+        assert!(s_mild.fix_boundary_tangents(&dom, &mut e_mild, 2.611e-7, 3.9 * 2.611e-7, 1e-4));
+        assert_eq!(s_mild.uv_pd[1].x, 0.0);
+        assert_eq!(e_mild.uv_pd[1].x, 0.0);
+
         // Likewise a two-span polygon whose interior knot is within tolerance of
         // the boundary but whose neighbours lie mostly across it stays as it is.
         let mut polygon: Vec<_> = (0..=6)

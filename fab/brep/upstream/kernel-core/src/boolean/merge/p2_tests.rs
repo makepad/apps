@@ -410,4 +410,25 @@
         assert_eq!(r, None);
     }
 
+    #[test]
+    fn add_unique_and_remove_first_occurrences_preserve_exact_order() {
+        let mut list = vec![3u32, 1, 4, 1, 5];
+        let mut seen: BTreeSet<u32> = list.iter().copied().collect();
+        for x in [2, 1, 9, 4, 2, 6] {
+            add_unique(&mut list, &mut seen, x);
+        }
+        assert_eq!(list, vec![3, 1, 4, 1, 5, 2, 9, 6]);
+
+        let deleted = [1u32, 9, 99, 3, 1];
+        let mut expected = list.clone();
+        for f in &deleted {
+            if let Some(i) = expected.iter().position(|x| x == f) {
+                expected.remove(i);
+            }
+        }
+        remove_first_occurrences(&mut list, &deleted);
+        assert_eq!(list, expected);
+        assert_eq!(list, vec![4, 5, 2, 6]);
+    }
+
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

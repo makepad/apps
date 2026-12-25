@@ -152,6 +152,30 @@
     }
 
     #[test]
+    fn the_least_turn_between_two_directions_is_about_their_cross_product() {
+        let (axis, angle) = turn_between([1.0, 0.0, 0.0], [0.0, 2.0, 0.0]).unwrap();
+        assert_eq!(axis, [0.0, 0.0, 1.0]);
+        assert!((angle - std::f64::consts::FRAC_PI_2).abs() < 1e-15);
+        assert_eq!(
+            turn_between([0.0, 3.0, 0.0], [0.0, 1.0, 0.0]),
+            Some(([0.0, 0.0, -1.0], 0.0))
+        );
+        // Opposite off the axes, with rounding noise: a half turn about an axis square to `from`.
+        let from = [0.36, 0.48, 0.8];
+        let to = [-0.36, -0.48, -0.800_000_000_000_000_2];
+        let (axis, angle) = turn_between(from, to).unwrap();
+        assert!((angle - std::f64::consts::PI).abs() < 1e-7, "{angle}");
+        let along = axis[0] * from[0] + axis[1] * from[1] + axis[2] * from[2];
+        let squared = axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2];
+        assert!(
+            along.abs() < 1e-12 && (squared - 1.0).abs() < 1e-12,
+            "{axis:?}"
+        );
+        assert_eq!(turn_between([0.0; 3], [0.0, 1.0, 0.0]), None);
+        assert_eq!(turn_between([0.0, 1.0, 0.0], [f64::NAN, 0.0, 0.0]), None);
+    }
+
+    #[test]
     fn signed_unit_angle_keeps_the_axis_order_and_half_turn_direction() {
         let (normal, start, end) = ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
         assert_eq!(
@@ -699,6 +723,17 @@
             ),
             Some(0.0)
         );
+    }
+
+    /// The box test is the kernel's ([`Extent3d::may_reach_point`], tested there), on the box
+    /// and point as given (#29324).
+    #[test]
+    fn point_may_reach_box_forwards_to_the_kernel() {
+        let (min, max) = ([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+        assert!(point_may_reach_box(min, max, [11.0, 5.0, 5.0], 1.0));
+        assert!(!point_may_reach_box(min, max, [11.1, 5.0, 5.0], 1.0));
+        assert!(!point_may_reach_box(min, max, [5.0, 5.0, -2.0], 1.0));
+        assert!(point_may_reach_box(min, max, [f64::NAN, 5.0, 5.0], 1.0));
     }
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

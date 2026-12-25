@@ -15,6 +15,11 @@
         assert!(sphere_radius_valid(OP_SPHERE, 5.0).is_ok());
         assert!(sphere_radius_valid(OP_SPHERE, -5.0).is_err());
         assert!(sphere_radius_valid(OP_SPHERE, 0.0).is_err());
+        assert!(torus_radii_valid(OP_TORUS, 10.0, 2.0).is_ok());
+        assert!(torus_radii_valid(OP_TORUS, 2.0, 2.0).is_ok());
+        assert!(torus_radii_valid(OP_TORUS, 10.0, 0.0).is_err());
+        assert!(torus_radii_valid(OP_TORUS, 0.0, 2.0).is_err());
+        assert!(torus_radii_valid(OP_TORUS, 1.0, 2.0).is_err());
         assert!(cone_dims_valid(0.0, 1.0, 1.0));
         assert!(!cone_dims_valid(0.0, 0.0, 1.0));
         assert!(!cone_dims_valid(-1.0, 10.0, 20.0));
@@ -143,10 +148,9 @@
 
     /// The horn torus (minor radius equal to the major radius) is still built, as before:
     /// its tube touches the axis at one point and does not cross it, and its volume is
-    /// the closed form `2 pi^2 R r^2`. A radius that is not above `SM_EFF_ZERO` is still
-    /// refused where it was, by the torus surface, and not as a tube across the axis.
+    /// the closed form `2 pi^2 R r^2`.
     #[test]
-    fn the_horn_torus_is_still_built_and_a_radius_not_above_zero_still_refused() {
+    fn the_horn_torus_is_still_built() {
         let k = &mut Kernel::default();
         let mut whole = create_torus(k, o(), 2.0, 2.0).unwrap();
         let volume =
@@ -155,14 +159,60 @@
         assert!((volume - exact).abs() <= 1e-6 * exact, "{volume} {exact}");
         let part = create_partial_torus(k, o(), 2.0, 2.0, 0.0, 90.0).unwrap();
         assert!(!part.face_list().is_empty());
-        for (major, minor) in [(5.0, 0.0), (5.0, -1.0), (-1.0, 0.5), (0.0, 0.5)] {
-            let error = create_torus(k, o(), major, minor).expect_err("a radius not above zero");
-            assert_eq!(
-                error.operation(),
-                "surface::torus::Torus::create_canonical",
-                "{major} {minor}: {error:?}"
-            );
+    }
+
+    /// Both torus builders refuse a major or minor radius that is not finite and above
+    /// `SM_EFF_ZERO` as invalid input naming that radius, at the entry point: the
+    /// issue's (5, 0), (5, -1), (-1, 0.5) and (0, 0.5), which the torus surface used to
+    /// refuse with a status that named neither, the limit itself, and the non-finite
+    /// values. When both are wrong the major radius is named.
+    #[test]
+    fn a_torus_radius_not_above_zero_is_refused_naming_the_radius() {
+        let k = &mut Kernel::default();
+        let major_wrong = [
+            (-1.0, 0.5),
+            (0.0, 0.5),
+            (-EFF_ZERO, 0.5),
+            (EFF_ZERO, 0.5),
+            (f64::NAN, 0.5),
+            (f64::INFINITY, 0.5),
+            (f64::NEG_INFINITY, 0.5),
+            (0.0, 0.0),
+        ];
+        let minor_wrong = [
+            (5.0, 0.0),
+            (5.0, -1.0),
+            (5.0, -EFF_ZERO),
+            (5.0, EFF_ZERO),
+            (5.0, 0.5 * EFF_ZERO),
+            (5.0, f64::NAN),
+            (5.0, f64::INFINITY),
+            (5.0, f64::NEG_INFINITY),
+        ];
+        for (cases, named, other) in [
+            (&major_wrong[..], "radius_major", "radius_minor"),
+            (&minor_wrong[..], "radius_minor", "radius_major"),
+        ] {
+            for &(major, minor) in cases {
+                for built in [
+                    create_torus(k, o(), major, minor),
+                    create_partial_torus(k, o(), major, minor, 0.0, 90.0),
+                ] {
+                    match built {
+                        Err(SolidError::InvalidInput { reason, .. }) => assert!(
+                            reason.contains(named) && !reason.contains(other),
+                            "{major} {minor}: {reason}"
+                        ),
+                        Err(other) => panic!("{major} {minor}: refused as {other:?}"),
+                        Ok(_) => panic!("{major} {minor}: built a body"),
+                    }
+                }
+            }
         }
+        // the least radius above the limit is not refused for its radius
+        let least = EFF_ZERO * (1.0 + 2.0 * f64::EPSILON);
+        assert!(torus_radii_valid(OP_TORUS, 5.0, least).is_ok());
+        assert!(torus_radii_valid(OP_TORUS, least, least).is_ok());
     }
 
     #[test]

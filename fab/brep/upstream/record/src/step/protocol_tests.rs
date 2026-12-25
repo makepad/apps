@@ -27,6 +27,26 @@
         );
     }
 
+    /// What a written file declares, spelled out: the identifiers from MBx-IF's table of EXPRESS
+    /// schemas and the years of ISO 10303-242:2014, :2020, :2022 and :2025. Each reads back as
+    /// its own edition.
+    #[test]
+    fn each_edition_is_declared_by_its_identifier_and_year() {
+        for (edition, id, year) in [
+            (Ap242Edition::First, "1 0 10303 442 1 1 4", 2014),
+            (Ap242Edition::Second, "1 0 10303 442 3 1 4", 2020),
+            (Ap242Edition::Third, "1 0 10303 442 4 1 4", 2022),
+            (Ap242Edition::Fourth, "1 0 10303 442 7 1 4", 2025),
+        ] {
+            assert_eq!((edition.schema(), edition.year()), (ap242(id), year));
+            assert_eq!(
+                of(&[&edition.schema()]),
+                known(Protocol::Ap242(Some(edition)))
+            );
+        }
+        assert_eq!(Ap242Edition::default(), Ap242Edition::First);
+    }
+
     #[test]
     fn ap203_and_ap214_by_name() {
         for name in AP203 {

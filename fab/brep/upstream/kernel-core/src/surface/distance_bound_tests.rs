@@ -905,6 +905,62 @@
         assert_eq!(bound(1e15), local);
     }
 
+    #[test]
+    fn surface_solve_keeps_the_conservative_plane_bound_for_a_distant_tangent_origin() {
+        let k = Kernel::default();
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let surface = Surface::from(Plane::new(
+            Point3::new(2e15, 0.0, 0.0),
+            Vec3::X,
+            Vec3::Y,
+            Vec2::new(1.0, 1.0),
+            &domain,
+        ));
+        let point = Point3::new(0.0, 0.0, 2.0);
+        // The shared bound subtracts gamma(10) * 6 * 2e15, which exceeds the
+        // exact distance of 2. It therefore cannot certify discarding this candidate.
+        let bound = surface_solve_distance_lower_bound(&k, &surface, &domain, point, 1.0).unwrap();
+        assert_eq!(bound, Some(0.0));
+    }
+
+    #[test]
+    fn plane_depth_ignores_a_distant_tangent_origin_and_keeps_its_side() {
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let plane = Plane::new(
+            Point3::new(2e15, 0.0, 0.0),
+            Vec3::X,
+            Vec3::Y,
+            Vec2::new(1.0, 1.0),
+            &domain,
+        );
+        let front = Point3::new(0.0, 0.0, 2.0);
+        let back = Point3::new(0.0, 0.0, -2.0);
+        for (point, reverse) in [(front, false), (back, true)] {
+            let depth = plane_side_distance_lower_bound(&plane, point, reverse).unwrap();
+            assert!(depth > 1.999999999 && depth <= 2.0, "{depth}");
+            assert_eq!(
+                plane_side_distance_lower_bound(&plane, point, !reverse),
+                Some(0.0)
+            );
+        }
+    }
+
+    #[test]
+    fn plane_depth_bounds_a_normal_whose_squared_length_is_subnormal() {
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        // A failed canonical placement leaves X as Z and retains the supplied Y.
+        let plane = Plane::new(
+            Point3::ZERO,
+            Vec3::ZERO,
+            Vec3::new(0.0, 2.5e-162, 0.0),
+            Vec2::new(1.0, 1.0),
+            &domain,
+        );
+        let depth =
+            plane_side_distance_lower_bound(&plane, Point3::new(-1.0, 0.0, 0.0), false).unwrap();
+        assert!(depth > 0.999999999 && depth <= 1.0, "{depth}");
+    }
+
     /// A sphere of radius 1000 about (1, 2, 3): from its centre, 5 from it, on it (a 3-4-5
     /// point, 600 and 800 off), and 200 outside it, the bound is at most the exact distance and
     /// within a millionth of a micrometre of it per millimetre of size (#27213: the patch bound
@@ -1130,6 +1186,25 @@
                 );
             }
         }
+        // one patch at a time: each the same bits as among every patch's, and the rectangles
+        // theirs, without a box
+        let rects = patches.rectangles().unwrap();
+        for p in [Point3::new(2.0, 1.0, 4.0), Point3::new(-3.0, 0.5, 1.0)] {
+            let (all, slack) = patches.pieces_about(None, p).unwrap();
+            assert_eq!(rects.len(), all.len());
+            assert_eq!(patches.slack().to_bits(), slack.to_bits());
+            for (i, (whole, rect)) in all.into_iter().zip(&rects).enumerate() {
+                let one = patches.piece_about(i, p).unwrap();
+                assert_eq!(
+                    bits((vec![one], slack)),
+                    bits((vec![whole.clone()], slack)),
+                    "{i}"
+                );
+                assert_eq!(rect.map(f64::to_bits), whole.uv.map(f64::to_bits), "{i}");
+            }
+            let past = patches.piece_about(rects.len(), p).unwrap_err();
+            assert!(past.is_defect(), "{past:?}");
+        }
     }
 
     /// A procedural blend evaluates on its definition, which its net is within its bound of:
@@ -1334,6 +1409,20 @@
         let d = surface_distance_lower_bound(&k, &s, Some(&tiny), p, 0.0).unwrap();
         // the surface over the tiny box is within its size of `at`: no nearer than 1e-3 less it
         assert!(d <= 1e-3 + 1e-12, "{d}");
+    }
+
+    /// Coefficients 0 and 4 within 1 can be 1 and 3: the quotient is off by a third, exactly.
+    /// The nearest number to a third is below it, so the bound is above that one. Weights
+    /// within their error of 0 have no bound.
+    #[test]
+    fn a_quotients_error_bound_is_not_below_the_error() {
+        let bound = quotient_error(1.0, 4.0, 0.0).unwrap();
+        assert!(bound > 1.0 / 3.0 && bound < 1.0 / 3.0 + 1e-12, "{bound:e}");
+        // 2 and 4 within 1, the quotient 0.5 at most: 3 / 3 against 2 / 4 is off by a half
+        let bound = quotient_error(1.0, 4.0, 0.5).unwrap();
+        assert!((0.5..0.5 + 1e-12).contains(&bound), "{bound:e}");
+        assert!(quotient_error(1.0, 1.0, 0.0).is_none());
+        assert!(quotient_error(2.0, 1.0, 0.0).is_none());
     }
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

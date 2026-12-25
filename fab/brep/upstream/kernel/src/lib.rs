@@ -6,6 +6,12 @@
 #![forbid(unsafe_code)]
 
 pub use solidcore_blend::blend;
+pub use solidcore_develop::develop;
 pub use solidcore_kernel::*;
+pub use solidcore_local::{
+    cone_plug, flat_cap, gap_wedge, line_layers, line_split, open_direction, vertex_chamfer,
+};
+pub use solidcore_numerics as numerics;
 pub use solidcore_offset::{offset, topology};
 pub use solidcore_sweep::{prism, sweep};
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): D3.

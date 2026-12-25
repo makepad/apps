@@ -18,6 +18,37 @@
         c
     }
 
+    #[test]
+    fn full_turn_sweep_keeps_generators_beside_the_seam() {
+        for end in [450.0, 449.0] {
+            let cone = Cone::new_cylinder_bounded(
+                Vec3::ZERO,
+                Vec3::X,
+                Vec3::Y,
+                4.0,
+                90.0,
+                end,
+                2.0,
+                false,
+                false,
+                false,
+            );
+            for gap in [5e-6, 1e-7, 1e-8] {
+                // The radial frame is (X, Y), with axis Z. On a radius-four
+                // circle, x = gap gives theta = 90 - asin(gap / 4) degrees.
+                // At gap = 5e-6 this is about 89.99992838 degrees: outside
+                // [90, 449], even modulo 360, but inside the full turn.
+                // The smaller gaps are also outside by more than 3.6e-8 degrees.
+                let direction = Vec3::new(gap, sqrt(16.0 - gap * gap), 0.0);
+                assert_eq!(
+                    angle_in_sweep(&cone, Vec3::Z, direction, 3.6e-8).unwrap(),
+                    end == 450.0,
+                    "gap={gap}, end={end}"
+                );
+            }
+        }
+    }
+
     fn axial_domain(k: &Kernel, c: &Cone, min: f64, max: f64) -> Extent2d {
         let step = c.rev().step_uv_domain();
         Extent2d::from_points(
@@ -514,6 +545,94 @@
         assert!(wall_section(&k, &c, 4.0, PlaneOwner::NoFace, bare)
             .curves_3d
             .is_empty());
+    }
+
+    /// #31988: a plane leaning 1e-6 rad off the axis of the radius-3 cylinder along z, from 0
+    /// to 12, past the parallel test's angle (3.6e-8): x = 3 - dip + 1e-6 z, so it dips `dip`
+    /// into the wall at z = 0 and stands `1.2e-5 - dip` off it at z = 12. Its section is an
+    /// ellipse of major radius 3 / 1e-6. With the dip and the stand-off both within a face's
+    /// zone tolerance (1e-5) the plane holds the generator x = 3 and touches the wall along it:
+    /// one tangent line on x = 3, y = 0. Bare surfaces keep the ellipse, and so does a face's
+    /// wall the plane dips into by 3e-5, past the zone. A patch of the plane over y = 0.003 to
+    /// 0.007 leaves the generator out but holds the ellipse's crossings, from y = 0.006 at
+    /// z = 0: those are kept.
+    #[test]
+    fn a_plane_leaning_a_hair_off_a_cylinders_axis_touches_its_wall_within_the_zone() {
+        let k = Kernel::default();
+        let mut c = Cone::new_cylinder_bounded(
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            3.0,
+            0.0,
+            360.0,
+            12.0,
+            false,
+            false,
+            false,
+        );
+        c.make_nurb(&k).unwrap();
+        let normal = Vec3::new(1.0, 0.0, -1e-6).unitize_or_z();
+        let cut_in = |dip: f64, zone: Option<f64>, patch: Option<[f64; 2]>| {
+            let origin = Vec3::new(3.0 - dip, 0.0, 0.0);
+            let plane = Plane::from_normal(origin, normal);
+            let plane_domain = match patch {
+                None => Extent2d::from_bounds(-20.0, -20.0, 20.0, 20.0),
+                Some([y0, y1]) => {
+                    let (u_axis, v_axis) = (plane.position().x_axis(), plane.position().y_axis());
+                    let corners = [[y0, 0.0], [y0, 12.0], [y1, 0.0], [y1, 12.0]]
+                        .map(|[y, z]| Vec3::new(3.0, y, z) - origin)
+                        .map(|d| [d.dot(u_axis), d.dot(v_axis)]);
+                    let lo = |i: usize| corners.iter().map(|c| c[i]).fold(f64::INFINITY, f64::min);
+                    let hi = |i: usize| {
+                        corners
+                            .iter()
+                            .map(|c| c[i])
+                            .fold(f64::NEG_INFINITY, f64::max)
+                    };
+                    Extent2d::from_bounds(lo(0), lo(1), hi(0), hi(1))
+                }
+            };
+            let (more, out) = c
+                .intersect_with_plane_owned(
+                    &k,
+                    &axial_domain(&k, &c, 0.0, 12.0),
+                    &plane,
+                    PlaneOwner::NoFace,
+                    &plane_domain,
+                    None,
+                    [zone, zone],
+                )
+                .unwrap();
+            assert!(!more);
+            out
+        };
+        let cut = |dip: f64, zone: Option<f64>| cut_in(dip, zone, None);
+        let zone = Some(1e-5);
+        let out = cut(6e-6, zone);
+        assert_eq!(out.curve_types, vec![TsectCurveType::Tangent]);
+        let CurveKind::Line(line) = out.curves_3d[0].kind() else {
+            panic!("expected an analytic line");
+        };
+        let ivl = line.natural_interval();
+        for t in [ivl.min(), ivl.max()] {
+            let p = line.evaluate_point(t);
+            assert!((p.x - 3.0).abs() < 1e-5 && p.y.abs() < 1e-9, "{p:?}");
+        }
+        for (dip, zone) in [(6e-6, None), (3e-5, zone)] {
+            let out = cut(dip, zone);
+            assert!(
+                !out.curves_3d.is_empty() && !out.curve_types.contains(&TsectCurveType::Tangent),
+                "dip {dip} zone {zone:?}: {:?}",
+                out.curve_types
+            );
+        }
+        let out = cut_in(6e-6, zone, Some([0.003, 0.007]));
+        assert!(
+            !out.curves_3d.is_empty() && !out.curve_types.contains(&TsectCurveType::Tangent),
+            "patch off the generator: {:?}",
+            out.curve_types
+        );
     }
 
     /// The wall face of the radius-3 cylinder along z swept over `start`..`end` degrees.
@@ -1039,6 +1158,150 @@
             "more={more} curve_types={:?}",
             out.curve_types
         );
+    }
+
+    /// Two externally tangent cylinders shifted back to the origin from `1e5` keep their
+    /// tangent line across the `~5e-12` coordinate quantization rounding when the kernel
+    /// records the origin shift scale, while a genuine `1e-7` gap still produces no line.
+    #[test]
+    fn parallel_tangent_cylinders_keep_line_across_origin_shift_rounding() {
+        let k = Kernel::default();
+        let make_pin = |origin: Vec3| {
+            let mut c = Cone::new_cylinder_bounded(
+                origin,
+                Vec3::X,
+                Vec3::Y,
+                0.07,
+                0.0,
+                360.0,
+                0.3,
+                false,
+                false,
+                false,
+            );
+            c.make_nurb(&k).unwrap();
+            c
+        };
+        let a = make_pin(Vec3::new(0.0, -0.07, -0.14));
+        let b_roundoff = make_pin(Vec3::new(0.0, 0.07 + 5e-12, -0.14));
+        let b_apart = make_pin(Vec3::new(0.0, 0.07 + 1e-7, -0.14));
+        let da = a.rev().base().natural_uv_domain();
+        let db_r = b_roundoff.rev().base().natural_uv_domain();
+        let db_a = b_apart.rev().base().natural_uv_domain();
+
+        // Without an active origin shift scale, 5e-12 > 2 * EFF_ZERO drops the line.
+        let (more0, out0) = a
+            .intersect_with_cone(&k, &da, &b_roundoff, &db_r, Some(5e-6))
+            .unwrap();
+        assert!(!more0);
+        assert!(out0.curves_3d.is_empty());
+
+        // With origin_shift_scale = 1e5, the quantization rounding is covered, while 1e-7
+        // separation still produces no tangent line.
+        k.caches.origin_shift_scale.set(1e5);
+        let (more1, out1) = a
+            .intersect_with_cone(&k, &da, &b_roundoff, &db_r, Some(5e-6))
+            .unwrap();
+        assert!(!more1);
+        assert_eq!(out1.curves_3d.len(), 1);
+        assert_eq!(out1.curve_types, vec![TsectCurveType::Tangent]);
+
+        let (more2, out2) = a
+            .intersect_with_cone(&k, &da, &b_apart, &db_a, Some(5e-6))
+            .unwrap();
+        assert!(!more2);
+        assert!(out2.curves_3d.is_empty());
+        k.caches.origin_shift_scale.set(0.0);
+    }
+
+    /// #33610: the cone from radius 1 at z = 0 to radius 2 at z = 1 (axis z, apex at
+    /// z = -1, slope 1) and the plane x = 1, tangent to its narrow rim at (1, 0, 0), meet in
+    /// the hyperbola `(1, sinh u, cosh u - 1)` (`section_touching_a_rim`, `a = b = 1`). A
+    /// patch of the plane on the outer side of the hyperbola's tangent at `u = 1/2` (its
+    /// side along that tangent, the patch on the side away from the branch) meets the
+    /// section in that tangent point only: the trim's point piece, a touch. Its interval is
+    /// the point curve's `[0, 1]`, inside the hyperbola's `±acosh 2`, so the vertex check
+    /// passed it and it was typed a crossing. A patch the branch runs through keeps its arc
+    /// as a crossing.
+    #[test]
+    fn a_rim_section_grazing_a_side_of_the_plane_from_outside_is_a_touch() {
+        let k = Kernel::default();
+        let mut c = Cone::new_bounded(
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            1.0,
+            2.0,
+            0.0,
+            360.0,
+            1.0,
+            false,
+            false,
+            false,
+        );
+        c.make_nurb(&k).unwrap();
+        let wall = axial_domain(&k, &c, 0.0, 1.0);
+        let zone = Some(1e-5);
+        let (sh, ch) = (det::sinh(0.5), det::cosh(0.5));
+        let touch = Vec3::new(1.0, sh, ch - 1.0);
+        // the plane's u along the tangent there, its v away from the branch's outer side,
+        // so its normal is +x
+        let n = sqrt(ch * ch + sh * sh);
+        let along = Vec3::new(0.0, ch / n, sh / n);
+        let toward = Vec3::new(0.0, -sh / n, ch / n);
+        let section = |domain: Extent2d| {
+            let mut plane = Plane::new(
+                touch,
+                along,
+                toward,
+                crate::geom::vector2d::Vec2::new(1.0, 1.0),
+                &domain,
+            );
+            plane.make_nurb().unwrap();
+            let (more, out) = c
+                .intersect_with_plane_owned(
+                    &k,
+                    &wall,
+                    &plane,
+                    PlaneOwner::Face(zone),
+                    &domain,
+                    None,
+                    [None, zone],
+                )
+                .unwrap();
+            assert!(!more);
+            out
+        };
+
+        // the patch below the tangent: one touch at the tangent point
+        let out = section(Extent2d::from_bounds(-1.0, -1.0, 1.0, 0.0));
+        assert_eq!(out.curves_3d.len(), 1, "{:?}", out.curve_types);
+        assert_eq!(out.curve_types, [TsectCurveType::Touching]);
+        let point = &out.curves_3d[0];
+        assert!(point.is_degenerate(&k, EFF_ZERO, None).unwrap());
+        let ivl = point.natural_interval();
+        let p = point.evaluate_point(&k, ivl.mid()).unwrap();
+        // A graze is a double root: the trim's tolerance (`EFF_ZERO_SQRT`, no approximation
+        // tolerance given) holds the point within it of the side, and so along the side
+        // within `sqrt(2 R tol)` of the tangent point, `R = (sh^2 + ch^2)^(3/2)` the radius
+        // of curvature there. On the hyperbola: `x = 1`, `(1 + z)^2 - y^2 = 1`.
+        let tol = EFF_ZERO_SQRT;
+        let radius = n * n * n;
+        assert!((p - touch).dot(toward).abs() <= tol, "{p:?}");
+        assert!(p.distance(touch) <= sqrt(2.0 * radius * tol), "{p:?}");
+        assert!((p.x - 1.0).abs() < 1e-12, "{p:?}");
+        assert!(
+            ((1.0 + p.z) * (1.0 + p.z) - p.y * p.y - 1.0).abs() < 1e-9,
+            "{p:?}"
+        );
+
+        // the patch across the tangent: the hyperbola's arc through it, a crossing
+        let out = section(Extent2d::from_bounds(-1.0, -1.0, 1.0, 0.1));
+        assert!(!out.curves_3d.is_empty());
+        for (curve, kind) in out.curves_3d.iter().zip(&out.curve_types) {
+            assert!(!curve.is_degenerate(&k, EFF_ZERO, None).unwrap());
+            assert_eq!(*kind, TsectCurveType::Crossing);
+        }
     }
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

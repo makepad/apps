@@ -325,6 +325,22 @@
         );
     }
 
+    #[test]
+    fn unanchored_chain_wedge_variation_triggers_stationwise_past_tolerance() {
+        let right = 0.5 * crate::math::PI;
+        let size = ChamferSize::Distances([0.2, 0.2]);
+        let tol = 0.5e-5;
+
+        // Constant wedge (or tiny fitting noise well below tolerance) stays constant-offset.
+        let uniform = [right, right + 1e-8, right];
+        assert!(!unanchored_chain_offsets_vary(&uniform, &[0, 1, 2], size, tol).unwrap());
+
+        // Rim crossing from a flat top (90 deg) onto cylindrical rounds (~31.8 deg) varies
+        // far past tolerance and triggers station-wise equal-setback solving (#30528).
+        let rim = [right, right, 31.79_f64.to_radians()];
+        assert!(unanchored_chain_offsets_vary(&rim, &[0, 1, 2], size, tol).unwrap());
+    }
+
     /// A chain's offsets on curves are one decision for all its edges: offsets of 1, 1 + 2^-16
     /// and 1 + 2 * 2^-16 spread 2^-15 = 3.1e-5, past a 2e-5 tolerance, so no edge takes them,
     /// though the middle one is within the tolerance of each of the others (and was taken from
@@ -457,6 +473,22 @@
             10.0,
             tol
         ));
+    }
+
+    /// A cylinder of radius 1 under a cone falling 0.625 out per 1 up: the wedge at the rim is
+    /// `w` with `tan(pi - w) = 0.625`. Setbacks 0.25 and 0.00125 have the offsets
+    /// `[(d2 - d1 cos w) / sin w, (d1 - d2 cos w) / sin w]`, about `[0.402, 0.474]`, which
+    /// move by less than 1 per radian of `w`. So a wedge 1e-12 off (two arcs of one rim
+    /// measured apart) keeps them within 5e-7, and the wedge of a cone falling 0.375 per 1
+    /// up, 0.2 rad away, does not.
+    #[test]
+    fn a_rim_s_arcs_share_offsets_only_where_their_wedges_give_the_same() {
+        let size = ChamferSize::Distances([0.25, 0.00125]);
+        let w = crate::math::PI - det::atan(0.625);
+        assert!(offsets_agree(size, w + 1e-12, w, 0.5e-6));
+        let other = crate::math::PI - det::atan(0.375);
+        assert!(!offsets_agree(size, other, w, 0.5e-6));
+        assert!(!offsets_agree(size, w, other, 0.5e-6));
     }
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

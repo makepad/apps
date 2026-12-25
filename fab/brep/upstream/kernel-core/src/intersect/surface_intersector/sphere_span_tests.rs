@@ -98,6 +98,43 @@
         }
     }
 
+    /// A span asked again is answered from the surface's memo with what certifying it again
+    /// gives, certified or not; an exact copy shares the memo, a clone starts empty; a kernel
+    /// that does not memoise keeps nothing; a plane is not kept.
+    #[test]
+    fn a_kept_span_certificate_is_the_fresh_one() {
+        let on = Kernel {
+            memoize_curve_caches: true,
+            ..Kernel::default()
+        };
+        let off = Kernel {
+            memoize_curve_caches: false,
+            ..Kernel::default()
+        };
+        let s = ball(&on);
+        let (uv, xyz) = spans(&on, &s, Point2::new(0.05, 0.3), Point2::new(0.1, 0.4));
+        for tol in [1e-2, 1e-9] {
+            let fresh = sphere_span_image(&s, uv, xyz, tol);
+            assert_eq!(sphere_span_image_kept(&on, &s, uv, xyz, tol), fresh);
+            assert_eq!(sphere_span_image_kept(&on, &s, uv, xyz, tol), fresh);
+        }
+        assert!(matches!(
+            sphere_span_image(&s, uv, xyz, 1e-2),
+            SpanImage::Certified(_)
+        ));
+        assert!(matches!(
+            sphere_span_image(&s, uv, xyz, 1e-9),
+            SpanImage::NotCertified(_)
+        ));
+        assert_eq!(s.continuity_memo().sphere_spans().len(), 2);
+        let copy = s.clone_for_evaluation().unwrap();
+        assert_eq!(copy.continuity_memo().sphere_spans().len(), 2);
+        assert_eq!(s.clone().continuity_memo().sphere_spans().len(), 0);
+        let t = ball(&off);
+        let _ = sphere_span_image_kept(&off, &t, uv, xyz, 1e-2);
+        assert_eq!(t.continuity_memo().sphere_spans().len(), 0);
+    }
+
     /// A span whose UV Hermite crosses the seam u = 0, so the evaluator clamps part of it to
     /// u = 0: the bound holds the clamped image's distances, and below them there is no
     /// certificate.

@@ -452,23 +452,42 @@ pub fn plane_section(point: Point3, normal: Vec3, q: &BlendQuadric) -> Result<Co
     plane_section_near(point, normal, q, point)
 }
 
-/// [`plane_section`] anchored near `near`: when `L` is below `EFF_ZERO * dscale` (a
-/// near-parabolic section, e.g. a shallow cone cut parallel to a generator), the small-`L`
-/// linearization expands `(y - pv)^2` around `near` projected onto the plane instead of
-/// around `point`, so the dropped `L y^2` remainder stays local to `near` and does not depend
-/// on where `point` lies in the plane (#25714).
+/// The frame a plane's section of a rotational quadric is diagonal in, and the section's
+/// coefficients in it, shared by [`plane_section_near`] and [`AnchoredSection`].
+#[derive(Debug, Clone, Copy)]
+struct SectionFrame {
+    /// The plane's unit normal.
+    normal: Vec3,
+    /// The principal direction square to the quadric's axis.
+    u: Vec3,
+    /// The principal direction in the plane of the axis and the normal.
+    v: Vec3,
+    /// The radial coefficient R.
+    radial: f64,
+    /// The axial coefficient H.
+    axial: f64,
+    /// The quadric's constant.
+    k0: f64,
+    /// The axis along `v`.
+    s: f64,
+    /// The axis along the normal.
+    t: f64,
+    /// The coefficient along `u`, R.
+    l0: f64,
+    /// The coefficient along `v`, `R t^2 + H s^2`.
+    l1: f64,
+    /// The cross term `(H - R) s t`.
+    coupling: f64,
+}
+
+/// The [`SectionFrame`] of the plane with `normal` through `q`.
 ///
 /// # Errors
 ///
-/// [`BlendFailure::SectionNotConic`] when the plane and quadric do not meet in a conic, or
-/// unitisation errors on degenerate directions.
+/// [`BlendFailure::SectionNotConic`] for a quadric without a rotational form; unitisation
+/// errors on degenerate directions.
 #[allow(clippy::many_single_char_names)]
-pub fn plane_section_near(
-    point: Point3,
-    normal: Vec3,
-    q: &BlendQuadric,
-    near: Point3,
-) -> Result<Conic> {
+fn section_frame(normal: Vec3, q: &BlendQuadric) -> Result<SectionFrame> {
     // A rotational quadric has radial coefficient R and axial coefficient H.
     // Use the cutting plane's principal directions: u perpendicular to the
     // quadric's axis, v in the plane containing that axis and the plane normal.
@@ -526,6 +545,51 @@ pub fn plane_section_near(
     let (s, t) = (axis.dot(v), axis.dot(normal));
     let (l0, l1) = (radial, radial * t * t + axial * s * s);
     let coupling = (axial - radial) * s * t;
+    Ok(SectionFrame {
+        normal,
+        u,
+        v,
+        radial,
+        axial,
+        k0,
+        s,
+        t,
+        l0,
+        l1,
+        coupling,
+    })
+}
+
+/// [`plane_section`] anchored near `near`: when `L` is below `EFF_ZERO * dscale` (a
+/// near-parabolic section, e.g. a shallow cone cut parallel to a generator), the small-`L`
+/// linearization expands `(y - pv)^2` around `near` projected onto the plane instead of
+/// around `point`, so the dropped `L y^2` remainder stays local to `near` and does not depend
+/// on where `point` lies in the plane (#25714).
+///
+/// # Errors
+///
+/// [`BlendFailure::SectionNotConic`] when the plane and quadric do not meet in a conic, or
+/// unitisation errors on degenerate directions.
+#[allow(clippy::many_single_char_names)]
+pub fn plane_section_near(
+    point: Point3,
+    normal: Vec3,
+    q: &BlendQuadric,
+    near: Point3,
+) -> Result<Conic> {
+    let SectionFrame {
+        normal,
+        u,
+        v,
+        radial,
+        axial,
+        k0,
+        s,
+        t,
+        l0,
+        l1,
+        coupling,
+    } = section_frame(normal, q)?;
     let p = q.point - point;
     let (pu, pv, pn) = (p.dot(u), p.dot(v), p.dot(normal));
     let dscale = max2(l0.abs(), l1.abs());
@@ -758,6 +822,198 @@ pub fn conic_segment(k: &Conic, t0: f64, t1: f64) -> Segment {
             ],
         },
         w: vec![1.0, w, 1.0],
+    }
+}
+
+/// How far a central conic's spine segments may be from their own size before they are built
+/// from an [`AnchoredSection`] instead (#28718): [`Conic::construction_ratio`] above it.
+///
+/// Built about the centre, a segment's points carry rounding at the conic's size, `ratio`
+/// times the spine's, while the exact check of the spine on the faces' offsets allows rounding
+/// at the spine's size. Measured on a cone cut near a generator (the test
+/// `a_plane_all_but_parallel_to_a_cones_generator_has_segments_the_exact_check_accepts`), they
+/// use 0.10 of the check at ratio 4, 0.30 at 14 and 0.33 at 40, and fail from about 130; the
+/// anchored segments use at most 0.05 at every ratio. At 16 the central segments that stay
+/// keep two thirds of the check in hand, and every conic round of the fillet suites, ratio
+/// 6.4 at most, keeps the segments it had.
+pub const ANCHOR_RATIO: f64 = 16.0;
+
+impl Conic {
+    /// The size of the conic's construction against `size`, the size of the spine built from
+    /// it (the largest coordinate size of its points): `(|C| + |A1| + |A2|) / size`, the
+    /// rounding of its points against what the spine's own coordinates carry (see
+    /// [`ANCHOR_RATIO`]).
+    #[must_use]
+    pub fn construction_ratio(&self, size: f64) -> f64 {
+        ((self.c - Point3::ZERO).length() + self.a1.length() + self.a2.length()) / size
+    }
+}
+
+/// A plane's section of a rotational quadric written about an anchor in the plane (#28718),
+/// for a central conic whose centre lies far from the spine built from it: in the plane's
+/// principal frame `(u, v)` of [`plane_section_near`], its origin at the anchor and the
+/// quadric's point at `(pu, pv, pn)` from it,
+/// `F(x, y) = R (x - pu)^2 + L (y - pv)^2 - 2 B pn (y - pv) + N pn^2 - k0`.
+/// Its coefficients are of the size of the quadric's point from the anchor, not of the conic's
+/// centre (`B pn / L` away, unbounded as `L` goes to 0), so points solved on it are rounded at
+/// the spine's size. The same conic as [`plane_section_near`]'s, the same equation expanded
+/// about another point.
+#[derive(Debug, Clone, Copy)]
+pub struct AnchoredSection {
+    anchor: Point3,
+    u: Vec3,
+    v: Vec3,
+    radial: f64,
+    l1: f64,
+    /// `B pn`.
+    linear: f64,
+    pu: f64,
+    pv: f64,
+    /// `N pn^2 - k0`.
+    constant: f64,
+}
+
+impl AnchoredSection {
+    /// The section of `q` by the plane through `point` with `normal`, anchored at `near`
+    /// projected onto the plane.
+    ///
+    /// # Errors
+    ///
+    /// As [`plane_section_near`]'s frame: [`BlendFailure::SectionNotConic`] for a quadric
+    /// without a rotational form, unitisation errors on degenerate directions.
+    pub fn new(point: Point3, normal: Vec3, q: &BlendQuadric, near: Point3) -> Result<Self> {
+        let frame = section_frame(normal, q)?;
+        let anchor = near - frame.normal * (near - point).dot(frame.normal);
+        let p = q.point - anchor;
+        let (pu, pv, pn) = (p.dot(frame.u), p.dot(frame.v), p.dot(frame.normal));
+        let normal_coefficient = frame.radial * frame.s * frame.s + frame.axial * frame.t * frame.t;
+        Ok(Self {
+            anchor,
+            u: frame.u,
+            v: frame.v,
+            radial: frame.radial,
+            l1: frame.l1,
+            linear: frame.coupling * pn,
+            pu,
+            pv,
+            constant: normal_coefficient * pn * pn - frame.k0,
+        })
+    }
+
+    /// The section's symmetric bilinear form `F(a, b)` of two points of the plane, `F(a, a)`
+    /// its equation.
+    fn form(&self, a: [f64; 2], b: [f64; 2]) -> f64 {
+        let (ay, by) = (a[1] - self.pv, b[1] - self.pv);
+        self.radial * (a[0] - self.pu) * (b[0] - self.pu) + self.l1 * ay * by
+            - self.linear * (ay + by)
+            + self.constant
+    }
+
+    /// The point's coordinates in the plane's frame about the anchor.
+    fn coords(&self, x: Point3) -> [f64; 2] {
+        let d = x - self.anchor;
+        [d.dot(self.u), d.dot(self.v)]
+    }
+
+    /// The point of the plane at coordinates `c`.
+    fn world(&self, c: [f64; 2]) -> Point3 {
+        self.anchor + self.u * c[0] + self.v * c[1]
+    }
+
+    /// The section's point at `c`'s `x` nearest `c` along `v`: `L Y^2 - 2 B pn Y + C = 0` in
+    /// `Y = y - pv`, its roots `C / q` and `q / L` with `q = B pn + sign(B pn) sqrt(disc)`
+    /// (neither formed by cancelling terms).
+    ///
+    /// # Errors
+    ///
+    /// [`BlendFailure::SectionNotConic`] with [`SectionShape::Empty`] where the line along `v`
+    /// misses the section.
+    fn onto(&self, c: [f64; 2]) -> Result<[f64; 2]> {
+        let dx = c[0] - self.pu;
+        let cc = self.radial * dx * dx + self.constant;
+        let disc = self.linear * self.linear - self.l1 * cc;
+        let empty = || {
+            SolidError::blend(
+                OP,
+                BlendFailure::SectionNotConic {
+                    reason: SectionShape::Empty,
+                    quadratic_scale: max2(self.radial.abs(), self.l1.abs()),
+                    discriminant: Some(disc),
+                    centered_value: None,
+                },
+            )
+        };
+        if disc.is_nan() || disc < 0.0 {
+            return Err(empty());
+        }
+        let root = disc.sqrt();
+        let q = self.linear + if self.linear >= 0.0 { root } else { -root };
+        let near = c[1] - self.pv;
+        let roots = [cc / q, q / self.l1];
+        let best = roots
+            .into_iter()
+            .filter(|y| y.is_finite())
+            .min_by(|a, b| (a - near).abs().total_cmp(&(b - near).abs()))
+            .ok_or_else(empty)?;
+        Ok([c[0], self.pv + best])
+    }
+
+    /// The section's tangent direction at its point `c` (the gradient turned a quarter).
+    fn tangent(&self, c: [f64; 2]) -> [f64; 2] {
+        let gx = self.radial * (c[0] - self.pu);
+        let gy = self.l1 * (c[1] - self.pv) - self.linear;
+        [-gy, gx]
+    }
+
+    /// The rational quadratic segments of the section between consecutive points of `breaks`
+    /// (each moved onto the section along `v`): from `P0` to `P2` through `P1`, the meet of
+    /// their tangents, with the middle weight `w` of a conic through them,
+    /// `F(C(t)) = (1 - t)^2 t^2 (4 w^2 F(P1, P1) + 2 F(P0, P2))` for points on the section
+    /// and tangents through `P1`, so `w^2 = -F(P0, P2) / (2 F(P1, P1))`.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::onto`]; [`BlendFailure::RationalWeightsUnavailable`] with
+    /// [`WeightStep::EndpointWeights`] where the tangents do not meet or `w^2` is not
+    /// positive (no conic arc of the section between the points).
+    pub fn segments(&self, breaks: &[Point3]) -> Result<Vec<Segment>> {
+        let points = breaks
+            .iter()
+            .map(|x| self.onto(self.coords(*x)))
+            .collect::<Result<Vec<_>>>()?;
+        let cross = |a: [f64; 2], b: [f64; 2]| a[0] * b[1] - a[1] * b[0];
+        let mut segments = Vec::new();
+        for pair in points.windows(2) {
+            let &[p0, p2] = pair else { continue };
+            let (t0, t2) = (self.tangent(p0), self.tangent(p2));
+            let den = cross(t0, t2);
+            let alpha = cross([p2[0] - p0[0], p2[1] - p0[1]], t2) / den;
+            let p1 = [p0[0] + t0[0] * alpha, p0[1] + t0[1] * alpha];
+            let w2 = -self.form(p0, p2) / (2.0 * self.form(p1, p1));
+            if !(w2 > 0.0 && w2.is_finite() && p1[0].is_finite() && p1[1].is_finite()) {
+                return Err(SolidError::blend(
+                    OP,
+                    BlendFailure::RationalWeightsUnavailable {
+                        step: WeightStep::EndpointWeights,
+                        observed: w2,
+                        limit: 0.0,
+                    },
+                ));
+            }
+            let w = w2.sqrt();
+            let ap = [self.world(p0), self.world(p1) * w, self.world(p2)];
+            segments.push(Segment {
+                m: VPoly {
+                    a: [
+                        ap.iter().map(|p| p.x).collect(),
+                        ap.iter().map(|p| p.y).collect(),
+                        ap.iter().map(|p| p.z).collect(),
+                    ],
+                },
+                w: vec![1.0, w, 1.0],
+            });
+        }
+        Ok(segments)
     }
 }
 

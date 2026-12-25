@@ -201,8 +201,8 @@
     /// verbatim as the oracle the moved one is pinned to (the jet's forms only: the jet's
     /// methods moved unchanged and read no vectors).
     mod oracle {
+        use super::super::Partials;
         use super::super::{Jet, MAX_CONTINUITY};
-        use crate::eval::plan::partials::Partials;
         use crate::eval::vec::VecExt;
         use crate::Vec3;
         /// `k!` as a float (small k).

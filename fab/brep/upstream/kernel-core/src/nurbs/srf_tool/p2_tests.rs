@@ -59,6 +59,36 @@
         assert!(max_dist(&s, &ev) < 1e-12);
     }
 
+    /// Elevation in either direction keeps the surface when two knots are a few
+    /// ulps apart (the curve case: `Curve::elevate_degree`).
+    #[test]
+    fn elevate_keeps_the_surface_when_knots_are_ulps_apart() {
+        let a = 0.5_f64;
+        let b = f64::from_bits(a.to_bits() + 3);
+        let net: Net = (0..7)
+            .map(|i| {
+                (0..7)
+                    .map(|j| {
+                        let (x, y) = (f64::from(i), f64::from(j));
+                        CPoint::new(x, y, det::sin(x * 1.3 - y * 0.7), NOW)
+                    })
+                    .collect()
+            })
+            .collect();
+        let u = vec![0.0, 0.0, 0.0, 0.0, 0.3, a, b, 1.0, 1.0, 1.0, 1.0];
+        let s = Surface::new(net, 3, 3, u.clone(), u).unwrap();
+        for dir in [Direction::U, Direction::V] {
+            for t in 1..=3 {
+                let e = elevate_degree(&s, t, dir).unwrap();
+                assert!(
+                    max_dist(&s, &e) < 1e-12,
+                    "{dir:?} by {t}: {}",
+                    max_dist(&s, &e)
+                );
+            }
+        }
+    }
+
     #[test]
     fn elevate_errors_and_zero() {
         let s = sample();

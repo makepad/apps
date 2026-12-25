@@ -313,4 +313,203 @@
         );
     }
 
+    /// The wall of a tube of radius `r` about z from z = 0 to `h`: four quarter arcs in `u`
+    /// over `[0, 1]` from the seam at angle 0, and the height in `v` over `[0, h]`.
+    fn tube_wall(r: f64, h: f64) -> Surface {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let net: Vec<Vec<CPoint>> = [
+            (r, 0.0, 1.0),
+            (r, r, w),
+            (0.0, r, 1.0),
+            (-r, r, w),
+            (-r, 0.0, 1.0),
+            (-r, -r, w),
+            (0.0, -r, 1.0),
+            (r, -r, w),
+            (r, 0.0, 1.0),
+        ]
+        .into_iter()
+        .map(|(x, y, wt)| {
+            vec![
+                CPoint::new(x * wt, y * wt, 0.0, wt),
+                CPoint::new(x * wt, y * wt, h * wt, wt),
+            ]
+        })
+        .collect();
+        let u = vec![
+            0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+        ];
+        let nurb =
+            crate::nurbs::srf_basic::Surface::new(net, 2, 1, u, vec![0.0, 0.0, h, h]).unwrap();
+        Surface::from(BSplineSurface::from_nurb(nurb, false))
+    }
+
+    /// The closed cubic spline with one span between neighbours of `n` points spaced evenly
+    /// round the circle of radius `r`, the first at `first` steps of `2 pi / n`, over `[0, n]`,
+    /// whose height at the point at the angle `a` is `mid + wave * cos(a)`.
+    ///
+    /// With `t = 2 pi / n`, the uniform cubic B-spline of control points `P_i` is at
+    /// `(P_(i-1) + 4 P_i + P_(i+1)) / 6` at its knot `i`. Control points at the angles `i t`
+    /// on a circle of radius `c` so give `c (4 + 2 cos t) / 6` there: `c = 6 r / (4 + 2 cos t)`
+    /// meets the points, and the same factor makes the heights' wave. Clamped at its two ends,
+    /// the spline's control points are its start, `(2 P_0 + P_1) / 3`, `P_1` to `P_(n-1)`,
+    /// `(P_(n-1) + 2 P_n) / 3` and its end.
+    fn ring(r: f64, n: u32, first: f64, mid: f64, wave: f64) -> Curve {
+        use crate::math::det;
+        use crate::nurbs::math::{CPoint, NOW};
+        let step = 2.0 * std::f64::consts::PI / f64::from(n);
+        let scale = 6.0 / (4.0 + 2.0 * det::cos(step));
+        let control = |i: u32| {
+            let a = (f64::from(i % n) + first) * step;
+            Vec3::new(
+                r * scale * det::cos(a),
+                r * scale * det::sin(a),
+                mid + wave * scale * det::cos(a),
+            )
+        };
+        let end = (1.0 / 6.0) * (control(n - 1) + 4.0 * control(0) + control(1));
+        let mut points = vec![end, (1.0 / 3.0) * (2.0 * control(0) + control(1))];
+        points.extend((1..n).map(control));
+        points.push((1.0 / 3.0) * (control(n - 1) + 2.0 * control(0)));
+        points.push(end);
+        let mut knots = vec![0.0; 4];
+        knots.extend((1..n).map(f64::from));
+        knots.extend([f64::from(n); 4]);
+        let points = points
+            .into_iter()
+            .map(|p| CPoint::new(p.x, p.y, p.z, NOW))
+            .collect();
+        Curve::from(BSplineCurve::from_nurb(
+            crate::nurbs::crv_basic::Curve::new(points, 3, knots).unwrap(),
+            3,
+            false,
+        ))
+    }
+
+    /// The breaks of `curve` dropped onto the wall `s` as a curve near it, and the parameter
+    /// intervals its UV curves cover, in order. Every UV curve is checked to lift to the point of
+    /// the wall (radius `r`) square to the curve's point, at the same height.
+    fn breaks_and_pieces(s: &Surface, r: f64, curve: &Curve) -> (Vec<f64>, Vec<[f64; 2]>) {
+        let k = &Kernel::default();
+        let tol = 1e-6;
+        let d = s.natural_uv_domain_with_nurb(k).unwrap();
+        let mut drop = SurfaceDropCurve::new(k, s, &d, curve, &curve.natural_interval()).unwrap();
+        drop.set_curve_is_on_surface(false);
+        let mut cache =
+            crate::intersect::surface_tracer::tracer_surface_cache::<NoObject>(k, &drop.base)
+                .unwrap();
+        let out = drop
+            .drop_trace(k, &mut cache, Some(tol), None, None)
+            .unwrap();
+        let mut pieces = Vec::new();
+        for uv in &out.uv_curves {
+            let ivl = uv.natural_interval();
+            for i in 0..=20 {
+                let t = ivl.evaluate(f64::from(i) / 20.0);
+                let at = uv.evaluate_point(k, t).unwrap();
+                let lifted = s.evaluate_point(k, Point2::new(at.x, at.y)).unwrap();
+                let p = curve.evaluate_point(k, t).unwrap();
+                let radius = crate::math::det::hypot(p.x, p.y);
+                let foot = Vec3::new(r * p.x / radius, r * p.y / radius, p.z);
+                assert!(
+                    lifted.distance(foot) < 5.0 * tol,
+                    "at {t}: {lifted:?} {foot:?}"
+                );
+            }
+            pieces.push([ivl.min(), ivl.max()]);
+        }
+        pieces.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        (drop.curve_breaks.clone().unwrap(), pieces)
+    }
+
+    fn assert_near(got: &[f64], want: &[f64]) {
+        assert_eq!(got.len(), want.len(), "{got:?} against {want:?}");
+        for (g, w) in got.iter().zip(want) {
+            assert!((g - w).abs() < 1e-6, "{got:?} against {want:?}");
+        }
+    }
+
+    /// #36885: a ring 0.7 above the rim of a tube of radius 20 crosses neither rim, so only its
+    /// own ends, on the seam, break it, however few points it goes through, though the rim is
+    /// nearer than 1 % of its length (1.26). It drops whole.
+    #[test]
+    fn a_ring_close_to_a_rim_breaks_only_at_its_ends() {
+        let s = tube_wall(20.0, 20.0);
+        for n in [16, 32] {
+            for d in [0.7, 0.8] {
+                let end = f64::from(n);
+                let (breaks, pieces) = breaks_and_pieces(&s, 20.0, &ring(20.0, n, 0.0, d, 0.0));
+                assert_near(&breaks, &[0.0, end]);
+                assert_near(&pieces.concat(), &[0.0, end]);
+            }
+        }
+    }
+
+    /// A ring that starts half a step past the seam meets the seam half a step before its end, in
+    /// the middle of a span, where it lies inside the wall by more than the tolerance: both its
+    /// ends and the seam break it, and both pieces drop.
+    #[test]
+    fn a_ring_that_meets_the_seam_off_the_wall_drops_whole() {
+        let s = tube_wall(20.0, 20.0);
+        let (breaks, pieces) = breaks_and_pieces(&s, 20.0, &ring(20.0, 16, 0.5, 0.7, 0.0));
+        assert_near(&breaks, &[0.0, 15.5, 16.0]);
+        assert_near(&pieces.concat(), &[0.0, 15.5, 15.5, 16.0]);
+    }
+
+    /// The height `0.05 cos(a)` passes the rim at z = 0 at a quarter and three quarters of the
+    /// turn, at 0.05 / 20 of a radian (0.14 degrees): by the ring's symmetry about those points
+    /// exactly at 4 and 12 of its 16 spans. Both crossings break it, and the parts above the rim
+    /// drop. A ring crossing steeply (height `5 cos(a)`) breaks there as well.
+    #[test]
+    fn a_ring_across_a_rim_breaks_where_it_crosses() {
+        let s = tube_wall(20.0, 20.0);
+        for wave in [0.05, 5.0] {
+            let (breaks, pieces) = breaks_and_pieces(&s, 20.0, &ring(20.0, 16, 0.0, 0.0, wave));
+            assert_near(&breaks, &[0.0, 4.0, 12.0, 16.0]);
+            assert_near(&pieces.concat(), &[0.0, 4.0, 12.0, 16.0]);
+        }
+    }
+
+    /// The height `0.5 + 0.5 cos(a)` touches the rim at z = 0 at half the turn, at 8 of 16
+    /// spans, and is above it elsewhere. Whether or not the touching point breaks the ring, no
+    /// other point does, and the pieces cover all of it.
+    #[test]
+    fn a_ring_touching_a_rim_drops_whole() {
+        let s = tube_wall(20.0, 20.0);
+        let (breaks, pieces) = breaks_and_pieces(&s, 20.0, &ring(20.0, 16, 0.0, 0.5, 0.5));
+        assert!(
+            breaks
+                .iter()
+                .all(|t| [0.0, 8.0, 16.0].iter().any(|w| (t - w).abs() < 1e-2)),
+            "{breaks:?}"
+        );
+        assert_eq!(pieces.first().unwrap()[0], 0.0);
+        assert_eq!(pieces.last().unwrap()[1], 16.0);
+        for pair in pieces.windows(2) {
+            assert!((pair[0][1] - pair[1][0]).abs() < 1e-9, "{pieces:?}");
+        }
+    }
+
+    /// The normal of the wall at (20, 0, 5) goes through the axis: that point is the nearest one
+    /// of the wall to (19, 0, 5) and to (25, 0, 5), and the farthest one round the wall from
+    /// (-20, 0, 5), 40 away.
+    #[test]
+    fn the_opposite_wall_is_no_foot() {
+        let k = &Kernel::default();
+        let s = tube_wall(20.0, 20.0);
+        let d = s.natural_uv_domain_with_nurb(k).unwrap();
+        let foot = |x: f64, tol: f64| {
+            let uv = Point2::new(0.0, 5.0);
+            is_boundary_foot(k, &s, &d, uv, Vec3::new(x, 0.0, 5.0), tol).unwrap()
+        };
+        assert!(foot(20.0, 1e-6));
+        assert!(foot(19.0, 1e-6));
+        assert!(foot(25.0, 1e-6));
+        assert!(!foot(-20.0, 1e-6));
+        // a drop that takes points as far off as this one takes this foot, too
+        assert!(foot(-20.0, 50.0));
+    }
+
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

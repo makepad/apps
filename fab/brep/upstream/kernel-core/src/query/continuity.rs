@@ -24,6 +24,11 @@
 //! face use in its own B-rep and the curve to measure along, for the seam where two separate
 //! sheets meet (one sheet's edge over the part the other's runs with it).
 //!
+//! A face closed on itself has its seam inside one face, which no pair of face uses reaches:
+//! [`closed_seam_along`] measures it the same way, between the two halves of the face's surface
+//! that meet there (the surface split across its middle, each half meeting the seam on one side
+//! only, so each drop lands on its own side of it).
+//!
 //! What is not proved: the drops find the nearest point of each surface from the given guess
 //! (a gap is never smaller than the true one only where the drop found the nearest foot), and
 //! the values are evaluated in floating point with no bound on their error.
@@ -39,8 +44,14 @@ use crate::geom::extent1d::Extent1d;
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::{Point2, Point3, Vec3, EFF_ZERO};
+use crate::nurbs::b_spline_curve::BSplineCurve;
+use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface_n_lib::p2::{EvaluateFlags, OrientType};
+use crate::nurbs::crv_basic::Curve as NurbCurve;
 use crate::nurbs::knots::Side as Span;
+use crate::nurbs::math::CPoint;
+use crate::nurbs::srf_basic::{Direction, Surface as NurbSurface};
+use crate::nurbs::srf_tool::p1::split;
 use crate::query::brep as qbrep;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
@@ -668,6 +679,120 @@ pub fn continuity_over_surfaces(
         });
     }
     Ok(out)
+}
+
+/// How far a curve is from one surface, at `stations` even steps over the part `part` of
+/// `interval` as [`continuity_over_surfaces`] steps (fractions of it, its ends included, each
+/// station's drop starting from the last one's foot): each station's point of the curve dropped on
+/// the surface, and its distance to the foot. The G0 seam of a sheet's side that runs along a
+/// curve with no face beside it (a T-spline side attached to sketch curves). Stations whose drop
+/// fails or whose normal there is zero are left out.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for a part not finite; those of the curve's evaluation and the
+/// drop.
+pub fn gap_over_surface(
+    k: &Kernel,
+    curve: &Curve,
+    interval: Extent1d,
+    part: [f64; 2],
+    surface: &Surface,
+    stations: usize,
+) -> Result<Vec<f64>> {
+    let [f0, f1] = part;
+    if !(f0.is_finite() && f1.is_finite()) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a part of a curve that is not finite",
+        ));
+    }
+    let mut out = Vec::new();
+    let mut guess: Option<Point2> = None;
+    for step in fractions(stations, false) {
+        let f = f0 + (f1 - f0) * step;
+        let d = curve.evaluate(k, interval.evaluate(f), 0, true, false)?;
+        let Some(&point) = d.first() else {
+            continue;
+        };
+        if !finite(point) {
+            continue;
+        }
+        let Some(one) = side(k, surface, 1.0, point, guess)? else {
+            continue;
+        };
+        guess = Some(one.uv);
+        out.push(point.distance(one.foot));
+    }
+    Ok(out)
+}
+
+/// The seam of the B-spline surface `surface` closed in `closes` (its boundary rows at both ends
+/// of that parameter one curve: a clamped closed net, as a closed face's record holds it),
+/// measured as [`continuity_over_surfaces`] measures an edge at `stations` even steps of the
+/// seam's parameter, its ends included: between the surface's two halves split across the middle
+/// of `closes` ([`split`]), each in the surface's own sense, along the first half's boundary row
+/// at the start of `closes`. A rational surface is split and measured as it is (its weights
+/// carried by the split, the seam row a rational curve). Each half meets the seam on one side
+/// only, so the drop of a seam
+/// point lands on that side: the first half at its start, the second at its end.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for [`Direction::UV`], knots that do not fit the net, or a
+/// domain of no length; those of the split and of
+/// [`continuity_over_surfaces`].
+pub fn closed_seam_along(
+    k: &Kernel,
+    surface: &NurbSurface,
+    closes: Direction,
+    stations: usize,
+) -> Result<Vec<ContinuityStation>> {
+    let (closing, running, degree) = match closes {
+        Direction::U => (surface.u_knots(), surface.v_knots(), surface.q()),
+        Direction::V => (surface.v_knots(), surface.u_knots(), surface.p()),
+        Direction::UV => {
+            return Err(SolidError::invalid_input(
+                OP,
+                "a seam along both parameters",
+            ))
+        }
+    };
+    let (Some(&a), Some(&b)) = (closing.first(), closing.last()) else {
+        return Err(SolidError::invalid_input(OP, "a closed seam of no knots"));
+    };
+    let (Some(&c), Some(&d)) = (running.first(), running.last()) else {
+        return Err(SolidError::invalid_input(OP, "a closed seam of no knots"));
+    };
+    if !(a < b && c < d) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a closed seam on a domain of no length",
+        ));
+    }
+    let (first, second) = split(surface, a + (b - a) * 0.5, closes)?;
+    // the seam: the first half's boundary row at the start of `closes`
+    let row: Vec<CPoint> = match closes {
+        Direction::U => first.row(0)?.to_vec(),
+        _ => (0..=first.n())
+            .map(|i| first.cpt(i, 0))
+            .collect::<Result<_>>()?,
+    };
+    let seam = NurbCurve::new(row, degree, running.to_vec())?;
+    let curve = Curve::from(BSplineCurve::from_gw_nurb(3, &seam));
+    let halves = [
+        Surface::from(BSplineSurface::from_gw_nurb(&first)),
+        Surface::from(BSplineSurface::from_gw_nurb(&second)),
+    ];
+    let [h0, h1] = &halves;
+    continuity_over_surfaces(
+        k,
+        &curve,
+        Extent1d::from_min_max(c, d),
+        [0.0, 1.0],
+        [(h0, 1.0), (h1, 1.0)],
+        stations,
+    )
 }
 
 /// The parts of a seam that [`seam_normal_angle`] reads (fractions of its interval), each

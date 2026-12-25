@@ -187,6 +187,42 @@
     }
 
     #[test]
+    fn steps_inside_a_round_wall_go_along_and_round_its_axis() {
+        // Axis z (length 2). From (9, 0, 25), inside the wall of radii 8 and 10, the outer face's
+        // nearest point is (10, 0, 25): across is +x (length 1). Round the axis is z × x = +y.
+        let s = wall_steps(v(0.0, 0.0, 2.0), v(1.0, 0.0, 0.0)).unwrap();
+        assert_eq!(
+            s,
+            [
+                v(0.0, 0.0, 1.0),
+                v(0.0, 0.0, -1.0),
+                v(0.0, 1.0, 0.0),
+                v(0.0, -1.0, 0.0)
+            ]
+        );
+        // From (0, 9, 25), across +y (length 0.5): z × y = -x. Axis run down: -z × y = +x.
+        let t = wall_steps(v(0.0, 0.0, 1.0), v(0.0, 0.5, 0.0)).unwrap();
+        assert_eq!(t[2], v(-1.0, 0.0, 0.0));
+        let down = wall_steps(v(0.0, 0.0, -1.0), v(0.0, 0.5, 0.0)).unwrap();
+        assert_eq!(down[2], v(1.0, 0.0, 0.0));
+        // Across a 45 degree diagonal (3, 3, 0): z × (3, 3, 0) = (-3, 3, 0), of length 3√2, so
+        // round is (-1, 1, 0)/√2, at right angles to the axis and to across.
+        let d = wall_steps(v(0.0, 0.0, 1.0), v(3.0, 3.0, 0.0)).unwrap();
+        let h = core::f64::consts::FRAC_1_SQRT_2;
+        assert!((d[2] - v(-h, h, 0.0)).length() < 1e-15, "{d:?}");
+        // Across with a part along the axis: only its part off the axis turns round it.
+        let tilted = wall_steps(v(0.0, 0.0, 1.0), v(1.0, 0.0, 7.0)).unwrap();
+        assert_eq!(tilted[2], v(0.0, 1.0, 0.0));
+        // Across along the axis, or within a billionth of it: no direction round it.
+        assert!(wall_steps(v(0.0, 0.0, 1.0), v(0.0, 0.0, 3.0)).is_err());
+        assert!(wall_steps(v(0.0, 0.0, 1.0), v(1e-10, 0.0, 0.0)).is_err());
+        // Hostile: not finite, or no axis.
+        assert!(wall_steps(v(0.0, 0.0, 0.0), v(1.0, 0.0, 0.0)).is_err());
+        assert!(wall_steps(v(f64::NAN, 0.0, 1.0), v(1.0, 0.0, 0.0)).is_err());
+        assert!(wall_steps(v(0.0, 0.0, 1.0), v(f64::INFINITY, 0.0, 0.0)).is_err());
+    }
+
+    #[test]
     fn an_axial_range_reads_in_the_other_cylinders_coordinates() {
         let a = cylinder([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 10.0, true);
         // b's axis point at z = 50 and its axis run down (length 3): its coordinate x is the

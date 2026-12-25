@@ -953,8 +953,11 @@ fn merge_knots(sur: &mut [Surface], d: Direction) -> Result<Vec<Vec<f64>>> {
 /// surface join as a rational one (weights `1.0` on the non-rational one). Any `dir`
 /// other than [`Direction::U`] joins in v.
 ///
-/// Errors: [`NurbsFailure::Input`] when the net sizes or degrees across `dir` differ;
-/// errors of the degree elevation; `InvalidInput` for invalid surfaces and for a
+/// Knots across `dir` that differ between the two are merged first ([`make_compatible`]
+/// across).
+///
+/// Errors: [`NurbsFailure::Input`] when the net sizes or degrees across `dir` still
+/// differ; errors of the degree elevation and of the knot merge; `InvalidInput` for invalid surfaces and for a
 /// surface whose control points mix rational and non-rational.
 pub fn join(sur1: &Surface, sur2: &Surface, dir: Direction, tol: f64) -> Result<Surface> {
     const OP: &str = "nurbs::srf_tool::p3::join";
@@ -976,6 +979,24 @@ pub fn join(sur1: &Surface, sur2: &Surface, dir: Direction, tol: f64) -> Result<
         (tr(sur1), tr(sur2))
     } else {
         (sur1.clone(), sur2.clone())
+    };
+
+    // Not upstream (SCX catalogue 134): the joined net takes its knots across the joint
+    // from `sur1`, so `sur2`'s must be the same. Upstream checked only the counts and
+    // degrees there, and a `sur2` with other knots across came out moved. Pieces over the
+    // same interval across whose knots there differ are made compatible across first
+    // (knots merged by insertion, which does not move either surface); pieces that agree
+    // are joined as they are, and pieces over other intervals across are refused below
+    // as before.
+    let (ka, kb) = (a.u_knots(), b.u_knots());
+    let same_span = ka.first() == kb.first() && ka.last() == kb.last();
+    let (a, b) = if ka == kb || !same_span {
+        (a, b)
+    } else {
+        let mut pair = [a, b];
+        make_compatible(&mut pair, Direction::U)?;
+        let [a, b] = pair;
+        (a, b)
     };
 
     // Check for errors, compute indexes, and raise degree if required.

@@ -188,7 +188,7 @@
         let r = create_sweep_scale(&t, &section(), Vec3::Z, &SweepScaleOptions::default());
         assert!(matches!(
             r,
-            Err(ref e) if matches!(e.nurbs_failure(), Some(NurbsFailure::Input))
+            Err(ref e) if matches!(e.nurbs_failure(), Some(NurbsFailure::BentLinearTrajectory))
         ));
     }
 

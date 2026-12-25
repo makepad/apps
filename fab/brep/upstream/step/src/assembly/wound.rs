@@ -470,15 +470,8 @@ fn lift_bound(ax: &Axis, source: &Source, [p, q]: [End; 2]) -> R<Verdict> {
     if !(range.lo - KINK_SLACK..=range.hi + KINK_SLACK).contains(&q.theta) {
         return Ok(Verdict::Unbounded);
     }
-    let first = (range.lo / FRAC_PI_2).floor();
-    let last = (range.hi / FRAC_PI_2).ceil();
-    let mut k = first;
-    while k <= last {
-        let boundary = k * FRAC_PI_2;
-        if (range.lo + KINK_SLACK..range.hi - KINK_SLACK).contains(&boundary) {
-            return Ok(Verdict::Kink(boundary));
-        }
-        k += 1.0;
+    if let Some(verdict) = quarter_boundary(range) {
+        return Ok(verdict);
     }
     // t = tan(psi/2 - pi/8) runs in [-tan(pi/8), tan(pi/8)] inside a quarter, with
     // dt/dtheta = (1 + t^2)/2, and du/dtheta = c (1 + t^2) for c = 1/(4 tan(pi/8)).
@@ -509,6 +502,26 @@ fn lift_bound(ax: &Axis, source: &Source, [p, q]: [End; 2]) -> R<Verdict> {
     let climb = det::hypot((ax.radius)(1.0) - (ax.radius)(0.0), 1.0);
     let bound = radius * 4.0 * reach * eu + climb * ev;
     Ok(if bound.is_finite() { Verdict::Within(bound) } else { Verdict::Unbounded })
+}
+
+/// `Kink` at the first boundary of the form's quarters inside the angle range, `Unbounded` if the
+/// range starts too far out to step to one, `None` if none is inside.
+fn quarter_boundary(range: Ivl) -> Option<Verdict> {
+    let first = (range.lo / FRAC_PI_2).floor();
+    // Past 2^53 an f64 counter stops moving; a range starting that far off holds no useful boundary.
+    if !(first.abs() < 1e15) {
+        return Some(Verdict::Unbounded);
+    }
+    let last = (range.hi / FRAC_PI_2).ceil();
+    let mut k = first;
+    while k <= last {
+        let boundary = k * FRAC_PI_2;
+        if (range.lo + KINK_SLACK..range.hi - KINK_SLACK).contains(&boundary) {
+            return Some(Verdict::Kink(boundary));
+        }
+        k += 1.0;
+    }
+    None
 }
 
 /// The point of the piece `[p, q]` where the angle is `boundary` (bisected on the angle followed

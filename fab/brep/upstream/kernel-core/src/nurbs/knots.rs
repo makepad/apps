@@ -51,10 +51,40 @@
 //!   (`WR-24`); upstream `N_KnotVectorIsValid` accepts degenerate `(p + 1)`-knot vectors
 //!   with no span.
 
+use crate::blend::fillet_section::interval::Ivl;
 use crate::error::{nurbs::NurbsFailure, Result, SolidError};
+use crate::nurbs::math::{gamma, UNIT};
 
 /// Upstream `NL_MAXDEG`: the largest degree NLib supports.
 pub const MAX_DEGREE: usize = 17;
+
+/// Mask for debiting work and checking cancellation every 256 entries during extraction.
+pub(crate) const BEZIER_POLL_MASK: usize = 256 - 1;
+
+/// Absolute rounding error of each linear B-spline basis quotient on one span.
+/// [`KnotVector::basis_eval_into`] computes L=t-k0, R=k1-t, D=L+R, then L/D and R/D.
+/// For t in [k0,k1], nonnegative operands give
+/// `E_D <= gamma_2*width+4*eta` and `E_numerator <= UNIT*width+eta`,
+/// where eta is the smallest subnormal (including propagated underflow).
+/// The quotient perturbation and its final rounding give the returned bound.
+/// A denominator not proved finite, normal and positive returns the whole line.
+pub(crate) fn linear_basis_quotient_rounding(width: Ivl) -> Ivl {
+    if width.lo <= 0.0 || !width.lo.is_finite() || !width.hi.is_finite() {
+        return Ivl::whole();
+    }
+    let tiny = Ivl::from(f64::from_bits(1));
+    let unit = Ivl::from(UNIT);
+    // For n=2 the shared gamma's numerator and denominator are exact; enclose
+    // its single rounded division before using it in interval arithmetic.
+    let g = gamma(2);
+    let edelta = Ivl::checked(g, g) * width + Ivl::from(4.0) * tiny;
+    let numerator = unit * width + tiny;
+    let delta = width - edelta;
+    if delta.lo < f64::MIN_POSITIVE || !(width + edelta).hi.is_finite() {
+        return Ivl::whole();
+    }
+    (numerator + edelta) / delta + unit * (width + numerator) / delta + tiny
+}
 
 /// Which side of a knot a parameter is assigned to (upstream `NL_LEFT` / `NL_RIGHT`).
 ///
@@ -431,15 +461,26 @@ impl<'a> KnotVector<'a> {
     /// (upstream `N_BasisGetSpanCount`).
     #[must_use]
     pub fn span_count(&self, p: usize) -> usize {
+        self.span_count_with_poll(p, || Ok(())).unwrap_or(0)
+    }
+
+    pub(crate) fn span_count_with_poll(
+        &self,
+        p: usize,
+        poll: impl Fn() -> Result<()>,
+    ) -> Result<usize> {
         let m = self.last_index();
-        let Some(end) = m.checked_sub(p) else {
-            return 0;
+        let Some(knots) = m.checked_sub(p).and_then(|end| self.knots.get(p..=end)) else {
+            return Ok(0);
         };
-        self.knots.get(p..=end).map_or(0, |w| {
-            w.windows(2)
-                .filter(|pair| matches!(pair, [a, b] if a != b))
-                .count()
-        })
+        let mut count = 0;
+        for (i, pair) in knots.windows(2).enumerate() {
+            if i & BEZIER_POLL_MASK == 0 {
+                poll()?;
+            }
+            count += usize::from(matches!(pair, [a, b] if a != b));
+        }
+        Ok(count)
     }
 
     /// All non-vanishing basis functions of degree `p` at `u`
@@ -479,13 +520,16 @@ impl<'a> KnotVector<'a> {
         }
         n.get_mut(..=p).ok_or_else(|| out_of_range(OP))?.fill(0.0);
 
-        // Special cases for end values.
-        if u == rd(uk, p, OP)? {
+        // Special cases for end values, where the knots are clamped there (the end knot
+        // repeated p + 1 times): only the end basis function is non-zero. On unclamped knots
+        // (a periodic loop on its own knots) several functions are non-zero at the domain's
+        // ends; those go on to the general case, which is exact there too.
+        if u == rd(uk, p, OP)? && rd(uk, 0, OP)? == u {
             wr(n, 0, 1.0, OP)?;
             return Ok(p);
         }
         let end = sub(m, p, OP)?;
-        if u == rd(uk, end, OP)? {
+        if u == rd(uk, end, OP)? && rd(uk, m, OP)? == u {
             wr(n, p, 1.0, OP)?;
             return sub(end, 1, OP);
         }
@@ -555,11 +599,11 @@ impl<'a> KnotVector<'a> {
             }
         };
 
-        // Special cases for end values.
-        if u == rd(uk, p, OP)? {
+        // Special cases for end values, on clamped ends only (see [`KnotVector::basis_eval_into`]).
+        if u == rd(uk, p, OP)? && rd(uk, 0, OP)? == u {
             return Ok(if i == 0 { 1.0 } else { 0.0 });
         }
-        if u == rd(uk, m - p, OP)? {
+        if u == rd(uk, m - p, OP)? && rd(uk, m, OP)? == u {
             return Ok(if i == n { 1.0 } else { 0.0 });
         }
 

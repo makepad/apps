@@ -81,6 +81,16 @@
 //!   leaves the surface there and the start is skipped, as an empty step-off drop of
 //!   a several-solution start is; upstream's global solve ignores the bound, so it
 //!   always had a candidate. An empty drop not proved so stays the error.
+//! - **Breaks of a curve near the surface (#36885).** Upstream takes the 1 % of the
+//!   curve length within which it searches for projected boundary crossings as their
+//!   accuracy, too, so a curve running along a boundary nearer than that breaks where
+//!   it crosses nothing. Here a crossing must solve to `crossing_accuracy`, and its
+//!   boundary point must be a foot of the curve (`is_boundary_foot`), not the
+//!   farthest point across the surface.
+//! - **Start slightly off the surface (#36885).** Upstream drops nothing, and reports
+//!   nothing, for an interval whose start lies off the surface by more than the
+//!   tolerance. Here such a start of a curve that meets the surface elsewhere drops to
+//!   its nearest point (`nearest_start_feet`).
 //! - The `SM_DEBUG_CODE` drawing blocks and `Dump` are not ported. No recursion
 //!   depends on input; the seam search loop is bounded (19 steps) as upstream.
 
@@ -611,6 +621,92 @@ pub fn is_grazing_intersection(
     let t1 = tangent(curve1, param1)?;
     let t2 = tangent(curve2, param2)?;
     Ok(t1.is_parallel_to(t2, EFF_ZERO_DEG))
+}
+
+/// The accuracy a projected crossing of a dropped curve and a surface boundary must solve
+/// to, from the drop's tolerance and the search tolerance: neither, nor `SM_EFF_ZERO_SQRT`,
+/// may be exceeded. A real crossing solves far below it; a guess where the solve found
+/// nothing does not.
+fn crossing_accuracy(approx_tol: f64, search_tol: f64) -> f64 {
+    min2(min2(approx_tol, search_tol), EFF_ZERO_SQRT)
+}
+
+/// Whether the boundary point at `uv`, whose surface normal goes through `point`, is a foot
+/// of `point`: within `tol` of it, or a point from which the distance to `point` does not
+/// fall in any direction of the surface. The normal through a cylinder's axis meets the
+/// opposite wall, too, and that point, the farthest one, is no foot.
+///
+/// The second derivatives of half the squared distance along the surface are
+/// `E = Su.Su + gap.Suu`, `F = Su.Sv + gap.Suv` and `G = Sv.Sv + gap.Svv`, with `gap` from
+/// `point` to the surface; they are compared scaled by the lengths of `Su` and `Sv`. At a
+/// singular point, or where they do not evaluate, they say nothing, and the point is kept.
+///
+/// # Errors
+///
+/// Only an unported or cancelled surface evaluation's.
+fn is_boundary_foot(
+    k: &Kernel,
+    surface: &Surface,
+    uv_domain: &Extent2d,
+    uv: Point2,
+    point: Point3,
+    tol: f64,
+) -> Result<bool> {
+    let Some([p, su, sv, suv, suu, svv]) = ignored(surface.evaluate_2nd_derivatives(
+        k,
+        uv,
+        uv_domain.u_left_eval(uv.x),
+        uv_domain.v_left_eval(uv.y),
+    ))?
+    else {
+        return Ok(true);
+    };
+    let gap = p - point;
+    if gap.length() <= tol {
+        return Ok(true);
+    }
+    let (uu, vv) = (su.length_squared(), sv.length_squared());
+    if uu < EFF_ZERO_SQ || vv < EFF_ZERO_SQ {
+        return Ok(true);
+    }
+    let e = 1.0 + gap.dot(suu) / uu;
+    let g = 1.0 + gap.dot(svv) / vv;
+    let f = su.dot(sv) + gap.dot(suv);
+    let determinant = e * g - f * f / (uu * vv);
+    Ok(e >= -EFF_ZERO_SQRT && g >= -EFF_ZERO_SQRT && determinant >= -EFF_ZERO_SQRT)
+}
+
+/// The nearest points of the surface to the start `point` of an interval that lies off the
+/// surface by more than the drop's tolerance, with both sides of a seam they are on (a
+/// start on a seam is told by its two points). Empty when the nearest point is not found.
+///
+/// # Errors
+///
+/// Those of the point solve and of the seam query.
+fn nearest_start_feet(
+    k: &Kernel,
+    surface: &Surface,
+    uv_domain: &Extent2d,
+    point: Point3,
+) -> Result<Vec<Point2>> {
+    let mut feet = surface_global_point_solve(
+        k,
+        surface,
+        uv_domain,
+        SolverOperation::Minimize,
+        point,
+        EFF_ZERO,
+        None,
+        SolutionRequested::All,
+    )?;
+    if let [foot] = feet[..] {
+        for across in is_on_seam(k, surface, foot)?.unwrap_or_default() {
+            if uv_domain.contains_point(across, EFF_ZERO) {
+                feet.push(across);
+            }
+        }
+    }
+    Ok(feet)
 }
 
 // ---- the drop curve -----------------------------------------------------------------------
@@ -1261,16 +1357,38 @@ impl<'s> SurfaceDropCurve<'s> {
                 )?);
 
                 // (no solution keeps the extinct SmCrvOnSurf as its object)
-                curve.global_curve_solve::<NoObject>(
+                let mut found = curve.global_curve_solve::<NoObject>(
                     k,
                     &interval,
                     &srf_crv,
                     &srf_crv.natural_interval(),
                     SolverOperation::SurfaceProjectedIntersect,
                     cci_tol,
-                    &CurveSolveOptions::default(),
+                    &CurveSolveOptions {
+                        target_distance: Some(crossing_accuracy(approx_tol, cci_tol)),
+                        ..CurveSolveOptions::default()
+                    },
                     SolutionRequested::All,
-                )?
+                )?;
+
+                // keep the crossings whose boundary point is a foot of the curve
+                for at in (0..found.len()).rev() {
+                    let sol = found.at(at)?;
+                    if sol.solution_type != SolutionType::SingleValue {
+                        continue;
+                    }
+                    let point = curve.evaluate_point(k, sol.start.param(0)?)?;
+                    // (the boundary's UV line runs from pt0 to pt1 over [0, 1])
+                    let along = sol.start.param(1)?;
+                    let uv = Point2::new(
+                        pt0.x + along * (pt1.x - pt0.x),
+                        pt0.y + along * (pt1.y - pt0.y),
+                    );
+                    if !is_boundary_foot(k, surface, &uv_domain, uv, point, approx_tol)? {
+                        found.remove_at(at, 1);
+                    }
+                }
+                found
             };
 
             // add every intersection point to the m_pCurveBreaks array
@@ -1331,6 +1449,9 @@ impl<'s> SurfaceDropCurve<'s> {
         }
         self.curve_breaks = Some(breaks.clone());
 
+        // whether the curve meets the surface at some break (`None`: not looked at yet)
+        let mut meets_surface: Option<bool> = None;
+
         // for every CurveBreak interval (bounded by [ii-1,ii] BreakPoint pair)
         let mut ii = 1usize;
         while ii < breaks.len() {
@@ -1385,6 +1506,41 @@ impl<'s> SurfaceDropCurve<'s> {
                 max_drop_dist,
                 SolutionRequested::All,
             )?;
+
+            // A start off the surface by more than the tolerance, of a curve near the surface
+            // that meets it elsewhere, drops to its nearest point: its interval drops (its
+            // midPoint did), and nothing else would drop it or say that it is missing. (A
+            // curve that meets the surface at no break has no start at all, and is dropped
+            // whole by `interior_curves`.)
+            if solutions.is_empty() && !self.curve_is_on_surface {
+                let meets = if let Some(meets) = meets_surface {
+                    meets
+                } else {
+                    let mut meets = false;
+                    for &at in &breaks {
+                        let point = curve.evaluate_point(k, at)?;
+                        meets = !surface_global_point_solve(
+                            k,
+                            surface,
+                            &uv_domain,
+                            SolverOperation::Intersect,
+                            point,
+                            approx_tol,
+                            None,
+                            SolutionRequested::All,
+                        )?
+                        .is_empty();
+                        if meets {
+                            break;
+                        }
+                    }
+                    meets_surface = Some(meets);
+                    meets
+                };
+                if meets {
+                    solutions = nearest_start_feet(k, surface, &uv_domain, start)?;
+                }
+            }
 
             let mut at_seam = false;
             let mut surf_u_closed = false;

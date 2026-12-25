@@ -177,6 +177,60 @@
         assert!(b.loops().is_empty());
     }
 
+    /// [`Brep::with_rollback_on_write`]: a run that only reads takes no snapshot and leaves
+    /// the B-rep; a refused or panicking run that wrote is put back to the B-rep that came in
+    /// (the snapshot taken at its first write, before it); a kept one keeps its writes.
+    #[test]
+    fn a_rollback_on_write_snapshots_at_the_first_write_only() {
+        let start = || {
+            let mut b = Brep::new();
+            b.add_vertex(Vec3::ZERO).unwrap();
+            b
+        };
+        let value = |b: &Brep| format!("{:?}", b.snapshot().unwrap());
+        let before = value(&start());
+        let mut b = start();
+        let read = b.with_rollback_on_write(|e| Ok((e.vertices().len(), e.wrote())), |_| false);
+        assert_eq!(read.unwrap(), (1, false));
+        assert_eq!(value(&b), before);
+        for keep in [false, true] {
+            let mut b = start();
+            let wrote = b.with_rollback_on_write(
+                |mut e| {
+                    let n = e.vertices().len();
+                    e.edit()?.add_vertex(Vec3::X)?;
+                    let mut inner = e.reborrow();
+                    inner.edit()?.add_vertex(Vec3::Y)?;
+                    Ok((n, inner.wrote()))
+                },
+                |_| keep,
+            );
+            assert_eq!(wrote.unwrap(), (1, true));
+            assert_eq!(b.vertices().len(), if keep { 3 } else { 1 });
+            if !keep {
+                assert_eq!(value(&b), before);
+            }
+        }
+        let mut b = start();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = b.with_rollback_on_write(
+                |mut e| -> Result<()> {
+                    e.edit()?.add_vertex(Vec3::X)?;
+                    panic!("mid edit")
+                },
+                |_| true,
+            );
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(value(&b), before);
+        // a plain lend writes in place, with no snapshot
+        let mut b = start();
+        let mut e = BrepEdit::new(&mut b);
+        e.edit().unwrap().add_vertex(Vec3::X).unwrap();
+        assert!(!e.wrote());
+        assert_eq!(b.vertices().len(), 2);
+    }
+
     #[test]
     fn snapshot_checks_face_and_deleted_definition_roots_before_edit() {
         use crate::surface::plane::Plane;
@@ -344,6 +398,88 @@
             )
             .unwrap();
         assert_eq!(again, surface_key);
+    }
+
+    #[test]
+    fn face_topology_stamps_track_face_and_boundary_writes() {
+        let mut k = crate::kernel::Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 1.0, 1.0)
+                .unwrap();
+        let stamps = b.face_topology_stamps();
+        assert!(stamps.matches_all(&b));
+        assert!(stamps.matches_boundary(&b));
+
+        // Writing a face invalidates matches_all but preserves matches_boundary.
+        let f = b.face_list()[0];
+        let _ = b.face_mut(f).unwrap();
+        assert!(!stamps.matches_all(&b));
+        assert!(stamps.matches_boundary(&b));
+
+        // Writing a vertex invalidates both.
+        let stamps2 = b.face_topology_stamps();
+        let v = b.vertex_list()[0];
+        let _ = b.vertex_mut(v).unwrap();
+        assert!(!stamps2.matches_all(&b));
+        assert!(!stamps2.matches_boundary(&b));
+
+        // A copy has a distinct origin and never matches.
+        let copy = b.clone_standing_for_self().unwrap();
+        let stamps3 = b.face_topology_stamps();
+        assert!(!stamps3.matches_all(&copy));
+        assert!(!stamps3.matches_boundary(&copy));
+    }
+
+    /// `remove_listed` leaves an owning list as `retain(|&x| x != id)` does, whatever the
+    /// list's order (ascending, as the records were made, or an importer's) and wherever the
+    /// id is (head, middle, tail, absent), and the B-rep's removals leave the lists, and
+    /// their write stamps, as before.
+    #[test]
+    fn remove_listed_matches_retain() {
+        let ascending: Vec<VertexId> = (0..40).map(VertexId::from_index).collect();
+        let mut shuffled = ascending.clone();
+        shuffled.reverse();
+        shuffled.swap(3, 17);
+        shuffled.swap(0, 39);
+        let mut sparse: Vec<VertexId> = (0..40).step_by(3).map(VertexId::from_index).collect();
+        sparse.rotate_left(5);
+        for list in [ascending, shuffled, sparse, Vec::new()] {
+            for id in (0..42).map(VertexId::from_index) {
+                let mut got = list.clone();
+                remove_listed(&mut got, id);
+                let mut want = list.clone();
+                want.retain(|&x| x != id);
+                assert_eq!(got, want, "{id:?} from {list:?}");
+            }
+        }
+
+        // through the B-rep: records removed from the head, middle and tail, after an
+        // importer's reorder too; each removal bumps the list's write stamp
+        let mut b = Brep::new();
+        let vs: Vec<VertexId> = (0..12)
+            .map(|i| b.add_vertex(Point3::new(f64::from(i), 0.0, 0.0)).unwrap())
+            .collect();
+        let mut order = vs.clone();
+        order.reverse();
+        b.set_vertex_list(order.clone()).unwrap();
+        for &v in &[vs[0], vs[11], vs[5]] {
+            let before = b.vertex_list.stamp();
+            b.remove_vertex_record(v).unwrap();
+            order.retain(|&x| x != v);
+            assert_eq!(b.vertex_list(), order.as_slice());
+            assert_ne!(b.vertex_list.stamp(), before);
+        }
+        let v = vs[7];
+        let before = b.vertex_list.stamp();
+        b.remove_from_vertex_list(v);
+        order.retain(|&x| x != v);
+        assert_eq!(b.vertex_list(), order.as_slice());
+        assert_ne!(b.vertex_list.stamp(), before);
+        // an id no longer listed: nothing removed, still one write (as `retain`)
+        let before = b.vertex_list.stamp();
+        b.remove_from_vertex_list(v);
+        assert_eq!(b.vertex_list(), order.as_slice());
+        assert_ne!(b.vertex_list.stamp(), before);
     }
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

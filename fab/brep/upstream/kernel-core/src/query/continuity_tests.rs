@@ -99,4 +99,89 @@
         );
     }
 
+    /// A clamped surface closed in u: the uniform periodic cubic tube on four points made
+    /// clamped ([`crate::nurbs::iges::clamp_surface`]), C2 at its seam; and the square tube of
+    /// degree 1, creased there.
+    fn closed_tube(degree: usize) -> NurbSurface {
+        let square = [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]];
+        let around = 4 + degree;
+        let rows: Vec<Vec<CPoint>> = (0..around)
+            .map(|i| {
+                let [x, y] = square[i % 4];
+                vec![
+                    CPoint::new(x, y, 0.0, crate::nurbs::math::NOW),
+                    CPoint::new(x, y, 2.0, crate::nurbs::math::NOW),
+                ]
+            })
+            .collect();
+        let knots: Vec<f64> = (0..=around + degree).map(|k| k as f64).collect();
+        let mut s = NurbSurface::new(rows, degree, 1, knots, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+        crate::nurbs::iges::clamp_surface(&mut s, [degree as f64, (4 + degree) as f64], [0.0, 1.0])
+            .unwrap();
+        s
+    }
+
+    /// The seam of a closed cubic tube meets with no gap, no angle and no curvature jump; the
+    /// square tube's meets at a right angle.
+    #[test]
+    fn a_closed_face_seam_is_measured_between_its_halves() {
+        let k = Kernel::new(&KernelOptions::default());
+        let smooth = closed_seam_along(&k, &closed_tube(3), Direction::U, 9).unwrap();
+        assert_eq!(smooth.len(), 9);
+        for st in &smooth {
+            assert!(st.measure.gap < 1e-9, "{st:?}");
+            assert!(st.measure.normal_angle < 1e-9, "{st:?}");
+            assert!(st.measure.jumps[0].abs() < 1e-6, "{st:?}");
+        }
+        let creased = closed_seam_along(&k, &closed_tube(1), Direction::U, 5).unwrap();
+        assert!(!creased.is_empty());
+        for st in &creased {
+            assert!(st.measure.gap < 1e-9, "{st:?}");
+            assert!(
+                (st.measure.normal_angle - std::f64::consts::FRAC_PI_2).abs() < 1e-6,
+                "{st:?}"
+            );
+        }
+        assert!(closed_seam_along(&k, &closed_tube(3), Direction::UV, 9).is_err());
+    }
+
+    /// solidcraft#34063: a rational surface's seam is measured as any other's. The tube on a
+    /// whole circle of radius 2 written as four rational quarter arcs (weights 1, √2/2) closes
+    /// where the first arc starts: its halves meet there with no gap, no angle and no jump of
+    /// the curvature across (1/2 on both sides, the circle's).
+    #[test]
+    fn a_rational_closed_seam_is_measured_between_its_halves() {
+        let k = Kernel::new(&KernelOptions::default());
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        let around: [(f64, f64, f64); 9] = [
+            (2.0, 0.0, 1.0),
+            (2.0, 2.0, h),
+            (0.0, 2.0, 1.0),
+            (-2.0, 2.0, h),
+            (-2.0, 0.0, 1.0),
+            (-2.0, -2.0, h),
+            (0.0, -2.0, 1.0),
+            (2.0, -2.0, h),
+            (2.0, 0.0, 1.0),
+        ];
+        let rows: Vec<Vec<CPoint>> = around
+            .iter()
+            .map(|&(x, y, w)| {
+                vec![
+                    CPoint::new(x * w, y * w, 0.0, w),
+                    CPoint::new(x * w, y * w, 3.0 * w, w),
+                ]
+            })
+            .collect();
+        let u = vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0];
+        let tube = NurbSurface::new(rows, 2, 1, u, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+        let seam = closed_seam_along(&k, &tube, Direction::U, 9).unwrap();
+        assert_eq!(seam.len(), 9);
+        for st in &seam {
+            assert!(st.measure.gap < 1e-9, "{st:?}");
+            assert!(st.measure.normal_angle < 1e-9, "{st:?}");
+            assert!(st.measure.jumps[0].abs() < 1e-6, "{st:?}");
+        }
+    }
+
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

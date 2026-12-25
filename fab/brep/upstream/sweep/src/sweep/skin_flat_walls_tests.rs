@@ -93,6 +93,58 @@
         ((v - want) / want).abs() < 1e-6
     }
 
+    /// A ruled skin between two open zigzags of `n` lines (pitch 0.5, height 1, 30 apart, as
+    /// the loft in #32999): every wall is flat, so every wall is a plane, and the pass making
+    /// them planes takes one snapshot of the B-rep for all of them. One for each wall made a
+    /// loft of 800 lines copy the whole B-rep 800 times (1.3 s of its 1.5 s).
+    #[test]
+    fn a_skin_of_many_flat_walls_makes_them_planes_on_one_snapshot() {
+        let n = 40;
+        let zigzag = |z: f64| -> Vec<Curve> {
+            (0..n)
+                .map(|i| {
+                    let x = |j: usize| 0.5 * j as f64;
+                    let y = |j: usize| (j % 2) as f64;
+                    line([x(i), y(i), z], [x(i + 1), y(i + 1), z])
+                })
+                .collect()
+        };
+        let sections = [zigzag(0.0), zigzag(30.0)];
+        let mut k = Kernel::default();
+        let counts: Vec<usize> = sections.iter().map(Vec::len).collect();
+        let refs: Vec<Option<&Curve>> = sections.iter().flatten().map(Some).collect();
+        let before = k.work_counters.flat_wall_snapshots();
+        let SkinPrimitive {
+            mut brep,
+            side_faces,
+            ..
+        } = create_skin_primitive(&mut k, &counts, &refs, 1, false).expect("skin");
+        assert_eq!(
+            k.work_counters.flat_wall_snapshots() - before,
+            1,
+            "snapshots"
+        );
+        assert_eq!(side_faces.len(), n, "walls");
+        for f in side_faces {
+            let surface = brep
+                .face(f)
+                .expect("face")
+                .surface
+                .as_ref()
+                .expect("surface");
+            assert!(
+                matches!(surface.kind(), SurfaceKind::Plane(_)),
+                "wall {f:?}"
+            );
+        }
+        let check = check_brep(&mut k, &mut brep, CheckLevel::Level2).expect("check");
+        let failures: Vec<_> = check.failures().collect();
+        assert!(
+            failures.is_empty(),
+            "the skin fails the check: {failures:?}"
+        );
+    }
+
     /// Three squares whose corners line up (half sides 55, 77.5, 100 at z 0, 60, 120): the
     /// quadratic skin's four walls are flat, so they are planes; the solid is the frustum.
     #[test]

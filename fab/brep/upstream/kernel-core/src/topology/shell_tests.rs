@@ -55,6 +55,135 @@
     }
 
     #[test]
+    fn thin_shell_face_tol_cap_separates_disjoint_shells_only() {
+        use crate::geom::solution_array::{Solution, SolutionEnd};
+        use crate::intersect::point_class::ClassGeometry;
+        use crate::topology::brep_cache::CacheObject;
+        use crate::topology::Face;
+
+        let mut brep = Brep::new();
+        let make_shell = |b: &mut Brep| {
+            b.add_shell_record(Shell {
+                shell_type: ShellType::Faceuse,
+                ..Shell::default()
+            })
+            .unwrap()
+        };
+        let (s_in, s_void, s_out, s_inf, s_far, s_far_mate) = (
+            make_shell(&mut brep),
+            make_shell(&mut brep),
+            make_shell(&mut brep),
+            make_shell(&mut brep),
+            make_shell(&mut brep),
+            make_shell(&mut brep),
+        );
+        let make_face = |b: &mut Brep, s1: ShellId, s2: ShellId, tolerance: f64| {
+            let mut face_rec = Face::new(s1);
+            face_rec.tolerance = tolerance;
+            let f = b.add_face_record(face_rec).unwrap();
+            let fu1 = b
+                .add_faceuse_record(Faceuse {
+                    face: Some(f),
+                    shell: Some(s1),
+                    ..Faceuse::default()
+                })
+                .unwrap();
+            let fu2 = b
+                .add_faceuse_record(Faceuse {
+                    face: Some(f),
+                    shell: Some(s2),
+                    mate: Some(fu1),
+                    ..Faceuse::default()
+                })
+                .unwrap();
+            b.faceuse_mut(fu1).unwrap().mate = Some(fu2);
+            b.face_mut(f).unwrap().faceuse = Some(fu1);
+            f
+        };
+        let f_in = make_face(&mut brep, s_in, s_void, 1e-5);
+        let f_in2 = make_face(&mut brep, s_in, s_void, 1e-5);
+        let f_out = make_face(&mut brep, s_out, s_inf, 1e-5);
+        let f_far = make_face(&mut brep, s_far, s_far_mate, 1e-3);
+        let sol = |t: f64, f: crate::FaceId| {
+            let mut s = Solution::<CacheObject>::default();
+            s.objects[1] = Some(CacheObject::Face(f));
+            let mut pt = SolutionEnd::default();
+            pt.parameters[0] = t;
+            s.start = pt;
+            s
+        };
+        let cap_for = |caps: &[(crate::FaceId, f64)], f: crate::FaceId| {
+            caps.iter().find(|&&(id, _)| id == f).map(|&(_, c)| c)
+        };
+        let ray_tol = 1.4e-7;
+        // Distinct shells separated by 2e-5 (above max(tol_a, tol_b) = 1e-5 and at most
+        // tol_a + tol_b = 2e-5): only the two qualifying faces are capped at 5e-6; an
+        // unrelated tolerant face elsewhere on the same ray keeps its stored tolerance.
+        let caps = thin_shell_face_tol_caps(
+            &brep,
+            &[sol(0.0, f_in), sol(2e-5, f_out), sol(10.0, f_far)],
+            ray_tol,
+        )
+        .unwrap();
+        assert_eq!(cap_for(&caps, f_in), Some(5e-6));
+        assert_eq!(cap_for(&caps, f_out), Some(5e-6));
+        assert_eq!(cap_for(&caps, f_far), None);
+        let line = crate::curve::curve::Curve::from(crate::curve::line::Line::infinite(
+            Point3::ZERO,
+            Vec3::X,
+            3,
+            false,
+        ));
+        let geom = RayGeometry {
+            b: &brep,
+            line: &line,
+            face_tol_caps: caps,
+        };
+        assert_eq!(
+            geom.topology_zone_tol_3d(CacheObject::Face(f_in)),
+            Some(5e-6)
+        );
+        assert_eq!(
+            geom.topology_zone_tol_3d(CacheObject::Face(f_out)),
+            Some(5e-6)
+        );
+        assert_eq!(
+            geom.topology_zone_tol_3d(CacheObject::Face(f_far)),
+            Some(1e-3)
+        );
+        // Gap below one face tolerance (5e-6 <= max(1e-5, 1e-5)): untouched.
+        assert!(
+            thin_shell_face_tol_caps(&brep, &[sol(0.0, f_in), sol(5e-6, f_out)], ray_tol)
+                .unwrap()
+                .is_empty()
+        );
+        // Gap equal to one face tolerance (1e-5 <= max(1e-5, 1e-5)): untouched.
+        assert!(
+            thin_shell_face_tol_caps(&brep, &[sol(0.0, f_in), sol(1e-5, f_out)], ray_tol)
+                .unwrap()
+                .is_empty()
+        );
+        // Same shell (two faces sharing s_in/s_void): untouched.
+        assert!(
+            thin_shell_face_tol_caps(&brep, &[sol(0.0, f_in), sol(2e-5, f_in2)], ray_tol)
+                .unwrap()
+                .is_empty()
+        );
+        // Coincident shells (<= 4 * ray_tol): untouched.
+        assert!(
+            thin_shell_face_tol_caps(&brep, &[sol(0.0, f_in), sol(2e-7, f_out)], ray_tol)
+                .unwrap()
+                .is_empty()
+        );
+        // Well-separated shells (> sum of face tolerances): untouched.
+        assert!(
+            thin_shell_face_tol_caps(&brep, &[sol(0.0, f_in), sol(1e-3, f_out)], ray_tol)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn region_order_rotates_the_circular_head_without_moving_other_links() {
         let mut brep = Brep::new();
         let ids = [
@@ -352,6 +481,58 @@
                 (21.0, "face")
             ]
         );
+    }
+
+    #[test]
+    fn shell_ray_at_start_reports_distance_and_tolerance() {
+        use crate::intersect::point_class::PointClassification;
+        use crate::math::{Point3, Vec3, EFF_ZERO};
+        use crate::primitive::api_primitives::create_box;
+        use crate::query::brep::BrepQuery;
+        use crate::topology::brep_cache::CacheObject;
+        use crate::topology::BrepId;
+
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let region = b
+            .regions
+            .iter()
+            .find(|&(id, r)| !r.is_infinite_region(&b, id))
+            .map(|(id, _)| id)
+            .unwrap();
+        let shell = b.region(region).unwrap().shells[0];
+        let query = BrepQuery::of_brep(&b);
+        let tol = b.tolerance();
+        // The x = 0 face is met at t = 0; the opposite face is at t = 10.
+        // max_dimension((0, 5, 5)) = 5, hence the refusal tolerance is 6 * EFF_ZERO.
+        let attempt = ray_fire(
+            &mut k,
+            &mut b,
+            BrepId::from_index(0),
+            shell,
+            &query,
+            ShellRayInput {
+                start: Point3::new(0.0, 5.0, 5.0),
+                direction: Vec3::new(1.0, 0.0, 0.0),
+                zone_tolerance: tol,
+                sphere_bound: Some(20.0),
+                state: ShellRayState {
+                    region: None,
+                    classification: PointClassification::<CacheObject>::new(tol),
+                },
+            },
+        );
+        let error = attempt.status.unwrap_err();
+        match error.topology_failure() {
+            Some(TopologyFailure::HitAtRayStart {
+                distance,
+                tolerance,
+            }) => {
+                assert!(distance.abs() < EFF_ZERO, "{error}");
+                assert_eq!(*tolerance, 6.0 * EFF_ZERO);
+            }
+            other => panic!("expected HitAtRayStart with its measurements, got {other:?}"),
+        }
     }
 
     #[test]

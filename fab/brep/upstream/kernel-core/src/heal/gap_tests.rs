@@ -882,6 +882,22 @@
         assert_eq!(empty_target.max_gap_length(), 0.0);
     }
 
+    #[test]
+    fn certified_triangle_upper_includes_outward_rounding_and_rejects_nan() {
+        let shift = Vec3::new(1.0e6, -2.0e6, 5.0e5);
+        let a = Point3::new(0.0, 0.0, 0.0) + shift;
+        let b = Point3::new(3.0, 4.0, 0.0) + shift;
+        let bound = 1.0e-5;
+        let hi = certified_triangle_upper(a, b, bound).unwrap();
+        assert!(
+            hi > 5.0 + bound && hi < 5.0 + bound + 1.0e-9,
+            "certified_triangle_upper = {hi} should strictly exceed 5 + bound in own frame"
+        );
+        assert!(certified_triangle_upper(a, b, f64::NAN).is_none());
+        assert!(certified_triangle_upper(a, b, -1.0).is_none());
+        assert!(certified_triangle_upper(a, b, f64::INFINITY).is_none());
+    }
+
     /// A helical band (#22991): a quadratic rail of radius 10, 100 degrees and 0.5 / 3.6 mm of
     /// rise a control point, and the rail moved 0.125 along the axis; its turns lie closer
     /// together than its control net's cells are wide.

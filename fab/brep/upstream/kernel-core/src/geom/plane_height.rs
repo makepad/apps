@@ -125,6 +125,35 @@ pub fn three_planes_meet(planes: [(Vec3, f64); 3]) -> Option<Vec3> {
         .filter(|x| x.x.is_finite() && x.y.is_finite() && x.z.is_finite())
 }
 
+/// Where the line through `from` and `to` meets each plane `normal · x = height` of `planes`
+/// (unit normals), with each point's distance from `from`: none for a plane the line runs
+/// along (`|normal · (to − from)|` within 1e-9 of the segment's length), and none at all when
+/// `from` and `to` lie within `close` of each other.
+#[must_use]
+pub fn line_planes_meet(
+    from: Vec3,
+    to: Vec3,
+    planes: &[(Vec3, f64)],
+    close: f64,
+) -> Vec<(f64, Vec3)> {
+    let dir = to - from;
+    let len = dir.length();
+    if len.is_nan() || len <= close {
+        return Vec::new();
+    }
+    planes
+        .iter()
+        .filter_map(|&(n, d)| {
+            let along = n.dot(dir);
+            if along.abs() <= 1e-9 * len {
+                return None;
+            }
+            let x = from + dir * ((d - n.dot(from)) / along);
+            (x.x.is_finite() && x.y.is_finite() && x.z.is_finite()).then(|| (x.distance(from), x))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 #[path = "plane_height_tests.rs"]
 mod tests;

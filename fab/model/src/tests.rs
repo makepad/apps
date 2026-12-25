@@ -89,8 +89,9 @@ fn a_mode_change_builds_in_the_new_mode() {
         h.finish()
     }
 
-    let size = [13.0, 7.0, 9.0];
-    let model = mode_test_box();
+    // This test asks which engine holds the box, so no other test may build the same one.
+    let size = [13.5, 7.25, 9.75];
+    let model = FabModel::with_script("box", F, &src("let block = m.brep.box({size: [13.5mm 7.25mm 9.75mm]})\nobject(block)"));
     let mut eval = Evaluator::new(Machine::dual_nozzle_350(), Modelling::Fast);
     let (c, fast) = model.evaluate(&mut eval, None).expect("Fast builds the box");
     let p = &c.instances[0].script.program;

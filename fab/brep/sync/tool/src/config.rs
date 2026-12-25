@@ -108,7 +108,12 @@ impl Reader<'_> {
         let mut key = self.key()?;
         while self.cargo && self.eat(".") {
             key.push('.');
-            key.push_str(&self.key()?);
+            if self.eat("'") {
+                let (part, rest) = self.rest.split_once('\'').filter(|(part, _)| !part.contains(['\n', '\r']))
+                    .ok_or_else(|| self.error("unterminated literal key"))?;
+                key.push_str(part);
+                self.rest = rest;
+            } else { key.push_str(&self.key()?); }
         }
         Ok(key)
     }
@@ -218,6 +223,15 @@ pub(crate) fn document(path: &str, source: &str, cargo: bool) -> Result<Vec<Row>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cargo_table_can_name_a_target() {
+        let source = "[target.'cfg(not(target_arch = \"wasm32\"))'.dependencies]\nworkers = \"1\"";
+        let rows = document("sample", source, true).unwrap();
+        assert_eq!(rows[0].name, "target.cfg(not(target_arch = \"wasm32\")).dependencies");
+        assert!(parse("sample", source).is_err());
+        assert!(document("sample", "[target.'cfg(unix)\n'.dependencies]", true).is_err());
+    }
 
     #[test]
     fn rules_reader_preserves_values_and_refuses_unsupported_syntax() {

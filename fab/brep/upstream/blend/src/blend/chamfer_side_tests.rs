@@ -26,6 +26,59 @@
         assert!(faces_along(&k, &mut b, e, Vec3::new(f64::NAN, 0.0, 0.0)).is_err());
     }
 
+    /// The top front edge of a unit box again: its top leans z along a direction (0, -y, z), its
+    /// front y. At 45 degrees the two are alike, and a last digit either way leaves them so
+    /// (#38421); 44 and 46 degrees are no tie, and neither is a difference of 1e-8. A direction
+    /// of any length says the same, and one that is none is refused.
+    #[test]
+    fn a_direction_off_by_rounding_leaves_a_tie_a_tie() {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Vec3::new(0.0, 0.0, 0.0), 1.0, 1.0, 1.0).unwrap();
+        let p = Vec3::new(0.5, 0.0, 1.0);
+        let e = b
+            .edge_list()
+            .iter()
+            .copied()
+            .find(|&e| edge_closest_point(&k, &b, e, p).unwrap().closest.distance < 1e-12)
+            .unwrap();
+        let up = faces_along(&k, &mut b, e, Vec3::new(0.0, 0.0, 1.0)).unwrap();
+        let top = if up[0].1 > up[1].1 { up[0].0 } else { up[1].0 };
+        let half = 0.5_f64.sqrt();
+        for (y, z) in [
+            (half, half),
+            (half, half + 3e-16),
+            (half + 3e-16, half),
+            (half + 1e-11, half),
+            (3.0, 3.0),
+            (1e300, 1e300),
+            (1e-300, 1e-300),
+        ] {
+            let [(f0, l0), (f1, l1)] =
+                faces_along_steady(&k, &mut b, e, Vec3::new(0.0, -y, z)).unwrap();
+            assert_eq!([f0, f1], [up[0].0, up[1].0], "{y} {z}");
+            assert!(l0 == l1 && (l0 - half).abs() < 1e-9, "{y} {z}: {l0} {l1}");
+        }
+        let (s, c) = (
+            det::sin(crate::math::PI * 44.0 / 180.0),
+            det::cos(crate::math::PI * 44.0 / 180.0),
+        );
+        for (y, z, top_leans_more) in [(s, c, true), (c, s, false), (half - 1e-8, half, true)] {
+            let leans = faces_along_steady(&k, &mut b, e, Vec3::new(0.0, -y, z)).unwrap();
+            let more = if leans[1].1 > leans[0].1 {
+                leans[1].0
+            } else {
+                leans[0].0
+            };
+            assert_eq!(more == top, top_leans_more, "{y} {z}: {leans:?}");
+        }
+        for bad in [0.0, f64::NAN, f64::INFINITY] {
+            assert!(
+                faces_along_steady(&k, &mut b, e, Vec3::new(0.0, 0.0, bad)).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
     /// [`sides_kept_along_chains`] carries a side on only where an edge runs on into the next:
     /// the box's top front edge and its front right upright meet square, so the upright keeps
     /// its own choice, the first of its faces where they lean alike (given here as the front,
@@ -179,6 +232,30 @@
         assert!(w >= right && w - right < 2e-9, "{w}");
     }
 
+    /// Read at points, a box edge's widest wedge is its right angle, and so is a cylinder's
+    /// closed rim's: the supplement of the normals' angle, as the bound measures it.
+    #[test]
+    fn the_widest_wedge_read_at_points_is_a_square_edge_s_right_angle() {
+        let mut k = Kernel::default();
+        let right = 0.5 * crate::math::PI;
+        let (mut b, e) = box_top_front(&mut k);
+        let w = widest_wedge_at_points(&k, &mut b, e).unwrap();
+        assert!((w - right).abs() < 1e-12, "{w}");
+        let mut can = create_cylinder(&mut k, Vec3::new(0.0, 0.0, 0.0), 2.0, 5.0).unwrap();
+        let p = Vec3::new(2.0, 0.0, 5.0);
+        let rim = can
+            .edge_list()
+            .iter()
+            .copied()
+            .find(|&e| {
+                let near = |p| edge_closest_point(&k, &can, e, p).unwrap().closest.distance;
+                near(p) < 1e-9 && near(Vec3::new(-2.0, 0.0, 5.0)) < 1e-9
+            })
+            .unwrap();
+        let w = widest_wedge_at_points(&k, &mut can, rim).unwrap();
+        assert!((w - right).abs() < 1e-9, "{w}");
+    }
+
     /// The box's top front edge.
     fn box_top_front(k: &mut Kernel) -> (Brep, EdgeId) {
         let b = create_box(k, Vec3::new(0.0, 0.0, 0.0), 1.0, 1.0, 1.0).unwrap();
@@ -257,6 +334,32 @@
             }
             rims += 1;
             assert!(w.wedge >= right && w.wedge - right < 1e-6, "{e:?}: {w:?}");
+        }
+        assert_eq!(rims, 2);
+    }
+
+    /// #29954: a cylinder standing far from the origin in both X and Y (`(100000, -200000, 50000)`)
+    /// keeps a tight right-angle `widest_wedge_bound` on both rims instead of blowing up to `PI`
+    /// from unshifted rational-quotient interval width.
+    #[test]
+    fn a_cylinder_far_from_origin_in_x_and_y_keeps_a_right_angle_widest_wedge() {
+        let mut k = Kernel::default();
+        let mut b =
+            create_cylinder(&mut k, Vec3::new(100000.0, -200000.0, 50000.0), 20.0, 30.0).unwrap();
+        let right = 0.5 * crate::math::PI;
+        let mut rims = 0;
+        for e in b.edge_list().to_vec() {
+            let Ok(w) = widest_wedge_bound(&k, &mut b, e, 1e-6) else {
+                continue;
+            };
+            if (wedge_at_middle(&k, &mut b, e).unwrap() - right).abs() > 1e-9 {
+                continue;
+            }
+            rims += 1;
+            assert!(
+                w.wedge >= right && w.wedge - right < 1e-5,
+                "{e:?}: widest_wedge_bound blew up: {w:?}"
+            );
         }
         assert_eq!(rims, 2);
     }

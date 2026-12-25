@@ -975,6 +975,110 @@
         }
     }
 
+    /// #33565, both cases. Asking for the tangent the start already has, while moving it, only
+    /// moves the end region: the curve keeps bending the way it did there (the "to" frame was
+    /// the "from" one turned over, so cross(C', C'') changed sign). And a rational end's
+    /// tangent is along its first two points themselves, so the tangent asked is the one the
+    /// result has (it was 37.6 degrees off, turned from the weighted points' difference).
+    #[test]
+    fn deform_keeps_the_side_of_a_kept_tangent_and_reads_a_rational_tangent_from_its_points() {
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0, 1.0, 1.0, 1.0];
+        let curve = |pts: &[[f64; 3]]| {
+            let cpts = pts
+                .iter()
+                .map(|[x, y, w]| CPoint::new(x * w, y * w, 0.0, if *w == 1.0 { NOW } else { *w }))
+                .collect();
+            BSplineCurve::from_nurb(Curve::new(cpts, 3, knots.clone()).unwrap(), 3, false)
+        };
+        let start = |c: &BSplineCurve| c.evaluate(0.0, 2, false, false).unwrap();
+        let unit = |v: Vec3| v / v.length();
+
+        let mut c = curve(&[
+            [0.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [2.0, 1.5, 1.0],
+            [3.0, 1.5, 1.0],
+            [4.0, 1.0, 1.0],
+            [5.0, 0.0, 1.0],
+        ]);
+        let before = start(&c);
+        let bend = before[1].cross(before[2]).z;
+        assert!((bend + 121.5).abs() < 1e-9, "{bend}");
+        let end = c.ends().unwrap().end;
+        c.deform_to_end_point_targets(
+            Some(Vec3::new(0.0, 0.1, 0.0)),
+            None,
+            Some(Vec3::new(1.0, 1.0, 0.0)),
+            InValueType::Specified,
+            None,
+            InValueType::Same,
+        )
+        .unwrap();
+        let after = start(&c);
+        assert!((after[0] - Vec3::new(0.0, 0.1, 0.0)).length() < 1e-12);
+        assert!((unit(after[1]) - unit(before[1])).length() < 1e-12);
+        // the end region only moved: the same derivatives, so the same bend
+        assert!((after[1] - before[1]).length() < 1e-9, "{:?}", after[1]);
+        assert!((after[2] - before[2]).length() < 1e-9, "{:?}", after[2]);
+        assert!((c.ends().unwrap().end - end).length() < 1e-12);
+
+        let mut r = curve(&[
+            [5.0, 5.0, 1.0],
+            [6.0, 5.0, 3.0],
+            [7.0, 6.0, 1.0],
+            [8.0, 6.0, 1.0],
+            [9.0, 5.0, 1.0],
+            [10.0, 5.0, 1.0],
+        ]);
+        assert!((unit(start(&r)[1]) - Vec3::new(1.0, 0.0, 0.0)).length() < 1e-12);
+        r.deform_to_end_point_targets(
+            None,
+            None,
+            Some(Vec3::new(0.0, 1.0, 0.0)),
+            InValueType::Specified,
+            None,
+            InValueType::Same,
+        )
+        .unwrap();
+        let tangent = unit(start(&r)[1]);
+        assert!(
+            (tangent - Vec3::new(0.0, 1.0, 0.0)).length() < 1e-12,
+            "{tangent:?}"
+        );
+        assert!((start(&r)[0] - Vec3::new(5.0, 5.0, 0.0)).length() < 1e-12);
+
+        // a target tangent too short to set the frame's plane as given, square to the
+        // tangent and off the plane of the arbitrary perpendicular: the end turns, at both
+        // ends, onto it, and is not flattened onto a line
+        for at_start in [true, false] {
+            let mut t = curve(&[
+                [0.0, 0.0, 1.0],
+                [1.0, 0.0, 1.0],
+                [2.0, 1.0, 1.0],
+                [3.0, 1.0, 1.0],
+                [4.0, 0.0, 1.0],
+                [5.0, 0.0, 1.0],
+            ]);
+            let tiny = Some(Vec3::new(0.0, 0.0, 1e-12));
+            let (start_t, end_t) = if at_start { (tiny, None) } else { (None, tiny) };
+            let (start_kind, end_kind) = if at_start {
+                (InValueType::Specified, InValueType::Same)
+            } else {
+                (InValueType::Same, InValueType::Specified)
+            };
+            t.deform_to_end_point_targets(None, None, start_t, start_kind, end_t, end_kind)
+                .unwrap();
+            let u = if at_start { 0.0 } else { 1.0 };
+            let d = t.evaluate(u, 2, false, false).unwrap();
+            assert!(
+                (unit(d[1]) - Vec3::new(0.0, 0.0, 1.0)).length() < 1e-9,
+                "{at_start}: {:?}",
+                d[1]
+            );
+            assert!(d[1].cross(d[2]).length() > 1.0, "{at_start}: {:?}", d[2]);
+        }
+    }
+
     #[test]
     fn deform_and_backedges() {
         let mut c = cubic();
@@ -1281,6 +1385,126 @@
             .unwrap();
         assert_eq!(outcome, TrimSourceOutcome::Retained(natural));
         assert!(observed.same_definition(&original));
+    }
+
+    #[test]
+    fn trim_3d_knot_snap_respects_zone_tolerance_at_large_scale() {
+        use crate::curve::ellipse::p2::{Ellipse, EllipseOptions};
+
+        let k = Kernel::default();
+        let zone = zone_tol_3d(&k, SmallTopoType::NormalSize);
+        let full = Extent1d::from_min_max(0.0, 360.0);
+
+        // Scale-1000 circle (R = 38000, circumference ~ 238761 on [0, 1]):
+        // an offset of 2e-5 (2 * zone_tol_3d) lies at dt ~ 8.38e-11, inside the legacy
+        // 100 * EFF_ZERO (1e-10 / 2e-10) band. Both complementary trims at `t = dt` and
+        // `t = 1 - dt` must preserve the split parameter instead of snapping to 0 or 1.
+        let big_r = 38_000.0_f64;
+        let big = Ellipse::new_circle(
+            &k,
+            Point3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            full,
+            big_r,
+            &EllipseOptions::default(),
+        )
+        .unwrap();
+        let dt = 2.0e-5 / (2.0 * core::f64::consts::PI * big_r);
+        for split_t in [dt, 1.0 - dt] {
+            let mut lo = big.base.clone();
+            let mut lo_ivl = Extent1d::from_min_max(0.0, split_t);
+            lo.trim_with_zone_tol(&mut lo_ivl, TrimMode::Silent, zone)
+                .unwrap();
+
+            let mut hi = big.base.clone();
+            let mut hi_ivl = Extent1d::from_min_max(split_t, 1.0);
+            hi.trim_with_zone_tol(&mut hi_ivl, TrimMode::Silent, zone)
+                .unwrap();
+
+            assert!(
+                (lo_ivl.max() - split_t).abs() < 1e-15,
+                "lower piece snapped: {lo_ivl:?} vs {split_t}",
+            );
+            assert!(
+                (hi_ivl.min() - split_t).abs() < 1e-15,
+                "upper piece snapped: {hi_ivl:?} vs {split_t}",
+            );
+            let p_orig = big.base.evaluate_point(split_t).unwrap();
+            let p_lo = lo.evaluate_point(lo_ivl.max()).unwrap();
+            let p_hi = hi.evaluate_point(hi_ivl.min()).unwrap();
+            assert!(
+                p_lo.distance(p_hi) < 1e-10,
+                "split ends diverged: {p_lo:?} vs {p_hi:?}"
+            );
+            assert!(
+                p_lo.distance(p_orig) < 1e-10,
+                "split end moved off original curve: {p_lo:?} vs {p_orig:?}"
+            );
+            // At t = 0 on a 4-quadrant rational circle (w = 1/sqrt(2) on [0, 1/4]),
+            // |C'(0)| = 4*sqrt(2)*R, so arc length at dt is 4*sqrt(2)*R*dt > zone.
+            assert!(
+                p_lo.distance(Point3::new(big_r, 0.0, 0.0)) > zone,
+                "split point collapsed onto seam vertex: {p_lo:?}"
+            );
+        }
+
+        // Scale-1 control (R = 38): dt = 5e-11 is only ~1.2e-8 in 3D (<< zone_tol_3d / 100),
+        // so the legacy 100 * EFF_ZERO knot snap still pulls [5e-11, 1] cleanly onto 0.0.
+        let small = Ellipse::new_circle(
+            &k,
+            Point3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            full,
+            38.0,
+            &EllipseOptions::default(),
+        )
+        .unwrap();
+        let mut small_hi = small.base.clone();
+        let mut small_ivl = Extent1d::from_min_max(5e-11, 1.0);
+        small_hi
+            .trim_with_zone_tol(&mut small_ivl, TrimMode::Silent, zone)
+            .unwrap();
+        assert_eq!(small_hi.natural_interval().min(), 0.0);
+    }
+
+    #[test]
+    fn trim_3d_knot_snap_floor_matches_copy_merge_threshold() {
+        use crate::nurbs::crv_basic::Curve as NlCurve;
+        use crate::nurbs::math::CPoint;
+
+        let k = Kernel::default();
+        let zone = zone_tol_3d(&k, SmallTopoType::NormalSize);
+        let nl = NlCurve::new(
+            vec![
+                CPoint::new(0.0, 0.0, 0.0, 1.0),
+                CPoint::new(1.0, 0.0, 0.0, 1.0),
+                CPoint::new(2.0, 0.0, 0.0, 1.0),
+                CPoint::new(10.0, 0.0, 0.0, 1.0),
+            ],
+            1,
+            vec![0.0, 0.0, 0.5 - 1e-8, 0.5, 1.0, 1.0],
+        )
+        .unwrap();
+        let mut trimmed = BSplineCurve::from_nurb(nl, 3, false);
+        let mut ivl = Extent1d::from_min_max(0.5 - 1.75e-12, 1.0);
+        trimmed
+            .trim_with_zone_tol(&mut ivl, TrimMode::Silent, zone)
+            .unwrap();
+
+        let copied = trimmed.copy();
+        let nat = trimmed.natural_interval();
+        assert_eq!(copied.natural_interval(), nat);
+        for frac in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let t = nat.evaluate(frac);
+            let p_trim = trimmed.evaluate_point(t).unwrap();
+            let p_copy = copied.evaluate_point(t).unwrap();
+            assert!(
+                p_trim.distance(p_copy) < zone,
+                "copy drifted from trim at frac={frac} (t={t}): {p_trim:?} vs {p_copy:?}"
+            );
+        }
     }
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

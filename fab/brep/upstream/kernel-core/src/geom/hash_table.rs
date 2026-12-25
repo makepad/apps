@@ -650,9 +650,13 @@ impl<T: Copy + PartialEq> ObjsInVoxels<T> {
         let dx = self.bbox.x_length() / self.x_cnt as f64;
         let dy = self.bbox.y_length() / self.y_cnt as f64;
         let dz = self.bbox.z_length() / self.z_cnt as f64;
-        let mut ix = ulong_from_f64((p.x - self.bbox.min.x) / dx);
-        let mut iy = ulong_from_f64((p.y - self.bbox.min.y) / dy);
-        let mut iz = ulong_from_f64((p.z - self.bbox.min.z) / dz);
+        // not upstream (SCX catalogue 148): a point before the box maps to the first voxel.
+        // Upstream converted the negative cell number to unsigned, which wraps it past the
+        // last voxel, so the clamp below put the point in the last one, across the box.
+        let cell = |v: f64| ulong_from_f64(v.max(0.0));
+        let mut ix = cell((p.x - self.bbox.min.x) / dx);
+        let mut iy = cell((p.y - self.bbox.min.y) / dy);
+        let mut iz = cell((p.z - self.bbox.min.z) / dz);
         if ix >= self.x_cnt as u64 {
             ix = self.x_cnt as u64 - 1;
         }

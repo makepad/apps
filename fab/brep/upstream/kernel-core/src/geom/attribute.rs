@@ -205,6 +205,11 @@ pub mod ids {
     /// target's own faces) and removed when filleting ends. Its own id: the attribute carried
     /// to a replacement face is an entity's first of its id.
     pub const FILLET_TARGET_FACE: u64 = 142;
+    /// Not upstream (#32412): temporary void-side [`OrientType`] (`+1` for `Same`, `-1` for
+    /// `Opposite`) set on offset sheets before a local operation's breakthrough
+    /// `PiecewiseMerge` with `Behavior::Copy` so split fragments carry it to winding-number
+    /// region selection, and removed immediately after.
+    pub const OFFSET_VOID_ORIENT: u64 = 144;
     /// `SM_AI_METRIC_BASE`: first of the ids used by metric attributes (150-199).
     pub const METRIC_BASE: u64 = 150;
     /// `SM_AI_MASS_PROPERTIES`.
@@ -1381,6 +1386,16 @@ impl AttributeStore {
         self.lists.get(&obj).cloned().unwrap_or_default()
     }
 
+    /// Whether `h` is live and attached to `obj`'s attribute list.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `h` is not live.
+    pub fn has_attribute(&self, obj: ObjectKey, h: AttributeHandle) -> Result<bool> {
+        let _ = self.attr(h, "geom::attribute::AttributeStore::has_attribute")?;
+        Ok(self.lists.get(&obj).is_some_and(|list| list.contains(&h)))
+    }
+
     /// `FindAttribute(lAttributeID)`: the first attribute in the object's list with
     /// that id.
     #[must_use]
@@ -1472,28 +1487,58 @@ impl AttributeStore {
         for slot in source.slots {
             let new = match slot {
                 Some(mut attribute) => {
-                    attribute.users = attribute
-                        .users
-                        .iter()
-                        .map(|&user| rekey(user))
-                        .collect::<Result<_>>()?;
+                    for user in &mut attribute.users {
+                        *user = rekey(*user)?;
+                    }
                     Some(self.insert(attribute)?)
                 }
                 None => None,
             };
             handles.push(new);
         }
-        for (key, list) in source.lists {
-            let renamed: Vec<AttributeHandle> = list
-                .iter()
-                .filter_map(|h| handles.get(h.index()).copied().flatten())
-                .collect();
-            if renamed.is_empty() {
+        let mut renamed = Vec::new();
+        for (key, mut list) in source.lists {
+            list.retain_mut(|h| match handles.get(h.index()).copied().flatten() {
+                Some(new) => {
+                    *h = new;
+                    true
+                }
+                None => false,
+            });
+            if list.is_empty() {
                 continue;
             }
-            self.lists.entry(rekey(key)?).or_default().extend(renamed);
+            match rekey(key) {
+                Ok(key) => renamed.push((key, list)),
+                Err(err) => {
+                    // (the lists before the refused key are in, as when each went in at once)
+                    self.extend_lists(renamed);
+                    return Err(err);
+                }
+            }
         }
+        self.extend_lists(renamed);
         Ok(())
+    }
+
+    /// Appends each of `renamed`'s lists, in order, to the list of its key. When this
+    /// store has no list yet and the keys increase (a renaming that keeps the key order,
+    /// as from one B-rep's keys to an edit's), the map is built in one pass from them
+    /// rather than by a search per key: the same map.
+    fn extend_lists(&mut self, renamed: Vec<(ObjectKey, Vec<AttributeHandle>)>) {
+        let increasing = renamed
+            .iter()
+            .zip(renamed.iter().skip(1))
+            .all(|((a, _), (b, _))| a < b);
+        if self.lists.is_empty() && increasing {
+            self.lists = renamed.into_iter().collect();
+            return;
+        }
+        for (key, list) in renamed {
+            #[cfg(test)]
+            LISTS_SEARCHED.with(|n| n.set(n.get() + 1));
+            self.lists.entry(key).or_default().extend(list);
+        }
     }
 
     /// (not upstream) Ends an operation's naming: each attributed object `keep` does
@@ -1516,13 +1561,19 @@ impl AttributeStore {
             self.clear_attributes(key)?;
         }
         let lists = core::mem::take(&mut self.lists);
-        for (key, list) in lists {
-            if let Some(renamed) = keep(key) {
-                self.lists.entry(renamed).or_default().extend(list);
-            }
-        }
+        let renamed = lists
+            .into_iter()
+            .filter_map(|(key, list)| keep(key).map(|renamed| (renamed, list)))
+            .collect();
+        self.extend_lists(renamed);
         for attribute in self.slots.iter_mut().flatten() {
-            attribute.users = attribute.users.iter().filter_map(|&u| keep(u)).collect();
+            attribute.users.retain_mut(|u| match keep(*u) {
+                Some(renamed) => {
+                    *u = renamed;
+                    true
+                }
+                None => false,
+            });
         }
         Ok(())
     }
@@ -2146,6 +2197,12 @@ fn region_is_void(
     regions: Option<&dyn crate::topology::shell::RegionLookup>,
 ) -> Result<bool> {
     Ok(resolve_region(region, regions, "SmRegion::IsVoid")?.void_state()? != 0)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The lists [`AttributeStore::extend_lists`] placed by a search of the map.
+    pub(crate) static LISTS_SEARCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]

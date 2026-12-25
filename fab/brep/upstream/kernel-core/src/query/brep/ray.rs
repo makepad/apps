@@ -30,6 +30,7 @@ pub use live::{
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::curve::curve::Curve;
 use crate::error::query::QueryFailure;
 use crate::error::{EntityRef, Result, SolidError};
 use crate::kernel::Kernel;
@@ -176,6 +177,94 @@ fn prepare_surface_cache(
     face: FaceId,
 ) -> Result<SurfaceCache<CacheObject>> {
     face_surface_cache(k, b, face, true)
+}
+
+/// Not upstream (#28544): what a face's trimmed cache was built against, as
+/// [`FaceBuildMarks::of`] reads it: the trim each of its edge uses reads (its own or its
+/// mate's, by [`Curve::geometry_mark`]) and the tolerances of the face and of its edges
+/// and vertices. Another face's UV trim pass can rewrite the trims of this face's
+/// edge uses after its cache was built (a trim made on an edge use edits the other
+/// uses' trims of its edge); a kept cache whose marks no longer hold answers for trims
+/// the B-rep no longer has, and is built again ([`FaceBuildMarks::hold`]).
+#[derive(Debug)]
+pub(super) struct FaceBuildMarks {
+    trims: Vec<(EdgeuseId, Option<crate::curve::curve::p2::GeometryMark>)>,
+    tolerances: Vec<u64>,
+}
+
+impl FaceBuildMarks {
+    /// The marks of `face` as the B-rep holds it now.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology reads.
+    pub(super) fn of(b: &Brep, face: FaceId) -> Result<Self> {
+        let mut trims = Vec::new();
+        let mut tolerances = vec![b.face(face)?.tolerance.to_bits()];
+        Self::read(b, face, |eu, trim, tolerance| {
+            trims.push((eu, trim.map(Curve::geometry_mark)));
+            tolerances.extend(tolerance);
+        })?;
+        Ok(Self { trims, tolerances })
+    }
+
+    /// Whether `face` still has the trims and tolerances these marks were taken of.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology reads.
+    pub(super) fn hold(&self, b: &Brep, face: FaceId) -> Result<bool> {
+        if self.tolerances.first() != Some(&b.face(face)?.tolerance.to_bits()) {
+            return Ok(false);
+        }
+        let (mut at, mut tol_at, mut same) = (0, 1, true);
+        Self::read(b, face, |eu, trim, tolerance| {
+            if !same {
+                return;
+            }
+            same = match (self.trims.get(at), trim) {
+                (Some((kept, None)), None) => *kept == eu,
+                (Some((kept, Some(mark))), Some(trim)) => {
+                    *kept == eu && trim.has_geometry_mark(mark)
+                }
+                _ => false,
+            };
+            at += 1;
+            for t in tolerance {
+                same = same && self.tolerances.get(tol_at) == Some(&t);
+                tol_at += 1;
+            }
+        })?;
+        Ok(same && at == self.trims.len() && tol_at == self.tolerances.len())
+    }
+
+    /// Each edge use of the face's upward loop uses, with the trim it reads and the
+    /// tolerances of its edge and start vertex.
+    fn read(
+        b: &Brep,
+        face: FaceId,
+        mut each: impl FnMut(EdgeuseId, Option<&Curve>, [u64; 2]),
+    ) -> Result<()> {
+        for lu in crate::topology::face::p4::upward_loopuses(b, face, false, None)? {
+            for eu in crate::topology::loopuse::edgeuses(b, lu, None, None)? {
+                let (trim, _) = eu1::uv_trim_curve(b, eu)?;
+                let record = b.edgeuse(eu)?;
+                let edge = match record.edge {
+                    Some(e) => b.edge(e)?.tolerance.to_bits(),
+                    None => 0,
+                };
+                let vertex = match record.vertexuse {
+                    Some(vu) => match crate::topology::vertexuse::vertex(b, vu)? {
+                        Some(v) => b.vertex(v)?.tolerance.to_bits(),
+                        None => 0,
+                    },
+                    None => 0,
+                };
+                each(eu, trim, [edge, vertex]);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// `smsurf_GetSurfaceCache` of `face`'s surface: the trimmed cache its factory makes

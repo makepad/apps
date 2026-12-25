@@ -87,6 +87,89 @@
         Ok(())
     }
 
+    /// The tolerance of an edge of the box `[0, 10]^3` before and after the trim it has on a face,
+    /// moved by `into` towards the face's middle, is set with the edge's tolerance as upstream's
+    /// distance. `curve`: the edge's curve is moved as well.
+    fn tolerance_with_moved_trim(
+        k: &mut Kernel,
+        into: f64,
+        curve: bool,
+        extended: Option<bool>,
+    ) -> Result<[f64; 2]> {
+        let mut original = create_box(k, Point3::ZERO, 10.0, 10.0, 10.0)?;
+        let mut offset = create_box(k, Point3::ZERO, 10.0, 10.0, 10.0)?;
+        let (k, b): (&Kernel, _) = (k, &mut offset);
+        let f = b.faces().ids().next().unwrap();
+        let e = crate::topology::topology_traverser::face_edges(b, f)?[0];
+        let u = edge::upward_edgeuse_of_face(b, e, Some(f))?.unwrap();
+        let mut trim = eu3::create_uv_trim_curve(k, b, u, false, None)?.curve;
+        // The face's plane has its parameters in mm, and its box is the surface's.
+        let surface = b.face(f)?.surface.as_ref().unwrap();
+        let at = trim.evaluate_point(k, trim.natural_interval().evaluate(0.5))?;
+        let at = Point2::new(at.x, at.y);
+        let middle = surface.natural_uv_domain_with_nurb(k)?.evaluate(0.5, 0.5);
+        let in_uv = Vec3::new(middle.x - at.x, middle.y - at.y, 0.0);
+        let in_space = surface.evaluate_point(k, middle)? - surface.evaluate_point(k, at)?;
+        let move_by = |c: &mut Curve, way: Vec3| -> Result<()> {
+            let to = way.unitize()? * into;
+            let frame = crate::geom::axis2_placement::Axis2Placement::new(to, Vec3::X, Vec3::Y);
+            c.transform(k, &frame, None)
+        };
+        move_by(&mut trim, in_uv)?;
+        if curve {
+            move_by(b.edge_mut(e)?.curve.as_mut().unwrap(), in_space)?;
+        }
+        let before = b.edge(e)?.tolerance;
+        let mut records = NotifyRecords::new();
+        let mut attributes = AttributeStore::default();
+        let mut backend = EdgeBrep {
+            kernel: k,
+            original: &mut original,
+            offset: &mut offset,
+            curves: Vec::new(),
+            surfaces: Vec::new(),
+            records: &mut records,
+            attributes: &mut attributes,
+            context: None,
+            original_key_of: &dummy_key,
+            offset_key_of: &dummy_key,
+            marks: MarkSource::Records,
+        };
+        let trim = backend.insert_curve(trim).unwrap();
+        let use_h = Handle::topology(Arena::Offset, EntityRef::Edgeuse(u));
+        backend.edgeuse_set_uv_trim_curve(k, use_h, Some(trim), before, extended)?;
+        Ok([before, offset.edge(e)?.tolerance])
+    }
+
+    /// #24961: a trim 0.004 off its edge's curve raises the edge to that proved distance, or to
+    /// twice the distance seen with "Certify geometry" off. On a tangent edge's second face a
+    /// stand-in, or a trim that runs with the curve on the extension 0.004 outside the face's box,
+    /// raises it only to twice the distance asked, upstream's raise. A proved distance below that
+    /// still stands: 1e-9 raises nothing.
+    #[test]
+    fn a_stand_in_or_a_trim_on_the_extension_raises_its_edge_by_upstreams_distance_at_most(
+    ) -> Result<()> {
+        for (certify, own) in [(true, 0.004), (false, 0.008)] {
+            let mut k = Kernel {
+                certify_geometry: certify,
+                ..Default::default()
+            };
+            for extended in [None, Some(false)] {
+                let [_, raised] = tolerance_with_moved_trim(&mut k, 0.004, false, extended)?;
+                assert!((raised - own).abs() < 1.0e-6, "{raised}");
+            }
+            for (into, curve, stand_in) in [(0.004, false, true), (-0.004, true, false)] {
+                let [before, after] =
+                    tolerance_with_moved_trim(&mut k, into, curve, Some(stand_in))?;
+                assert_eq!(after, 2.0 * before, "moved by {into}, certified {certify}");
+            }
+        }
+        let mut k = Kernel::default();
+        let [before, after] = tolerance_with_moved_trim(&mut k, 1.0e-9, false, Some(true))?;
+        assert_eq!(after, before);
+        Ok(())
+    }
+
     /// Splitting a cylinder rim adds a vertex between the same two supports, not
     /// a third material support. Moving its UV curve by whole periods changes no
     /// 3D point, even when it no longer crosses either source seam chart line.
@@ -415,6 +498,141 @@
                     assert!(t.length() < 1.0, "{case}");
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mated_collapsed_rail_ends_and_span_resolve_marked_corner() -> Result<()> {
+        use crate::curve::line::Line;
+        use crate::geom::solution_array::SolutionArray;
+        use crate::offset::offset_geometry_creation::{CollapsedAcross, OffsetBrep};
+
+        let mut k = Kernel::default();
+        let mut original = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0)?;
+        let mut offset = create_box(&mut k, Point3::new(1.0, 1.0, 1.0), 8.0, 8.0, 8.0)?;
+
+        // Pick an edge of `original` and its corresponding edge of `offset`.
+        let orig_edge = crate::topology::brep::p1::edges(&original, None)?[0];
+        let orig_eus = edge::edgeuses(&original, orig_edge, None, None)?;
+        let across_eu = orig_eus[0];
+        let across_mate = eu::mate(&original, across_eu)?.unwrap();
+        let across_v0 = edge::vertex(&original, orig_edge)?.unwrap();
+        let across_v1 = edge::other_vertex(&original, orig_edge, Some(across_v0))?.unwrap();
+        let p0 = original.vertex(across_v0)?.point;
+        let p1 = original.vertex(across_v1)?.point;
+
+        // Pick an original vertex distinct from `across_v0` and `across_v1`.
+        let base_v = crate::topology::brep::p1::vertices(&original, None)?
+            .into_iter()
+            .find(|&v| v != across_v0 && v != across_v1)
+            .unwrap();
+        let base_pt = original.vertex(base_v)?.point;
+        let expected_span = base_pt.distance(p0).min(base_pt.distance(p1));
+
+        // Pick an offset edge and build a 3D line passing through ONLY its start vertex `ov0`.
+        let off_edge = crate::topology::brep::p1::edges(&offset, None)?[0];
+        let off_eu = edge::edgeuses(&offset, off_edge, None, None)?[0];
+        let ov0 = edge::vertex(&offset, off_edge)?.unwrap();
+        let ov1 = edge::other_vertex(&offset, off_edge, Some(ov0))?.unwrap();
+        let op0 = offset.vertex(ov0)?.point;
+        let op1 = offset.vertex(ov1)?.point;
+        // Direction perpendicular to `(op1 - op0)` so only `op0` lies on the line.
+        let edge_dir = (op1 - op0).unitize()?;
+        let perp = if edge_dir.x.abs() < 0.9 {
+            Vec3::X
+        } else {
+            Vec3::Y
+        };
+        let line_dir = edge_dir.cross(perp).unitize()?;
+        let curve = Curve::from(Line::from_points(
+            op0 - line_dir * 5.0,
+            op0 + line_dir * 5.0,
+            3,
+        ));
+
+        let mut records = NotifyRecords::new();
+        let mut attributes = AttributeStore::default();
+        let marked_set: BTreeSet<EdgeuseId> = [across_eu, across_mate].into_iter().collect();
+        let empty_set: BTreeSet<EdgeuseId> = BTreeSet::new();
+
+        let creator = OffsetGeometryCreation::new(1.5, 1e-5);
+        let across_h = Handle::topology(Arena::Original, EntityRef::Edgeuse(across_eu));
+        let off_across_h = Handle::topology(Arena::Offset, EntityRef::Edgeuse(off_eu));
+        let base_v_h = Handle::topology(Arena::Original, EntityRef::Vertex(base_v));
+
+        // Unmarked `across`: must yield zero solutions; span must match exact nearer distance.
+        {
+            let mut backend = EdgeBrep {
+                kernel: &k,
+                original: &mut original,
+                offset: &mut offset,
+                curves: Vec::new(),
+                surfaces: Vec::new(),
+                records: &mut records,
+                attributes: &mut attributes,
+                context: None,
+                original_key_of: &dummy_key,
+                offset_key_of: &dummy_key,
+                marks: MarkSource::Set(&empty_set),
+            };
+            let curve_h = backend.insert_curve(curve.clone()).unwrap();
+            let span = OffsetGeometryCreation::collapsed_across_span(&backend, base_v_h, across_h)?;
+            assert!((span - expected_span).abs() <= 1e-12);
+            let mut sols = SolutionArray::with_capacity(4);
+            let entry = CollapsedAcross {
+                across: across_h,
+                off_across: off_across_h,
+                span,
+            };
+            creator.mated_collapsed_rail_ends(
+                &k,
+                &mut backend,
+                curve_h,
+                MarkType::Mark,
+                &[entry],
+                &mut sols,
+            )?;
+            assert!(sols.is_empty(), "unmarked rail must not be used");
+        }
+
+        // Marked `across` (passed twice to test deduplication): must return exactly `op0`.
+        {
+            let mut backend = EdgeBrep {
+                kernel: &k,
+                original: &mut original,
+                offset: &mut offset,
+                curves: Vec::new(),
+                surfaces: Vec::new(),
+                records: &mut records,
+                attributes: &mut attributes,
+                context: None,
+                original_key_of: &dummy_key,
+                offset_key_of: &dummy_key,
+                marks: MarkSource::Set(&marked_set),
+            };
+            let curve_h = backend.insert_curve(curve.clone()).unwrap();
+            let mut sols = SolutionArray::with_capacity(4);
+            let entry = CollapsedAcross {
+                across: across_h,
+                off_across: off_across_h,
+                span: expected_span,
+            };
+            creator.mated_collapsed_rail_ends(
+                &k,
+                &mut backend,
+                curve_h,
+                MarkType::Mark,
+                &[entry, entry],
+                &mut sols,
+            )?;
+            assert_eq!(sols.len(), 1, "expected deduplicated single corner match");
+            let t = sols.get(0).unwrap().start.param(0)?;
+            let found_pt = curve.evaluate_point(&k, t)?;
+            assert!(
+                found_pt.distance(op0) <= 1e-9,
+                "expected {op0:?}, got {found_pt:?}"
+            );
         }
         Ok(())
     }

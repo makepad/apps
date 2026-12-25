@@ -122,7 +122,7 @@ pub mod teeth;
 pub mod threads;
 pub mod topology;
 
-pub use solidcore_failure::{ErrorKind, Response};
+pub use solidcore_failure::{Bound, ErrorClass, ErrorKind, FailureCode, FitMeasure, Response};
 
 use crate::math::Point3;
 use crate::topology::{
@@ -237,6 +237,23 @@ pub enum SolidError {
         operation: &'static str,
         /// Human-readable description of what was wrong.
         reason: &'static str,
+    },
+
+    /// Mesh reduction could not certify a triangle as either zero-area or orientable.
+    #[error("mesh.reduce: invalid input: numerically uncertain triangle at input index {triangle} (zero-based), vertices {vertices:?}")]
+    MeshReductionTriangleUncertain {
+        /// Zero-based index in the source's original triangle list.
+        triangle: usize,
+        /// The triangle's three source vertex indices in input order.
+        vertices: [u32; 3],
+    },
+    /// A zero-area triangle is needed to avoid creating a boundary edge.
+    #[error("mesh.reduce: invalid input: removing zero-area triangles would expose a boundary edge at input index {triangle} (zero-based), vertices {vertices:?}")]
+    MeshReductionBoundarySeal {
+        /// Zero-based index in the source's original triangle list.
+        triangle: usize,
+        /// The triangle's three source vertex indices in input order.
+        vertices: [u32; 3],
     },
 
     /// A source triangle mesh has invalid edge uses after welding and orientation.
@@ -408,8 +425,8 @@ pub enum SolidError {
     /// A blend refused on one of its edges or corners, with what an application words it
     /// with ([`crate::error::blend::BlendRefusal`]): an edge with no blend, a round
     /// too small to change the part, a blend that cannot end where its edge runs on
-    /// tangentially, a setback too short or too long, a chamfer's angle past the other
-    /// face. `code` is the status the refusal stood for before it was typed (`SM_ERR_INVALID_INPUT` for an edge with no blend,
+    /// tangentially, a setback too short or too long, a corner no setback is certified to
+    /// build, a chamfer's angle past the other face. `code` is the status the refusal stood for before it was typed (`SM_ERR_INVALID_INPUT` for an edge with no blend,
     /// `SM_ERR` for the others), so [`SolidError::sm_status`] is unchanged.
     #[error("{operation}: upstream status {code}: refused ({refusal:?})")]
     BlendRefused {
@@ -745,80 +762,17 @@ impl core::fmt::Display for Site {
     }
 }
 
-/// What a failure's [`Fit`] sizes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum FitMeasure {
-    /// A round's radius, or an equal chamfer's offset.
-    Radius,
-    /// A factor on a chamfer's two offsets.
-    Scale,
-    /// A chord round's width.
-    Chord,
-    /// A corner's setback.
-    Setback,
-    /// An offset's wall (its distance).
-    Wall,
-    /// A distance (an extension's, a chamfer's).
-    Distance,
-    /// A weld bead's leg (#15129): from the joint line to the toe, straight.
-    Leg,
-    /// A weld bead's sagitta (#15129): how far the arc's middle may stand off the chord.
-    Sagitta,
-}
+/// The size that builds where a refusal computed one ([`solidcore_failure::Fit`]), for the
+/// blend of an edge of the caller's body.
+pub type Fit = solidcore_failure::Fit<TargetEdge>;
 
-impl FitMeasure {
-    /// The measure's name, as a message words it.
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Radius => "radius",
-            Self::Scale => "scale",
-            Self::Chord => "chord",
-            Self::Setback => "setback",
-            Self::Wall => "wall",
-            Self::Distance => "distance",
-            Self::Leg => "leg",
-            Self::Sagitta => "sagitta",
-        }
-    }
-}
+/// What to do about a failure ([`solidcore_failure::Remedy`], [`Failure::remedy`]), naming
+/// the edges of the caller's body.
+pub type Remedy = solidcore_failure::Remedy<TargetEdge>;
 
-impl From<blend::FitKind> for FitMeasure {
-    fn from(kind: blend::FitKind) -> Self {
-        use crate::error::blend::FitKind;
-        match kind {
-            FitKind::Radius => Self::Radius,
-            FitKind::Scale => Self::Scale,
-            FitKind::Chord => Self::Chord,
-        }
-    }
-}
-
-/// The size that builds where a refusal computed one: the largest (a radius, a scale, a
-/// chord, a wall, a distance) or, for a setback, the least.
-#[derive(Debug, Clone, Copy, PartialEq)]
-#[non_exhaustive]
-pub struct Fit {
-    /// The size: `> 0`, or `0` when no size builds.
-    pub size: f64,
-    /// What it sizes.
-    pub measure: FitMeasure,
-    /// The edge of the caller's body whose blend it sizes, when it is one's.
-    pub edge: Option<TargetEdge>,
-}
-
-impl Fit {
-    /// A fit of `size`, measured as `measure`, for the blend of `edge` when there is one.
-    #[must_use]
-    pub const fn new(size: f64, measure: FitMeasure, edge: Option<TargetEdge>) -> Self {
-        Self {
-            size,
-            measure,
-            edge,
-        }
-    }
-}
+/// The part of the input to change ([`solidcore_failure::InputChange`]), naming the edges of
+/// the caller's body.
+pub type InputChange = solidcore_failure::InputChange<TargetEdge>;
 
 /// Where a [`Failure`] was built in solidcore's source (`#[track_caller]`): a diagnostic, so
 /// a reported defect can be traced without a debugger. It is compile-time data (file, line,
@@ -859,8 +813,8 @@ impl core::fmt::Debug for Origin {
 ///
 /// Build one with [`Failure::new`] and its `at` and `caused_by` methods, then make it a
 /// [`SolidError`] with [`Failure::into_error`]. Its message is
-/// `"{operation}: {reason}"`, followed by the site and the fit when known and
-/// `"; caused by {cause}"` when it keeps the error of the stage it comes from, then
+/// `"{operation}: {reason}"`, followed by the site and the fit (or that no size builds) when
+/// known and `"; caused by {cause}"` when it keeps the error of the stage it comes from, then
 /// `"; {what}: {retry}"` when a retry that ran after it was refused too ([`Failure::retry`]).
 /// The cause is also its [`std::error::Error::source`].
 ///
@@ -879,8 +833,15 @@ pub struct Failure {
     pub reason: Reason,
     /// Where it failed, on the caller's body ([`Site`]).
     pub site: Site,
-    /// The size that builds, where the check computed one.
+    /// The size that builds, where the check computed one: finite and positive
+    /// ([`Fit::names_a_size`]). Set it with [`Failure::with_fit`] or [`Failure::set_fit`].
     pub fit: Option<Fit>,
+    /// What the check sizes, where it found that no size builds (then `fit` is `None`): a
+    /// weld bead's leg on a face narrower than the smallest leg the body builds, a sagitta
+    /// whose bound is not above 0, a fillet corner's radius whose join rail's margin leaves
+    /// none. Set by [`Failure::with_fit`] and [`Failure::set_fit`] from
+    /// a fit that names no size.
+    pub none_builds: Option<FitMeasure>,
     /// The error of the stage this failure comes from, kept where a caller reports a
     /// stage's failure as its own, generic one (#2511).
     pub cause: Option<SolidError>,
@@ -918,6 +879,7 @@ impl Failure {
             reason,
             site: Site::default(),
             fit: None,
+            none_builds: None,
             cause: None,
             retry: None,
             origin: Origin(core::panic::Location::caller()),
@@ -940,11 +902,25 @@ impl Failure {
         self
     }
 
-    /// The same failure with `fit`, the size that builds.
+    /// The same failure with `fit`, the size that builds ([`Failure::set_fit`]).
     #[must_use]
     pub fn with_fit(mut self, fit: Fit) -> Self {
-        self.fit = Some(fit);
+        self.set_fit(fit);
         self
+    }
+
+    /// Sets `fit` as the size that builds where it names a size ([`Fit::names_a_size`]).
+    /// Where it names none (0, as a check that finds no size builds bounds the sizes, or a
+    /// size not finite), the failure has no fit and says that no size of `fit`'s measure
+    /// builds ([`Failure::none_builds`]).
+    pub fn set_fit(&mut self, fit: Fit) {
+        if fit.names_a_size() {
+            self.fit = Some(fit);
+            self.none_builds = None;
+        } else {
+            self.fit = None;
+            self.none_builds = Some(fit.measure);
+        }
     }
 
     /// The same failure, with `status` as the one the pinned C++ reports for it (a
@@ -960,6 +936,24 @@ impl Failure {
     #[must_use]
     pub fn kind(&self) -> ErrorKind {
         self.reason.kind()
+    }
+
+    /// What to do about this failure ([`ErrorKind::remedy`]), derived and never stored. The
+    /// error that decides the failure's class decides its remedy too, with that error's own
+    /// fit: the deepest classed error in the chain of its causes, as for
+    /// [`SolidError::is_defect`] and [`SolidError::sized`], so a stage failure kept over a
+    /// refusal has the refusal's remedy. With no classed cause it is the remedy of the
+    /// failure's own kind and fit.
+    #[must_use]
+    pub fn remedy(&self) -> Option<Remedy> {
+        let (kind, fit, none_builds) = match self.cause.as_ref().and_then(SolidError::deciding) {
+            Some(cause) => (cause.kind(), cause.fit(), cause.none_builds()),
+            None => (self.kind(), self.fit, self.none_builds),
+        };
+        match none_builds {
+            Some(_) => kind.remedy_where_none_builds(),
+            None => kind.remedy(fit),
+        }
     }
 
     /// The entity a site not yet moved onto [`Failure::site`] names (see
@@ -1012,6 +1006,9 @@ impl core::fmt::Display for Failure {
                 fit.measure.name(),
                 fit.size
             )?;
+        } else if let Some(measure) = self.none_builds {
+            // worded as when a fit of 0 said it
+            write!(f, "; the {} that builds is 0", measure.name())?;
         }
         if let Some(cause) = &self.cause {
             write!(f, "; caused by {cause}")?;
@@ -1031,6 +1028,12 @@ impl std::error::Error for Failure {
             .map(|c| c as &(dyn std::error::Error + 'static))
     }
 }
+
+/// What a plane section whose curves do not join into closed loops is called
+/// ([`intersect::IntersectFailure::SectionNotClosed`], sited at the point where the loop stays
+/// open, #25109). Tab and Slot's plate contact refuses with it; solidcore-ops reads it as its own
+/// `SectionOpen`.
+pub const OPEN_SECTION: &str = "a section that does not close";
 
 /// What failed, in solidcore's terms: one variant per subsystem whose errors are
 /// described, plus [`Reason::Failed`] for a stage whose failure is described by a phrase.
@@ -1388,45 +1391,6 @@ pub const fn kind_of_status(status: i32) -> ErrorKind {
     }
 }
 
-/// What an error says about its way out, from [`SolidError::class`]: a refusal (change the
-/// input), a defect (the kernel's fault: report it), a port failure (a solidcore-side failure:
-/// a part not ported, a preparation the caller skipped), or none of them. A caller that acts on
-/// the class reads this instead of keeping its own table of the kinds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[non_exhaustive]
-pub enum ErrorClass {
-    /// [`SolidError::is_refusal`]: a fact of the geometry, so the way out is a different input.
-    Refusal,
-    /// [`SolidError::is_defect`]: the kernel's fault.
-    Defect,
-    /// [`SolidError::is_port_failure`]: a solidcore-side failure, not a failure of the operation
-    /// on its input.
-    PortFailure,
-    /// None of the classes: a kind solidcore has not classed (a bare status, a generic failure,
-    /// an invalid argument, a cancellation, a spent work budget).
-    Unclassed,
-}
-
-impl ErrorClass {
-    /// The class's stable name (`snake_case`): `refusal`, `defect`, `port_failure` or
-    /// `unclassed`.
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Refusal => "refusal",
-            Self::Defect => "defect",
-            Self::PortFailure => "port_failure",
-            Self::Unclassed => "unclassed",
-        }
-    }
-}
-
-impl core::fmt::Display for ErrorClass {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(self.name())
-    }
-}
-
 /// The largest size (a distance) that works, as a refusal's message ends with it, when there
 /// is one.
 fn fmt_size(size: Option<f64>) -> String {
@@ -1524,6 +1488,8 @@ impl SolidError {
             Self::Failed(f) => Some(f.status),
             Self::InvalidInput { .. }
             | Self::MeshTopology { .. }
+            | Self::MeshReductionTriangleUncertain { .. }
+            | Self::MeshReductionBoundarySeal { .. }
             | Self::NotFound { .. }
             | Self::Degenerate { .. }
             | Self::NotConverged { .. }
@@ -1559,6 +1525,8 @@ impl SolidError {
             | Self::Failed(_) => true,
             Self::InvalidInput { .. }
             | Self::MeshTopology { .. }
+            | Self::MeshReductionTriangleUncertain { .. }
+            | Self::MeshReductionBoundarySeal { .. }
             | Self::NotFound { .. }
             | Self::Degenerate { .. }
             | Self::NotConverged { .. }
@@ -1620,6 +1588,8 @@ impl SolidError {
             | Self::RoundRefused { .. }
             | Self::InvalidInput { .. }
             | Self::MeshTopology { .. }
+            | Self::MeshReductionTriangleUncertain { .. }
+            | Self::MeshReductionBoundarySeal { .. }
             | Self::NotFound { .. }
             | Self::Degenerate { .. }
             | Self::NotConverged { .. }
@@ -1687,7 +1657,8 @@ impl SolidError {
     /// up never becomes a different geometric result; or is a Boolean merge refused for a
     /// tolerance past the kernel's own check
     /// ([`crate::error::boolean::BooleanFailure::EdgeMergeOverreaches`]), which no fallback
-    /// may turn into a body the check refuses.
+    /// may turn into a body the check refuses; or is a curve drop that gave up
+    /// ([`SolidError::is_drop_work_limit`]).
     #[must_use]
     pub fn is_unported_or_cancelled(&self) -> bool {
         matches!(
@@ -1698,6 +1669,15 @@ impl SolidError {
                 | Self::FaceTrimsUnavailable { .. }
         ) || self.is_not_certified()
             || self.is_edge_merge_overreach()
+            || self.is_drop_work_limit()
+    }
+
+    /// True for a curve drop that gave up on spans too short for its accuracy test
+    /// ([`OP_DROP_SHORT_SPANS`], #30139): work given up, like a cancellation, so no fallback
+    /// may go on without the curve and build a different result.
+    #[must_use]
+    pub fn is_drop_work_limit(&self) -> bool {
+        matches!(self, Self::NotConverged { operation, .. } if *operation == OP_DROP_SHORT_SPANS)
     }
 
     /// True for a blend certificate that spent its work budget
@@ -1740,6 +1720,8 @@ impl SolidError {
         match self {
             Self::InvalidInput { .. }
             | Self::MeshTopology { .. }
+            | Self::MeshReductionTriangleUncertain { .. }
+            | Self::MeshReductionBoundarySeal { .. }
             | Self::DefinitionNotCertified { .. } => ErrorKind::InvalidInput,
             Self::NotFound { .. } => ErrorKind::NotFound,
             Self::Degenerate { .. } => ErrorKind::Degenerate,
@@ -1749,16 +1731,14 @@ impl SolidError {
                 ErrorKind::Unsupported
             }
             Self::FaceTrimsUnavailable { .. } => ErrorKind::FaceTrimsUnavailable,
-            // an error that carries only a status, and a blend refusal, whose status varies
-            // with the site for one refusal (#21871)
-            Self::Upstream { code, .. } | Self::BlendRefused { code, .. } => kind_of_status(*code),
+            Self::Upstream { code, .. } => kind_of_status(*code),
+            Self::BlendRefused { refusal, .. } => refusal.kind(),
             Self::PortInvariant { .. } => ErrorKind::PortInvariant,
             Self::PreparationRequired { .. } => ErrorKind::PreparationRequired,
             Self::Cancelled { .. } => ErrorKind::Cancelled,
             Self::OutOfFuel { .. } => ErrorKind::OutOfFuel,
             Self::FilletRefused { .. } => ErrorKind::FilletTooLarge,
-            // built only by `round_room::refused`, with `SM_ERR`
-            Self::RoundRefused { .. } => ErrorKind::Failed,
+            Self::RoundRefused { refusal, .. } => refusal.kind(),
             Self::Failed(f) => f.kind(),
             Self::Unported { .. } => ErrorKind::Unported,
         }
@@ -1791,13 +1771,18 @@ impl SolidError {
     /// ([`blend::BlendFailure::is_phrase`]) is neither until its site is converted, whatever
     /// its status's kind; `None` when no error in the chain is classed.
     fn deciding_class(&self) -> Option<ErrorKind> {
+        self.deciding().map(Self::kind)
+    }
+
+    /// The error in this error's cause chain whose kind decides its class: the deepest classed
+    /// one, a blend phrase cause not counting ([`SolidError::is_defect`]).
+    fn deciding(&self) -> Option<&Self> {
         std::iter::successors(Some(self), |e| e.cause())
             .filter(|e| {
                 !e.blend_failure()
                     .is_some_and(blend::BlendFailure::is_phrase)
             })
-            .map(Self::kind)
-            .filter(|k| k.is_defect() || k.is_refusal())
+            .filter(|e| e.kind().is_defect() || e.kind().is_refusal())
             .last()
     }
 
@@ -1835,6 +1820,18 @@ impl SolidError {
         }
     }
 
+    /// The code of the ops call `call` failing with this error: its kind's
+    /// [`ErrorKind::code`], its [`SolidError::operation`] and its [`SolidError::class`].
+    #[must_use]
+    pub fn failure_code(&self, call: &'static str) -> FailureCode {
+        FailureCode {
+            call,
+            kind: self.kind().code(),
+            operation: self.operation(),
+            class: self.class(),
+        }
+    }
+
     /// True when this error is a refusal a size that builds is the way out of
     /// ([`ErrorKind::sized`]), decided as [`SolidError::is_refusal`] is.
     #[must_use]
@@ -1852,6 +1849,13 @@ impl SolidError {
     #[must_use]
     pub fn fit(&self) -> Option<Fit> {
         self.failure().and_then(|f| f.fit)
+    }
+
+    /// What the check sizes, for a [`SolidError::Failed`] whose check found that no size
+    /// builds ([`Failure::none_builds`]).
+    #[must_use]
+    pub fn none_builds(&self) -> Option<FitMeasure> {
+        self.failure().and_then(|f| f.none_builds)
     }
 
     /// This error followed by the refusal of a retry that ran after it, which `what` names
@@ -1932,6 +1936,23 @@ impl SolidError {
             .into_error()
     }
 
+    /// A callee refused an argument this routine built: the kernel's fault here. Any other
+    /// error passes through unchanged (RFC 0024 §8.2).
+    #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn own_argument(self, operation: &'static str, why: &'static str) -> Self {
+        if matches!(self.kind(), ErrorKind::InvalidInput) {
+            Failure::new(
+                operation,
+                Reason::Topology(topology::TopologyFailure::Defect { why }),
+            )
+            .caused_by(self)
+            .into_error()
+        } else {
+            self
+        }
+    }
+
     /// [`SolidError::Failed`] for a stage that failed, as the phrase says, with status
     /// [`SM_ERR`] (upstream `return SE(SM_ERR)`).
     ///
@@ -1979,6 +2000,8 @@ impl SolidError {
             | Self::OutOfFuel { operation, .. } => operation,
             Self::Failed(f) => f.operation,
             Self::MeshTopology { .. } => "reconstruct mesh",
+            Self::MeshReductionTriangleUncertain { .. }
+            | Self::MeshReductionBoundarySeal { .. } => "mesh.reduce",
             Self::Unported { upstream, .. } => upstream,
         }
     }
@@ -1998,6 +2021,8 @@ impl SolidError {
             Self::Failed(f) => f.entity,
             Self::InvalidInput { .. }
             | Self::MeshTopology { .. }
+            | Self::MeshReductionTriangleUncertain { .. }
+            | Self::MeshReductionBoundarySeal { .. }
             | Self::NotConverged { .. }
             | Self::Unsupported { .. }
             | Self::PortInvariant { .. }
@@ -2030,6 +2055,12 @@ impl SolidError {
 pub fn upstream_status(error: &SolidError) -> Option<i32> {
     error.upstream_status()
 }
+
+/// The operation of [`SolidError::NotConverged`] when a curve drop's trace stops after more
+/// spans shorter than its accuracy test's floor than would cover the curve at that length
+/// (not upstream, #30139). [`SolidError::is_drop_work_limit`] reads it.
+pub const OP_DROP_SHORT_SPANS: &str =
+    "intersect::surface_drop_lib::Surface::drop_curve_base::short_spans";
 
 #[cfg(test)]
 #[path = "error_tests.rs"]

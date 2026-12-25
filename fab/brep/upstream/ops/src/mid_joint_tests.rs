@@ -2,6 +2,111 @@
     use super::*;
 
     #[test]
+    fn a_floor_and_a_wall_ending_on_one_line_are_a_corner_through_ops() {
+        // An L's two sheets as its joint leaves them: the floor at z = 1 and the wall at x = 1,
+        // each with an edge on x = 1, z = 1 from y = 1 to 40. One corner, those ends; the planes
+        // square to each other.
+        let floor = OutwardPlane {
+            point: [0.0, 0.0, 1.0],
+            outward: [0.0, 0.0, -1.0],
+        };
+        let wall = OutwardPlane {
+            point: [1.0, 0.0, 0.0],
+            outward: [-1.0, 0.0, 0.0],
+        };
+        let sheets = [
+            SheetOnPlane {
+                corners: vec![
+                    [1.0, 1.0, 1.0],
+                    [40.0, 1.0, 1.0],
+                    [40.0, 40.0, 1.0],
+                    [1.0, 40.0, 1.0],
+                ],
+                plane: floor,
+            },
+            SheetOnPlane {
+                corners: vec![
+                    [1.0, 1.0, 1.0],
+                    [1.0, 40.0, 1.0],
+                    [1.0, 40.0, 30.0],
+                    [1.0, 1.0, 30.0],
+                ],
+                plane: wall,
+            },
+        ];
+        let line = planes_meeting(&floor, &wall).unwrap().unwrap();
+        let got = joint_lines(
+            &sheets,
+            &[Meeting {
+                line,
+                sheets: vec![0, 1],
+            }],
+        )
+        .unwrap();
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(
+            (got[0].meet, got[0].sheets.clone()),
+            (WallsMeet::Corner, vec![0, 1])
+        );
+        let [a, b] = got[0].ends;
+        let mut ys = [a[1], b[1]];
+        ys.sort_by(f64::total_cmp);
+        assert!(
+            (ys[0] - 1.0).abs() < 1e-12 && (ys[1] - 40.0).abs() < 1e-12,
+            "{got:?}"
+        );
+        assert!(
+            [a, b]
+                .iter()
+                .all(|p| (p[0] - 1.0).abs() < 1e-12 && (p[2] - 1.0).abs() < 1e-12),
+            "{got:?}"
+        );
+        let angle = planes_angle(&floor, &wall).unwrap();
+        assert!(angle.square, "{angle:?}");
+        // A meeting naming a sheet past those given, or a normal of zero length, is the
+        // kernel's refusal: `Error::Refused`, as documented.
+        assert!(matches!(
+            joint_lines(
+                &sheets,
+                &[Meeting {
+                    line,
+                    sheets: vec![2]
+                }]
+            ),
+            Err(crate::Error::Refused { .. })
+        ));
+        let zero = OutwardPlane {
+            point: [0.0, 0.0, 0.0],
+            outward: [0.0, 0.0, 0.0],
+        };
+        assert!(matches!(
+            planes_angle(&floor, &zero),
+            Err(crate::Error::Refused { .. })
+        ));
+        // Too many corners (MAX_CORNERS + 1) or too many meetings (MAX_SHEETS + 1) are the
+        // kernel's refusal, read from the counts before anything is copied.
+        let big = SheetOnPlane {
+            corners: vec![[1.0, 1.0, 1.0]; solidcore::surface::mid_joint::MAX_CORNERS + 1],
+            plane: floor,
+        };
+        assert!(joint_lines(&[big], &[]).is_err());
+        let many = vec![
+            Meeting {
+                line,
+                sheets: vec![0],
+            };
+            solidcore::surface::mid_joint::MAX_SHEETS + 1
+        ];
+        assert!(joint_lines(&sheets, &many).is_err());
+        // A wall leaning so its normal is (3, 0, 4) / 5 from the floor's: not square.
+        let lean = OutwardPlane {
+            point: [0.0, 0.0, 0.0],
+            outward: [3.0, 0.0, 4.0],
+        };
+        assert!(!planes_angle(&floor, &lean).unwrap().square);
+    }
+
+    #[test]
     fn a_tubes_halfway_cylinder_meets_a_plates_halfway_plane_in_a_circle_through_ops() {
         let half = OutwardPlane {
             point: [0.0, 0.0, 2.0],
@@ -224,7 +329,9 @@
             [40.0, 1.0, 20.0],
             [2.0, 1.0, 20.0],
         ];
-        let moved = move_edge_onto_line(&leg, 3, &joint).unwrap().unwrap();
+        let EdgeMove::Moved(moved) = move_edge_onto_line(&leg, 3, &joint).unwrap() else {
+            panic!("not moved");
+        };
         let near = |p: &[f64; 3], x: f64, z: f64| {
             (p[0] - x).abs() < 1e-12 && (p[1] - 1.0).abs() < 1e-12 && (p[2] - z).abs() < 1e-12
         };
@@ -255,6 +362,90 @@
             [0.0, 2.0, 0.0],
         ];
         assert!(move_edge_onto_line(&sheet, 0, &line).is_err());
+    }
+
+    #[test]
+    fn a_side_on_its_line_or_one_that_would_fold_is_said_through_ops() {
+        // The 4 x 2 sheet's left side (corner 3 to 0, x = 0): on the line x = 0 already, not on
+        // x = 5; moved to x = 5 it would turn the top side (corner 2 to 3) round past x = 4.
+        let sheet = [
+            [0.0, 0.0, 0.0],
+            [4.0, 0.0, 0.0],
+            [4.0, 2.0, 0.0],
+            [0.0, 2.0, 0.0],
+        ];
+        let at = |x: f64| Line {
+            point: [x, 0.0, 0.0],
+            direction: [0.0, 1.0, 0.0],
+        };
+        assert_eq!(sides_on_line(&sheet, &at(0.0)).unwrap(), vec![3]);
+        assert!(sides_on_line(&sheet, &at(5.0)).unwrap().is_empty());
+        assert!(matches!(
+            sides_on_line(&sheet[..2], &at(0.0)),
+            Err(crate::Error::Refused { .. })
+        ));
+        assert_eq!(
+            move_edge_onto_line(&sheet, 3, &at(5.0)).unwrap(),
+            EdgeMove::Folds { side: 2 }
+        );
+        let closed = [
+            [0.0, 0.0, 0.0],
+            [4.0, 0.0, 0.0],
+            [4.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+        ];
+        assert_eq!(
+            move_edge_onto_line(&closed, 1, &at(5.0)).unwrap(),
+            EdgeMove::Collapsed { side: 1 }
+        );
+    }
+
+    #[test]
+    fn the_sides_along_an_edge_or_a_line_are_read_through_ops() {
+        let sheet = [
+            [0.0, 0.0, 0.0],
+            [4.0, 0.0, 0.0],
+            [4.0, 2.0, 0.0],
+            [0.0, 2.0, 0.0],
+        ];
+        // The bottom side lies within an edge from x = -1 to 5, either way round; the top side
+        // (corner 2 to 3) on the line y = 2.
+        let edge = Along::Segment([[5.0, 0.0, 0.0], [-1.0, 0.0, 0.0]]);
+        assert_eq!(sides_along(&sheet, &edge, 1e-9).unwrap(), vec![0]);
+        let top = Along::Line(Line {
+            point: [9.0, 2.0, 0.0],
+            direction: [1.0, 0.0, 0.0],
+        });
+        assert_eq!(sides_along(&sheet, &top, 1e-9).unwrap(), vec![2]);
+        let point = Along::Segment([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]);
+        assert!(sides_along(&sheet, &point, 1e-9).unwrap().is_empty());
+        // Refused, as the docs say: a two-corner polygon, a negative slack.
+        assert!(matches!(
+            sides_along(&sheet[..2], &edge, 1e-9),
+            Err(crate::Error::Refused { .. })
+        ));
+        assert!(matches!(
+            sides_along(&sheet, &edge, -1.0),
+            Err(crate::Error::Refused { .. })
+        ));
+        // Too many corners: refused on the count, before the corners are copied, by all three.
+        let crowd = vec![[0.0, 0.0, 0.0]; solidcore::surface::mid_joint::MAX_CORNERS + 1];
+        let line = Line {
+            point: [0.0, 0.0, 0.0],
+            direction: [1.0, 0.0, 0.0],
+        };
+        assert!(matches!(
+            sides_along(&crowd, &edge, 1e-9),
+            Err(crate::Error::Refused { .. })
+        ));
+        assert!(matches!(
+            sides_on_line(&crowd, &line),
+            Err(crate::Error::Refused { .. })
+        ));
+        assert!(matches!(
+            move_edge_onto_line(&crowd, 0, &line),
+            Err(crate::Error::Refused { .. })
+        ));
     }
 
     /// A record holding only edges: circles of radius 1 about the origin in frame (`x`, `y`), each

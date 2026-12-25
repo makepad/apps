@@ -23,7 +23,12 @@
 //!   `StepSolve` branches on [`FilletSolverOps::solver_type`] and reads a
 //!   constant-distance solver's distance through [`FilletSolverOps::constant_distance`]
 //!   (both added to the trait for this unit). The variable-radius branch casts to
-//!   `SmVariableRadiusFS` (unit `blend.fillet_standard_solver_p1`) and is a stub.
+//!   `SmVariableRadiusFS` (unit `blend.fillet_standard_solver_p1`).
+//! - **A clipped step's radius past the edge** (not upstream, tangency-labs/solidcore#3486).
+//!   The variable-radius branch drops the boundary point on the original edge curve, as
+//!   upstream, and reads the law at [`law_station`]: a foot on or past the curve's end runs on
+//!   along the tangent there, as upstream's `SmVariableRadiusFS::LoadInitialValues` takes the
+//!   trace's first point. Upstream keeps the foot where the solve stops, a B-spline's end.
 //! - **Offset surface copies.** As in `blend.fillet_solver_p1`, the iso curve and its
 //!   `LocalCurveIntersect` run on copies of the solver's offset surfaces;
 //!   `LoadInitialValues` receives a copy of the first one (upstream passes
@@ -74,6 +79,7 @@ use crate::error::blend::{BlendFailure, SolverFailure};
 use crate::error::{ignored, EntityRef, Failure, Result, Site, SolidError};
 use crate::geom::extent1d::{Extent1d, ExtentNd};
 use crate::geom::extent2d::Extent2d;
+use crate::geom::geom_utility::p1::line_closest_point;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::local_solve1d::{EvalFunction, FunctionValue, LocalSolve1d};
 use crate::geom::local_solve_nd::{BoundaryHandler, EvalNFunctions, LocalSolveNd};
@@ -88,7 +94,7 @@ use crate::math::{Point3, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQ, EFF_ZERO_SQRT
 use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
-use crate::surface::surface::p1::get_surface_cache;
+use crate::surface::surface::p1::{cache_tolerances, make_surface_cache};
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::Surface;
 use crate::topology::edgeuse::{p1 as eu, p2 as edgeuse_p2};
@@ -212,8 +218,15 @@ pub fn find_fillet_tsect_pnt_in(
         None => surf2.natural_uv_domain_with_nurb(k)?,
     };
     for s in [surf1, surf2] {
-        // smsurf_GetSurfaceCache + NER
-        if let Err(e) = get_surface_cache(k, s, None::<NoObject>) {
+        // untrimmed surface cache + NER (point testing is off for the drops below);
+        // during a Boolean or filleting operation match the deferred tree build
+        // instead of building and discarding a subdivision tree before the drops
+        let cache_ok = if k.context.doing_boolean() {
+            cache_tolerances(k, s).map(|_| ())
+        } else {
+            make_surface_cache(k, s, None::<NoObject>).map(|_| ())
+        };
+        if let Err(e) = cache_ok {
             return Err(if e.is_unported_or_cancelled() {
                 e
             } else {
@@ -227,12 +240,13 @@ pub fn find_fillet_tsect_pnt_in(
         }
     }
 
-    // The cache's point test is turned off and its boundary-curve processing on
-    // around the drops: for standalone surfaces this changes nothing (see
-    // `blend.fillet_geom_p1`, "Surface cache flags").
+    // The cache's point test is turned off (`m_bPointTestEnabled = FALSE`) around
+    // the drops below so every solution on the requested domain is kept without
+    // classifying it against a face's trim boundaries (see `blend.fillet_geom_p1`,
+    // "Surface cache flags").
 
     // Drop guess point to cpSurf1
-    let solutions = surf1.global_point_solve::<NoObject>(
+    let solutions = surf1.global_point_solve_point_test_off::<NoObject>(
         k,
         None,
         &domain1,
@@ -249,7 +263,7 @@ pub fn find_fillet_tsect_pnt_in(
     let uv1 = Point2::new(first.start.param(0)?, first.start.param(1)?);
 
     // Drop guess point to cpSurf2
-    let solutions = surf2.global_point_solve::<NoObject>(
+    let solutions = surf2.global_point_solve_point_test_off::<NoObject>(
         k,
         None,
         &domain2,
@@ -434,15 +448,15 @@ impl FilletSolver {
             let oi = 1 - si;
             let (this_uv, this_domain) = (get2(&uv, si), get2(&uv_domains, si));
             // set isoParameter values for when uvPoint is on U extent boundary
-            let (surf_param, iso_param, guess) = if (this_uv.x - this_domain.min().x).abs()
-                < EFF_ZERO
-                || (this_uv.x - this_domain.max().x).abs() < EFF_ZERO
-            {
-                (SurfParamType::U, this_uv.x, this_uv.y)
-            } else {
-                // set isoParameter values for when uvPoint is on V extent boundary
-                (SurfParamType::V, this_uv.y, this_uv.x)
-            };
+            let (mut surf_param, mut iso_param, mut guess) =
+                if (this_uv.x - this_domain.min().x).abs() < EFF_ZERO
+                    || (this_uv.x - this_domain.max().x).abs() < EFF_ZERO
+                {
+                    (SurfParamType::U, this_uv.x, this_uv.y)
+                } else {
+                    // set isoParameter values for when uvPoint is on V extent boundary
+                    (SurfParamType::V, this_uv.y, this_uv.x)
+                };
 
             // locals
             let mut radius = 0.0;
@@ -457,7 +471,7 @@ impl FilletSolver {
             if solver_type == FilletSolverType::ConstDist {
                 // Implicit radius at the boundary: the chord or setback of the
                 // crossing's two rails.
-                let stationwise = ops.solver().station_setback().is_some();
+                let stationwise = ops.solver().station_size().is_some();
                 let target_distance = ops.constant_distance()?;
                 let mut efo = FindClippedRadiusEfo::new(
                     ops.solver_mut(),
@@ -497,81 +511,108 @@ impl FilletSolver {
                     *next.uv_pos_mut(SrfIndex::First) = uv[0];
                     *next.uv_pos_mut(SrfIndex::Second) = uv[1];
                     next.user_doubles[0] = radius_found;
+                    ops.solver_mut().stamp_station_weights(k, next)?;
                 }
             } else {
                 // explicit radius functions
-                if solver_type == FilletSolverType::VariableRadius {
-                    let surface = ops
-                        .solver()
-                        .surface(si)?
-                        .ok_or_else(|| invalid("no offset surface"))?;
-                    let srf_pt = surface.surface.surface.evaluate_point(k, get2(&uv, si))?;
-                    let approx_tol = ops.solver().approx_tol_3d;
-                    // `(SmVariableRadiusFS*) this`: only that class reports the type.
-                    let var_rad = ops
-                        .variable_radius_mut()
-                        .ok_or_else(|| invalid("variable-radius type without its solver"))?;
-                    let curve = var_rad.curve_based.original_curve().ok_or_else(|| {
-                        SolidError::blend_null_defect(
-                            OP,
-                            "the variable-radius solver has no law curve, though its setup \
+                // Not upstream (#38101): the solve along the side the step was clipped to runs
+                // on past the side's ends. Near a corner of the domain the point it finds can
+                // lie past the corner; the blend then leaves through the side that meets this
+                // one there, and is solved for once more, along that side. Taken as it was, the
+                // point was outside the domain, which ends the whole trace.
+                let mut past_corner = false;
+                let found = loop {
+                    if solver_type == FilletSolverType::VariableRadius {
+                        let surface = ops
+                            .solver()
+                            .surface(si)?
+                            .ok_or_else(|| invalid("no offset surface"))?;
+                        let srf_pt = surface.surface.surface.evaluate_point(k, get2(&uv, si))?;
+                        let approx_tol = ops.solver().approx_tol_3d;
+                        // `(SmVariableRadiusFS*) this`: only that class reports the type.
+                        let var_rad = ops
+                            .variable_radius_mut()
+                            .ok_or_else(|| invalid("variable-radius type without its solver"))?;
+                        let curve = var_rad.curve_based.original_curve().ok_or_else(|| {
+                            SolidError::blend_null_defect(
+                                OP,
+                                "the variable-radius solver has no law curve, though its setup \
                              sets one before the trace steps",
-                        )
-                    })?;
-                    let mut ivl = var_rad.fillet_law_interval();
-                    // This will usually be outside of this domain, so:
-                    ivl.expand_relative(2.0);
-                    let solutions = curve.global_point_solve::<NoObject>(
+                            )
+                        })?;
+                        let mut ivl = var_rad.fillet_law_interval();
+                        // This will usually be outside of this domain, so:
+                        ivl.expand_relative(2.0);
+                        let solutions = curve.global_point_solve::<NoObject>(
+                            k,
+                            &ivl,
+                            SolverOperation::Minimize,
+                            srf_pt,
+                            approx_tol,
+                            SolutionRequested::Single,
+                            &GlobalPointSolveOptions::default(),
+                        )?;
+                        let [foot] = solutions.as_slice() else {
+                            return Err(SolidError::blend_solver(
+                                OP,
+                                SolverFailure::NoSingleCurveFoot {
+                                    count: solutions.len(),
+                                },
+                            ));
+                        };
+                        // Not upstream (tangency-labs/solidcore#3486): see `law_station`.
+                        let station = law_station(k, curve, foot.start.param(0)?, srf_pt)?;
+                        // Parameter gets stored in here:
+                        next.user_doubles[0] = station;
+                        // Status ignored upstream; reported as for the call above (UB-252).
+                        ops.setup_offset_values(next, Some(&mut radius))?;
+                    }
+
+                    // Create iso-curve (the iso parameter is not clamped to the natural
+                    // domain of the surface)
+                    let iso_curve = iso_curve_of(k, ops.solver(), si, surf_param, iso_param)?;
+
+                    // get OtherOffsetSurface/IsoParameterCurve intersection
+                    let other = Surface::from(
+                        ops.solver()
+                            .surface(oi)?
+                            .ok_or_else(|| invalid("no other offset surface"))?
+                            .surface
+                            .surface
+                            .clone(),
+                    );
+                    let found = other.local_curve_intersect(
                         k,
-                        &ivl,
-                        SolverOperation::Minimize,
-                        srf_pt,
-                        approx_tol,
-                        SolutionRequested::Single,
-                        &GlobalPointSolveOptions::default(),
-                    )?;
-                    let [foot] = solutions.as_slice() else {
-                        return Err(SolidError::blend_solver(
-                            OP,
-                            SolverFailure::NoSingleCurveFoot {
-                                count: solutions.len(),
-                            },
-                        ));
+                        &get2(&uv_domains, oi),
+                        &iso_curve,
+                        &iso_curve.natural_interval(),
+                        ops.solver().this_approx_tol_3d(),
+                        get2(&uv, oi),
+                        guess,
+                    );
+                    // upstream evaluates the solver's own offsets: they keep the extensions
+                    // (also on a failure)
+                    ops.solver_mut()
+                        .keep_extension_of_iso_copy(si, &iso_curve)?;
+                    ops.solver_mut().keep_extension_of_copy(oi, &other)?;
+                    let found = found?;
+                    let Some(at) = found.as_ref().map(|f| f.t) else {
+                        break found;
                     };
-                    // Parameter gets stored in here:
-                    next.user_doubles[0] = foot.start.param(0)?;
-                    // Status ignored upstream; reported as for the call above (UB-252).
-                    ops.setup_offset_values(next, Some(&mut radius))?;
-                }
-
-                // Create iso-curve (the iso parameter is not clamped to the natural
-                // domain of the surface)
-                let iso_curve = iso_curve_of(k, ops.solver(), si, surf_param, iso_param)?;
-
-                // get OtherOffsetSurface/IsoParameterCurve intersection
-                let other = Surface::from(
-                    ops.solver()
-                        .surface(oi)?
-                        .ok_or_else(|| invalid("no other offset surface"))?
-                        .surface
-                        .surface
-                        .clone(),
-                );
-                let found = other.local_curve_intersect(
-                    k,
-                    &get2(&uv_domains, oi),
-                    &iso_curve,
-                    &iso_curve.natural_interval(),
-                    ops.solver().this_approx_tol_3d(),
-                    get2(&uv, oi),
-                    guess,
-                );
-                // upstream evaluates the solver's own offsets: they keep the extensions
-                // (also on a failure)
-                ops.solver_mut()
-                    .keep_extension_of_iso_copy(si, &iso_curve)?;
-                ops.solver_mut().keep_extension_of_copy(oi, &other)?;
-                let found = found?;
+                    if past_corner {
+                        break found;
+                    }
+                    let Some((side, along)) = side_past_corner(this_domain, surf_param, at) else {
+                        break found;
+                    };
+                    (guess, iso_param) = (iso_param, along);
+                    surf_param = side;
+                    *get2_mut(&mut uv, si) = match side {
+                        SurfParamType::U => Point2::new(iso_param, guess),
+                        _ => Point2::new(guess, iso_param),
+                    };
+                    past_corner = true;
+                };
                 out.found_good_point = found.is_some();
 
                 // when an intersection point was found
@@ -596,37 +637,42 @@ impl FilletSolver {
                         // evaluations; also leaves sPlaneOrig not offset).
                         ops.solver_mut().set_surfaces_to_zero_offset()?;
 
-                        // the iso curve points at the (now zero-offset) surface
-                        let iso_curve = iso_curve_of(k, ops.solver(), si, surf_param, iso_param)?;
-                        let plane_orig = iso_curve.evaluate_point(k, t_found);
-                        ops.solver_mut()
-                            .keep_extension_of_iso_copy(si, &iso_curve)?;
-                        let plane_orig = plane_orig?;
+                        let refinement = (|| {
+                            // the iso curve points at the (now zero-offset) surface
+                            let iso_curve =
+                                iso_curve_of(k, ops.solver(), si, surf_param, iso_param)?;
+                            let plane_orig = iso_curve.evaluate_point(k, t_found);
+                            ops.solver_mut()
+                                .keep_extension_of_iso_copy(si, &iso_curve)?;
+                            let plane_orig = plane_orig?;
 
-                        // get railcurve point surface normals
-                        let normal1 = offset_normal(k, ops.solver_mut(), 0, uv[0])?;
-                        let normal2 = offset_normal(k, ops.solver_mut(), 1, uv[1])?;
-                        let plane_normal = normal1.cross(normal2).unitize()?;
+                            // get railcurve point surface normals
+                            let normal1 = offset_normal(k, ops.solver_mut(), 0, uv[0])?;
+                            let normal2 = offset_normal(k, ops.solver_mut(), 1, uv[1])?;
+                            let plane_normal = normal1.cross(normal2).unitize()?;
 
-                        // find two railcurve points on plane at radius distance from
-                        // plane's origin
-                        // (virtual: the solver's override, the base's in unit
-                        // blend.fillet_solver_p2)
-                        let found_solution = ops.point_on_plane_solve(
-                            k,
-                            brep.as_deref_mut(),
-                            plane_orig,
-                            plane_normal,
-                            &uv_domains[0],
-                            &uv_domains[1],
-                            uv[0],
-                            uv[1],
-                            next,
-                        )?;
+                            // find two railcurve points on plane at radius distance from
+                            // plane's origin
+                            // (virtual: the solver's override, the base's in unit
+                            // blend.fillet_solver_p2)
+                            let found_solution = ops.point_on_plane_solve(
+                                k,
+                                brep.as_deref_mut(),
+                                plane_orig,
+                                plane_normal,
+                                &uv_domains[0],
+                                &uv_domains[1],
+                                uv[0],
+                                uv[1],
+                                next,
+                            )?;
+                            Ok((plane_orig, found_solution))
+                        })();
 
-                        // restore the surface offsets
+                        // Not upstream: restore offsets before propagating a failed refinement.
                         ops.solver_mut().reload_surface_offsets()?;
 
+                        let (plane_orig, found_solution) = refinement?;
                         if !found_solution {
                             return Err(SolidError::blend_solver(
                                 OP_S,
@@ -770,6 +816,7 @@ impl FilletSolver {
                     *slot = v;
                 }
             }
+            ops.solver_mut().stamp_station_weights(k, next)?;
         }
 
         Ok(())
@@ -799,6 +846,29 @@ fn iso_curve_of(
         true,
         false,
     )?))
+}
+
+/// Not upstream (#38101): the side of `domain` that a point at `at` along the side
+/// `surf_param` lies past, and its parameter; `None` for a point within the domain, by the
+/// allowance the trace accepts its points with (`trace_uv_tolerances`).
+fn side_past_corner(
+    domain: Extent2d,
+    surf_param: SurfParamType,
+    at: f64,
+) -> Option<(SurfParamType, f64)> {
+    let allowance = EFF_ZERO * (1.0 + domain.max_dimension());
+    let (side, low, high) = if surf_param == SurfParamType::U {
+        (SurfParamType::V, domain.min().y, domain.max().y)
+    } else {
+        (SurfParamType::U, domain.min().x, domain.max().x)
+    };
+    if at < low - allowance {
+        Some((side, low))
+    } else if at > high + allowance {
+        Some((side, high))
+    } else {
+        None
+    }
 }
 
 /// `GetSurface(rail)->EvaluateNormal(uv, TRUE, TRUE, ..)` on the solver's own offset
@@ -1848,6 +1918,33 @@ impl FilletSolver {
         })?;
         fillets.trim_rail_curves_with_solver(k, geom, solver_id, self, target)
     }
+}
+
+/// The station along an edge `curve` at which a variable round's law is read for the point
+/// `pnt`, given the foot `t` that a point solve on the curve found for it.
+///
+/// Not upstream (tangency-labs/solidcore#3486). `FilletSolver::step_solve` reads the radius of a
+/// step clipped at a face's boundary from the foot of the point on the edge's curve. Past the
+/// curve's end, a B-spline's point solve stops at the end (a line's runs on), so the point got
+/// the radius at the end, not the continued law's radius where the round has run on to; on a
+/// drafted boss's edge, a B-spline, the trace then crept up to the boundary in ever smaller
+/// steps. Upstream's `SmVariableRadiusFS::LoadInitialValues` takes the station of such a point
+/// on the tangent at its foot, and so does this: a foot inside the curve's interval stands, one
+/// on or past an end moves along the tangent at the foot (the end's, where the solve stopped
+/// there) to the point's foot on it. A curve that cannot be evaluated there (a composite) is
+/// the evaluation's error, as in `LoadInitialValues`. `VariableRadiusFs::load_initial_values`
+/// (unit `blend.fillet_standard_solver_p2`) calls this for that step, so the two read the law
+/// the same way.
+pub(crate) fn law_station(k: &Kernel, curve: &Curve, t: f64, pnt: Point3) -> Result<f64> {
+    // Negative tolerance: a foot on an end is past it too.
+    if curve.natural_interval().contains_value(t, -EFF_ZERO) {
+        return Ok(t);
+    }
+    let pv = curve.evaluate(k, t, 1, true, true)?;
+    let (Some(&at), Some(&along)) = (pv.first(), pv.get(1)) else {
+        return Err(invalid("an edge curve evaluation without its tangent"));
+    };
+    Ok(t + line_closest_point(at, along, pnt))
 }
 
 #[cfg(test)]

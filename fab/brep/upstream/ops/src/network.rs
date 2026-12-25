@@ -8,7 +8,8 @@
 
 pub use solidcore::nurbs::network::sources::SourceRefusal;
 pub use solidcore::nurbs::network::{
-    Continuity, CurveId, Family, Fitted, NetworkSurfaceRefusal, MAX_STRENGTH, MIN_STRENGTH,
+    Continuity, CurveId, Family, Fitted, NetworkSides, NetworkSurfaceRefusal, MAX_STRENGTH,
+    MIN_STRENGTH,
 };
 
 use solidcore::geom::tol::{context_zone_tol_3d, SmallTopoType};
@@ -256,6 +257,21 @@ pub fn boundary_surface(
     cross: f64,
     fit: f64,
 ) -> Result<Surface> {
+    boundary_surface_with_sides(u, v, cross, fit).map(|(s, _)| s)
+}
+
+/// [`boundary_surface`] with the curves the kernel placed at the surface's sides, and whether it
+/// is closed round ([`NetworkSides`]): the curves a caller proves the sides on, as the kernel
+/// ordered them, so that caller and kernel agree on which curves are rings.
+///
+/// # Errors
+/// As [`boundary_surface`].
+pub fn boundary_surface_with_sides(
+    u: &[BoundaryCurve],
+    v: &[BoundaryCurve],
+    cross: f64,
+    fit: f64,
+) -> Result<(Surface, NetworkSides)> {
     run("network::boundary_surface", |k| {
         let k: &Kernel = k;
         let mut nets = [Vec::new(), Vec::new()];
@@ -265,10 +281,10 @@ pub fn boundary_surface(
             }
         }
         let [nu, nv] = nets;
-        match net::network_surface(k, nu, nv, net::Tolerances { cross, fit })? {
-            Ok(s) => {
-                Ok(record_surface(spline_record(&s)?).map_err(|e| Error::Record(e.0.to_owned())))
-            }
+        match net::network_surface_with_sides(k, nu, nv, net::Tolerances { cross, fit })? {
+            Ok((s, sides)) => Ok(record_surface(spline_record(&s)?)
+                .map(|record| (record, sides))
+                .map_err(|e| Error::Record(e.0.to_owned()))),
             Err(r) => Ok(Err(Error::Boundary(r))),
         }
     })?

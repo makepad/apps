@@ -1,17 +1,17 @@
 Solidsync-Patch: 0024 wall-plane-direct-build
 Crate: upstream/kernel-core
 What: Adds `wall_and_plane_direct`, the closed form built from the two faces and the seam's station on the profile's own parameter. The wall may also be a surface of extrusion.
-Refreshed-At: 643b185a3f785f4c4a860adfb9b38850d3d722bc
+Refreshed-At: 0db854caa3cfd1ff76abb815bbcfdec08e13965e
 Why: The closed form replaces the traced curves, so the trace is only needed for its first station. The build shares one core with the traced entry.
 Guard: makepad-csg-brep-kernel-core/lib::the_direct_build_runs_on_the_profile_s_own_parameter; makepad-csg-brep-model/lib::ellipse_and_circle_extrude_top_bevel_fast_and_watertight
 Upstreamable: yes: the traced entry keeps its checks and calls the same core
-Files: src/blend/fillet_section/wall_plane.rs base=83b89c2ff7e8dcac2763963718ecc67f604582c3068f2d236cd6349e87444ae0 result=38ecc20dad04518195b6bbe368ee5db71d68794ed04fd6d4406fa66409bdc9c6
+Files: src/blend/fillet_section/wall_plane.rs base=354a1916ce37a571b8630092cf303bbb0f630aa557d9bf8b510ea5c4824e281d result=7a3e1da6c370fb0f75e8f6dd870a0d8d1d92fcd2887bce5e84c02276a246eba0
 ---
 diff --git a/src/blend/fillet_section/wall_plane.rs b/src/blend/fillet_section/wall_plane.rs
-index b4f9643..240e91e 100644
+index dc9a0fb..cc0f34c 100644
 --- a/src/blend/fillet_section/wall_plane.rs
 +++ b/src/blend/fillet_section/wall_plane.rs
-@@ -121,11 +121,13 @@ struct Wall {
+@@ -131,11 +131,13 @@ struct Wall {
  }
  
  impl Wall {
@@ -29,7 +29,7 @@ index b4f9643..240e91e 100644
          if !c.weights.is_empty() {
              let w0 = c.weights.first().copied().unwrap_or(1.0);
              if c.weights
-@@ -211,16 +213,14 @@ impl Wall {
+@@ -221,16 +223,14 @@ impl Wall {
  }
  
  /// A curve of `degree` on the round's s from its control points (3D, or uv with z 0).
@@ -48,7 +48,7 @@ index b4f9643..240e91e 100644
          dim,
          degree,
          control_points: cps,
-@@ -230,8 +230,20 @@ fn curve_like(
+@@ -240,8 +240,20 @@ fn curve_like(
          knot_type: KnotType::Unspecified,
          weights: None,
          trim: None,
@@ -71,7 +71,15 @@ index b4f9643..240e91e 100644
  }
  
  /// A definition of one radius between such a pair, in closed form: the plane and its frame,
-@@ -284,7 +296,7 @@ impl ClosedForm {
+@@ -277,6 +289,7 @@ impl ClosedForm {
+     /// `S_u x S_v` is `base' x push = along (base' x n)`, and `base' x n` is the profile's
+     /// right normal in the frame `(ex, ey, n)`; reversed where the wall's u is the push.
+     fn of_offsets(
++        k: &Kernel,
+         faces: [&Surface; 2],
+         sides: [f64; 2],
+         offsets: [f64; 2],
+@@ -293,7 +306,7 @@ impl ClosedForm {
              _ => return Ok(None),
          };
          let iw = 1 - ip;
@@ -80,7 +88,7 @@ index b4f9643..240e91e 100644
              return Ok(None);
          };
          let along = wall.push.dot(plane.n);
-@@ -392,6 +404,49 @@ pub fn wall_and_plane_chamfer(
+@@ -430,6 +443,57 @@ pub fn wall_and_plane_chamfer(
      wall_and_plane_build(k, tol, center, rails, faces, uvs, offsets, Some(chamfer))
  }
  
@@ -112,6 +120,13 @@ index b4f9643..240e91e 100644
 +    };
 +    let iw = 1 - cf.ip;
 +    let foot_w = feet0[iw];
++    // the whole loop of a closed profile, from its start
++    let Some(&start) = cf.profile.first().and_then(|p| p.cps.first()) else {
++        return Ok(None);
++    };
++    let Some((run, ta, tb)) = cf.run(start, start, 1.0e-3 * tol) else {
++        return Ok(None);
++    };
 +    wall_and_plane_core(
 +        k,
 +        tol,
@@ -123,24 +138,41 @@ index b4f9643..240e91e 100644
 +        centre0,
 +        foot_w,
 +        edge_tan0,
-+        None,
++        (&run, ta, tb),
++        [ta, tb],
 +    )
 +}
 +
  #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
  fn wall_and_plane_build(
      k: &Kernel,
-@@ -436,15 +491,70 @@ fn wall_and_plane_build(
-     let Some(cf) = ClosedForm::of_offsets(k, faces, sides, offsets)? else {
+@@ -471,17 +535,15 @@ fn wall_and_plane_build(
+             -1.0
+         };
+     }
+-    let Some(cf) = ClosedForm::of_offsets(faces, sides, offsets)? else {
++    let Some(cf) = ClosedForm::of_offsets(k, faces, sides, offsets)? else {
          return Ok(None);
      };
+-    let (ip, iw) = (cf.ip, 1 - cf.ip);
+-    let wall_face = if iw == 0 { f0 } else { f1 };
 +    let iw = 1 - cf.ip;
-+    let rail_w: &BSplineCurve = if iw == 0 { rail0 } else { rail1 };
-+    let rw0 = rail_w.evaluate_point(c0)?;
-+    let rw1 = rail_w.evaluate_point(c1)?;
-+    if (rw1 - rw0).length() > tol {
-+        return Ok(None);
-+    }
+     let rail_w: &BSplineCurve = if iw == 0 { rail0 } else { rail1 };
+-    let (h, d) = (cf.h, cf.d);
+-    // the run of the profile the traced rail covers: the whole loop of a closed profile, or
+-    // from its start to its end (an open edge, the rails run on past its vertices)
+     let rw0 = rail_w.evaluate_point(c0)?;
+     let rw1 = rail_w.evaluate_point(c1)?;
++    // the run of the profile the traced rail covers: the whole loop of a closed profile, or
++    // from its start to its end (an open edge, the rails run on past its vertices)
+     let Some((run, ta, tb)) = cf.run(cf.to2(rw0), cf.to2(rw1), tol) else {
+         return Ok(None);
+     };
+@@ -493,26 +555,74 @@ fn wall_and_plane_build(
+     if !rail_on_run(&cf, rail_w, [c0, c1], [ta, tb], tol)? {
+         return Ok(None);
+     }
+-    let pieces = &run;
 +    let dr = rail_w.evaluate(c0, 1, false, false)?;
 +    let Some(dr) = dr.get(1).copied() else {
 +        return Ok(None);
@@ -156,7 +188,8 @@ index b4f9643..240e91e 100644
 +        centre0,
 +        rw0,
 +        dr,
-+        Some((c0, c1)),
++        (&run, ta, tb),
++        [c0, c1],
 +    )?
 +    else {
 +        return Ok(None);
@@ -183,34 +216,22 @@ index b4f9643..240e91e 100644
 +    centre0: Point3,
 +    foot_w0: Point3,
 +    tan0: Vec3,
-+    target_interval: Option<(f64, f64)>,
++    (pieces, ta, tb): (&[ProfilePiece], f64, f64),
++    [c0, c1]: [f64; 2],
 +) -> Result<Option<WallPlaneDirect>> {
 +    let [f0, f1] = faces;
-     let (ip, iw) = (cf.ip, 1 - cf.ip);
-     let wall_face = if iw == 0 { f0 } else { f1 };
--    let rail_w: &BSplineCurve = if iw == 0 { rail0 } else { rail1 };
-     let (h, d) = (cf.h, cf.d);
-     let pieces = &cf.profile;
-     let (Some(first), Some(last)) = (pieces.first(), pieces.last()) else {
-         return Ok(None);
-     };
-     let (ta, tb) = (first.a, last.b);
-+    let (c0, c1) = target_interval.unwrap_or((ta, tb));
++    let iw = 1 - cf.ip;
++    let wall_face = if iw == 0 { f0 } else { f1 };
++    let (h, d) = (cf.h, cf.d);
 +    if c1 <= c0 || c1.is_nan() || c0.is_nan() {
 +        return Ok(None);
 +    }
-     // a closed profile, and a loop of the blend that starts at its start and runs its way
-     let (Some(&p_start), Some(&p_second), Some(&p_end)) =
-         (first.cps.first(), first.cps.get(1), last.cps.last())
-@@ -455,24 +565,15 @@ fn wall_and_plane_build(
-     if (gap.x * gap.x + gap.y * gap.y).sqrt() > tol * 1.0e-3 {
+     let Some(first) = pieces.first() else {
          return Ok(None);
-     }
--    let rw0 = rail_w.evaluate_point(c0)?;
--    let rw1 = rail_w.evaluate_point(c1)?;
--    if (rw1 - rw0).length() > tol {
--        return Ok(None);
--    }
+     };
+     let (Some(&p_start), Some(&p_second)) = (first.cps.first(), first.cps.get(1)) else {
+         return Ok(None);
+     };
 -    if (rw0 - cf.at(p_start, h)).length() > tol {
 +    if (foot_w0 - cf.at(p_start, h)).length() > tol {
          return Ok(None);
@@ -230,7 +251,7 @@ index b4f9643..240e91e 100644
      let len = (d_prof.x * d_prof.x + d_prof.y * d_prof.y).sqrt();
      if len <= 0.0 {
          return Ok(None);
-@@ -496,7 +597,7 @@ fn wall_and_plane_build(
+@@ -536,7 +646,7 @@ fn wall_and_plane_build(
      if prof.points.len() != fit.curve.points.len() {
          return Ok(None);
      }
@@ -239,7 +260,7 @@ index b4f9643..240e91e 100644
      let to_s = |t: f64| c0 + (t - ta) * (c1 - c0) / (tb - ta);
      let mut s_knots: Vec<f64> = Vec::new();
      let mut mults: Vec<usize> = Vec::new();
-@@ -591,31 +692,11 @@ fn wall_and_plane_build(
+@@ -631,31 +741,11 @@ fn wall_and_plane_build(
              Point3::new(q.x, q.y, 0.0)
          })
          .collect();
@@ -276,7 +297,7 @@ index b4f9643..240e91e 100644
      // the result evaluates back onto its faces: the uv curves on the faces are the rails
      // (rounding only), at every breakpoint and between (plain evaluations, cheap)
      let check_tol = 1.0e-3 * tol;
-@@ -688,21 +769,21 @@ fn wall_and_plane_build(
+@@ -727,21 +817,21 @@ fn wall_and_plane_build(
          }
      }
      let (r0, r1) = if iw == 0 {
@@ -305,8 +326,17 @@ index b4f9643..240e91e 100644
 +    }))
  }
  
- /// Whether `x` is above zero (false for NaN).
-@@ -1191,4 +1272,39 @@ mod tests {
+ /// How many inner points of a traced rail [`rail_on_run`] checks.
+@@ -843,7 +933,7 @@ pub(super) fn closed_form_distance(
+         return Ok(None);
+     }
+     let supports = pb.supports();
+-    let Some(cf) = ClosedForm::of_offsets(supports, def.sides, def.offsets)? else {
++    let Some(cf) = ClosedForm::of_offsets(k, supports, def.sides, def.offsets)? else {
+         return Ok(None);
+     };
+     // the leader: the profile at the centre's height, on an increasing affine map of its
+@@ -1357,4 +1447,39 @@ mod tests {
          let proved = super::super::recertify::recertify(&k, pb).expect("proved");
          assert!(proved <= pb.bound(), "proved {proved} over the bound {}", pb.bound());
      }

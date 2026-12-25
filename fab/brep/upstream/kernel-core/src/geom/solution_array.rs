@@ -1844,20 +1844,24 @@ impl<O: SolutionObject> SolutionArray<O> {
     /// Inserts `count` copies of `solution` at `index` (`InsertAt`). An index
     /// at or past the size first grows the array to `index + count`
     /// (zero-filled).
+    ///
+    /// The tail moves up once, in place: the sorted solves insert into arrays
+    /// that grow with a curve's span count, where splitting the tail off and
+    /// copying it back took most of the time. Only the storage is involved:
+    /// the order, and which solutions count as duplicates (those with equal
+    /// keys too), are the caller's insertion index and tests, so results do not
+    /// depend on how the tail is moved.
     pub fn insert_at(&mut self, index: usize, solution: &Solution<O>, count: usize) {
         if index >= self.data.len() {
             // adding after the end of the array
             self.set_size(index.saturating_add(count));
+            for slot in self.data.iter_mut().skip(index) {
+                *slot = *solution;
+            }
         } else {
-            // inserting in the middle of the array: shift old data up to fill gap
-            let tail = self.data.split_off(index);
-            self.data.resize(index + count, Solution::zeroed());
-            self.data.extend(tail);
-        }
-
-        // insert new value in the gap
-        for slot in self.data.iter_mut().skip(index).take(count) {
-            *slot = *solution;
+            // inserting in the middle of the array
+            self.data
+                .splice(index..index, std::iter::repeat_n(*solution, count));
         }
     }
 

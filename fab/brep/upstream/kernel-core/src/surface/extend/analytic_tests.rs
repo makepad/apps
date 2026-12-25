@@ -42,6 +42,11 @@
     /// the turn's own points, so a limit taken at the rows' size would be about 1000 times
     /// the one at the iso's.
     fn long_cylinder() -> BSplineSurface {
+        cylinder(60.0)
+    }
+
+    /// The cylinder of radius 1 about z, 1000 long, `turn` degrees round.
+    fn cylinder(turn: f64) -> BSplineSurface {
         let k = Kernel::default();
         let s = Surface::from(Cone::new_cylinder_bounded(
             Vec3::new(0.0, 0.0, 0.0),
@@ -49,7 +54,7 @@
             Vec3::new(0.0, 1.0, 0.0),
             1.0,
             0.0,
-            60.0,
+            turn,
             1000.0,
             false,
             false,
@@ -132,6 +137,55 @@
             tested += 1;
         }
         assert!(tested > 0, "no side's iso is the parallel");
+    }
+
+    /// `certify_iso` holds the span past the joint to the parallel's plane, and not the
+    /// source's own spans before it: a cylinder of three arcs, one control point of a parallel
+    /// moved ten times the limit along the axis, is refused where the point is one of the last
+    /// arc's three at the side asked, and taken where it is one before them. A chamfer's cone
+    /// read off its net is off its label by that much, and was refused an extension.
+    #[test]
+    fn the_turn_certificate_leaves_the_source_before_the_joint() {
+        let form = cylinder(200.0);
+        let frame = Frame {
+            origin: Vec3::new(0.0, 0.0, 0.0),
+            axis: Vec3::new(0.0, 0.0, 1.0),
+            apex: None,
+            size: 1.0,
+            quarter: 0.0,
+            tube_left: 0.0,
+        };
+        let dom = knot_box(&form).unwrap();
+        let mut tested = 0;
+        for side in BoxSide::ALL {
+            let middle = side.point(&dom, 0.5);
+            let (t, dir) = if side.is_u() {
+                (middle.y, Direction::U)
+            } else {
+                (middle.x, Direction::V)
+            };
+            let n = extract_iso_crv(form.gw_nurb().unwrap(), t, dir)
+                .unwrap()
+                .cpts()
+                .len();
+            // the parallel: three arcs of three points sharing their ends (the other side's
+            // iso is a ruling)
+            if n != 7 {
+                continue;
+            }
+            assert!(certify_iso(&form, side, middle, &frame, Iso::Parallel).is_ok());
+            for i in 0..n {
+                let bent = moved(&form, side, i, 10.0 * limit(&form, side, i, 500.0));
+                let past = if side.is_high() { i + 3 >= n } else { i < 3 };
+                assert_eq!(
+                    certify_iso(&bent, side, middle, &frame, Iso::Parallel).is_err(),
+                    past,
+                    "{side:?}, point {i}"
+                );
+            }
+            tested += 1;
+        }
+        assert_eq!(tested, 2, "the two sides round the axis");
     }
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

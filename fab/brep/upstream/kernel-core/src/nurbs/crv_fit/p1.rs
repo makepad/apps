@@ -50,6 +50,8 @@
 //!   block, outside the data / parameter / knot slices, or to entries upstream never
 //!   initialised (a [`cpts_from_srf_data`] matrix larger than the extracted row or
 //!   column) return [`SolidError::InvalidInput`] instead of undefined behaviour.
+//! - [`approx_knots`] with two control points fits the line through the first and the
+//!   last point, as its contract says; upstream's branch for it takes the first two.
 //! - The `NL_STACKS` arguments and the routine-name strings have no counterpart.
 //! - Work arrays that cannot be reserved return [`NurbsFailure::Memory`] (upstream's
 //!   `NL_MEM_ERR` from a failed `N_Malloc`) instead of aborting. Index arithmetic on
@@ -67,14 +69,15 @@ use crate::nurbs::fit_arrays::{
     add, alloc, at, at_mut, banded, basis, copy_knots, curve, hi, idx, mget, mset, out_of_range,
     put, sg, Block,
 };
-use crate::nurbs::geom::{dist_cpt_cpt_homo, dist_pt_pt};
+use crate::nurbs::geom::{dist_cpt_cpt, dist_cpt_cpt_homo, dist_pt_pt};
 use crate::nurbs::knots::{KnotVector, Side};
-use crate::nurbs::math::{blend_pt, translate_sum2_pts, CPoint, RealMatrix};
+use crate::nurbs::math::{blend_pt, translate_sum2_pts, CPoint, RealMatrix, NOW};
 
 mod sealed {
     pub trait Sealed {}
     impl Sealed for crate::math::Vec3 {}
     impl Sealed for crate::nurbs::math::CPoint {}
+    impl Sealed for super::Homogeneous {}
 }
 
 /// Data accepted by the fitting routines: Euclidean points (`Vec3`, upstream
@@ -82,7 +85,8 @@ mod sealed {
 pub trait FitPoint: Copy + sealed::Sealed {
     /// `NL_ZERO` / `NL_CZERO`.
     const ZERO: Self;
-    /// Distance used for parametrisation (`N_DistPtPt` / `N_DistCptCptHomo`).
+    /// Distance used for parametrisation: Euclidean between the represented points so chord-length
+    /// and centripetal parameters stay invariant under rigid motions and weight rescaling.
     fn dist(self, other: Self) -> f64;
     /// Control point holding this datum (`N_PtToCPt` / `N_CopyCPt`).
     fn to_cpoint(self) -> CPoint;
@@ -126,7 +130,14 @@ impl FitPoint for Vec3 {
 impl FitPoint for CPoint {
     const ZERO: Self = CPoint::ZERO;
     fn dist(self, other: Self) -> f64 {
-        dist_cpt_cpt_homo(self, other)
+        // Measure Euclidean distance between the represented 3D points so rational curves with
+        // varying weights produce translation-invariant parameters; fall back to homogeneous
+        // distance only for degenerate zero-weight inputs.
+        if (self.w == NOW || self.w != 0.0) && (other.w == NOW || other.w != 0.0) {
+            dist_cpt_cpt(self, other)
+        } else {
+            dist_cpt_cpt_homo(self, other)
+        }
     }
     fn to_cpoint(self) -> CPoint {
         self
@@ -142,6 +153,34 @@ impl FitPoint for CPoint {
     }
     fn for_back(cm: &RealMatrix, rhs: &[Self]) -> Result<Vec<CPoint>> {
         cm.for_back_cpoints(rhs)
+    }
+}
+
+/// A control point measured by the distance between its homogeneous coordinates, as every
+/// [`CPoint`] was before #33625: for the parameters of a loft that keeps the shape it was made
+/// with then ([`crate::sweep::skin_ends::SkinStarts::homogeneous_spacing`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Homogeneous(pub(crate) CPoint);
+
+impl FitPoint for Homogeneous {
+    const ZERO: Self = Self(CPoint::ZERO);
+    fn dist(self, other: Self) -> f64 {
+        dist_cpt_cpt_homo(self.0, other.0)
+    }
+    fn to_cpoint(self) -> CPoint {
+        self.0
+    }
+    fn scaled(self, alpha: f64) -> Self {
+        Self(self.0.scale(alpha))
+    }
+    fn translate_sum2(c: Self, alpha: f64, a: Self, beta: f64, b: Self) -> Self {
+        Self(CPoint::translate_sum2(c.0, alpha, a.0, beta, b.0))
+    }
+    fn blend(&mut self, alpha: f64, a: Self) {
+        CPoint::blend(&mut self.0, alpha, a.0);
+    }
+    fn for_back(cm: &RealMatrix, rhs: &[Self]) -> Result<Vec<CPoint>> {
+        cm.for_back_cpoints(&rhs.iter().map(|p| p.0).collect::<Vec<_>>())
     }
 }
 
@@ -804,8 +843,11 @@ pub fn interp_first_derivs_and_knots<P: FitPoint>(
 
 /// Least-squares approximation of the points `a[0..=m]` at the parameters `u` by a
 /// curve with control points `0..=n`, degree `p` and knot vector `knt`, through the
-/// first and last point (upstream `N_FitCrvApproxKnots`). For `n < 2` the result is
-/// the line between `a[0]` and `a[1]`.
+/// first and last point (upstream `N_FitCrvApproxKnots`). For `n < 2` (two control
+/// points) the result is the line from the first point `a[0]` to the last `a[m]`: the
+/// only curve of two control points through both. Upstream's branch for it took the
+/// first two points, `a[0]` and `a[1]`, which leaves the last point off the curve
+/// whenever there are more than two.
 ///
 /// # Errors
 ///
@@ -836,19 +878,17 @@ pub fn approx_knots<P: FitPoint>(
     let uc = copy_knots(knt, mc, OP)?;
     let mut pw = alloc(n, CPoint::default(), OP)?;
 
-    if n < 2 {
-        // Just a line between 2 points.
-        put(&mut pw, 0, at(a, 0, OP)?.to_cpoint(), OP)?;
-        put(&mut pw, 1, at(a, 1, OP)?.to_cpoint(), OP)?;
-        return curve(pw, p, uc, OP);
+    // Check error, before either branch: a two-point fit of one sample is refused too.
+    if mk != mc || p > n || m < n {
+        return Err(SolidError::nurbs(OP, NurbsFailure::Input));
     }
 
-    // Check error.
-    if mk != mc {
-        return Err(SolidError::nurbs(OP, NurbsFailure::Input));
-    }
-    if n < 2 || p > n || m < n {
-        return Err(SolidError::nurbs(OP, NurbsFailure::Input));
+    if n < 2 {
+        // The line through the first and the last point: with two control points, the
+        // end interpolation fixes both.
+        put(&mut pw, 0, at(a, 0, OP)?.to_cpoint(), OP)?;
+        put(&mut pw, 1, at(a, m, OP)?.to_cpoint(), OP)?;
+        return curve(pw, p, uc, OP);
     }
 
     // Compute coefficient matrix.

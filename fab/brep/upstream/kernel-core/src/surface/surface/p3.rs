@@ -788,6 +788,48 @@ impl Surface {
         Ok(found)
     }
 
+    /// The underlying NURBS net for surfaces backed by a clamped B-spline net (or an analytic
+    /// surface whose NURBS representation is built on demand), so [`Surface::find_singularities`]
+    /// can delegate clamped boundary collapse checks to
+    /// [`crate::nurbs::srf_basic::Surface::clamped_collapsed_side`].
+    fn clamped_boundary_is_exact_pole(
+        &self,
+        k: &Kernel,
+        side_idx: usize,
+        const_uv: f64,
+        exact_tol: f64,
+    ) -> Result<bool> {
+        use crate::nurbs::srf_basic::NetSide;
+
+        let bspline = match self.kind() {
+            SurfaceKind::BSpline(s) => Some(s),
+            SurfaceKind::BallPatch(s) => Some(s.net()),
+            SurfaceKind::Cone(_)
+            | SurfaceKind::SurfOfRevolution(_)
+            | SurfaceKind::SurfOfExtrusion(_)
+            | SurfaceKind::Sphere(_)
+            | SurfaceKind::Torus(_) => Some(self.analytic_base_with_nurb(k)?),
+            SurfaceKind::Plane(_)
+            | SurfaceKind::ProceduralBlend(_)
+            | SurfaceKind::CurveBounded(_)
+            | SurfaceKind::OffsetSurface(_)
+            | SurfaceKind::SrfInVolume(_)
+            | SurfaceKind::Step(_) => None,
+        };
+        let Some(nurb) = bspline.and_then(|s| s.gw_nurb()) else {
+            return Ok(false);
+        };
+        let side = match side_idx {
+            0 => NetSide::UMin,
+            1 => NetSide::VMin,
+            2 => NetSide::UMax,
+            _ => NetSide::VMax,
+        };
+        Ok(nurb
+            .clamped_collapsed_side(side, Some(const_uv), exact_tol)
+            .is_some())
+    }
+
     /// `GetSingularities`: the search [`Surface::get_singularities`] describes, run in full.
     fn find_singularities(
         &self,
@@ -915,10 +957,12 @@ impl Surface {
             if singular || approx_singular {
                 // make an extra 3d check on the size of the boundary curve
                 let edge_max_length = edge_box.max_length();
+                let exact_tol = EFF_ZERO * (1.0 + size_along);
 
                 approx_singular &= edge_max_length <= approx_tol;
                 if approx_singular {
-                    singular &= edge_max_length <= EFF_ZERO * (1.0 + size_along);
+                    singular &= edge_max_length <= exact_tol
+                        || self.clamped_boundary_is_exact_pole(k, ii, const_uv, exact_tol)?;
                 } else {
                     singular = false;
                 }
@@ -1233,6 +1277,25 @@ impl Surface {
             None => other.natural_uv_domain_with_nurb(k)?,
         };
 
+        // Not upstream: where this is a plane, cylinder, sphere or torus, the middle drop
+        // below is decided first in closed form. Every surface this cover searches lies on
+        // the whole analytic surface (the domain it grows to only restricts it), so a point
+        // of the other surface farther than `tol` from the whole surface has no foot within
+        // `tol` on any part of it and the cover fails there, as the drop would find. The
+        // drop is a point solve on the surface's NURBS form, and a plane's growth before it
+        // boxes the other surface: on a part's tangent plane/round edges, which a heal
+        // tests one by one, those two were most of the heal. Only a distance far past
+        // `tol` is taken (the label and its form agree to far less), so a point near the
+        // surface is still dropped as before.
+        if analytic_far_from(
+            k,
+            self,
+            other.evaluate_point(k, other_dom.evaluate(0.5, 0.5))?,
+            tol,
+        ) {
+            return Ok(failure);
+        }
+
         // Not upstream (WR-536; the fork's tangency-labs/smlib@67b8a1e): a plane is
         // unbounded and its STEP parameterization affine, so it can grow to cover the other surface however far that lies from
         // this face (two holes 1.5 m apart on a 3 m sheet, each face a few millimetres
@@ -1247,6 +1310,9 @@ impl Surface {
                 big_domain.add_point(plane.project_point_to_uv_domain(corner));
             }
         }
+        // Not upstream (tangency-labs/solidcraft#14418): where the drops' angles lie, for the
+        // seam moves and the clip below; `big_domain` but for a torus's tube ([`cover_window`]).
+        let window = cover_window(k, self, &big_domain)?;
 
         // upstream ignores the status of the point evaluations; the fork passes it on
         let mut max_dist = -1.0;
@@ -1292,14 +1358,7 @@ impl Surface {
                 let at_pole = pole_drops && location == LocationType::Pole;
                 if !at_pole {
                     match ignored(check_seam_drop(
-                        k,
-                        self,
-                        uv_this,
-                        &big_domain,
-                        other,
-                        uv_other,
-                        &other_dom,
-                        location,
+                        k, self, uv_this, &window, other, uv_other, &other_dom, location,
                     ))? {
                         Some(moved) => uv_this = moved,
                         None => return Ok(failure),
@@ -1419,14 +1478,7 @@ impl Surface {
                     uv_this = pole_drop(uv_this, guess_uv);
                 } else {
                     match ignored(check_seam_drop(
-                        k,
-                        self,
-                        uv_this,
-                        &big_domain,
-                        other,
-                        uv_other,
-                        &other_dom,
-                        location,
+                        k, self, uv_this, &window, other, uv_other, &other_dom, location,
                     ))? {
                         Some(moved) => uv_this = moved,
                         None => return Ok(failure),
@@ -1563,14 +1615,7 @@ impl Surface {
                     drop_uv = pole_drop(drop_uv, guess_uv);
                 } else {
                     match ignored(check_seam_drop(
-                        k,
-                        self,
-                        drop_uv,
-                        &big_domain,
-                        other,
-                        uv_other,
-                        &other_dom,
-                        location,
+                        k, self, drop_uv, &window, other, uv_other, &other_dom, location,
                     ))? {
                         Some(moved) => drop_uv = moved,
                         None => return Ok(failure),
@@ -1632,14 +1677,17 @@ impl Surface {
         // Since we created the new domain just by dropping points, as opposed to dropping
         // boundary curves, we should expand it a bit. A pole the drops reached bounds the
         // domain in v exactly: it joins after the expansion.
-        let dropped = with_pole_v(new_domain, &pole_v);
+        let raw_dropped = new_domain;
+        let dropped = with_pole_v(raw_dropped, &pole_v);
         new_domain.expand_relative(0.02);
 
         // But make sure that we didn't expand it to spill outside of sBigDomain.  This
         // would happen if the domain is against the seam of a surface of revolution, for
         // example.
         // (status ignored upstream; passed on as the fork does)
-        new_domain = with_pole_v(new_domain.intersect(&big_domain)?, &pole_v);
+        // Not upstream (tangency-labs/solidcraft#14418): a torus's tube angle within its
+        // generator's domain ([`cover_window`]).
+        new_domain = with_pole_v(new_domain.intersect(&window)?, &pole_v);
 
         // Now union the projection of Other surface on our domain with our original
         // domain, and update our domain to it.
@@ -1682,10 +1730,119 @@ impl Surface {
             && !update_domain.is_contained_by(&orig_domain, 0.0)
         {
             if let Some(fold) = self.continuation_fold(k, &update_domain)? {
-                return Ok(CoverCoincident {
-                    fold: Some(fold),
-                    ..failure
-                });
+                // The margin runs into a fold that the face itself does not reach where the
+                // surface is a spline's continuation, or a spline's swept along a line: there the
+                // margin is cut back below. A sphere's continuation past a pole is the same: some
+                // ball parts join only with the pole on the merged face and some only without it,
+                // so an operation asks for it ([`Sphere::set_poles_in`]). Another surface keeps
+                // two faces: moves of a face beside a round or a chamfer, whose faces lie on
+                // tori and cones, were refused with one (solidcraft#38250).
+                let cut_back = match self.kind() {
+                    SurfaceKind::BSpline(_) | SurfaceKind::SurfOfExtrusion(_) => true,
+                    SurfaceKind::Sphere(s) => s.poles_in,
+                    _ => false,
+                };
+                if !cut_back {
+                    return Ok(CoverCoincident {
+                        fold: Some(fold),
+                        ..failure
+                    });
+                }
+                // Only drop the 2% sample-boundary pad on sides where the actual dropped points
+                // stayed inside `orig_domain` (so only the 2% pad pushed that side past
+                // `orig_domain` into a folding continuation, e.g. stacked extrusions sharing a
+                // B-spline generator whose end control leg is short). Sides where dropped points
+                // genuinely extend past `orig_domain` must keep their 2% pad so curved boundary
+                // edges between sample points stay inside the face domain (SmBrep::Test #71/#72).
+                let mut dropped_in_window = with_pole_v(raw_dropped.intersect(&window)?, &pole_v);
+                if crossed_u {
+                    dropped_in_window = Extent2d::from_points(
+                        Point2::new(orig_domain.min().x, dropped_in_window.min().y),
+                        Point2::new(orig_domain.max().x, dropped_in_window.max().y),
+                    );
+                }
+                if crossed_v {
+                    dropped_in_window = Extent2d::from_points(
+                        Point2::new(dropped_in_window.min().x, orig_domain.min().y),
+                        Point2::new(dropped_in_window.max().x, orig_domain.max().y),
+                    );
+                }
+                let clamped = Extent2d::from_bounds(
+                    if dropped_in_window.min().x >= orig_domain.min().x {
+                        orig_domain.min().x
+                    } else {
+                        update_domain.min().x
+                    },
+                    if dropped_in_window.min().y >= orig_domain.min().y {
+                        orig_domain.min().y
+                    } else {
+                        update_domain.min().y
+                    },
+                    if dropped_in_window.max().x <= orig_domain.max().x {
+                        orig_domain.max().x
+                    } else {
+                        update_domain.max().x
+                    },
+                    if dropped_in_window.max().y <= orig_domain.max().y {
+                        orig_domain.max().y
+                    } else {
+                        update_domain.max().y
+                    },
+                );
+                if clamped == update_domain {
+                    return Ok(CoverCoincident {
+                        fold: Some(fold),
+                        ..failure
+                    });
+                }
+                if !clamped.is_contained_by(&orig_domain, 0.0) {
+                    if let Some(clamped_fold) = self.continuation_fold(k, &clamped)? {
+                        return Ok(CoverCoincident {
+                            fold: Some(clamped_fold),
+                            ..failure
+                        });
+                    }
+                }
+                // `clamped` is fold-free and keeps the full 2% pad on every genuinely extended
+                // side. Restore the 2% pad on any non-extended side whose widening stays
+                // fold-free, dropping it only on non-extended sides that push into a fold.
+                let mut chosen = clamped;
+                for side in 0..4_u8 {
+                    let candidate = match side {
+                        0 => Extent2d::from_bounds(
+                            update_domain.min().x,
+                            chosen.min().y,
+                            chosen.max().x,
+                            chosen.max().y,
+                        ),
+                        1 => Extent2d::from_bounds(
+                            chosen.min().x,
+                            chosen.min().y,
+                            update_domain.max().x,
+                            chosen.max().y,
+                        ),
+                        2 => Extent2d::from_bounds(
+                            chosen.min().x,
+                            update_domain.min().y,
+                            chosen.max().x,
+                            chosen.max().y,
+                        ),
+                        _ => Extent2d::from_bounds(
+                            chosen.min().x,
+                            chosen.min().y,
+                            chosen.max().x,
+                            update_domain.max().y,
+                        ),
+                    };
+                    if candidate != chosen
+                        && (candidate.is_contained_by(&orig_domain, 0.0)
+                            || self.continuation_fold(k, &candidate)?.is_none())
+                    {
+                        chosen = candidate;
+                    }
+                }
+                update_domain = chosen;
+                new_domain = new_domain.intersect(&update_domain)?;
             }
         }
 
@@ -1740,6 +1897,38 @@ impl Surface {
     ///
     /// Those of the evaluation.
     fn continuation_fold(&self, k: &Kernel, domain: &Extent2d) -> Result<Option<ContinuationFold>> {
+        // An affine plane with out-of-bounds evaluation enabled has identical constant
+        // derivatives `du = x_axis * uv_scale.x`, `dv = y_axis * uv_scale.y` at every grid
+        // sample, and `certify_no_fold` proves every finite positive-width rectangle.
+        if let SurfaceKind::Plane(plane) = self.kind() {
+            if out_of_bounds_enabled(self) == Some(true) {
+                let (lo, hi) = (domain.min(), domain.max());
+                if lo.x.is_finite()
+                    && lo.y.is_finite()
+                    && hi.x.is_finite()
+                    && hi.y.is_finite()
+                    && crate::geom::certified::above(hi.x, lo.x)
+                    && crate::geom::certified::above(hi.y, lo.y)
+                {
+                    let centre = self.step_uv_domain().evaluate(0.5, 0.5);
+                    let [_, du, dv] = plane.first_partials(centre);
+                    let normal = du.cross(dv);
+                    let length = normal.length();
+                    let noise = 2.0 * crate::nurbs::math::gamma(4) * du.length() * dv.length();
+                    let cutoff = EFF_ZERO_SQRT * length;
+                    if length.is_finite()
+                        && noise.is_finite()
+                        && length.partial_cmp(&cutoff) == Some(core::cmp::Ordering::Greater)
+                        && length > noise
+                    {
+                        let unit = normal / length;
+                        if unit.dot(unit).partial_cmp(&0.0) == Some(core::cmp::Ordering::Greater) {
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
+        }
         // The natural domain and the length of the normal at its centre, the scale of the
         // continuation's vanishing-normal cut-off.
         let natural = self.step_uv_domain();
@@ -2436,6 +2625,36 @@ fn sweep_turn_window(surface: &Surface) -> Option<Extent1d> {
     (own.length() < 360.0).then(|| Extent1d::from_min_max(own.max() - 360.0, own.min() + 360.0))
 }
 
+/// Not upstream (tangency-labs/solidcraft#14418): the domain `CoverCoincidentSurface` keeps the
+/// covered part within and moves a drop on a seam to. That is `big` (the surface's maximum
+/// analytic domain, `GetMaxAnalyticDomain`), except for the tube angle v of a torus, which is
+/// the generator circle's maximum analytic domain, as for every other surface of revolution
+/// ([`SurfOfRevolution::max_analytic_domain`]). `SmTorus::GetMaxAnalyticDomain` gives v as
+/// `[0, 360]` whatever the circle's interval is. But a torus's drops solve v on that circle
+/// over the circle's own maximum analytic domain (`solve_on_generator`): the circle's interval
+/// when it is a whole turn, `[min, min + 360]` when it runs across 0, `[-360, 0]` below 0. Its
+/// v seam is at that domain's ends too. Off the XY plane, Pipe and Sweep make tori whose tube
+/// starts at -180 or -90 degrees. Clipped to `[0, 360]`, the part of the covered face below 0
+/// was lost (or the clip failed as disjoint), and a seam drop moved to v = 0 or 360, which is
+/// a point on the far side of the tube. Where the circle's domain is `[0, 360]` (a tube from
+/// 0, as for these tori on XY), the window is `big` exactly. The sweep angle u is `big`'s for
+/// every kind.
+///
+/// [`SurfOfRevolution::max_analytic_domain`]:
+///     crate::surface::surf_of_revolution::SurfOfRevolution::max_analytic_domain
+fn cover_window(k: &Kernel, surface: &Surface, big: &Extent2d) -> Result<Extent2d> {
+    let SurfaceKind::Torus(torus) = surface.kind() else {
+        return Ok(*big);
+    };
+    let tube = torus.base().max_analytic_domain(k)?.v_interval();
+    Ok(Extent2d::from_bounds(
+        big.min().x,
+        tube.min(),
+        big.max().x,
+        tube.max(),
+    ))
+}
+
 /// The drop of `point` onto `surface` in `CoverCoincidentSurface`, searching `anal_domain`, the
 /// surface's domain expanded for the cover. Not upstream (#23441): a cone, or a torus or
 /// surface of revolution with a planar generator, inverts in closed form over its own sweep
@@ -2454,6 +2673,35 @@ fn cover_step_inversion_in<O: SolutionObject>(
     uv_guess: Option<Point2>,
     context: &mut Option<(&mut dyn SurfaceSolveContext<O>, Option<O>)>,
 ) -> Result<(Point2, LocationType)> {
+    // A plane's STEP inversion is affine and unbounded (no poles, no seams). Solving directly
+    // over `anal_domain` matches `Plane::drop_point_fast` without testing the point against
+    // the covering face's existing trim loops (points of the adjacent face being covered lie
+    // outside those trims, which otherwise discarded `drop_point_fast` and fell through to an
+    // untrimmed global NURBS solve that re-derived the same foot).
+    if let SurfaceKind::Plane(plane) = surface.kind() {
+        let scale = plane.uv_scale();
+        if tol.is_finite()
+            && tol >= 0.0
+            && scale.x.is_finite()
+            && scale.y.is_finite()
+            && scale.x.abs() > EFF_ZERO
+            && scale.y.abs() > EFF_ZERO
+        {
+            let raw_uv = plane.project_point_to_uv_domain(point);
+            if raw_uv.x.is_finite() && raw_uv.y.is_finite() {
+                let uv = anal_domain.clamp_point(raw_uv);
+                let dist = plane.evaluate_point_fast(uv).distance(point);
+                if uv.x.is_finite()
+                    && uv.y.is_finite()
+                    && dist.is_finite()
+                    && anal_domain.contains_point(uv, 0.0)
+                    && dist <= tol
+                {
+                    return Ok((uv, LocationType::Interior));
+                }
+            }
+        }
+    }
     if !k.caches.cover_across_sweeps.get() || !sweeps_in_closed_form(surface) {
         return step_inversion_in(surface, k, anal_domain, point, tol, uv_guess, context);
     }
@@ -2478,6 +2726,29 @@ fn cover_step_inversion_in<O: SolutionObject>(
         ));
     }
     Ok((uv, location))
+}
+
+/// Whether `point` lies so far from the whole of `surface`, a plane, cylinder, sphere or
+/// torus, that no foot of it on any part of the surface is within `tol`
+/// ([`Surface::cover_coincident_surface_deferring_trims`]'s middle drop decided in closed
+/// form): its distance to the unbounded analytic surface
+/// ([`crate::surface::implicit::Implicit::distance`]) is above a thousand times `tol` and
+/// ten times the kernel's zone tolerance. Any other surface (a cone, whose implicit form
+/// also holds the other nappe, a B-spline) is never far: its drop decides.
+fn analytic_far_from(k: &Kernel, surface: &Surface, point: Point3, tol: f64) -> bool {
+    use crate::surface::implicit::AnalyticSupport;
+    let Some(
+        support @ (AnalyticSupport::Plane { .. }
+        | AnalyticSupport::Cylinder { .. }
+        | AnalyticSupport::Sphere { .. }
+        | AnalyticSupport::Torus { .. }),
+    ) = AnalyticSupport::of(surface)
+    else {
+        return false;
+    };
+    let distance = support.implicit().distance(point);
+    let far = (1.0e3 * tol).max(10.0 * k.tolerances.zone_tol_3d);
+    distance.is_finite() && far.is_finite() && distance > far
 }
 
 /// `this->STEPInversion(..)` of `CoverCoincidentSurface`, under the caller's face

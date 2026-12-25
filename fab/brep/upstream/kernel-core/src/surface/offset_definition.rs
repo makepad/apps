@@ -57,7 +57,7 @@ use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::math::MAX_DERIVATIVE;
 use crate::nurbs::srf_basic::Surface as Nurb;
-use crate::offset::construction::sheets::{offset_net_bound, AxisMap};
+use crate::offset::construction::sheets::{offset_net_bound, offset_net_bound_unrounded, AxisMap};
 use crate::surface::procedural_blend::convert::{surface_of, surface_record};
 use crate::surface::procedural_blend::record::{OffsetDefinitionRecord, ParameterMapRecord};
 use crate::surface::procedural_blend::{Proof, UNCERTIFIED_CEILING};
@@ -292,7 +292,9 @@ impl OffsetDefinition {
             self.uncertified = false;
             return Ok(Proof::Proved(proved));
         }
-        if proved <= UNCERTIFIED_CEILING * self.bound {
+        if proved <= UNCERTIFIED_CEILING * self.bound
+            || self.take_proof_of_old_bound(k, net, proved)?
+        {
             self.bound = proved;
             self.uncertified = false;
             return Ok(Proof::Rebounded(proved));
@@ -531,7 +533,45 @@ impl OffsetDefinition {
     /// `InvalidInput` for a net or base without a NURBS form; those of the certificate (a rational
     /// net, a net past the base's domain, a cancel).
     pub fn recertify(&self, k: &Kernel, net: &BSplineSurface) -> Result<f64> {
+        crate::profile::profile_scope!(k, "offset::recertify");
         proved_net_bound(k, &self.base, net, &self.map, self.distance)
+    }
+
+    /// Whether the stated bound, which the net's proof `proved` ([`OffsetDefinition::recertify`])
+    /// passes, is one a record made before #28777 states for these very numbers
+    /// ([`offset_net_bound_unrounded`]: the same certificate, its rounding left out). The net is
+    /// then the one the definition was written with, and `proved`, the bound with its rounding
+    /// in, is taken for it. `false`, the bound kept, for any other net, and where nothing finite
+    /// is proved.
+    ///
+    /// # Errors
+    ///
+    /// A cancel and an empty fuel tank; every other failure is `false`.
+    pub(crate) fn take_proof_of_old_bound(
+        &mut self,
+        k: &Kernel,
+        net: &BSplineSurface,
+        proved: f64,
+    ) -> Result<bool> {
+        if !proved.is_finite() {
+            return Ok(false);
+        }
+        let stated = net_bound_with(
+            k,
+            &self.base,
+            net,
+            &self.map,
+            self.distance,
+            offset_net_bound_unrounded,
+        );
+        match stated {
+            Ok(stated) if stated <= self.bound => {
+                self.bound = proved;
+                Ok(true)
+            }
+            Err(e) if e.is_cancelled() || e.is_out_of_fuel() => Err(e),
+            _ => Ok(false),
+        }
     }
 
     /// A solver support for a closed chamfer on an offset of an extrusion. Interpolation
@@ -745,12 +785,27 @@ fn proved_net_bound(
     map: &OffsetMap,
     d: f64,
 ) -> Result<f64> {
+    net_bound_with(k, base, net, map, d, offset_net_bound)
+}
+
+/// A certificate's bound of a net from the offset of a base, under a map.
+type NetBound = fn(&Kernel, &Nurb, &Nurb, [AxisMap; 2], f64) -> Result<f64>;
+
+/// [`proved_net_bound`] by the certificate `bound`.
+fn net_bound_with(
+    k: &Kernel,
+    base: &Surface,
+    net: &BSplineSurface,
+    map: &OffsetMap,
+    d: f64,
+    bound: NetBound,
+) -> Result<f64> {
     let no_form = || SolidError::invalid_input(OP, "a net without a NURBS form");
     let base = as_b_spline(k, base)?
         .ok_or_else(|| SolidError::invalid_input(OP, "an offset's base has a NURBS form"))?;
     let s = base.gw_nurb().ok_or_else(no_form)?;
     let (g, oriented) = map.oriented(net.gw_nurb().ok_or_else(no_form)?)?;
-    offset_net_bound(k, s, &g, oriented, d)
+    bound(k, s, &g, oriented, d)
 }
 
 /// The bound a fresh certified sheet is stored with: the distance its net `net` proves from the
@@ -808,7 +863,11 @@ fn binomial(n: usize, k: usize) -> f64 {
 ///
 /// `InvalidInput` for missing partials; `Degenerate` where `N` vanishes (or is not a
 /// number).
-fn offset_partials(s: &[Vec<Vec3>], d: f64, (pu, pv): (usize, usize)) -> Result<Vec<Vec3>> {
+pub(crate) fn offset_partials(
+    s: &[Vec<Vec3>],
+    d: f64,
+    (pu, pv): (usize, usize),
+) -> Result<Vec<Vec3>> {
     let short = || SolidError::invalid_input(OP, "the base gave too few partials");
     let sd = |i: usize, j: usize| s.get(i).and_then(|r| r.get(j)).copied().ok_or_else(short);
     let at = |v: &[Vec3], p: usize, q: usize| v.get(p * (pv + 1) + q).copied().ok_or_else(short);

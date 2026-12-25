@@ -30,6 +30,29 @@
         assert!(!pb.are_disjoint(&pb2, None));
     }
 
+    /// SCX catalogue 149: a box on the 45-degree basis x, (x + y)/sqrt 2, z over [0,1]^3, the
+    /// parallelogram O(0,0) A(1,0) C(1+s,s) B(s,s) (s = 1/sqrt 2) times z 0..1. From
+    /// (-2, 0.72, 0.5) the nearest point is the corner line at O, sqrt(4 + 0.72^2) away
+    /// (upstream: the line at B, 0.58 more). From (1, 2, 0.5) it is the face y = s, 2 - s
+    /// away (upstream: the line at B, sqrt((1-s)^2 + (2-s)^2)). Inside, 0.
+    #[test]
+    fn skew_box_distance_is_to_the_nearest_face() {
+        let s = sqrt(0.5);
+        let mut pb = PseudoBox::new();
+        pb.set_basis(Vec3::X, Vec3::new(s, s, 0.0), Vec3::Z)
+            .unwrap();
+        pb.add_point(Vec3::ZERO);
+        pb.add_point(Vec3::new(1.0 + s, s, 1.0));
+        let near = |p: Vec3, want: f64| {
+            let got = pb.distance_to_point(p);
+            assert!((got - want).abs() < 1e-12, "{p:?}: {got} against {want}");
+        };
+        near(Vec3::new(-2.0, 0.72, 0.5), sqrt(4.0 + 0.72 * 0.72));
+        near(Vec3::new(1.0, 2.0, 0.5), 2.0 - s);
+        near(Vec3::new(1.0, 0.3, 0.5), 0.0);
+        near(Vec3::new(1.0, -0.5, 3.0), sqrt(4.25));
+    }
+
     #[test]
     fn axis_aligned_box_queries() {
         let e = Extent3d::from_bounds(0.0, 0.0, 0.0, 2.0, 3.0, 4.0);

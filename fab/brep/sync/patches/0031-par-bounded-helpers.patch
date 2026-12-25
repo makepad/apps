@@ -1,0 +1,172 @@
+Solidsync-Patch: 0031 par-bounded-helpers
+Crate: upstream/par
+What: Forbids unsafe code, and bounds the threads `run` starts on the desktop to one fewer than the cores over the whole process. A copy past the bound runs on the calling thread after its own.
+Refreshed-At: 0db854caa3cfd1ff76abb815bbcfdec08e13965e
+Why: Every synced crate forbids unsafe code. Patch 0032 lets shared items share items of their own, and each such call would start a thread per core without a bound.
+Guard: makepad-csg-brep-par/lib::helpers_stay_within_the_cores
+Upstreamable: yes: run already gives a copy whose thread cannot start to the calling thread
+Files: src/lib.rs base=7faca3052362eb3c9dd3c0aac468786caf9e40c4b1005603392939c36c14ccc2 result=cf11c8531bcc808eb152db1269ff4312ab06c13477d0885d8bf612b30937be9b
+---
+diff --git a/src/lib.rs b/src/lib.rs
+index 96c54f0..35434e8 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -6,13 +6,16 @@
+ //! - where a [`Pool`] is installed (a platform where std cannot start threads: a browser build
+ //!   with web workers), on the pool's workers;
+ //! - on the desktop, the first copy on the calling thread and each other on a thread of its own
+-//!   (std's scoped threads, with [`STACK`]);
++//!   (std's scoped threads, with [`STACK`]), one fewer than the cores at most over the whole
++//!   process: a copy past that runs on the calling thread after its own;
+ //! - elsewhere (a browser build without threads, or where threads cannot start), one after
+ //!   another on the calling thread.
+ //!
+ //! A caller asks [`threads`] first and shares its work out over that many copies, or works it out
+ //! itself where it is 1. [`map`] does that for a list of independent items.
+ 
++#![forbid(unsafe_code)]
++
+ use std::panic::{catch_unwind, AssertUnwindSafe};
+ use std::sync::atomic::{AtomicUsize, Ordering};
+ use std::sync::{Mutex, OnceLock, PoisonError};
+@@ -32,6 +35,19 @@ pub trait Pool: Sync {
+     /// only once every copy has finished or can no longer run (`false`: its worker failed), as
+     /// `work` borrows from the caller's stack.
+     fn run(&self, copies: usize, work: &(dyn Fn(usize) + Sync)) -> Vec<bool>;
++
++    /// [`Self::run`] with `here` on the calling thread beside the copies, once. By default `here`
++    /// runs after them (the browser, whose page thread may not wait on a lock the workers hold).
++    fn run_beside(
++        &self,
++        copies: usize,
++        work: &(dyn Fn(usize) + Sync),
++        here: &mut dyn FnMut(),
++    ) -> Vec<bool> {
++        let done = self.run(copies, work);
++        here();
++        done
++    }
+ }
+ 
+ static POOL: OnceLock<&'static dyn Pool> = OnceLock::new();
+@@ -53,6 +69,33 @@ fn cores() -> usize {
+     *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, usize::from))
+ }
+ 
++/// The threads [`run`] has started that still run, over the whole process.
++#[cfg(not(target_arch = "wasm32"))]
++static HELPERS: AtomicUsize = AtomicUsize::new(0);
++
++/// One of the threads [`run`] may start, given back when dropped, also by a panic.
++#[cfg(not(target_arch = "wasm32"))]
++struct Helper;
++
++#[cfg(not(target_arch = "wasm32"))]
++impl Helper {
++    /// `None` where one fewer than the cores already run: work shared out by work that is itself
++    /// shared out would otherwise start a thread per core at each level.
++    fn take() -> Option<Self> {
++        let running = HELPERS.fetch_add(1, Ordering::Relaxed);
++        // (a refused one is given back here, dropped)
++        let helper = Helper;
++        (running + 1 < cores()).then_some(helper)
++    }
++}
++
++#[cfg(not(target_arch = "wasm32"))]
++impl Drop for Helper {
++    fn drop(&mut self) {
++        HELPERS.fetch_sub(1, Ordering::Relaxed);
++    }
++}
++
+ /// How many copies of a call's work [`run`] runs at once from the current thread: the installed
+ /// pool's, else the cores on the desktop, else 1 (a browser build without threads).
+ #[must_use]
+@@ -88,10 +131,14 @@ pub fn run(name: &str, copies: usize, work: &(dyn Fn(usize) + Sync)) -> Vec<bool
+         return std::thread::scope(|scope| {
+             let helpers: Vec<_> = (1..copies)
+                 .map(|i| {
++                    let helper = Helper::take()?;
+                     std::thread::Builder::new()
+                         .name(name.to_owned())
+                         .stack_size(STACK)
+-                        .spawn_scoped(scope, move || work(i))
++                        .spawn_scoped(scope, move || {
++                            let _helper = helper;
++                            work(i);
++                        })
+                         .ok()
+                 })
+                 .collect();
+@@ -117,8 +164,7 @@ pub fn run(name: &str, copies: usize, work: &(dyn Fn(usize) + Sync)) -> Vec<bool
+ /// `here`'s answer and, for each copy, whether it finished without a panic. For work the
+ /// calling thread must do itself (it holds what cannot go to another thread).
+ ///
+-/// Where a [`Pool`] runs the copies (the browser, whose page thread may not wait on a lock the
+-/// workers hold), `here` runs after them rather than beside them.
++/// Where a [`Pool`] runs the copies, `here` runs as [`Pool::run_beside`] says.
+ pub fn run_beside<R>(
+     name: &str,
+     copies: usize,
+@@ -126,8 +172,13 @@ pub fn run_beside<R>(
+     here: impl FnOnce() -> R,
+ ) -> (R, Vec<bool>) {
+     if let Some(pool) = pool().filter(|p| p.threads() > 1) {
+-        let done = pool.run(copies, work);
+-        return (here(), done);
++        let (mut here, mut answer) = (Some(here), None);
++        let done = pool.run_beside(copies, work, &mut || {
++            if let Some(here) = here.take() {
++                answer = Some(here());
++            }
++        });
++        return (answer.expect("a pool runs `here`"), done);
+     }
+     #[cfg(not(target_arch = "wasm32"))]
+     if copies > 0 && cores() > 1 {
+@@ -215,6 +266,44 @@ mod tests {
+         assert_eq!(done, vec![true, true, false]);
+     }
+ 
++    std::thread_local! {
++        /// How many copies this thread is inside of.
++        static INSIDE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
++    }
++
++    /// Copies that share out copies of their own all run, on no more threads than the cores.
++    #[cfg(not(target_arch = "wasm32"))]
++    #[test]
++    fn helpers_stay_within_the_cores() {
++        let [ran, busy, most] = [0; 3].map(AtomicUsize::new);
++        let on_this_thread = |work: &dyn Fn()| {
++            if INSIDE.replace(INSIDE.get() + 1) == 0 {
++                let now = busy.fetch_add(1, Ordering::SeqCst) + 1;
++                most.fetch_max(now, Ordering::SeqCst);
++            }
++            work();
++            INSIDE.set(INSIDE.get() - 1);
++            if INSIDE.get() == 0 {
++                busy.fetch_sub(1, Ordering::SeqCst);
++            }
++        };
++        let copies = 2 * cores();
++        let done = run("test", copies, &|_| {
++            on_this_thread(&|| {
++                let inner = run("test", copies, &|_| {
++                    on_this_thread(&|| {
++                        std::thread::sleep(std::time::Duration::from_micros(50));
++                        ran.fetch_add(1, Ordering::Relaxed);
++                    });
++                });
++                assert!(inner.iter().all(|done| *done));
++            });
++        });
++        assert!(done.iter().all(|done| *done));
++        assert_eq!(ran.into_inner(), copies * copies);
++        assert!(most.into_inner() <= cores());
++    }
++
+     #[test]
+     fn here_runs_beside_the_copies() {
+         let seen: Vec<AtomicU32> = (0..3).map(|_| AtomicU32::new(0)).collect();

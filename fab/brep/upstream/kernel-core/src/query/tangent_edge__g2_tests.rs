@@ -59,6 +59,48 @@
         (k, b, e)
     }
 
+    /// "Certify geometry" off ([`sampled_tangency`]): at the smooth-edge test's angle (0.5
+    /// degrees) every edge of a cylinder, a frustum and a wall running tangentially into a
+    /// cylinder gets the verdict it gets proved: the seams and the wall's tangent line
+    /// [`Tangency::Tangent`], the rims [`Tangency::NotTangent`].
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::field_reassign_with_default)]
+    fn sampled_tangency_agrees_with_the_proof_on_smooth_and_sharp_edges() {
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::{create_cone, create_cylinder};
+        use crate::query::api_queries::get_edges;
+        let half = 0.5_f64.to_radians();
+        let mut k = Kernel::default();
+        let o = Point3::new(0.0, 0.0, 0.0);
+        let cylinder = create_cylinder(&mut k, o, 3.0, 7.0).unwrap();
+        let frustum = create_cone(&mut k, o, 5.0, 2.0, 4.0).unwrap();
+        let (_, wall, _) = wall_into_cylinder();
+        let (mut tangent, mut sharp) = (0, 0);
+        for mut b in [cylinder, frustum, wall] {
+            for e in get_edges(&b).unwrap() {
+                let mut fast = Kernel::default();
+                fast.certify_geometry = false;
+                // (an edge use with no pcurve is refused either way)
+                let (Ok(proved), sampled) = (
+                    tangent_all_along(&k, &mut b, e, half),
+                    tangent_all_along(&fast, &mut b, e, half),
+                ) else {
+                    continue;
+                };
+                assert_eq!(sampled.unwrap(), proved, "{e:?}");
+                match proved {
+                    Some(Tangency::Tangent) => tangent += 1,
+                    Some(Tangency::NotTangent) => sharp += 1,
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            tangent >= 3 && sharp >= 3,
+            "{tangent} tangent, {sharp} sharp"
+        );
+    }
+
     /// A 20 x 10 x 4 box from (0, -5, 0) united with a cylinder of radius 5, 4 high, about the
     /// z axis: the box's side y = -5 runs tangentially into the cylinder along the vertical
     /// line at (0, -5). The cylinder face is asserted exact (the cone class, a cylinder: its net

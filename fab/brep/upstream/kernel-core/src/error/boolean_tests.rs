@@ -79,6 +79,7 @@
             (F::SelfLoopLeavesReach { reach: 0.5 }, SM_ERR, K::Failed),
             (F::LoopVertexUnrelated, NULL, K::Failed),
             (F::IntersectionCurveNotCopyable, SM_ERR, K::Unsupported),
+            (F::IntersectionEdgeLeftOut, SM_ERR, K::Failed),
             (F::DegenerateCurveOnEdges, SM_ERR, K::Unsupported),
             (F::FaceListLimit { limit: 4 }, SM_ERR, K::Unsupported),
             (F::EdgeListLimit { limit: 4 }, SM_ERR, K::Unsupported),
@@ -93,7 +94,7 @@
             (
                 F::CoincidentFacesNotSettled { passes: 4 },
                 SM_ERR,
-                K::NotConverged,
+                K::Unsupported,
             ),
         ];
         for (failure, status, kind) in cases {
@@ -132,6 +133,34 @@
             assert_eq!(e.sm_status(), Some(status), "{e:?}");
             assert!(e.to_string().ends_with(why), "{e}");
         }
+        // named self-intersecting operand refusal: keeps SM_ERR and InvalidInput
+        let self_xsect = SolidError::boolean(
+            "boolean::op",
+            F::OperandSelfIntersects {
+                face_a: FaceId::from_index(24),
+                face_b: FaceId::from_index(35),
+                in_other: false,
+                at: Point3::new(15.1415, -2.5903, 2.0),
+            },
+        );
+        assert!(!self_xsect.is_defect(), "{self_xsect:?}");
+        assert_eq!(self_xsect.sm_status(), Some(SM_ERR));
+        assert_eq!(self_xsect.kind(), K::InvalidInput);
+        assert_eq!(self_xsect.entity(), None);
+        assert!(
+            self_xsect.to_string().contains("faces 24 and 35"),
+            "{self_xsect}"
+        );
+        // named defect cause (#31708): keeps SM_ERR and StageFailed (is_defect)
+        let void_result = SolidError::boolean("boolean::op", F::ResultBoundsNoMaterial);
+        assert!(void_result.is_defect(), "{void_result:?}");
+        assert_eq!(void_result.sm_status(), Some(SM_ERR));
+        assert_eq!(void_result.kind(), K::StageFailed);
+        assert_eq!(void_result.entity(), None);
+        assert_eq!(
+            void_result.to_string(),
+            format!("boolean::op: {}", F::RESULT_BOUNDS_NO_MATERIAL)
+        );
     }
 
     

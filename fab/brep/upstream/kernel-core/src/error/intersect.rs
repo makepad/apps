@@ -338,6 +338,10 @@ pub enum IntersectFailure {
     /// A touch the loop crossing found on the face's seam drops to a uv point that is not on
     /// the surface's seam. Class `failed`.
     SeamTouchOffSeam,
+    /// A body's section by a plane does not join into closed loops: a loop stays open at the
+    /// failure's site (not upstream, #25109). Class `failed`; its cause is the `Unsupported`
+    /// it is. solidcore-ops reads it as its own `SectionOpen`.
+    SectionNotClosed,
     /// The basic intersector was asked for a self intersection, which it does not test.
     /// [`ErrorKind::Unsupported`].
     SelfIntersectionUnsupported,
@@ -409,6 +413,15 @@ pub enum IntersectFailure {
     TouchesUnpaired {
         /// The number of touches.
         count: usize,
+    },
+    /// The trace's last `points` points walk at least ten times as far as the farthest of them
+    /// gets from where they began, and that within a thousandth of the trace's own reach: they
+    /// go back and forth and the trace no longer advances along the curve, so it stops as
+    /// [`IntersectFailure::TraceTooLong`] would, only sooner.
+    /// Not upstream (#26784). [`ErrorKind::Unsupported`].
+    TraceStalled {
+        /// The number of points in the window that went back and forth.
+        points: usize,
     },
     /// The trace reached `limit` points, more than it builds: the tolerance is too small for
     /// the curve, or a surface is poorly defined. [`ErrorKind::Unsupported`].
@@ -488,6 +501,7 @@ impl IntersectFailure {
             | Self::PositionNotAnEnd
             | Self::RepairDidNotSettle { .. }
             | Self::SeamTouchOffSeam
+            | Self::SectionNotClosed
             | Self::SelfIntersectionUnsupported
             | Self::SingularPointInside
             | Self::SphereTrimNotCertified { .. }
@@ -498,6 +512,7 @@ impl IntersectFailure {
             | Self::TangentAlongNormal { .. }
             | Self::ThroughPointNotEvaluated
             | Self::TooManyControlPoints { .. }
+            | Self::TraceStalled { .. }
             | Self::TraceTooLong { .. }
             | Self::TracerHasNoBoundaryDrop
             | Self::TracerHasNoPointSolve
@@ -537,7 +552,8 @@ impl IntersectFailure {
     /// The failure's stable [`ErrorKind`]: [`ErrorKind::StageFailed`] for
     /// [`IntersectFailure::StageFailed`] and [`IntersectFailure::Defect`], a defect;
     /// [`ErrorKind::Missing`] for [`IntersectFailure::Missing`],
-    /// [`IntersectFailure::NoEndSector`], [`IntersectFailure::NoSectorEdgeuse`] and
+    /// [`ErrorKind::StageFailed`] for [`IntersectFailure::NoEndSector`] and
+    /// [`IntersectFailure::NoSectorEdgeuse`], [`ErrorKind::Failed`] for
     /// [`IntersectFailure::SurfaceCacheNotBuilt`], [`ErrorKind::OutsideDomain`] for
     /// [`IntersectFailure::OutsideDomain`], [`IntersectFailure::SeamJumpNotSnapped`] and
     /// [`IntersectFailure::ParameterOffClassifiedCurve`],
@@ -557,6 +573,7 @@ impl IntersectFailure {
             | Self::SingularPointInside
             | Self::SurfaceNotOffset { .. }
             | Self::TooManyControlPoints { .. }
+            | Self::TraceStalled { .. }
             | Self::TraceTooLong { .. }
             | Self::TracerHasNoBoundaryDrop
             | Self::TracerHasNoPointSolve
@@ -612,22 +629,24 @@ impl IntersectFailure {
             | Self::PointClassNotInserted
             | Self::RepairDidNotSettle { .. }
             | Self::SeamTouchOffSeam
+            | Self::SectionNotClosed
             | Self::SphereTrimNotCertified { .. }
             | Self::SqueezeStalled
             | Self::StepTangentTooShort
             | Self::Tangent
             | Self::ThroughPointNotEvaluated
             | Self::TouchesUnpaired { .. }
-            | Self::UvPolygonNotInDomain => ErrorKind::Failed,
+            | Self::UvPolygonNotInDomain
+            | Self::SurfaceCacheNotBuilt => ErrorKind::Failed,
             Self::DegenerateDomain
             | Self::DegenerateTangent
             | Self::NoSurfaceNormal
             | Self::PointAtEye
             | Self::TangentAlongNormal { .. } => ErrorKind::Degenerate,
-            Self::Missing(_)
-            | Self::NoEndSector
-            | Self::NoSectorEdgeuse
-            | Self::SurfaceCacheNotBuilt => ErrorKind::Missing,
+            Self::Missing(_) => ErrorKind::Missing,
+            Self::NoEndSector | Self::NoSectorEdgeuse | Self::StageFailed | Self::Defect { .. } => {
+                ErrorKind::StageFailed
+            }
             Self::OutsideDomain(_)
             | Self::ParameterOffClassifiedCurve { .. }
             | Self::PointOutsideDomain { .. }
@@ -635,7 +654,6 @@ impl IntersectFailure {
             Self::PointsWhereAPlaneCrosses { .. } | Self::MoveNotProved { .. } => {
                 ErrorKind::NotWithinTolerance
             }
-            Self::StageFailed | Self::Defect { .. } => ErrorKind::StageFailed,
         }
     }
 }
@@ -808,6 +826,7 @@ impl core::fmt::Display for IntersectFailure {
             Self::SeamTouchOffSeam => {
                 f.write_str("the seam touch does not drop onto the surface's seam")
             }
+            Self::SectionNotClosed => f.write_str(crate::error::OPEN_SECTION),
             Self::SelfIntersectionUnsupported => {
                 f.write_str("the basic intersector does not test self intersection")
             }
@@ -849,6 +868,11 @@ impl core::fmt::Display for IntersectFailure {
             Self::TouchesUnpaired { count } => write!(
                 f,
                 "the {count} touches of the curve against the loops do not pair into arrivals and departures"
+            ),
+            Self::TraceStalled { points } => write!(
+                f,
+                "the trace's last {points} points go back and forth, walking ten times as far as \
+                 they get: it no longer advances along the curve"
             ),
             Self::TraceTooLong { limit } => write!(
                 f,

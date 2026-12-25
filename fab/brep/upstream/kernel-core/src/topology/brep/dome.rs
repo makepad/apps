@@ -650,8 +650,9 @@ fn meridian_curve(
 /// A run's pieces joined into one curve over `[0, m]` (the piece `i` on `[i, i+1]`),
 /// by an affine reparametrisation of each piece and the knot and control point layout of a
 /// clamped B-spline: the joints are knots of multiplicity `degree` (continuous), and each
-/// later piece drops its first control point, which the joint shares. Returns the joined curve
-/// and the pieces, reparametrised the same way.
+/// later piece scales its homogeneous control points to match the previous piece's end weight
+/// before dropping its shared first control point. Returns the joined curve and the pieces,
+/// reparametrised the same way.
 fn join_pieces(mut pieces: Vec<BSplineCurve>) -> Result<(BSplineCurve, Vec<BSplineCurve>)> {
     let mut degree = 0;
     for piece in &pieces {
@@ -678,14 +679,53 @@ fn join_pieces(mut pieces: Vec<BSplineCurve>) -> Result<(BSplineCurve, Vec<BSpli
             return Err(SolidError::invalid_input(OP, "a piece without knots"));
         };
         knots.extend_from_slice(run);
-        let first_point = usize::from(i != 0);
-        let Some(tail) = piece.control_points()?.get(first_point..) else {
-            return Err(SolidError::invalid_input(
-                OP,
-                "a piece without control points",
-            ));
-        };
-        points.extend(tail.iter().map(rational));
+        let ctrl = piece.control_points()?;
+        if i == 0 {
+            if ctrl.is_empty() {
+                return Err(SolidError::invalid_input(
+                    OP,
+                    "a piece without control points",
+                ));
+            }
+            points.extend(ctrl.iter().map(rational));
+        } else {
+            let (Some(prev), Some((first, tail))) = (points.last(), ctrl.split_first()) else {
+                return Err(SolidError::invalid_input(
+                    OP,
+                    "a piece without control points",
+                ));
+            };
+            let prev_w = prev.w;
+            let first_w = rational(first).w;
+            if !prev_w.is_finite() || prev_w <= 0.0 || !first_w.is_finite() || first_w <= 0.0 {
+                return Err(SolidError::invalid_input(
+                    OP,
+                    "a piece with a non-positive weight",
+                ));
+            }
+            let scale = prev_w / first_w;
+            if !scale.is_finite() || scale <= 0.0 {
+                return Err(SolidError::invalid_input(
+                    OP,
+                    "a piece with an invalid weight ratio",
+                ));
+            }
+            for p in tail {
+                let scaled = scale_rational(p, scale);
+                if !scaled.x.is_finite()
+                    || !scaled.y.is_finite()
+                    || !scaled.z.is_finite()
+                    || !scaled.w.is_finite()
+                    || scaled.w <= 0.0
+                {
+                    return Err(SolidError::invalid_input(
+                        OP,
+                        "a piece with an invalid scaled weight",
+                    ));
+                }
+                points.push(scaled);
+            }
+        }
     }
     let joined = bspline(&points, degree, &knots)?;
     Ok((joined, pieces))
@@ -712,6 +752,17 @@ fn rational(p: &CPoint) -> CPoint {
         }
     } else {
         *p
+    }
+}
+
+/// A control point made explicit-rational and homogeneously scaled by `scale`.
+fn scale_rational(p: &CPoint, scale: f64) -> CPoint {
+    let p = rational(p);
+    CPoint {
+        x: p.x * scale,
+        y: p.y * scale,
+        z: p.z * scale,
+        w: p.w * scale,
     }
 }
 
@@ -805,3 +856,8 @@ fn bspline(points: &[CPoint], degree: usize, knots: &[f64]) -> Result<BSplineCur
     };
     BSplineCurve::from_data(3, n, r, degree, points, knots)
 }
+
+#[cfg(test)]
+#[path = "dome_tests.rs"]
+mod tests;
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

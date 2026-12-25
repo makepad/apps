@@ -145,6 +145,33 @@
         }
     }
 
+    /// #29082: a network takes up to [`MAX_NETWORK_CURVES`] (64) curves in one direction. Sixty-four
+    /// sections of the smooth surface z = 0.05x² − 0.03y² + 0.02xy, between two of its v-curves,
+    /// build a surface that follows it; a 65th section is refused as too many.
+    #[test]
+    fn sixty_four_sections_one_way_build_and_a_65th_is_refused() {
+        let z = |x: f64, y: f64| 0.05 * x * x - 0.03 * y * y + 0.02 * x * y;
+        let ucurve = |y: f64| move |t: f64| v(10.0 * t, y, z(10.0 * t, y));
+        let vcurve = |x: f64| move |t: f64| v(x, 8.0 * t, z(x, 8.0 * t));
+        let sections = |n: usize| {
+            (0..n)
+                .map(|j| curve(ucurve(8.0 * j as f64 / (n - 1) as f64)))
+                .collect::<Vec<_>>()
+        };
+        let sides = || vec![curve(vcurve(10.0)), curve(vcurve(0.0))];
+        assert_eq!(MAX_NETWORK_CURVES, 64);
+        let s = built(sections(64), sides());
+        let worst = grid(&s, 20)
+            .into_iter()
+            .map(|q| (q.z - z(q.x, q.y)).abs())
+            .fold(0.0, f64::max);
+        assert!(worst < 1e-4, "the surface leaves z(x, y) by {worst}");
+        assert!(matches!(
+            refused(sections(65), sides()),
+            NetworkSurfaceRefusal::TooManyCurves
+        ));
+    }
+
     /// Area of a surface over its whole domain: `|S_u × S_v|` by central differences on an n × n grid
     /// of cell centres.
     fn area(s: &Surface, n: usize) -> f64 {
@@ -160,6 +187,455 @@
             }
         }
         a
+    }
+
+    /// A ring of radius `r` at height `z` about the z-axis, from angle `a0`, turning `turn`
+    /// (+1 counter-clockwise, -1 clockwise) once round.
+    fn ring<'a>(r: f64, z: f64, a0: f64, turn: f64) -> NetworkCurve<'a> {
+        curve(move |t| {
+            let a = a0 + turn * std::f64::consts::TAU * t;
+            v(r * det::cos(a), r * det::sin(a), z)
+        })
+    }
+
+    /// The straight lines from the ring of radius `r0` at 0 to the one of `r1` at `h`, at the
+    /// angles `deg` (degrees).
+    fn generators<'a>(r0: f64, r1: f64, h: f64, deg: &[f64]) -> Vec<NetworkCurve<'a>> {
+        deg.iter()
+            .map(|d| {
+                let a = d.to_radians();
+                line(
+                    v(r0 * det::cos(a), r0 * det::sin(a), 0.0),
+                    v(r1 * det::cos(a), r1 * det::sin(a), h),
+                )
+            })
+            .collect()
+    }
+
+    /// The surface's distance from the frustum (cone, or cylinder for `r0 = r1`) between the
+    /// rings of radius `r0` at 0 and `r1` at `h` about the z-axis, worst on a 64 × 64 grid: at
+    /// height `z` the frustum's radius is `r0 + (r1 − r0) z / h`, and a point's distance from
+    /// it is at most its radial miss there (exact for the cylinder; the cone's slant only
+    /// shortens it by the cosine of its half-angle), and its height must stay within `[0, h]`.
+    fn off_frustum(s: &Surface, r0: f64, r1: f64, h: f64) -> f64 {
+        let mut worst = 0.0f64;
+        for p in grid(s, 64) {
+            let want = r0 + (r1 - r0) * p.z / h;
+            worst = worst.max((det::hypot(p.x, p.y) - want).abs());
+            worst = worst.max((-p.z).max(p.z - h).max(0.0));
+        }
+        worst
+    }
+
+    /// The surface closes on itself across its seam in u: its first and last columns are one
+    /// curve, and its first and second u-derivatives agree there (a periodic C2 cubic), at
+    /// eleven heights. The seam rows equal the end values to rounding: an LU solve of a system
+    /// of a few hundred unknowns, its entries the basis values (at most 1), off by a few
+    /// hundred ulps of the derivative's size, far below 1e-9 of it.
+    fn closes_round_in_u(s: &Surface) {
+        let (du, dv) = domain(s);
+        for k in 0..=10 {
+            let w = dv[0] + (dv[1] - dv[0]) * f64::from(k) / 10.0;
+            let at =
+                |u: f64, upper: bool| s.derivs(u, w, Side::Left, Side::Left, upper, 2, 0).unwrap();
+            let (a, b) = (at(du[0], false), at(du[1], true));
+            for order in 0..=2 {
+                let (x, y) = (a[order][0], b[order][0]);
+                let scale = 1.0 + x.length();
+                assert!(
+                    x.distance(y) <= 1e-9 * scale,
+                    "order {order} at v = {w}: {x:?} against {y:?}"
+                );
+            }
+        }
+    }
+
+    /// The issue's tube (#34061): rings of radius 10 at z = 0 and z = 20 and four straight lines
+    /// on the cylinder joining them at 0°, 90°, 180° and 270°. Every curve lies on the cylinder,
+    /// and the lines are linear in v as the two-ring skin is, so the Gordon surface is the skin
+    /// of the two rings: the cylinder itself, to the fit (1e-5 here). Its area is the lateral
+    /// area 2π r h = 2π · 10 · 20 = 1256.637 mm²: the rings are read by arc length from seams on
+    /// the first line, so the parametrisation's speed is constant and the midpoint rule of
+    /// [`area`] is exact but for the fit, which moves the radius, and the area with it, by a
+    /// relative 1e-6 at most. The seam closes with the surface's slope and curvature, so the
+    /// curvature does not jump across any curve of the network: every one is on simple knots
+    /// of the cubic in u, and the seam's knot is one of them. The first line is the seam
+    /// whichever of the rings' points it crosses, here each ring's own start at 0°.
+    #[test]
+    fn rings_and_lines_on_a_cylinder_build_the_cylinder_closed_round() {
+        let s = built(
+            vec![ring(10.0, 0.0, 0.0, 1.0), ring(10.0, 20.0, 0.0, 1.0)],
+            generators(10.0, 10.0, 20.0, &[0.0, 90.0, 180.0, 270.0]),
+        );
+        assert!(off_frustum(&s, 10.0, 10.0, 20.0) < 2e-5);
+        let want = std::f64::consts::TAU * 10.0 * 20.0;
+        assert!(
+            (area(&s, 128) - want).abs() < 1e-4 * want,
+            "{}",
+            area(&s, 128)
+        );
+        closes_round_in_u(&s);
+        // the seam on the first line, at 90°, wherever the rings start (here at 45° and -100°,
+        // the second running clockwise): the same cylinder
+        let s = built(
+            vec![ring(10.0, 0.0, 0.785, 1.0), ring(10.0, 20.0, -1.745, -1.0)],
+            generators(10.0, 10.0, 20.0, &[90.0, 0.0, 180.0, 270.0]),
+        );
+        assert!(off_frustum(&s, 10.0, 10.0, 20.0) < 2e-5);
+        assert!((eval(&s, domain(&s).0[0], 0.5) - v(0.0, 10.0, 10.0)).length() < 2e-5);
+        closes_round_in_u(&s);
+    }
+
+    /// The sides are the curves the network placed there, not the first and last given. Rings
+    /// of radius 10 at z = 0, 20 and 10 (given out of order) with lines across at 0°, 90°, 180°
+    /// and 270°: the tube runs from the first ring given to the second (the third lies inside,
+    /// at z = 10), its seam the first line. The same lines given as the u-curves, with the rings
+    /// across: the rings are put in u, so the ends are the same rings, named in their own
+    /// family. An open Coons patch keeps its order: its sides are its four curves. A loft of
+    /// rings names no curve across. Two lines with one line across: across their ends (x = 0),
+    /// it is a side; partway (x = 4), it lies inside, and no curve across is a side.
+    #[test]
+    fn the_sides_are_the_curves_placed_there() {
+        let sides = |u: Vec<NetworkCurve>, vs: Vec<NetworkCurve>| {
+            network_surface_with_sides(&Kernel::default(), u, vs, TOL)
+                .unwrap()
+                .unwrap()
+                .1
+        };
+        let rings = || {
+            vec![
+                ring(10.0, 0.0, 0.0, 1.0),
+                ring(10.0, 20.0, 0.0, 1.0),
+                ring(10.0, 10.0, 0.0, 1.0),
+            ]
+        };
+        let lines = || generators(10.0, 10.0, 20.0, &[0.0, 90.0, 180.0, 270.0]);
+        assert_eq!(
+            sides(rings(), lines()),
+            NetworkSides {
+                closed: true,
+                u_ends: [u_id(0), u_id(1)],
+                v_ends: Some([v_id(0), v_id(0)]),
+            }
+        );
+        assert_eq!(
+            sides(lines(), rings()),
+            NetworkSides {
+                closed: true,
+                u_ends: [v_id(0), v_id(1)],
+                v_ends: Some([u_id(0), u_id(0)]),
+            }
+        );
+        let open = sides(
+            vec![
+                line(v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0)),
+                line(v(0.0, 10.0, 0.0), v(10.0, 10.0, 0.0)),
+            ],
+            vec![
+                line(v(0.0, 0.0, 0.0), v(0.0, 10.0, 0.0)),
+                line(v(10.0, 0.0, 0.0), v(10.0, 10.0, 0.0)),
+            ],
+        );
+        assert_eq!(
+            open,
+            NetworkSides {
+                closed: false,
+                u_ends: [u_id(0), u_id(1)],
+                v_ends: Some([v_id(0), v_id(1)]),
+            }
+        );
+        for (x, v_ends) in [(0.0, Some([v_id(0), v_id(0)])), (4.0, None)] {
+            let one = sides(
+                vec![
+                    line(v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0)),
+                    line(v(0.0, 10.0, 0.0), v(10.0, 10.0, 0.0)),
+                ],
+                vec![line(v(x, 0.0, 0.0), v(x, 10.0, 0.0))],
+            );
+            assert_eq!(
+                one,
+                NetworkSides {
+                    closed: false,
+                    u_ends: [u_id(0), u_id(1)],
+                    v_ends,
+                },
+                "across at x = {x}"
+            );
+        }
+        let loft = sides(
+            vec![ring(10.0, 0.0, 0.0, 1.0), ring(10.0, 20.0, 0.0, 1.0)],
+            vec![],
+        );
+        assert_eq!(
+            loft,
+            NetworkSides {
+                closed: true,
+                u_ends: [u_id(0), u_id(1)],
+                v_ends: None,
+            }
+        );
+    }
+
+    /// A ring of radius `r` at height `z` read with joints at its quarter points, as a sketch
+    /// circle is (its spans end there, `sources::CurveChain`), from angle 0 counter-clockwise.
+    struct QuarterRing(f64, f64);
+    impl NetCurve for QuarterRing {
+        fn point(&mut self, t: f64) -> Option<Vec3> {
+            let a = std::f64::consts::TAU * t;
+            Some(v(self.0 * det::cos(a), self.0 * det::sin(a), self.1))
+        }
+        fn joints(&self) -> Vec<f64> {
+            vec![0.25, 0.5, 0.75]
+        }
+    }
+    fn quarter_ring<'a>(r: f64, z: f64) -> NetworkCurve<'a> {
+        NetworkCurve {
+            curve: Box::new(QuarterRing(r, z)),
+            condition: None,
+        }
+    }
+
+    /// #34061, at the app's tolerances (crossings 0.01, fit 1e-4): rings whose joints are at
+    /// their quarter points, with lines crossing them there (0°, 90°, 180°, 270°: the issue's
+    /// tube, its rings sketch circles), and a loft of two plain rings, whose second seam is found
+    /// as the point nearest the first's. Each seam or crossing is located to a few 1e-9 of the
+    /// ring, so a joint at it, or the second ring's start, came out a second break that close
+    /// beside it and no interpolation solved the fitting space ("solidcore failed (status
+    /// 1001)"). Both are the cylinder r = 10, h = 20, to the fit, of area 2π · 10 · 20 (the
+    /// midpoint rule exact as in `rings_and_lines_on_a_cylinder_build_the_cylinder_closed_round`).
+    #[test]
+    fn rings_with_joints_at_crossings_and_a_plain_loft_build_at_the_app_tolerances() {
+        let app = Tolerances {
+            cross: 0.01,
+            fit: 1e-4,
+        };
+        let want = std::f64::consts::TAU * 10.0 * 20.0;
+        let build = |u: Vec<NetworkCurve>, vs: Vec<NetworkCurve>| {
+            let s = network_surface(&Kernel::default(), u, vs, app)
+                .unwrap()
+                .unwrap();
+            s.nurb.as_ref().unwrap().clone()
+        };
+        for s in [
+            build(
+                vec![quarter_ring(10.0, 0.0), quarter_ring(10.0, 20.0)],
+                generators(10.0, 10.0, 20.0, &[0.0, 90.0, 180.0, 270.0]),
+            ),
+            build(
+                vec![quarter_ring(10.0, 0.0), quarter_ring(10.0, 20.0)],
+                Vec::new(),
+            ),
+            build(
+                vec![ring(10.0, 0.0, 0.0, 1.0), ring(10.0, 20.0, 0.0, 1.0)],
+                Vec::new(),
+            ),
+        ] {
+            assert!(off_frustum(&s, 10.0, 10.0, 20.0) < 2e-4);
+            assert!(
+                (area(&s, 128) - want).abs() < 1e-4 * want,
+                "{}",
+                area(&s, 128)
+            );
+            closes_round_in_u(&s);
+        }
+    }
+
+    /// tangency-labs/solidcraft#35147 review: a loft of two rings with joints at their quarter
+    /// points, at the app's tolerances, from a radius of 10 to 5000, 20 and twice the radius
+    /// apart. The second's seam is the point nearest the first's, read to a few 1e-9 of the ring,
+    /// so its quarter points came out that far from the first's: breaks closer than the surface
+    /// tells knots apart (1.2e-8), which the surface then moved. Each quarter point is one break
+    /// now, so every knot comes from halving the quarters. A circle is as easy to fit everywhere
+    /// but beside its joints, where the map from arc length to its parameter bends a little (its
+    /// table measures chords, its end slope the true speed): equal spans up to 1250, 1/128 each,
+    /// and a few spans halved to 1/512 at 2000 and 1/1024 at 5000 beside each quarter point.
+    /// None is halved past 1/2048. The surface is the cylinder to the fit.
+    #[test]
+    fn a_loft_of_rings_has_one_break_at_each_quarter_at_every_size() {
+        let app = Tolerances {
+            cross: 0.01,
+            fit: 1e-4,
+        };
+        for r in [10.0, 900.0, 1000.0, 1250.0, 2000.0, 5000.0] {
+            for h in [20.0, 2.0 * r] {
+                let s = network_surface(
+                    &Kernel::default(),
+                    vec![quarter_ring(r, 0.0), quarter_ring(r, h)],
+                    Vec::new(),
+                    app,
+                )
+                .unwrap()
+                .unwrap_or_else(|e| panic!("r {r}, h {h}: {e:?}"));
+                let s = s.nurb.as_ref().unwrap().clone();
+                let nearest = s
+                    .u_knots()
+                    .windows(2)
+                    .map(|w| w[1] - w[0])
+                    .filter(|d| *d > 0.0)
+                    .fold(f64::INFINITY, f64::min);
+                assert!(nearest > 0.999 / 2048.0, "r {r}, h {h}: {nearest:e}");
+                let off = off_frustum(&s, r, r, h);
+                assert!(off < 2e-4, "r {r}, h {h}: {off:e}");
+                closes_round_in_u(&s);
+            }
+        }
+    }
+
+    /// tangency-labs/solidcraft#35147 review: rings whose starts are a hair apart, at the app's
+    /// tolerances. The first starts at 0°, the second `d` mm of arc round from it either way,
+    /// with a line across at 0° alone and four at 0°, 90°, 180° and 270°. The 0° line crosses
+    /// the second ring once, `d` from its start, though points at both of the ring's ends are
+    /// within the 0.01 mm of it (for `d` up to that): it was refused as crossing it twice. Each
+    /// is the cylinder r = 10, h = 20, closed round, to the fit.
+    #[test]
+    fn a_line_crossing_a_ring_a_hair_from_its_start_crosses_it_once() {
+        let app = Tolerances {
+            cross: 0.01,
+            fit: 1e-4,
+        };
+        for across in [&[0.0][..], &[0.0, 90.0, 180.0, 270.0][..]] {
+            for d in [1e-9, 1e-7, 3e-5, 9e-5, 1e-4, 6e-4, 6e-3, 1e-2, 0.1] {
+                for d in [d, -d] {
+                    let s = network_surface(
+                        &Kernel::default(),
+                        vec![ring(10.0, 0.0, 0.0, 1.0), ring(10.0, 20.0, d / 10.0, 1.0)],
+                        generators(10.0, 10.0, 20.0, across),
+                        app,
+                    )
+                    .unwrap()
+                    .unwrap_or_else(|e| panic!("{} across, {d:e}: {e:?}", across.len()));
+                    let s = s.nurb.as_ref().unwrap().clone();
+                    let off = off_frustum(&s, 10.0, 10.0, 20.0);
+                    assert!(off < 2e-4, "{} across, {d:e}: {off:e}", across.len());
+                    closes_round_in_u(&s);
+                }
+            }
+        }
+    }
+
+    /// A frustum: rings of radius 10 at z = 0 and 5 at z = 20, and lines between them at 0°,
+    /// 120° and 240°, given as the u-curves with the rings across (the rings are put in u). The
+    /// skin of two rings read by arc length from aligned seams joins points at equal angles by
+    /// straight lines, which are the cone's generators, and the given lines are three of them,
+    /// so the surface is the frustum. Its lateral area is π (r0 + r1) √((r0 − r1)² + h²) =
+    /// 15π √425 = 971.47 mm²; the midpoint rule is exact on it too (the speed across is
+    /// constant and along a ring linear in v, so `|S_u × S_v|` is linear in v).
+    #[test]
+    fn rings_given_across_lines_on_a_cone_build_the_frustum() {
+        let s = built(
+            generators(10.0, 5.0, 20.0, &[0.0, 120.0, 240.0]),
+            vec![ring(10.0, 0.0, 0.0, 1.0), ring(5.0, 20.0, 0.0, 1.0)],
+        );
+        assert!(off_frustum(&s, 10.0, 5.0, 20.0) < 2e-5);
+        let want = std::f64::consts::PI * 15.0 * 425f64.sqrt();
+        assert!(
+            (area(&s, 128) - want).abs() < 1e-4 * want,
+            "{}",
+            area(&s, 128)
+        );
+        closes_round_in_u(&s);
+    }
+
+    /// Rings alone, a closed loft: the second ring starts 1 rad round from the first and runs
+    /// the other way. Its seam is the point nearest the first ring's start, and it is turned to
+    /// run the first ring's way, so the two are read from the same angle the same way round and
+    /// the loft is the cylinder, of area 2π · 10 · 20 as above. Two rings with one line across
+    /// take the line as their seam, the second ring turned to run the first's way.
+    #[test]
+    fn a_loft_of_rings_is_the_cylinder_closed_round() {
+        let s = built(
+            vec![ring(10.0, 0.0, 0.0, 1.0), ring(10.0, 20.0, 1.0, -1.0)],
+            vec![],
+        );
+        assert!(off_frustum(&s, 10.0, 10.0, 20.0) < 2e-5);
+        let want = std::f64::consts::TAU * 10.0 * 20.0;
+        assert!(
+            (area(&s, 128) - want).abs() < 1e-4 * want,
+            "{}",
+            area(&s, 128)
+        );
+        closes_round_in_u(&s);
+        let s = built(
+            vec![ring(10.0, 0.0, 0.0, 1.0), ring(10.0, 20.0, 0.0, -1.0)],
+            generators(10.0, 10.0, 20.0, &[30.0]),
+        );
+        assert!(off_frustum(&s, 10.0, 10.0, 20.0) < 2e-5);
+        closes_round_in_u(&s);
+    }
+
+    /// A ring and a point: a cone, the point its apex (a ring of no size, the side it stands
+    /// for collapsed). Radius 10 at z = 0, apex at z = 10, four generators: its lateral area is
+    /// π r √(r² + h²) = 10π √200 = 444.29 mm²; the points of the surface lie on the cone.
+    #[test]
+    fn a_ring_and_its_apex_build_a_cone() {
+        let s = built(
+            vec![ring(10.0, 0.0, 0.0, 1.0), apex(v(0.0, 0.0, 10.0))],
+            generators(10.0, 0.0, 10.0, &[0.0, 90.0, 180.0, 270.0]),
+        );
+        assert!(off_frustum(&s, 10.0, 0.0, 10.0) < 2e-5);
+        let want = std::f64::consts::PI * 10.0 * 200f64.sqrt();
+        assert!(
+            (area(&s, 128) - want).abs() < 1e-4 * want,
+            "{}",
+            area(&s, 128)
+        );
+        closes_round_in_u(&s);
+    }
+
+    /// What a closed network does not build: closed curves both ways (a torus's network), a
+    /// ring and an open curve in one direction, a condition on a ring, and one on a curve
+    /// across a tube (it lies inside the network).
+    #[test]
+    fn closed_networks_that_are_not_built_are_refused_by_name() {
+        // a meridian of the torus whose tube is centred on the circle of radius 11 in z = 0:
+        // it crosses both rings, of radius 10 and 12, in that plane
+        let meridian = curve(|t| {
+            let a = std::f64::consts::TAU * t;
+            v(11.0 + det::cos(a), 0.0, det::sin(a))
+        });
+        assert_eq!(
+            refused(
+                vec![ring(10.0, 0.0, 0.0, 1.0), ring(12.0, 0.0, 0.0, 1.0)],
+                vec![meridian]
+            ),
+            NetworkSurfaceRefusal::ClosedBothWays {
+                u: u_id(0),
+                v: v_id(0)
+            }
+        );
+        assert_eq!(
+            refused(
+                vec![
+                    ring(10.0, 0.0, 0.0, 1.0),
+                    line(v(10.0, 0.0, 20.0), v(0.0, 10.0, 20.0))
+                ],
+                vec![]
+            ),
+            NetworkSurfaceRefusal::ClosedAndOpen {
+                closed: u_id(0),
+                open: u_id(1)
+            }
+        );
+        let g1_ring = NetworkCurve {
+            curve: Box::new(F(|t: f64| {
+                let a = std::f64::consts::TAU * t;
+                v(10.0 * det::cos(a), 10.0 * det::sin(a), 0.0)
+            })),
+            condition: Some(Condition::new(Continuity::G1, Box::new(Plane))),
+        };
+        assert_eq!(
+            refused(vec![g1_ring, ring(10.0, 20.0, 0.0, 1.0)], vec![]),
+            NetworkSurfaceRefusal::ClosedConditioned { curve: u_id(0) }
+        );
+        let mut across = generators(10.0, 10.0, 20.0, &[0.0, 180.0]);
+        across[1].condition = Some(Condition::new(Continuity::G1, Box::new(Plane)));
+        assert_eq!(
+            refused(
+                vec![ring(10.0, 0.0, 0.0, 1.0), ring(10.0, 20.0, 0.0, 1.0)],
+                across
+            ),
+            NetworkSurfaceRefusal::ConditionInside { curve: v_id(1) }
+        );
     }
 
     fn apex<'a>(p: Vec3) -> NetworkCurve<'a> {
@@ -2239,11 +2715,8 @@
                 (s, c),
             )
         };
-        // 0.05°: builds. 0.5°: each curve is fitted with the crossing face's field as its end
-        // derivative, so its own tangent, 0.5° out of the other face, is a misfit at its end
-        // that no number of spans takes (as on main for a crossing curve that leans out of its
-        // face within the 1°): refused as leaning, naming the first u-curve and the first
-        // v-curve's face. Taking the curve's lean into the field is a follow-up.
+        // Graded end spans accommodate both 0.05° and 0.5°; the geometric
+        // one-degree face-compatibility limit still refuses the 5° corner.
         let (us, vs, (sa, ca)) = net(0.05);
         let s = built(us, vs);
         let (du, dv) = domain(&s);
@@ -2269,13 +2742,9 @@
             "{off_u:?}"
         );
         assert!(off_v.iter().all(|a| *a < 0.01), "{off_v:?}");
+        // Grading confines the 0.5° slope error to a narrower end span.
         let (us, vs, _) = net(0.5);
-        let r = refused(us, vs);
-        assert!(
-            matches!(r, NetworkSurfaceRefusal::LeansOffFace { curve, boundary, degrees, .. }
-                if curve == u_id(0) && boundary == v_id(0) && (degrees - 0.5).abs() < 1e-6),
-            "{r:?}"
-        );
+        built(us, vs);
         let (us, vs, _) = net(5.0);
         let r = refused(us, vs);
         assert!(
@@ -2289,12 +2758,11 @@
     /// [`NetworkSurfaceRefusal::LeavesFace`] refuses (#23840): the first u-curve G1 against the
     /// plane z = 0, the first v-curve a straight line rising at `θ` from it. Its fit takes the
     /// face's tangent as end derivative, a slope error of `10 sin θ` per unit, which leaves
-    /// `0.17 h · 10 sin θ` in the end span of width `h` (at least 1/512): within the 1e-5 mm
-    /// fit tolerance for 0.05° (1.4e-6 at 1/128 already), not for 0.5° (2.9e-5 at 1/512). So
-    /// 0.05° builds and 0.5° is refused as leaning, naming both curves and the angle. A curve
-    /// with a kink that meets the face tangent to it is still not fitted.
+    /// `0.17 h · 10 sin θ` in the end span of width `h`. Equal spans stopped at
+    /// 1/512 and refused 0.5°; graded end spans can narrow below that width, keeping
+    /// the same 1e-5 mm tolerance. A kink away from the end is still refused.
     #[test]
-    fn a_curve_leaning_out_of_a_face_is_refused_as_leaning() {
+    fn a_curve_leaning_out_of_a_face_is_fitted_by_grading() {
         let net = |theta: f64, kink: f64| {
             let rise = 10.0 * det::tan(theta.to_radians());
             let u0 = NetworkCurve {
@@ -2314,14 +2782,12 @@
         };
         let (us, vs) = net(0.05, 0.0);
         built(us, vs);
-        let (us, vs) = net(0.5, 0.0);
-        let r = refused(us, vs);
-        assert!(
-            matches!(r, NetworkSurfaceRefusal::LeansOffFace { curve, boundary, degrees, strength }
-                if curve == v_id(0) && boundary == u_id(0) && (degrees - 0.5).abs() < 1e-3
-                    && strength == 1.0),
-            "{r:?}"
-        );
+        // At 0.5°, h < tol / (LEAN_PEAK * 10 tan(0.5°)) suffices:
+        // about 5.7e-4 for tol = 1e-5, attainable by graded end spans.
+        for theta in [0.2, 0.5, 0.9] {
+            let (us, vs) = net(theta, 0.0);
+            built(us, vs);
+        }
         let (us, vs) = net(0.0, 6.0);
         let r = refused(us, vs);
         assert!(
@@ -2372,7 +2838,10 @@
         });
         assert_eq!(
             refused(vec![circle, l([0.0, 0.0, 1.0], [1.0, 0.0, 1.0])], vec![]),
-            NetworkSurfaceRefusal::Closed { curve: u_id(0) }
+            NetworkSurfaceRefusal::ClosedAndOpen {
+                closed: u_id(0),
+                open: u_id(1)
+            }
         );
         assert_eq!(
             refused(
@@ -3284,20 +3753,21 @@
         }
     }
 
-    /// A lean that builds at strength 1 can be refused above 1 (#24168 review): the slope error
+    /// A lean that builds at strength 1 also builds at strengths from 0.1 to 3: the slope error
     /// of the leaning curve's fit is its speed at the crossing times `sin θ`, and the strength
-    /// scales that speed. The refusal carries the strength, so the message can offer lowering
-    /// it. [`a_curve_leaning_out_of_a_face_is_refused_as_leaning`]'s network at 0.15°.
+    /// scales that speed. Grading narrows the end span until its error is within tolerance.
+    /// G2 at 0.5° and strength 3 needs an end span `2^-14` wide: at `2^-13` only its midpoint
+    /// misses (1.02e-5 at the tolerance of 1e-5), below the general floor of a G2 end span
+    /// ([`G2_LEAN_FLOOR`]).
     #[test]
-    fn a_lean_refused_above_strength_one_carries_the_strength() {
-        let net = |sigma: f64| {
-            let theta: f64 = 0.15;
+    fn a_lean_builds_independently_of_tangent_strength() {
+        let net = |sigma: f64, theta: f64, continuity| {
             let rise = 10.0 * det::tan(theta.to_radians());
             let u0 = strong(
                 NetworkCurve {
                     curve: Box::new(F(|t: f64| v(10.0 * t, 0.0, 0.0))),
                     condition: Some(Condition::new(
-                        Continuity::G1,
+                        continuity,
                         Box::new(Plane) as Box<dyn CrossFace>,
                     )),
                 },
@@ -3311,17 +3781,17 @@
                 ],
             )
         };
-        for sigma in [0.5, 1.0] {
-            let (us, vs) = net(sigma);
-            built(us, vs);
+        for continuity in [Continuity::G1, Continuity::G2] {
+            // 0.5° with G2 at high strength also misses in the span beside the end
+            // span, by the lean's error carried into it
+            for theta in [0.1, 0.15, 0.5] {
+                for step in 1..=30 {
+                    let sigma = f64::from(step) / 10.0;
+                    let (us, vs) = net(sigma, theta, continuity);
+                    built(us, vs);
+                }
+            }
         }
-        let (us, vs) = net(2.0);
-        let r = refused(us, vs);
-        assert!(
-            matches!(r, NetworkSurfaceRefusal::LeansOffFace { curve, boundary, strength, .. }
-                if curve == v_id(0) && boundary == u_id(0) && strength == 2.0),
-            "{r:?}"
-        );
     }
 
     /// The bow profile of a 10 m hull (#24604): the cubic Bézier with control points
@@ -3946,7 +4416,7 @@
                 [Vec::new(), Vec::new()],
             ),
         ];
-        let r = fit_direction(&Kernel::default(), &[0.0, 1.0], [2, 0], &mut targets);
+        let r = fit_direction(&Kernel::default(), &[0.0, 1.0], [2, 0], &mut targets, false);
         assert!(
             matches!(
                 r,
@@ -3974,7 +4444,7 @@
             ),
         ];
         let base = [0.0, 3e-4, 3.5e-4, 0.2, 0.4, 0.6, 0.8, 0.9, 1.0];
-        let r = fit_direction(&Kernel::default(), &base, [2, 0], &mut targets);
+        let r = fit_direction(&Kernel::default(), &base, [2, 0], &mut targets, false);
         let first = r.as_ref().map(|(space, _)| {
             let mut k = space.knots().to_vec();
             k.dedup();
@@ -3986,14 +4456,63 @@
         );
     }
 
+    /// A cross-boundary field with a kink, as the face's second derivatives have where the edge
+    /// crosses a knot line of the face (#37172): `f(x) = (0, max(0, x − 1/3), 0)` on one base
+    /// interval, at a tolerance of 6e-5. A cubic spline is off a kink whose slope jumps by `J`
+    /// by about `0.0766 J h` in spans `h` wide ([`KINK_QUARTER`]): 1.5e-4 on the last equal
+    /// level (`h` = 1/512), so it is split past that level, to widths near 1/2048. Half the
+    /// field's change over such a span, `h / 2`, times `2 × 0.0766 sin(TANGENT_TOL / 2)` is
+    /// 1.3e-6, far below the tolerance: a curve's length rule would refuse it there. A field
+    /// that jumps by 0.01 at the same place is off by a share of the jump in every width, far
+    /// past the tolerance, and is refused.
+    #[test]
+    fn a_field_with_a_kink_is_split_past_the_last_equal_level() {
+        let tol = 6e-5;
+        let at = 1.0 / 3.0;
+        let target = |value: Box<dyn FnMut(f64) -> Step<Vec3>>| Target {
+            what: Fitted::CrossTangent(u_id(0)),
+            value,
+            ders: [Vec::new(), Vec::new()],
+            tol,
+            joint: None,
+            joints: Vec::new(),
+            lean: [None, None],
+        };
+        let fit =
+            |t: Target| fit_direction(&Kernel::default(), &[0.0, 1.0], [0, 0], &mut [t], false);
+        let kink = move |x: f64| v(0.0, (x - at).max(0.0), 0.0);
+        let (space, ctrls) = match fit(target(Box::new(move |x| Ok(kink(x))))) {
+            Ok(fitted) => fitted,
+            Err(e) => panic!("refused: {e:?}"),
+        };
+        let off = space.eval(&ctrls[0], at, 0).unwrap().distance(kink(at));
+        assert!(off <= 2.0 * tol, "off by {off:e} at the kink");
+        let mut knots = space.knots().to_vec();
+        knots.dedup();
+        let narrowest = knots.windows(2).map(|w| w[1] - w[0]).fold(1.0, f64::min);
+        assert!(narrowest < 1.0 / 512.0, "narrowest span {narrowest:e}");
+        let jump = move |x: f64| v(0.0, if x < at { 0.0 } else { 0.01 }, 0.0);
+        let r = fit(target(Box::new(move |x| Ok(jump(x)))));
+        assert!(
+            matches!(
+                r,
+                Err(Stop::Refused(NetworkSurfaceRefusal::NotFitted {
+                    what: Fitted::CrossTangent(_),
+                    ..
+                }))
+            ),
+            "{:?}",
+            r.map(|_| "fitted")
+        );
+    }
+
     /// A lean is named as the cause of a late miss only where it accounts for it (#24605
     /// review). A line rising at 0.5° from a G1 face, fitted with the face's tangent as its
-    /// end derivative ([`a_curve_leaning_out_of_a_face_is_refused_as_leaning`]'s v-curve, as
-    /// the fit of one direction sees it): its end span's misfit at the last level of equal
-    /// spans is the lean's, within `LEAN_PEAK h |d1| sin θ`, and it is refused as leaning. The
-    /// same line with an undeclared 5° kink 0.01 mm from the face, inside that end span: the
-    /// lean still forbids splitting it, but the misfit there is the kink's, several times the
-    /// lean's allowance, and it is refused as not fitted.
+    /// end derivative: grading fits the slope mismatch within tolerance. The same line
+    /// with an undeclared 5° kink 0.01 or 0.015 mm from the face, in the span beside the
+    /// final end span or the one that holds the same point on coarser meshes, still
+    /// refuses: the kink's error exceeds what the lean carries there, so it is subject to
+    /// the interior length floor.
     #[test]
     fn a_lean_is_named_only_where_it_accounts_for_the_misfit() {
         let lean = Lean {
@@ -4004,14 +4523,14 @@
         };
         let rise = det::tan(0.5_f64.to_radians());
         let kink = det::tan(5.0_f64.to_radians());
-        let fitted = |bend: f64| {
+        let fitted = |bend: f64, at: f64| {
             let mut targets = [Target {
                 what: Fitted::Curve(v_id(0)),
                 value: Box::new(move |x: f64| {
                     Ok(v(
                         0.0,
                         10.0 * x,
-                        10.0 * (rise * x + bend * (x - 1e-3).max(0.0)),
+                        10.0 * (rise * x + bend * (x - at).max(0.0)),
                     ))
                 }),
                 ders: [vec![v(0.0, 10.0, 0.0)], Vec::new()],
@@ -4020,25 +4539,126 @@
                 joints: Vec::new(),
                 lean: [Some(lean), None],
             }];
-            fit_direction(&Kernel::default(), &[0.0, 1.0], [1, 0], &mut targets).map(|_| "fitted")
+            fit_direction(&Kernel::default(), &[0.0, 1.0], [1, 0], &mut targets, false)
+                .map(|_| "fitted")
         };
-        let r = fitted(0.0);
-        assert!(
-            matches!(r, Err(Stop::Refused(NetworkSurfaceRefusal::LeansOffFace { curve, .. })) if curve == v_id(0)),
-            "{r:?}"
-        );
-        let r = fitted(kink);
+        let r = fitted(0.0, 1e-3);
+        assert!(r.is_ok(), "{r:?}");
+        for at in [1e-3, 1.5e-3] {
+            let r = fitted(kink, at);
+            assert!(
+                matches!(
+                    r,
+                    Err(Stop::Refused(NetworkSurfaceRefusal::NotFitted {
+                        what: Fitted::Curve(id),
+                        joint: None,
+                        ..
+                    })) if id == v_id(0)
+                ),
+                "{at}: {r:?}"
+            );
+        }
+    }
+
+    /// A failure of the spline space keeps its reason and the fit it was making (#34253): it
+    /// was passed on as the bare status 1001. Any other failure is passed on as it was.
+    #[test]
+    fn a_failed_spline_space_fit_is_refused_with_its_reason() {
+        use crate::geom::spline_space::{error, Refusal};
+        let what = Some(Fitted::Curve(v_id(1)));
+        let r = fit_failed(Stop::Failed(error(Refusal::Singular)), what);
         assert!(
             matches!(
                 r,
-                Err(Stop::Refused(NetworkSurfaceRefusal::NotFitted {
-                    what: Fitted::Curve(id),
-                    joint: None,
-                    ..
-                })) if id == v_id(0)
+                Stop::Refused(NetworkSurfaceRefusal::FitFailed {
+                    what: Some(Fitted::Curve(id)),
+                    failure: NurbsFailure::Singular,
+                }) if id == v_id(1)
             ),
             "{r:?}"
         );
+        let r = fit_failed(Stop::Failed(error(Refusal::Knots)), None);
+        assert!(
+            matches!(
+                r,
+                Stop::Refused(NetworkSurfaceRefusal::FitFailed {
+                    what: None,
+                    failure: NurbsFailure::Knots,
+                })
+            ),
+            "{r:?}"
+        );
+        let r = fit_failed(Stop::Failed(bad("not the spline space")), what);
+        assert!(matches!(r, Stop::Failed(_)), "{r:?}");
+    }
+
+    /// A periodic fit (a tube's, round its rings) fails as the spline space's own fits do, so it
+    /// is refused with its reason the same way: a cubic on one span has four unknowns, and two
+    /// nodes and three seam rows are five conditions, which the space refuses.
+    #[test]
+    fn a_failed_periodic_fit_is_refused_with_its_reason() {
+        use crate::geom::spline_space::{Interpolant, Space};
+        let space = Space::polynomial(3, 0.0, 1.0).unwrap();
+        let Err(e) = Interpolant::periodic(space, vec![0.0, 0.5]) else {
+            panic!("five conditions on four unknowns were solved");
+        };
+        let want = *e.nurbs_failure().unwrap();
+        let r = fit_failed(Stop::Failed(e), Some(Fitted::Curve(u_id(0))));
+        assert!(
+            matches!(
+                r,
+                Stop::Refused(NetworkSurfaceRefusal::FitFailed {
+                    what: Some(Fitted::Curve(id)),
+                    failure,
+                }) if id == u_id(0) && failure == want
+            ),
+            "{r:?}"
+        );
+    }
+
+    /// A failed fit of strength 1's surface, which the fold check compares with, is refused
+    /// with its reason (#34253 review): it was taken for a strength not proved, whose advice is
+    /// a lower strength. A refusal of strength 1's geometry still leaves the strength not
+    /// proved, and a failure of the kernel passes on.
+    #[test]
+    fn a_failed_fit_at_strength_one_passes_through_the_fold_check() {
+        let first = FoldCheck {
+            curve: u_id(0),
+            strength: 2.5,
+            along_u: true,
+            end: 0,
+            tol: 1e-6,
+        };
+        let failed = NetworkSurfaceRefusal::FitFailed {
+            what: None,
+            failure: NurbsFailure::Singular,
+        };
+        let r = compared_with(Err(Stop::Refused(failed)), &first).err();
+        assert!(
+            matches!(
+                r,
+                Some(Stop::Refused(NetworkSurfaceRefusal::FitFailed {
+                    what: None,
+                    failure: NurbsFailure::Singular,
+                }))
+            ),
+            "{r:?}"
+        );
+        let turns = NetworkSurfaceRefusal::TangentTurnsBack { curve: v_id(1) };
+        let r = compared_with(Err(Stop::Refused(turns)), &first).err();
+        assert!(
+            matches!(
+                r,
+                Some(Stop::Refused(NetworkSurfaceRefusal::StrengthNotProved {
+                    curve,
+                    strength,
+                    largest,
+                })) if curve == u_id(0) && strength == 2.5 && largest == 1.0
+            ),
+            "{r:?}"
+        );
+        let r = compared_with(Err(Stop::Failed(bad("not the spline space"))), &first).err();
+        assert!(matches!(r, Some(Stop::Failed(_))), "{r:?}");
     }
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

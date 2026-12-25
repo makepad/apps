@@ -511,8 +511,84 @@ pub fn join_arcs(
         end,
         ..*first
     };
+    let joined = match (join, run.first(), run.last()) {
+        (Join::Open, Some(a), Some(z)) => {
+            let (s, e) = (a.curve().ends(k)?.start, z.curve().ends(k)?.end);
+            // Proved apart from one of the run's ends, beyond the running angle's error and
+            // the point's rounding ([`at_angle`] at no tolerance): moved to meet both.
+            let apart = at_angle(&joined, start, 0.0, s, 0.0)? == Verdict::No
+                || at_angle(&joined, end, total_bound, e, 0.0)? == Verdict::No;
+            if apart {
+                through_ends(&joined, s, e, &arcs, tol)?.unwrap_or(joined)
+            } else {
+                joined
+            }
+        }
+        _ => joined,
+    };
     let curve = Ellipse::arc(k, &joined)?;
     Ok((joined, curve))
+}
+
+/// The open arc `joined` moved to run from `s` to `e`, the ends of the run it joins, where
+/// every piece of the run is proved on its circle to `tol` ([`arcs_on_one_circle`]); `None`
+/// otherwise (the run then joins as before, on the first piece's circle), and for ends within
+/// `tol` of each other. [`join_arcs`] asks only for a joined arc proved apart from one of the
+/// run's ends: a join of pieces of one circle stays exactly as it was. On the first piece's circle, the
+/// joined arc ends where the running angle reaches: each piece is held to `tol` there, so two
+/// arcs of nearly one circle join into one that ends up to `tol` from the curve after them, a
+/// gap the profile never had and that a body swept from it fails its check over (#29629).
+/// Its centre moves along the chord's direction to the chord's bisector, its radius to the
+/// centre's distance from `s`, its axis and reference kept; its sweep is the one between the
+/// ends nearest `joined`'s.
+///
+/// # Errors
+///
+/// Those of [`ArcDefinition::placement`] and [`arcs_on_one_circle`].
+fn through_ends(
+    joined: &ArcDefinition,
+    s: Point3,
+    e: Point3,
+    pieces: &[&ArcDefinition],
+    tol: f64,
+) -> Result<Option<ArcDefinition>> {
+    let chord = e - s;
+    let length = chord.length();
+    if length.is_nan() || length <= tol {
+        return Ok(None);
+    }
+    let along = chord * (1.0 / length);
+    let middle = s + chord * 0.5;
+    let centre = joined.centre + along * (middle - joined.centre).dot(along);
+    let radius = (s - centre).length();
+    let frame = joined.placement()?;
+    let (x, y) = (frame.x_axis(), frame.y_axis());
+    let angle = |p: Point3| det::atan2((p - centre).dot(y), (p - centre).dot(x));
+    let start = angle(s);
+    let mut sweep = angle(e) - start;
+    let want = joined.sweep();
+    while sweep - want > PI {
+        sweep -= TAU;
+    }
+    while want - sweep > PI {
+        sweep += TAU;
+    }
+    if !(radius.is_finite() && sweep > 0.0 && sweep <= TAU) {
+        return Ok(None);
+    }
+    let moved = ArcDefinition {
+        centre,
+        radius,
+        start,
+        end: start + sweep,
+        ..*joined
+    };
+    for piece in pieces {
+        if !arcs_on_one_circle(&moved, piece, tol)?.circle.is_yes() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(moved))
 }
 
 #[cfg(test)]

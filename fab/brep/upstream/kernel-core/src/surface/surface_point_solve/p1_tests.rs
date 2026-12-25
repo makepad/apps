@@ -45,15 +45,26 @@
         CPoint { x, y, z, w: NOW }
     }
 
+    /// A point query on a dense spline must not copy its net: a relief's has half a million
+    /// points, and each guess read it three times.
+    #[test]
+    fn a_nets_rows_are_read_in_place() {
+        let s = bilinear(0.0);
+        let b = b_spline_part(&s).unwrap();
+        let (u, v, rows) = b.control_rows().unwrap();
+        assert!(matches!(rows, std::borrow::Cow::Borrowed(_)));
+        assert_eq!((u, v, rows.concat()), b.control_points().unwrap());
+    }
+
     #[test]
     fn rational_control_strip_prunes_cells_and_preserves_collapsed_triangles() {
         for width in [0.0, 1.0] {
             let points: Vec<_> = (0..257)
-                .flat_map(|i| {
-                    (0..2).map(move |j| {
-                        let w = 1.0 + f64::from(i % 2);
-                        CPoint::new(f64::from(i) * w, f64::from(j) * width * w, 0.0, w)
-                    })
+                .map(|i| {
+                    let w = 1.0 + f64::from(i % 2);
+                    [0.0, width]
+                        .map(|y| CPoint::new(f64::from(i) * w, y * w, 0.0, w))
+                        .to_vec()
                 })
                 .collect();
             let net = Net {
@@ -68,7 +79,7 @@
             let hit = index
                 .search(query, net.u, net.v, (0, 0), |i, j| {
                     visits += 1;
-                    triangles_dist(query, &points, true, i, j, net.u, net.v)
+                    triangles_dist(query, &points, true, i, j)
                 })
                 .unwrap();
             assert_eq!(hit.cell, (250, 0));
@@ -86,11 +97,11 @@
         // Two overlapping strips at z=0. The far tip of the second rises to z=2,
         // so its block encloses the query while the first block is one unit away.
         let points: Vec<_> = (0..33)
-            .flat_map(|i| {
-                (0..2).map(move |j| {
-                    let x = if i <= 16 { i } else { 32 - i };
-                    cp(f64::from(x), f64::from(j), if i == 32 { 2.0 } else { 0.0 })
-                })
+            .map(|i| {
+                let x = if i <= 16 { i } else { 32 - i };
+                [0.0, 1.0]
+                    .map(|y| cp(f64::from(x), y, if i == 32 { 2.0 } else { 0.0 }))
+                    .to_vec()
             })
             .collect();
         let net = Net {
@@ -105,7 +116,7 @@
         let hit = index
             .search(query, net.u, net.v, (0, 0), |i, j| {
                 first.get_or_insert(i);
-                triangles_dist(query, &points, false, i, j, net.u, net.v)
+                triangles_dist(query, &points, false, i, j)
             })
             .unwrap();
         assert_eq!(first, Some(16));
@@ -247,13 +258,17 @@
     #[test]
     fn control_net_helpers() {
         // a flat 3 x 3 net
-        let flat: Vec<CPoint> = (0..3)
-            .flat_map(|i| (0..3).map(move |j| cp(f64::from(i), f64::from(j), 0.0)))
+        let flat: Vec<Vec<CPoint>> = (0..3)
+            .map(|i| {
+                (0..3)
+                    .map(|j| cp(f64::from(i), f64::from(j), 0.0))
+                    .collect()
+            })
             .collect();
         let t = Point3::new(0.25, 0.25, 1.0);
-        let (d, u, v) = triangles_dist(t, &flat, false, 0, 0, 3, 3).unwrap();
+        let (d, u, v) = triangles_dist(t, &flat, false, 0, 0).unwrap();
         assert!((d - 1.0).abs() < 1e-12 && (u - 0.25).abs() < 1e-12 && (v - 0.25).abs() < 1e-12);
-        assert!(triangles_dist(t, &flat, false, 2, 0, 3, 3).is_err());
+        assert!(triangles_dist(t, &flat, false, 2, 0).is_err());
         for i in 0..3 {
             for j in 0..3 {
                 assert!(well_behaved_control_net(t, &flat, false, i, j, 3, 3).unwrap());
@@ -261,11 +276,11 @@
         }
         // a fold in u at the middle point
         let mut folded = flat.clone();
-        folded[7] = cp(0.0, 1.0, 0.0); // point (2, 1) back on (0, 1)
+        folded[2][1] = cp(0.0, 1.0, 0.0); // point (2, 1) back on (0, 1)
         assert!(!well_behaved_control_net(t, &folded, false, 1, 1, 3, 3).unwrap());
         // coincident interior points
         let mut coinc = flat;
-        coinc[4] = coinc[1];
+        coinc[1][1] = coinc[0][1];
         assert!(!well_behaved_control_net(t, &coinc, false, 1, 1, 3, 3).unwrap());
     }
 
@@ -275,9 +290,9 @@
         let s = bilinear(0.0);
         // a closed ring of 4 points in u (first == last), 2 in v
         let ring = [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (1.0, 0.0)];
-        let pts: Vec<CPoint> = ring
+        let pts: Vec<Vec<CPoint>> = ring
             .iter()
-            .flat_map(|&(x, y)| [cp(x, y, 0.0), cp(x, y, 1.0)])
+            .map(|&(x, y)| vec![cp(x, y, 0.0), cp(x, y, 1.0)])
             .collect();
         // test point near the last leg (towards point 2): prefer the high end
         let g = global(

@@ -77,6 +77,128 @@
         assert_eq!(result.vertexuse, Some(vertexuse));
     }
 
+    #[test]
+    fn find_vertex_sector_handles_second_generatrix_at_cone_apex_without_uv_curve() -> Result<()> {
+        let mut k = Kernel::default();
+        let mut cone =
+            crate::primitive::api_primitives::create_cone(&mut k, Point3::ZERO, 5.0, 0.0, 25.0)?;
+        cone.set_editing_enabled(true);
+        let cone_face = cone
+            .faces()
+            .ids()
+            .find(|&f| {
+                cone.face(f)
+                    .ok()
+                    .and_then(|fc| fc.surface.as_ref())
+                    .is_some_and(|s| {
+                        matches!(s.kind(), crate::surface::surface::SurfaceKind::Cone(_))
+                    })
+            })
+            .expect("conical face");
+        let apex = cone
+            .vertices()
+            .ids()
+            .find(|&v| {
+                cone.vertex(v)
+                    .is_ok_and(|vt| (vt.point.z - 25.0).abs() < 1e-6)
+            })
+            .expect("cone apex vertex");
+        let p_apex = cone.vertex(apex)?.point;
+        let p_neg = Point3::new(0.0, -3.0, 10.0);
+        let p_pos = Point3::new(0.0, 3.0, 10.0);
+
+        let mut state = crate::topology::brep::p2::ArenaNotifyState::new(&cone);
+        let v_neg = {
+            let mut env = state.env(None);
+            crate::topology::brep::p9::make_vertex_loop(
+                &mut cone,
+                cone_face,
+                p_neg,
+                OrientType::Same,
+                &mut env,
+            )?
+            .1
+        };
+        let v_pos = {
+            let mut env = state.env(None);
+            crate::topology::brep::p9::make_vertex_loop(
+                &mut cone,
+                cone_face,
+                p_pos,
+                OrientType::Same,
+                &mut env,
+            )?
+            .1
+        };
+
+        let l1 = Curve::from(crate::curve::line::Line::create_line_segment(
+            3, p_apex, p_neg, None,
+        )?);
+        let l2 = Curve::from(crate::curve::line::Line::create_line_segment(
+            3, p_apex, p_pos, None,
+        )?);
+        let mut eo1 = crate::topology::brep::p5::EdgeInFace::default();
+        crate::topology::brep::p5::make_edge_in_face(
+            &mut k,
+            &mut cone,
+            true,
+            Some(cone_face),
+            Some(apex),
+            Some(v_neg),
+            l1.clone(),
+            None,
+            l1.natural_interval(),
+            OrientType::Same,
+            1e-5,
+            &mut eo1,
+            None,
+        )?;
+        assert!(eo1.edge.is_some(), "first slit from cone apex must imprint");
+
+        let sector = find_vertex_sector(
+            &k,
+            &mut cone,
+            cone_face,
+            FindVertexSectorArgs {
+                vertex: apex,
+                curve: &l2,
+                uv_curve: None,
+                param_at_vertex: l2.natural_interval().min(),
+                param_ivl_end: l2.natural_interval().max(),
+                orientation: OrientType::Same,
+                zone_tol_3d: 1e-5,
+                validate_sector: false,
+                uv_space_okay: true,
+            },
+        )?;
+        assert!(
+            sector.vertexuse.is_some(),
+            "second generatrix leaving cone apex must find its vertex sector without a UV curve"
+        );
+
+        let mut eo2 = crate::topology::brep::p5::EdgeInFace::default();
+        crate::topology::brep::p5::make_edge_in_face(
+            &mut k,
+            &mut cone,
+            true,
+            Some(cone_face),
+            Some(apex),
+            Some(v_pos),
+            l2.clone(),
+            None,
+            l2.natural_interval(),
+            OrientType::Same,
+            1e-5,
+            &mut eo2,
+            None,
+        )?;
+        assert!(
+            eo2.edge.is_some(),
+            "second slit from cone apex must imprint"
+        );
+        Ok(())
+    }
+
     /// A stored edge may miss the 3D meridian while its boundary on the
     /// cylinder crosses the periodic seam. The normal gap is representation
     /// error, not evidence that the face's boundary stays on one side.
@@ -627,6 +749,347 @@
             "a near-axial line through a cylinder seam is a point:\n{}",
             report.join("\n")
         );
+    }
+
+    #[test]
+    fn zero_alloc_getters_match_loopuse_walks_for_large_and_multi_loop_faces() {
+        use crate::primitive::api_curves::create_line_segment;
+        use crate::primitive::api_trim_ops::create_planar_faces;
+
+        let mut k = Kernel::default();
+        // 24-gon outer loop (>16 edges -> exercises BTreeSet dedup switch) plus 2 square holes.
+        let mut curves = Vec::new();
+        let n = 24usize;
+        for i in 0..n {
+            let a0 = 2.0 * core::f64::consts::PI * (i as f64) / (n as f64);
+            let a1 = 2.0 * core::f64::consts::PI * (((i + 1) % n) as f64) / (n as f64);
+            let (s0, c0) = det::sin_cos(a0);
+            let (s1, c1) = det::sin_cos(a1);
+            curves.push(Curve::from(
+                create_line_segment(
+                    Point3::new(50.0 * c0, 50.0 * s0, 0.0),
+                    Point3::new(50.0 * c1, 50.0 * s1, 0.0),
+                )
+                .unwrap(),
+            ));
+        }
+        for (cx, cy) in [(-15.0, 0.0), (15.0, 0.0)] {
+            let pts = [
+                Point3::new(cx - 3.0, cy - 3.0, 0.0),
+                Point3::new(cx + 3.0, cy - 3.0, 0.0),
+                Point3::new(cx + 3.0, cy + 3.0, 0.0),
+                Point3::new(cx - 3.0, cy + 3.0, 0.0),
+                Point3::new(cx - 3.0, cy - 3.0, 0.0),
+            ];
+            for w in pts.windows(2) {
+                curves.push(Curve::from(create_line_segment(w[0], w[1]).unwrap()));
+            }
+        }
+        let b = create_planar_faces(&mut k, &curves).unwrap();
+        let f = b.face_list()[0];
+        let lus = upward_loopuses(&b, f, false, None).unwrap();
+        assert_eq!(lus.len(), 3);
+
+        let expected_edges: Vec<EdgeId> = lus
+            .iter()
+            .flat_map(|&lu| loopuse::edges(&b, lu, None).unwrap())
+            .map(Option::unwrap)
+            .collect();
+        let expected_verts: Vec<VertexId> = lus
+            .iter()
+            .flat_map(|&lu| loopuse::vertices(&b, lu, None).unwrap())
+            .map(Option::unwrap)
+            .collect();
+        let expected_eus: Vec<EdgeuseId> = lus
+            .iter()
+            .flat_map(|&lu| loopuse::edgeuses(&b, lu, None, None).unwrap())
+            .collect();
+        let expected_vus: Vec<VertexuseId> = lus
+            .iter()
+            .flat_map(|&lu| loopuse::vertexuses(&b, lu, None).unwrap())
+            .map(Option::unwrap)
+            .collect();
+
+        assert_eq!(edges(&b, f, None, false, None).unwrap(), expected_edges);
+        assert_eq!(vertices(&b, f, None, false, None).unwrap(), expected_verts);
+        assert_eq!(upward_edgeuses(&b, f, false, None).unwrap(), expected_eus);
+        assert_eq!(upward_vertexuses(&b, f, false, None).unwrap(), expected_vus);
+    }
+
+    #[test]
+    fn filtered_getters_match_loopuse_filter_calls_on_corrupt_loops() {
+        use crate::primitive::api_curves::create_line_segment;
+        use crate::primitive::api_trim_ops::create_planar_faces;
+        use core::cell::Cell;
+
+        let mut k = Kernel::default();
+        let pts = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(10.0, 0.0, 0.0),
+            Point3::new(10.0, 10.0, 0.0),
+            Point3::new(0.0, 10.0, 0.0),
+            Point3::new(0.0, 0.0, 0.0),
+        ];
+        let curves: Vec<Curve> = pts
+            .windows(2)
+            .map(|w| Curve::from(create_line_segment(w[0], w[1]).unwrap()))
+            .collect();
+        let b = create_planar_faces(&mut k, &curves).unwrap();
+        let f = b.face_list()[0];
+        let lu = upward_loopuses(&b, f, false, None).unwrap()[0];
+        let eus = loopuse::edgeuses(&b, lu, None, None).unwrap();
+
+        // Missing edge on the 2nd edgeuse: filter must only run once per valid edge, never
+        // twice via a fallback restart.
+        let mut b_missing_edge = b.clone_standing_for_self().unwrap();
+        b_missing_edge.edgeuse_mut(eus[1]).unwrap().edge = None;
+        let face_calls = Cell::new(0usize);
+        let lu_calls = Cell::new(0usize);
+        let _ = edges(
+            &b_missing_edge,
+            f,
+            Some(&|_| {
+                face_calls.set(face_calls.get() + 1);
+                true
+            }),
+            false,
+            None,
+        );
+        let _ = loopuse::edges(
+            &b_missing_edge,
+            lu,
+            Some(&|_| {
+                lu_calls.set(lu_calls.get() + 1);
+                true
+            }),
+        );
+        assert_eq!(face_calls.get(), lu_calls.get());
+
+        // Broken CCW chain: filter must never be invoked before chain validation fails.
+        let mut b_open = b.clone_standing_for_self().unwrap();
+        b_open.edgeuse_mut(eus[1]).unwrap().ccw = Some(eus[1]);
+        let face_v_calls = Cell::new(0usize);
+        let lu_v_calls = Cell::new(0usize);
+        assert!(vertices(
+            &b_open,
+            f,
+            Some(&|_| {
+                face_v_calls.set(face_v_calls.get() + 1);
+                true
+            }),
+            false,
+            None,
+        )
+        .is_err());
+        assert!(loopuse::vertices(
+            &b_open,
+            lu,
+            Some(&|_| {
+                lu_v_calls.set(lu_v_calls.get() + 1);
+                true
+            }),
+        )
+        .is_err());
+        assert_eq!(face_v_calls.get(), 0);
+        assert_eq!(face_v_calls.get(), lu_v_calls.get());
+    }
+
+    #[test]
+    fn can_defer_missing_seam_rejects_missing_nurb_bspline_and_struts() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::primitive::api_curves::create_line_segment;
+        use crate::primitive::api_trim_ops::create_planar_faces;
+
+        let mut k = Kernel::default();
+        let pts = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(10.0, 0.0, 0.0),
+            Point3::new(10.0, 10.0, 0.0),
+            Point3::new(0.0, 10.0, 0.0),
+            Point3::new(0.0, 0.0, 0.0),
+        ];
+        let curves: Vec<Curve> = pts
+            .windows(2)
+            .map(|w| Curve::from(create_line_segment(w[0], w[1]).unwrap()))
+            .collect();
+        let mut b = create_planar_faces(&mut k, &curves).unwrap();
+        let f = b.face_list()[0];
+        crate::topology::face::p3::create_uv_trim_curves(&k, &mut b, f, false, None).unwrap();
+        let lu = upward_loopuses(&b, f, false, None).unwrap()[0];
+        let eus = loopuse::edgeuses(&b, lu, None, None).unwrap();
+        let eu1 = eus[0];
+        let e1 = b.edgeuse(eu1).unwrap().edge.unwrap();
+        let vu = b.edgeuse(eu1).unwrap().vertexuse.unwrap();
+        let v = b.vertexuse(vu).unwrap().vertex.unwrap();
+        let eu1_param = b.edge(e1).unwrap().interval.min();
+
+        // Clean planar corner with linear edges and cached trims can defer.
+        assert!(can_defer_missing_seam(
+            &k, &b, f, v, eu1, e1, eu1_param, true
+        ));
+
+        // Replacing edge 1's 3D curve with a NURB-less B-spline must disable deferral so the
+        // eager seam check propagates the missing-NURB tangent evaluation error.
+        let mut b_no_nurb = b.clone_standing_for_self().unwrap();
+        b_no_nurb.edge_mut(e1).unwrap().curve = Some(Curve::from(BSplineCurve::new(3)));
+        assert!(!can_defer_missing_seam(
+            &k, &b_no_nurb, f, v, eu1, e1, eu1_param, true
+        ));
+
+        // Strut corner (`radial(eu1) == Some(eu_cw)`) must also disable deferral.
+        let mut b_strut = b.clone_standing_for_self().unwrap();
+        let eu_cw = b_strut.edgeuse(eu1).unwrap().cw.unwrap();
+        b_strut.edgeuse_mut(eu_cw).unwrap().edge = Some(e1);
+        b_strut.edge_mut(e1).unwrap().edgeuses = vec![eu1, eu_cw];
+        assert_eq!(eu1::radial(&b_strut, eu1).unwrap(), Some(eu_cw));
+        assert!(!can_defer_missing_seam(
+            &k, &b_strut, f, v, eu1, e1, eu1_param, true
+        ));
+    }
+
+    #[test]
+    fn assert_test_face37_indexed_matches_unindexed_multi_hole_valid_nested_and_unbounded() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::primitive::api_curves::create_line_segment;
+        use crate::primitive::api_trim_ops::create_planar_faces;
+        use std::collections::BTreeSet;
+
+        let mut k = Kernel::default();
+        // Outer square [0, 100]^2 + 4x4 = 16 disjoint inner holes (> threshold 8).
+        let mut curves = Vec::new();
+        let add_rect = |curves: &mut Vec<Curve>, x0: f64, y0: f64, x1: f64, y1: f64| {
+            let pts = [
+                Point3::new(x0, y0, 0.0),
+                Point3::new(x1, y0, 0.0),
+                Point3::new(x1, y1, 0.0),
+                Point3::new(x0, y1, 0.0),
+                Point3::new(x0, y0, 0.0),
+            ];
+            for w in pts.windows(2) {
+                curves.push(Curve::from(create_line_segment(w[0], w[1]).unwrap()));
+            }
+        };
+        add_rect(&mut curves, 0.0, 0.0, 100.0, 100.0);
+        for ix in 0..4 {
+            for iy in 0..4 {
+                let cx = 12.5 + 25.0 * f64::from(ix);
+                let cy = 12.5 + 25.0 * f64::from(iy);
+                add_rect(&mut curves, cx - 5.0, cy - 5.0, cx + 5.0, cy + 5.0);
+            }
+        }
+        let mut base = create_planar_faces(&mut k, &curves).unwrap();
+        let f = base.face_list()[0];
+        crate::topology::brep::p2::create_missing_uv_trim_curves(&k, &mut base).unwrap();
+        let loops = super::super::p2::loops(&base, f, false, None).unwrap();
+        assert_eq!(loops.len(), 17);
+
+        let check_both = |b: &Brep, expected: bool, label: &str| {
+            let k_fast = Kernel {
+                memoize_curve_caches: true,
+                ..Kernel::default()
+            };
+            let mut b_fast = b.clone_standing_for_self().unwrap();
+            let r_fast = assert_test_face37(&k_fast, &mut b_fast, f).unwrap();
+
+            let k_full = Kernel {
+                memoize_curve_caches: false,
+                ..Kernel::default()
+            };
+            let mut b_full = b.clone_standing_for_self().unwrap();
+            let r_full = assert_test_face37(&k_full, &mut b_full, f).unwrap();
+
+            assert_eq!(r_fast, expected, "{label} (indexed)");
+            assert_eq!(r_full, expected, "{label} (unindexed)");
+        };
+
+        // 1. All 16 holes disjoint -> pass.
+        check_both(&base, true, "disjoint 16 holes");
+
+        // 2. Drop UV trims on hole #12 -> exercises unbounded hull + mid-walk stale refresh.
+        let mut missing_trims = base.clone_standing_for_self().unwrap();
+        for eu in loopuse::loop_edgeuses(&missing_trims, loops[12]).unwrap() {
+            missing_trims.edgeuse_mut(eu).unwrap().uv_trim_curve = None;
+            if let Some(m) = eu1::mate(&missing_trims, eu).unwrap() {
+                missing_trims.edgeuse_mut(m).unwrap().uv_trim_curve = None;
+            }
+        }
+        check_both(&missing_trims, true, "missing trims on hole 12");
+
+        // 3. Shrink & shift hole #15 strictly inside hole #14 -> fail identically.
+        let mut nested = base.clone_standing_for_self().unwrap();
+        let center_of = |b: &Brep, l: LoopId| {
+            let mut sx = 0.0;
+            let mut sy = 0.0;
+            let mut n = 0usize;
+            for v in loopuse::loop_vertices(b, l).unwrap().into_iter().flatten() {
+                let p = b.vertex(v).unwrap().point;
+                sx += p.x;
+                sy += p.y;
+                n += 1;
+            }
+            (sx / n as f64, sy / n as f64)
+        };
+        let (cx14, cy14) = center_of(&nested, loops[14]);
+        let (cx15, cy15) = center_of(&nested, loops[15]);
+        let scale = 0.4;
+        let eus15 = loopuse::loop_edgeuses(&nested, loops[15]).unwrap();
+        let mut moved_verts = BTreeSet::new();
+        for &eu in &eus15 {
+            let e = eu1::edge(&nested, eu).unwrap().unwrap();
+            for v in nested.edge(e).unwrap().vertices {
+                if moved_verts.insert(v) {
+                    let p = nested.vertex(v).unwrap().point;
+                    let nx = cx14 + (p.x - cx15) * scale;
+                    let ny = cy14 + (p.y - cy15) * scale;
+                    nested.vertex_mut(v).unwrap().point = Point3::new(nx, ny, p.z);
+                }
+            }
+        }
+        for &eu in &eus15 {
+            let e = eu1::edge(&nested, eu).unwrap().unwrap();
+            let [v0, v1] = nested.edge(e).unwrap().vertices;
+            let p0 = nested.vertex(v0).unwrap().point;
+            let p1 = nested.vertex(v1).unwrap().point;
+            let seg = Curve::from(create_line_segment(p0, p1).unwrap());
+            let ivl = seg.natural_interval();
+            let edge_rec = nested.edge_mut(e).unwrap();
+            edge_rec.curve = Some(seg);
+            edge_rec.interval = ivl;
+            for u in nested.edge(e).unwrap().edgeuses.clone() {
+                nested.edgeuse_mut(u).unwrap().uv_trim_curve = None;
+            }
+        }
+        // Keep hole #14's UV trims while hole #15 rebuilds inside it.
+        let _ = Axis2Placement::IDENTITY;
+        check_both(&nested, false, "hole 15 nested inside hole 14");
+
+        // 4. Non-finite UV trim control point on hole #14 (forces unbounded hull) with hole #15
+        //    still nested inside hole #14 -> both indexed & unindexed agree.
+        let mut with_nan = nested.clone_standing_for_self().unwrap();
+        crate::topology::brep::p2::create_missing_uv_trim_curves(&k, &mut with_nan).unwrap();
+        let eu14 = loopuse::loop_edgeuses(&with_nan, loops[14]).unwrap()[0];
+        if let Some(trim) = with_nan.edgeuse_mut(eu14).unwrap().uv_trim_curve.as_mut() {
+            if let crate::curve::curve::CurveKind::BSpline(bs) = trim.kind_mut() {
+                if let Some(nurb) = bs.nurb.as_mut() {
+                    if let Some(cp) = nurb.cpts_mut().first_mut() {
+                        cp.x = f64::NAN;
+                    }
+                }
+            }
+        }
+        let k_fast = Kernel {
+            memoize_curve_caches: true,
+            ..Kernel::default()
+        };
+        let mut b_fast = with_nan.clone_standing_for_self().unwrap();
+        let r_fast = assert_test_face37(&k_fast, &mut b_fast, f).unwrap();
+        let k_full = Kernel {
+            memoize_curve_caches: false,
+            ..Kernel::default()
+        };
+        let mut b_full = with_nan.clone_standing_for_self().unwrap();
+        let r_full = assert_test_face37(&k_full, &mut b_full, f).unwrap();
+        assert_eq!(r_fast, r_full, "NaN hull parity");
     }
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

@@ -453,6 +453,64 @@ pub struct Tree<O> {
     /// net. False by default, so a tree nobody vouched for keeps every surface for the
     /// segment cull.
     surface_boxes_exact: bool,
+    /// (not upstream, #27545) Whether every node box of this tree holds what a local solve
+    /// evaluates over that node: set by a point tree, and by a curve or surface cache whose
+    /// spans or patches are exact pieces of the curve's or surface's NURB. False by default,
+    /// so a tree of approximated spans or patches (their boxes hold a fit, which may lie off
+    /// the curve or surface) keeps the solve's own tolerance in a single minimum's cull
+    /// ([`crate::geom::global_solver::GlobalSolver::cull_tolerance`]).
+    boxes_hold_pieces: bool,
+    /// (not upstream, #32127) The height below the top node once a global solve has checked
+    /// it ([`Tree::checked_height`]), so the next solve over the same tree need not walk it
+    /// again. Every `&mut self` method of a tree forgets it first: the child links can change
+    /// only there, as a tree's fields are private to this module.
+    height: HeightMemo,
+}
+
+/// [`Tree::height`]: the top node and the height below it, once checked. Not part of what a
+/// tree is: two trees that differ only here are equal. A copy with the same nodes and links (a
+/// clone, a curve cache's tree retagged for a caller) shares the cell, so a height one of them
+/// checks serves the others; a `&mut self` method gives its tree a cell of its own.
+struct HeightMemo(std::sync::OnceLock<Arc<HeightCell>>);
+
+/// Shows nothing of the cell, as equality reads nothing of it: a tree a solve has checked
+/// prints as it did before, so a read-only solve leaves a tree that prints as a fresh copy.
+impl std::fmt::Debug for HeightMemo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HeightMemo")
+    }
+}
+
+/// The checked top node and the height below it.
+type HeightCell = std::sync::OnceLock<(NodeId, usize)>;
+
+impl Clone for HeightMemo {
+    fn clone(&self) -> Self {
+        let shared = std::sync::OnceLock::new();
+        let _ = shared.set(Arc::clone(self.cell()));
+        Self(shared)
+    }
+}
+
+impl PartialEq for HeightMemo {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl HeightMemo {
+    const fn new() -> Self {
+        Self(std::sync::OnceLock::new())
+    }
+
+    /// The cell this tree and its same-link copies share, made on first use.
+    fn cell(&self) -> &Arc<HeightCell> {
+        self.0.get_or_init(|| Arc::new(HeightCell::new()))
+    }
+
+    fn forget(&mut self) {
+        *self = Self::new();
+    }
 }
 
 /// C `int` expression `1 << count` widened to `ULONG` (sign-extended, as on
@@ -543,6 +601,7 @@ impl<O> Tree<O> {
         parents: Vec<BezierAux1d>,
         owner_curve: Option<O>,
     ) {
+        self.height.forget();
         self.curve_data = if spans.is_empty() && parents.is_empty() {
             None
         } else {
@@ -560,7 +619,11 @@ impl<O> Tree<O> {
         if self.owner_surface.is_some() || self.lists.iter().any(|l| l.object.is_some()) {
             return None;
         }
+        // sized up front: a memo hit copies every node, and growing the vector by
+        // doubling cost more than the copy itself (T-5008); a size past the
+        // allocation limit just grows as it goes
         let mut nodes = Vec::new();
+        let _ = crate::limits::try_reserve_total(&mut nodes, self.nodes.len());
         for n in &self.nodes {
             let data = match &n.data {
                 NodeData::None => NodeData::None,
@@ -599,6 +662,9 @@ impl<O> Tree<O> {
             owner_curve,
             owner_surface: None,
             surface_boxes_exact: self.surface_boxes_exact,
+            boxes_hold_pieces: self.boxes_hold_pieces,
+            // The same nodes, child links and top: the same height.
+            height: self.height.clone(),
         })
     }
 
@@ -606,6 +672,7 @@ impl<O> Tree<O> {
     /// (`SmSurfaceCache::GetSurface`, reported by [`Tree::owner_object`] for surface
     /// cache trees).
     pub fn set_owner_surface(&mut self, owner_surface: Option<O>) {
+        self.height.forget();
         self.owner_surface = owner_surface;
     }
 
@@ -667,6 +734,8 @@ impl<O: Copy + PartialEq> Tree<O> {
             owner_curve: None,
             owner_surface: None,
             surface_boxes_exact: false,
+            boxes_hold_pieces: false,
+            height: HeightMemo::new(),
         }
     }
 
@@ -694,6 +763,8 @@ impl<O: Copy + PartialEq> Tree<O> {
         }
         tree.nodes.push(node);
         tree.top = Some(NodeId(0));
+        // (not upstream, #27545) the box holds the point
+        tree.boxes_hold_pieces = true;
         tree
     }
 
@@ -775,6 +846,7 @@ impl<O: Copy + PartialEq> Tree<O> {
 
     /// Sets the owner (`SetOwnerObject`).
     pub fn set_owner_object(&mut self, owner: Option<TreeOwner>) {
+        self.height.forget();
         self.owner = owner;
     }
 
@@ -789,7 +861,25 @@ impl<O: Copy + PartialEq> Tree<O> {
     /// surface a local solve evaluates: no surface keeps a procedural definition or a
     /// fitted net.
     pub fn set_surface_boxes_exact(&mut self, exact: bool) {
+        self.height.forget();
         self.surface_boxes_exact = exact;
+    }
+
+    /// (not upstream, #27545) Whether every node box of this tree holds what a local solve
+    /// evaluates over that node ([`Tree::set_boxes_hold_pieces`]): a point tree's does, a
+    /// curve or surface cache's when its spans or patches are exact pieces of the NURB;
+    /// false unless set.
+    #[must_use]
+    pub const fn boxes_hold_pieces(&self) -> bool {
+        self.boxes_hold_pieces
+    }
+
+    /// (not upstream, #27545) Records whether every node box of this tree holds what a local
+    /// solve evaluates over that node: a cache sets it when its spans or patches are exact
+    /// pieces of the curve's or surface's NURB, not fits of it.
+    pub fn set_boxes_hold_pieces(&mut self, exact: bool) {
+        self.height.forget();
+        self.boxes_hold_pieces = exact;
     }
 
     /// The curve or surface the tree was built for, when the owner is a curve
@@ -842,6 +932,16 @@ impl<O: Copy + PartialEq> Tree<O> {
         &self,
         map: impl Fn(O) -> Result<P>,
     ) -> Result<Tree<P>> {
+        self.map_objects_with_surface(&map, |surface| map(surface).map(Some))
+    }
+
+    /// Maps surface references separately from topology references, even when
+    /// both are represented by the same handle in the source tree.
+    pub(crate) fn map_objects_with_surface<P: Copy + PartialEq>(
+        &self,
+        map: impl Fn(O) -> Result<P>,
+        map_surface: impl Fn(O) -> Result<Option<P>>,
+    ) -> Result<Tree<P>> {
         let mut lists = Vec::new();
         for item in &self.lists {
             lists.push(ObjectList {
@@ -861,7 +961,7 @@ impl<O: Copy + PartialEq> Tree<O> {
                     is_marked: aux.is_marked,
                     node_class: aux.node_class,
                     face: aux.face.map(&map).transpose()?,
-                    surface: aux.surface.map(&map).transpose()?,
+                    surface: aux.surface.map(&map_surface).transpose()?.flatten(),
                     slot: aux.slot,
                 }),
             };
@@ -885,8 +985,11 @@ impl<O: Copy + PartialEq> Tree<O> {
             lists,
             curve_data: self.curve_data.clone(),
             owner_curve: self.owner_curve.map(&map).transpose()?,
-            owner_surface: self.owner_surface.map(map).transpose()?,
+            owner_surface: self.owner_surface.map(map_surface).transpose()?.flatten(),
             surface_boxes_exact: self.surface_boxes_exact,
+            boxes_hold_pieces: self.boxes_hold_pieces,
+            // The same nodes, child links and top: the same height.
+            height: self.height.clone(),
         })
     }
 
@@ -900,6 +1003,7 @@ impl<O: Copy + PartialEq> Tree<O> {
 
     /// The node `id`, mutable.
     pub fn node_mut(&mut self, id: NodeId) -> Result<&mut TreeNode<O>> {
+        self.height.forget();
         self.nodes.get_mut(id.0).ok_or(SolidError::InvalidInput {
             operation: "geom::tree::Tree::node_mut",
             reason: "node id out of range",
@@ -916,6 +1020,7 @@ impl<O: Copy + PartialEq> Tree<O> {
 
     /// The object-list item `id`, mutable.
     pub fn list_mut(&mut self, id: ListId) -> Result<&mut ObjectList<O>> {
+        self.height.forget();
         self.lists.get_mut(id.0).ok_or(SolidError::InvalidInput {
             operation: "geom::tree::Tree::list_mut",
             reason: "object list id out of range",
@@ -925,13 +1030,43 @@ impl<O: Copy + PartialEq> Tree<O> {
     /// Appends `node` to the node arena and returns its id (upstream
     /// `m_sNodeMgr.GetNewElement()` followed by field initialisation).
     pub fn add_node(&mut self, node: TreeNode<O>) -> NodeId {
+        self.height.forget();
         self.nodes.push(node);
         NodeId(self.nodes.len() - 1)
     }
 
     /// Makes `top` the top node (upstream assigns `m_pTopNode`).
     pub fn set_top_node(&mut self, top: Option<NodeId>) {
+        self.height.forget();
         self.top = top;
+    }
+
+    /// (not upstream, #32127) The height below `top` that `measure` gives, kept while the tree
+    /// is unchanged: the first check of the top node measures it, and later checks of the same
+    /// top node take that height until a `&mut self` method runs. A failed measure (cyclic
+    /// links, a stopped proof) is not kept, and neither is a node other than the first one
+    /// checked.
+    ///
+    /// Returns the height, and whether it was the kept one (`measure` did not run).
+    ///
+    /// # Errors
+    ///
+    /// `measure`'s.
+    pub fn checked_height(
+        &self,
+        top: NodeId,
+        measure: impl FnOnce() -> Result<usize>,
+    ) -> Result<(usize, bool)> {
+        let cell = self.height.cell();
+        if let Some((at, height)) = cell.get() {
+            if *at == top {
+                return Ok((*height, true));
+            }
+            return Ok((measure()?, false));
+        }
+        let height = measure()?;
+        let _ = cell.set((top, height));
+        Ok((height, false))
     }
 
     /// The top node id, or an error for an empty tree (upstream dereferences
@@ -963,6 +1098,7 @@ impl<O: Copy + PartialEq> Tree<O> {
         id: NodeId,
         operation: &'static str,
     ) -> Result<&mut SurfaceAux<O>> {
+        self.height.forget();
         match &mut self.node_mut(id)?.data {
             NodeData::Surface(a) => Ok(a),
             NodeData::None | NodeData::ObjectList(_) | NodeData::Curve(_) => {
@@ -989,6 +1125,24 @@ impl<O: Copy + PartialEq> Tree<O> {
             cur = self.list(id)?.next;
         }
         Ok(out)
+    }
+
+    /// Counts items in the list starting at `head` without allocating, with the same cycle
+    /// bound as [`Self::walk_list`].
+    fn count_list(&self, head: Option<ListId>, operation: &'static str) -> Result<u64> {
+        let mut count = 0usize;
+        let mut cur = head;
+        while let Some(id) = cur {
+            if count >= self.lists.len() {
+                return Err(SolidError::InvalidInput {
+                    operation,
+                    reason: "object list is cyclic",
+                });
+            }
+            count += 1;
+            cur = self.list(id)?.next;
+        }
+        Ok(count as u64)
     }
 
     /// Searches the list starting at `head` for `object`
@@ -1029,6 +1183,7 @@ impl<O: Copy + PartialEq> Tree<O> {
         object: Option<O>,
         geom_type: NodeGeomType,
     ) -> Result<()> {
+        self.height.forget();
         self.add_to_spatial_tree_at(extent, object, geom_type, 0)
     }
 
@@ -1041,6 +1196,7 @@ impl<O: Copy + PartialEq> Tree<O> {
         depth: usize,
     ) -> Result<()> {
         const OP: &str = "geom::tree::Tree::add_to_spatial_tree";
+        self.height.forget();
         let top = self.top_id(OP)?;
 
         // rebuild the tree with a larger box when the extent sticks out
@@ -1120,7 +1276,7 @@ impl<O: Copy + PartialEq> Tree<O> {
         });
         self.node_mut(found)?.data = NodeData::ObjectList(Some(new_id));
 
-        let count = self.walk_list(Some(new_id), OP)?.len() as u64;
+        let count = self.count_list(Some(new_id), OP)?;
 
         let found_node = *self.node(found)?;
         let split = if found_node.child1.is_some() || count < self.max_elements_per_node {
@@ -1136,6 +1292,12 @@ impl<O: Copy + PartialEq> Tree<O> {
         };
 
         if split {
+            if found_node.aux_type != AuxDataType::ObjectList {
+                return Err(SolidError::InvalidInput {
+                    operation: "geom::tree::Tree::node_object_list",
+                    reason: "node is not an object list node",
+                });
+            }
             let curr_ext = found_node.bbox;
             let child1 = NodeId(self.nodes.len());
             let child2 = NodeId(self.nodes.len() + 1);
@@ -1177,12 +1339,24 @@ impl<O: Copy + PartialEq> Tree<O> {
                 .bbox
                 .set_min_max(new_min, curr_ext.max());
 
-            // move the old leaf's objects to the smallest containing nodes
-            let items = self.node_object_list(found)?;
+            // move the old leaf's objects to the smallest containing nodes (detach head and
+            // walk links in place; `count_list` already verified the chain is acyclic)
+            let mut cur = self.node(found)?.list_head();
             self.node_mut(found)?.data = NodeData::ObjectList(None);
-            for id in items {
-                self.list_mut(id)?.next = None;
-                let bbox = self.list(id)?.bbox;
+            let mut steps = 0usize;
+            while let Some(id) = cur {
+                if steps >= self.lists.len() {
+                    return Err(SolidError::InvalidInput {
+                        operation: OP,
+                        reason: "object list is cyclic",
+                    });
+                }
+                steps += 1;
+                let (next, bbox) = {
+                    let item = self.list_mut(id)?;
+                    let next = item.next.take();
+                    (next, item.bbox)
+                };
                 let fnd = self.find_node(&bbox)?.ok_or(SolidError::InvalidInput {
                     operation: OP,
                     reason: "no node contains the object box",
@@ -1190,6 +1364,7 @@ impl<O: Copy + PartialEq> Tree<O> {
                 let fnd_head = self.node(fnd)?.list_head();
                 self.list_mut(id)?.next = fnd_head;
                 self.node_mut(fnd)?.data = NodeData::ObjectList(Some(id));
+                cur = next;
             }
         }
         Ok(())
@@ -1199,6 +1374,7 @@ impl<O: Copy + PartialEq> Tree<O> {
     /// one of that node's ancestors (`RmFromSpatialTree`). Returns whether it
     /// was found and removed; `false` for a tree that is not an object tree.
     pub fn rm_from_spatial_tree(&mut self, extent: &Extent3d, object: Option<O>) -> Result<bool> {
+        self.height.forget();
         let Some(top) = self.top else {
             return Ok(false);
         };
@@ -1318,11 +1494,21 @@ impl<O: Copy + PartialEq> Tree<O> {
         while let Some(id) = stack.pop() {
             let node = self.node(id)?;
             if !node.bbox.are_disjoint(bbox, 0.0) {
-                for item in self.walk_list(node.list_head(), OP)? {
-                    let item = self.list(item)?;
+                let mut cur = node.list_head();
+                let mut steps = 0usize;
+                while let Some(item_id) = cur {
+                    if steps >= self.lists.len() {
+                        return Err(SolidError::InvalidInput {
+                            operation: OP,
+                            reason: "object list is cyclic",
+                        });
+                    }
+                    steps += 1;
+                    let item = self.list(item_id)?;
                     if !item.bbox.are_disjoint(bbox, 0.0) {
                         out.push(item.object);
                     }
+                    cur = item.next;
                 }
                 if let Some(c1) = node.child1 {
                     stack.push(c1);
@@ -1417,6 +1603,7 @@ impl<O: Copy + PartialEq> Tree<O> {
     /// is outside and its sibling inside. Stops at the first unchanged parent.
     pub fn propagate_to_parents(&mut self, node: NodeId) -> Result<()> {
         const OP: &str = "geom::tree::Tree::propagate_to_parents";
+        self.height.forget();
         let mut cur = node;
         for _ in 0..=self.nodes.len() {
             let n = *self.node(cur)?;

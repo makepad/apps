@@ -1,6 +1,60 @@
 
     use super::*;
 
+    #[test]
+    fn shared_rows_reject_weight_changes_at_large_model_scale() {
+        let knots = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let a = [
+            [-1e6, 0.0, 0.0, 1.0],
+            [0.0, 1e6, 0.0, 1.0],
+            [1e6, 0.0, 0.0, 1.0],
+        ];
+        let mut b = a;
+        // 2^-30, a weight change far below the tolerance.
+        let w = 1.0 + 1.0 / 1_073_741_824.0;
+        b[1] = [0.0, 1e6 * w, 0.0, w];
+        assert!(!same_row((&knots, &a), (&knots, &b), false));
+        assert!(same_row((&knots, &a), (&knots, &a), false));
+    }
+
+    #[test]
+    fn shared_rows_reject_rulings_that_diverge_at_an_extended_cap() {
+        let knots = [0.0, 0.0, 1.0, 1.0];
+        let a = [[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]];
+        let b = [[0.0, 0.0, 0.0, 1.0], [0.0, 0.75e-6, 1.0, 1.0]];
+        assert!(!same_row((&knots, &a), (&knots, &b), false));
+        let reversed = [a[1], a[0]];
+        assert!(same_row((&knots, &a), (&knots, &reversed), true));
+    }
+
+    #[test]
+    // The plane x=2 is tangent to the cylindrical spline wall; moving it to x=1
+    // makes the new wall cross it, so the executive must mate rather than extend.
+    fn transverse_net_meeting_marks_the_edge_for_mating() {
+        use super::super::{net_pair_piece, Dv, PieceBound};
+        let k = Kernel::default();
+        let a = net(&k, &quarter_cylinder());
+        let b = net(&k, &plane_net_at_x(1.0));
+        let p = [1.0, 1.5, 1.5].map(Ivl::from);
+        let section = Moving {
+            p,
+            p_rate: [Ivl::from(0.0); 3],
+            t: [0.0, 0.0, 1.0].map(Ivl::from),
+            t_rate: [Ivl::from(0.0); 3],
+        };
+        let hit = section_nets_meet(&a, &b, &section, &section, Ivl::from(0.0), &Cell::new(None))
+            .unwrap()
+            .unwrap();
+        assert!(hit.2, "a transverse intersection must select mating");
+        assert!(hit.0 >= 3.0_f64.sqrt() - 1.5);
+        let edge = (
+            Dv::constant(Vec3::new(1.0, 1.5, 1.5)),
+            Dv::constant(Vec3::Z),
+        );
+        let piece = net_pair_piece(edge, edge, Ivl::from(0.0), &a, &b, &Cell::new(None)).unwrap();
+        assert!(matches!(piece, PieceBound::Value { crosses: true, .. }));
+    }
+
     /// A bilinear net over three rows in u and two in v whose middle row is at height
     /// `middle`: a plane at 0, a crease in u at its knot otherwise (degree 1: the knot of
     /// multiplicity 1 is C0).
@@ -99,6 +153,101 @@
         assert_eq!(n.rows_through(plane, 1e-6, Vec3::ZERO).unwrap(), vec![2]);
     }
 
+    /// The net x = 0 ends at z = 5. A plane parallel to that row's plane and apart
+    /// from it cannot make a corner. A plane tilted by less than the angular tolerance
+    /// still cuts the row: z = 5 + (d - y)/1024 crosses it `d` from the vertex, even
+    /// on the extension beyond y = 5.
+    #[test]
+    fn a_row_meets_a_nearly_parallel_plane_but_not_a_disjoint_one() {
+        use super::super::{corner_with_net, CornerMeeting, Tangent};
+        let k = Kernel::default();
+        let wall = net(&k, &plane_net_at_x(0.0));
+        let p = Vec3::new(0.0, 0.0, 5.0);
+        let plane = |point, raw: Vec3| Tangent {
+            point,
+            normal: raw.unitize().unwrap(),
+            raw,
+        };
+        let cap = plane(p, Vec3::Z);
+        let slope = 1.0 / 1024.0;
+        for crossing in [None, Some(1.0), Some(6.0)] {
+            let other = match crossing {
+                None => plane(p + Vec3::Z * slope, -Vec3::Z),
+                Some(d) => plane(p + Vec3::Z * (d * slope), Vec3::new(0.0, slope, 1.0)),
+            };
+            for (a, b) in [(cap, other), (other, cap)] {
+                let mut horizons = Vec::new();
+                let hit = corner_with_net(p, a, b, &wall, 0.01, 1e-6, &mut horizons).unwrap();
+                if let Some(d) = crossing {
+                    assert!(
+                        matches!(hit, CornerMeeting::Within(r) if (d..d + 1e-8).contains(&r)),
+                        "{hit:?}"
+                    );
+                    let ball = super::super::planes_apart_near(a, b, 1e-6).unwrap();
+                    assert!(ball.radius < (ball.pivot - Vec3::new(0.0, d, 5.0)).length());
+                } else {
+                    assert_eq!(hit, CornerMeeting::Nowhere);
+                }
+                assert!(horizons.is_empty());
+            }
+        }
+    }
+
+    /// The closed rim is inside the separation ball, but the planes really do meet at
+    /// y = 64. The corner must pass the finite ball back to the full-face check, not
+    /// declare the planes globally parallel. The bottom of this wall is outside it.
+    #[test]
+    fn a_disjoint_closed_row_records_the_limit_of_the_separation() {
+        use super::super::{corner_with_net, CornerMeeting, Tangent};
+        let rows = [
+            (0.0, -5.0),
+            (0.0, 5.0),
+            (1.0, 5.0),
+            (1.0, -5.0),
+            (0.0, -5.0),
+        ]
+        .map(|(x, y)| vec![CPoint::new(x, y, -100.0, NOW), CPoint::new(x, y, 5.0, NOW)]);
+        let patch = Patch::new(
+            rows.into(),
+            1,
+            1,
+            vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let wall = net(
+            &Kernel::default(),
+            &Surface::from(BSplineSurface::from_gw_nurb(&patch)),
+        );
+        let p = Vec3::new(0.0, 0.0, 5.0);
+        let cap = Tangent {
+            point: p,
+            normal: Vec3::Z,
+            raw: Vec3::Z,
+        };
+        let raw = Vec3::new(0.0, 1.0 / 1024.0, 1.0);
+        let tilted = |y: f64| Tangent {
+            point: p + Vec3::Z * (y / 1024.0),
+            normal: raw.unitize().unwrap(),
+            raw,
+        };
+        let mut horizons = Vec::new();
+        let hit = corner_with_net(p, cap, tilted(64.0), &wall, 0.01, 1e-6, &mut horizons).unwrap();
+        assert_eq!(hit, CornerMeeting::Nowhere);
+        assert!(
+            matches!(&horizons[..], [ball] if ball.pivot == p && (sqrt(26.0)..64.0).contains(&ball.radius)),
+            "{horizons:?}"
+        );
+        // The same tilt with the line at y = 1 cuts the closed rim.
+        horizons.clear();
+        let hit = corner_with_net(p, cap, tilted(1.0), &wall, 0.01, 1e-6, &mut horizons).unwrap();
+        assert!(
+            matches!(hit, CornerMeeting::Within(r) if (1.0..1.0 + 1e-8).contains(&r)),
+            "{hit:?}"
+        );
+        assert!(horizons.is_empty());
+    }
+
     /// Newton's start for Krawczyk's box settles wherever the part lies: a quarter cylinder
     /// of radius 0.002 about (1000, 1000), z 1000 to 1000.003, whose points round at about
     /// 1e-13, while its parameters move 500 per unit length. The line through its axis at
@@ -155,6 +304,183 @@
         )
         .unwrap();
         Surface::from(BSplineSurface::from_gw_nurb(&patch))
+    }
+
+    /// #36571: half an ellipsoid of revolution, a = 40 across and c = 48 up about z, met by
+    /// the cone r(z) = 10 − (z − 48) t, t = tan 5°, a boss's drafted wall. They cross on the
+    /// circle where (z / c)² + ((k − t z) / a)² = 1, k = 10 + 48 t: A z² − 2 B z + C = 0 with
+    /// A = 1/c² + t²/a², B = k t / a², C = k²/a² − 1, so z* = (B + √(B² − A C)) / A and
+    /// r* = k − t z*. Found whether the surface says it is a surface of revolution or is its
+    /// bare B-spline net, and whichever of its parameters goes round.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // the test's own oracle
+    fn an_ellipsoid_dome_and_a_coaxial_cone_meet_on_the_circle_their_closed_form_says() {
+        use crate::surface::surf_of_revolution::SurfOfRevolution;
+        let k = Kernel::default();
+        let (a, c, t) = (40.0_f64, 48.0_f64, 0.087_488_663_525_924);
+        let w = core::f64::consts::FRAC_1_SQRT_2;
+        let quarter = crate::nurbs::crv_basic::Curve::new(
+            vec![
+                CPoint::new(a, 0.0, 0.0, 1.0),
+                CPoint::new(a * w, 0.0, c * w, w),
+                CPoint::new(0.0, 0.0, c, 1.0),
+            ],
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let cone = Implicit::Cone {
+            origin: Vec3::new(0.0, 0.0, 48.0),
+            axis: Vec3::Z,
+            radius: 10.0,
+            tan_angle: -t,
+        };
+        let big = 10.0 + 48.0 * t;
+        let qa = 1.0 / (c * c) + t * t / (a * a);
+        let qb = big * t / (a * a);
+        let qc = big * big / (a * a) - 1.0;
+        let z = (qb + (qb * qb - qa * qc).sqrt()) / qa;
+        let r = big - t * z;
+        for swap_uv in [false, true] {
+            let profile = Curve::from(BSplineCurve::from_nurb(quarter.clone(), 3, false));
+            let turned =
+                SurfOfRevolution::create_canonical(&k, profile, Vec3::ZERO, Vec3::Z, swap_uv)
+                    .unwrap();
+            let turned = Surface::from(turned);
+            let made = match turned.kind() {
+                SurfaceKind::SurfOfRevolution(rev) => rev.base().gw_nurb(),
+                _ => None,
+            };
+            let bare = Surface::from(BSplineSurface::from_gw_nurb(made.unwrap()));
+            for surface in [&turned, &bare] {
+                let n = Net::of(&k, surface, 1e-6).unwrap().unwrap();
+                // near points of the drafted wall's old edge, on two sides of the dome
+                for near in [[10.0, 0.0, 46.475_8], [-7.071, -7.071, 46.475_8]] {
+                    let near = point(Vec3::new(near[0], near[1], near[2]));
+                    let circle = n.meeting_circle(&k, &cone, near).unwrap().unwrap();
+                    let along = circle.axis.z;
+                    let height = circle.h * Ivl::from(along) + Ivl::from(circle.origin.z);
+                    assert!((circle.rho.mid() - r).abs() < 1e-9, "{:?} {r}", circle.rho);
+                    assert!((height.mid() - z).abs() < 1e-9, "{height:?} {z}");
+                }
+            }
+        }
+    }
+
+    /// The plane z = 0 over x in [9, 11] as a bilinear net, y (its u) from `y0` to `y1`.
+    fn strip(y0: f64, y1: f64) -> Surface {
+        let row = |y: f64| {
+            vec![
+                CPoint::new(9.0, y, 0.0, NOW),
+                CPoint::new(11.0, y, 0.0, NOW),
+            ]
+        };
+        let patch = Patch::new(
+            vec![row(y0), row(y1)],
+            1,
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        Surface::from(BSplineSurface::from_gw_nurb(&patch))
+    }
+
+    /// Two strips of the plane z = 0 share the row y = 0, x in [9, 11], and run on into each
+    /// other across it. Continued, that row meets the cylinder r 12 about z at (12, 0, 0), 1
+    /// from its end (11, 0, 0), and the cylinder r 10 at (10, 0, 0), 1 the other way. Both
+    /// offset by 0.5 off that plane, to one side, they share the row over y = 0, which meets the
+    /// cylinder r 12 `√(1 + 0.25)` from that end and lies 0.5 from every point of the old row. One offset alone shares no row with the other: nothing is proved.
+    #[test]
+    fn nets_joined_along_a_row_meet_a_quadric_where_the_row_does() {
+        let k = Kernel::default();
+        let (a, b) = (net(&k, &strip(-1.0, 0.0)), net(&k, &strip(0.0, 1.0)));
+        let moved = |n: &Net| Net {
+            offset: Some(0.5),
+            ..n.clone()
+        };
+        let cylinder = |radius: f64| Implicit::Cone {
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+            radius,
+            tan_angle: 0.0,
+        };
+        let (end, inside) = (Vec3::new(11.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0));
+        let meets = |a: &Net, b: &Net, r: f64| {
+            quadric_and_joined_nets_meet(a, b, &cylinder(r), end, 1e-6).unwrap()
+        };
+        for radius in [12.0, 10.0] {
+            let reach = meets(&a, &b, radius).unwrap();
+            assert!((reach - 1.0).abs() < 1e-9, "{radius}: {reach}");
+        }
+        let reach = meets(&moved(&a), &moved(&b), 12.0).unwrap();
+        assert!((reach - sqrt(1.25)).abs() < 1e-9, "{reach}");
+        assert_eq!(meets(&moved(&a), &b, 12.0), None);
+
+        // the last row of `a` (`UMax`) is the first of `b` (`UMin`), offset alike or not
+        assert_eq!(joined_rows(&k, &a, &b, inside, 1e-6).unwrap(), Some([1, 0]));
+        let rows = joined_rows(&k, &moved(&a), &moved(&b), inside, 1e-6)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rows, [1, 0]);
+        let apart = joined_row_distance(&moved(&a), &moved(&b), rows, inside)
+            .unwrap()
+            .unwrap();
+        assert!((apart - 0.5).abs() < 1e-9, "{apart}");
+        assert_eq!(joined_rows(&k, &moved(&a), &b, inside, 1e-6).unwrap(), None);
+    }
+
+    /// Half a turn of a trapezoid swept about Z: a slanted side's wall keeps its sweep's
+    /// definition. Moved, it has no net of its own here; kept, its net stands, since the
+    /// executive's extension of it keeps no definition.
+    #[test]
+    fn a_kept_sweep_wall_is_bounded_on_the_net_its_extension_is_made_of() {
+        use crate::curve::curve::Curve;
+        use crate::curve::line::Line;
+        use crate::sweep::screw::screw_sweep_walls;
+
+        let mut k = Kernel::default();
+        let corners = [
+            Vec3::new(9.2, 0.0, -2.1),
+            Vec3::new(9.2, 0.0, -1.1),
+            Vec3::new(7.1, 0.0, -0.6),
+            Vec3::new(7.1, 0.0, -2.6),
+        ];
+        let profile: [Curve; 4] = core::array::from_fn(|i| {
+            Curve::from(Line::from_points(
+                corners[i],
+                corners[(i + 1) % corners.len()],
+                3,
+            ))
+        });
+        let swept =
+            screw_sweep_walls(&mut k, &profile, Vec3::ZERO, Vec3::Z, 3.4, 0.5, 1e-4).unwrap();
+        let wall = swept
+            .walls
+            .iter()
+            .filter_map(|&(id, _)| swept.brep.face(id).unwrap().surface.as_ref())
+            .find(|surface| surface.procedural_sweep().is_some())
+            .unwrap();
+
+        assert!(Net::of(&k, wall, 1e-4).unwrap().is_none());
+        assert!(Net::of_kept_sweep(&k, wall, 1e-4).unwrap().is_some());
+        let extended = super::super::extended_by_margin(&k, wall, 0.1).unwrap();
+        assert!(extended.procedural_sweep().is_none());
+        assert!(Net::of(&k, &extended, 1e-4).unwrap().is_some());
+        // no sweep, nothing to add to `Net::of`
+        let plain = strip(0.0, 1.0);
+        assert!(Net::of_kept_sweep(&k, &plain, 1e-4).unwrap().is_none());
+    }
+
+    #[test]
+    fn cancelling_joined_rows_stops_the_boundary_certificate() {
+        use crate::kernel::CancelToken;
+
+        let mut k = Kernel::default();
+        let (a, b) = (net(&k, &strip(-1.0, 0.0)), net(&k, &strip(0.0, 1.0)));
+        k.set_cancel_token(CancelToken::after_polls(1));
+        let error = joined_rows(&k, &a, &b, Vec3::new(10.0, 0.0, 0.0), 1e-6).unwrap_err();
+        assert!(error.is_cancelled(), "{error}");
     }
 
     fn net(k: &Kernel, s: &Surface) -> Net {

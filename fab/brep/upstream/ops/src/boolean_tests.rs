@@ -11,6 +11,54 @@
     }
 
     #[test]
+    fn trim_and_union_reports_a_tool_consumed_by_successive_cuts() {
+        // A bit for each region. Only the second tool disappears, on the second cut.
+        let result = trim_and_union(
+            vec![0b111u8, 0b110],
+            &[0b010u8, 0b100],
+            |tool, support| {
+                let rest = *tool & !*support;
+                Ok((rest != 0).then_some(rest))
+            },
+            |index, support| (index, *support),
+            |_| panic!("a lost tool must be reported before the union"),
+        );
+        assert_eq!(result, Err((1, 0b100)));
+    }
+
+    #[test]
+    fn crossing_reports_the_second_operands_original_face_slots() {
+        use solidcore::math::Point3;
+        use solidcore::topology::FaceId;
+
+        let [first_copy, second_copy, first_source, second_source] =
+            [0, 1, 727, 350].map(FaceId::from_index);
+        let at = Point3::new(1.0, 2.0, 3.0);
+        let mut source = CopyBrepMap::new();
+        source.set_at(EntityRef::Face(first_copy), EntityRef::Face(first_source));
+        source.set_at(EntityRef::Face(second_copy), EntityRef::Face(second_source));
+        let refusal = SolidError::boolean(
+            "boolean::api_brep::boolean",
+            BooleanFailure::OperandSelfIntersects {
+                face_a: first_copy,
+                face_b: second_copy,
+                in_other: true,
+                at,
+            },
+        );
+        let mapped = crossing_in_source_faces(refusal, &CopyBrepMap::new(), &source);
+        assert_eq!(
+            mapped.boolean_failure(),
+            Some(&BooleanFailure::OperandSelfIntersects {
+                face_a: second_source,
+                face_b: first_source,
+                in_other: true,
+                at,
+            })
+        );
+    }
+
+    #[test]
     fn sheets_with_no_face_give_no_result() {
         all_fixes();
         let a = Body::new(Brep::new());
@@ -166,6 +214,44 @@
 
     fn cube(at: [f64; 3]) -> Body {
         make_box(at, [1.0, 1.0, 1.0]).unwrap()
+    }
+
+    /// #36862: two unit cubes, the second moved by half along x. The middle of the first's end face
+    /// lies in the second, that of its start face clear of it. Each right answer passes at both, one
+    /// that lost its part is shown wrong, and a point on neither boundary shows nothing.
+    #[test]
+    fn a_point_on_one_boundary_shows_a_result_that_lost_its_part() {
+        all_fixes();
+        let (a, b) = (cube([0.0; 3]), cube([0.5, 0.0, 0.0]));
+        let (inside, clear) = ([1.0, 0.5, 0.5], [0.0, 0.5, 0.5]);
+        let refuted = |op, result: Option<&Body>, points: &[[f64; 3]]| {
+            refuting_point(&a, &b, op, result, points).unwrap()
+        };
+        for op in [BooleanOp::Union, BooleanOp::Subtract, BooleanOp::Intersect] {
+            let right = boolean(a.copy().unwrap(), b.copy().unwrap(), op).unwrap();
+            assert_eq!(refuted(op, right.as_ref(), &[inside, clear]), None);
+        }
+        // the first cube uncut; an overlap and a union that are empty; the first cube for a union
+        assert_eq!(
+            refuted(BooleanOp::Subtract, Some(&a), &[clear, inside]),
+            Some(inside)
+        );
+        assert_eq!(
+            refuted(BooleanOp::Intersect, None, &[clear, inside]),
+            Some(inside)
+        );
+        assert_eq!(
+            refuted(BooleanOp::Union, None, &[clear, inside]),
+            Some(clear)
+        );
+        assert_eq!(
+            refuted(BooleanOp::Union, Some(&a), &[clear, inside]),
+            Some(inside)
+        );
+        assert_eq!(
+            refuted(BooleanOp::Intersect, None, &[[0.7, 0.5, 0.5], [3.0; 3]]),
+            None
+        );
     }
 
     /// A 50 x 50 x 10 plate and 25 pegs (radius 2, height 12 from z = 8) on a 10 mm grid: each
@@ -326,6 +412,93 @@
         Body::from_record(&r, true).unwrap().0
     }
 
+    /// A unit cube at body tolerance `body`, the four edges of its bottom bowed 0.03 up off the
+    /// bottom's plane, at tolerance `wide` with their corners, as a file whose edges lie off
+    /// their faces is read. (A wide tolerance on an edge with no gap says nothing: the boolean
+    /// measures it again and gives it a small one.)
+    fn cube_with_wide_edges(at: [f64; 3], body: f64, wide: f64) -> Body {
+        let (mut r, _) = cube_at_tolerance(at, body).to_record().unwrap();
+        let bottom = |p: [f64; 3]| (p[2] - at[2]).abs() < 1e-9;
+        let points: Vec<[f64; 3]> = r.vertices.iter().map(|v| v.point).collect();
+        for e in &mut r.edges {
+            let [p, q] = e.vertices.map(|v| points[v as usize]);
+            if bottom(p) && bottom(q) {
+                let mid = [(p[0] + q[0]) / 2.0, (p[1] + q[1]) / 2.0, p[2] + 0.06];
+                let [t0, t1] = e.interval;
+                e.curve = solidcore_record::brep::Curve::Spline {
+                    knots: vec![t0, t0, t0, t1, t1, t1],
+                    points: vec![p, mid, q],
+                };
+                e.nurbs = None;
+                e.tolerance = wide;
+            }
+        }
+        r.vertices
+            .iter_mut()
+            .filter(|v| bottom(v.point))
+            .for_each(|v| v.tolerance = wide);
+        Body::from_record(&r, true).unwrap().0
+    }
+
+    /// A cube read at 0.003 with edges 0.08 wide stands through the top of a 10 x 10 x 10 box at
+    /// the default 0.00002, half in it: box less cube 999.5, both 0.5, either 1000.5, whichever
+    /// comes first. With the box first the result had the box's tolerance and the cube's edges,
+    /// which the check refuses (tangency-labs/solidcraft#32173).
+    #[test]
+    fn edges_as_wide_as_an_operand_allows_pass_the_check_in_the_result() {
+        all_fixes();
+        let block = || make_box([0.0; 3], [10.0; 3]).unwrap();
+        let part = || cube_with_wide_edges([4.5, 4.5, 9.5], 0.003, 0.08);
+        assert_eq!(part().check(CheckLevel::All).unwrap().failures, 0);
+        for (name, made, volume) in [
+            (
+                "box - part",
+                boolean(block(), part(), BooleanOp::Subtract),
+                999.5,
+            ),
+            (
+                "part - box",
+                boolean(part(), block(), BooleanOp::Subtract),
+                0.5,
+            ),
+            (
+                "box & part",
+                boolean(block(), part(), BooleanOp::Intersect),
+                0.5,
+            ),
+            ("copies &", intersect_copies(&block(), &part()), 0.5),
+            (
+                "box + part",
+                boolean(block(), part(), BooleanOp::Union),
+                1000.5,
+            ),
+            ("copies +", union_copies(&block(), &part()), 1000.5),
+            ("all", union_all(vec![block(), part()]).map(Some), 1000.5),
+        ] {
+            let r = made.unwrap().unwrap();
+            let check = r.check(CheckLevel::All).unwrap();
+            assert_eq!(check.failures, 0, "{name}: {check}");
+            let v = r.volume(1e-6).unwrap();
+            assert!((v - volume).abs() < 1e-6, "{name}: {v}");
+        }
+    }
+
+    /// A tolerance neither operand's allows is not covered: a cube at 0.00002 with edges 0.08 wide
+    /// fails the check by itself, and so does a box cut by it.
+    #[test]
+    fn edges_wider_than_their_own_body_allows_still_fail_the_check() {
+        all_fixes();
+        let block = make_box([0.0; 3], [10.0; 3]).unwrap();
+        let bad = cube_with_wide_edges([4.5, 4.5, 9.5], 2e-5, 0.08);
+        assert!(bad.check(CheckLevel::All).unwrap().failures > 0);
+        let refused = match boolean(block, bad, BooleanOp::Subtract) {
+            Ok(Some(r)) => r.check(CheckLevel::All).unwrap().failures > 0,
+            Ok(None) => false,
+            Err(_) => true,
+        };
+        assert!(refused);
+    }
+
     
 
     
@@ -480,6 +653,185 @@
         assert!((a.volume(1e-10).unwrap() - 1.0).abs() < 1e-9);
         assert!((overlap.volume(1e-10).unwrap() - 1.0).abs() < 1e-9);
         assert!((flush.volume(1e-10).unwrap() - 1.0).abs() < 1e-9);
+    }
+
+    /// solidcraft#37976: a result that is the first operand whole is refuted by a vertex of the
+    /// second strictly inside it, and by none that lies outside it or on its boundary. A result
+    /// with a face of its own is not looked at.
+    #[test]
+    fn a_whole_first_operand_is_refuted_by_a_tool_vertex_inside_it() {
+        all_fixes();
+        let block = make_box([0.0; 3], [4.0; 3]).unwrap();
+        // the tool's lowest z: its lower corners lie this high, inside the block's outline
+        let missed = |z: f64, op: BooleanOp, slots: Option<u32>| {
+            let tool = make_box([1.0, 1.0, z], [1.0, 1.0, 8.0]).unwrap();
+            session::run("tool_missed", |k| {
+                let a = block.lock();
+                let b = tool.lock();
+                let own = a.faces().ids().map(|f| f.index() + 1).max().unwrap();
+                let w = Witnesses::of(k, &a, &b, op, Expect::SOLID)?;
+                Ok(Some(w.tool_missed(k, &a, slots.unwrap_or(own))))
+            })
+            .unwrap()
+            .unwrap()
+        };
+        for op in [BooleanOp::Subtract, BooleanOp::Intersect] {
+            let at = missed(3.0, op, None).unwrap();
+            assert!((at[2] - 3.0).abs() < 1e-12, "{at:?}");
+            assert_eq!(missed(4.0, op, None), None, "on the block's top");
+            assert_eq!(missed(5.0, op, None), None, "over the block");
+            assert_eq!(
+                missed(3.0, op, Some(1)),
+                None,
+                "a result with its own faces"
+            );
+        }
+        assert_eq!(missed(3.0, BooleanOp::Union, None), None);
+    }
+
+    /// solidcraft#28340: an empty-result witness vertex carries its own 3D zone tolerance.
+    /// A vertex whose position lies inside the other operand only within its vertex tolerance
+    /// (e.g. a coarse imported corner against a fine analytic cylinder) sits on the boundary
+    /// and does not refute `Done::Empty`; a vertex past its vertex tolerance still refutes.
+    #[test]
+    fn empty_witness_respects_vertex_tolerance_and_refutes_past_it() {
+        all_fixes();
+        let make_shifted_box = |x_shift: f64, vertex_tol: f64| {
+            let b = make_box([1.0, 0.0, 0.0], [1.0, 1.0, 1.0]).unwrap();
+            {
+                let mut g = b.lock();
+                let mut shifted = 0usize;
+                let ids: Vec<_> = g.vertex_list().to_vec();
+                for vid in ids {
+                    let v = g.vertex_mut(vid).unwrap();
+                    if (v.point.x - 1.0).abs() < 1e-9 {
+                        v.point.x -= x_shift;
+                        v.tolerance = vertex_tol;
+                        shifted += 1;
+                    }
+                }
+                assert_eq!(shifted, 4);
+            }
+            b
+        };
+        let tool = make_box([0.0, -0.5, -0.5], [1.0, 2.0, 2.0]).unwrap();
+
+        // Within vertex tolerance (0.001 mm <= 0.002 mm): on boundary, so empty is not refuted.
+        let within = make_shifted_box(0.001, 0.002);
+        let outcome = session::run("witness_within", |k| {
+            let a = within.lock();
+            let b = tool.lock();
+            let w = Witnesses::of(k, &a, &b, BooleanOp::Intersect, Expect::SOLID)?;
+            Ok(Some(matches!(w.refute(k), Done::Empty)))
+        })
+        .unwrap()
+        .unwrap();
+        assert!(outcome, "vertex within its tolerance must not refute empty");
+
+        // Past vertex tolerance (0.005 mm > 0.002 mm): strictly inside, so empty IS refuted.
+        let past = make_shifted_box(0.005, 0.002);
+        let refuted = session::run("witness_past", |k| {
+            let a = past.lock();
+            let b = tool.lock();
+            let w = Witnesses::of(k, &a, &b, BooleanOp::Intersect, Expect::SOLID)?;
+            Ok(Some(matches!(
+                w.refute(k),
+                Done::Refused(Error::EmptyRefuted { .. })
+            )))
+        })
+        .unwrap()
+        .unwrap();
+        assert!(refuted, "vertex past its tolerance must still refute empty");
+
+        // Same rule for Subtract (void side of the tool): a coarse vertex sticking out of
+        // the tool within its own vertex tolerance does not refute empty, while one past
+        // its vertex tolerance still refutes.
+        let make_outer_shifted = |x_shift: f64, vertex_tol: f64| {
+            let b = make_box([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]).unwrap();
+            {
+                let mut g = b.lock();
+                let ids: Vec<_> = g.vertex_list().to_vec();
+                for vid in ids {
+                    let v = g.vertex_mut(vid).unwrap();
+                    if (v.point.x - 1.0).abs() < 1e-9 {
+                        v.point.x += x_shift;
+                        v.tolerance = vertex_tol;
+                    }
+                }
+            }
+            b
+        };
+        let sub_within = make_outer_shifted(0.001, 0.002);
+        let sub_ok = session::run("witness_sub_within", |k| {
+            let a = sub_within.lock();
+            let b = tool.lock();
+            let w = Witnesses::of(k, &a, &b, BooleanOp::Subtract, Expect::SOLID)?;
+            Ok(Some(matches!(w.refute(k), Done::Empty)))
+        })
+        .unwrap()
+        .unwrap();
+        assert!(
+            sub_ok,
+            "subtract witness within vertex tolerance must not refute empty"
+        );
+        let sub_past = make_outer_shifted(0.005, 0.002);
+        let sub_refuted_at = session::run("witness_sub_past", |k| {
+            let a = sub_past.lock();
+            let b = tool.lock();
+            let w = Witnesses::of(k, &a, &b, BooleanOp::Subtract, Expect::SOLID)?;
+            Ok(Some(match w.refute(k) {
+                Done::Refused(Error::EmptyRefuted { at }) => Some(at),
+                _ => None,
+            }))
+        })
+        .unwrap()
+        .unwrap();
+        let at = sub_refuted_at.expect("subtract witness past vertex tolerance must refute empty");
+        assert_eq!(
+            sub_past.classify_point(at).unwrap(),
+            crate::PointClass::OnBoundary
+        );
+        assert_eq!(tool.classify_point(at).unwrap(), crate::PointClass::Outside);
+    }
+
+    /// #38320: a round bar beside a block's face, its seam `past` outside it, against a union that
+    /// is the block alone. In a whole block only the skin is missing, and the union stands up to
+    /// 3e-5; a bar 0.03 out is lost. Across a slot that is not at the bar's middle, the bar's piece
+    /// in the slot is lost however thin the skin, though the middle of every edge of the bar lies
+    /// in the block.
+    #[test]
+    fn a_union_that_drops_a_bar_stands_only_where_a_skin_is_all_it_lost() {
+        all_fixes();
+        let block = || make_box([0.0; 3], [5.0, 12.0, 40.0]).unwrap();
+        let slot = make_box([3.0, -1.0, 14.85], [3.0, 14.0, 2.68]).unwrap();
+        let narrow = make_box([3.0, -1.0, 9.2], [3.0, 14.0, 0.05]).unwrap();
+        let cut = |tool: Body| {
+            boolean(block(), tool, BooleanOp::Subtract)
+                .unwrap()
+                .unwrap()
+        };
+        let slotted = cut(slot);
+        let narrowly = cut(narrow);
+        for (name, union, past, stands) in [
+            ("whole", &block(), 2e-5, true),
+            ("whole", &block(), 2.5e-5, true),
+            ("whole", &block(), 3e-2, false),
+            ("slotted", &slotted, 2e-5, false),
+            ("slotted", &slotted, 2.5e-5, false),
+            ("narrowly slotted", &narrowly, 2.5e-5, false),
+        ] {
+            let bar = make_cylinder([4.0 + past, 6.0, 1.0], 1.0, 38.0).unwrap();
+            let kept = session::run("held", |k| {
+                let (a, b) = (union.lock(), bar.lock());
+                let held = Held::of(k, &[&a, &b], Expect::SOLID)?;
+                let result = brep_copy(k, &a)?;
+                let done = held.refute(k, Done::Body(Box::new(result), None))?;
+                Ok(Some(matches!(done, Done::Body(..))))
+            })
+            .unwrap()
+            .unwrap();
+            assert_eq!(kept, stands, "{name}, {past} past");
+        }
     }
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

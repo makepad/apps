@@ -61,6 +61,8 @@
 //!   `SetControlPoint`, `DegreeElevate` and `RemoveKnots` (a failed elevation or
 //!   removal leaves the surface unchanged); an unported dependency still stops the
 //!   port.
+//! - **Rational point writes.** Only the first write of a round converts missing
+//!   weights across the net. Every patch point is written at weight one.
 //! - **Memory and contexts.** `SmContext`, `SmNLibStackHandler` and `NL_STACKS` are
 //!   dropped; the debug dumps and drawing (`SM_DEBUG_CODE`) are omitted.
 
@@ -281,7 +283,6 @@ impl Surface {
         } else {
             ControlPointForm::NonRational
         };
-
         let mut more_knots: Vec<f64> = Vec::new();
 
         let mut testing_u_dir = false; // We'll toggle this each big iteration.
@@ -348,6 +349,12 @@ impl Surface {
 
             // For each surface patch, compute the cubic Bezier approximation from the
             // actual surface and copy those control Points into new approx surface.
+            let num_ctrl_u = approx_surf.number_control_points(SurfParamType::U);
+            let num_ctrl_v = approx_surf.number_control_points(SurfParamType::V);
+            if form == ControlPointForm::EuclideanRational {
+                k.work_counters.add_rational_surface_approximation_round();
+            }
+            let mut edit = approx_surf.edit_control_points(Some(&k.work_counters));
             for (iu, u_span) in u_knots.windows(2).enumerate() {
                 for (iv, v_span) in v_knots.windows(2).enumerate() {
                     let (&[u0, u1], &[v0, v1]) = (u_span, v_span) else {
@@ -359,8 +366,6 @@ impl Surface {
                     let cb = self.compute_cubic_bezier_approx(k, &dom)?;
                     let u_min = iu * 3;
                     let v_min = iv * 3;
-                    let num_ctrl_u = approx_surf.number_control_points(SurfParamType::U);
-                    let num_ctrl_v = approx_surf.number_control_points(SurfParamType::V);
 
                     // copy span approximation control points into new approx surface
                     for iub in 0..=3 {
@@ -376,7 +381,7 @@ impl Surface {
                                 ));
                             }
                             // (the point read is overwritten; statuses passed on)
-                            let _ = approx_surf.control_point(form, u_min + iub, v_min + ivb)?;
+                            let _ = edit.control_point(form, u_min + iub, v_min + ivb)?;
                             let weight = 1.0;
                             let p = cb
                                 .points
@@ -391,13 +396,7 @@ impl Surface {
                                         },
                                     )
                                 })?;
-                            approx_surf.set_control_point(
-                                form,
-                                u_min + iub,
-                                v_min + ivb,
-                                p,
-                                weight,
-                            )?;
+                            edit.set_control_point(form, u_min + iub, v_min + ivb, p, weight)?;
                         }
                     }
                 } // end iter every V patch

@@ -289,4 +289,80 @@
         assert_eq!(b.shells().len(), shells);
     }
 
+    #[test]
+    fn nest_ray_keeps_start_point_and_retries_opposite_only_on_start_hit() {
+        let far = Point3::new(100_000.0, -200_000.0, 50_000.0);
+        let ray = Vec3::new(1.0, 1.0, 1.0).unitize().unwrap();
+        let zone_tol = 1e-6;
+        let expected_region = RegionId::from_index(2);
+
+        // Far from the origin, the bbox cull margin stays near the tolerance scale instead of
+        // growing with EFF_ZERO_SQRT * |far| (~0.2 mm).
+        let margin = nest_cull_margin(far, zone_tol);
+        assert!(margin > EFF_ZERO * (1.0 + far.max_dimension()));
+        assert!(margin < 1e-4, "margin {margin} too large far from origin");
+
+        // Normal case: fires once along `ray` without retrying.
+        let mut dirs = Vec::new();
+        let got = fire_nest_ray(ray, zone_tol, |dir, mut state| {
+            dirs.push(dir);
+            state.region = Some(expected_region);
+            ShellRayAttempt {
+                status: Ok(()),
+                state,
+            }
+        })
+        .unwrap();
+        assert_eq!(got, Some(expected_region));
+        assert_eq!(dirs, vec![ray]);
+
+        // Start-hit fallback: retries once along `-ray` (same unshifted start point) when the
+        // first fire hits the target shell at its start.
+        let mut retry_dirs = Vec::new();
+        let got = fire_nest_ray(ray, zone_tol, |dir, mut state| {
+            retry_dirs.push(dir);
+            if retry_dirs.len() == 1 {
+                ShellRayAttempt {
+                    status: Err(SolidError::topology(
+                        OP,
+                        TopologyFailure::HitAtRayStart {
+                            distance: 0.0,
+                            tolerance: zone_tol,
+                        },
+                    )),
+                    state,
+                }
+            } else {
+                state.region = Some(expected_region);
+                ShellRayAttempt {
+                    status: Ok(()),
+                    state,
+                }
+            }
+        })
+        .unwrap();
+        assert_eq!(got, Some(expected_region));
+        assert_eq!(retry_dirs, vec![ray, -ray]);
+
+        // Both directions hit at start: refuses instead of stepping through the face.
+        let err = fire_nest_ray(ray, zone_tol, |_dir, state| ShellRayAttempt {
+            status: Err(SolidError::topology(
+                OP,
+                TopologyFailure::HitAtRayStart {
+                    distance: -zone_tol,
+                    tolerance: zone_tol,
+                },
+            )),
+            state,
+        })
+        .unwrap_err();
+        assert_eq!(
+            err.topology_failure(),
+            Some(&TopologyFailure::HitAtRayStart {
+                distance: -zone_tol,
+                tolerance: zone_tol,
+            })
+        );
+    }
+
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

@@ -151,4 +151,96 @@
         assert_eq!(id(0.5), id(0.5));
     }
 
+    #[test]
+    fn fused_word_and_chunk_paths_match_byte_by_byte_reference() {
+        // Pure reference polynomial over F_{2^61 - 1} matching the original byte-by-byte stream.
+        fn reference_digest(stream: &[u8]) -> ContentId {
+            let mut acc = [0u64; 2];
+            let mut pending = 0u64;
+            let mut held = 0u32;
+            let step = |acc: &mut [u64; 2], m: u64| {
+                for (a, &k) in acc.iter_mut().zip(&KEYS) {
+                    let v = mul_mod(*a, k) + m;
+                    *a = if v >= P { v - P } else { v };
+                }
+            };
+            for &b in stream {
+                pending |= u64::from(b) << (8 * held);
+                held += 1;
+                if held == 4 {
+                    step(&mut acc, pending);
+                    pending = 0;
+                    held = 0;
+                }
+            }
+            if held > 0 {
+                step(&mut acc, pending);
+            }
+            step(&mut acc, reduce(stream.len() as u64));
+            let [a, b] = acc.map(|x| if x >= P { x - P } else { x });
+            (u128::from(a) << 64) | u128::from(b)
+        }
+
+        // Check every starting alignment held in 0..4 across u8, u32, u64, u128, f64s, and bytes.
+        for lead_len in 0..=4usize {
+            let lead: Vec<u8> = (0..lead_len)
+                .map(|i| 0xA1u8.wrapping_add(i as u8))
+                .collect();
+            let mut raw = Vec::new();
+            let mut d = Digest::new();
+            for &b in &lead {
+                d.write_u8(b);
+                raw.push(b);
+            }
+            let x32 = 0xDEAD_BEEFu32;
+            d.u32(x32);
+            raw.extend_from_slice(&x32.to_le_bytes());
+
+            let x64 = 0x0123_4567_89AB_CDEFu64;
+            d.u64(x64);
+            raw.extend_from_slice(&x64.to_le_bytes());
+
+            let x128 = 0xFEDC_BA98_7654_3210_1122_3344_5566_7788u128;
+            d.u128(x128);
+            raw.extend_from_slice(&x128.to_le_bytes());
+
+            let fs = [1.25f64, -0.0, f64::MAX, 3.5, -7.125];
+            d.f64s(&fs);
+            raw.extend_from_slice(&(fs.len() as u64).to_le_bytes());
+            for &f in &fs {
+                raw.extend_from_slice(&f.to_bits().to_le_bytes());
+            }
+
+            let blob: Vec<u8> = (0..37u8).map(|i| i.wrapping_mul(29)).collect();
+            d.bytes(&blob);
+            raw.extend_from_slice(&blob);
+
+            assert_eq!(d.finish(), reference_digest(&raw), "lead_len={lead_len}");
+        }
+
+        // Check Hasher::write_* matches native-endian byte stream for all alignments.
+        for lead_len in 0..=3usize {
+            let lead: Vec<u8> = (0..lead_len).map(|i| 0x33 + i as u8).collect();
+            let mut d = Digest::new();
+            let mut raw = Vec::new();
+            d.write(&lead);
+            raw.extend_from_slice(&lead);
+            d.write_u8(0x7F);
+            raw.push(0x7F);
+            d.write_u32(0x1357_9BDF);
+            raw.extend_from_slice(&0x1357_9BDFu32.to_ne_bytes());
+            d.write_u64(0xCAFE_BABE_1234_5678);
+            raw.extend_from_slice(&0xCAFE_BABE_1234_5678u64.to_ne_bytes());
+            d.write_u128(0x0102_0304_0506_0708_090A_0B0C_0D0E_0F10);
+            raw.extend_from_slice(&0x0102_0304_0506_0708_090A_0B0C_0D0E_0F10u128.to_ne_bytes());
+            d.write_usize(0x4242);
+            raw.extend_from_slice(&0x4242usize.to_ne_bytes());
+            assert_eq!(
+                d.finish(),
+                reference_digest(&raw),
+                "hasher lead_len={lead_len}"
+            );
+        }
+    }
+
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

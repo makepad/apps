@@ -12,7 +12,7 @@ pub const MAX_PIECES: usize = 64;
 /// Maximum control count along each cap axis.
 pub const MAX_AXIS_CONTROLS: usize = 256;
 const JOIN_MM: f64 = super::CORNER_JOIN_MM;
-const MAX_DEGREE: usize = crate::eval::plan::MAX_SPLINE_DEGREE;
+const MAX_DEGREE: usize = solidcore_nurbs::plan::MAX_SPLINE_DEGREE;
 
 /// One exact source curve on its share of a directed unit rim side.
 #[derive(Clone, Copy)]

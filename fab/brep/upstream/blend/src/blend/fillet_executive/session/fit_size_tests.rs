@@ -1,6 +1,164 @@
 
     #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
-    use super::knife_chamfer_distance_through;
+    use super::{knife_chamfer_distance_through, root_between, root_of_halvings};
+
+    /// The most points the replay of the halvings evaluates in these cases, inside a bracket
+    /// of `4 EPSILON b`: one per halving that still splits its doubles, about `log2` of them.
+    const REPLAY_MOST: usize = 8;
+
+    /// The fork's search: 60 halvings of `[a, b]` (`h(a) > 0 >= h(b)`).
+    fn bisected(h: impl Fn(f64) -> f64, (mut a, mut b): (f64, f64)) -> f64 {
+        for _ in 0..60 {
+            let mid = 0.5 * (a + b);
+            if h(mid) > 0.0 {
+                a = mid;
+            } else {
+                b = mid;
+            }
+        }
+        0.5 * (a + b)
+    }
+
+    /// T-5606: the root of 40 halvings (`bands_meet_at`'s bisection) is that bisection's own,
+    /// bit for bit, and takes fewer evaluations than its 40 where `h` is smooth: the bands of
+    /// two rims of a 1 mm wall meet at 0.5, the least gap between them `1 - 2 rho`.
+    #[test]
+    fn forty_halvings_are_replayed_bit_for_bit_in_fewer_evaluations() {
+        type Case = (&'static str, fn(f64) -> f64, (f64, f64));
+        let cases: [Case; 5] = [
+            ("thin wall", |x| 1.0 - 2.0 * x, (0.25, 0.5)),
+            ("thin wall, asked 0.501", |x| 1.0 - 2.0 * x, (0.25, 0.501)),
+            ("curved", |x| crate::math::det::cos(x) - x, (0.0, 1.0)),
+            (
+                "kinked",
+                |x| if x < 0.3 { 0.3 - x } else { 1e-6 * (0.3 - x) },
+                (0.0, 0.5),
+            ),
+            (
+                "root at the top",
+                |x| if x < 5.0 { 5.0 - x } else { 0.0 },
+                (4.6875, 5.0),
+            ),
+        ];
+        for (what, h, (a, b)) in cases {
+            let calls = std::cell::Cell::new(0);
+            let mut counted = |x: f64| {
+                calls.set(calls.get() + 1);
+                Ok(Some(h(x)))
+            };
+            let found = root_of_halvings(&mut counted, (a, h(a)), (b, h(b)), 40)
+                .unwrap()
+                .unwrap();
+            let (mut lo, mut hi) = (a, b);
+            for _ in 0..40 {
+                let mid = 0.5 * (lo + hi);
+                if h(mid) > 0.0 {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            let halved = 0.5 * (lo + hi);
+            assert_eq!(
+                found.to_bits(),
+                halved.to_bits(),
+                "{what}: {found} vs {halved}"
+            );
+            assert!(
+                calls.get() <= 40 + 1 + REPLAY_MOST,
+                "{what}: {} evaluations",
+                calls.get()
+            );
+            if what.starts_with("thin wall") {
+                assert!(
+                    calls.get() <= 1 + REPLAY_MOST,
+                    "{what}: {} evaluations",
+                    calls.get()
+                );
+            }
+        }
+    }
+
+    /// The root search finds the root the 60 halvings find, bit for bit, in a few evaluations
+    /// where `h` is smooth (straight, as between two planes, or curved), and never in more
+    /// than the halvings to `4 EPSILON b` take, plus one, plus the few the replay of the
+    /// halvings evaluates inside that bracket: steep at one end of the bracket, kinked at the
+    /// root, or with its root at the top. Where `h` has no value at a point it asks, none.
+    #[test]
+    fn the_root_search_finds_the_halvings_root_in_a_few_steps() {
+        type Case = (&'static str, fn(f64) -> f64, (f64, f64), Option<usize>);
+        let cases: [Case; 6] = [
+            ("straight", |x| 7.5 - x, (7.265625, 7.5), Some(3)),
+            ("straight, inside", |x| 0.09 - x, (0.0, 0.3125), Some(3)),
+            (
+                "curved",
+                |x| crate::math::det::cos(x) - x,
+                (0.0, 1.0),
+                Some(10),
+            ),
+            (
+                "steep at one end",
+                |x| crate::math::det::cbrt(1e-3 - x),
+                (0.0, 0.03125),
+                None,
+            ),
+            (
+                "kinked",
+                |x| if x < 0.3 { 0.3 - x } else { 1e-6 * (0.3 - x) },
+                (0.0, 0.5),
+                None,
+            ),
+            (
+                "root at the top",
+                |x| if x < 5.0 { 5.0 - x } else { 0.0 },
+                (4.6875, 5.0),
+                None,
+            ),
+        ];
+        for (what, h, (a, b), smooth) in cases {
+            let calls = std::cell::Cell::new(0);
+            let mut counted = |x: f64| {
+                calls.set(calls.get() + 1);
+                Ok(Some(h(x)))
+            };
+            let found = root_between(&mut counted, (a, h(a)), (b, h(b)))
+                .unwrap()
+                .unwrap();
+            let halved = bisected(h, (a, b));
+            eprintln!(
+                "{what}: {} evaluations, {found:e} vs {halved:e}",
+                calls.get()
+            );
+            assert_eq!(
+                found.to_bits(),
+                halved.to_bits(),
+                "{what}: {found} vs {halved}"
+            );
+            // the halvings from b - a to 4 EPSILON b, plus one, plus the replay's few
+            let (mut halvings, mut w) = (0, b - a);
+            while w > 4.0 * f64::EPSILON * b {
+                w *= 0.5;
+                halvings += 1;
+            }
+            assert!(
+                calls.get() <= halvings + 1 + REPLAY_MOST,
+                "{what}: {} evaluations, halving takes {halvings}",
+                calls.get()
+            );
+            // (the narrowing's few where `h` is smooth, plus the replay's)
+            if let Some(most) = smooth {
+                assert!(
+                    calls.get() <= most + REPLAY_MOST,
+                    "{what}: {} evaluations",
+                    calls.get()
+                );
+            }
+        }
+        let mut none = |_: f64| Ok(None);
+        assert!(root_between(&mut none, (0.0, 1.0), (1.0, -1.0))
+            .unwrap()
+            .is_none());
+    }
 
     /// The contacts of the ball of radius `d` touching the plane `y = 0` from below and the
     /// circle of radius `r` about `(0, -r)` from outside: its centre `(-b, -d)` with
@@ -99,6 +257,150 @@
                 "lk {lk}: {e:?}"
             );
         }
+    }
+
+    /// The closed-form spine extracted from a circular edge support (`OffsetSurface(-r, Torus)`)
+    /// gives the exact Euclidean distance inside the normal fan, the exact signed distance to
+    /// each bounding face's tangent plane outside it, and negative distance on the back side.
+    #[test]
+    fn edge_spine_circle_signed_distance_matches_wedge_geometry() {
+        use crate::blend::edge_support::{edge_support, FanParameter, FanReach};
+        use crate::curve::curve::Curve;
+        use crate::curve::ellipse::Ellipse;
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::geom::extent1d::Extent1d;
+        use crate::math::{Point3, Vec3};
+
+        let k = crate::Kernel::default();
+        let frame = Axis2Placement::new(Point3::new(0.0, 0.0, 60.0), Vec3::X, Vec3::Y);
+        let circle: Curve = Ellipse::create_canonical_circle(&k, &frame, 10.0, None, None)
+            .unwrap()
+            .into();
+        let ivl = Extent1d::from_min_max(0.0, 360.0);
+        // Fan from +radial (cylinder wall) to +Z (top cap): [0 deg, 90 deg].
+        let sup = edge_support(
+            &k,
+            &circle,
+            ivl,
+            [Vec3::X, Vec3::Z],
+            0.0,
+            50.0,
+            1e-9,
+            FanReach::Normals,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(sup.fan, FanParameter::V);
+        let nat = sup.surface.natural_uv_domain_with_nurb(&k).unwrap();
+        let spine = super::EdgeSpine::from_surface(&sup.surface, sup.fan, &nat, &nat)
+            .expect("circular edge support spine");
+
+        // Inside the fan (dr = 3, dz = 4): exact Euclidean distance = 5.
+        let p_in = Point3::new(13.0, 0.0, 64.0);
+        let foot = spine.foot(p_in).unwrap();
+        let (_, d) = spine.distance_and_signed(p_in);
+        assert!(foot.distance(Point3::new(10.0, 0.0, 60.0)) < 1e-12);
+        assert!((d - 5.0).abs() < 1e-12, "inside fan: {d}");
+
+        // Below the rim (wall side, z = 20, r = 33): clamped to +radial -> r - 10 = 23.
+        let (_, d_wall) = spine.distance_and_signed(Point3::new(33.0, 0.0, 20.0));
+        assert!((d_wall - 23.0).abs() < 1e-12, "wall side: {d_wall}");
+
+        // Above the cap (r = 4, z = 72): clamped to +Z -> z - 60 = 12.
+        let (_, d_cap) = spine.distance_and_signed(Point3::new(4.0, 0.0, 72.0));
+        assert!((d_cap - 12.0).abs() < 1e-12, "cap side: {d_cap}");
+
+        // On the circle's axis (r = 0, z = 72): foot is non-unique, signed distance stays 12
+        // so an axis-crossing scan sample does not abort the search.
+        let p_axis = Point3::new(0.0, 0.0, 72.0);
+        assert!(spine.foot(p_axis).is_none());
+        let (dist_axis, d_axis) = spine.distance_and_signed(p_axis);
+        assert!((dist_axis - crate::math::det::hypot(10.0, 12.0)).abs() < 1e-12);
+        assert!((d_axis - 12.0).abs() < 1e-12, "on axis: {d_axis}");
+
+        // Ray crossing the axis at rho = 1 (`q = (1, 0, 72)`, `n = -X`): exact touching radius
+        // satisfies `(r_c - 10)^2 + 12^2 = rho^2` with `r_c = rho - 1`, giving `rho = 265 / 22`,
+        // regardless of whether a coarse sample (`max = 32`, `hi = 1`) lands on the axis.
+        let q = Point3::new(1.0, 0.0, 72.0);
+        let n = Vec3::new(-1.0, 0.0, 0.0);
+        let want = 265.0 / 22.0;
+        for max in [32.0_f64, 64.0] {
+            let mut h_edge = |rho: f64| -> crate::error::Result<Option<f64>> {
+                let (_, signed) = spine.distance_and_signed(q + n * rho);
+                Ok(Some(signed - rho))
+            };
+            let (_, mut h_lo) = spine.distance_and_signed(q);
+            let mut lo = 0.0;
+            let mut found = None;
+            for i in 1..=super::STEPS {
+                let hi = max * i as f64 / super::STEPS as f64;
+                let h_hi = h_edge(hi).unwrap().unwrap();
+                if h_hi > 0.0 {
+                    lo = hi;
+                    h_lo = h_hi;
+                    continue;
+                }
+                let rho = root_between(&mut h_edge, (lo, h_lo), (hi, h_hi))
+                    .unwrap()
+                    .unwrap();
+                assert!(spine.foot(q + n * rho).is_some());
+                found = Some(rho);
+                break;
+            }
+            let got = found.expect("axis-crossing ray finds off-axis root");
+            assert!((got - want).abs() < 1e-12, "max {max}: {got} vs {want}");
+        }
+
+        // Inside the solid (r = 5, z = 50): negative signed distance.
+        let (_, d_in) = spine.distance_and_signed(Point3::new(5.0, 0.0, 50.0));
+        assert!(d_in < 0.0, "inside solid must be negative: {d_in}");
+    }
+
+    /// The closed-form spine extracted from a straight edge support (`OffsetSurface(-r, Cone)`)
+    /// gives the exact Euclidean distance inside the normal fan and exact signed plane distances
+    /// outside it.
+    #[test]
+    fn edge_spine_line_signed_distance_matches_wedge_geometry() {
+        use crate::blend::edge_support::{edge_support, FanParameter, FanReach};
+        use crate::curve::curve::Curve;
+        use crate::curve::line::Line;
+        use crate::math::{Point3, Vec3};
+
+        let k = crate::Kernel::default();
+        let line: Curve =
+            Line::from_points(Point3::new(0.0, 0.0, 0.0), Point3::new(0.0, 0.0, 20.0), 3).into();
+        let ivl = line.natural_interval();
+        let sup = edge_support(
+            &k,
+            &line,
+            ivl,
+            [Vec3::X, Vec3::Y],
+            ivl.min(),
+            10.0,
+            1e-9,
+            FanReach::Normals,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(sup.fan, FanParameter::U);
+        let nat = sup.surface.natural_uv_domain_with_nurb(&k).unwrap();
+        let spine = super::EdgeSpine::from_surface(&sup.surface, sup.fan, &nat, &nat)
+            .expect("straight edge support spine");
+
+        // Inside the [0, 90] deg fan: (3, 4, 10) -> distance 5 to (0, 0, 10).
+        let p_in = Point3::new(3.0, 4.0, 10.0);
+        let foot = spine.foot(p_in).unwrap();
+        let (_, d) = spine.distance_and_signed(p_in);
+        assert!(foot.distance(Point3::new(0.0, 0.0, 10.0)) < 1e-12);
+        assert!((d - 5.0).abs() < 1e-12, "inside fan: {d}");
+
+        // Past the +X face (x = 7, y = -5, z = 10): clamped to +X -> signed distance 7.
+        let (_, d_x) = spine.distance_and_signed(Point3::new(7.0, -5.0, 10.0));
+        assert!((d_x - 7.0).abs() < 1e-12, "+X side: {d_x}");
+
+        // Inside the solid (x = -4, y = -3, z = 10): negative signed distance.
+        let (_, d_in) = spine.distance_and_signed(Point3::new(-4.0, -3.0, 10.0));
+        assert!(d_in < 0.0, "inside solid must be negative: {d_in}");
     }
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

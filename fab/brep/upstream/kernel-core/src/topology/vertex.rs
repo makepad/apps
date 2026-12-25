@@ -14,6 +14,7 @@
 //! | [`tolerance`], [`set_tolerance`], [`refresh_tolerance`] | `SmVertex::GetTolerance`, `SetTolerance`, `RefreshTolerance` (`SM_USE_OLDTOL`) |
 //! | `edge_end_reach` (crate)                    | none (not upstream: a bound on the vertex's distance to its edge ends) |
 //! | `cover_merged_ends` (crate)                 | none (not upstream: a point merge's vertex covers its edge ends, #21340) |
+//! | [`cover_ends_and_faces`]                    | none (not upstream: a fillet's vertex covers its edge ends and faces, #33644) |
 //! | [`is_exact`], [`set_exact`]                 | `SmVertex::IsExact`, `SetExact` (without `SM_TOLERANT_WATCH`) |
 //! | [`poly_vertex`], [`set_poly_vertex`]        | `SmVertex::GetPolyVertex`, `SetPolyVertex`       |
 //! | [`primary_vertexuse`], [`vertexuses`], [`vertexuses_with_attribute`] | `SmVertex::GetPrimaryVertexuse`, `GetVertexuses` |
@@ -143,7 +144,7 @@ pub const CLASS_STRING: &str = "SmVertex";
 const CONTINUITY_ANGLE: f64 = tol::ANG_TOL_DEG;
 
 /// The number of samples `IsTopologicalVertex` asks `SmCurve::IsLine` for.
-const IS_LINE_SAMPLES: u64 = 5;
+pub(crate) const IS_LINE_SAMPLES: u64 = 5;
 
 /// `SmVertex::IsKindOf`: [`TYPE`], then the `SmOwningTopology` chain.
 #[must_use]
@@ -970,6 +971,88 @@ pub fn is_seam_edge(b: &Brep, e: EdgeId) -> Result<bool> {
     Ok(false)
 }
 
+/// Not upstream (#29959): the singular poles of closed faces incident to `v` that `point`
+/// lies on, as `(face, side_bit)`: `point` is within the seam near-miss distance (scaled
+/// with the point's coordinates) of a pole side returned by `GetSingularities` on a
+/// surface that is closed in the transverse parameter direction (so a seam ends at that
+/// pole). Moving a vertex off such a pole along its seam exposes an unedged seam stub and
+/// triggers `SmFace::Test #31` (`Face missing SeamEdge`). Open pinched patches (no seam)
+/// are excluded.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id; those of [`faces`] and of unported or
+/// cancelled surface queries.
+pub(crate) fn poles_at(
+    k: &Kernel,
+    b: &Brep,
+    v: VertexId,
+    point: Point3,
+) -> Result<Vec<(FaceId, u32)>> {
+    use crate::geom::extent2d::{SS_NONE, SS_UMAX, SS_UMIN, SS_VMAX, SS_VMIN};
+    use crate::nurbs::b_spline_surface::p1::SurfParamType;
+    use crate::surface::surface::SurfaceKind;
+    let near_miss =
+        (1000.0 * crate::math::EFF_ZERO).max(crate::math::EFF_ZERO * (1.0 + point.max_dimension()));
+    let mut poles = Vec::new();
+    for f in faces(b, v)? {
+        let Some(surface) = b.face(f)?.surface.as_ref() else {
+            continue;
+        };
+        // Fast path: surfaces that cannot have a singular pole side skip `get_singularities`,
+        // `natural_uv_domain_with_nurb`, and `is_closed`.
+        match surface.kind() {
+            SurfaceKind::Plane(_) | SurfaceKind::SurfOfExtrusion(_) => continue,
+            SurfaceKind::Cone(c) if c.cylinder => continue,
+            SurfaceKind::Torus(t) if t.minor_radius < t.major_radius => continue,
+            _ => {}
+        }
+        let sing = match surface.get_singularities(k, true, false) {
+            Ok(r) => r,
+            Err(e) if !e.is_unported_or_cancelled() => continue,
+            Err(e) => return Err(e),
+        };
+        if sing.singular == SS_NONE {
+            continue;
+        }
+        let Some(pole_pts) = sing.pole_points else {
+            continue;
+        };
+        let mut dom = None;
+        for (bit, pole_pt, seam_dir) in [
+            (SS_UMIN, pole_pts[0], SurfParamType::V),
+            (SS_VMIN, pole_pts[1], SurfParamType::U),
+            (SS_UMAX, pole_pts[2], SurfParamType::V),
+            (SS_VMAX, pole_pts[3], SurfParamType::U),
+        ] {
+            let d = point.distance(pole_pt);
+            if (sing.singular & bit) == 0 || d >= near_miss || d.is_nan() {
+                continue;
+            }
+            let domain = match dom {
+                Some(existing) => existing,
+                None => match surface.natural_uv_domain_with_nurb(k) {
+                    Ok(d) => {
+                        dom = Some(d);
+                        d
+                    }
+                    Err(e) if !e.is_unported_or_cancelled() => break,
+                    Err(e) => return Err(e),
+                },
+            };
+            let closed = match surface.is_closed(k, &domain, seam_dir, None, false) {
+                Ok((c, _)) => c,
+                Err(e) if !e.is_unported_or_cancelled() => false,
+                Err(e) => return Err(e),
+            };
+            if closed && !poles.contains(&(f, bit)) {
+                poles.push((f, bit));
+            }
+        }
+    }
+    Ok(poles)
+}
+
 /// `IsTopologicalVertex`: whether the vertex could be removed without changing the
 /// B-rep's shape: it joins exactly two different edges, is not on a pole, the edges'
 /// curves meet at the same parameter (unless both are lines) and leave the vertex
@@ -988,6 +1071,27 @@ pub fn is_seam_edge(b: &Brep, e: EdgeId) -> Result<bool> {
 /// neither `IsLine` nor `GetEndTangent` wrote is the `SmVector3d` default
 /// ([`Vec3::UNDEF`]), as upstream.
 pub fn is_topological_vertex(k: &Kernel, b: &mut Brep, v: VertexId) -> Result<bool> {
+    topological_vertex(k, b, v, true)
+}
+
+/// Not upstream (#30988): [`is_topological_vertex`] without its test that two edges other
+/// than lines meet at the same parameter of their curves. Two curve records that each hold
+/// the curve their own way (two pieces of one circle sewn from two sheets, one held by angle,
+/// the other as a rational spline) meet at different parameters though the curve runs on
+/// through the vertex; the tangents must still agree there. For a caller that names the
+/// vertices to join and joins the two curves' copies where their parameters differ (see
+/// `remove_topological_joins_between_curves`).
+///
+/// # Errors
+///
+/// As [`is_topological_vertex`].
+pub fn is_topological_vertex_between_curves(k: &Kernel, b: &mut Brep, v: VertexId) -> Result<bool> {
+    topological_vertex(k, b, v, false)
+}
+
+/// [`is_topological_vertex`], asking that two edges other than lines meet at the same
+/// parameter only where `same_parameter` is set.
+fn topological_vertex(k: &Kernel, b: &mut Brep, v: VertexId, same_parameter: bool) -> Result<bool> {
     let sedges = edges(b, v, None)?;
 
     // only edges connected to exactly 2 edges are Topological
@@ -998,6 +1102,14 @@ pub fn is_topological_vertex(k: &Kernel, b: &mut Brep, v: VertexId) -> Result<bo
     // skip seam vertices - those vertices can't be deleted - they are required to mark
     // the seam
     if edge1 == edge2 {
+        return Ok(false);
+    }
+
+    // Not upstream (#30924): `edges` deduplicates by `EdgeId`, so a closed edge
+    // (`start_vertex == end_vertex == v`) contributes two curve ends at `v` while counting
+    // once in `sedges`. A vertex on a closed edge holds at least three edge ends (e.g. two
+    // closed loops meeting at a figure-eight tangent pinch) and cannot be squeezed out.
+    if crate::topology::edge::is_closed(b, edge1)? || crate::topology::edge::is_closed(b, edge2)? {
         return Ok(false);
     }
 
@@ -1058,7 +1170,7 @@ pub fn is_topological_vertex(k: &Kernel, b: &mut Brep, v: VertexId) -> Result<bo
         let param2 = if at_start2 { ivl2.min() } else { ivl2.max() };
 
         // Only vertices connected to the same params are Topological
-        if !tol::are_same(param1, param2) {
+        if same_parameter && !tol::are_same(param1, param2) {
             return Ok(false);
         }
 
@@ -1410,6 +1522,51 @@ pub(crate) fn cover_merged_ends(k: &Kernel, b: &mut Brep, v: VertexId) -> Result
     let reach = edge_end_reach(k, b, v)?;
     let cover = 2.0 * reach;
     if reach <= tol && cover.is_finite() {
+        set_tolerance(b, v, cover, true, true)?;
+    }
+    Ok(())
+}
+
+/// Not upstream (#33644): grows `v` to twice its largest distance from the ends of its edges
+/// and from its faces' surfaces, where that distance is within the tolerance it has. `v` then
+/// covers them as `AssertValid` asks (each within half the tolerance).
+///
+/// An edge joined at `v` is given twice its own distance from a face, measured where its curve
+/// ends, and `v` takes that tolerance from it. The curve can end a hair short of `v`, where the
+/// face is a hair nearer: the end of a fillet's rail 4.473234e-5 from the round beside it had an
+/// edge ending 1.2e-7 short of it, and so a tolerance made for 4.473203e-5. The vertex's own
+/// distance is measured here instead, once its point, its edges, and its faces are final, and
+/// rounded up: by 4 ulps for each step, and by the rounding of the point's coordinates.
+///
+/// Grow-only, and at most doubles the tolerance. A distance past the tolerance is no rounding,
+/// and is left for the check to report; so is a tolerance the check would refuse as too wide.
+/// (Measuring a face's gap can itself grow the vertex, to cover a face it does not reach; that
+/// is undone, or such a distance would go unreported.)
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id; those of the face gaps that are not swallowed
+/// (unported, cancelled).
+pub fn cover_ends_and_faces(k: &Kernel, b: &mut Brep, v: VertexId) -> Result<()> {
+    let up = |x: f64| x * (1.0 + 4.0 * f64::EPSILON);
+    let own = tolerance(b, v)?;
+    let at = b.vertex(v)?.point;
+    let size = at.x.abs().max(at.y.abs()).max(at.z.abs());
+    let rounding = crate::nurbs::math::gamma(64) * size;
+    let mut reach = edge_end_reach(k, b, v)?;
+    for vu in vertexuses(b, v)? {
+        let gap = crate::error::ignored(vertexuse::vertex_face_gap(k, b, vu, true))?.flatten();
+        if let Some(gap) = gap {
+            let far = up(gap.gap_3d + rounding);
+            if far.is_finite() {
+                reach = reach.max(far);
+            }
+        }
+    }
+    set_tolerance(b, v, own, false, true)?;
+    let cover = up(2.0 * reach);
+    let limit = tol::LARGE_SMALL_SIZE_RATIO * b.tolerance();
+    if reach <= own && cover > own && cover < limit {
         set_tolerance(b, v, cover, true, true)?;
     }
     Ok(())

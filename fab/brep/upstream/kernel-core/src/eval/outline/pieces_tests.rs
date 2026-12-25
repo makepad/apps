@@ -174,4 +174,30 @@
         assert_eq!(g[1], Piece::Line(v(1.0, 0.0), v(1.0, 1.0)));
     }
 
+    /// A line across two other pieces, farther than the tolerance from their ends, is the one
+    /// named. A line that meets them at an end, or that lies on only one of them, is not.
+    #[test]
+    fn a_line_across_the_inside_of_two_pieces_is_named() {
+        let across = vec![
+            Piece::Line(v(0.0, 0.0), v(10.0, 0.0)),
+            Piece::Line(v(0.0, 5.0), v(10.0, 5.0)),
+            Piece::Line(v(2.0, 0.0), v(2.0, 5.0)),
+        ];
+        assert_eq!(interior_line_indexes(&across, 1e-6), Some(vec![2]));
+        let at_the_end = vec![
+            Piece::Line(v(0.0, 0.0), v(10.0, 0.0)),
+            Piece::Line(v(0.0, 5.0), v(10.0, 5.0)),
+            Piece::Line(v(0.0, 0.0), v(0.0, 5.0)),
+        ];
+        assert_eq!(interior_line_indexes(&at_the_end, 1e-6), None);
+        let one_host = vec![
+            Piece::Line(v(0.0, 0.0), v(10.0, 0.0)),
+            Piece::Line(v(0.0, 5.0), v(10.0, 5.0)),
+            Piece::Line(v(2.0, 0.0), v(2.0, 1.0)),
+        ];
+        assert_eq!(interior_line_indexes(&one_host, 1e-6), None);
+        assert_eq!(interior_line_indexes(&across[..2], 1e-6), None);
+        assert_eq!(interior_line_indexes(&across, f64::NAN), None);
+    }
+
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

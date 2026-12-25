@@ -20,20 +20,22 @@
 
 use std::collections::BTreeSet;
 
+use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use solidcore::query::api_queries::{
     edgeuse_binormal_away_from, unit_direction, vertex_match_tolerance,
 };
 use solidcore::query::tangent_edge::{side_along, SideAlong};
+use solidcore::topology::edgeuse::p1 as eu1;
 use solidcore::topology::{edge, face, EdgeId};
 use solidcore::{EntityRef, Point3, Vec3};
 use solidcore_record::brep::Brep as Record;
 
 use crate::body::Body;
-use crate::boolean::imprint;
+use crate::boolean::{boolean, imprint, imprint_edges, intersect_copies, union_all, BooleanOp};
 use crate::measure::{box_max_distance_to_point, points_meet};
 use crate::order::{self, Order};
 use crate::pick::{self, Miss};
-use crate::provenance::{self, Provenance, FIRST_ID};
+use crate::provenance::{self, Carrier, Provenance, FIRST_ID};
 use crate::session::with_body;
 use crate::trim::remove_faces;
 use crate::{Error, Result};
@@ -52,6 +54,10 @@ const SIDE_SAMPLES: [f64; 7] = [0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875];
 /// How far a kept piece may run on along the walls' direction across a cut edge: the cosine of
 /// the binormal into it with that direction.
 const ON_PAST: f64 = 1e-6;
+
+/// [`ON_PAST`] the other way: a piece leads back toward the original surface across a cut edge
+/// where the binormal into it has a part toward the surface below this ([`facing_back`]).
+const BACK_PAST: f64 = -1e-6;
 
 /// What a face or edge stands for through the imprints: for a face, the record faces of the
 /// walls it is a piece of; for an edge, whether it is a body's own edge. An edge carrying none
@@ -231,6 +237,166 @@ pub fn stop_extension(
     taken(cur, &rorder, &kept).map(Some)
 }
 
+/// The most faces of a body [`faces_met_first`] reports.
+pub const MAX_MET_FACES: usize = 1_000;
+
+/// How many points along each edge met first [`faces_met_first`] gives.
+const MET_POINTS: usize = SIDE_SAMPLES.len();
+
+/// A face of a body that an extension meets first ([`faces_met_first`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MetFirst {
+    /// The face, in the body's record order.
+    pub face: usize,
+    /// Points along the edges where the extension meets it first ([`MET_POINTS`] on each, inside
+    /// the edge): where a cut that stops the extension on this face must end.
+    pub points: Vec<[f64; 3]>,
+}
+
+/// The record faces of `body` (in its record order `body_order`) that the extension `long` (its
+/// record order `order`) of the surface `original` first meets: the body imprinted on the
+/// extension (the kernel's imprint, every edge it places counted, so a sheet that ends inside the
+/// extension and cuts it only along a slit is met too: [`imprint_edges`]), the pieces joined to
+/// `inside` kept, and of the edges the body placed that bound a kept piece, those the piece lies
+/// before somewhere: the kernel's binormal of an edge use on the piece, into it, leads back toward
+/// the original surface's point nearest the edge by more than [`ON_PAST`] at a sample
+/// ([`facing_back`]). Each such edge lies on a face of the body (the kernel's classification of
+/// its middle, [`Body::face_at`]): those faces, least first, each with points along its edges.
+///
+/// A side of the body the extension runs along (the binormal square to the way back) and its far
+/// side (the piece runs on past it) are not met first; a closed edge round a post is, by its near
+/// half. Where the body is smaller than the extension, so that [`stop_extension`] finds part of
+/// it that never meets the body, these are the faces whose surfaces, extended, may stop the rest;
+/// the caller cuts with them and checks that the cut ends on the points given.
+///
+/// Empty where the body places nothing on the extension, or nothing it meets from in front.
+///
+/// # Errors
+/// - [`Error::Argument`]: no point inside, more than [`MAX_STARTS`] of them, or a coordinate that
+///   is not finite;
+/// - [`Error::Unsupported`]: a body that cuts the original surface itself, a point inside equally
+///   near two pieces, or more than [`MAX_MET_FACES`] faces met first;
+/// - [`Error::Internal`]: a point inside that is on no piece;
+/// - the kernel's errors (those of [`imprint_edges`] too).
+pub fn faces_met_first(
+    long: &Body,
+    order: &Order,
+    original: &Body,
+    inside: &[[f64; 3]],
+    body: &Body,
+    body_order: &Order,
+) -> Result<Vec<MetFirst>> {
+    if inside.is_empty()
+        || inside.len() > MAX_STARTS
+        || !inside.iter().flatten().all(|x| x.is_finite())
+    {
+        return Err(Error::Argument);
+    }
+    let (before, border) = original.to_record()?;
+    let (lo, hi) = original.bounds()?;
+    let accept = vertex_match_tolerance(
+        largest_tolerance(&before),
+        box_max_distance_to_point(lo, hi, lo)?,
+    );
+    provenance::take::<Piece>()?;
+    let (cur, mapped) = long.copy_with_order(order)?;
+    let far = far_edges(&cur, original, &before, &border, accept)?;
+    tag(&cur, &mapped, &far)?;
+    let Some(cur) = imprinted_by(cur, &[body], imprint_edges)? else {
+        return Ok(Vec::new());
+    };
+    let (record, rorder) = cur.to_record()?;
+    let Edges { cut, .. } = Edges::of(&cur, &rorder);
+    let feet = cut_feet(&cur, &record, &rorder, &cut, original, &border, accept)?;
+    let kept = regions_at(&cur, &record, &rorder, &cut, inside, accept)?;
+    let front = facing_back(&cur, &rorder, &listed(&kept, true), &feet)?;
+    // An imprinted edge lies on the body's face within its own tolerance.
+    let (clo, chi) = cur.bounds()?;
+    let reach = vertex_match_tolerance(
+        largest_tolerance(&record),
+        box_max_distance_to_point(clo, chi, clo)?,
+    );
+    let mut met: Vec<MetFirst> = Vec::new();
+    for e in front {
+        let Some(i) = rorder.edges.iter().position(|x| *x == e) else {
+            continue;
+        };
+        let middle = cur.edge_middle(&rorder, i)?;
+        let Some(face) = body.face_at(body_order, middle, reach)? else {
+            continue;
+        };
+        let points = cur.edge_points(&rorder, i, MET_POINTS)?;
+        if let Some(m) = met.iter_mut().find(|m| m.face == face) {
+            m.points.extend(points);
+        } else if met.len() >= MAX_MET_FACES {
+            return Err(Error::Unsupported(
+                "the extension meets too many faces of the body first",
+            ));
+        } else {
+            met.push(MetFirst { face, points });
+        }
+    }
+    met.sort_by_key(|m| m.face);
+    Ok(met)
+}
+
+/// The edges the body cut (`feet`, each with the original surface's points nearest it) that
+/// bound a kept face (record faces `kept` of `cur`, order `order`) from in front somewhere: the
+/// kernel's binormal of an edge use on the face, pointing into it, leads back toward the original
+/// surface by more than [`ON_PAST`] at a sample ([`faces_met_first`]). Each use on the face is
+/// looked at (a slit has one on either side), the same-oriented ones where the face has any,
+/// else every one.
+///
+/// # Errors
+/// The kernel's, for a sample it cannot evaluate.
+fn facing_back(cur: &Body, order: &Order, kept: &[usize], feet: &[Feet]) -> Result<Vec<EdgeId>> {
+    let faces = kept
+        .iter()
+        .map(|&f| order::face(order, f))
+        .collect::<Result<Vec<_>>>()?;
+    with_body("faces_met_first", cur, |k, b| {
+        let mut out: Vec<EdgeId> = Vec::new();
+        for &f in &faces {
+            for e in face::edges(b, f, None, false, None)? {
+                if out.contains(&e) {
+                    continue;
+                }
+                let Some((_, at)) = feet.iter().find(|(c, _)| *c == e) else {
+                    continue;
+                };
+                let mut on_face = Vec::new();
+                for eu in edge::edgeuses(b, e, None, None)? {
+                    if eu1::face(b, eu)? == Some(f) {
+                        on_face.push((eu, eu1::orientation(b, eu)? == OrientType::Same));
+                    }
+                }
+                let any_same = on_face.iter().any(|(_, same)| *same);
+                let mut back = false;
+                for (eu, same) in on_face {
+                    if any_same && !same {
+                        continue;
+                    }
+                    for (s, foot) in SIDE_SAMPLES.into_iter().zip(at) {
+                        let Some([x, y, z]) = *foot else {
+                            continue;
+                        };
+                        let Some(part) =
+                            edgeuse_binormal_away_from(k, b, eu, s, Point3::new(x, y, z))?
+                        else {
+                            continue;
+                        };
+                        back |= part < BACK_PAST;
+                    }
+                }
+                if back {
+                    out.push(e);
+                }
+            }
+        }
+        Ok(Ok(out))
+    })?
+}
+
 /// The largest tolerance in `record`: its own or an edge's.
 fn largest_tolerance(record: &Record) -> f64 {
     record
@@ -335,7 +501,17 @@ fn tag(cur: &Body, mapped: &Order, far: &[EdgeId]) -> Result<()> {
 }
 
 /// `cur` with each of `bodies` imprinted on it in turn, or `None` when none cut it.
-fn imprinted(mut cur: Body, bodies: &[&Body]) -> Result<Option<Body>> {
+fn imprinted(cur: Body, bodies: &[&Body]) -> Result<Option<Body>> {
+    imprinted_by(cur, bodies, imprint)
+}
+
+/// [`imprinted`] by `how` (an imprint and whether it changed `cur`), or `None` when it changed
+/// nothing.
+fn imprinted_by(
+    mut cur: Body,
+    bodies: &[&Body],
+    how: fn(Body, Body) -> Result<(Body, bool)>,
+) -> Result<Option<Body>> {
     let mut met = false;
     for body in bodies {
         let tool = body.copy()?;
@@ -349,7 +525,7 @@ fn imprinted(mut cur: Body, bodies: &[&Body]) -> Result<Option<Body>> {
                 provenance::attach(&mut t, EntityRef::Edge(e), piece)?;
             }
         }
-        let (next, changed) = imprint(cur, tool)?;
+        let (next, changed) = how(cur, tool)?;
         cur = next;
         met |= changed;
     }
@@ -644,6 +820,324 @@ fn runs_on_past(
         }
         Ok(Ok(()))
     })?
+}
+
+/// How far a face's outward normal may be off the extrude's direction, or square to it, and
+/// still count as square or along (radians): a prism's cap is a plane whose normal the kernel
+/// gives to rounding.
+const CAP_ANGLE: f64 = 1e-7;
+
+/// The least normal angle a face may have and still face back along the extrude (a start cap).
+const START_CAP_ANGLE: f64 = std::f64::consts::PI - CAP_ANGLE;
+
+/// The largest normal angle a face may have and still turn the extrude back, not let it past.
+const BLOCKING_ANGLE: f64 = std::f64::consts::FRAC_PI_2 + CAP_ANGLE;
+
+/// What a face of a To Next prism ([`extrude_to_next`]) stands for through the booleans: the
+/// record faces of the prism it is a piece of, whether one of them is the start or the far cap,
+/// and the faces of the bodies in its way (`(body, record face)`) it is a piece of.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Origin {
+    prism: BTreeSet<usize>,
+    start: bool,
+    far: bool,
+    body: BTreeSet<(usize, usize)>,
+}
+
+impl Origin {
+    fn joined(&self, other: &Origin) -> Origin {
+        Origin {
+            prism: self.prism.union(&other.prism).copied().collect(),
+            start: self.start || other.start,
+            far: self.far || other.far,
+            body: self.body.union(&other.body).copied().collect(),
+        }
+    }
+
+    fn join(&self, with: Option<&Origin>) -> Origin {
+        with.map_or_else(|| self.clone(), |w| self.joined(w))
+    }
+}
+
+/// As [`Piece`]: every piece, result and survivor takes the origins of both.
+impl Provenance for Origin {
+    const ID: u64 = FIRST_ID + 21;
+    fn split(&self, child: Option<&Self>) -> Option<Self> {
+        Some(self.join(child))
+    }
+    fn merge(&self, result: Option<&Self>) -> Option<Self> {
+        Some(self.join(result))
+    }
+    fn coincident(&self, onto: Option<&Self>) -> Option<Self> {
+        Some(self.join(onto))
+    }
+}
+
+/// What a face of an extrude To Next ([`Next`]) is a piece of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NextFace {
+    /// Record face `.0` of the prism: a wall or the start cap.
+    Prism(usize),
+    /// Record face `face` of body `body` (its position in the bodies given): where the
+    /// extrude ends.
+    Body {
+        /// The body's position in the bodies given.
+        body: usize,
+        /// Its record face.
+        face: usize,
+    },
+}
+
+/// The solid an extrude To Next keeps ([`extrude_to_next`]).
+#[derive(Clone, Debug)]
+pub struct Next {
+    /// The kept solid.
+    pub record: Record,
+    /// For each face of `record`, what it is a piece of.
+    pub from: Vec<NextFace>,
+    /// The bodies (positions in the bodies given) the ends lie on, least first.
+    pub hit: Vec<usize>,
+    /// The profile starts inside the bodies' material and runs on to where it leaves it.
+    pub inside: bool,
+}
+
+/// What [`extrude_to_next`] found.
+#[derive(Clone, Debug)]
+pub enum ToNext {
+    /// Every part of the profile ends at the first face it meets.
+    Stopped(Next),
+    /// Part of the profile meets no body: `near` is a point of the prism's far cap on that part.
+    Missed {
+        /// A point on the far cap of the part that meets nothing.
+        near: [f64; 3],
+    },
+    /// Part of the profile runs on past the side of a body in its way: the kept solid would
+    /// hold material above (or beyond) record face `face` of body `body`, which faces away
+    /// from the start somewhere. Refused, never kept.
+    RunsOnPast {
+        /// The body's position in the bodies given.
+        body: usize,
+        /// Its record face.
+        face: usize,
+    },
+    /// Whether record face `face` of body `body` faces the start everywhere is not proved.
+    Unproved {
+        /// The body's position in the bodies given.
+        body: usize,
+        /// Its record face.
+        face: usize,
+    },
+    /// Part of the profile starts inside a body and part outside.
+    Mixed,
+}
+
+/// A solid extrude To Next: the straight prism `prism` (record order `order`, run along
+/// `along` from its start cap past every body) cut where each part of it first meets the
+/// material of `bodies` (solids, each with its record order). Each line of the prism along
+/// `along` keeps what lies before the first face of a body it crosses; where the profile starts
+/// inside the bodies' material it keeps what lies before the face it leaves by instead.
+///
+/// The prism's caps are told by the kernel's proved normal angle with `along`: the start cap
+/// faces against it, the far cap with it. The bodies are united, the prism less them (the
+/// profile in air) and the prism within them (the profile inside) are the kernel's booleans,
+/// and of each the lumps holding a piece of the start cap are kept. Every face of a kept lump
+/// that is a piece of a body must face away from the start all over (the kernel's proved
+/// interval of its outward normal's angle with `along` within a right angle): then the only
+/// faces facing back are the start cap's, so each line along `along` runs through the lump in
+/// one stretch from the start to the first face it meets. A lump that fails that is refused
+/// ([`ToNext::RunsOnPast`], [`ToNext::Unproved`]), never kept; one holding a piece of the far
+/// cap met no body ([`ToNext::Missed`]).
+///
+/// The prism and the bodies are unchanged.
+///
+/// # Errors
+/// - [`Error::Argument`]: no body, more than [`MAX_BODIES`], or an `along` of no length or not
+///   finite;
+/// - [`Error::Internal`]: a face that comes from neither the prism nor a body, or no piece of
+///   the start cap in either boolean;
+/// - the kernel's errors (those of [`union_all`], [`boolean`] and [`intersect_copies`] too).
+pub fn extrude_to_next(
+    prism: &Body,
+    order: &Order,
+    bodies: &[(&Body, &Order)],
+    along: [f64; 3],
+) -> Result<ToNext> {
+    if bodies.is_empty() || bodies.len() > MAX_BODIES || !along.iter().all(|x| x.is_finite()) {
+        return Err(Error::Argument);
+    }
+    unit_direction(Vec3::new(along[0], along[1], along[2])).map_err(|_| Error::Argument)?;
+    provenance::take::<Origin>()?;
+    let (cur, mapped) = prism.copy_with_order(order)?;
+    let mut tags = Vec::with_capacity(mapped.faces.len());
+    for i in 0..mapped.faces.len() {
+        let angle = prism.face_normal_angle_interval(order, i, along)?;
+        tags.push((
+            Carrier::Face(i),
+            Origin {
+                prism: BTreeSet::from([i]),
+                start: angle.is_some_and(|[lo, _]| lo >= START_CAP_ANGLE),
+                far: angle.is_some_and(|[_, hi]| hi <= CAP_ANGLE),
+                ..Origin::default()
+            },
+        ));
+    }
+    cur.attach(&mapped, tags)?;
+    let mut tools = Vec::with_capacity(bodies.len());
+    for (j, (body, border)) in bodies.iter().enumerate() {
+        let (tool, tmapped) = body.copy_with_order(border)?;
+        let tags = (0..tmapped.faces.len())
+            .map(|fi| {
+                let origin = Origin {
+                    body: BTreeSet::from([(j, fi)]),
+                    ..Origin::default()
+                };
+                (Carrier::Face(fi), origin)
+            })
+            .collect();
+        tool.attach(&tmapped, tags)?;
+        tools.push(tool);
+    }
+    let material = union_all(tools)?;
+    let air = boolean(cur.copy()?, material.copy()?, BooleanOp::Subtract)?;
+    let inside = intersect_copies(&cur, &material)?;
+    let air = air.map(starting).transpose()?.flatten();
+    let inside = inside.map(starting).transpose()?.flatten();
+    let (kept, is_inside) =
+        match (air, inside) {
+            (Some(_), Some(_)) => return Ok(ToNext::Mixed),
+            (Some(k), None) => (k, false),
+            (None, Some(k)) => (k, true),
+            (None, None) => return Err(Error::Internal(
+                "extrude_to_next: no piece of the prism's start cap is left in air or in material"
+                    .into(),
+            )),
+        };
+    let Kept {
+        body,
+        record,
+        rorder,
+        origins,
+        regions,
+        faces,
+    } = kept;
+    // A part that runs on to the far cap met nothing: told first, as the plainest reason.
+    for &f in &faces {
+        if origins.get(f).is_some_and(|o| o.far && !o.start) {
+            let edge = record
+                .edges
+                .iter()
+                .position(|e| e.uses.iter().any(|u| u.face as usize == f))
+                .ok_or_else(|| Error::Internal("extrude_to_next: a far cap with no edge".into()))?;
+            return Ok(ToNext::Missed {
+                near: body.edge_middle(&rorder, edge)?,
+            });
+        }
+    }
+    let mut hit = BTreeSet::new();
+    for &f in &faces {
+        let origin = origins.get(f).ok_or_else(|| {
+            Error::Internal(
+                "extrude_to_next: a face comes from neither the prism nor a body".into(),
+            )
+        })?;
+        if origin.start || (!origin.prism.is_empty() && origin.body.is_empty()) {
+            continue;
+        }
+        let Some(&(b, bf)) = origin.body.first() else {
+            return Err(Error::Internal(
+                "extrude_to_next: a face comes from neither the prism nor a body".into(),
+            ));
+        };
+        match body.face_normal_angle_interval_on_arcs(&rorder, f, along)? {
+            None => return Ok(ToNext::Unproved { body: b, face: bf }),
+            Some([_, hi]) if hi > BLOCKING_ANGLE => {
+                return Ok(ToNext::RunsOnPast { body: b, face: bf });
+            }
+            Some(_) => {}
+        }
+        // A body face a prism wall lies on bounds the side, not the end.
+        if origin.prism.is_empty() {
+            hit.extend(origin.body.iter().map(|(b, _)| *b));
+        }
+    }
+    let part = record
+        .part(&regions)
+        .map_err(|e| Error::Internal(format!("extrude_to_next: the kept lumps: {e}")))?;
+    let from = part
+        .faces
+        .iter()
+        .map(|&f| {
+            let o = origins.get(f as usize)?;
+            match (o.prism.first(), o.body.first()) {
+                (Some(&p), _) => Some(NextFace::Prism(p)),
+                (None, Some(&(body, face))) => Some(NextFace::Body { body, face }),
+                (None, None) => None,
+            }
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| {
+            Error::Internal(
+                "extrude_to_next: a face comes from neither the prism nor a body".into(),
+            )
+        })?;
+    Ok(ToNext::Stopped(Next {
+        record: part.brep,
+        from,
+        hit: hit.into_iter().collect(),
+        inside: is_inside,
+    }))
+}
+
+/// The lumps of a boolean's result that hold a piece of a To Next prism's start cap
+/// ([`starting`]), with what each face of the result stands for.
+struct Kept {
+    body: Body,
+    record: Record,
+    rorder: Order,
+    /// Per record face of `body`.
+    origins: Vec<Origin>,
+    /// The material regions of `record` kept.
+    regions: Vec<usize>,
+    /// The record faces of the kept regions.
+    faces: Vec<usize>,
+}
+
+/// The lumps of `body` (a To Next prism less the bodies, or within them) that hold a piece of
+/// the start cap; `None` when none does.
+fn starting(body: Body) -> Result<Option<Kept>> {
+    let (record, rorder) = body.to_record()?;
+    let origins = body
+        .carried::<Origin>(&rorder)?
+        .faces
+        .into_iter()
+        .map(Option::unwrap_or_default)
+        .collect::<Vec<_>>();
+    let mut regions = Vec::new();
+    let mut faces = Vec::new();
+    for r in record.material_regions() {
+        let part = record
+            .part(&[r])
+            .map_err(|e| Error::Internal(format!("extrude_to_next: a lump: {e}")))?;
+        let starts = part
+            .faces
+            .iter()
+            .any(|&f| origins.get(f as usize).is_some_and(|o| o.start));
+        if starts {
+            regions.push(r);
+            faces.extend(part.faces.iter().map(|&f| f as usize));
+        }
+    }
+    if regions.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Kept {
+        body,
+        record,
+        rorder,
+        origins,
+        regions,
+        faces,
+    }))
 }
 
 #[cfg(test)]

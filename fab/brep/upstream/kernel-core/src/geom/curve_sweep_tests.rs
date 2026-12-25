@@ -240,6 +240,83 @@
     }
 
     #[test]
+    fn a_span_bounds_the_extruded_rows_where_the_box_reaches_further() {
+        let ctrl = [[0.0, 0.0, 1.0, 1.0], [10.0, 0.0, 2.0, 1.0]];
+        let (min, max) = (Vec3::new(-1.0, -1.0, -50.0), Vec3::new(11.0, 1.0, 50.0));
+        let within = |span| extruded_rows_within(&ctrl, Vec3::Z, min, max, span);
+        // Each control point 3 below and 4 above itself, the slant of the line kept.
+        let [lo, hi] = within([-3.0, 4.0]).unwrap();
+        assert_eq!(lo, vec![[0.0, 0.0, -2.0, 1.0], [10.0, 0.0, -1.0, 1.0]]);
+        assert_eq!(hi, vec![[0.0, 0.0, 5.0, 1.0], [10.0, 0.0, 6.0, 1.0]]);
+        // Open above: the box's top, 50 - 1 over the lowest point.
+        let [lo, hi] = within([-3.0, f64::INFINITY]).unwrap();
+        assert_eq!((lo[0][2], hi[0][2]), (-2.0, 50.0));
+        assert!(within([4.0, 4.0]).is_none());
+    }
+
+    #[test]
+    fn a_curve_on_the_faces_spans_half_way_to_where_its_sweep_meets_them_again() {
+        // On the front of a cylinder of radius 40, swept square to its axis: at 0 and 15 across,
+        // the far side is 2 sqrt(40² - x²) behind and nothing is ahead.
+        let at = |x: f64| Crossing {
+            off: 0.0,
+            slant: (1600.0 - x * x).sqrt() / 40.0,
+            ahead: vec![],
+            behind: vec![0.0, 2.0 * (1600.0 - x * x).sqrt()],
+        };
+        let far = (1600.0_f64 - 225.0).sqrt();
+        let span = span_on_faces(&[at(0.0), at(15.0)], 0.01).unwrap();
+        assert_eq!(span, [-far, f64::INFINITY]);
+        // Nothing else met, off the faces, along them, or the next place too near: no span.
+        let only = |c: Crossing| span_on_faces(&[c], 0.01);
+        assert_eq!(
+            only(Crossing {
+                behind: vec![0.0],
+                ..at(0.0)
+            }),
+            None
+        );
+        assert_eq!(
+            only(Crossing {
+                off: 0.02,
+                ..at(0.0)
+            }),
+            None
+        );
+        assert_eq!(
+            only(Crossing {
+                slant: 0.01,
+                ..at(0.0)
+            }),
+            None
+        );
+        assert_eq!(
+            only(Crossing {
+                off: 0.01,
+                behind: vec![0.05],
+                ..at(0.0)
+            }),
+            None
+        );
+        assert_eq!(span_on_faces(&[], 0.01), None);
+    }
+
+    #[test]
+    fn a_span_runs_along_the_cylinders_axis_and_ends_the_sheet() {
+        let span = [-3.0, 4.0];
+        assert_eq!(span_on_axis(Vec3::X, Vec3::Y, Vec3::Z, span), span);
+        // The axis against the sweep: the same heights told from the other end.
+        assert_eq!(span_on_axis(Vec3::Y, Vec3::X, Vec3::Z, span), [-4.0, 3.0]);
+        assert_eq!(slant(Vec3::Z, Vec3::new(0.0, 0.6, -0.8)), 0.8);
+        // Heights are over the curve's nearest point: 10 up at x = 0, 20 up at x = 5.
+        let curve = [Vec3::new(0.0, 0.0, 10.0), Vec3::new(5.0, 0.0, 20.0)];
+        let past = |x: f64, z: f64| past_span(&curve, Vec3::Z, span, Vec3::new(x, 0.0, z));
+        assert!(!past(1.0, 13.0) && past(1.0, 15.0) && past(1.0, 6.0));
+        assert!(!past(4.0, 23.0) && past(4.0, 13.0));
+        assert!(!past_span(&[], Vec3::Z, span, Vec3::X));
+    }
+
+    #[test]
     fn a_bezier_extrudes_past_the_box() {
         let ctrl = [
             [0.0, 0.0, 0.0, 1.0],

@@ -1,29 +1,29 @@
 Solidsync-Patch: 0026 wall-plane-min-radius
 Crate: upstream/kernel-core
 What: Adds the least inward radius of curvature of a planar profile and of a wall extruded from one: `min_offset_radius`, `wall_inward_min_radius` and `wall_and_plane_min_radius`.
-Refreshed-At: 643b185a3f785f4c4a860adfb9b38850d3d722bc
+Refreshed-At: 0db854caa3cfd1ff76abb815bbcfdec08e13965e
 Why: Fab refuses an oversized bevel on a spline rim at once and names the size that fits. Patch 0030 judges the rolling ball by the same radius.
 Guard: makepad-csg-brep-kernel-core/lib::the_least_inward_radius_is_where_the_offset_folds; makepad-csg-brep-model/lib::ellipse_near_curvature_limit_builds_compact_and_overflow_refuses_instantly
 Upstreamable: yes: read-only queries on the closed form's own profile
-Files: src/blend/fillet_section/wall_plane.rs base=38ecc20dad04518195b6bbe368ee5db71d68794ed04fd6d4406fa66409bdc9c6 result=f2bb0d74433e15971b1a469827702300d50d48117da9606fb4cb8ea52282336b
-Files: src/nurbs/planar_offset.rs base=3ac631f6140fef3c07688e1d8b4910dc2a66e9d084ecc885291e33ebcc534a7e result=4f846ed7b5bde4970ed31a951723098cb62bb161d0f719412363427b78ebed19
+Files: src/blend/fillet_section/wall_plane.rs base=7a3e1da6c370fb0f75e8f6dd870a0d8d1d92fcd2887bce5e84c02276a246eba0 result=2380427a546a67daee208efcd21fe440c04dd3925b945be4db8e3bdb155c547b
+Files: src/nurbs/planar_offset.rs base=d5c1b2405af6469ff8bacd8e8bdf4380e220f03c9e871c556947b7f0925b2e7d result=5d9bcfd64e49c8fe030ce8c687458a92fb8db800c816fdb9ad2e69fe8804198b
 ---
 diff --git a/src/blend/fillet_section/wall_plane.rs b/src/blend/fillet_section/wall_plane.rs
-index 240e91e..2b3bd32 100644
+index cc0f34c..aecba17 100644
 --- a/src/blend/fillet_section/wall_plane.rs
 +++ b/src/blend/fillet_section/wall_plane.rs
-@@ -48,8 +48,8 @@ use crate::nurbs::b_spline_surface::p1::CanonicalSurfaceData;
+@@ -53,8 +53,8 @@ use crate::nurbs::b_spline_surface::p1::CanonicalSurfaceData;
  use crate::nurbs::b_spline_surface::{BSplineSurface, BSplineSurfaceForm};
  use crate::nurbs::knots::Side;
  use crate::nurbs::planar_offset::{
--    bezier_pieces, certify_offset_piece, elevate_points, fit_planar_offset, profile_on_knots,
--    restrict, PlanarSpline, ProfilePiece,
+-    bezier_pieces, certify_offset_piece, elevate_points, fit_planar_offset, nearest_on_pieces,
+-    profile_on_knots, restrict, split_profile_at, PlanarSpline, ProfilePiece,
 +    bezier_pieces, certify_offset_piece, elevate_points, fit_planar_offset, min_offset_radius,
-+    profile_on_knots, restrict, PlanarSpline, ProfilePiece,
++    nearest_on_pieces, profile_on_knots, restrict, split_profile_at, PlanarSpline, ProfilePiece,
  };
  use crate::surface::procedural_blend::chamfer::ChamferDefinition;
  use crate::surface::procedural_blend::{BlendDefinitionInput, ProceduralBlend};
-@@ -246,6 +246,168 @@ pub struct WallPlaneDirect {
+@@ -256,6 +256,168 @@ pub struct WallPlaneDirect {
      pub uvs: [BSplineCurve; 2],
  }
  
@@ -193,10 +193,10 @@ index 240e91e..2b3bd32 100644
  /// the wall, which support is the plane, the ball centre's height off the plane and the
  /// plane foot's offset from the profile along the profile's right normal, and the profile
 diff --git a/src/nurbs/planar_offset.rs b/src/nurbs/planar_offset.rs
-index dd14aaf..cbb9039 100644
+index c18cd62..d6c4119 100644
 --- a/src/nurbs/planar_offset.rs
 +++ b/src/nurbs/planar_offset.rs
-@@ -716,6 +716,98 @@ pub fn bezier_pieces(c: &PlanarSpline) -> Option<Vec<ProfilePiece>> {
+@@ -765,6 +765,98 @@ pub fn bezier_pieces(c: &PlanarSpline) -> Option<Vec<ProfilePiece>> {
      Some(out)
  }
  
@@ -295,7 +295,7 @@ index dd14aaf..cbb9039 100644
  #[cfg(test)]
  mod tests {
      use super::*;
-@@ -840,4 +932,18 @@ mod tests {
+@@ -889,4 +981,18 @@ mod tests {
          back.swap(1, 4);
          assert!(certify_offset_piece(&bz, &back, -0.995, 1.0e-4).is_none());
      }

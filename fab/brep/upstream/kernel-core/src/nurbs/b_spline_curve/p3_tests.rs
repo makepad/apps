@@ -242,6 +242,71 @@
         }
     }
 
+    /// The parabola `x = y^2 / (2 radius)`, `x` from 0 to `length`, whose least radius of
+    /// curvature is `radius`, at its tip: written with degree 2, or raised to degree 4.
+    fn tip_parabola(dim: u64, length: f64, radius: f64, quartic: bool) -> BSplineCurve {
+        let (l, h) = (length, (2.0 * radius * length).sqrt());
+        let mut c = if quartic {
+            // c1 = (b0 + b1) / 2, c2 = (b0 + 4 b1 + b2) / 6, c3 = (b1 + b2) / 2 of the
+            // quadratic's b0, b1, b2
+            curve(
+                4,
+                &[
+                    [l, -h, 0.0],
+                    [0.0, -h / 2.0, 0.0],
+                    [-l / 3.0, 0.0, 0.0],
+                    [0.0, h / 2.0, 0.0],
+                    [l, h, 0.0],
+                ],
+                &[0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+            )
+        } else {
+            curve(
+                2,
+                &[[l, -h, 0.0], [-l, 0.0, 0.0], [l, h, 0.0]],
+                &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            )
+        };
+        c.dim = dim;
+        c
+    }
+
+    /// #29630: a radius is held to a ten-thousandth of the size of the curve, not of its
+    /// control points' box. The tip is the reported cut's: 2.3931 long with a radius of
+    /// 7.55 * 0.0002 / 4.7862 = 3.1549e-4. Its box has the diagonal
+    /// sqrt(2.3931^2 + 8 * 3.1549e-4 * 2.3931) = 2.3944, so it is held to 2.3944e-4; the
+    /// degree 4 control points are 4/3 as long and gave 3.1918e-4. A tip of radius 2.3e-4 is
+    /// below its curve's own 2.3940e-4 and is reported, with that tolerance, in both forms.
+    #[test]
+    fn issue_29630_a_radius_is_held_to_the_curves_own_size() {
+        let k = Kernel::default();
+        let length = 2.3931;
+        for (dim, test_index) in [(2, 13), (3, 14)] {
+            for quartic in [false, true] {
+                let c = tip_parabola(dim, length, 7.55 * 0.0002 / 4.7862, quartic);
+                let mut list = AssertArray::new();
+                let ok = c.assert_valid(&k, Some(&mut list), true, ObjectKey(1));
+                assert!(ok.unwrap() && list.is_empty(), "{dim}D: {list:?}");
+
+                let radius = 2.3e-4;
+                let c = tip_parabola(dim, length, radius, quartic);
+                let ok = c.assert_valid(&k, Some(&mut list), true, ObjectKey(1));
+                assert!(!ok.unwrap(), "{dim}D, quartic {quartic}");
+                let [report] = list.reports() else {
+                    panic!("{list:?}")
+                };
+                assert_eq!(report.test_index, test_index);
+                assert!((report.value - radius).abs() < 1e-6 * radius, "{report:?}");
+                let tol = (length * length + 8.0 * radius * length).sqrt() / 1e4;
+                // the box is certified from above, to a millionth of the control box a side
+                assert!(
+                    report.tol3d >= tol * (1.0 - 1e-12) && report.tol3d < tol * (1.0 + 1e-5),
+                    "{report:?} against {tol}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn assert_valid_accepts_regular_curvature_and_linear_empty_analysis() {
         let k = Kernel::default();
@@ -1666,6 +1731,7 @@
         EdgeEnds {
             interval: Extent1d::from_raw(interval.0, interval.1),
             faces_tangent: [Ok(faces_tangent), Ok(faces_tangent)],
+            bounds_plane: false,
         }
     }
 
@@ -1711,6 +1777,7 @@
                 }),
                 Ok(true),
             ],
+            bounds_plane: false,
         };
         assert!(c
             .assert_valid_on_edge(&k, None, true, ObjectKey(7), None, Some(&unported))
@@ -1782,10 +1849,15 @@
             let k = Kernel::default();
             assert!(edge_failed_tests(&k, &c, Some(&tangent)).is_empty());
             assert!(edge_failed_tests(&k, &c, Some(&tangent)).is_empty());
-            // on no edge, or on an edge that ends past the curve's end, it still fails
-            assert_eq!(edge_failed_tests(&k, &c, None), vec![radius_test]);
+            // on no edge, or on an edge that ends past the curve's end, it still fails: its
+            // coincident end pair (test 4, as test 3 at a start; SCX catalogue 139) and the
+            // radius there
+            assert_eq!(edge_failed_tests(&k, &c, None), vec![4, radius_test]);
             let longer = ends((0.0, 1.25), true);
-            assert_eq!(edge_failed_tests(&k, &c, Some(&longer)), vec![radius_test]);
+            assert_eq!(
+                edge_failed_tests(&k, &c, Some(&longer)),
+                vec![4, radius_test]
+            );
         }
     }
 
@@ -1813,6 +1885,198 @@
         let on_edge = edge_failed_tests(&k, &c, Some(&tangent));
         assert!(on_edge.contains(&3), "{on_edge:?}");
         assert_eq!(edge_failed_tests(&k, &c, None), on_edge);
+        // nor on a planar face's boundary
+        let planar = EdgeEnds {
+            bounds_plane: true,
+            ..ends((0.0, 1.0), false)
+        };
+        assert!(!is_zero_speed_tangent_end(&c, 0, EFF_ZERO, Some(&planar)).unwrap());
+        assert_eq!(edge_failed_tests(&k, &c, Some(&planar)), on_edge);
+    }
+
+    /// SCX catalogue 139: the WR-668 fault curve reversed, `(1,1) (1,0) (0,0) (0,0) (0,0)`,
+    /// has its coincident control points (and vanishing second derivative) at its end, and
+    /// fails test 4 there as the forward curve fails test 3 at its start; it passed with no
+    /// failed test. A zero-speed tangent end at the end still passes, as at the start.
+    #[test]
+    fn coincident_end_control_points_fail_at_the_end_as_at_the_start() {
+        let k = Kernel::default();
+        let kn = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+        let mut pts = [
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+        ];
+        assert!(edge_failed_tests(&k, &curve(4, &pts, &kn), None).contains(&3));
+        pts.reverse();
+        let failed = edge_failed_tests(&k, &curve(4, &pts, &kn), None);
+        assert!(failed.contains(&4), "{failed:?}");
+
+        let a = 5e-5;
+        let p = [
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [1.0 / 3.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+        ];
+        let lerp = |x: [f64; 3], y: [f64; 3]| {
+            [
+                (1.0 - a) * x[0] + a * y[0],
+                (1.0 - a) * x[1] + a * y[1],
+                0.0,
+            ]
+        };
+        let mut z = [
+            p[0],
+            lerp(p[0], p[1]),
+            lerp(p[1], p[2]),
+            lerp(p[2], p[3]),
+            p[3],
+        ];
+        z.reverse();
+        let reversed = curve(3, &z, &[0.0, 0.0, 0.0, 0.0, 1.0 - a, 1.0, 1.0, 1.0, 1.0]);
+        let tangent = ends((0.0, 1.0), true);
+        assert_eq!(
+            edge_failed_tests(&k, &reversed, Some(&tangent)),
+            Vec::<u64>::new()
+        );
+    }
+
+    /// tangency-labs/solidcraft#26442: a zero-speed end at a vertex of an edge bounding a
+    /// planar face is no kink whatever the angle between the edge's faces (a letter's
+    /// outline whose cubics have the handle on a shared point collapsed, extruded: the
+    /// cap and the wall meet square). [`zero_speed_end_curve`] and its reverse, as a 3D
+    /// curve (test 14) and a UV trim (test 13): tests 3 and 14 at its start pass, and
+    /// the radius test at its end. At no end of the edge, or on an edge bounding no
+    /// plane with its faces at an angle, they still fail, as
+    /// `wr_668_zero_speed_tangent_end_is_no_kink` has it.
+    #[test]
+    fn a_translated_collapsed_glyph_handle_clears_its_stretch() {
+        let k = Kernel::default();
+        for z in [0.0, 3.0] {
+            let c = curve(
+                3,
+                &[
+                    [0.0, 0.0, z],
+                    [6.0, 0.0, z],
+                    [10.0, 10.0, z],
+                    [10.0, 10.0, z],
+                ],
+                &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            );
+            let tol = 1e-4;
+            let len = zero_speed_radius_stretch(&c, 1, tol).unwrap().unwrap();
+            assert!(stretch_clears(&k, &c, None, &c.natural_interval(), 1, len, tol).unwrap());
+        }
+    }
+
+    #[test]
+    fn a_planar_boundary_reports_a_turn_inside_its_zero_speed_stretch() {
+        // Power coefficients (t², t³ - 2500t⁴ + 1995t⁵, 0), converted
+        // to degree-five Bernstein coefficients using binomial ratios.
+        let c = curve(
+            5,
+            &[
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [0.1, 0.0, 0.0],
+                [0.3, 0.1, 0.0],
+                [0.6, -499.6, 0.0],
+                [1.0, -504.0, 0.0],
+            ],
+            &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+        );
+        let planar = EdgeEnds {
+            bounds_plane: true,
+            ..ends((0.0, 1.0), false)
+        };
+        let failures = edge_failed_tests(&Kernel::default(), &c, Some(&planar));
+        assert!(failures.contains(&14), "{failures:?}");
+    }
+
+    #[test]
+    fn a_surface_trim_reports_a_turn_inside_its_zero_speed_stretch() {
+        let k = Kernel::default();
+        let plane = Surface::from(
+            crate::nurbs::b_spline_surface::BSplineSurface::create_bilinear_surface(
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Vec3::new(1.0, 1.0, 0.0),
+            )
+            .unwrap(),
+        );
+        // The plane is isometric: the image is exactly (t², t³-2500t⁴+1995t⁵).
+        let sharp = uv_bezier(&[
+            [0.0, 0.0],
+            [0.0, 0.0],
+            [0.1, 0.0],
+            [0.3, 0.1],
+            [0.6, -499.6],
+            [1.0, -504.0],
+        ]);
+        let planar = EdgeEnds {
+            bounds_plane: true,
+            ..ends((0.0, 1.0), false)
+        };
+        let failures = |trim: &BSplineCurve| {
+            let mut list = AssertArray::new();
+            trim.assert_valid_on_edge(
+                &k,
+                Some(&mut list),
+                true,
+                ObjectKey(7),
+                Some(&plane),
+                Some(&planar),
+            )
+            .unwrap();
+            (0..list.len())
+                .filter_map(|i| list.get(i).map(|r| r.test_index))
+                .collect::<Vec<_>>()
+        };
+        let bad = failures(&sharp);
+        assert!(bad.contains(&13), "{bad:?}");
+        // Genuine collapsed cubic: its vanishing endpoint radius is legitimate.
+        let trim = uv_bezier(&[[0.0, 0.0], [0.0, 0.0], [1.0 / 3.0, 0.0], [1.0, 1.0]]);
+        let good = failures(&trim);
+        assert!(good.is_empty(), "{good:?}");
+    }
+
+    #[test]
+    fn a_zero_speed_end_bounding_a_plane_is_no_kink() {
+        let k = Kernel::default();
+        let planar = EdgeEnds {
+            bounds_plane: true,
+            ..ends((0.0, 1.0), false)
+        };
+        let c = zero_speed_end_curve();
+        assert!(is_zero_speed_tangent_end(&c, 0, 1e-15, Some(&planar)).unwrap());
+        assert!(!is_zero_speed_tangent_end(&c, 1, 1e-15, Some(&planar)).unwrap());
+        assert!(edge_failed_tests(&k, &c, Some(&planar)).is_empty());
+        let inner = EdgeEnds {
+            bounds_plane: true,
+            ..ends((0.25, 1.0), false)
+        };
+        assert_eq!(edge_failed_tests(&k, &c, Some(&inner)), vec![3, 14]);
+        assert_eq!(
+            edge_failed_tests(&k, &c, Some(&ends((0.0, 1.0), false))),
+            vec![3, 14]
+        );
+        for (dim, radius_test) in [(3, 14), (2, 13)] {
+            let c = zero_speed_at_end_curve(dim);
+            assert!(is_zero_speed_tangent_end(&c, 1, 1e-15, Some(&planar)).unwrap());
+            assert!(edge_failed_tests(&k, &c, Some(&planar)).is_empty());
+            let longer = EdgeEnds {
+                bounds_plane: true,
+                ..ends((0.0, 1.25), false)
+            };
+            assert_eq!(
+                edge_failed_tests(&k, &c, Some(&longer)),
+                vec![4, radius_test]
+            );
+        }
     }
 
     #[test]
@@ -2052,6 +2316,36 @@
         assert_cut_exactly(&k, &c, &pieces);
     }
 
+    /// #15301: `x = 3t - t^3`, `y = h t^3`, with `h = 0.01`. The radius of curvature is
+    /// `|C'|^3 / |C' x C''| = 1.5 ((1 - t^2)^2 + h^2 t^4)^1.5 / (h t)`: smallest at
+    /// `1 - t = 5 h^2 / 12 = 4.2e-5` to first order, inside the curve, where it is
+    /// `1.5 h^2 = 1.5e-4`, below the curve's size (2) over 1e4.
+    const BESIDE_END: [[f64; 3]; 4] = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [2.0, 0.0, 0.0],
+        [2.0, 0.01, 0.0],
+    ];
+
+    #[test]
+    fn a_cubic_that_turns_sharply_beside_an_end_is_cut_there_exactly() {
+        let k = Kernel::default();
+        let mut reversed = BESIDE_END;
+        reversed.reverse();
+        for (pts, bend) in [(BESIDE_END, 1.0 - 4.2e-5), (reversed, 4.2e-5)] {
+            let c = curve(3, &pts, &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]);
+            let (small, at) = c.read_small_radius(&k).unwrap();
+            assert_eq!(small, SmallRadius::Elsewhere);
+            let at = at.expect("the bend is inside the curve");
+            assert!((at - bend).abs() < 1e-5, "{at}");
+            let pieces = c.split_sharp_ends(&k).unwrap().expect("cut");
+            assert_cut_exactly(&k, &c, &pieces);
+            for p in &pieces {
+                assert!(p.assert_valid(&k, None, false, ObjectKey(0)).unwrap());
+            }
+        }
+    }
+
     #[test]
     fn a_cubic_that_turns_sharply_inside_is_not_cut() {
         // (0, 0), (10, 10), (e, 10), (10, 0): at t = 1/2 the velocity is (0.75 e, 0) and the
@@ -2062,6 +2356,7 @@
         let pts = [[0.0, 0.0], [10.0, 10.0], [0.01, 10.0], [10.0, 0.0]].map(|[x, y]| [x, y, 0.0]);
         let c = curve(3, &pts, &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]);
         assert_eq!(c.small_radius(&k).unwrap(), SmallRadius::Elsewhere);
+        // no piece at an end both holds the bend and passes
         assert!(c.split_sharp_ends(&k).unwrap().is_none());
     }
 

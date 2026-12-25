@@ -134,6 +134,20 @@ pub fn guarded<T>(stack: usize, cancel: &CancelToken, tick: Option<fn()>, f: imp
     result
 }
 
+/// `work`, the kernel's share for a pool's worker, on a thread with the kernel's stack and its
+/// limit armed; the calling thread waits. False where it panicked or reached the limit (the
+/// kernel then works the share out on its own thread), or where the thread did not start.
+pub fn on_helper_stack(work: &(dyn Fn() + Sync)) -> bool {
+    std::thread::scope(|scope| {
+        let helper = std::thread::Builder::new().name("brep-helper".into()).stack_size(stack_size()).spawn_scoped(scope, || {
+            let _floor = arm_stack(stack_size() - STACK_MARGIN);
+            let _observer = makepad_hooks::set_poll_observer(observe_poll);
+            catch_unwind(AssertUnwindSafe(work)).is_ok()
+        });
+        helper.is_ok_and(|h| h.join().unwrap_or(false))
+    })
+}
+
 /// `f` with its panics as errors (a cancel too), inside a [`guarded`] call: for work whose
 /// failure need not end the call (the faces' names a listing can do without).
 pub(crate) fn caught<T>(f: impl FnOnce() -> Result<T, BrepError>) -> Result<T, BrepError> {

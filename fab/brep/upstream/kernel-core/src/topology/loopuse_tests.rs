@@ -699,7 +699,7 @@
                 expected,
             );
             assert_eq!(
-                QueryTopology::Mutable(&mut b)
+                QueryTopology::Mutable((&mut b).into())
                     .ensure_trim_curve(&k, edgeuse)
                     .unwrap(),
                 expected,
@@ -720,6 +720,38 @@
             prepared,
             uv_corner_boundaries(&k, &mut b, LoopId::from_index(0), &domain, 1e-6).unwrap(),
         );
+    }
+
+    #[test]
+    fn collect_edgeuses_skips_unchanged_owner_writes_and_updates_changed_owners() {
+        let mut b = square(0.0);
+        // Edgeuses 0, 2, 4, 6 already belong to `lu(0)`: re-collecting them must keep
+        // owners intact and avoid logging spurious geometry writes.
+        b.mark_geometry_writes(1);
+        collect_edgeuses(&mut b, lu(0), Some(eu(0))).unwrap();
+        let written_unchanged = b.geometry_written(1).unwrap();
+        assert!(
+            written_unchanged.edgeuses.is_empty(),
+            "re-collecting unchanged edgeuse owners must not record edgeuse writes"
+        );
+        for idx in [0, 2, 4, 6] {
+            assert_eq!(
+                b.edgeuse(eu(idx)).unwrap().owner,
+                EdgeuseOwner::Loopuse(Some(lu(0)))
+            );
+        }
+
+        // Re-collecting them onto `lu(1)` must update every edgeuse owner.
+        b.mark_geometry_writes(2);
+        collect_edgeuses(&mut b, lu(1), Some(eu(0))).unwrap();
+        let written_changed = b.geometry_written(2).unwrap();
+        assert_eq!(written_changed.edgeuses.len(), 4);
+        for idx in [0, 2, 4, 6] {
+            assert_eq!(
+                b.edgeuse(eu(idx)).unwrap().owner,
+                EdgeuseOwner::Loopuse(Some(lu(1)))
+            );
+        }
     }
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

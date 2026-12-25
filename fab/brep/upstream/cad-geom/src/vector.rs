@@ -134,6 +134,65 @@ pub fn length(v: [f64; 3]) -> f64 {
     non_negative_sqrt(length_squared(v))
 }
 
+/// The cosine of the angle between directions `a` and `b`: the dot product of their units
+/// ([`length_and_unit`]). `None` for a `min_length` that is negative or not finite, a direction
+/// that is not finite or no longer than `min_length`, or a cosine that is not finite.
+#[must_use]
+pub fn direction_cosine(a: [f64; 3], b: [f64; 3], min_length: f64) -> Option<f64> {
+    if !min_length.is_finite() || min_length < 0.0 {
+        return None;
+    }
+    let (la, a) = length_and_unit(a)?;
+    let (lb, b) = length_and_unit(b)?;
+    if !la.is_finite() || !lb.is_finite() || la <= min_length || lb <= min_length {
+        return None;
+    }
+    let cosine = dot(a, b);
+    cosine.is_finite().then_some(cosine)
+}
+
+/// Whether two 3D directions agree within cosine threshold `min_cos` (`a·b >= min_cos`, or
+/// `|a·b| >= min_cos` when `unsigned` is true).
+#[must_use]
+pub fn directions_aligned(a: [f64; 3], b: [f64; 3], min_cos: f64, unsigned: bool) -> bool {
+    let d = dot(a, b);
+    let score = if unsigned { d.abs() } else { d };
+    score >= min_cos
+}
+
+/// The largest distance from `p` to a point of the box `[lo, hi]` (`lo <= hi` on each axis): the
+/// distance to the farthest of its eight corners, which on each axis is the bound farther from
+/// `p`.
+#[must_use]
+pub fn box_far_distance(lo: [f64; 3], hi: [f64; 3], p: [f64; 3]) -> f64 {
+    let far = |lo: f64, hi: f64, x: f64| {
+        if (x - lo).abs() >= (hi - x).abs() {
+            x - lo
+        } else {
+            hi - x
+        }
+    };
+    length([
+        far(lo[0], hi[0], p[0]),
+        far(lo[1], hi[1], p[1]),
+        far(lo[2], hi[2], p[2]),
+    ])
+}
+
+/// The largest distance from `p` to a point of the box with opposite corners `a` and `b` (each
+/// axis's two coordinates taken in either order): [`box_far_distance`]. `None` for a coordinate
+/// that is not finite.
+#[must_use]
+pub fn box_max_distance_to_point(a: [f64; 3], b: [f64; 3], p: [f64; 3]) -> Option<f64> {
+    let finite = |v: [f64; 3]| v[0].is_finite() && v[1].is_finite() && v[2].is_finite();
+    if !finite(a) || !finite(b) || !finite(p) {
+        return None;
+    }
+    let order = |a: f64, b: f64| if a > b { (b, a) } else { (a, b) };
+    let ((x0, x1), (y0, y1), (z0, z1)) = (order(a[0], b[0]), order(a[1], b[1]), order(a[2], b[2]));
+    Some(box_far_distance([x0, y0, z0], [x1, y1, z1], p))
+}
+
 /// `v` made unit, or `[0, 0, 1]` for a squared length below [`EFF_ZERO_SQ`].
 #[must_use]
 pub fn unit_or_z(v: [f64; 3]) -> [f64; 3] {
@@ -284,6 +343,19 @@ pub fn parallel_sense(
     (parallel, anti)
 }
 
+/// Whether `dir` is parallel (either way) or square to at least one of `normals`, each to within
+/// `tol` radians: its angle to the normal is within `tol` of 0, of a right angle or of a half
+/// turn. `false` for no normals, or for a `dir` (or the normal) of no length, by
+/// [`angle_between`] with a squared zero of `1e-24`.
+#[must_use]
+pub fn square_or_parallel_to_any(dir: [f64; 3], normals: &[[f64; 3]], tol: f64) -> bool {
+    use core::f64::consts::{FRAC_PI_2, PI};
+    normals.iter().any(|&n| {
+        angle_between(dir, n, 1e-24)
+            .is_some_and(|a| a <= tol || a >= PI - tol || (a - FRAC_PI_2).abs() <= tol)
+    })
+}
+
 /// `v` with the sense of `like`: itself, or reversed when they point against each other. `None`
 /// for numbers that are not finite or either of no length. `zero_sq` as for [`angle_between`].
 #[must_use]
@@ -299,3 +371,121 @@ pub fn with_sense_of(v: [f64; 3], like: [f64; 3], zero_sq: f64) -> Option<[f64; 
     let anti = parallel_sense(scale(v), scale(like), 0.0, zero_sq).1?;
     Some(if anti { [-v[0], -v[1], -v[2]] } else { v })
 }
+
+/// The unit direction from `from` to `to`; `None` when they are one point (as [`unit`]) or a
+/// coordinate is not finite.
+#[must_use]
+pub fn direction_between(from: [f64; 3], to: [f64; 3]) -> Option<[f64; 3]> {
+    length_and_unit(sub(to, from)).map(|(_, u)| u)
+}
+
+/// How far a curve reaches along a unit direction, measured from the origin: its nearest and its
+/// furthest point's [`dot`] with the direction, and the furthest point itself.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Reach {
+    /// The least `p · direction` over the curve.
+    pub near: f64,
+    /// The greatest `p · direction` over the curve.
+    pub far: f64,
+    /// A point of the curve where `far` is reached.
+    pub at_far: [f64; 3],
+}
+
+/// The [`Reach`] of a set of points (a line's two ends, a polyline's vertices): `None` for no
+/// points or a value that is not finite. Of points that reach equally far, the first is `at_far`.
+#[must_use]
+pub fn reach_along(points: &[[f64; 3]], direction: [f64; 3]) -> Option<Reach> {
+    let mut reach: Option<Reach> = None;
+    for &p in points {
+        let d = dot(p, direction);
+        if !d.is_finite() {
+            return None;
+        }
+        reach = Some(match reach {
+            None => Reach {
+                near: d,
+                far: d,
+                at_far: p,
+            },
+            Some(r) => Reach {
+                near: r.near.min(d),
+                far: if d > r.far { d } else { r.far },
+                at_far: if d > r.far { p } else { r.at_far },
+            },
+        });
+    }
+    reach
+}
+
+/// The exact [`Reach`] of an arc of a circle along the unit `direction`, in closed form: the arc
+/// runs counter-clockwise about the unit `axis`, through `span` radians (a full turn for a whole
+/// circle), on the circle of `center` and `radius`, from one of `ends` to the other through `mid`,
+/// the point halfway along it. Its extremes are the circle's own (the centre plus or minus
+/// `radius` along the part of `direction` square to the axis) where those lie on the arc, else its
+/// ends. Which end the arc starts from is the one that, turned by `span`, lands within `tol` of
+/// the other and passes `mid` halfway; `None` when neither does, or for numbers that are not
+/// finite.
+#[must_use]
+pub fn arc_reach_along(
+    center: [f64; 3],
+    axis: [f64; 3],
+    radius: f64,
+    span: f64,
+    ends: [[f64; 3]; 2],
+    mid: [f64; 3],
+    direction: [f64; 3],
+    tol: f64,
+) -> Option<Reach> {
+    if !(radius.is_finite() && radius > 0.0 && span.is_finite() && span > 0.0 && tol.is_finite()) {
+        return None;
+    }
+    let tau = 2.0 * core::f64::consts::PI;
+    // The point at angle `t` from the start direction `s` (unit, square to the axis).
+    let at = |s: [f64; 3], t: f64| {
+        let w = cross(axis, s);
+        let (sin, cos) = crate::det::sin_cos(t);
+        add(
+            center,
+            add(scaled(s, radius * cos), scaled(w, radius * sin)),
+        )
+    };
+    let start_dir = |p: [f64; 3]| {
+        let v = sub(p, center);
+        unit(sub(v, scaled(axis, dot(v, axis))))
+    };
+    let close = |a: [f64; 3], b: [f64; 3]| length_squared(sub(a, b)) <= tol * tol;
+    let lands = |from: [f64; 3], to: [f64; 3]| {
+        start_dir(from).filter(|&s| close(at(s, span), to) && close(at(s, span / 2.0), mid))
+    };
+    let s = if span >= tau - 1e-12 {
+        start_dir(ends[0])?
+    } else {
+        match lands(ends[0], ends[1]) {
+            Some(s) => s,
+            None => lands(ends[1], ends[0])?,
+        }
+    };
+    let w = cross(axis, s);
+    // `p(t) · d = c · d + r (cos t (s · d) + sin t (w · d))`: greatest at `atan2(w · d, s · d)`.
+    let (a, b) = (dot(s, direction), dot(w, direction));
+    let mut angles = vec![0.0, span.min(tau)];
+    if crate::det::hypot(a, b) * radius > 0.0 {
+        let top = crate::det::atan2(b, a).rem_euclid(tau);
+        for t in [top, (top + core::f64::consts::PI).rem_euclid(tau)] {
+            if t <= span {
+                angles.push(t);
+            }
+        }
+    }
+    let points: Vec<[f64; 3]> = angles.iter().map(|&t| at(s, t)).collect();
+    reach_along(&points, direction)
+}
+
+#[cfg(test)]
+#[path = "vector__select_tests.rs"]
+mod select_tests;
+
+#[cfg(test)]
+#[path = "vector__alignment_tests.rs"]
+mod alignment_tests;
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

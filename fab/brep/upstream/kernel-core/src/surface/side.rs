@@ -362,7 +362,8 @@ fn differenced(
             "the net's differences are not bounded",
         ));
     }
-    Ok((BSplineSurface::from_gw_nurb(&out), shift))
+    // on the net's own knots: the window and the ends measured were read on those
+    Ok((BSplineSurface::keeping_knots(&out), shift))
 }
 
 /// A rational Bezier piece in homogeneous coordinates `(w x, w y, w z, w)`.
@@ -761,40 +762,52 @@ impl PieceBounds {
 /// The piece `[lo, hi]` of `[0, 1]` of a Bezier piece (de Casteljau at `hi`, then the left
 /// part's right at `lo / hi`): `2 p` levels.
 fn cut(piece: &[[f64; 4]], lo: f64, hi: f64) -> Piece {
-    let split = |c: &[[f64; 4]], t: f64, left: bool| -> Piece {
-        let mut level = c.to_vec();
-        let (mut l, mut r) = (Vec::new(), Vec::new());
-        while let (Some(&f), Some(&e)) = (level.first(), level.last()) {
-            l.push(f);
-            r.push(e);
-            level = level
-                .iter()
-                .zip(level.iter().skip(1))
-                .map(|(x, y)| {
-                    let mut c = [0.0; 4];
-                    for (ci, (xi, yi)) in c.iter_mut().zip(x.iter().zip(y)) {
-                        *ci = xi * (1.0 - t) + yi * t;
-                    }
-                    c
-                })
-                .collect();
-        }
-        r.reverse();
-        if left {
-            l
-        } else {
-            r
-        }
-    };
-    let mut c = if hi < 1.0 {
-        split(piece, hi, true)
-    } else {
-        piece.to_vec()
-    };
-    if lo > 0.0 {
-        c = split(&c, lo / hi, false);
-    }
+    let mut c = Piece::new();
+    cut_into(piece, lo, hi, &mut c);
     c
+}
+
+/// [`cut`] into `c`, whose room is used again: the length's measure cuts thousands of leaves.
+/// Each level is written over the one before it, from the end whose points are still needed
+/// last, so every point is the one the levels kept apart give.
+fn cut_into(piece: &[[f64; 4]], lo: f64, hi: f64, c: &mut Piece) {
+    fn between(x: &[f64; 4], y: &[f64; 4], t: f64) -> [f64; 4] {
+        let mut c = [0.0; 4];
+        for (ci, (xi, yi)) in c.iter_mut().zip(x.iter().zip(y)) {
+            *ci = xi * (1.0 - t) + yi * t;
+        }
+        c
+    }
+    c.clear();
+    c.extend_from_slice(piece);
+    let levels = c.len();
+    if hi < 1.0 {
+        // the left part: the first point of each level stays at that level's place
+        for level in 1..levels {
+            let mut points = c.iter_mut().skip(level - 1).rev();
+            let Some(mut y) = points.next() else {
+                break;
+            };
+            for x in points {
+                *y = between(x, y, hi);
+                y = x;
+            }
+        }
+    }
+    if lo > 0.0 {
+        let t = lo / hi;
+        // the right part: the last point of each level stays, counted from the end
+        for level in 1..levels {
+            let mut points = c.iter_mut().take(levels + 1 - level);
+            let Some(mut x) = points.next() else {
+                break;
+            };
+            for y in points {
+                *x = between(x, y, t);
+                x = y;
+            }
+        }
+    }
 }
 
 /// The Bezier pieces of the iso curve of `form` at `fixed` (constant v when `along_u`, else
@@ -1144,6 +1157,7 @@ impl Surface {
         let (mut chord_cuts, mut polygon_cuts, mut moved) = (0.0_f64, 0.0_f64, 0.0_f64);
         let mut offset = 0.0_f64;
         let mut converged = true;
+        let (mut leaf, mut pts) = (Piece::new(), Vec::<Vec3>::new());
         for piece in &pieces {
             // a weight not proved positive past the rounding: no measurement
             let Some(bounds) = PieceBounds::of(piece, made, made_w) else {
@@ -1162,8 +1176,9 @@ impl Surface {
             let mut piece_polygons = 0.0_f64;
             let mut work = vec![(0.0_f64, 1.0_f64)];
             while let Some((a, b)) = work.pop() {
-                let leaf = cut(piece, a, b);
-                let pts: Vec<Vec3> = leaf.iter().map(|h| euclid(*h)).collect();
+                cut_into(piece, a, b, &mut leaf);
+                pts.clear();
+                pts.extend(leaf.iter().map(|h| euclid(*h)));
                 let (Some(first), Some(last)) = (pts.first(), pts.last()) else {
                     continue;
                 };

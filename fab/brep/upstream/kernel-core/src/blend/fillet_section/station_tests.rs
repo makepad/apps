@@ -2,6 +2,7 @@
     use super::super::series::{MAX_E, STORE_E};
     use super::*;
     use crate::blend::fillet_section::interval::Ivl;
+    use crate::blend::fillet_section::shared_profile::SharedProfile;
     use crate::geom::extent2d::Extent2d;
     use crate::math::det;
     use crate::math::Vec2;
@@ -170,12 +171,59 @@
         cosine.set(1, 0, 1.0);
         sine.set(1, 0, -1.0 / root3);
         let d = 0.2;
-        let radius = equal_setback_radius(&[first, second], [1.0, -1.0], d, tr).unwrap();
+        let [radius, _] = equal_setback_radius(&[first, second], [1.0, -1.0], [d; 2], tr).unwrap();
         // The signed cosine is -1/2. The radius is d/sqrt(3), and
         // differentiating its squared constraint gives dr/dq = r/(1-q^2).
         let expected = d / root3;
         assert!((radius.at(0, 0) - expected).abs() < 1.0e-15);
         assert!((radius.at(1, 0) + 4.0 * expected / 3.0).abs() < 1.0e-15);
+    }
+
+    /// The offsets of a held distance and angle as a series are the chamfer's own at the wedge
+    /// ([`HeldAngle::station_offsets`]), with their derivative, and enclosed over a range.
+    #[test]
+    fn a_held_angle_uses_the_oriented_wedge_and_its_derivative() {
+        let tr = Trunc::new(1, 0).unwrap();
+        let normal = |x, y| VSer::constant(V3 { x, y, z: 0.0 });
+        // (at the last wedge the angle is below its lean: the distance's offset is negative)
+        for (second, [c, s]) in [
+            (false, [0.28, 0.96]),
+            (true, [0.28, 0.96]),
+            (false, [-0.96, 0.28]),
+            (true, [-0.96, 0.28]),
+        ] {
+            let held = HeldAngle {
+                distance: 0.4,
+                angle: 0.5,
+                second,
+            };
+            let mut turned = normal(c, s);
+            let [cosine, sine, _] = &mut turned.a;
+            cosine.set(1, 0, s);
+            sine.set(1, 0, -c);
+            let r = held_angle_radius(&[normal(1.0, 0.0), turned], [1.0, 1.0], held, tr).unwrap();
+            let (want, slope) = held.station_offsets(c).unwrap();
+            assert_eq!(want[usize::from(second)] > 0.0, c > 0.0);
+            for i in 0..2 {
+                assert!((r[i].at(0, 0) - want[i]).abs() < 1e-14);
+                assert!((r[i].at(1, 0) - s * slope[i]).abs() < 1e-12);
+            }
+            let wide = |x, y| {
+                VSer::constant(V3 {
+                    x,
+                    y,
+                    z: Ivl::from(0.0),
+                })
+            };
+            let normals = [
+                wide(Ivl::from(1.0), Ivl::from(0.0)),
+                wide(Ivl::new(c - 0.01, c + 0.01), Ivl::new(s - 0.01, s + 0.01)),
+            ];
+            let r = held_angle_radius(&normals, [1.0, 1.0], held, Trunc::new(0, 0).unwrap());
+            for (r, want) in r.unwrap().iter().zip(want) {
+                assert!(r.at(0, 0).lo <= want && want <= r.at(0, 0).hi);
+            }
+        }
     }
 
     #[test]
@@ -191,14 +239,14 @@
         let first = normal(Ivl::from(1.0), Ivl::from(0.0));
         let second = normal(Ivl::new(0.4, 0.6), Ivl::new(0.8, 0.92));
         let d = 0.2;
-        let radius = equal_setback_radius(&[first.clone(), second], [1.0, 1.0], d, tr)
-            .unwrap()
+        let radius = equal_setback_radius(&[first.clone(), second], [1.0, 1.0], [d; 2], tr)
+            .unwrap()[0]
             .at(0, 0);
         assert!(radius.lo <= d * (7.0_f64 / 3.0).sqrt());
         assert!(radius.hi >= 2.0 * d);
         // A box reaching the degenerate wedge cannot prove a radius there.
         let second = normal(Ivl::new(0.9, 1.0), Ivl::new(0.0, 0.44));
-        assert!(equal_setback_radius(&[first, second], [1.0, 1.0], d, tr).is_err());
+        assert!(equal_setback_radius(&[first, second], [1.0, 1.0], [d; 2], tr).is_err());
     }
 
     #[test]
@@ -617,7 +665,7 @@
             side: [1.0, -1.0],
             hold,
             law: law.then_some(&law_ser),
-            equal_setback: None,
+            rule: None,
         };
         let near = [
             offset_near_focal(p0, offset_d0(&sys, r[0], 1.0)),
@@ -676,7 +724,11 @@
         .unwrap();
         let sx = [u, v, 0.4, 0.7].map(Ser::constant);
         let law = Ser::constant(0.85);
-        for (law, equal_setback) in [(None, None), (Some(&law), None), (None, Some(0.75))] {
+        for (law, rule) in [
+            (None, None),
+            (Some(&law), None),
+            (None, Some(StationRule::EqualSetback([0.75; 2]))),
+        ] {
             let sys = GnSystem {
                 p: [&curved, &flat],
                 leader: VSer::constant(V3 {
@@ -693,7 +745,7 @@
                 side: [-1.0, 1.0],
                 hold: false,
                 law,
-                equal_setback,
+                rule,
             };
             let (point, _) = gn_evaluate(&sys, &sx, Trunc::new(0, 0).unwrap()).unwrap();
             let (residual, _) = gn_linearize(&sys, &sx).unwrap();
@@ -762,6 +814,263 @@
             )
         );
         assert_eq!(error.upstream_status(), Some(crate::error::SM_ERR));
+    }
+
+    /// A constant Cartesian coordinate has zero derivative, even on a short
+    /// span and after rational quotient conversion. The short span is the
+    /// continuation after a double knot; keep that piece just below v=1 too.
+    #[test]
+    fn short_span_homogeneous_differences_preserve_constant_coordinate() {
+        let end = 1.00002_f64;
+        let u = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let v = vec![0.0, 0.0, 0.0, 1.0, 1.0, end, end, end];
+        let mut pw = Vec::new();
+        for i in 0..3 {
+            let w = if i == 1 { 0.5 } else { 1.0 };
+            for j in 0..5 {
+                pw.extend_from_slice(&[f64::from(i) * w, 19.123456789 * w, f64::from(j) * w, w]);
+            }
+        }
+        let n = Nurbs {
+            p: 2,
+            q: 2,
+            nu: 3,
+            nv: 5,
+            u,
+            v,
+            pw,
+        };
+        let mut mirrored = Vec::new();
+        for j in 0..n.nv {
+            for i in 0..n.nu {
+                let at = 4 * (i * n.nv + j);
+                mirrored.extend_from_slice(&n.pw[at..at + 4]);
+            }
+        }
+        let m = Nurbs {
+            p: n.q,
+            q: n.p,
+            nu: n.nv,
+            nv: n.nu,
+            u: n.v.clone(),
+            v: n.u.clone(),
+            pw: mirrored,
+        };
+        for t in [1.0 - 5e-13, 1.0, 1.0 + 5e-13, 1.00001] {
+            for (net, ku, kv, u, v, a, b) in
+                [(&n, 2, 4, 0.6945, t, 0, 1), (&m, 4, 2, t, 0.6945, 1, 0)]
+            {
+                let p0 = nurbs_partials::<f64>(net, ku, kv, u, v, 0);
+                let f = nurbs_partials::<f64>(net, ku, kv, u, v, 3);
+                let e = nurbs_partials::<Ivl>(net, ku, kv, Ivl::from(u), Ivl::from(v), 3);
+                assert_eq!(p0.at(0, 0), f.at(0, 0));
+                for (p, q) in [(a, b), (1, 1), (2 * a, 2 * b), (3 * a, 3 * b)] {
+                    let actual = f.at(p, q).y;
+                    let bound = e.at(p, q).y;
+                    assert!(actual.abs() < 1e-12, "{p},{q} at {t}: {actual}");
+                    assert!(
+                        bound.lo <= 0.0 && 0.0 <= bound.hi,
+                        "{p},{q} at {t}: {bound:?}"
+                    );
+                }
+                let want = 2.0 / (end - 1.0);
+                let z = f.at(a, b).z;
+                let iz = e.at(a, b).z;
+                assert!((z - want).abs() <= 1e-10 * want);
+                assert!(iz.lo <= want && want <= iz.hi);
+            }
+        }
+    }
+
+    /// Solver-level regression and negative controls for #35734: a rational
+    /// degree-(2,2) support with a short 2e-5 extension span after a double
+    /// knot at v=1 solves cleanly on the pinned continuation piece, while
+    /// nearby incompatible-offset (residual > tol) and non-convergent
+    /// (residual <= tol, step > `STATION_STEP`) stations still refuse at 50 steps.
+    #[test]
+    fn short_span_sided_station_converges_and_invalid_stations_refuse() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+
+        let k = Kernel::default();
+        let end = 1.00002_f64;
+        let y0 = 19.123456789_f64;
+        let r = [0.5, 0.5];
+        let y_off = y0 - r[0];
+        let gu = [0.0, 0.5, 1.0];
+        let gv = [0.0, 0.5, 1.0, 0.5 * (1.0 + end), end];
+        let rows: Vec<Vec<CPoint>> = gu
+            .iter()
+            .enumerate()
+            .map(|(i, &x)| {
+                let w = if i == 1 { 0.5 } else { 1.0 };
+                gv.iter()
+                    .map(|&v| CPoint::new(x * w, y0 * w, 0.5 * v * w, w))
+                    .collect()
+            })
+            .collect();
+        let nl0 = NlSurface::new(
+            rows,
+            2,
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, end, end, end],
+        )
+        .unwrap();
+        let f0 = Surface::from(BSplineSurface::from_nurb(nl0, false));
+        let f1 = plane(Vec3::Y, Vec3::Z);
+        let leader = BSplineCurve::create_line_segment(
+            3,
+            Vec3::new(0.5, y_off, 0.0),
+            Vec3::new(0.5, y_off, 1.0),
+        )
+        .unwrap();
+        let v_star = 1.0 + 5.0e-13;
+        let z_star = 0.5 * v_star;
+        let s = z_star;
+        let seed = [0.5, 1.0 - 1.5e-14, y_off, 0.5 * (1.0 - 1.5e-14)];
+        let opts = StationOptions {
+            sides: Some([0, 1, 0, 0]),
+            pin: Some(seed),
+            ..StationOptions::default()
+        };
+        let tr = Trunc::new(1, 2).unwrap();
+        let tol = 1.0e-8;
+
+        // Positive control: converges cleanly on the pinned 2e-5 extension span.
+        let (res, steps) = gn_solve_station_with(
+            &k,
+            [&f0, &f1],
+            &leader,
+            s,
+            seed,
+            r,
+            [1.0, 1.0],
+            tr,
+            tol,
+            opts,
+        );
+        let (st, _) = res.expect("short-span sided station must converge");
+        assert!(steps <= 5, "expected quick convergence, took {steps} steps");
+        let want = [0.5, v_star, y_off, z_star];
+        for (q, wq) in want.iter().enumerate() {
+            assert!(
+                (st.x[q].c[0][0] - wq).abs() < 1.0e-12,
+                "foot coord {q}: got {}, want {wq}",
+                st.x[q].c[0][0]
+            );
+        }
+
+        // Helper for parabolic ridge S1(u, v) = (u, y_peak - (u - 0.5)^2, v)
+        // offset by +0.5 in +y so max V1.y = y_off - gap < V0.y (no real root).
+        let ridge = |gap: f64| {
+            let y_peak = y_off - r[1] - gap;
+            let ctrl = [
+                (-1.0, y_peak - 2.25),
+                (0.5, y_peak + 2.25),
+                (2.0, y_peak - 2.25),
+            ];
+            let r_rows: Vec<Vec<CPoint>> = ctrl
+                .iter()
+                .map(|&(x, y)| vec![CPoint::new(x, y, 0.0, NOW), CPoint::new(x, y, 2.0, NOW)])
+                .collect();
+            let nl = NlSurface::new(
+                r_rows,
+                2,
+                1,
+                vec![-1.0, -1.0, -1.0, 2.0, 2.0, 2.0],
+                vec![0.0, 0.0, 2.0, 2.0],
+            )
+            .unwrap();
+            Surface::from(BSplineSurface::from_nurb(nl, false))
+        };
+
+        // Negative control 1: incompatible offset (gap 1e-5 > tol) must refuse with residual > tol.
+        let far_ridge = ridge(1.0e-5);
+        let seed_far = [
+            0.5 + 4.3e-3,
+            1.0 - 1.5e-14,
+            0.5 + 4.3e-3,
+            0.5 * (1.0 - 1.5e-14),
+        ];
+        let opts_far = StationOptions {
+            sides: Some([0, 1, 0, 0]),
+            pin: Some(seed_far),
+            ..StationOptions::default()
+        };
+        let (err_far, steps_far) = gn_solve_station_with(
+            &k,
+            [&f0, &far_ridge],
+            &leader,
+            s,
+            seed_far,
+            r,
+            [1.0, -1.0],
+            tr,
+            tol,
+            opts_far,
+        );
+        assert_eq!(steps_far, 50);
+        match err_far.unwrap_err().blend_failure() {
+            Some(&BlendFailure::StationDidNotConverge {
+                residual: Some(res_val),
+                iterations: Some(50),
+                ..
+            }) => assert!(
+                res_val > tol,
+                "expected residual > tol ({tol}), got {res_val}"
+            ),
+            other => panic!("expected StationDidNotConverge with residual > tol, got {other:?}"),
+        }
+
+        // Negative control 2: no real root with tiny gap (1e-12 < tol) keeps
+        // residual <= tol but genuine step > STATION_STEP; must still refuse at 50 steps.
+        let near_ridge = ridge(1.0e-12);
+        let seed_near = [
+            0.5 + 1.7e-6,
+            1.0 - 1.5e-14,
+            0.5 + 1.7e-6,
+            0.5 * (1.0 - 1.5e-14),
+        ];
+        let opts_near = StationOptions {
+            sides: Some([0, 1, 0, 0]),
+            pin: Some(seed_near),
+            ..StationOptions::default()
+        };
+        let (err_near, steps_near) = gn_solve_station_with(
+            &k,
+            [&f0, &near_ridge],
+            &leader,
+            s,
+            seed_near,
+            r,
+            [1.0, -1.0],
+            tr,
+            tol,
+            opts_near,
+        );
+        assert_eq!(steps_near, 50);
+        match err_near.unwrap_err().blend_failure() {
+            Some(&BlendFailure::StationDidNotConverge {
+                residual: Some(res_val),
+                step: Some(step_val),
+                iterations: Some(50),
+                ..
+            }) => {
+                assert!(
+                    res_val <= tol,
+                    "expected residual <= tol ({tol}), got {res_val}"
+                );
+                assert!(
+                    step_val > STATION_STEP,
+                    "expected step > STATION_STEP ({STATION_STEP}), got {step_val}"
+                );
+            }
+            other => {
+                panic!("expected StationDidNotConverge with step > STATION_STEP, got {other:?}")
+            }
+        }
     }
 
     /// A cylinder of radius 10 about z (height 20) as its NURBS, a point of it inside a
@@ -1017,7 +1326,7 @@
             side: [side, 1.0],
             hold: true,
             law: None,
-            equal_setback: None,
+            rule: None,
         };
         let half = 1e-6;
         let mut xu = Ser::constant(Ivl::from(u));
@@ -1066,7 +1375,7 @@
             mk: impl Fn(f64) -> T,
             r: [f64; 2],
             law: bool,
-            equal_setback: Option<f64>,
+            rule: Option<StationRule>,
         ) {
             let mut seed = 0x517c_c1b7_2722_0a95_u64;
             let mut next = move || {
@@ -1106,19 +1415,20 @@
                 side: [1.0, -1.0],
                 hold: false,
                 law: law.then_some(&law_ser),
-                equal_setback,
+                rule,
             };
             let sx = [0.1, 0.2, 0.3, 0.4].map(|c| Ser::constant(mk(c)));
             // Point evaluation (Trunc(0, 0)): exact match with gn_evaluate.
             let (g_ref, _) = gn_evaluate(&sys, &sx, Trunc::new(0, 0).unwrap()).unwrap();
             let g_pt = gn_evaluate_point_ref(
                 sys.p,
+                &sx.each_ref().map(|c| c.at(0, 0)),
                 &sys.leader,
                 &sys.tangent,
                 sys.r,
                 sys.side,
                 sys.law,
-                sys.equal_setback,
+                sys.rule,
             )
             .unwrap();
             assert_eq!(g_pt, g_ref.each_ref().map(|gi| gi.at(0, 0)));
@@ -1142,12 +1452,13 @@
             }
             let (got_res, got_jac) = gn_linearize_ref(
                 sys.p,
+                &sx.each_ref().map(|c| c.at(0, 0)),
                 &sys.leader,
                 &sys.tangent,
                 sys.r,
                 sys.side,
                 sys.law,
-                sys.equal_setback,
+                sys.rule,
             )
             .unwrap();
             assert_eq!(got_res, want_res);
@@ -1157,16 +1468,28 @@
             crate::blend::fillet_section::feet_tm::Ft::from_points(&[v, 0.01 * v, -0.004 * v])
         };
         let iv = |v: f64| Ivl::new(v - 1e-4, v + 1e-4);
-        for (r, law, eq) in [
+        let setback = Some(StationRule::EqualSetback([0.4; 2]));
+        let two = Some(StationRule::EqualSetback([0.4, 0.25]));
+        let angle = Some(StationRule::HeldAngle(HeldAngle {
+            distance: 0.4,
+            angle: 0.05,
+            second: true,
+        }));
+        let shared = Some(StationRule::SharedProfile(SharedProfile::sample()));
+        for (r, law, rule) in [
             ([0.5, 0.75], false, None),
             ([8.0, 12.0], false, None),
             ([0.5, 0.75], true, None),
             ([8.0, 12.0], true, None),
-            ([0.5, 0.75], false, Some(0.4)),
+            ([0.5, 0.75], false, setback),
+            ([0.5, 0.75], false, two),
+            ([0.5, 0.75], false, angle),
+            ([0.5, 0.75], false, shared),
+            ([8.0, 12.0], false, shared),
         ] {
-            check_scalar(|v| v, r, law, eq);
-            check_scalar(iv, r, law, eq);
-            check_scalar(tm, r, law, eq);
+            check_scalar(|v| v, r, law, rule);
+            check_scalar(iv, r, law, rule);
+            check_scalar(tm, r, law, rule);
         }
     }
 
@@ -1225,7 +1548,7 @@
                 side: [1.0, -1.0],
                 hold: false,
                 law: None,
-                equal_setback: None,
+                rule: None,
             };
             let tr = Trunc::new(s, e).unwrap();
             let mut sx = [0.3, -0.2, 0.1, 0.4].map(|c| Ser::constant(mk(c)));

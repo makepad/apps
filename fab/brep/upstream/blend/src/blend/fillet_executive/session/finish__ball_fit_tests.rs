@@ -98,11 +98,7 @@
             let Err(SolidError::FilletRefused { reason, fit, .. }) = result else {
                 panic!("r{radius}: {result:?}");
             };
-            assert_eq!(
-                reason,
-                Some(crate::blend::fillet_executive::NoRoomReason::BallDoesNotFit),
-                "r{radius}"
-            );
+            assert_eq!(reason, Some(NoRoomReason::BallDoesNotFit), "r{radius}");
             assert!(fit.size > 0.0 && fit.size <= 3.0, "r{radius}: {}", fit.size);
             assert_eq!(code, NO_ROOM, "r{radius}: NoRoom");
         }

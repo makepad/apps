@@ -350,6 +350,13 @@ fn added_sites(kind: &str, table: &Table, summaries: &BTreeMap<String, Summary>,
     Ok(added)
 }
 
+/// F1: how many crate-level `#![forbid(unsafe_code)]` the source of a library root has.
+pub fn forbids(path: &str, source: &[u8]) -> Result<usize, String> {
+    let s = Source::parse(path, source, 2021)?;
+    Ok((0..s.toks.len()).filter(|&i| s.at_root(i)
+        && matches(&s, i, &["#", "!", "[", "forbid", "(", "unsafe_code", ")", "]"])).count())
+}
+
 pub fn after_queue(files: &Tree, table: &Table, raw_counts: &Counts, previous: Option<&Pin>,
     raw: &Tree, summaries: &BTreeMap<String, Summary>) -> Result<Counts, Stop> {
     let stop = |message| Stop::rule("inventory", message, None);

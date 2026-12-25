@@ -2,6 +2,97 @@
     use super::*;
     use crate::math::det;
 
+    /// A split edge's kept-trim cover raise goes to the new edge and vertex (#22002), so the
+    /// new piece fits at `before` as the edge did, not at the raised tolerance it was given.
+    #[test]
+    fn a_split_cover_raised_edge_gives_its_raise_to_the_new_edge_and_vertex() {
+        use crate::topology::edgeuse::p3::fit_tolerance;
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 10.0, 20.0, 30.0)
+                .unwrap();
+        b.set_editing_enabled(true);
+        let e = b.edge_list()[0];
+        let before = b.edge(e).unwrap().tolerance;
+        let after = 1e-3;
+        assert!(before < after, "{before:e}");
+        edge::set_tolerance(&mut b, e, after, true, true).unwrap();
+        let mut raises = crate::topology::TrimCoverRaises::default();
+        raises.edges.insert(e, (before, after));
+        b.set_trim_cover_raises(raises);
+        let fit = fit_tolerance(&k, &mut b, e).unwrap();
+        assert_eq!(fit, before);
+
+        let interval = b.edge(e).unwrap().interval;
+        let (first, second, vertex) = crate::heal::stitch::p1::make_vertex_split_edge(
+            &mut k,
+            &mut b,
+            e,
+            (interval.min() + interval.max()) * 0.5,
+        )
+        .unwrap();
+        let new_edge = [first, second]
+            .into_iter()
+            .flatten()
+            .find(|&c| c != e)
+            .unwrap();
+        let vertex = vertex.unwrap();
+        assert_eq!(b.edge(new_edge).unwrap().tolerance, after);
+
+        let raises = b.trim_cover_raises();
+        assert_eq!(raises.edges.get(&e), Some(&(before, after)));
+        assert_eq!(
+            raises.edges.get(&new_edge),
+            Some(&(before, after)),
+            "{raises:?}"
+        );
+        assert_eq!(
+            raises.vertices.get(&vertex),
+            Some(&(before, after)),
+            "{raises:?}"
+        );
+        assert_eq!(fit_tolerance(&k, &mut b, new_edge).unwrap(), fit);
+    }
+
+    #[test]
+    fn short_planar_ray_classifies_the_exterior_of_a_box() {
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 10.0, 20.0, 30.0)
+                .unwrap();
+        let outside = b.infinite_region();
+        assert!(outside.is_some());
+        let query = BrepQuery::of_brep(&b);
+        let bounds =
+            qbrep::calculate_bounding_box(&k, &mut b, BoundingBoxOptions::default()).unwrap();
+        let regions = brep_regions(&b).unwrap();
+        assert_eq!(
+            exterior_from_planar_face(&k, &mut b, &query, &bounds, &regions).unwrap(),
+            outside
+        );
+    }
+
+    #[test]
+    fn curved_solid_uses_the_general_exterior_ray() {
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_sphere(&mut k, Point3::ZERO, 10.0).unwrap();
+        let outside = b.infinite_region();
+        assert!(outside.is_some());
+        let query = BrepQuery::of_brep(&b);
+        let bounds =
+            qbrep::calculate_bounding_box(&k, &mut b, BoundingBoxOptions::default()).unwrap();
+        let regions = brep_regions(&b).unwrap();
+        assert_eq!(
+            exterior_from_planar_face(&k, &mut b, &query, &bounds, &regions).unwrap(),
+            None
+        );
+        assert_eq!(
+            find_infinite_region(&mut k, &mut b, &query, None, None).unwrap(),
+            outside
+        );
+    }
+
     /// A UV trim curve that cannot be split does not leave the edge split half done
     /// (review of #16956): the split of a box edge whose uses carry trim curves on a
     /// face without surface (the trim split's `NER` on the surface) completes, with the new
@@ -744,6 +835,108 @@
         );
     }
 
+    /// An off-face line drop on a box face: the line lies twice the summed certificates
+    /// above the face (within the drop's own tolerance), so the drop grows the edge to
+    /// cover its measured distance. Returns the output, the bound the two inputs certify
+    /// and the edge's tolerance after the drop.
+    fn off_face_drop() -> Result<(EdgeInFaceOutput, f64, f64)> {
+        use crate::topology::edgeuse::p1 as eu1;
+        let k = &mut Kernel::default();
+        let mut b = crate::primitive::api_primitives::create_box(k, Point3::ZERO, 10.0, 10.0, 10.0)
+            .unwrap();
+        b.set_editing_enabled(true);
+        let eu = b
+            .edgeuses()
+            .ids()
+            .find(|&e| eu1::face(&b, e).is_ok_and(|f| f.is_some()))
+            .unwrap();
+        let Some(face) = eu1::face(&b, eu).unwrap() else {
+            return Err(SolidError::invalid_input(OP, "box edgeuse without a face"));
+        };
+        let Some(opposite) =
+            eu1::cw_edgeuse(&b, eu1::cw_edgeuse(&b, eu).unwrap().unwrap()).unwrap()
+        else {
+            return Err(SolidError::invalid_input(
+                OP,
+                "box edgeuse without an opposite",
+            ));
+        };
+        let (near, far) = (
+            eu1::vertexuse(&b, eu).unwrap().unwrap(),
+            eu1::vertexuse(&b, opposite).unwrap().unwrap(),
+        );
+        let vertex_of = |b: &Brep, vu: VertexuseId| b.vertexuse(vu).unwrap().vertex.unwrap();
+        let (p, q) = (
+            vertex::point(&b, vertex_of(&b, near)).unwrap(),
+            vertex::point(&b, vertex_of(&b, far)).unwrap(),
+        );
+        let crate::surface::surface::SurfaceKind::Plane(plane) =
+            b.face(face).unwrap().surface.as_ref().unwrap().kind()
+        else {
+            return Err(SolidError::invalid_input(OP, "box face is not a plane"));
+        };
+        // The bound the drop certifies is the curve's and the face's tolerances summed;
+        // lift the line twice that, still within the drop's largest tolerance (300 times
+        // the face's), so the drop measures it rather than giving up.
+        let curve_zone_tol_3d = crate::geom::tol::zone_tol3d(k, 1e-7);
+        let bound = crate::geom::tol::constructed_gap_bound(
+            k,
+            curve_zone_tol_3d,
+            b.face(face).unwrap().tolerance,
+        );
+        let lift = plane.evaluate_normal() * (2.0 * bound);
+        let mut records = crate::topology::topology::NotifyRecords::new();
+        let mut attributes = crate::geom::attribute::AttributeStore::default();
+        let key_of = |e: EntityRef| crate::topology::loopuse::notify_ref(e);
+        let mut env = edge::NotifyEnv {
+            records: &mut records,
+            attributes: &mut attributes,
+            context: None,
+            key_of: &key_of,
+        };
+        let curve_ref = |e: EdgeId, type_code: i64| crate::geom::object::ObjectRef {
+            key: crate::geom::attribute::ObjectKey(1000 + u64::from(e.index())),
+            type_code,
+        };
+        // no UV trim: the insertion drops the curve onto the face
+        let made = make_edge_in_face_with_vu(
+            k,
+            &mut b,
+            EdgeInFaceInput {
+                face: Some(face),
+                vertices: [Some(near), Some(far)],
+                curve: Some(Curve::from(crate::curve::line::Line::from_points(
+                    p + lift,
+                    q + lift,
+                    3,
+                ))),
+                uv_trim: None,
+                drop_fail: None,
+                interval: Extent1d::from_min_max(0.0, 1.0),
+                orientation: OrientType::Same,
+                curve_zone_tol_3d,
+            },
+            &mut env,
+            &curve_ref,
+        );
+        let made = made?;
+        let tolerance = b.edge(made.edge)?.tolerance;
+        Ok((made, bound, tolerance))
+    }
+
+    #[test]
+    fn an_off_face_curve_grows_the_edge_to_cover_the_drop() {
+        match off_face_drop() {
+            Ok((_, bound, tolerance)) => assert!(
+                tolerance >= 2.0 * bound * (1.0 - 1e-9),
+                "edge tolerance {tolerance} does not cover the {:.3e} gap",
+                2.0 * bound
+            ),
+            Err(e) if e.is_unported_or_cancelled() => {}
+            Err(e) => panic!("a drop was refused: {e:?}"),
+        }
+    }
+
     #[test]
     fn extreme_parameters_do_not_panic_and_editing_refusal_clears_outputs() {
         let mut k = Kernel::default();
@@ -1150,6 +1343,612 @@
         assert_eq!(e.upstream_status(), Some(SM_ERR_NULL_POINTER));
         assert_eq!(e.operation(), OP);
         assert_eq!(counts(&b), before);
+    }
+
+    /// A near-end split inside `BSplineCurve::trim`'s `EFF_ZERO` floor (`t = 5e-13`)
+    /// collapses cleanly onto the existing start vertex; a split above `EFF_ZERO` where
+    /// the 3D distance exceeds vertex tolerance (`t = 5e-11`, 3D dist `0.005`, inside 2D
+    /// `BSplineCurve::trim`'s `100 * EFF_ZERO` band) splits the 3D edge cleanly at
+    /// `(0.005, 0, 0)` and drops its UV trim curves rather than leaving an untrimmed UV
+    /// segment; and a split above `100 * EFF_ZERO` (`t = 5e-9`, 3D dist `0.5`) splits both
+    /// the 3D edge and its UV trim curves cleanly at `(0.5, 0, 0)`.
+    #[test]
+    fn split_near_end_respects_bspline_trim_snap_floor() {
+        use crate::curve::curve::Curve;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NlCurve;
+        use crate::nurbs::math::CPoint;
+        use crate::topology::edgeuse::p1::{self as eu1, UvTrimCurveArg};
+
+        let make_box_with_steep_bottom_edge = |k: &mut Kernel| -> (Brep, EdgeId, VertexId) {
+            let mut b =
+                crate::primitive::api_primitives::create_box(k, Point3::ZERO, 10.0, 10.0, 10.0)
+                    .unwrap();
+            b.set_editing_enabled(true);
+            // Find the edge from (0, 0, 0) to (10, 0, 0).
+            let edge_id = b
+                .edges()
+                .ids()
+                .find(|&e| {
+                    let sv = edge::start_vertex(&b, e).unwrap().unwrap();
+                    let ev = edge::other_vertex(&b, e, Some(sv)).unwrap().unwrap();
+                    let sp = b.vertex(sv).unwrap().point;
+                    let ep = b.vertex(ev).unwrap().point;
+                    sp.distance(Point3::new(0.0, 0.0, 0.0)) < 1e-9
+                        && ep.distance(Point3::new(10.0, 0.0, 0.0)) < 1e-9
+                })
+                .unwrap();
+            let start_vtx = edge::start_vertex(&b, edge_id).unwrap().unwrap();
+            // Degree-1 B-spline with x = [0, 1, 10] and knots [0, 0, 1e-8, 1, 1].
+            let nl3 = NlCurve::new(
+                vec![
+                    CPoint::new(0.0, 0.0, 0.0, 1.0),
+                    CPoint::new(1.0, 0.0, 0.0, 1.0),
+                    CPoint::new(10.0, 0.0, 0.0, 1.0),
+                ],
+                1,
+                vec![0.0, 0.0, 1e-8, 1.0, 1.0],
+            )
+            .unwrap();
+            let crv3 = Curve::from(BSplineCurve::from_nurb(nl3, 3, false));
+            b.edge_mut(edge_id).unwrap().curve = Some(crv3);
+            b.edge_mut(edge_id).unwrap().interval = Extent1d::from_min_max(0.0, 1.0);
+            b.vertex_mut(start_vtx).unwrap().tolerance = 1e-5;
+            // Attach matching UV trim curves on all edgeuses so the UV split path executes.
+            let eus = b.edge(edge_id).unwrap().edgeuses.clone();
+            for eu in eus {
+                let Some(f) = eu1::face(&b, eu).unwrap() else {
+                    continue;
+                };
+                let surf = b.face(f).unwrap().surface.as_ref().unwrap().clone();
+                let dom = crate::topology::face::p2::uv_domain(&b, f).unwrap();
+                let drop = |p: Point3| {
+                    surf.drop_point::<crate::surface::surface::p4::NoObject>(
+                        k,
+                        p,
+                        &dom,
+                        &crate::surface::surface::p5::DropPointOptions::default(),
+                    )
+                    .unwrap()
+                    .result_uv
+                };
+                let uv0 = drop(Point3::new(0.0, 0.0, 0.0));
+                let uv1 = drop(Point3::new(1.0, 0.0, 0.0));
+                let uv2 = drop(Point3::new(10.0, 0.0, 0.0));
+                let nl2 = NlCurve::new(
+                    vec![
+                        CPoint::new(uv0.x, uv0.y, 0.0, 1.0),
+                        CPoint::new(uv1.x, uv1.y, 0.0, 1.0),
+                        CPoint::new(uv2.x, uv2.y, 0.0, 1.0),
+                    ],
+                    1,
+                    vec![0.0, 0.0, 1e-8, 1.0, 1.0],
+                )
+                .unwrap();
+                let crv2 = Curve::from(BSplineCurve::from_nurb(nl2, 2, false));
+                eu1::set_uv_trim_curve(
+                    &mut b,
+                    eu,
+                    UvTrimCurveArg::New(Box::new(crv2)),
+                    0.0,
+                    true,
+                    None,
+                )
+                .unwrap();
+            }
+            (b, edge_id, start_vtx)
+        };
+
+        let curve_ref = |e: EdgeId, kind: i64| crate::geom::object::ObjectRef {
+            type_code: kind,
+            key: crate::geom::attribute::ObjectKey(u64::from(e.index())),
+        };
+
+        // 1) Split at t = 5e-13 (inside BSplineCurve::trim's 1e-12 scaled_zero floor):
+        // collapses cleanly onto the existing start vertex without producing a half-trimmed edge.
+        let mut k = Kernel::default();
+        let (mut b, edge_id, start_vtx) = make_box_with_steep_bottom_edge(&mut k);
+        let mut records = crate::topology::topology::NotifyRecords::new();
+        let mut attributes = crate::geom::attribute::AttributeStore::default();
+        let mut env = edge::NotifyEnv {
+            records: &mut records,
+            attributes: &mut attributes,
+            context: None,
+            key_of: &crate::topology::loopuse::notify_ref,
+        };
+        let out =
+            make_vertex_split_edge(&mut k, &mut b, edge_id, 5e-13, &mut env, &curve_ref).unwrap();
+        assert!(!out.split);
+        assert_eq!(out.edges, None);
+        assert_eq!(out.vertex, Some(start_vtx));
+
+        // 2) Split at t = 5e-11 (above 1e-12 3D floor, inside 2D 1e-10 UV trim band,
+        // 3D dist = 0.005 >> tol): splits the 3D edge cleanly at (0.005, 0, 0) and drops
+        // the old UV trim curves so no mismatched half-trimmed UV curve remains.
+        let (mut b, edge_id, _start_vtx) = make_box_with_steep_bottom_edge(&mut k);
+        let mut records = crate::topology::topology::NotifyRecords::new();
+        let mut attributes = crate::geom::attribute::AttributeStore::default();
+        let mut env = edge::NotifyEnv {
+            records: &mut records,
+            attributes: &mut attributes,
+            context: None,
+            key_of: &crate::topology::loopuse::notify_ref,
+        };
+        let out =
+            make_vertex_split_edge(&mut k, &mut b, edge_id, 5e-11, &mut env, &curve_ref).unwrap();
+        assert!(out.split, "split at t = 5e-11 should succeed");
+        let split_edges = out
+            .edges
+            .expect("split at t = 5e-11 should return two edges");
+        let split_vtx = out
+            .vertex
+            .expect("split at t = 5e-11 should create a new vertex");
+        let split_pt = b.vertex(split_vtx).unwrap().point;
+        assert!(
+            split_pt.distance(Point3::new(0.005, 0.0, 0.0)) < 1e-9,
+            "{split_pt:?}"
+        );
+        for e in split_edges {
+            for &eu in &b.edge(e).unwrap().edgeuses {
+                let (uv, _) = eu1::uv_trim_curve(&b, eu).unwrap();
+                assert!(
+                    uv.is_none(),
+                    "UV trim curve on {e:?} should be dropped when split is inside 2D snap band"
+                );
+            }
+        }
+
+        // 3) Split at t = 5e-9 (above 1e-10 band, below EFF_ZERO_PARAM = 1e-8, 3D dist = 0.5):
+        // splits cleanly and every resulting UV trim curve ends at the split point (0.5, 0, 0).
+        let (mut b, edge_id, _start_vtx) = make_box_with_steep_bottom_edge(&mut k);
+        let mut records = crate::topology::topology::NotifyRecords::new();
+        let mut attributes = crate::geom::attribute::AttributeStore::default();
+        let mut env = edge::NotifyEnv {
+            records: &mut records,
+            attributes: &mut attributes,
+            context: None,
+            key_of: &crate::topology::loopuse::notify_ref,
+        };
+        let out =
+            make_vertex_split_edge(&mut k, &mut b, edge_id, 5e-9, &mut env, &curve_ref).unwrap();
+        assert!(out.split, "split at t = 5e-9 should succeed");
+        let split_edges = out
+            .edges
+            .expect("split at t = 5e-9 should return two edges");
+        let split_vtx = out
+            .vertex
+            .expect("split at t = 5e-9 should create a new vertex");
+        let split_pt = b.vertex(split_vtx).unwrap().point;
+        assert!(
+            split_pt.distance(Point3::new(0.5, 0.0, 0.0)) < 1e-9,
+            "{split_pt:?}"
+        );
+        for e in split_edges {
+            for &eu in &b.edge(e).unwrap().edgeuses {
+                let Some(f) = eu1::face(&b, eu).unwrap() else {
+                    continue;
+                };
+                let (Some(uv), _) = eu1::uv_trim_curve(&b, eu).unwrap() else {
+                    continue;
+                };
+                let surf = b.face(f).unwrap().surface.as_ref().unwrap();
+                let ivl = uv.natural_interval();
+                let lo = uv.evaluate_point(&k, ivl.min()).unwrap();
+                let hi = uv.evaluate_point(&k, ivl.max()).unwrap();
+                let p_lo = surf
+                    .evaluate_point(&k, crate::Point2::new(lo.x, lo.y))
+                    .unwrap();
+                let p_hi = surf
+                    .evaluate_point(&k, crate::Point2::new(hi.x, hi.y))
+                    .unwrap();
+                let touches_split =
+                    p_lo.distance(split_pt) < 1e-6 || p_hi.distance(split_pt) < 1e-6;
+                assert!(
+                    touches_split,
+                    "UV trim curve on {e:?} missed split point {split_pt:?}: ends {p_lo:?}, {p_hi:?}"
+                );
+            }
+        }
+    }
+
+    /// [`split_lands`] answers where [`make_vertex_split_edge`] puts a cut, by the split's own
+    /// near-end test: a box's line from (0, 0, 0) to (10, 0, 0) whose end vertices carry a
+    /// tolerance of 1e-3 (far above the edge's and the body's), cut inside and at multiples of
+    /// that tolerance from each end. The line's 2- and 10-sample lengths are its length, so a
+    /// cut less than the tolerance along it from an end falls on that end (by arc length: the
+    /// parameter gap is at least 2.5e-5, far outside the parameter band), and one at 1.01
+    /// tolerances or more splits; the query, on the body as it is, and the split, each on a
+    /// fresh body, always agree.
+    #[test]
+    fn split_lands_answers_where_the_split_puts_a_cut() {
+        let tol = 1e-3;
+        let fresh = |k: &mut Kernel| -> (Brep, EdgeId, VertexId, VertexId) {
+            let mut b =
+                crate::primitive::api_primitives::create_box(k, Point3::ZERO, 10.0, 10.0, 10.0)
+                    .unwrap();
+            b.set_editing_enabled(true);
+            let e = b
+                .edges()
+                .ids()
+                .find(|&e| {
+                    let sv = edge::start_vertex(&b, e).unwrap().unwrap();
+                    let ev = edge::other_vertex(&b, e, Some(sv)).unwrap().unwrap();
+                    let sp = b.vertex(sv).unwrap().point;
+                    let ep = b.vertex(ev).unwrap().point;
+                    sp.distance(Point3::new(0.0, 0.0, 0.0)) < 1e-9
+                        && ep.distance(Point3::new(10.0, 0.0, 0.0)) < 1e-9
+                })
+                .unwrap();
+            let s = edge::start_vertex(&b, e).unwrap().unwrap();
+            let z = edge::other_vertex(&b, e, Some(s)).unwrap().unwrap();
+            for v in [s, z] {
+                b.vertex_mut(v).unwrap().tolerance = tol;
+            }
+            (b, e, s, z)
+        };
+        let curve_ref = |e: EdgeId, kind: i64| crate::geom::object::ObjectRef {
+            type_code: kind,
+            key: crate::geom::attribute::ObjectKey(u64::from(e.index())),
+        };
+        let mut k = Kernel::default();
+        let (b, e, s, z) = fresh(&mut k);
+        let ivl = b.edge(e).unwrap().interval;
+        // the line is straight: its parameter per unit of length
+        let per = (ivl.max() - ivl.min()) / 10.0;
+        let mut cuts = vec![(ivl.min() + 5.0 * per, SplitLands::Inside)];
+        for (f, near) in [
+            (0.25, true),
+            (0.5, true),
+            (0.99, true),
+            (1.01, false),
+            (2.0, false),
+        ] {
+            let d = f * tol * per;
+            let (start, end) = if near {
+                (SplitLands::AtStart(s), SplitLands::AtEnd(z))
+            } else {
+                (SplitLands::Inside, SplitLands::Inside)
+            };
+            cuts.extend([(ivl.min() + d, start), (ivl.max() - d, end)]);
+        }
+        for (t, want) in cuts {
+            assert_eq!(split_lands(&k, &b, e, t).unwrap(), want, "{t}");
+            let (mut c, ce, cs, cz) = fresh(&mut k);
+            let mut records = crate::topology::topology::NotifyRecords::new();
+            let mut attributes = crate::geom::attribute::AttributeStore::default();
+            let mut env = edge::NotifyEnv {
+                records: &mut records,
+                attributes: &mut attributes,
+                context: None,
+                key_of: &crate::topology::loopuse::notify_ref,
+            };
+            let out = make_vertex_split_edge(&mut k, &mut c, ce, t, &mut env, &curve_ref).unwrap();
+            match want {
+                SplitLands::Inside => assert!(out.split, "{t}"),
+                SplitLands::AtStart(_) => assert_eq!((out.split, out.vertex), (false, Some(cs))),
+                SplitLands::AtEnd(_) => assert_eq!((out.split, out.vertex), (false, Some(cz))),
+            }
+        }
+    }
+
+    /// A `CrvOnSurf` edge trims its underlying 2D curve with the 2D `100 * scaled_zero`
+    /// end-knot snap band. Near-end splits inside that band (`t = 5e-11`) must collapse
+    /// cleanly onto the existing end vertex for both primary edgeuse orientations (`Same`
+    /// and `Opposite`) so the edge never splits with a mismatched half-trimmed curve.
+    #[test]
+    fn split_near_end_on_crv_on_surf_preserves_boundary_for_both_orientations() {
+        use crate::curve::crv_on_surf::CrvOnSurf;
+        use crate::curve::curve::Curve;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NlCurve;
+        use crate::nurbs::math::CPoint;
+
+        let curve_ref = |e: EdgeId, kind: i64| crate::geom::object::ObjectRef {
+            type_code: kind,
+            key: crate::geom::attribute::ObjectKey(u64::from(e.index())),
+        };
+
+        for flip_primary in [false, true] {
+            let mut k = Kernel::default();
+            let mut b = crate::primitive::api_primitives::create_box(
+                &mut k,
+                Point3::ZERO,
+                10.0,
+                10.0,
+                10.0,
+            )
+            .unwrap();
+            b.set_editing_enabled(true);
+            let edge_id = b
+                .edges()
+                .ids()
+                .find(|&e| {
+                    let sv = edge::start_vertex(&b, e).unwrap().unwrap();
+                    let ev = edge::other_vertex(&b, e, Some(sv)).unwrap().unwrap();
+                    let sp = b.vertex(sv).unwrap().point;
+                    let ep = b.vertex(ev).unwrap().point;
+                    sp.distance(Point3::new(0.0, 0.0, 0.0)) < 1e-9
+                        && ep.distance(Point3::new(10.0, 0.0, 0.0)) < 1e-9
+                })
+                .unwrap();
+            let primary = edge::primary_edgeuse(&b, edge_id).unwrap().unwrap();
+            let face_id = crate::topology::edgeuse::p1::face(&b, primary)
+                .unwrap()
+                .unwrap();
+            let surf = b
+                .face(face_id)
+                .unwrap()
+                .surface
+                .as_ref()
+                .unwrap()
+                .clone_for_evaluation()
+                .unwrap();
+            let dom = surf.natural_uv_domain_with_nurb(&k).unwrap();
+            let drop = |p: Point3| {
+                surf.drop_point::<crate::surface::surface::p4::NoObject>(
+                    &k,
+                    p,
+                    &dom,
+                    &crate::surface::surface::p5::DropPointOptions::default(),
+                )
+                .unwrap()
+                .result_uv
+            };
+            let uv0 = drop(Point3::new(0.0, 0.0, 0.0));
+            let uv1 = drop(Point3::new(1.0, 0.0, 0.0));
+            let uv2 = drop(Point3::new(10.0, 0.0, 0.0));
+            let nl2 = NlCurve::new(
+                vec![
+                    CPoint::new(uv0.x, uv0.y, 0.0, 1.0),
+                    CPoint::new(uv1.x, uv1.y, 0.0, 1.0),
+                    CPoint::new(uv2.x, uv2.y, 0.0, 1.0),
+                ],
+                1,
+                vec![0.0, 0.0, 1e-8, 1.0, 1.0],
+            )
+            .unwrap();
+            let cos = CrvOnSurf::new(
+                &k,
+                Curve::from(BSplineCurve::from_nurb(nl2, 2, false)),
+                surf,
+                Some(dom),
+                0,
+            )
+            .unwrap();
+            b.edge_mut(edge_id).unwrap().curve = Some(Curve::from(cos));
+            b.edge_mut(edge_id).unwrap().interval = Extent1d::from_min_max(0.0, 1.0);
+            if flip_primary {
+                let eu_orient = b.edgeuse(primary).unwrap().orientation;
+                b.edgeuse_mut(primary).unwrap().orientation = match eu_orient {
+                    OrientType::Same => OrientType::Opposite,
+                    OrientType::Opposite => OrientType::Same,
+                    OrientType::Unknown => OrientType::Unknown,
+                };
+            }
+            let expected_start = edge::start_vertex(&b, edge_id).unwrap().unwrap();
+            let expected_end = edge::end_vertex(&b, edge_id).unwrap().unwrap();
+
+            let mut records = crate::topology::topology::NotifyRecords::new();
+            let mut attributes = crate::geom::attribute::AttributeStore::default();
+            let mut env = edge::NotifyEnv {
+                records: &mut records,
+                attributes: &mut attributes,
+                context: None,
+                key_of: &crate::topology::loopuse::notify_ref,
+            };
+            let out = make_vertex_split_edge(&mut k, &mut b, edge_id, 5e-11, &mut env, &curve_ref)
+                .unwrap();
+            assert!(!out.split, "flip_primary={flip_primary}: expected collapse");
+            assert_eq!(out.edges, None);
+            assert_eq!(out.vertex, Some(expected_start));
+            let out_end =
+                make_vertex_split_edge(&mut k, &mut b, edge_id, 1.0 - 5e-11, &mut env, &curve_ref)
+                    .unwrap();
+            assert!(
+                !out_end.split,
+                "flip_primary={flip_primary}: expected end collapse"
+            );
+            assert_eq!(out_end.edges, None);
+            assert_eq!(out_end.vertex, Some(expected_end));
+        }
+    }
+
+    #[test]
+    fn incremental_sync_face_cache_matches_full_sync() {
+        use crate::curve::curve::Curve;
+        use crate::primitive::api_curves::create_line_segment;
+        use crate::primitive::api_trim_ops::create_planar_faces;
+
+        let mut k = Kernel::default();
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| -> Vec<Curve> {
+            let pts = [
+                Point3::new(x0, y0, 0.0),
+                Point3::new(x1, y0, 0.0),
+                Point3::new(x1, y1, 0.0),
+                Point3::new(x0, y1, 0.0),
+                Point3::new(x0, y0, 0.0),
+            ];
+            pts.windows(2)
+                .map(|w| Curve::from(create_line_segment(w[0], w[1]).unwrap()))
+                .collect()
+        };
+        // Outer square + 4 inner holes + 1 nested island inside hole (x in [2,12], y in [2,12])
+        // exercises make_vertex_loop, MergedLoops, SplitFace (swapped & unswapped), and
+        // redistribute_inner_loops moving inner loops across faces.
+        let mut curves = rect(0.0, 0.0, 40.0, 40.0);
+        curves.extend(rect(2.0, 2.0, 12.0, 12.0));
+        curves.extend(rect(4.0, 4.0, 8.0, 8.0));
+        curves.extend(rect(20.0, 2.0, 28.0, 10.0));
+        curves.extend(rect(2.0, 20.0, 10.0, 28.0));
+        curves.extend(rect(20.0, 20.0, 28.0, 28.0));
+        let mut b = create_planar_faces(&mut k, &curves).unwrap();
+
+        // Also split the outer perforated face with a chord between two holes so
+        // redistribute_inner_loops actively moves holes to the new face.
+        let plate_face = b
+            .face_list()
+            .iter()
+            .copied()
+            .max_by_key(|&f| b.face(f).unwrap().loops.len())
+            .unwrap();
+        b.set_editing_enabled(true);
+        let mut records = crate::topology::topology::NotifyRecords::new();
+        let mut attributes = crate::geom::attribute::AttributeStore::default();
+        let mut env = edge::NotifyEnv {
+            records: &mut records,
+            attributes: &mut attributes,
+            context: None,
+            key_of: &crate::topology::loopuse::notify_ref,
+        };
+        // Add a fresh vertex loop + 3-edge triangle inside the plate face to hit both
+        // make_vertex_loop and make_edge_in_face incremental paths directly.
+        let (l0, v0) = make_vertex_loop(
+            &mut b,
+            plate_face,
+            Point3::new(32.0, 32.0, 0.0),
+            OrientType::Opposite,
+            &mut env,
+        )
+        .unwrap();
+        let _ = l0;
+        let (_l1, v1) = make_vertex_loop(
+            &mut b,
+            plate_face,
+            Point3::new(36.0, 32.0, 0.0),
+            OrientType::Opposite,
+            &mut env,
+        )
+        .unwrap();
+        let (_l2, v2) = make_vertex_loop(
+            &mut b,
+            plate_face,
+            Point3::new(34.0, 36.0, 0.0),
+            OrientType::Opposite,
+            &mut env,
+        )
+        .unwrap();
+        for (a, z, p0, p1) in [
+            (
+                v0,
+                v1,
+                Point3::new(32.0, 32.0, 0.0),
+                Point3::new(36.0, 32.0, 0.0),
+            ),
+            (
+                v1,
+                v2,
+                Point3::new(36.0, 32.0, 0.0),
+                Point3::new(34.0, 36.0, 0.0),
+            ),
+            (
+                v2,
+                v0,
+                Point3::new(34.0, 36.0, 0.0),
+                Point3::new(32.0, 32.0, 0.0),
+            ),
+        ] {
+            let seg = Curve::from(create_line_segment(p0, p1).unwrap());
+            let ivl = seg.natural_interval();
+            let mut made = crate::topology::brep::p5::EdgeInFace::default();
+            crate::topology::brep::p5::make_edge_in_face(
+                &mut k,
+                &mut b,
+                true,
+                Some(plate_face),
+                Some(a),
+                Some(z),
+                seg,
+                None::<crate::nurbs::b_spline_curve::BSplineCurve>,
+                ivl,
+                OrientType::Same,
+                1e-5,
+                &mut made,
+                Some(&mut env),
+            )
+            .unwrap();
+        }
+
+        let snapshot = |b: &Brep| {
+            let faces: Vec<(FaceId, Vec<LoopId>)> = b
+                .face_list()
+                .iter()
+                .map(|&f| (f, b.face(f).unwrap().loops.clone()))
+                .collect();
+            let loops: Vec<(LoopId, FaceId, Vec<crate::topology::LoopEdge>)> = b
+                .loops()
+                .iter()
+                .map(|(id, lp)| (id, lp.face, lp.edges.clone()))
+                .collect();
+            (faces, loops)
+        };
+        let incremental = snapshot(&b);
+        let all_faces = b.face_list().to_vec();
+        for f in all_faces {
+            sync_face_cache(&mut b, f).unwrap();
+        }
+        let full = snapshot(&b);
+        assert_eq!(incremental, full);
+
+        // Verify shell sibling_links ring matches the shell's faceuse list.
+        for (_, sh) in b.shells().iter() {
+            if let crate::topology::shell::ShellMembers::Faceuses(list) = &sh.members {
+                for (i, &fu) in list.iter().enumerate() {
+                    let expected_next = list.get((i + 1) % list.len()).copied();
+                    let expected_prev = list
+                        .get(if i == 0 { list.len() - 1 } else { i - 1 })
+                        .copied();
+                    assert_eq!(
+                        b.faceuse(fu).unwrap().sibling_links,
+                        Some((expected_next, expected_prev))
+                    );
+                }
+            }
+        }
+
+        // Splitting a boundary edge invalidates the stamp tracker so the next
+        // make_vertex_loop falls back to full sync_face_cache and repairs Loop.edges.
+        let target_f = b.face_list()[0];
+        let target_l = b.face(target_f).unwrap().loops[0];
+        let boundary_e = b.loop_(target_l).unwrap().edges[0].edge;
+        let split_t = b.edge(boundary_e).unwrap().interval.mid();
+        let curve_ref = |e: EdgeId, kind: i64| crate::geom::object::ObjectRef {
+            type_code: kind,
+            key: crate::geom::attribute::ObjectKey(u64::from(e.index())),
+        };
+        let mut records = crate::topology::topology::NotifyRecords::new();
+        let mut attributes = crate::geom::attribute::AttributeStore::default();
+        let mut env = edge::NotifyEnv {
+            records: &mut records,
+            attributes: &mut attributes,
+            context: None,
+            key_of: &crate::topology::loopuse::notify_ref,
+        };
+        let split_out =
+            make_vertex_split_edge(&mut k, &mut b, boundary_e, split_t, &mut env, &curve_ref)
+                .unwrap();
+        assert!(split_out.split);
+        let [_, new_edge] = split_out.edges.unwrap();
+        assert!(!b.is_face_cache_synced(target_f));
+        let _ = make_vertex_loop(
+            &mut b,
+            target_f,
+            Point3::new(0.25, 0.25, 0.0),
+            OrientType::Opposite,
+            &mut env,
+        )
+        .unwrap();
+        assert!(b.is_face_cache_synced(target_f));
+        let after_split = snapshot(&b);
+        assert!(
+            b.loop_(target_l)
+                .unwrap()
+                .edges
+                .iter()
+                .any(|le| le.edge == new_edge),
+            "expected split edge in repaired Loop.edges cache"
+        );
+        sync_face_cache(&mut b, target_f).unwrap();
+        assert_eq!(after_split, snapshot(&b));
     }
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

@@ -17,6 +17,54 @@
         assert_ne!(a, b);
     }
 
+    /// A curve's digest is worked out once and kept with it ([`DigestMemo`]), and every write
+    /// drops it: a written curve gets the digest of its new content (the digest a fresh curve
+    /// of that content gets), while a clone taken before the write keeps the old one, as it
+    /// keeps the old storage. Each writing method drops it, not only the storage's.
+    #[test]
+    fn a_written_curve_is_digested_anew_and_its_clone_keeps_its_digest() {
+        use crate::geom::content::content_id;
+        let fresh = |c: &Curve| {
+            content_id(&Curve::new(c.cpts().to_vec(), c.degree(), c.knots().to_vec()).unwrap())
+        };
+        let a = arc();
+        let before = content_id(&a).unwrap();
+        assert_eq!(content_id(&a), Some(before), "the kept digest");
+        assert_eq!(
+            format!("{a:?}"),
+            format!("{:?}", arc()),
+            "the memo shows in Debug"
+        );
+        assert_eq!(a, arc(), "the memo counts in equality");
+        let mut b = a.clone();
+        assert_eq!(content_id(&b), Some(before));
+        b.cpts_mut()[1].z = 0.5;
+        assert_ne!(
+            content_id(&b),
+            Some(before),
+            "a written curve kept its old digest"
+        );
+        assert_eq!(content_id(&b), fresh(&b));
+        assert_eq!(content_id(&a), Some(before), "the clone lost its digest");
+        let mut c = a.clone();
+        c.knots_mut()[3] = 0.9;
+        assert_ne!(content_id(&c), Some(before));
+        assert_eq!(content_id(&c), fresh(&c));
+        let mut d = a.clone();
+        d.reparam_to_interval(Interval::new(0.0, 2.0)).unwrap();
+        assert_ne!(content_id(&d), Some(before));
+        assert_eq!(content_id(&d), fresh(&d));
+        let mut e = a.clone();
+        e.rat_to_non_rat();
+        assert_ne!(content_id(&e), Some(before));
+        assert_eq!(content_id(&e), fresh(&e));
+        assert_eq!(
+            content_id(&arc()),
+            Some(before),
+            "equal content, equal digest"
+        );
+    }
+
     fn line2() -> Curve {
         Curve::new(
             vec![
@@ -85,7 +133,7 @@
         let original = line2();
         let mut slot = Some(original.clone());
         let pw = slot.as_ref().unwrap().pw.as_ptr();
-        let u = slot.as_ref().unwrap().u.as_ptr();
+        let u = slot.as_ref().unwrap().u.knots.as_ptr();
         let curve = size_arrays(&mut slot, 1, usize::MAX, 3).unwrap();
         assert_eq!(curve.array_sizes(), (1, 3));
         assert_eq!(curve.degree(), usize::MAX);
@@ -93,7 +141,7 @@
         assert_eq!(curve.pw, original.pw);
         assert_eq!(curve.u, original.u);
         assert_eq!(curve.pw.as_ptr(), pw);
-        assert_eq!(curve.u.as_ptr(), u);
+        assert_eq!(curve.u.knots.as_ptr(), u);
 
         let unchanged = slot.clone();
         for (n, m) in [(2, 3), (1, 4), (usize::MAX, 3), (1, usize::MAX)] {
@@ -173,7 +221,7 @@
                 "nurbs::crv_basic::Curve::counts_are_valid: degree {p} is above the largest degree, {MAX_DEGREE}"
             )
         );
-        assert_eq!(e.kind(), ErrorKind::Failed);
+        assert_eq!(e.kind(), ErrorKind::InvalidInput);
         assert_eq!(e.sm_status(), Some(crate::error::SM_ERR));
 
         // a rational curve with a weight outside [WEIGHT_MIN, WEIGHT_MAX]
@@ -292,6 +340,40 @@
             Err(SolidError::OutOfFuel { .. })
         ));
         assert_eq!(conic_data(ConicType::Quadratic, 0.0, 360.0).unwrap(), got);
+    }
+
+    #[test]
+    fn active_cpts_range_isolates_single_span_and_handles_discontinuity_knots() {
+        // 4-span degree-1 polyline: knots [0, 0, 1, 2, 3, 4, 4], 5 control points.
+        let pts: Vec<CPoint> = (0..5)
+            .map(|i| CPoint::new(f64::from(i), 0.0, 0.0, NOW))
+            .collect();
+        let mut poly = Curve::new(pts, 1, vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0]).unwrap();
+        assert!(poly.knots_are_nondecreasing());
+        assert_eq!(poly.active_cpts_range(0.0, 1.0), Some((0, 1)));
+        assert_eq!(poly.active_cpts_range(1.0, 2.0), Some((1, 2)));
+        assert_eq!(poly.active_cpts_range(2.25, 2.75), Some((2, 3)));
+        assert_eq!(poly.active_cpts_range(1.5, 3.5), Some((1, 4)));
+        assert_eq!(poly.active_cpts_range(4.0, 4.0), Some((3, 4)));
+        assert_eq!(poly.active_cpts_range(-0.1, 1.0), None);
+        assert_eq!(poly.active_cpts_range(2.0, 4.1), None);
+
+        // Mutating a knot out of order invalidates the cached non-decreasing prefix.
+        poly.knots_mut()[3] = 0.5;
+        assert!(!poly.knots_are_nondecreasing());
+        assert_eq!(poly.active_cpts_range(0.0, 1.0), None);
+
+        // Discontinuous degree-1 curve with multiplicity p+1 = 2 at u = 1.0.
+        let jump_pts = vec![
+            CPoint::new(0.0, 0.0, 0.0, NOW),
+            CPoint::new(1.0, 0.0, 0.0, NOW),
+            CPoint::new(10.0, 0.0, 0.0, NOW),
+            CPoint::new(11.0, 0.0, 0.0, NOW),
+        ];
+        let jump = Curve::new(jump_pts, 1, vec![0.0, 0.0, 1.0, 1.0, 2.0, 2.0]).unwrap();
+        assert_eq!(jump.active_cpts_range(0.0, 1.0), Some((0, 3)));
+        assert_eq!(jump.active_cpts_range(1.0, 1.0), Some((0, 3)));
+        assert_eq!(jump.active_cpts_range(1.0, 2.0), Some((2, 3)));
     }
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

@@ -362,4 +362,62 @@
         assert!(matches!(n_sided(&arcs), Err(Error::Unsupported(_))));
     }
 
+    /// #32979: a sheared parallelogram sliver of 1000 mm length and 0.001 mm width (area
+    /// 1 mm²) has corner derivatives ~5.7e-5° apart, inside both `EFF_ZERO_DEG` and
+    /// `ANG_TOL_DEG`, yet spans 100× `ZONE_TOL_3D` across the strip.
+    ///
+    /// - `sweep::loft_sheet` at degree 1 (which failed on `main` when `is_degenerate_curve`
+    ///   rejected the sliver) now builds a valid planar one-face sheet of area 1 mm² passing
+    ///   `Body::check(CheckLevel::All)`.
+    /// - `surface::ruled` keeps refusing the sheared B-spline sheet because its corners fail
+    ///   `SmSurface::Test #1` (flat corner within `ANG_TOL_DEG`), rather than returning a body
+    ///   that the validity check rejects.
+    /// - A truly collapsed sliver (width 1e-8 mm <= `ZONE_TOL_3D / 10`) is still refused.
+    #[test]
+    fn issue_32979_sheared_sliver_loft_sheet_builds_and_ruled_refuses_flat_corners() {
+        let loft_a = crate::sweep::Curve::Line {
+            start: [0.0, 0.0, 0.0],
+            end: [1000.0, 0.0, 0.0],
+        };
+        let loft_b = crate::sweep::Curve::Line {
+            start: [1000.0, 0.001, 0.0],
+            end: [2000.0, 0.001, 0.0],
+        };
+        let (loft_body, _) = crate::sweep::loft_sheet(&[vec![loft_a.clone()], vec![loft_b]], 1)
+            .expect("degree-1 loft_sheet sliver of 1 mm² must build");
+        let loft_report = loft_body.check(crate::CheckLevel::All).unwrap();
+        assert!(
+            loft_report.is_valid(),
+            "loft_sheet sliver must pass CheckLevel::All: {}",
+            loft_report.text
+        );
+        let loft_area = loft_body.area(1e-9).unwrap();
+        assert!(
+            (loft_area - 1.0).abs() < 1e-9,
+            "loft_sheet sliver area {loft_area}"
+        );
+
+        let a = line([0.0, 0.0, 0.0], [1000.0, 0.0, 0.0]);
+        let b = line([1000.0, 0.001, 0.0], [2000.0, 0.001, 0.0]);
+        assert!(
+            matches!(
+                ruled(&a, &b, false),
+                Err(Error::Refused {
+                    operation: "surface::ruled",
+                    reason: "ruled surface has a flat corner",
+                })
+            ),
+            "ruled must refuse a B-spline sliver whose corners fail flat-corner check"
+        );
+
+        let collapsed_b = crate::sweep::Curve::Line {
+            start: [1000.0, 1.0e-8, 0.0],
+            end: [2000.0, 1.0e-8, 0.0],
+        };
+        assert!(
+            crate::sweep::loft_sheet(&[vec![loft_a], vec![collapsed_b]], 1).is_err(),
+            "loft_sheet of a sliver collapsed to 1e-8 mm width must still be refused"
+        );
+    }
+
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

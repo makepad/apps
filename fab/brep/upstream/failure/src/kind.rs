@@ -162,6 +162,10 @@ pub enum ErrorKind {
     /// neither a defect nor a refusal on its own, as [`ErrorKind::Failed`] is not, so the
     /// kept cause decides.
     CornerEdgesNotComputed = 134,
+    /// A setback asked at a corner is too short for the corner to build
+    /// ([`crate::error::blend::BlendRefusal::SetbackTooShort`]): the least setback the
+    /// refusing test takes is the way out.
+    SetbackTooShort = 135,
     /// An offset face's offset folds: the wall is thicker than a radius of curvature.
     OffsetFolds = 200,
     /// Loops of an offset face touch without crossing: the offset walls would meet.
@@ -236,6 +240,7 @@ impl ErrorKind {
             | Self::EndRollsIntoSmoothEnd
             | Self::EndAtSeamVertex
             | Self::OverflowKeepsNothing
+            | Self::SetbackTooShort
             | Self::OffsetFolds
             | Self::OffsetCollapses => Response::Sized,
             // refusals no size is the way out of: a contact line that leaves its face, a round
@@ -353,6 +358,7 @@ impl ErrorKind {
             Self::SideEdgeDegenerate => "side_edge_degenerate",
             Self::SplitEndNotPlanar => "split_end_not_planar",
             Self::CornerEdgesNotComputed => "corner_edges_not_computed",
+            Self::SetbackTooShort => "setback_too_short",
             Self::OffsetFolds => "offset_folds",
             Self::OffsetWallsTouch => "offset_walls_touch",
             Self::OffsetLoopsCross => "offset_loops_cross",

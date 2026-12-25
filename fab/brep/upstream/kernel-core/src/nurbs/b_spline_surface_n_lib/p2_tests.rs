@@ -196,6 +196,84 @@
     }
 
     #[test]
+    fn issue_32126_trim_with_domain_allows_narrow_span_at_large_parameter() {
+        // Large knot domain matching an extended offset face of a 40000-wide block.
+        let u = [
+            -48_284.247_105_33,
+            -48_284.247_105_33,
+            -48_284.247_105_33,
+            -48_284.247_105_33,
+            88_284.247_105_284_3,
+            88_284.247_105_284_3,
+            88_284.247_105_284_3,
+            88_284.247_105_284_3,
+        ];
+        let v = [0.0, 0.0, 25_000.0, 25_000.0];
+
+        // Valid narrow spans (0.02 cavity and 2e-5 cavity) near u = 20000 must succeed
+        // and evaluate identically to the original surface.
+        for width in [0.02, 2.0e-5] {
+            let ul = 20_000.0 - 0.5 * width;
+            let ur = 20_000.0 + 0.5 * width;
+            let orig = net_with_knots(&u, &v);
+            let mut trimmed = orig.clone();
+            let mut dom = Extent2d::from_bounds(ul, 0.0, ur, 5_000.0);
+            trimmed.trim_with_domain(&mut dom).unwrap();
+            let nd = trimmed.natural_uv_domain();
+            assert!((nd.min().x - ul).abs() < 1e-12);
+            assert!((nd.max().x - ur).abs() < 1e-12);
+            let mid = Point2::new(20_000.0, 2_500.0);
+            let p_orig = orig.evaluate_point(mid).unwrap();
+            let p_trim = trimmed.evaluate_point(mid).unwrap();
+            assert!(
+                (p_orig - p_trim).length() < 1e-9,
+                "{p_orig:?} vs {p_trim:?}"
+            );
+        }
+
+        // Degenerate zero-width and sub-roundoff intervals must still be refused.
+        for (ul, ur) in [(20_000.0, 20_000.0), (20_000.0, 20_000.0 + 1.0e-11)] {
+            let mut s = net_with_knots(&u, &v);
+            let mut dom = Extent2d::from_bounds(ul, 0.0, ur, 5_000.0);
+            let err = s.trim_with_domain(&mut dom).unwrap_err();
+            assert!(
+                matches!(err, SolidError::InvalidInput { .. }),
+                "expected InvalidInput for [{ul}, {ur}], got {err:?}"
+            );
+        }
+
+        // Near zero, spans narrower than `EFF_ZERO_PARAM` must be refused instead of
+        // being silently widened by `from_gw_nurb`, while spans above that floor succeed.
+        let u_unit = [-1.0, -1.0, -1.0, -1.0, 1.0, 1.0, 1.0, 1.0];
+        let v_unit = [0.0, 0.0, 1.0, 1.0];
+        {
+            let mut s = net_with_knots(&u_unit, &v_unit);
+            let mut dom = Extent2d::from_bounds(0.0, 0.0, 1.0e-9, 1.0);
+            let err = s.trim_with_domain(&mut dom).unwrap_err();
+            assert!(
+                matches!(err, SolidError::InvalidInput { .. }),
+                "expected InvalidInput for [0, 1e-9], got {err:?}"
+            );
+        }
+        {
+            let orig = net_with_knots(&u_unit, &v_unit);
+            let mut trimmed = orig.clone();
+            let mut dom = Extent2d::from_bounds(0.0, 0.0, 2.0e-5, 1.0);
+            trimmed.trim_with_domain(&mut dom).unwrap();
+            let nd = trimmed.natural_uv_domain();
+            assert!((nd.min().x - 0.0).abs() < 1e-12);
+            assert!((nd.max().x - 2.0e-5).abs() < 1e-12);
+            let mid = Point2::new(1.0e-5, 0.5);
+            let p_orig = orig.evaluate_point(mid).unwrap();
+            let p_trim = trimmed.evaluate_point(mid).unwrap();
+            assert!(
+                (p_orig - p_trim).length() < 1e-12,
+                "{p_orig:?} vs {p_trim:?}"
+            );
+        }
+    }
+
+    #[test]
     fn corner_blend_needs_four_curves() {
         let k = &crate::Kernel::default();
         let r = BSplineSurface::create_corner_blend(k, &[], &[], &[], &[], 1e-3, 0.1, true);

@@ -1,0 +1,117 @@
+Solidsync-Patch: 0033 worker-views-keep-shortcuts
+Crate: upstream/kernel-core
+What: The kernels of work shared out over threads keep the caller's Fast modelling flags.
+Refreshed-At: 0db854caa3cfd1ff76abb815bbcfdec08e13965e
+Why: A metadata view starts Exact (patch 0008), so in Fast an item worked out on a worker took other proofs than one the caller worked out, and the answer depended on the threads free.
+Guard: makepad-csg-brep-kernel-core/lib::shared_items_keep_the_callers_shortcuts
+Upstreamable: no: the flags are Fab's
+Files: src/beside.rs base=2591fd059b679886542058b733fa459a6280a892d8ce2ca281793c3739fb6d97 result=fe0965f6a773b8729ed30960f67ae0df4a3b477c3a624a3b5a4101e54744333c
+Files: src/blend/blend_setback/scale.rs base=634a7982636062e72c688af1017cc312540c105580e77c2ced2a6fb4133d9cc6 result=33c426e3b3d760d301231a17b270b15ab7e43e156555f4432c8348ad91c9e4fc
+Files: src/kernel.rs base=adc99f9ddbce319201f777ecf9b74f9bb4ebd7a22729da2372f9183bd8f35651 result=27d0b361363533a45b8c7a6fecdb6c01f4656041868b1b8d0aaf652fe10277a3
+---
+diff --git a/src/beside.rs b/src/beside.rs
+index 6e622e1..a361e9a 100644
+--- a/src/beside.rs
++++ b/src/beside.rs
+@@ -3,7 +3,7 @@
+ //! A query that does the same work for each of many entities (a face's tight box, a trim
+ //! piece's integral) can work the items out on worker threads and then take their answers
+ //! one after another, in item order, as it would have worked them out itself. Each worker
+-//! has a kernel of its own ([`Kernel::metadata_view`]: the caller's tolerances, options,
++//! has a kernel of its own ([`Kernel::worker_view`]: the caller's tolerances, options,
+ //! cancel token and shared memos), and each item's work is counted apart
+ //! ([`Kernel::work_counters`]), so the caller adds to its own counts the work of exactly
+ //! the items it takes ([`crate::kernel::WorkCounters::add_counted`]).
+@@ -153,7 +153,7 @@ fn take_items<T>(
+ /// `work(kernel, i)` for every `i` in `0..n`, on threads beside each other: each item's
+ /// answer with the work it counted, in item order. Up to `cores()` copies ([`on_copies`], one
+ /// of them the caller's) each take the next item not yet taken until none is left, each on a
+-/// kernel of its own made from `k` ([`Kernel::metadata_view`]) whose counts start empty for
++/// kernel of its own made from `k` ([`Kernel::worker_view`]) whose counts start empty for
+ /// each item.
+ ///
+ /// `None` where the items are not worked out beside each other, and the caller works them
+@@ -246,7 +246,7 @@ fn on_copies<T: Send>(
+     let next = AtomicUsize::new(0);
+     let made: Vec<Mutex<Option<(T, Counted)>>> = (0..n).map(|_| Mutex::new(None)).collect();
+     let kernels: Vec<Mutex<Option<Kernel>>> = (0..workers)
+-        .map(|_| Mutex::new(Some(k.metadata_view(&k.context))))
++        .map(|_| Mutex::new(Some(k.worker_view())))
+         .collect();
+     let one = |copy: usize| {
+         let wk = kernels
+@@ -400,6 +400,24 @@ mod tests {
+         assert!(most.is_some(), "every item ran on the calling thread");
+     }
+ 
++    /// An item runs with the caller's Fast flags on whichever thread, its gates counted together.
++    #[test]
++    fn shared_items_keep_the_callers_shortcuts() {
++        use crate::makepad_fast::{hits, set_shortcuts, shortcuts, skips, Gate, Shortcuts};
++        let mut k = Kernel::default();
++        set_shortcuts(&mut k, Shortcuts::FAST);
++        if declines(&k) {
++            return;
++        }
++        let made = beside_when_free(&k, 64, |wk, _| {
++            skips(wk, Gate::TrimCarry) && shortcuts(wk) == Shortcuts::FAST
++        });
++        assert!(made.iter().all(|(fast, _)| *fast));
++        assert_eq!(hits(&k), [0, 64, 0, 0]);
++        let beside = k.spawn_beside(shortcuts).join();
++        assert_eq!(beside, Some(Shortcuts::FAST));
++    }
++
+     #[test]
+     fn answers_come_in_item_order_and_a_panic_leaves_the_next_call_working() {
+         let k = Kernel::default();
+diff --git a/src/blend/blend_setback/scale.rs b/src/blend/blend_setback/scale.rs
+index 0d2fdb4..b9b2aff 100644
+--- a/src/blend/blend_setback/scale.rs
++++ b/src/blend/blend_setback/scale.rs
+@@ -484,7 +484,7 @@ impl Model<'_> {
+             rest.iter().map(|_| Mutex::new(None)).collect();
+         let kernels: Vec<Mutex<Option<Kernel>>> = rest
+             .iter()
+-            .map(|_| Mutex::new(Some(self.kernel.metadata_view(&self.kernel.context))))
++            .map(|_| Mutex::new(Some(self.kernel.worker_view())))
+             .collect();
+         // Each node's verdict as it comes in, and its stop flag: a node whose ancestors'
+         // verdicts turn the path away from it is told to stop (`with_attempt_stop`). Its
+diff --git a/src/kernel.rs b/src/kernel.rs
+index e479803..71050b6 100644
+--- a/src/kernel.rs
++++ b/src/kernel.rs
+@@ -3136,6 +3136,14 @@ impl Kernel {
+ }
+ 
+ impl Kernel {
++    /// The kernel of a worker that shares this kernel's work: [`Self::metadata_view`] with the
++    /// Fast modelling flags kept, so an item's answer is the same whichever thread works it out.
++    pub(crate) fn worker_view(&self) -> Self {
++        let mut view = self.metadata_view(&self.context);
++        view.caches.fast = self.caches.fast.clone();
++        view
++    }
++
+     /// The existing read-only cache snapshot, preserving caller settings/seed.
+     /// Notification records, traversal identities and owned caches are local.
+     pub(crate) fn metadata_view(&self, context: &Context) -> Self {
+@@ -3254,7 +3262,7 @@ impl Kernel {
+ 
+ impl Kernel {
+     /// `work` started on a worker thread with its own view of this kernel
+-    /// ([`Kernel::metadata_view`]: the shared memos, whose hits are what working them out
++    /// ([`Kernel::worker_view`]: the shared memos, whose hits are what working them out
+     /// gives, and local records), as the setback search's attempts run
+     /// (`blend_setback::scale`). Its polls are this kernel's token's polls; dropping the
+     /// [`Beside`] unjoined also stops it at its next poll, and it finishes unread. Callers
+@@ -3267,7 +3275,7 @@ impl Kernel {
+         /// The worker's stack, as the setback search's.
+         const STACK: usize = 16 << 20;
+         let stop = CancelToken::new();
+-        let mut view = self.metadata_view(&self.context);
++        let mut view = self.worker_view();
+         view.cancel = Some(match &self.cancel {
+             Some(token) => token.either(&stop),
+             None => stop.clone(),

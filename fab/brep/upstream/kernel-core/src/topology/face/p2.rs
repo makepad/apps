@@ -156,7 +156,9 @@ use crate::curve::crv_on_surf::CrvOnSurf;
 use crate::curve::curve::p2::CurveKind;
 use crate::curve::curve::Curve;
 use crate::error::topology::TopologyFailure;
-use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER};
+use crate::error::{
+    EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER, SM_FALSE, SM_TRUE,
+};
 use crate::geom::a_object;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
@@ -317,8 +319,12 @@ pub fn upward_faceuse(b: &Brep, f: FaceId) -> Result<Option<FaceuseId>> {
 }
 
 /// `sm_OuterFaceuse` (the fork's offset faces, and SolidCraft's `outer_faceuse`): the face
-/// use of `f` on the outside of its body, the one bounding the infinite region (the upward
-/// one when it does, else its mate); `None` without face use.
+/// use of `f` on the outside of its body: the upward one when it bounds the infinite region,
+/// or a void region with material on the other side (a face standing in a closed cavity), else
+/// its mate; `None` without face use.
+///
+/// The cavity is not upstream: there neither use bounds the infinite region, and the fork
+/// takes the mate, the material's side of a pin joined into the cavity.
 ///
 /// # Errors
 ///
@@ -331,10 +337,21 @@ pub fn outer_faceuse(b: &Brep, f: FaceId) -> Result<Option<FaceuseId>> {
         Some(shell) => b.shell(shell)?.region == b.infinite_region(),
         None => false,
     };
-    Ok(if outside {
+    Ok(if outside || in_cavity(b, f)? {
         Some(fu)
     } else {
         b.faceuse(fu)?.mate
+    })
+}
+
+/// Whether the upward side of face `f` is void and the other one material. A region the kernel
+/// is unsure of is neither.
+fn in_cavity(b: &Brep, f: FaceId) -> Result<bool> {
+    Ok(match face_side_regions(b, f)? {
+        [Some(up), Some(down)] => {
+            b.region(up)?.is_void() == SM_TRUE && b.region(down)?.is_void() == SM_FALSE
+        }
+        _ => false,
     })
 }
 
@@ -860,6 +877,35 @@ fn classify_curve_on_face_in_place(
         false,
         false,
         true,
+    )?;
+    Ok(classification.intervals().to_vec())
+}
+
+/// [`classify_curve_on_face_in_place`] of a UV curve (`with_uv_curve`, no data) told whether
+/// the face has a seam ([`crate::query::face::p2::face_has_seam`]; `None`: not known, every
+/// vertex and edge is asked as before), as [`crate::query::face::p2::curve_on_classify_mut_with_seams`].
+fn classify_curve_on_face_in_place_with_seams(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    curve: &Curve,
+    tol: f64,
+    face_has_seam: Option<bool>,
+) -> Result<Vec<CurveInterval<ClassHandle>>> {
+    let mut objects = FaceClassify { brep: b, curve };
+    let init = classification_init(k, &objects, f, curve, true, tol, 0);
+    let mut classification = CurveClassification::with_curve(k, &init)?;
+    // bHasBigGaps, bDoCheck3d: FALSE; bUVSpaceOkay: TRUE (the defaults)
+    crate::query::face::p2::curve_on_classify_mut_with_seams(
+        k,
+        f,
+        &mut objects,
+        true,
+        &mut classification,
+        false,
+        false,
+        true,
+        face_has_seam,
     )?;
     Ok(classification.intervals().to_vec())
 }
@@ -1500,6 +1546,14 @@ trait QueryBrep: FaceBrep + Sized {
         cc: &mut CurveClassification<UvLineHandle>,
     ) -> Result<()>;
 
+    /// The box of face `f`'s UV trim curves within its surface's domain
+    /// ([`calculate_uv_domain_from_uv_trim_curves`]).
+    fn trimmed_uv_domain(
+        k: &Kernel,
+        f: FaceId,
+        objects: &mut UvLineObjects<Self>,
+    ) -> Result<Extent2d>;
+
     /// [`classify_curve_on_face`] of face `f`.
     #[allow(clippy::too_many_arguments)] // upstream's constructor arguments
     fn classify_curve(
@@ -1525,6 +1579,16 @@ impl QueryBrep for &Brep {
     ) -> Result<()> {
         let b = objects.b;
         qf3::face_classify_uv_line(k, b, f, objects, start, end, src_zone_tol_3d, cc)
+    }
+
+    fn trimmed_uv_domain(
+        k: &Kernel,
+        f: FaceId,
+        objects: &mut UvLineObjects<Self>,
+    ) -> Result<Extent2d> {
+        // the UV trim curves the call makes stay on a copy, as the classification's do
+        let mut copy = objects.b.clone_sharing_surface_caches();
+        calculate_uv_domain_from_uv_trim_curves(k, &mut copy, f)
     }
 
     fn classify_curve(
@@ -1553,6 +1617,14 @@ impl QueryBrep for &mut Brep {
         qf3::face_classify_uv_line_mut(k, f, objects, start, end, src_zone_tol_3d, cc)
     }
 
+    fn trimmed_uv_domain(
+        k: &Kernel,
+        f: FaceId,
+        objects: &mut UvLineObjects<Self>,
+    ) -> Result<Extent2d> {
+        calculate_uv_domain_from_uv_trim_curves(k, objects.b, f)
+    }
+
     fn classify_curve(
         &mut self,
         k: &Kernel,
@@ -1576,7 +1648,9 @@ fn internal_point<B: QueryBrep>(k: &Kernel, b: B, f: FaceId) -> Result<Point3> {
 
 /// Points inside face `f`, one in every interior interval of `CalculateAnInternalPoint`'s
 /// 20 constant-V then 20 constant-U UV lines, each at the fraction `at` of its interval: the
-/// first only when `first_only` (that routine's point). A face no line meets inside gives none.
+/// first only when `first_only` (that routine's point). When no line over the face's UV domain
+/// meets it inside, the lines are spread over the box of its trim curves instead (not upstream).
+/// A face no line meets inside then gives none.
 ///
 /// # Errors
 ///
@@ -1596,10 +1670,6 @@ fn interior_line_points<B: QueryBrep>(
     // locals
     let face = b.brep().face(f)?;
     let uv_dom = face.uv_domain;
-    let u_min = uv_dom.u_min();
-    let u_max = uv_dom.u_max();
-    let v_min = uv_dom.v_min();
-    let v_max = uv_dom.v_max();
     // SmTol::GetZoneTol3d(this): the face's tolerance (SM_USE_OLDTOL)
     let src_zone_tol_3d = face.tolerance;
 
@@ -1624,6 +1694,56 @@ fn interior_line_points<B: QueryBrep>(
 
     let mut classification: CurveClassification<UvLineHandle> = CurveClassification::new(k);
     let mut uv_objects = UvLineObjects::new(b, f);
+
+    let points = points_on_uv_lines(
+        k,
+        f,
+        &mut uv_objects,
+        &mut classification,
+        &uv_dom,
+        &uv_dom,
+        (src_zone_tol_3d, at, first_only),
+    )?;
+    if !points.is_empty() {
+        return Ok(points);
+    }
+
+    // Not upstream (solidcraft#36950): a face can keep the UV domain of the face it was cut
+    // from, and a small piece of that face can lie between the lines spread over it. Spread
+    // over the box of the face's own trim curves, every constant-V line strictly inside the box
+    // crosses the face: the face is connected, so its V values fill the box's V range.
+    let trimmed = match B::trimmed_uv_domain(k, f, &mut uv_objects) {
+        Ok(trimmed) => trimmed,
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => return Ok(points),
+    };
+    if trimmed == uv_dom {
+        return Ok(points);
+    }
+    points_on_uv_lines(
+        k,
+        f,
+        &mut uv_objects,
+        &mut classification,
+        &uv_dom,
+        &trimmed,
+        (src_zone_tol_3d, at, first_only),
+    )
+}
+
+/// The points [`interior_line_points`] asks for, from 20 constant-V then 20 constant-U lines:
+/// each runs across the whole of `uv_dom`, and their constant parameters are spread over
+/// `spread`. The last argument is the zone tolerance, the fraction of an interval a point is
+/// taken at, and whether the first point is enough.
+fn points_on_uv_lines<B: QueryBrep>(
+    k: &Kernel,
+    f: FaceId,
+    uv_objects: &mut UvLineObjects<B>,
+    classification: &mut CurveClassification<UvLineHandle>,
+    uv_dom: &Extent2d,
+    spread: &Extent2d,
+    (src_zone_tol_3d, at, first_only): (f64, f64, bool),
+) -> Result<Vec<Point3>> {
     let mut points = Vec::new();
 
     // first for constant U then V isoparameter lines
@@ -1632,12 +1752,18 @@ fn interior_line_points<B: QueryBrep>(
             let param = f64::from(jj) / 21.0;
             let (start, end) = if ii == 0 {
                 // constant V
-                let v = (1.0 - param) * v_min + (param) * v_max;
-                (Point2::new(u_min, v), Point2::new(u_max, v))
+                let v = (1.0 - param) * spread.v_min() + (param) * spread.v_max();
+                (
+                    Point2::new(uv_dom.u_min(), v),
+                    Point2::new(uv_dom.u_max(), v),
+                )
             } else {
                 // constant U
-                let u = (1.0 - param) * u_min + (param) * u_max;
-                (Point2::new(u, v_min), Point2::new(u, v_max))
+                let u = (1.0 - param) * spread.u_min() + (param) * spread.u_max();
+                (
+                    Point2::new(u, uv_dom.v_min()),
+                    Point2::new(u, uv_dom.v_max()),
+                )
             };
 
             // classify the target UVLine (status ignored upstream; passed on as the fork,
@@ -1646,11 +1772,11 @@ fn interior_line_points<B: QueryBrep>(
             if let Err(e) = B::classify_uv_line(
                 k,
                 f,
-                &mut uv_objects,
+                uv_objects,
                 start,
                 end,
                 src_zone_tol_3d,
-                &mut classification,
+                classification,
             ) {
                 if e.is_unported_or_cancelled()
                     || !uv_line_collapses(k, uv_objects.brep(), f, start, end, src_zone_tol_3d)
@@ -1666,7 +1792,7 @@ fn interior_line_points<B: QueryBrep>(
                     // Found an interior point (on the classification's UV line).
                     let Some(uv_crv) = classification
                         .curve()
-                        .and_then(|h| ClassGeometry::curve(&uv_objects, h))
+                        .and_then(|h| ClassGeometry::curve(&*uv_objects, h))
                     else {
                         continue;
                     };
@@ -1733,6 +1859,53 @@ fn uv_line_collapses(
         surf.evaluate_point(k, uv)
             .is_ok_and(|p| p.distance(p0) <= tol)
     })
+}
+
+/// Whether the UV line from `start` to `end` is proved one point of face `f`'s surface, within
+/// `tol` (not upstream, solidcraft#31827): the line runs along one parameter of a surface whose
+/// iso curves are exact, and every control point of the iso curve under it lies within `tol` of
+/// the first. With positive weights the curve lies in their hull, so none of it is farther.
+/// `false` for any other line, surface or failed step: not proved.
+#[must_use]
+pub fn uv_line_at_pole(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    start: Point2,
+    end: Point2,
+    tol: f64,
+) -> bool {
+    let Some(surf) = b.face(f).ok().and_then(|face| face.surface.as_ref()) else {
+        return false;
+    };
+    // (the other kinds approximate their iso curves)
+    if !matches!(
+        surf.kind(),
+        SurfaceKind::Cone(_) | SurfaceKind::Sphere(_) | SurfaceKind::BSpline(_)
+    ) {
+        return false;
+    }
+    let (param, at) = match (start.x == end.x, start.y == end.y) {
+        (true, false) => (SurfParamType::U, start.x),
+        (false, true) => (SurfParamType::V, start.y),
+        _ => return false,
+    };
+    let Ok(iso) = surf.create_iso_parametric_curve(k, param, at, 0.0, None, false) else {
+        return false;
+    };
+    let CurveKind::BSpline(curve) = iso.curve.kind() else {
+        return false;
+    };
+    let Ok((points, weights)) = curve.control_polygon() else {
+        return false;
+    };
+    let positive = !curve.is_rational().unwrap_or(true) || weights.iter().all(|w| *w > 0.0);
+    let near = |p: &Point3| {
+        points
+            .first()
+            .is_some_and(|first| p.distance(*first) <= tol)
+    };
+    positive && !points.is_empty() && points.iter().all(near)
 }
 
 /// The result of [`points_in_face`].
@@ -1896,6 +2069,11 @@ pub(crate) fn points_in_face_drawing(
 
         // for all u values of interest - see if any map to inside the face
         let mut classes: Vec<(f64, Vec<CurveInterval<ClassHandle>>, Curve)> = Vec::new();
+        // (not upstream, #18705) whether the face has a seam, asked once for all the iso
+        // lines: on a face without one, no vertex is a pole, so their classifications skip
+        // asking it of each vertex and edge again (the classifications only add UV trims and
+        // gap caches, which do not change which edges have the face on both sides)
+        let seam_known = crate::query::face::p2::face_has_seam(k, b, f);
         let mut ii: u64 = 0;
         while ii < trim_curve_cnt && (classes.len() as u64) < point_count {
             // start in the middle work our way out
@@ -1919,7 +2097,8 @@ pub(crate) fn points_in_face_drawing(
             // classify the isoParameter UVTrimCurve against the face
             let tol = b.face(f)?.tolerance;
             let crv = Curve::from(uv_curve.clone());
-            let intervals = classify_curve_on_face_in_place(k, b, f, &crv, true, tol, 0)?;
+            let intervals =
+                classify_curve_on_face_in_place_with_seams(k, b, f, &crv, tol, seam_known)?;
             if intervals
                 .iter()
                 .any(|ivl| ivl.mid.point_class() == PointClassType::Face)
@@ -2091,6 +2270,43 @@ pub struct OdeIsoCurveLength<'a> {
     /// upstream's upper one: the end of a span-wise piece (WR-670); `None` for an
     /// integrand not limited to one piece.
     v_from_below: Option<f64>,
+    /// The piece of the iso curve being integrated, where it is known to be straight
+    /// ([`Self::with_straight_piece`]): read instead of the surface.
+    straight: Option<StraightPiece>,
+}
+
+/// A piece of an iso-u curve that is linear in v, as is the surface's `S_u` along it: what
+/// the surface's evaluation gives at any v of the piece, from its values at the two ends.
+#[derive(Debug, Clone, Copy)]
+struct StraightPiece {
+    /// the v at the start, and one over the piece's length in v
+    v0: f64,
+    per_v: f64,
+    /// the point and `S_u` at the start, `S_v` (constant), and the change of `S_u` to the end
+    point: Vec3,
+    du: Vec3,
+    dv: Vec3,
+    du_change: Vec3,
+}
+
+impl StraightPiece {
+    /// The point and first partials at `v`, as `evaluate_simple_first_into` lays them out.
+    fn at(&self, v: f64) -> [[Vec3; 2]; 2] {
+        let along = v - self.v0;
+        [
+            [self.point + self.dv * along, self.dv],
+            [self.du + self.du_change * (along * self.per_v), Vec3::ZERO],
+        ]
+    }
+
+    /// Whether the normal `S_u x S_v`, linear in v along the piece, keeps its direction from
+    /// one end to the other to within an angle of 1e-10.
+    fn keeps_its_normal(&self) -> bool {
+        let start = self.du.cross(self.dv);
+        let end = (self.du + self.du_change).cross(self.dv);
+        // (each a product of lengths, so a NaN is no answer of yes)
+        start.dot(end) >= 0.0 && start.cross(end).length() <= 1e-10 * start.length() * end.length()
+    }
 }
 
 impl<'a> OdeIsoCurveLength<'a> {
@@ -2113,6 +2329,7 @@ impl<'a> OdeIsoCurveLength<'a> {
             face_thickness,
             layout,
             v_from_below: None,
+            straight: None,
         }
     }
 
@@ -2125,6 +2342,60 @@ impl<'a> OdeIsoCurveLength<'a> {
     pub const fn with_v_end_from_below(mut self, end: f64) -> Self {
         self.v_from_below = Some(end);
         self
+    }
+
+    /// Not upstream: the same integrand over the piece `v0 < v1` alone, for a face without
+    /// thickness whose iso-u curve is linear in v over the piece, with `S_u` linear in v too
+    /// (the caller's to know: a surface of degree 1 in v whose weights do not change with v,
+    /// between two of its v knots). The surface is evaluated at the two ends, each from
+    /// inside the piece, and not again: every v between them is read off the line.
+    ///
+    /// A piece so short that one over its length is not finite (under about 5.6e-309, a trim
+    /// that leaves `v = 0` by next to nothing) is left to the surface's evaluation.
+    ///
+    /// # Errors
+    ///
+    /// Those of the surface evaluation.
+    pub fn with_straight_piece(mut self, v0: f64, v1: f64) -> Result<Self> {
+        let per_v = 1.0 / (v1 - v0);
+        if !per_v.is_finite() {
+            return Ok(self);
+        }
+        let at = |v: f64, v_side: Side| -> Result<[[Vec3; 2]; 2]> {
+            let mut pv = [[Vec3::ZERO; 2]; 2];
+            let mut flags = simple_flags();
+            flags.v_side = v_side;
+            let uv = Point2::new(self.u_iso_value, v);
+            self.surface
+                .evaluate_simple_first_into(self.kernel, uv, flags, &mut pv)?;
+            Ok(pv)
+        };
+        // (`Left`: the span above the v, `Right`: the span below it)
+        let (start, end) = (at(v0, Side::Left)?, at(v1, Side::Right)?);
+        self.straight = Some(StraightPiece {
+            v0,
+            per_v,
+            point: start[0][0],
+            du: start[1][0],
+            dv: start[0][1],
+            du_change: end[1][0] - start[1][0],
+        });
+        Ok(self)
+    }
+
+    /// Not upstream: whether this integrand is, to rounding, a polynomial of degree 4 at most
+    /// in v: that of a straight piece ([`Self::with_straight_piece`]) whose normal keeps its
+    /// direction, as up a cylinder or a cone.
+    ///
+    /// The point is linear in v there, and so is the normal `S_u x S_v`. Between two vectors
+    /// an angle `a` apart the length of the vector running linearly from one to the other is
+    /// the lengths' linear blend to a relative `a^2 / 2` (1e-20 here), so the area element is
+    /// linear too. The area's moments are it times a polynomial of the point of degree 2 at
+    /// most; the volume element is the point's z times the normal's z, of degree 2, and its
+    /// moments that times one of degree 2 at most.
+    #[must_use]
+    pub fn is_polynomial(&self) -> bool {
+        self.straight.is_some_and(|piece| piece.keeps_its_normal())
     }
 
     /// `Evaluate`: fills `dydx` (all entries zeroed first) at `v = t`.
@@ -2158,7 +2429,9 @@ impl<'a> OdeIsoCurveLength<'a> {
                 flags.v_side = Side::Right;
             }
 
-            if self.face_thickness < EFF_ZERO {
+            if let Some(piece) = &self.straight {
+                pv = piece.at(t);
+            } else if self.face_thickness < EFF_ZERO {
                 self.surface
                     .evaluate_simple_first_into(self.kernel, uv, flags, &mut pv)?;
             } else if i == 0 {
@@ -2676,7 +2949,7 @@ pub fn trim_curve_breaks(
     if let Some(&last) = knots.last() {
         breaks.push(last);
     }
-    breaks.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+    breaks.sort_by(f64::total_cmp);
 
     // A crossing found next to a knot (a corner of the trim curve on a knot line) is the
     // knot: breaks the integrator cannot step between are one, the curve's own knots and
@@ -3029,7 +3302,21 @@ pub fn create_curves_from_face(
             let curr_uv = normalized_evaluate_uv(k, b, eu, 0.0)?;
 
             // when saving just UVCurves
-            if want_uv && !want_3d && last_uv.distance(curr_uv) > hundredth_size {
+            // (not upstream, solidcraft#31827) The domain's diagonal mixes the units of its two
+            // directions: on a pointed cone u runs over 1 whatever its size and v over its
+            // height, so from a height of sqrt(9999) the gap at the apex, all of u, is below a
+            // hundredth of it. A gap above a hundredth of the domain in its own direction is
+            // filled too where its line is proved one point of the surface (a pole).
+            let gap = curr_uv - last_uv;
+            let wide = gap.x.abs() > uv_size.x / 100.0 || gap.y.abs() > uv_size.y / 100.0;
+            let at_pole = |b: &Brep| {
+                let at = |p: Point3| Point2::new(p.x, p.y);
+                uv_line_at_pole(k, b, f, at(last_uv), at(curr_uv), b.tolerance())
+            };
+            if want_uv
+                && !want_3d
+                && (last_uv.distance(curr_uv) > hundredth_size || (wide && at_pole(b)))
+            {
                 // fill the gap with a line segment - add segment to output
                 let line = BSplineCurve::create_line_segment(2, last_uv, curr_uv)?;
                 if let Some(list) = out.uv_curves.as_mut() {
@@ -3234,9 +3521,14 @@ const END_MOVE_REACH: f64 = 20.0;
 /// the gap in (u, v), so every bound above holds as stated, the legs before the stop
 /// turning by less. The farther stop is taken only where no control point it moves ends
 /// farther past the surface's domain than it was (one on the domain stays on it): past it the
-/// trim could leave its face, so the stop in (u, v) stands. Where the surface does not ask for a farther stop (a surface whose parameters do
-/// not stretch the gap) or its stop is not taken, the edit is the one without the surface,
-/// bit for bit.
+/// trim could leave its face, so the stop in (u, v) stands. Where the surface does not ask
+/// for a farther stop and spreading to the `(u, v)` stop moves no interior control point
+/// farther on the surface than the 3D endpoint gap, the edit is the one without the surface,
+/// bit for bit. Near a singular pole, where the surface speed grows away from the moved end,
+/// a small 3D gap can be a large `(u, v)` step whose spread would move interior control
+/// points farther in 3D than the endpoint gap itself; when `surface_stop` asks for a closer
+/// stop `q < stop` and spreading to `stop` would amplify any interior control point past the
+/// 3D endpoint gap, `q` is taken instead.
 ///
 /// # Errors
 ///
@@ -3299,34 +3591,56 @@ fn spread_end_move(
     // was: one on the domain stays on it, and one already off it (a trim's control points
     // need not lie on its surface's domain, only its curve) is not moved farther off. Each
     // direction is compared alone, so a coordinate the move leaves as it is compares equal.
-    let farther = match on {
-        Some((k, s)) => surface_stop(k, s, &poles, target, last)?
-            .filter(|&q| q > stop)
-            .map(|q| (k, s, q)),
-        None => None,
-    };
-    let (stop, length) = match farther {
-        Some((k, s, q)) => {
-            let length_q = reach.get(q).copied().unwrap_or(length);
-            let domain = s.natural_uv_domain_with_nurb(k)?;
-            let (lo, hi) = (domain.min(), domain.max());
-            let past = |x: f64, a: f64, b: f64| (a - x).max(x - b).max(0.0);
-            let stays = poles
-                .iter()
-                .zip(&reach)
-                .take(q)
-                .skip(1)
-                .all(|(&(p, ..), &d)| {
-                    let moved = p + delta * (1.0 - d / length_q);
-                    past(moved.x, lo.x, hi.x) <= past(p.x, lo.x, hi.x)
-                        && past(moved.y, lo.y, hi.y) <= past(p.y, lo.y, hi.y)
-                });
-            if stays {
-                (q, length_q)
-            } else {
-                (stop, length)
+    let (stop, length) = match on {
+        Some((k, s)) => match surface_stop(k, s, &poles, target, last)? {
+            Some(q) if q > stop => {
+                let length_q = reach.get(q).copied().unwrap_or(length);
+                let domain = s.natural_uv_domain_with_nurb(k)?;
+                let (lo, hi) = (domain.min(), domain.max());
+                let past = |x: f64, a: f64, b: f64| (a - x).max(x - b).max(0.0);
+                let stays = poles
+                    .iter()
+                    .zip(&reach)
+                    .take(q)
+                    .skip(1)
+                    .all(|(&(p, ..), &d)| {
+                        let moved = p + delta * (1.0 - d / length_q);
+                        past(moved.x, lo.x, hi.x) <= past(p.x, lo.x, hi.x)
+                            && past(moved.y, lo.y, hi.y) <= past(p.y, lo.y, hi.y)
+                    });
+                if stays {
+                    (q, length_q)
+                } else {
+                    (stop, length)
+                }
             }
-        }
+            Some(q) if q < stop && length > 0.0 => {
+                // Near a singular pole, a small 3D gap can be a large UV step that
+                // spreading along the control polygon amplifies on faster interior
+                // speed. Keep the 3D stop when spreading to `stop` moves an interior
+                // control point farther on the surface than the 3D endpoint gap.
+                let domain = s.natural_uv_domain_with_nurb(k)?;
+                let at = |p: Point3| s.evaluate_point(k, domain.clamp_point(Point2::new(p.x, p.y)));
+                let end_gap_3d = at(target)?.distance(at(end)?);
+                let mut amplifies = false;
+                if end_gap_3d.is_finite() {
+                    for (&(p, ..), &d) in poles.iter().zip(&reach).take(stop).skip(1) {
+                        let moved = p + delta * (1.0 - d / length);
+                        let move_3d = at(moved)?.distance(at(p)?);
+                        if move_3d.is_finite() && move_3d > end_gap_3d {
+                            amplifies = true;
+                            break;
+                        }
+                    }
+                }
+                if amplifies {
+                    (q, reach.get(q).copied().unwrap_or(length))
+                } else {
+                    (stop, length)
+                }
+            }
+            _ => (stop, length),
+        },
         None => (stop, length),
     };
     if gap <= 0.0 || length <= 0.0 {
@@ -3554,7 +3868,7 @@ pub fn fix_uv_trim_curves_notified(
     let vertex_point = b.vertex(vertex)?.point;
     let curr_face =
         eu1::face(b, eu_current)?.ok_or_else(|| null("FixUVTrimCurves: edge use without face"))?;
-    let _ = surface_deref(b, curr_face)?.natural_uv_domain_with_nurb(k)?;
+    let nat_domain = surface_deref(b, curr_face)?.natural_uv_domain_with_nurb(k)?;
 
     let curr_edge = edge_deref(b, eu_current)?;
     let prev_edge = edge_deref(b, eu_previous)?;
@@ -3584,6 +3898,87 @@ pub fn fix_uv_trim_curves_notified(
         // (status ignored upstream, passed on as the fork, tangency-labs/smlib 6997962)
         None => vu1::compute_uv_point(k, b, vu, true)?,
     };
+    // Keep moved trim endpoints inside the face's UV domain: a seam-wrapped vertex drop
+    // (`vertexuse::compute_uv_point`) can land slightly past a periodic bound, which would
+    // otherwise pull trim endpoints outside `uv_domain` and fail pointer check #70/#71.
+    let mut uv_vertex = uv_domain.clamp_point(uv_vertex);
+
+    // If either incident trim is an iso-curve lying strictly on a periodic seam boundary,
+    // keep the target UV point on that seam boundary when the periodic direction collapses
+    // at the vertex (so pinning shifts the vertex by <= 1e-2 * tol_3d) while pulling the
+    // seam trim off its boundary would amplify that parameter noise across the face's fast
+    // interior (e.g. a sphere's equator) by more than 10x and > 1e-2 * tol_3d. Non-singular
+    // seams (cylinders, cones away from the apex) have uniform speed along the seam and are
+    // left untouched.
+    {
+        let surf = surface_deref(b, curr_face)?;
+        let closed_u = surf
+            .is_closed(k, &nat_domain, SurfParamType::U, None, false)?
+            .0;
+        let closed_v = surf
+            .is_closed(k, &nat_domain, SurfParamType::V, None, false)?
+            .0;
+        if closed_u || closed_v {
+            let curr_c = held_curve(b, curr_holder)?;
+            let prev_c = held_curve(b, prev_holder)?;
+            let mut candidate = uv_vertex;
+            let mut seam_trim: Option<&Curve> = None;
+            if closed_u {
+                for bound in [nat_domain.min().x, nat_domain.max().x] {
+                    if (uv_vertex.x - bound).abs() <= min_domain_size / 20.0 {
+                        if trim_lies_on_iso(k, curr_c, true, bound)? {
+                            candidate.x = bound;
+                            seam_trim = Some(curr_c);
+                            break;
+                        }
+                        if trim_lies_on_iso(k, prev_c, true, bound)? {
+                            candidate.x = bound;
+                            seam_trim = Some(prev_c);
+                            break;
+                        }
+                    }
+                }
+            }
+            if closed_v {
+                for bound in [nat_domain.min().y, nat_domain.max().y] {
+                    if (uv_vertex.y - bound).abs() <= min_domain_size / 20.0 {
+                        if trim_lies_on_iso(k, curr_c, false, bound)? {
+                            candidate.y = bound;
+                            seam_trim = Some(curr_c);
+                            break;
+                        }
+                        if trim_lies_on_iso(k, prev_c, false, bound)? {
+                            candidate.y = bound;
+                            seam_trim = Some(prev_c);
+                            break;
+                        }
+                    }
+                }
+            }
+            if candidate != uv_vertex {
+                if let Some(trim) = seam_trim {
+                    let before_3d = surf.evaluate_point(k, uv_vertex)?;
+                    let snapped_3d = surf.evaluate_point(k, candidate)?;
+                    let shift_at_vtx = snapped_3d.distance(before_3d);
+                    if shift_at_vtx <= 1e-2 * tol_3d {
+                        let ivl = trim.natural_interval();
+                        let mid = trim.evaluate_point(k, 0.5 * (ivl.min() + ivl.max()))?;
+                        let mid_uv = Point2::new(mid.x, mid.y);
+                        let tilted_uv = uv_domain.clamp_point(Point2::new(
+                            mid_uv.x + 0.5 * (uv_vertex.x - candidate.x),
+                            mid_uv.y + 0.5 * (uv_vertex.y - candidate.y),
+                        ));
+                        let mid_3d = surf.evaluate_point(k, mid_uv)?;
+                        let tilted_3d = surf.evaluate_point(k, tilted_uv)?;
+                        let tilt_at_mid = tilted_3d.distance(mid_3d);
+                        if tilt_at_mid > 10.0 * shift_at_vtx && tilt_at_mid > 1e-2 * tol_3d {
+                            uv_vertex = candidate;
+                        }
+                    }
+                }
+            }
+        }
+    }
     let uv_vertex_3d = Point3::new(uv_vertex.x, uv_vertex.y, 0.0);
 
     // project Vertex drop point to 3d through surface (statuses ignored upstream, passed
@@ -3664,6 +4059,35 @@ pub fn fix_uv_trim_curves_notified(
     Ok(true)
 }
 
+/// Whether every control point (or both ends of a line) of UV trim `curve` lies on the
+/// iso-parameter line `u == bound` (`iso_u`) or `v == bound` (`!iso_u`) within scaled
+/// `EFF_ZERO`.
+fn trim_lies_on_iso(k: &Kernel, curve: &Curve, iso_u: bool, bound: f64) -> Result<bool> {
+    use crate::nurbs::math::NOW;
+    let zero = EFF_ZERO * (1.0 + bound.abs());
+    let coord = |x: f64, y: f64| if iso_u { x } else { y };
+    match curve.kind() {
+        CurveKind::BSpline(c) => {
+            let Some(nurb) = c.gw_nurb() else {
+                return Ok(false);
+            };
+            let cpts = nurb.cpts();
+            Ok(!cpts.is_empty()
+                && cpts.iter().all(|p| {
+                    let w = if p.w == NOW { 1.0 } else { p.w };
+                    w != 0.0 && (coord(p.x / w, p.y / w) - bound).abs() <= zero
+                }))
+        }
+        CurveKind::Line(_) => {
+            let ivl = curve.natural_interval();
+            let a = curve.evaluate_point(k, ivl.min())?;
+            let b = curve.evaluate_point(k, ivl.max())?;
+            Ok((coord(a.x, a.y) - bound).abs() <= zero && (coord(b.x, b.y) - bound).abs() <= zero)
+        }
+        _ => Ok(false),
+    }
+}
+
 /// Not upstream (#18162): the UV trim held at `holder` for `eu`, copied for evaluation, the
 /// tolerance of `eu`'s edge and the tolerance its trims are fitted at
 /// (`edgeuse::p3::fit_tolerance`), before [`fix_uv_trim_curves_notified`] edits it; `None`
@@ -3724,7 +4148,13 @@ const KEEP_COVERED_PIECES: usize = 64;
 ///
 /// The trim before the edit is bounded only where the edited one would raise: on a dense
 /// net a trim just within its tolerance costs a deep bisection each time (the
-/// `crashes/2992` rig case bounds over a thousand such trims, all still covered).
+/// `crashes/2992` rig case bounds over a thousand such trims, all still covered). But where
+/// the trim before the edit is seen past its tolerance
+/// ([`trim_seen_past`](crate::topology::edgeuse::p3::trim_seen_past)), it is asked about first:
+/// it was most likely not covered, and then nothing is raised, whatever the edited trim's bound.
+/// That bound is past the tolerance as well, so it is cut as far as the bisection goes (an
+/// imported part whose trims lie 2.5e-4 from their edges, which cover them by less, bisected
+/// each of a few hundred trims into some two thousand pieces for nothing).
 ///
 /// The edited trim's bound has a budget of [`KEEP_COVERED_PIECES`] pieces, which holds only
 /// while the bound may still show the trim within its tolerance: a trim lying within 2% of
@@ -3762,16 +4192,46 @@ fn keep_trim_covered(
     // "Certify geometry" off (`Kernel::uncertified`): an edited trim whose sampled distance from
     // the edge curve is within half the tolerance raises nothing, and is not proved. Twice what
     // is seen is the distance taken, as the setting takes a blend's sampled error (#25181). A
-    // trim seen past half the tolerance, or not sampled, is proved as with the setting on, so
-    // every raise is still the proved one; a raise never lowers a tolerance either way.
+    // trim not sampled is proved as with the setting on; a raise never lowers a tolerance.
     if k.uncertified() {
         let seen =
             crate::topology::edgeuse::p3::sampled_trim_gap(k, b, eu, held_curve(b, holder)?)?;
         if seen.is_some_and(|seen| 2.0 * seen <= tolerance) {
             return Ok(());
         }
+        // Seen past half the tolerance: the tolerance is raised to twice what is seen, where the
+        // trim before the edit is seen covered by its own tolerance the same way (as the proof
+        // raises only a tolerance that covered the trim before), and the raise is one the B-rep
+        // check takes. A trim not sampled, before or after, is proved as with the setting on.
+        if let Some(seen) = seen {
+            let need = 2.0 * seen;
+            let before_seen =
+                crate::topology::edgeuse::p3::sampled_trim_gap(k, b, eu, &before.trim)?;
+            if before_seen.is_some_and(|s| 2.0 * s <= before.tolerance)
+                && crate::topology::edgeuse::p3::within_edge_tolerance_limit(b, need)
+            {
+                crate::topology::edge::set_tolerance(b, e, need, true, true)?;
+                return Ok(());
+            }
+        }
     }
     let fit = crate::topology::edgeuse::p3::fit_tolerance(k, b, e)?;
+    // (whether the tolerance before the edit provably covered the trim before it)
+    let was_covered = |b: &Brep| {
+        crate::topology::edgeuse::p3::trim_deviation_within(
+            k,
+            b,
+            eu,
+            &before.trim,
+            before.fit,
+            before.tolerance,
+        )
+    };
+    let seen_past =
+        crate::topology::edgeuse::p3::trim_seen_past(k, b, eu, &before.trim, before.tolerance)?;
+    if seen_past && !was_covered(b)? {
+        return Ok(());
+    }
     let bound = {
         let trim = held_curve(b, holder)?;
         // (a bound within the tolerance raises nothing)
@@ -3791,19 +4251,8 @@ fn keep_trim_covered(
     if !(bound.is_finite() && bound > tolerance) {
         return Ok(());
     }
-    // (whether the tolerance before the edit provably covered the trim before it)
-    let covered = matches!(
-        crate::topology::edgeuse::p3::trim_deviation_bound(
-            k,
-            b,
-            eu,
-            &before.trim,
-            before.fit,
-            [before.tolerance; 2],
-            None,
-        )?,
-        Some(was) if was <= before.tolerance
-    );
+    // (a trim seen past its tolerance was found covered above)
+    let covered = seen_past || was_covered(b)?;
     // UNPROVED fallback (#18166): a bound the B-rep check refuses as an edge tolerance is the
     // enclosure's limit; the tolerance stays, as `trim_raise_distance` keeps upstream's raise
     // there, and the edge is not proved to cover the edited trim.

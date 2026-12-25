@@ -4,6 +4,7 @@
     fn spans(breaks: &[f64], edges: &[u32]) -> LoopSpans {
         LoopSpans {
             breaks: breaks.to_vec(),
+            linear_breaks: Vec::new(),
             segments: edges
                 .iter()
                 .map(|&e| Segment::Edge(EdgeId::from_index(e)))
@@ -75,10 +76,12 @@
         let knots = [0.0, 1.0, 2.0, 3.0];
         let open = LoopSpans {
             breaks: knots.to_vec(),
+            linear_breaks: Vec::new(),
             segments: vec![Segment::Curve(1), Segment::GapLine, Segment::Curve(0)],
         };
         let other = LoopSpans {
             breaks: knots.to_vec(),
+            linear_breaks: Vec::new(),
             segments: vec![Segment::Curve(2), Segment::Curve(3), Segment::Curve(4)],
         };
         let f = |i: u32| FaceId::from_index(i);

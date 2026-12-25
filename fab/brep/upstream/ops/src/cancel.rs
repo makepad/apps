@@ -66,4 +66,4 @@ fn scoped<R>(token: Option<CancelToken>, f: impl FnOnce() -> R) -> R {
 #[cfg(test)]
 #[path = "cancel_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): S4, T1.

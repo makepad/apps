@@ -183,4 +183,51 @@
         }
     }
 
+    /// The spline cross product is the pointwise cross product of the two curves' first three
+    /// homogeneous coordinates, everywhere: a rational cubic with an inner knot against a
+    /// polynomial quadratic with another, at 40 parameters from a fixed generator, to rounding.
+    #[test]
+    fn spline_cross_product_is_the_pointwise_cross_product() {
+        let a = Curve::new(
+            vec![
+                CPoint::new(1.0, -2.0, 0.5, 1.0),
+                CPoint::new(0.3, 4.0, -1.0, 0.7),
+                CPoint::new(-2.0, 1.5, 3.0, 1.3),
+                CPoint::new(2.5, 0.2, -0.4, 0.9),
+                CPoint::new(-1.0, -1.0, 2.0, 1.1),
+            ],
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 0.35, 1.0, 1.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let b = Curve::new(
+            vec![
+                CPoint::new(0.0, 1.0, 2.0, 0.0),
+                CPoint::new(-3.0, 0.5, 1.0, 0.0),
+                CPoint::new(1.0, 2.0, -2.0, 0.0),
+                CPoint::new(4.0, -1.0, 0.5, 0.0),
+            ],
+            2,
+            vec![0.0, 0.0, 0.0, 0.6, 1.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let c = cross_crv_4d(&a, &b).unwrap();
+        assert_eq!(c.degree(), 5);
+        let xyz = |p: CPoint| crate::math::Vec3::new(p.x, p.y, p.z);
+        let mut state: u64 = 0x2545_f491_4f6c_dd1d;
+        for _ in 0..40 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let u = (state >> 11) as f64 / (1u64 << 53) as f64;
+            let pa = xyz(a.eval_pt(u, Side::Left).unwrap());
+            let pb = xyz(b.eval_pt(u, Side::Left).unwrap());
+            let pc = c.eval_pt(u, Side::Left).unwrap();
+            let want = pa.cross(pb);
+            let scale = pa.length() * pb.length();
+            assert!((xyz(pc) - want).length() <= 1e-13 * scale, "u = {u}");
+            assert_eq!(pc.w, 0.0);
+        }
+    }
+
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

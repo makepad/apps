@@ -688,8 +688,8 @@ pub fn bezier_scalar_range(
 }
 
 /// Reverse explicit spline metadata by reflecting the knot domain about zero (the neutral
-/// `cad-nurbs`', moved there unchanged).
-pub use cad_nurbs::reversed_metadata;
+/// `solidcore-nurbs`', moved there unchanged).
+pub use solidcore_nurbs::reversed_metadata;
 
 /// Maximum number of active control points per planar B-spline span (`MAX_DEGREE + 1`).
 pub const MAX_BSPLINE_COLS: usize = MAX_DEGREE + 1;
@@ -1280,7 +1280,6 @@ pub fn bspline_closest(
     }
     let delta = q - best.pt;
     let d = det::hypot(delta.x, delta.y);
-    let signed_dist = if cross2(best.d1, delta) >= 0.0 { d } else { -d };
     let t_len = det::hypot(best.d1.x, best.d1.y);
     let is_interior =
         periodic || (best.u > u_min + 1e-7 * domain_len && best.u < u_max - 1e-7 * domain_len);
@@ -1291,6 +1290,66 @@ pub fn bspline_closest(
     let at_right_c0 = (span_hi - best.u).abs() <= span_eps
         && (knot(best.span + k) - knot(best.span + 1)).abs() <= 1e-12;
     let smooth_c1 = !at_left_c0 && !at_right_c0;
+    // The tangent of span `s` at its end (`at_end`) or start.
+    let span_tangent = |s: usize, at_end: bool| -> Option<Vec2> {
+        let u = knot(if at_end { s + 1 } else { s });
+        let (_, dnv, _) = bspline_basis_ders2(s, k, u, &knot)?;
+        let mut d1 = Vec2::ZERO;
+        for r in 0..=k {
+            let mut idx = s.checked_sub(k)? + r;
+            if periodic && idx >= n {
+                idx -= n;
+            }
+            d1 += *ctrl.get(idx)? * *dnv.get(r)?;
+        }
+        Some(d1)
+    };
+    // At a corner the foot is the end of one span and the start of the next, each with its own
+    // tangent: the one arriving and the one leaving. The span the foot was found on has one of
+    // them; the other is that of the nearest span of some length on the other side (the first
+    // span of a closed spline follows its last).
+    let (first_span, last_span) = if periodic { (k, n + k - 1) } else { (k, n - 1) };
+    let has_length = |s: &usize| knot(s + 1) > knot(*s);
+    let corner = if at_left_c0 {
+        let before = (first_span..best.span).rev().find(has_length).or_else(|| {
+            (best.span + 1..=last_span)
+                .rev()
+                .find(has_length)
+                .filter(|_| periodic)
+        });
+        before
+            .and_then(|s| span_tangent(s, true))
+            .map(|arriving| (arriving, best.d1))
+    } else if at_right_c0 {
+        let after = (best.span + 1..=last_span).find(has_length).or_else(|| {
+            (first_span..best.span)
+                .find(has_length)
+                .filter(|_| periodic)
+        });
+        after
+            .and_then(|s| span_tangent(s, false))
+            .map(|leaving| (best.d1, leaving))
+    } else {
+        None
+    };
+    // Left of the curve is positive. A point whose foot is the corner itself is in the corner's
+    // normal cone: not behind the end of the arriving span and not ahead of the start of the
+    // leaving one. That is outside the bend, the right side where the curve turns left and the
+    // left side where it turns right, whatever side of either tangent the point is on (#33568:
+    // the sign was that of the span searched first). A foot inside a span, however near the
+    // corner, is not in the cone and keeps its span's side; so does an open spline's end, which
+    // has no span on its other side.
+    let on_left = match corner {
+        Some((arriving, leaving))
+            if dot2(arriving, delta) >= 0.0
+                && dot2(leaving, delta) <= 0.0
+                && cross2(arriving, leaving) != 0.0 =>
+        {
+            cross2(arriving, leaving) < 0.0
+        }
+        _ => cross2(best.d1, delta) >= 0.0,
+    };
+    let signed_dist = if on_left { d } else { -d };
     let ortho_ok = t_len > 1e-12 && dot2(delta, best.d1).abs() <= 1e-6 * t_len * (1.0 + d);
     let normal = if t_len > 1e-12 {
         Vec2::new(-best.d1.y / t_len, best.d1.x / t_len)

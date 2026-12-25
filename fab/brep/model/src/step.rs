@@ -101,11 +101,13 @@ pub(crate) fn write_step(bodies: &mut [(String, Body)], file_name: &str, cancel:
     }
     cancel.check()?;
     let bodies = records.iter().map(|(name, record)| ExportBody {
-        name: (*name).into(), record, color: None, faces: Vec::new(), layer: String::new(),
+        name: (*name).into(), record, color: None, faces: Vec::new(), layer: String::new(), material: None,
     }).collect();
+    // the product's id is its name, as in an assembly
+    let name = file_name.strip_suffix(".step").unwrap_or(file_name);
     let header = Header {
-        file_name: file_name.into(), preprocessor_version: "Makepad Fab".into(),
-        originating_system: "Makepad Fab".into(), ..Default::default()
+        file_name: file_name.into(), part_number: name.strip_suffix(".stp").unwrap_or(name).into(),
+        preprocessor_version: "Makepad Fab".into(), originating_system: "Makepad Fab".into(), ..Default::default()
     };
     let text = write_bodies(bodies, &header).map_err(|e| BrepError::Input(e.to_string()))?;
     cancel.check()?;
@@ -225,8 +227,8 @@ pub(crate) fn write_step_assembly(parts: &mut [AssemblyPart], file_name: &str, s
             opacity: if c[3].is_finite() { c[3].clamp(0.0, 1.0) } else { 1.0 },
             name: String::new(),
         });
-        let body = ExportBody { name: part.name.clone(), record, color, faces: Vec::new(), layer: part.layer.clone() };
-        ExportProduct { name: id.clone(), bodies: vec![body], children: Vec::new() }
+        let body = ExportBody { name: part.name.clone(), record, color, faces: Vec::new(), layer: part.layer.clone(), material: None };
+        ExportProduct { part_number: id.clone(), revision: String::new(), name: id.clone(), bodies: vec![body], children: Vec::new() }
     }).collect();
     let stem = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name);
     let stem = [".step", ".stp"].iter().find_map(|ext| {
@@ -237,7 +239,7 @@ pub(crate) fn write_step_assembly(parts: &mut [AssemblyPart], file_name: &str, s
     let children = records.iter().zip(&ids).enumerate().map(|(i, ((_, rigid), id))| (i, *rigid, id.clone())).collect();
     let stem = if stem.trim().is_empty() { "Assembly" } else { stem };
     let root_name = if taken.contains(stem) { unique_name(&mut taken, &format!("{stem}_assembly")) } else { stem.to_string() };
-    products.push(ExportProduct { name: root_name, bodies: Vec::new(), children });
+    products.push(ExportProduct { part_number: root_name.clone(), revision: String::new(), name: root_name, bodies: Vec::new(), children });
     let header = Header {
         file_name: file_name.into(), preprocessor_version: "Makepad Fab".into(),
         originating_system: "Makepad Fab".into(),

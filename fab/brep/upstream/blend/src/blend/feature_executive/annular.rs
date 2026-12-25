@@ -17,7 +17,9 @@ use crate::math::det;
 use crate::math::Vec3;
 use crate::query::api_queries::brep_is_manifold_solid;
 use crate::surface::cone::Cone;
-use crate::surface::implicit::{conic_turn, curve_lies_on, lies_on, AnalyticSupport, Implicit};
+use crate::surface::implicit::{
+    conic_turn, curve_lies_on, curve_off_bound, lies_on, AnalyticSupport, Implicit,
+};
 use crate::surface::surface::Surface;
 use crate::topology::brep::{p3, p5, sheet};
 use crate::topology::face::p3::{face_intersect_breps, FaceBreps, FaceIntersectOptions};
@@ -84,6 +86,44 @@ fn surface_lies_on(k: &Kernel, b: &Brep, face: FaceId, locus: &Implicit) -> Resu
     }
 }
 
+/// Whether the spline `net` of `edge` is proved within the edge's tolerance (at least the
+/// part's zone tolerance) of both `plane` and `locus`: [`curve_off_bound`] encloses every
+/// point's distance from each, per Bézier segment by the convex hull, so no point between
+/// any two of the net's parameters lies farther off. No bound (`None`) is no circle.
+fn within_tolerance_of(
+    k: &Kernel,
+    b: &Brep,
+    edge: crate::topology::EdgeId,
+    net: &crate::nurbs::b_spline_curve::BSplineCurve,
+    plane: &Implicit,
+    locus: &Implicit,
+) -> Result<bool> {
+    let tolerance =
+        b.edge(edge)?
+            .tolerance
+            .max(tol::brep_zone_tol_3d(k, b, SmallTopoType::default()));
+    net_within(net, plane, locus, tolerance)
+}
+
+/// Whether [`curve_off_bound`] proves `net` within `tolerance` of both `plane` and `locus`.
+fn net_within(
+    net: &crate::nurbs::b_spline_curve::BSplineCurve,
+    plane: &Implicit,
+    locus: &Implicit,
+    tolerance: f64,
+) -> Result<bool> {
+    if !(tolerance > 0.0 && tolerance.is_finite()) {
+        return Ok(false);
+    }
+    for support in [plane, locus] {
+        match curve_off_bound(net, support)? {
+            Some(e) if e <= tolerance => {}
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
 /// Prove each trimmed edge lies on the cross-section and travels monotonically
 /// around it. The closed edge chain must cover one turn, also for a split circle.
 fn full_circle(
@@ -110,7 +150,12 @@ fn full_circle(
         let CurveKind::BSpline(net) = curve.kind() else {
             return Ok(false);
         };
-        if !curve_lies_on(net, &plane)? || !curve_lies_on(net, locus)? {
+        // proved on the circle's plane and the support where the edge's spline is exactly on
+        // them, else proved within the edge's tolerance of them: a boolean's intersection
+        // edge (a cylinder's rim cut by a cone) is a fitted spline that is no exact circle,
+        // and the circle it stands for is its support's to that tolerance
+        let proved = curve_lies_on(net, &plane)? && curve_lies_on(net, locus)?;
+        if !proved && !within_tolerance_of(k, b, edge, net, &plane, locus)? {
             return Ok(false);
         }
         let (a, z) = edge_vertices(b, edge)?;
@@ -541,3 +586,8 @@ fn bounds_material(b: &Brep, f: FaceId) -> Result<bool> {
     use crate::mass::integrator::properties::{partition_face, sheet_face};
     Ok(!partition_face(b, f)? && !sheet_face(b, f)?)
 }
+
+#[cfg(test)]
+#[path = "annular_tests.rs"]
+mod tests;
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

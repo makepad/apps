@@ -59,23 +59,39 @@
         }
     }
 
-    /// A line swept obliquely to itself keeps the extrusion kind but defines a plane.
-    /// Its section is the same line as before circular extrusions were classified.
+    /// A line's surface of extrusion along a direction oblique to it keeps the extrusion
+    /// kind but defines a plane. Its section is the same line as before circular extrusions
+    /// were classified. The linear sweep makes such a wall a plane (#31191), so the face is
+    /// made on the surface itself, as a file can bring one.
     #[test]
     fn a_planar_extrusion_keeps_its_line_profile() {
+        use crate::geom::extent2d::Extent2d;
+        use crate::surface::surf_of_extrusion::p1::SurfOfExtrusion;
         let mut k = Kernel::default();
         let line = Curve::from(
             create_line_segment(Point3::new(0.0, 0.0, 0.0), Point3::new(3.0, 0.0, 0.0)).unwrap(),
         );
-        let b = create_linear_sweep(
+        let direction = Vec3::new(0.1, 0.0, 1.0).unitize().unwrap();
+        let along = line.natural_interval();
+        let mut extrusion = SurfOfExtrusion::create_canonical(&k, line, direction).unwrap();
+        extrusion
+            .adjust_step_uv_domain(
+                &k,
+                &Extent2d::from_bounds(along.min(), 0.0, along.max(), 10.0),
+            )
+            .unwrap();
+        let mut b = crate::topology::brep::p3::new_brep(
             &mut k,
-            &[Some(&line)],
-            Vec3::new(0.1, 0.0, 1.0),
-            10.0,
-            false,
+            crate::geom::tol::USE_DEFAULT,
+            crate::geom::tol::USE_DEFAULT,
         )
         .unwrap();
-        let face = b.faces().ids().next().unwrap();
+        let face = crate::blend::fillet_executive::api::create_face_from_surface(
+            &mut k,
+            &mut b,
+            &crate::surface::surface::Surface::from(extrusion),
+        )
+        .unwrap();
         assert!(matches!(
             crate::topology::face::p2::surface(&b, face)
                 .unwrap()
@@ -222,6 +238,100 @@
         );
         let nan = Point3::new(f64::NAN, 2.0, 3.0);
         assert_eq!(seam_side_hint(nan, point, tol), None);
+    }
+
+    /// The rollover past a strip the ball cannot touch (`supports_past_unmet_strip`) is
+    /// proposed only where the ball's contact on the face beyond is proved within that face
+    /// as trimmed (`mitre_strip_rollover_cases`).
+    #[test]
+    fn a_rollover_past_a_strip_its_ball_cannot_touch_stays_on_the_face_beyond() {
+        mitre_strip_rollover_cases();
+    }
+
+    /// SolidCraft #34471's tab (solidcore-ops `tangent_rollover.rs`, `mitre_strip`), its slope
+    /// from B on for `slope` (the whole of it to C = (36.904746, -10.00142) with `None`, else a
+    /// shorter slope and a sharp drop to y = -10), swept 10 along z: the body and the edge
+    /// between the mitre and the strip.
+    fn mitre_strip_tab(k: &mut Kernel, slope: Option<f64>) -> (Brep, EdgeId, Point3) {
+        use std::f64::consts::PI;
+        let o = (60.0, 10.0);
+        let l = (0.76903f64 * 0.76903 + 0.63922 * 0.63922).sqrt();
+        let n = (0.76903 / l, 0.63922 / l);
+        let p0 = (51.657752, 15.514244);
+        let h = n.0 * p0.0 + n.1 * p0.1;
+        let a0 = det::atan2(p0.1 - o.1, p0.0 - o.0);
+        let p = |x: f64, y: f64| Point3::new(x, y, 0.0);
+        let on = |a: f64| p(o.0 + 10.0 * det::cos(a), o.1 + 10.0 * det::sin(a));
+        let b = on(PI * 5.0 / 6.0);
+        let c_full = p(36.904746, -10.00142);
+        let foot = p(70.0, -10.0);
+        let mitre_foot = p(70.0, (h - n.0 * 70.0) / n.1);
+        let mut pts = vec![mitre_foot, on(a0)];
+        let mut curves = vec![
+            Curve::from(create_line_segment(mitre_foot, on(a0)).unwrap()),
+            Curve::from(create_arc(p(o.0, o.1), 10.0, a0.to_degrees(), 150.0).unwrap()),
+        ];
+        let c = match slope {
+            None => c_full,
+            Some(len) => b + (c_full - b).unitize().unwrap() * len,
+        };
+        pts.push(b);
+        pts.push(c);
+        if slope.is_some() {
+            pts.push(p(c.x, -10.0));
+        }
+        pts.push(foot);
+        pts.push(mitre_foot);
+        for w in pts.windows(2).skip(2) {
+            curves.push(Curve::from(create_line_segment(w[0], w[1]).unwrap()));
+        }
+        let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+        let body = create_linear_sweep(k, &refs, Vec3::new(0.0, 0.0, 1.0), 10.0, true).unwrap();
+        let top = Vec3::new(0.0, 0.0, 10.0);
+        let filleted = edge_from_to(&body, on(a0), on(a0) + top);
+        (body, filleted, b)
+    }
+
+    /// The R4 round between the mitre and the strip: the strip's offset (radius 6) does not
+    /// meet the mitre's, and the ball touching the mitre touches the slope 5.13 past B. On the
+    /// whole slope (28.9 long) it rolls over B onto the slope. With the slope cut to 5 long its
+    /// contact would lie past the slope's end (a sharp edge, no face beyond it carries the
+    /// ball): no rollover is proposed on either side, as before the closed form proposed any
+    /// for this section (the blend then fails as on main, rather than tracing a rail off the
+    /// slope that a lone round's closed form would not check again).
+    fn mitre_strip_rollover_cases() {
+        for (slope, rolls) in [(None, true), (Some(5.0), false), (Some(5.5), true)] {
+            let mut k = Kernel::default();
+            let (mut body, filleted, b) = mitre_strip_tab(&mut k, slope);
+            let faces = edge::faces(&body, filleted, None).unwrap();
+            let faces = [faces[0], faces[1]];
+            let sides = super::tangent_rollover_supports(
+                &k,
+                &mut body,
+                filleted,
+                faces,
+                [-4.0, -4.0],
+                0.01,
+            )
+            .unwrap()
+            .unwrap_or_else(|| panic!("{slope:?}: decided by the section"));
+            let rolled: Vec<_> = sides.iter().flatten().collect();
+            if !rolls {
+                assert!(rolled.is_empty(), "{slope:?}: {sides:?}");
+                continue;
+            }
+            assert_eq!(rolled.len(), 1, "{slope:?}: {sides:?}");
+            let over_b = edge_from_to(&body, b, b + Vec3::new(0.0, 0.0, 10.0));
+            assert_eq!(rolled[0].edge, over_b, "{slope:?}: rolls over B");
+            assert!(rolled[0].prismatic_beyond && !rolled[0].onto_edge);
+            assert!(edge::faces(&body, over_b, None)
+                .unwrap()
+                .contains(&rolled[0].face));
+            assert!(
+                !faces.contains(&rolled[0].face),
+                "{slope:?}: onto the slope"
+            );
+        }
     }
 
     /// The side check of the cylinders' closed form: a face whose arc leaves the edge's point

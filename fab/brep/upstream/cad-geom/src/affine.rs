@@ -3,7 +3,9 @@
 //! translation.
 
 use crate::Refused;
+use crate::interval::{Interval, norm3_upper, round_up};
 use crate::vector;
+use cad_values::Vec2;
 
 /// An affine map, `m[row][col]`, in the row-vector convention above.
 pub type Matrix = [[f64; 4]; 4];
@@ -109,6 +111,40 @@ pub fn then(first: &Matrix, second: &Matrix) -> Result<Matrix, Refused> {
     Ok(both)
 }
 
+/// Place both frames relative to the first translation and bound the distance
+/// lost to rounding the second translation.
+///
+/// # Errors
+/// [`Refused`] when either frame is non-affine or the result has no finite bound.
+pub fn recenter_pair(a: &Matrix, b: &Matrix) -> Result<([Matrix; 2], f64), Refused> {
+    let affine_column = |m: &Matrix| [m[0][3], m[1][3], m[2][3], m[3][3]] == [0.0, 0.0, 0.0, 1.0];
+    if !affine_column(a) || !affine_column(b) {
+        return Err(Refused);
+    }
+    let [x, y, z, _] = a[3];
+    let local = translation_between([x, y, z], [0.0; 3])?;
+    let a_local = then(a, &local)?;
+    let b_local = then(b, &local)?;
+    let coordinate_error = |first: f64, second: f64, rounded: f64| {
+        if first == second || first == 0.0 || second == 0.0 {
+            return 0.0;
+        }
+        let exact = Interval::point(second).sub(Interval::point(first));
+        round_up((rounded - exact.lo).max(exact.hi - rounded))
+    };
+    let [bx, by, bz, _] = b[3];
+    let [lx, ly, lz, _] = b_local[3];
+    let error = norm3_upper([
+        coordinate_error(x, bx, lx),
+        coordinate_error(y, by, ly),
+        coordinate_error(z, bz, lz),
+    ]);
+    if !error.is_finite() {
+        return Err(Refused);
+    }
+    Ok(([a_local, b_local], error))
+}
+
 /// `p` under `m`: `t + x a + y b + z c` per coordinate, summed in that order (`a`, `b`, `c` the
 /// axes' images, `t` the translation).
 #[must_use]
@@ -129,6 +165,55 @@ pub fn distance_along(origin: [f64; 3], direction: [f64; 3], point: [f64; 3]) ->
     vector::distance_along(point, origin, direction)
 }
 
+/// A chord of the line through `on` along `axis` that spans the projection of the box onto
+/// that line, with its midpoint nearest the box's centre.
+#[must_use]
+pub fn line_covering_box(
+    on: [f64; 3],
+    axis: [f64; 3],
+    low: [f64; 3],
+    high: [f64; 3],
+) -> Option<[[f64; 3]; 3]> {
+    let axis = directed_unit(axis)?;
+    let size = vector::sub(high, low);
+    let reach = vector::length(size);
+    let center = vector::add(low, vector::scaled(size, 0.5));
+    let middle = vector::add(on, vector::scaled(axis, distance_along(on, axis, center)));
+    let offset = vector::scaled(axis, reach);
+    let start = vector::sub(middle, offset);
+    let end = vector::add(middle, offset);
+    (reach > 0.0 && finite3(start) && finite3(end) && start != end).then_some([start, middle, end])
+}
+
+/// Whether `to` places a body as `from` does but for a turn about the line through `on` along
+/// `dir` (any length), both in the body's own frame: two points of that line `reach` apart stay
+/// within `tol` of where `from` put them, and a point `reach` off it stays as far from each of
+/// them, within `tol`. A body that is a whole solid of revolution about that line fills the same
+/// space under both. `false` for a `dir` of no length or a number that is not finite.
+#[must_use]
+pub fn turned_about_axis(
+    from: &Matrix,
+    to: &Matrix,
+    on: [f64; 3],
+    dir: [f64; 3],
+    reach: f64,
+    tol: f64,
+) -> bool {
+    let Ok([along, side, _]) = vector::unit_ortho_vectors(dir, None) else {
+        return false;
+    };
+    let apart = |a: [f64; 3], b: [f64; 3]| vector::length(vector::sub(a, b));
+    let (p, q) = (on, vector::add(on, vector::scaled(along, reach)));
+    let off = vector::add(on, vector::scaled(side, reach));
+    let still = |v: [f64; 3]| apart(apply_point(from, v), apply_point(to, v)) <= tol;
+    let (pf, qf) = (apply_point(from, p), apply_point(from, q));
+    let (off_from, off_to) = (apply_point(from, off), apply_point(to, off));
+    still(p)
+        && still(q)
+        && (apart(off_from, pf) - apart(off_to, pf)).abs() <= tol
+        && (apart(off_from, qf) - apart(off_to, qf)).abs() <= tol
+}
+
 /// Whether every coordinate is finite.
 fn finite3(v: [f64; 3]) -> bool {
     v[0].is_finite() && v[1].is_finite() && v[2].is_finite()
@@ -139,6 +224,26 @@ fn finite3(v: [f64; 3]) -> bool {
 #[must_use]
 pub fn directed_unit(axis: [f64; 3]) -> Option<[f64; 3]> {
     vector::length_and_unit(axis).map(|(_, v)| v)
+}
+
+/// The cosine of the angle between directions `a` and `b` ([`vector::direction_cosine`]), each
+/// longer than 1e-9.
+#[must_use]
+pub fn direction_cosine(a: [f64; 3], b: [f64; 3]) -> Option<f64> {
+    vector::direction_cosine(a, b, 1e-9)
+}
+
+/// Lines within this angle (radians) of each other, either way along, are one direction: a
+/// hundredth of a degree. An app comparing edges that run parallel passes it to
+/// [`directions_parallel`].
+pub const PARALLEL_ANGLE: f64 = 0.01 * std::f64::consts::PI / 180.0;
+
+/// Whether the directions `a` and `b` run parallel, either way along, within `angle` radians: the
+/// cosine of the angle between them ([`direction_cosine`]) against the cosine of `angle`. A
+/// direction of no length, or one with numbers that are not finite, is parallel to nothing.
+#[must_use]
+pub fn directions_parallel(a: [f64; 3], b: [f64; 3], angle: f64) -> bool {
+    direction_cosine(a, b).is_some_and(|c| c.abs() >= crate::det::cos(angle))
 }
 
 /// The map with axes' images `x`, `y`, `z` that keeps `fixed` where it is.
@@ -155,6 +260,38 @@ pub fn about(fixed: [f64; 3], x: [f64; 3], y: [f64; 3], z: [f64; 3]) -> Matrix {
         [z[0], z[1], z[2], 0.0],
         [t[0], t[1], t[2], 1.0],
     ]
+}
+
+/// The scale by `factors` along X, Y and Z, or along the images of X, Y and Z under the rotation
+/// `turn`, that keeps `fixed` where it is. Along a direction `t` by the factor `k` it adds
+/// `(k - 1) t tᵀ` to the identity, so a direction with the factor 1 stays exactly as it was.
+#[must_use]
+pub fn scaling(fixed: [f64; 3], factors: [f64; 3], turn: Option<&Matrix>) -> Matrix {
+    let [kx, ky, kz] = factors;
+    let Some(turn) = turn else {
+        return [
+            [kx, 0.0, 0.0, 0.0],
+            [0.0, ky, 0.0, 0.0],
+            [0.0, 0.0, kz, 0.0],
+            [
+                fixed[0] * (1.0 - kx),
+                fixed[1] * (1.0 - ky),
+                fixed[2] * (1.0 - kz),
+                1.0,
+            ],
+        ];
+    };
+    let [x, y, z, _] = rows(turn);
+    let mut out = IDENTITY;
+    for (t, k) in [(x, kx), (y, ky), (z, kz)] {
+        let shares = [t[0], t[1], t[2], -vector::dot(t, fixed)];
+        for (row, share) in out.iter_mut().zip(shares) {
+            row[0] += share * t[0] * (k - 1.0);
+            row[1] += share * t[1] * (k - 1.0);
+            row[2] += share * t[2] * (k - 1.0);
+        }
+    }
+    out
 }
 
 /// Why [`rotation`] refuses a turn.
@@ -386,3 +523,217 @@ pub fn axis_squared_axes(x: [f64; 3], y: [f64; 3], noise: f64) -> Option<[[f64; 
     vector::unit(vector::cross(x, y))?;
     Some([x, y])
 }
+
+/// The point the plane similarity `q -> (c·q.x - s·q.y, s·q.x + c·q.y) + shift` takes to `p`: moved
+/// back, turned back and scaled back. `c` and `s` are the cosine and sine of its turn, each times its
+/// scale, so `c² + s²` is the scale squared. Not finite when that is 0 or a number is not finite.
+#[must_use]
+pub fn similarity_preimage(c: f64, s: f64, shift: Vec2, p: Vec2) -> Vec2 {
+    let (x, y) = (p.x - shift.x, p.y - shift.y);
+    let inverse_scale2 = 1.0 / (c * c + s * s);
+    Vec2::new(
+        (c * x + s * y) * inverse_scale2,
+        (c * y - s * x) * inverse_scale2,
+    )
+}
+
+#[cfg(test)]
+#[path = "affine_tests.rs"]
+mod tests;
+
+/// A unit quaternion `[w, x, y, z]` of the turn whose matrix has the rows `m[0..3]` (the images
+/// of the axes) as an orthonormal right-handed basis.
+fn turn_of(m: &Matrix) -> [f64; 4] {
+    let [c0, c1, c2, _] = rows(m);
+    let tr = c0[0] + c1[1] + c2[2];
+    let q = if tr > 0.0 {
+        let s = crate::det::sqrt(tr + 1.0) * 2.0;
+        [
+            0.25 * s,
+            (c1[2] - c2[1]) / s,
+            (c2[0] - c0[2]) / s,
+            (c0[1] - c1[0]) / s,
+        ]
+    } else if c0[0] > c1[1] && c0[0] > c2[2] {
+        let s = crate::det::sqrt(1.0 + c0[0] - c1[1] - c2[2]) * 2.0;
+        [
+            (c1[2] - c2[1]) / s,
+            0.25 * s,
+            (c1[0] + c0[1]) / s,
+            (c2[0] + c0[2]) / s,
+        ]
+    } else if c1[1] > c2[2] {
+        let s = crate::det::sqrt(1.0 + c1[1] - c0[0] - c2[2]) * 2.0;
+        [
+            (c2[0] - c0[2]) / s,
+            (c1[0] + c0[1]) / s,
+            0.25 * s,
+            (c2[1] + c1[2]) / s,
+        ]
+    } else {
+        let s = crate::det::sqrt(1.0 + c2[2] - c0[0] - c1[1]) * 2.0;
+        [
+            (c0[1] - c1[0]) / s,
+            (c2[0] + c0[2]) / s,
+            (c2[1] + c1[2]) / s,
+            0.25 * s,
+        ]
+    };
+    quat_unit(q)
+}
+
+fn quat_unit(q: [f64; 4]) -> [f64; 4] {
+    let l = crate::det::sqrt(quat_dot(q, q));
+    if l > 0.0 {
+        q.map(|v| v / l)
+    } else {
+        [1.0, 0.0, 0.0, 0.0]
+    }
+}
+
+fn quat_dot(a: [f64; 4], b: [f64; 4]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]
+}
+
+/// Shortest-arc spherical interpolation of unit quaternions.
+fn quat_slerp(a: [f64; 4], b: [f64; 4], t: f64) -> [f64; 4] {
+    let mut d = quat_dot(a, b);
+    let b = if d < 0.0 {
+        d = -d;
+        b.map(|v| -v)
+    } else {
+        b
+    };
+    let mix = |ka: f64, kb: f64| {
+        let [aw, ax, ay, az] = a;
+        let [bw, bx, by, bz] = b;
+        [
+            aw * ka + bw * kb,
+            ax * ka + bx * kb,
+            ay * ka + by * kb,
+            az * ka + bz * kb,
+        ]
+    };
+    if d > 0.9995 {
+        return quat_unit(mix(1.0 - t, t));
+    }
+    let th = crate::det::acos(d.clamp(-1.0, 1.0));
+    let s = crate::det::sin(th);
+    quat_unit(mix(
+        crate::det::sin((1.0 - t) * th) / s,
+        crate::det::sin(t * th) / s,
+    ))
+}
+
+/// The images of the X, Y and Z axes under the turn of a unit quaternion.
+fn turn_axes([w, x, y, z]: [f64; 4]) -> [[f64; 3]; 3] {
+    [
+        [
+            1.0 - 2.0 * (y * y + z * z),
+            2.0 * (x * y + w * z),
+            2.0 * (x * z - w * y),
+        ],
+        [
+            2.0 * (x * y - w * z),
+            1.0 - 2.0 * (x * x + z * z),
+            2.0 * (y * z + w * x),
+        ],
+        [
+            2.0 * (x * z + w * y),
+            2.0 * (y * z - w * x),
+            1.0 - 2.0 * (x * x + y * y),
+        ],
+    ]
+}
+
+/// The part of the way from the rigid map `from` to the rigid map `to` that an eased move shows
+/// at `t` (0 to 1 of its time), eased out (`1 - (1 - t)^3`): the turn by the shortest arc, and
+/// `centre` (the moved bodies' middle) along a straight line. At `t >= 1`, `to` itself; before 0,
+/// `from`.
+#[must_use]
+pub fn eased_pose(from: &Matrix, to: &Matrix, centre: [f64; 3], t: f64) -> Matrix {
+    if t >= 1.0 {
+        return *to;
+    }
+    let u = 1.0 - t.max(0.0);
+    let e = 1.0 - u * u * u;
+    let [c0, c1, c2] = turn_axes(quat_slerp(turn_of(from), turn_of(to), e));
+    let (a, b) = (apply_point(from, centre), apply_point(to, centre));
+    let at = vector::add(a, vector::scaled(vector::sub(b, a), e));
+    let [cx, cy, cz] = centre;
+    let turned = vector::add(
+        vector::add(vector::scaled(c0, cx), vector::scaled(c1, cy)),
+        vector::scaled(c2, cz),
+    );
+    let [sx, sy, sz] = vector::sub(at, turned);
+    [
+        [c0[0], c0[1], c0[2], 0.0],
+        [c1[0], c1[1], c1[2], 0.0],
+        [c2[0], c2[1], c2[2], 0.0],
+        [sx, sy, sz, 1.0],
+    ]
+}
+
+/// Whether the axis-aligned bounding box `min..=max` straddles or touches the plane through
+/// `origin` with normal `normal` (within `tol` along `normal`).
+#[must_use]
+pub fn aabb_straddles_plane(
+    min: [f64; 3],
+    max: [f64; 3],
+    origin: [f64; 3],
+    normal: [f64; 3],
+    tol: f64,
+) -> bool {
+    let mut lo_d = f64::INFINITY;
+    let mut hi_d = f64::NEG_INFINITY;
+    for &x in &[min[0], max[0]] {
+        for &y in &[min[1], max[1]] {
+            for &z in &[min[2], max[2]] {
+                let d = vector::dot(vector::sub([x, y, z], origin), normal);
+                lo_d = lo_d.min(d);
+                hi_d = hi_d.max(d);
+            }
+        }
+    }
+    lo_d <= tol && hi_d >= -tol
+}
+
+/// Proper rigid-body 3×4 transform (`[[f64; 4]; 3]`, row-major `[R | t]` for `solid.move`) that
+/// translates the center of `min..=max` to `[0, 0, 0]` and permutes/signs axes so extents satisfy
+/// `Lx >= Ly >= Lz` with `det(R) = +1` (never a reflection). When `flip_z` is `true`, applies an
+/// additional 180° rotation about the new X axis (`Y -> -Y`, `Z -> -Z`).
+#[must_use]
+pub fn canonical_pose_matrix(min: [f64; 3], max: [f64; 3], flip_z: bool) -> [[f64; 4]; 3] {
+    let ext = vector::sub(max, min);
+    let center = vector::scaled(vector::add(min, max), 0.5);
+    let mut axes = [
+        (0usize, ext[0], [1.0, 0.0, 0.0]),
+        (1usize, ext[1], [0.0, 1.0, 0.0]),
+        (2usize, ext[2], [0.0, 0.0, 1.0]),
+    ];
+    axes.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let r0 = axes[0].2;
+    let mut r1 = axes[1].2;
+    let mut r2 = axes[2].2;
+    if vector::triple_product(r0, r1, r2) < 0.0 {
+        r2 = vector::scaled(r2, -1.0);
+    }
+    if flip_z {
+        r1 = vector::scaled(r1, -1.0);
+        r2 = vector::scaled(r2, -1.0);
+    }
+    [
+        [r0[0], r0[1], r0[2], -vector::dot(r0, center)],
+        [r1[0], r1[1], r1[2], -vector::dot(r1, center)],
+        [r2[0], r2[1], r2[2], -vector::dot(r2, center)],
+    ]
+}
+
+#[cfg(test)]
+#[path = "affine__eased_pose_tests.rs"]
+mod eased_pose_tests;
+
+#[cfg(test)]
+#[path = "affine__turned_about_axis_tests.rs"]
+mod turned_about_axis_tests;
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

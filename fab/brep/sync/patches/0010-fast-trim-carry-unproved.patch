@@ -1,17 +1,17 @@
 Solidsync-Patch: 0010 fast-trim-carry-unproved
 Crate: upstream/kernel-core
 What: S2 lets the merge carry the trim when Fast skips the same-parameter deviation bound.
-Refreshed-At: 643b185a3f785f4c4a860adfb9b38850d3d722bc
+Refreshed-At: 0db854caa3cfd1ff76abb815bbcfdec08e13965e
 Why: When Fast skips the deviation bound, the merge carries the trim on its existing unproved path.
 Guard: makepad-csg-brep-model/corpus::fast_gates_fire_and_exact_never_does
 Upstreamable: no: this opt-in modelling mode trades proofs for speed.
-Files: src/topology/edgeuse/p3.rs base=c94cf37c124835e9e1b8256a0e3e8c47a02cedff9e39c76ccaa4a20b472635a6 result=b716f3f3c03c3c932467eed8317f9c6881fc461b07dd3ea52b5a7b348ce7bb09
+Files: src/topology/edgeuse/p3.rs base=5d46eb943a38c31b292108977dcd55cc3af2186ddc5228b7c54cd57f6be3d4b0 result=905efe8c9736cf65147f43ac66752f2936f7cf17ba7b57f3964c9c1f7943f616
 ---
 diff --git a/src/topology/edgeuse/p3.rs b/src/topology/edgeuse/p3.rs
-index 7c831472b5..fa3b7cf489 100644
+index 2ac6be2..43d068f 100644
 --- a/src/topology/edgeuse/p3.rs
 +++ b/src/topology/edgeuse/p3.rs
-@@ -4466,6 +4466,10 @@ pub(crate) fn trim_same_parameter_deviation_bound(
+@@ -5451,6 +5451,10 @@ pub(crate) fn trim_same_parameter_deviation_bound(
      [enough, over]: [f64; 2],
      budget: Option<usize>,
  ) -> Result<Option<f64>> {
@@ -19,6 +19,6 @@ index 7c831472b5..fa3b7cf489 100644
 +    if crate::makepad_fast::skips(k, crate::makepad_fast::Gate::TrimCarry) {
 +        return Ok(None);
 +    }
-     let Some((e, surface)) = trim_pair_surface(b, eu)? else {
-         return Ok(None);
-     };
+     if !k.uncertified() && fit.is_finite() && fit >= 0.0 && enough.is_finite() && enough >= 0.0 {
+         if let Some(bound) = analytic_affine_trim_bound_ref(b, eu, trim, enough.min(over))? {
+             if bound <= enough && bound <= over {

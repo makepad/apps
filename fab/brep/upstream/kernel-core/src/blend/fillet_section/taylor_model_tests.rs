@@ -1,6 +1,74 @@
 
     use super::*;
 
+    /// [`times_power_range`] gives every bit [`mul0`] with [`power_range`] gives: ends that are
+    /// zeros of either sign, subnormal, about the outward rounding's 1e-300 and its 9e-293 edge,
+    /// huge, infinite, NaN, out of order, and narrow intervals about random numbers of every size.
+    #[test]
+    fn a_product_with_a_power_range_is_the_general_products_bit_for_bit() {
+        let mut ends = vec![
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            f64::MIN_POSITIVE,
+            -f64::MIN_POSITIVE,
+            f64::from_bits(1),
+            -f64::from_bits(1),
+            f64::MAX,
+            -f64::MAX,
+            1.0e-300,
+            -1.0e-300,
+            9.0e-293,
+            -9.0e-293,
+            2.0e-8,
+            1.0e-160,
+            1.0e160,
+            -7.25,
+        ];
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..2000 {
+            let bits = next();
+            let e = i32::try_from(next() % 640).unwrap_or(0) - 320;
+            ends.push(f64::from_bits(bits));
+            ends.push(
+                (bits >> 11) as f64 / (1_u64 << 53) as f64 * crate::math::det::powi(10f64, e),
+            );
+            ends.push(
+                -((bits >> 12) as f64) / (1_u64 << 52) as f64 * crate::math::det::powi(10f64, e),
+            );
+        }
+        let bits = |v: Ivl| (v.lo.to_bits(), v.hi.to_bits());
+        let mut pairs: Vec<Ivl> = Vec::new();
+        for (i, &a) in ends.iter().enumerate() {
+            for &b in ends.iter().skip(i % 61).step_by(61) {
+                pairs.push(Ivl::new(a, b));
+            }
+            pairs.push(Ivl::new(
+                super::super::interval::round_down(a),
+                super::super::interval::round_up(a),
+            ));
+        }
+        for x in pairs {
+            for j in 0..6 {
+                assert_eq!(
+                    bits(times_power_range(x, j)),
+                    bits(mul0(x, power_range(j))),
+                    "{x:?} times t^{j}'s range"
+                );
+            }
+        }
+    }
+
     /// A fixed-seed generator in `[0, 1)`.
     fn rng(seed: u64) -> impl FnMut() -> f64 {
         let mut s = seed;

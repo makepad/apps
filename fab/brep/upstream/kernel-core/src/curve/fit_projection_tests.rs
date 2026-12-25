@@ -162,6 +162,63 @@
         assert!(natural_spans(&vec![Vec2::ZERO; MAX_CONTROLS + 1]).is_err());
     }
 
+    /// #33568: at a corner the sign was that of the tangent of whichever span was searched
+    /// first. The foot of (7.351, 1.229) on this degree-1 spline is the vertex (5.294, 0.515),
+    /// where the line turns left by about 150 degrees: the point is outside the bend, on the
+    /// right, so its distance is negative. Mirrored (a right turn, the point on the left) it is
+    /// positive, and so it is for the same line run the other way; a closed line gives the same
+    /// at the corner where it closes.
+    #[test]
+    fn bspline_closest_gives_the_side_of_a_corner_by_the_way_the_spline_turns() {
+        let pts = [
+            [-5.575, -4.112],
+            [-1.388, -9.244],
+            [9.693, -2.215],
+            [-0.232, -3.410],
+            [9.615, -6.526],
+            [-7.991, 4.233],
+            [5.294, 0.515],
+            [-6.714, 7.122],
+        ];
+        let ctrl: Vec<Vec2> = pts.iter().map(|[x, y]| Vec2::new(*x, *y)).collect();
+        let q = Vec2::new(7.351, 1.229);
+        let d = distance(q, Vec2::new(5.294, 0.515));
+        assert!((d - 2.177394).abs() < 1e-6, "{d}");
+        let side = |ctrl: &[Vec2], periodic: bool, q: Vec2| {
+            let hit = bspline_closest(ctrl, 1, periodic, None, None, q).unwrap();
+            assert!((hit.signed_dist.abs() - d).abs() < 1e-12, "{hit:?}");
+            assert!(!hit.analytic_grad_ok, "{hit:?}");
+            hit.signed_dist > 0.0
+        };
+        assert!(!side(&ctrl, false, q));
+        let reversed: Vec<Vec2> = ctrl.iter().rev().copied().collect();
+        assert!(side(&reversed, false, q));
+        let mirror = |p: &Vec2| Vec2::new(p.x, -p.y);
+        let mirrored: Vec<Vec2> = ctrl.iter().map(mirror).collect();
+        assert!(side(&mirrored, false, mirror(&q)));
+        // closed, with the corner where the line closes: the vertex first, then last
+        for turn in [6, 7] {
+            let mut closed = ctrl.clone();
+            closed.rotate_left(turn);
+            assert!(!side(&closed, true, q), "turned {turn}");
+            closed.reverse();
+            assert!(side(&closed, true, q), "turned {turn}, reversed");
+        }
+        // a corner 5e-8 of the way along the knots is a corner all the same (it was taken for
+        // the end of the curve): a left turn at (0, 0), the point outside it
+        let ctrl = [Vec2::new(-1., -1.), Vec2::ZERO, Vec2::new(-2., 0.)];
+        let knots = [0., 0., 5e-8, 1., 1.];
+        let hit = bspline_closest(&ctrl, 1, false, Some(&knots), None, Vec2::new(1., 2.)).unwrap();
+        assert!((hit.signed_dist + det::sqrt(5.0)).abs() < 1e-12, "{hit:?}");
+        // a foot inside a span, very near the corner, keeps that span's side: left of the
+        // first leg here, where the turn rule would say right
+        let big = 1048576.0;
+        let ctrl = [Vec2::new(-big, 0.), Vec2::ZERO, Vec2::new(-big, big)];
+        let q = Vec2::new(-0.015625, 0.0009765625);
+        let hit = bspline_closest(&ctrl, 1, false, None, None, q).unwrap();
+        assert_eq!(hit.signed_dist, 0.0009765625, "{hit:?}");
+    }
+
     #[test]
     fn bspline_closest_retains_narrow_spans_and_all_subspan_minima() {
         // CodeRabbit #26025 finding 1: a strictly increasing span narrower than 1e-15 must not be

@@ -178,6 +178,62 @@
         }
     }
 
+    /// A sheet of n x n loose unit squares, every face and edge tagged as an operation's history
+    /// tags them, sews with its attributes gone through once for the vertices and once for the
+    /// edges, however many squares there are, and each face keeps its own tag. Once per glue, as
+    /// before, a sew of 2,086 patches spent 7 of its 9 seconds on it.
+    #[test]
+    fn a_sew_goes_through_the_attributes_once_per_pass() {
+        use crate::geom::attribute::{Attribute, Behavior};
+        use crate::math::Point3;
+
+        const TAG: u64 = 0x7000_0761;
+        for n in [2_i32, 6] {
+            let mut k = Kernel::default();
+            let mut b = crate::topology::brep::p3::new_brep(
+                &mut k,
+                crate::geom::tol::USE_DEFAULT,
+                crate::geom::tol::USE_DEFAULT,
+            )
+            .unwrap();
+            for i in 0..n * n {
+                let (x, y) = (f64::from(i % n), f64::from(i / n));
+                let corners = [
+                    Point3::new(x, y, 0.0),
+                    Point3::new(x + 1.0, y, 0.0),
+                    Point3::new(x + 1.0, y + 1.0, 0.0),
+                    Point3::new(x, y + 1.0, 0.0),
+                ];
+                add_planar_face(&mut k, &mut b, &polygon(&corners));
+            }
+            let faces = b.face_list().to_vec();
+            let edges = b.edge_list().to_vec();
+            let tagged = faces.iter().map(|&f| EntityRef::Face(f));
+            let tagged = tagged.chain(edges.iter().map(|&e| EntityRef::Edge(e)));
+            for (i, e) in (0_i64..).zip(tagged) {
+                b.add_attribute(e, Attribute::long(TAG, i, Behavior::Copy))
+                    .unwrap();
+            }
+            let _ = crate::topology::brep::p2::restored::take();
+            let r =
+                crate::topology::brep::p4::stitch_faces(&mut k, &mut b, 0.01, None, false).unwrap();
+            let times = crate::topology::brep::p2::restored::take();
+
+            let (inner, rim) = (2 * n * (n - 1), 4 * n);
+            assert_eq!(i64::from(inner), i64::from(r.stitched_edges));
+            assert_eq!(i64::from(rim), i64::from(r.lamina_edges));
+            assert_eq!(times, 2, "{n} x {n} squares");
+            for (i, &f) in (0_i64..).zip(&faces) {
+                let tags: Vec<_> = b
+                    .entity_attributes(EntityRef::Face(f))
+                    .into_iter()
+                    .map(|(_, a)| a.long_value())
+                    .collect();
+                assert_eq!(tags, [Some(i)], "{n} x {n} squares, face {i}");
+            }
+        }
+    }
+
     /// (#2506) Four loose faces end on the z axis from the origin to (0, 0, 1): two half
     /// squares in y = 0, leaving it along +x and -x, and two half squares in x = 0
     /// bounded there by the bumps (0, ±8 t (1 - t) (t - 1/2)^2, t), leaving it along +y

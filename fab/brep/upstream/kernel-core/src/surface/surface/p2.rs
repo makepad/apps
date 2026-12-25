@@ -312,7 +312,7 @@ use crate::surface::surface::p3::SingularitiesMemo;
 use crate::surface::surface::p6::ContinuityMemo;
 use crate::surface::surface::p8::BoundaryMemo;
 use crate::surface::surface::p8::FaceSolveCache;
-use crate::surface::surface_cache::p1::{PolarMemo, SolveModes, SurfaceCache};
+use crate::surface::surface_cache::p1::{BaseTreeMemo, PolarMemo, SolveModes, SurfaceCache};
 use crate::surface::torus::Torus;
 use crate::surface::trim_srf_cache::TrimSrfCache;
 use crate::topology::database_io::DatabaseReader;
@@ -495,7 +495,7 @@ pub enum TrimCacheSlot {
 }
 
 /// What a [`CacheSlot`] holds.
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct SlotState {
     trim: TrimCacheSlot,
     /// The face was modified while the trimmed cache was in use.
@@ -504,6 +504,31 @@ struct SlotState {
     /// entry per active clearing, innermost last; see
     /// [`Surface::begin_owner_cleared`]).
     cleared_for: Vec<FaceId>,
+    /// A trimmed cache copy this slot is still owed ([`Surface::defer_cache_copy_of`]):
+    /// made from the source slot's stored cache the first time either slot is used.
+    pending: Option<PendingCopy>,
+    /// The slots owed a copy of this slot's stored cache, made before this slot is
+    /// next used ([`CacheSlot::with`]).
+    dependents: Vec<std::sync::Weak<Mutex<SlotState>>>,
+}
+
+/// A trimmed cache copy a slot is owed: the source slot, and the owner the copied
+/// cache's surface takes, as the surface owed the copy had it when the copy was
+/// deferred ([`Surface::adopt_owner_of`] of [`Surface::copy_cache_slot_of`]).
+struct PendingCopy {
+    source: Arc<Mutex<SlotState>>,
+    owner: Option<ObjectRef>,
+    owner_chain_face: Option<ObjectRef>,
+    owner_zone_tol_3d: Option<(ObjectRef, f64)>,
+}
+
+impl core::fmt::Debug for PendingCopy {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // (not the source slot: it can be large)
+        f.debug_struct("PendingCopy")
+            .field("owner", &self.owner)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The cache slot of a surface. Upstream keeps a surface's cache on the surface object
@@ -515,8 +540,32 @@ struct SlotState {
 /// itself ([`TrimCacheSlot`]). `Clone` (the copy constructor, which leaves `m_pCacheObj` null)
 /// starts an empty slot. Single-threaded use only orders the accesses, so the result
 /// is deterministic.
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct CacheSlot(Arc<Mutex<SlotState>>);
+
+/// The fields a slot printed before deferred copies existed, in the same form: a
+/// surface's `Debug` text (which some tests hash) does not change with them.
+/// (`pending` and `dependents` are left out on purpose, and `finish_non_exhaustive`
+/// would change the text.)
+#[allow(clippy::missing_fields_in_debug)]
+impl core::fmt::Debug for SlotState {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SlotState")
+            .field("trim", &self.trim)
+            .field("face_modified_while_out", &self.face_modified_while_out)
+            .field("cleared_for", &self.cleared_for)
+            .finish()
+    }
+}
+
+/// The slot as it reads ([`CacheSlot::with`]): the copies it owes or is owed are
+/// made first, so it prints what it would hold had they been made when deferred.
+impl core::fmt::Debug for CacheSlot {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.settle();
+        f.debug_tuple("CacheSlot").field(&self.0).finish()
+    }
+}
 
 impl CacheSlot {
     /// The same slot (an evaluation copy stands for the same surface object).
@@ -531,11 +580,73 @@ impl CacheSlot {
     }
 
     fn with<R>(&self, f: impl FnOnce(&mut SlotState) -> R) -> R {
-        // a poisoned lock only means a panic unwound through `with`; every write
-        // leaves the state consistent, so it stays usable
-        let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        f(&mut guard)
+        self.settle();
+        f(&mut lock_slot(&self.0))
     }
+
+    /// Makes the deferred copies that involve this slot: the one it is owed, then the
+    /// ones it owes, so that every slot reads, and is read, as if the copies had been
+    /// made when they were deferred. Neither slot changed in between: each change goes
+    /// through [`CacheSlot::with`], which settles first.
+    fn settle(&self) {
+        let (owed, owes) = {
+            let s = lock_slot(&self.0);
+            (
+                s.pending.as_ref().map(|p| Arc::clone(&p.source)),
+                !s.dependents.is_empty(),
+            )
+        };
+        if let Some(source) = owed {
+            Self(source).make_owed_copies();
+        }
+        if owes {
+            self.make_owed_copies();
+        }
+    }
+
+    /// Gives every slot owed a copy of this slot's stored cache its copy (the copy
+    /// [`Surface::copy_cache_slot_of`] makes with an identity map), with no two slot
+    /// locks held at once.
+    fn make_owed_copies(&self) {
+        let owed_here = lock_slot(&self.0)
+            .pending
+            .as_ref()
+            .map(|p| Arc::clone(&p.source));
+        if let Some(source) = owed_here {
+            // (not reached: a slot owed a copy is settled before it is copied from)
+            Self(source).make_owed_copies();
+        }
+        let dependents = core::mem::take(&mut lock_slot(&self.0).dependents);
+        for dependent in dependents.iter().filter_map(std::sync::Weak::upgrade) {
+            let pending = lock_slot(&dependent).pending.take();
+            let Some(pending) = pending.filter(|p| Arc::ptr_eq(&p.source, &self.0)) else {
+                continue;
+            };
+            let copied = match &lock_slot(&self.0).trim {
+                TrimCacheSlot::Stored(cache) => cache.map_handles(Ok),
+                TrimCacheSlot::Empty | TrimCacheSlot::CheckedOut => continue,
+            };
+            // (the copy's errors were checked when it was deferred)
+            let Ok(mut copy) = copied else {
+                continue;
+            };
+            let surface = copy.base_mut().surface_mut();
+            surface.cache_slot = Self(Arc::clone(&dependent));
+            surface.owner = pending.owner;
+            surface.owner_chain_face = pending.owner_chain_face;
+            surface.owner_zone_tol_3d = pending.owner_zone_tol_3d;
+            surface.update_owned_bases();
+            if copy.base_mut().rekey_trimmed_face().is_ok() {
+                Surface::store_trim_cache(copy);
+            }
+        }
+    }
+}
+
+/// Locks a slot's state. A poisoned lock only means a panic unwound through
+/// [`CacheSlot::with`]; every write leaves the state consistent, so it stays usable.
+fn lock_slot(slot: &Mutex<SlotState>) -> std::sync::MutexGuard<'_, SlotState> {
+    slot.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// `GetOrCreateGwNurbPointer` called from a `const` method of a cone (or cylinder),
@@ -643,6 +754,19 @@ impl Clone for Surface {
 }
 
 impl Surface {
+    /// Copies an extension for a standalone intersection. A screw support's identical net
+    /// keeps its geometry memos between edges. The copied surface owns its own trim cache.
+    #[must_use]
+    pub fn copy_for_extension_intersection(&self) -> Self {
+        let mut copy = self.clone();
+        if self.is_unowned_normal_offset_screw()
+            && matches!(self.kind(), SurfaceKind::BSpline(net) if net.copies_as_is_for_queries())
+        {
+            copy.continuity_memo = self.continuity_memo.share();
+        }
+        copy
+    }
+
     /// A temporary evaluation copy: retain the owner and exact NURBS data rather
     /// than invoking the upstream copy constructor's knot fix-up.
     pub fn clone_for_evaluation(&self) -> Result<Self> {
@@ -674,11 +798,36 @@ impl Surface {
         // These stored variants own no nested geometry when no definition is retained.
         // Preserve the depth-limit error
         // through the general walker, but avoid its stack allocation for leaves.
-        if initial_depth <= MAX_GEOMETRY_NESTING
-            && self.definition.is_none()
-            && matches!(&self.kind, SurfaceKind::BSpline(_) | SurfaceKind::Plane(_))
-        {
-            return Ok(());
+        if initial_depth <= MAX_GEOMETRY_NESTING && self.definition.is_none() {
+            use crate::curve::curve::CurveKind;
+            let is_leaf_curve = |c: &Curve| {
+                matches!(
+                    c.kind(),
+                    CurveKind::BSpline(_)
+                        | CurveKind::Hermite(_)
+                        | CurveKind::Hyperbola(_)
+                        | CurveKind::Conic(_)
+                        | CurveKind::Line(_)
+                        | CurveKind::Ellipse(_)
+                        | CurveKind::Parabola(_)
+                )
+            };
+            let gen_leaf = |gen: Option<&Curve>| match gen {
+                None => true,
+                Some(c) => initial_depth < MAX_GEOMETRY_NESTING && is_leaf_curve(c),
+            };
+            let is_shallow_leaf = match &self.kind {
+                SurfaceKind::BSpline(_) | SurfaceKind::BallPatch(_) | SurfaceKind::Plane(_) => true,
+                SurfaceKind::Cone(s) => gen_leaf(s.rev().gen_curve()),
+                SurfaceKind::Sphere(s) => gen_leaf(s.base().gen_curve()),
+                SurfaceKind::Torus(s) => gen_leaf(s.base().gen_curve()),
+                SurfaceKind::SurfOfRevolution(s) => gen_leaf(s.gen_curve()),
+                SurfaceKind::SurfOfExtrusion(s) => gen_leaf(s.gen_curve()),
+                _ => false,
+            };
+            if is_shallow_leaf {
+                return Ok(());
+            }
         }
         check_geometry_nesting(
             NestedGeometry::Surface(self),
@@ -981,6 +1130,8 @@ impl Surface {
                 base: s.base().clone_for_evaluation(depth + 1)?,
                 radius: s.radius,
                 inside_out: s.inside_out,
+                latitude_from_axis: s.latitude_from_axis,
+                poles_in: s.poles_in,
             })),
             SurfaceKind::Torus(s) => SurfaceKind::Torus(Box::new(Torus {
                 base: s.base().clone_for_evaluation(depth + 1)?,
@@ -1363,6 +1514,17 @@ impl Surface {
         }
     }
 
+    /// A live offset screw with no owner or pending face trim context.
+    pub(super) fn is_unowned_normal_offset_screw(&self) -> bool {
+        self.owner().is_none()
+            && self.cache_slot.with(|slot| {
+                slot.cleared_for.is_empty() && matches!(slot.trim, TrimCacheSlot::Empty)
+            })
+            && self
+                .kept_sweep()
+                .is_some_and(|sweep| !sweep.is_label() && sweep.normal_offset_source().is_some())
+    }
+
     /// Whether the stored net is a fitted approximation of a definition rather than the
     /// surface itself (not upstream): a definition kept with a bound other than 0 (a swept
     /// wall, a Setback or Mixed corner's patch; a bound that is not a number counts), or an
@@ -1518,6 +1680,28 @@ impl Surface {
         piece
     }
 
+    /// [`Self::carry_definition`] after moving a surface's periodic seam: drops any exact
+    /// round definition that no longer re-certifies on the reframed net (such as a canal round
+    /// whose leader map moved with the seam).
+    pub(crate) fn carry_reframed_definition(&self, k: &Kernel, piece: Self) -> Result<Self> {
+        let mut out = self.carry_definition(piece);
+        let recertify = match out.definition.as_deref() {
+            Some(KeptDefinition::Round(round)) => Some(round.recertify(k, &out)),
+            _ => None,
+        };
+        if let Some(res) = recertify {
+            match res {
+                Ok(_) => {}
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => {
+                    out.definition = None;
+                    out.fitted_net = self.net_is_fitted();
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Takes this surface's trimmed surface cache out of its cache slot (shared with its
     /// evaluation copies) for use, leaving [`TrimCacheSlot::CheckedOut`] until
     /// [`Surface::store_trim_cache`] returns it: [`TrimCacheSlot::Stored`] with the cache,
@@ -1602,6 +1786,19 @@ impl Surface {
     /// tree is built).
     pub fn check_out_trim_cache(&self) {
         self.cache_slot.with(|s| s.trim = TrimCacheSlot::CheckedOut);
+    }
+
+    /// Whether this surface's cache slot holds a stored trimmed surface cache (not in use)
+    /// for which `keep` holds; the slot is only read (not upstream: lets a lookup that
+    /// would reuse that cache as it is tell so before it takes it).
+    pub fn stored_trim_cache_is(
+        &self,
+        keep: impl FnOnce(&TrimSrfCache<EntityRef>) -> bool,
+    ) -> bool {
+        self.cache_slot.with(|s| match &s.trim {
+            TrimCacheSlot::Stored(cache) => keep(cache),
+            TrimCacheSlot::Empty | TrimCacheSlot::CheckedOut => false,
+        })
     }
 
     /// Deletes this surface's trimmed surface cache (`SmCacheMgr::DeleteObjectsCache(
@@ -1717,6 +1914,53 @@ impl Surface {
         Ok(())
     }
 
+    /// [`Surface::copy_cache_slot_of`] with an identity map, made the first time this
+    /// surface's slot or `src`'s is used rather than now (not upstream): a trial copy
+    /// of a B-rep ([`crate::topology::Brep::clone_for_trial`]) reads few of its faces'
+    /// caches. The copy is the one this call would make now, whenever it is made: the
+    /// owner it takes is this surface's now, and neither slot changes before it is made
+    /// ([`CacheSlot::settle`]). Its errors are found now, without copying
+    /// ([`TrimSrfCache::mapped_state`]). `self` must have a slot of its own, with no
+    /// cache yet ([`Surface::detach_for_edit`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Surface::copy_cache_slot_of`].
+    pub(crate) fn defer_cache_copy_of(&self, src: &Self) -> Result<()> {
+        let dependent = Arc::downgrade(&self.cache_slot.0);
+        let deferred = src.cache_slot.with(|s| {
+            let deferred = match &s.trim {
+                TrimCacheSlot::Empty => false,
+                TrimCacheSlot::CheckedOut => {
+                    return Err(SolidError::invalid_input(
+                        "surface::copy_cache_slot_of",
+                        "the trimmed surface cache is in use",
+                    ))
+                }
+                TrimCacheSlot::Stored(cache) => {
+                    cache.mapped_state(|o| o)?;
+                    true
+                }
+            };
+            if deferred {
+                s.dependents.retain(|d| d.strong_count() > 0);
+                s.dependents.push(dependent);
+            }
+            Ok(deferred)
+        })?;
+        if deferred {
+            self.cache_slot.with(|s| {
+                s.pending = Some(PendingCopy {
+                    source: Arc::clone(&src.cache_slot.0),
+                    owner: self.owner,
+                    owner_chain_face: self.owner_chain_face,
+                    owner_zone_tol_3d: self.owner_zone_tol_3d,
+                });
+            });
+        }
+        Ok(())
+    }
+
     /// Makes this surface share `other`'s cache slot: `self` is a copy that stands for
     /// the same surface object (a private snapshot of a B-rep standing for the B-rep
     /// itself).
@@ -1746,6 +1990,21 @@ impl Surface {
         &self.boundary_memo
     }
 
+    /// Not upstream: the digest `digest` makes of this surface's exact net
+    /// ([`crate::surface::surface::exact_pieces::exact_nurbs_surface`], the net
+    /// `NetSurface::of_exact` reads), made once and kept (`BoundaryMemo`; a copy starts
+    /// without it, an edit drops it). Kept as it is first made: the net is this surface's
+    /// own data (a B-spline's, a ball patch's) or the NURB its kind makes once and keeps
+    /// ([`Self::kind_with_nurb`], a plane's or an extrusion's NURB slot), so every later
+    /// read of the net, through any kernel, reads the same bits, and the digest of those
+    /// bits is the one `digest` would make again.
+    pub(crate) fn exact_net_digest(
+        &self,
+        digest: impl FnOnce() -> crate::geom::content::ContentId,
+    ) -> crate::geom::content::ContentId {
+        *self.boundary_memo.1.get_or_init(digest)
+    }
+
     /// The memo of the singular sides `GetSingularities` finds (see `SingularitiesMemo`).
     pub(crate) const fn singularities_memo(&self) -> &SingularitiesMemo {
         &self.singularities_memo
@@ -1762,6 +2021,12 @@ impl Surface {
     /// replaces, as this memo needs, and which `Debug` does not print.
     pub(crate) const fn polar_memo(&self) -> &PolarMemo {
         self.continuity_memo.polar()
+    }
+
+    /// The memo of the decomposition the surface's trimmed caches start from (see
+    /// `BaseTreeMemo`): kept in the continuity memo, as [`Surface::polar_memo`].
+    pub(crate) const fn base_tree_memo(&self) -> &BaseTreeMemo {
+        self.continuity_memo.base_tree()
     }
 
     /// The concrete kind: once a `const` query made a cone's, sphere's, torus's or
@@ -2401,6 +2666,35 @@ impl Surface {
         }
     }
 
+    /// Not upstream (#29960): the domain [`Surface::evaluate`] clamps `uv` into, kind by kind
+    /// as it dispatches: past it the point and partials are those on its boundary. `None`
+    /// where the evaluation takes `uv` as given (out-of-bounds evaluation enabled, a
+    /// power-basis B-spline) or where the kind does not say (an offset surface, a STEP
+    /// surface, a surface in a volume).
+    ///
+    /// # Errors
+    ///
+    /// Those of making a lazy kind's NURB.
+    pub fn evaluation_domain(&self, k: &Kernel) -> Result<Option<Extent2d>> {
+        Ok(match self.kind_with_nurb(k)? {
+            SurfaceKind::BSpline(s) => s.evaluation_domain(),
+            SurfaceKind::BallPatch(s) => s.net().evaluation_domain(),
+            SurfaceKind::ProceduralBlend(s) => s.evaluation_domain(k),
+            SurfaceKind::CurveBounded(s) => s.basis().evaluation_domain(k)?,
+            SurfaceKind::Plane(s) => s.evaluation_domain(),
+            SurfaceKind::Cone(s) => s.rev().base().evaluation_domain(),
+            SurfaceKind::SurfOfRevolution(s) => s.base().evaluation_domain(),
+            SurfaceKind::SurfOfExtrusion(_) => {
+                self.extrusion_base_with_nurb(k)?.evaluation_domain()
+            }
+            SurfaceKind::Sphere(s) => s.base().base().evaluation_domain(),
+            SurfaceKind::Torus(s) => s.base().base().evaluation_domain(),
+            SurfaceKind::Step(_) | SurfaceKind::SrfInVolume(_) | SurfaceKind::OffsetSurface(_) => {
+                None
+            }
+        })
+    }
+
     /// [`Surface::evaluate`] for a caller that ignores its status: the derivative array
     /// the evaluation leaves, `None` when it fails before writing it (the caller's
     /// array is unchanged).
@@ -2502,6 +2796,236 @@ impl Surface {
                     ),
                 }
             }
+        }
+    }
+
+    /// Not upstream: the point, `S_u` and `S_v` [`Surface::evaluate`] gives at `uv` with
+    /// derivatives to `(1, 1)`, without its arrays, for a plane; `None` for every other kind
+    /// (the caller evaluates). A plane's derivatives read neither the sides nor the
+    /// zero-tangent flag.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Surface::evaluate`] on a plane.
+    pub fn plane_first_partials(&self, k: &Kernel, uv: Point2) -> Result<Option<[Vec3; 3]>> {
+        if !matches!(self.kind(), SurfaceKind::Plane(_)) {
+            return Ok(None);
+        }
+        self.check_evaluation_copy_depth(0)?;
+        Ok(match self.kind_with_nurb(k)? {
+            SurfaceKind::Plane(s) => Some(s.first_partials(uv)),
+            _ => None,
+        })
+    }
+
+    /// Zero-allocation upper-triangular evaluation (`D[i][j]` for `i + j <= order`,
+    /// `order <= 3`, `flags.only_upper_half == true`), returning `Ok(true)` when filled
+    /// directly on the stack and `Ok(false)` when the caller should fall back to
+    /// [`Surface::evaluate`].
+    pub(crate) fn evaluate_upper_into(
+        &self,
+        k: &Kernel,
+        uv: Point2,
+        order: usize,
+        flags: EvaluateFlags,
+        out: &mut [[Vec3; 4]; 4],
+    ) -> Result<bool> {
+        if !flags.only_upper_half || order > 3 {
+            return Ok(false);
+        }
+        self.check_evaluation_copy_depth(0)?;
+        match self.kind_with_nurb(k)? {
+            SurfaceKind::Plane(s) => {
+                *out = [[Vec3::ZERO; 4]; 4];
+                let [p, du, dv] = s.first_partials(uv);
+                out[0][0] = p;
+                if order >= 1 {
+                    out[1][0] = du;
+                    out[0][1] = dv;
+                }
+                Ok(true)
+            }
+            SurfaceKind::Cone(s) => {
+                s.evaluate_upper_into(k, uv, order, flags, out)?;
+                Ok(true)
+            }
+            SurfaceKind::BSpline(s) => {
+                s.evaluate_upper_into(uv, order, flags, out)?;
+                Ok(true)
+            }
+            SurfaceKind::BallPatch(s) => {
+                s.net().evaluate_upper_into(uv, order, flags, out)?;
+                Ok(true)
+            }
+            SurfaceKind::SurfOfRevolution(s) => {
+                s.base().evaluate_upper_into(uv, order, flags, out)?;
+                Ok(true)
+            }
+            SurfaceKind::SurfOfExtrusion(_) => {
+                self.extrusion_base_with_nurb(k)?
+                    .evaluate_upper_into(uv, order, flags, out)?;
+                Ok(true)
+            }
+            SurfaceKind::Sphere(s) => {
+                s.base().base().evaluate_upper_into(uv, order, flags, out)?;
+                Ok(true)
+            }
+            SurfaceKind::Torus(s) => {
+                s.base().base().evaluate_upper_into(uv, order, flags, out)?;
+                Ok(true)
+            }
+            SurfaceKind::ProceduralBlend(_)
+            | SurfaceKind::CurveBounded(_)
+            | SurfaceKind::Step(_)
+            | SurfaceKind::SrfInVolume(_)
+            | SurfaceKind::OffsetSurface(_) => Ok(false),
+        }
+    }
+
+    /// Stack-allocated fast path for [`Surface::evaluate`] at order `(1, 1)`
+    /// (`only_upper_half = true`, `non_zero_tangents = true`): returns `[P, S_u, S_v]`
+    /// without heap allocation for planes, B-splines, analytic forms backed by NURBs,
+    /// curve-bounded wrappers, and procedural blends answered by their net.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Surface::evaluate`].
+    pub fn first_partials_fast(
+        &self,
+        k: &Kernel,
+        uv: Point2,
+        u_side: Side,
+        v_side: Side,
+    ) -> Result<Option<[Vec3; 3]>> {
+        self.check_evaluation_copy_depth(0)?;
+        let mut out = [Vec3::ZERO; 3];
+        match self.kind_with_nurb(k)? {
+            SurfaceKind::Plane(s) => Ok(Some(s.first_partials(uv))),
+            SurfaceKind::BSpline(s) => {
+                s.evaluate_1st_into(uv, u_side, v_side, true, &mut out)?;
+                Ok(Some(out))
+            }
+            SurfaceKind::BallPatch(s) => {
+                s.net()
+                    .evaluate_1st_into(uv, u_side, v_side, true, &mut out)?;
+                Ok(Some(out))
+            }
+            SurfaceKind::ProceduralBlend(s) => {
+                let Some(net) = s.net_if_answers(k) else {
+                    return Ok(None);
+                };
+                net.evaluate_1st_into(uv, u_side, v_side, true, &mut out)?;
+                Ok(Some(out))
+            }
+            SurfaceKind::SurfOfRevolution(s) => {
+                s.base()
+                    .evaluate_1st_into(uv, u_side, v_side, true, &mut out)?;
+                Ok(Some(out))
+            }
+            SurfaceKind::SurfOfExtrusion(_) => {
+                self.extrusion_base_with_nurb(k)?
+                    .evaluate_1st_into(uv, u_side, v_side, true, &mut out)?;
+                Ok(Some(out))
+            }
+            SurfaceKind::Sphere(s) => {
+                s.base()
+                    .base()
+                    .evaluate_1st_into(uv, u_side, v_side, true, &mut out)?;
+                Ok(Some(out))
+            }
+            SurfaceKind::Torus(s) => {
+                s.base()
+                    .base()
+                    .evaluate_1st_into(uv, u_side, v_side, true, &mut out)?;
+                Ok(Some(out))
+            }
+            SurfaceKind::CurveBounded(s) => s.basis().first_partials_fast(k, uv, u_side, v_side),
+            SurfaceKind::Cone(_)
+            | SurfaceKind::Step(_)
+            | SurfaceKind::SrfInVolume(_)
+            | SurfaceKind::OffsetSurface(_) => Ok(None),
+        }
+    }
+
+    /// Stack-allocated fast path for [`Surface::evaluate`] at order `(2, 2)`
+    /// (`only_upper_half = true`): writes the upper half into `out` and returns
+    /// `Ok(true)` without heap allocation for planes, B-splines, analytic forms backed
+    /// by NURBs, curve-bounded wrappers, and procedural blends answered by their net.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Surface::evaluate`].
+    pub fn second_partials_fast_into(
+        &self,
+        k: &Kernel,
+        uv: Point2,
+        u_side: Side,
+        v_side: Side,
+        non_zero_tangents: bool,
+        out: &mut [[Vec3; 3]; 3],
+    ) -> Result<bool> {
+        self.check_evaluation_copy_depth(0)?;
+        match self.kind_with_nurb(k)? {
+            SurfaceKind::Plane(s) => {
+                let [p, du, dv] = s.first_partials(uv);
+                *out = [
+                    [p, dv, Vec3::ZERO],
+                    [du, Vec3::ZERO, Vec3::ZERO],
+                    [Vec3::ZERO; 3],
+                ];
+                Ok(true)
+            }
+            SurfaceKind::BSpline(s) => {
+                s.evaluate_2nd_into(uv, u_side, v_side, non_zero_tangents, out)?;
+                Ok(true)
+            }
+            SurfaceKind::BallPatch(s) => {
+                s.net()
+                    .evaluate_2nd_into(uv, u_side, v_side, non_zero_tangents, out)?;
+                Ok(true)
+            }
+            SurfaceKind::ProceduralBlend(s) => {
+                let Some(net) = s.net_if_answers(k) else {
+                    return Ok(false);
+                };
+                net.evaluate_2nd_into(uv, u_side, v_side, non_zero_tangents, out)?;
+                Ok(true)
+            }
+            SurfaceKind::SurfOfRevolution(s) => {
+                s.base()
+                    .evaluate_2nd_into(uv, u_side, v_side, non_zero_tangents, out)?;
+                Ok(true)
+            }
+            SurfaceKind::SurfOfExtrusion(_) => {
+                self.extrusion_base_with_nurb(k)?.evaluate_2nd_into(
+                    uv,
+                    u_side,
+                    v_side,
+                    non_zero_tangents,
+                    out,
+                )?;
+                Ok(true)
+            }
+            SurfaceKind::Sphere(s) => {
+                s.base()
+                    .base()
+                    .evaluate_2nd_into(uv, u_side, v_side, non_zero_tangents, out)?;
+                Ok(true)
+            }
+            SurfaceKind::Torus(s) => {
+                s.base()
+                    .base()
+                    .evaluate_2nd_into(uv, u_side, v_side, non_zero_tangents, out)?;
+                Ok(true)
+            }
+            SurfaceKind::CurveBounded(s) => {
+                s.basis()
+                    .second_partials_fast_into(k, uv, u_side, v_side, non_zero_tangents, out)
+            }
+            SurfaceKind::Cone(_)
+            | SurfaceKind::Step(_)
+            | SurfaceKind::SrfInVolume(_)
+            | SurfaceKind::OffsetSurface(_) => Ok(false),
         }
     }
 
@@ -4164,6 +4688,38 @@ impl Surface {
         }
     }
 
+    /// (not upstream, solidcraft#33860) `analytic`, a surface proved on this B-spline's own net,
+    /// in this one's place on its face: with this one's owner, that owner's tolerance and,
+    /// where it has one, its exact round's definition. `None` where this surface is no
+    /// B-spline or keeps a definition of another kind, which is read on the net.
+    pub fn in_its_place(&self, analytic: Self) -> Option<Self> {
+        if !matches!(self.kind(), SurfaceKind::BSpline(_))
+            || !matches!(
+                self.definition.as_deref(),
+                None | Some(KeptDefinition::Round(_))
+            )
+        {
+            return None;
+        }
+        let mut placed = self.carry_definition(analytic);
+        placed.set_owner(self.owner());
+        placed.set_owner_zone_tol_3d(self.owner_zone_tol_3d());
+        Some(placed)
+    }
+
+    /// (not upstream, solidcraft#33860) Marks a cone of no angle, as the recogniser reads a
+    /// cylinder's net, as the cylinder it is. Whether it was one not marked yet.
+    pub fn name_cylinder(&mut self) -> bool {
+        self.take_made_kind_for_edit();
+        match &mut self.kind {
+            SurfaceKind::Cone(c) if c.semi_angle_deg == 0.0 && !c.cylinder => {
+                c.cylinder = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// An exact round's definition carried onto `continuation`, this surface's own NURBS
     /// net continued Natural (`surface::extend`'s analytic kinds): the analytic class
     /// continued, still on S (#2487). A corner's face (#2488), whose net continued leaves its
@@ -4496,7 +5052,9 @@ impl Surface {
         // (not upstream) A screw-swept wall cut by a cylinder on its axis: the net's iso curves at
         // the profile's crossings of the radius, exactly (`procedural_sweep::cylinder_section`).
         {
-            use crate::surface::procedural_sweep::cylinder_section::intersect as screw_section;
+            use crate::surface::procedural_sweep::cylinder_section::{
+                intersect as screw_section, SectionOptions,
+            };
             let swept = match (
                 screw_wall(self),
                 other.kind(),
@@ -4510,7 +5068,10 @@ impl Surface {
                     (c, other),
                     other_uv_domain,
                     tolerance,
-                    true,
+                    SectionOptions {
+                        wall_first: true,
+                        cubic_rail_bound: None,
+                    },
                 )
                 .map(|r| r.map(|r| (r, false))),
                 (_, _, Some(wall), SurfaceKind::Cone(c)) => screw_section(
@@ -4520,7 +5081,10 @@ impl Surface {
                     (c, self),
                     uv_domain,
                     tolerance,
-                    false,
+                    SectionOptions {
+                        wall_first: false,
+                        cubic_rail_bound: None,
+                    },
                 )
                 .map(|r| r.map(|r| (r, true))),
                 _ => Ok(None),
@@ -4576,6 +5140,14 @@ impl Surface {
                 }
                 return Ok(());
             }
+        }
+        // (not upstream, #36877) two walls read back from records, tangent
+        // along one ruling
+        if let Some(r) =
+            crate::surface::surf_of_extrusion::p2::tangent_ruling(k, self, other, approx_tol_3d)?
+        {
+            *out = SurfaceIntersection::from(r);
+            return Ok(());
         }
         match self.kind_with_nurb(k)? {
             SurfaceKind::Plane(p) => crate::surface::plane::p2::global_surface_intersect_into(
@@ -5058,17 +5630,12 @@ fn join_touching_loops(
         return Err(bad());
     }
 
-    // where a curve starts as its loop runs it
-    let start = |(index, orient): (usize, OrientType)| -> Result<Point3> {
-        let c = curves.get(index).ok_or_else(bad)?;
-        let ivl = c.natural_interval();
-        let t = if orient == OrientType::Same {
-            ivl.min()
-        } else {
-            ivl.max()
-        };
-        c.evaluate_point(k, t)
-    };
+    // where a curve starts as its loop runs it: evaluated once, on its first use by the
+    // search below (not upstream, which evaluates it again for every pair of loops)
+    let mut starts = JoinStarts::new(curves.len());
+    // (not upstream) loops whose starts lie farther apart than the tolerance cannot touch:
+    // their pairs are passed over without comparing their starts (see `JoinStarts`)
+    let skip_tol = join_skip_tolerance(tol_3d);
 
     let mut joined = false;
     // every join removes a loop, so a set joins at most its loop count less one times
@@ -5077,12 +5644,23 @@ fn join_touching_loops(
         while found {
             found = false;
             let mut join = None;
+            // each loop's box of starts, once all of them are known (reset after a join)
+            let mut boxes: Vec<Option<LoopStartBox>> = vec![None; set.len()];
             'search: for (aa, loop_a) in set.iter().enumerate() {
                 for (bb, loop_b) in set.iter().enumerate().skip(aa + 1) {
+                    if let Some(tol) = skip_tol {
+                        let box_a = starts.loop_box(&mut boxes, aa, loop_a);
+                        let box_b = starts.loop_box(&mut boxes, bb, loop_b);
+                        if let (Some(box_a), Some(box_b)) = (box_a, box_b) {
+                            if box_a.apart_from(&box_b, tol) {
+                                continue;
+                            }
+                        }
+                    }
                     for (ia, &curve_a) in loop_a.iter().enumerate() {
-                        let a = start(curve_a)?;
+                        let a = starts.start(k, curves, curve_a, bad)?;
                         for (ib, &curve_b) in loop_b.iter().enumerate() {
-                            if a.distance(start(curve_b)?) >= tol_3d {
+                            if a.distance(starts.start(k, curves, curve_b, bad)?) >= tol_3d {
                                 continue;
                             }
                             join = Some((aa, bb, ia, ib));
@@ -5124,6 +5702,132 @@ fn join_touching_loops(
         }
     }
     Ok(())
+}
+
+/// Not upstream: the starts [`join_touching_loops`] compares, each curve's start (as its
+/// loop runs it) evaluated once, on its first use. The search walks its pairs in upstream's
+/// order and evaluates a start where upstream first does, so it evaluates the same curves in
+/// the same order (the same first failing one) and compares the same values: a curve's
+/// start depends on the curve and its orientation only.
+///
+/// A pair of loops is passed over only when every start of both is already known, all
+/// finite, and their boxes are farther apart along some axis than the tolerance (with
+/// margin, [`join_skip_tolerance`]): then no start of one is within the tolerance of a
+/// start of the other, so upstream compares them all and joins nothing. Passing over a pair
+/// evaluates nothing (its starts are known), so the evaluations are not reordered.
+struct JoinStarts {
+    /// Each curve's start run forwards (`[0]`) and backwards (`[1]`), once evaluated.
+    known: Vec<[Option<Point3>; 2]>,
+}
+
+/// The box of the starts of one loop of [`join_touching_loops`], all finite.
+#[derive(Debug, Clone, Copy)]
+struct LoopStartBox {
+    lo: Point3,
+    hi: Point3,
+}
+
+impl LoopStartBox {
+    /// Whether every point of `self` is farther than `tol` from every point of `other`
+    /// along some axis. With `tol` above the tolerance by more than the rounding of a
+    /// distance ([`join_skip_tolerance`]), each pair of their starts is then at least the
+    /// tolerance apart as `Point3::distance` computes it: the rounded difference of two
+    /// coordinates is no smaller than the rounded gap between the boxes (rounding is
+    /// monotone), and its square neither underflows (the gap is above `1e-150`) nor rounds
+    /// the distance below it by more than a few units in the last place.
+    fn apart_from(&self, other: &Self, tol: f64) -> bool {
+        let gap =
+            |lo_a: f64, hi_a: f64, lo_b: f64, hi_b: f64| (lo_b - hi_a > tol) || (lo_a - hi_b > tol);
+        gap(self.lo.x, self.hi.x, other.lo.x, other.hi.x)
+            || gap(self.lo.y, self.hi.y, other.lo.y, other.hi.y)
+            || gap(self.lo.z, self.hi.z, other.lo.z, other.hi.z)
+    }
+}
+
+/// The gap past which [`LoopStartBox::apart_from`] passes a pair of loops over: the
+/// tolerance and a margin far above the rounding of a computed distance. `None` (nothing
+/// is passed over) for a tolerance that is not finite, is below `1e-150` (where squares
+/// of coordinate differences may underflow) or above `1e150`.
+fn join_skip_tolerance(tol_3d: f64) -> Option<f64> {
+    (tol_3d.is_finite() && (1e-150..=1e150).contains(&tol_3d)).then_some(tol_3d * (1.0 + 1e-6))
+}
+
+impl JoinStarts {
+    fn new(curve_count: usize) -> Self {
+        Self {
+            known: vec![[None, None]; curve_count],
+        }
+    }
+
+    fn slot((index, orient): (usize, OrientType)) -> (usize, usize) {
+        (index, usize::from(orient != OrientType::Same))
+    }
+
+    /// The start already evaluated for `member`, if any.
+    fn known(&self, member: (usize, OrientType)) -> Option<Point3> {
+        let (index, side) = Self::slot(member);
+        self.known.get(index)?.get(side).copied().flatten()
+    }
+
+    /// Where curve `member.0` starts as its loop runs it (its natural start, or its end
+    /// when run backwards), evaluated on first use.
+    fn start(
+        &mut self,
+        k: &Kernel,
+        curves: &[Curve],
+        member: (usize, OrientType),
+        bad: impl Fn() -> SolidError,
+    ) -> Result<Point3> {
+        if let Some(point) = self.known(member) {
+            return Ok(point);
+        }
+        let (index, orient) = member;
+        let c = curves.get(index).ok_or_else(&bad)?;
+        let ivl = c.natural_interval();
+        let t = if orient == OrientType::Same {
+            ivl.min()
+        } else {
+            ivl.max()
+        };
+        let point = c.evaluate_point(k, t)?;
+        let (index, side) = Self::slot(member);
+        if let Some(slot) = self.known.get_mut(index).and_then(|s| s.get_mut(side)) {
+            *slot = Some(point);
+        }
+        Ok(point)
+    }
+
+    /// The box of the starts of loop `at` (`members`), kept in `boxes` once known; `None`
+    /// while a start of the loop is not yet evaluated or when one is not finite (or the
+    /// loop is empty).
+    fn loop_box(
+        &self,
+        boxes: &mut [Option<LoopStartBox>],
+        at: usize,
+        members: &[(usize, OrientType)],
+    ) -> Option<LoopStartBox> {
+        if let Some(known) = boxes.get(at).copied().flatten() {
+            return Some(known);
+        }
+        let mut found: Option<LoopStartBox> = None;
+        for &member in members {
+            let p = self.known(member)?;
+            if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
+                return None;
+            }
+            found = Some(match found {
+                None => LoopStartBox { lo: p, hi: p },
+                Some(b) => LoopStartBox {
+                    lo: Point3::new(b.lo.x.min(p.x), b.lo.y.min(p.y), b.lo.z.min(p.z)),
+                    hi: Point3::new(b.hi.x.max(p.x), b.hi.y.max(p.y), b.hi.z.max(p.z)),
+                },
+            });
+        }
+        if let (Some(slot), Some(b)) = (boxes.get_mut(at), found) {
+            *slot = Some(b);
+        }
+        found
+    }
 }
 
 // ---- generic evaluation interface --------------------------------------------------------
@@ -5188,6 +5892,56 @@ pub trait SurfaceEvaluate {
         highest_v_deriv: usize,
         flags: EvaluateFlags,
     ) -> Result<Vec<Vec<Vec3>>>;
+
+    /// Not upstream: the point, `S_u` and `S_v` of [`SurfaceEvaluate::evaluate`] to `(1, 1)`
+    /// (`only_upper_half = true`, `non_zero_tangents = true`) when the surface gives them
+    /// without its arrays; `None` makes the caller evaluate.
+    ///
+    /// # Errors
+    ///
+    /// Those of the evaluation.
+    fn first_partials(
+        &self,
+        _k: &Kernel,
+        _uv: Point2,
+        _u_side: Side,
+        _v_side: Side,
+    ) -> Result<Option<[Vec3; 3]>> {
+        Ok(None)
+    }
+
+    /// Zero-allocation upper-triangular evaluation (`D[i][j]` for `i + j <= order`,
+    /// `order <= 3`, `flags.only_upper_half == true`), returning `Ok(true)` when filled
+    /// directly into `out`.
+    fn evaluate_upper_into(
+        &self,
+        _k: &Kernel,
+        _uv: Point2,
+        _order: usize,
+        _flags: EvaluateFlags,
+        _out: &mut [[Vec3; 4]; 4],
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Not upstream: the upper half of [`SurfaceEvaluate::evaluate`] to `(2, 2)`
+    /// (`only_upper_half = true`) written into `out` without heap allocation when
+    /// supported; returns `Ok(false)` to make the caller evaluate.
+    ///
+    /// # Errors
+    ///
+    /// Those of the evaluation.
+    fn second_partials_into(
+        &self,
+        _k: &Kernel,
+        _uv: Point2,
+        _u_side: Side,
+        _v_side: Side,
+        _non_zero_tangents: bool,
+        _out: &mut [[Vec3; 3]; 3],
+    ) -> Result<bool> {
+        Ok(false)
+    }
 
     /// `EvaluatePoint`.
     ///
@@ -5260,6 +6014,14 @@ pub trait SurfaceEvaluate {
         guess_uv: Point2,
         guess_t: f64,
     ) -> Result<Option<(f64, Point2)>>;
+
+    /// `GetSingularities()`: the `SS_*` sides of the natural domain that are poles, singular
+    /// or approximately singular ([`Surface::get_singularities`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Surface::get_singularities`].
+    fn pole_sides(&self, k: &Kernel) -> Result<u32>;
 }
 
 impl SurfaceEvaluate for Surface {
@@ -5329,6 +6091,39 @@ impl SurfaceEvaluate for Surface {
         Self::evaluate(self, k, uv, highest_u_deriv, highest_v_deriv, flags)
     }
 
+    fn first_partials(
+        &self,
+        k: &Kernel,
+        uv: Point2,
+        u_side: Side,
+        v_side: Side,
+    ) -> Result<Option<[Vec3; 3]>> {
+        self.first_partials_fast(k, uv, u_side, v_side)
+    }
+
+    fn second_partials_into(
+        &self,
+        k: &Kernel,
+        uv: Point2,
+        u_side: Side,
+        v_side: Side,
+        non_zero_tangents: bool,
+        out: &mut [[Vec3; 3]; 3],
+    ) -> Result<bool> {
+        self.second_partials_fast_into(k, uv, u_side, v_side, non_zero_tangents, out)
+    }
+
+    fn evaluate_upper_into(
+        &self,
+        k: &Kernel,
+        uv: Point2,
+        order: usize,
+        flags: EvaluateFlags,
+        out: &mut [[Vec3; 4]; 4],
+    ) -> Result<bool> {
+        Self::evaluate_upper_into(self, k, uv, order, flags, out)
+    }
+
     fn evaluate_point(&self, k: &Kernel, uv: Point2) -> Result<Point3> {
         Self::evaluate_point(self, k, uv)
     }
@@ -5385,6 +6180,11 @@ impl SurfaceEvaluate for Surface {
                 guess_t,
             )?
             .map(|s| (s.t, s.uv)))
+    }
+
+    fn pole_sides(&self, k: &Kernel) -> Result<u32> {
+        let found = self.get_singularities(k, false, false)?;
+        Ok(found.singular | found.approx_singular)
     }
 }
 
@@ -5457,6 +6257,46 @@ impl SurfaceEvaluate for BSplineSurface {
         Self::evaluate(self, uv, highest_u_deriv, highest_v_deriv, flags)
     }
 
+    fn evaluate_upper_into(
+        &self,
+        _k: &Kernel,
+        uv: Point2,
+        order: usize,
+        flags: EvaluateFlags,
+        out: &mut [[Vec3; 4]; 4],
+    ) -> Result<bool> {
+        if !flags.only_upper_half || order > 3 {
+            return Ok(false);
+        }
+        Self::evaluate_upper_into(self, uv, order, flags, out)?;
+        Ok(true)
+    }
+
+    fn first_partials(
+        &self,
+        _k: &Kernel,
+        uv: Point2,
+        u_side: Side,
+        v_side: Side,
+    ) -> Result<Option<[Vec3; 3]>> {
+        let mut out = [Vec3::ZERO; 3];
+        self.evaluate_1st_into(uv, u_side, v_side, true, &mut out)?;
+        Ok(Some(out))
+    }
+
+    fn second_partials_into(
+        &self,
+        _k: &Kernel,
+        uv: Point2,
+        u_side: Side,
+        v_side: Side,
+        non_zero_tangents: bool,
+        out: &mut [[Vec3; 3]; 3],
+    ) -> Result<bool> {
+        self.evaluate_2nd_into(uv, u_side, v_side, non_zero_tangents, out)?;
+        Ok(true)
+    }
+
     fn evaluate_point(&self, _k: &Kernel, uv: Point2) -> Result<Point3> {
         Self::evaluate_point(self, uv)
     }
@@ -5472,6 +6312,11 @@ impl SurfaceEvaluate for BSplineSurface {
 
     fn is_kind_of(&self, t: i64) -> Result<bool> {
         Self::is_kind_of(self, t)
+    }
+
+    fn pole_sides(&self, k: &Kernel) -> Result<u32> {
+        // the SmSurface body, on a Surface holding a copy
+        Surface::from(self.clone_exact()).pole_sides(k)
     }
 }
 
@@ -6114,6 +6959,28 @@ impl<'s> SurfaceEval<'s> {
             only_upper_half: true,
             non_zero_tangents: self.non_zero_tangents,
         };
+        let mut fast = [[Vec3::ZERO; 3]; 3];
+        if matches!(
+            surface.second_partials_fast_into(
+                k,
+                self.uv,
+                flags.u_side,
+                flags.v_side,
+                flags.non_zero_tangents,
+                &mut fast,
+            ),
+            Ok(true)
+        ) {
+            for (i, (row, fast_row)) in self.pvv.iter_mut().zip(&fast).enumerate() {
+                for (j, (slot, value)) in row.iter_mut().zip(fast_row).enumerate() {
+                    if i + j <= 2 {
+                        *slot = *value;
+                    }
+                }
+            }
+            self.uv_set = true;
+            return Ok(());
+        }
         let (status, derivs) = eval_second_derivatives_with_output(k, surface, self.uv, flags);
         // Upstream Evaluate writes this array even when zero-tangent correction
         // ultimately fails. Its accessors still read the partially written values.
@@ -6830,6 +7697,7 @@ impl DerivSurfDefinition<'_> {
                 deriv_surfs: Some([None, None]),
                 degree,
                 section_params: None,
+                homogeneous_spacing: false,
             },
         )
     }
@@ -7498,7 +8366,12 @@ pub fn evaluate_geometric(eval: &mut [[Vec3; 3]; 3]) -> Result<GeometricProperti
 
     // compute principal curvature values
     let mut hhk = h * h - k;
-    if hhk < EFF_ZERO_SQ {
+    // Not upstream: also zero below the rounding of `h * h - k` itself (four ulps of the
+    // larger term). At an umbilic (a sphere: `h * h == k`) the difference is rounding, and
+    // its square root split the two curvatures by ~1e-8 relative, which side of zero the
+    // last bit fell on deciding whether a sphere read `1/r` twice.
+    let rounding = 4.0 * f64::EPSILON * (h * h).max(k.abs());
+    if hhk < EFF_ZERO_SQ || hhk <= rounding {
         // was SM_EFF_ZERO_SQRT, but it's a square
         hhk = 0.0; // [B16, 091015]
     }
@@ -8426,7 +9299,7 @@ impl Surface {
             match surface.kind() {
                 SurfaceKind::BSpline(s) => {
                     d.tag(1);
-                    s.content(d)?;
+                    s.write_evaluation_content(d)?;
                 }
                 SurfaceKind::Plane(s) => {
                     d.tag(2);
@@ -8458,6 +9331,13 @@ impl Surface {
                     stack.push(&pb.def.supports[1]);
                     stack.push(&pb.def.supports[0]);
                 }
+                // check-once: an offset (a shell's or a thicken's face), as it evaluates: its
+                // distance, flags and extension, then its base
+                SurfaceKind::OffsetSurface(s) => {
+                    d.tag(9);
+                    s.content_head(d, Surface::eval_content)?;
+                    stack.push(s.base_surface());
+                }
                 _ => return None,
             }
         }
@@ -8472,7 +9352,8 @@ impl Surface {
 /// neighbourhood writes the face's tolerance itself. The cache slot and the memos are caches.
 /// A surface that keeps a corner's, a draft's or a section blend's definition, and the kinds
 /// that hold other surfaces or volumes with state of their own, have no digest yet; a surface
-/// of revolution or extrusion has its generator curve's (none for a curve kind with none).
+/// of revolution or extrusion has its generator curve's (none for a curve kind with none), and
+/// an offset its base's (none for a base with none).
 impl crate::geom::content::Content for Surface {
     fn content(&self, d: &mut crate::geom::content::Digest) -> Option<()> {
         let Self {
@@ -8564,6 +9445,15 @@ impl crate::geom::content::Content for Surface {
                 }
                 Some(())
             }
+            // check-once: an offset (a shell's or a thicken's face): its distance, flags and
+            // extension ([`OffsetSurface::content_head`]) and its base's own digest, under the
+            // tag [`Surface::eval_content`] writes it with. So an edge's gap to such a face is
+            // sampled once (`FitGapMemo`) and the body check keeps the face clean.
+            SurfaceKind::OffsetSurface(s) => {
+                d.tag(9);
+                s.content_head(d, crate::geom::content::Content::content)?;
+                s.base_surface().content(d)
+            }
             _ => None,
         }
     }
@@ -8600,4 +9490,4 @@ mod swap_definition_tests;
 #[cfg(test)]
 #[path = "p2__order_dependence_tests.rs"]
 mod order_dependence_tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0006, patch 0014, T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): S1, patch 0006, patch 0014, T1.

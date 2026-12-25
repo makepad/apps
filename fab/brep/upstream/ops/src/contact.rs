@@ -9,6 +9,7 @@ use solidcore::geom::certified::Verdict;
 use solidcore::kernel::Kernel;
 use solidcore::query::contact::{self as c, Contact, Prepared};
 use solidcore::query::flush_contact;
+use solidcore::query::line_contact;
 use solidcore::topology::brep::p3::brep_copy;
 use solidcore::topology::Brep;
 use solidcore::Point3;
@@ -73,6 +74,61 @@ pub fn poisoned(bodies: &[&Body]) -> Result<()> {
 }
 
 impl Body {
+    /// Enclose the greatest boundary penetration of either body inside the other.
+    /// The kernel refines the bracket relative to `tol`. The caller decides how to
+    /// use both bounds if the geometric search reaches its work limit.
+    /// Returns `None` if an exact surface definition has no depth enclosure.
+    ///
+    /// # Errors
+    /// Invalid operands, cancellation or exhausted caller fuel, and failures of
+    /// the exact contact query.
+    pub fn penetration(
+        &self,
+        other: &Body,
+        tol: f64,
+        remaining: &mut usize,
+    ) -> Result<Option<(f64, f64)>> {
+        const CALL: &str = "contact::penetration";
+
+        poisoned(&[self, other])?;
+        // The kernel bounds its subdivisions. Charge each poll to the caller's
+        // budget, or just count it when the caller uses a deadline instead.
+        let token = if *remaining == usize::MAX {
+            crate::cancel::CancelToken::after_polls(u64::MAX)
+        } else {
+            crate::cancel::CancelToken::with_fuel(*remaining as u64)
+        };
+        let depth = crate::cancel::within(&token, || {
+            run_on(CALL, &[("a", self), ("b", other)], |k| {
+                let a = copy_of(k, self)?;
+                let b = copy_of(k, other)?;
+                match c::penetration(k, &a, &b, tol) {
+                    Err(solidcore::SolidError::Unsupported {
+                        operation: "query::contact::penetration",
+                        ..
+                    }) => Ok(None),
+                    depth => depth.map(Some),
+                }
+            })
+        });
+        *remaining = remaining
+            .saturating_sub(usize::try_from(token.polls().unwrap_or(0)).unwrap_or(usize::MAX));
+        if let Some((spent, limit)) = token.out_of_fuel() {
+            // `within` has restored the caller's token, without the local tank.
+            if matches!(depth, Err(Error::Cancelled))
+                && crate::cancel::current().is_some_and(|caller| caller.is_explicitly_cancelled())
+            {
+                return depth;
+            }
+            return Err(Error::OutOfFuel {
+                op: CALL,
+                spent,
+                limit,
+            });
+        }
+        depth
+    }
+
     /// Whether this body and `other` meet at `tol` (the caller's: ops invents none): share
     /// material, or have boundaries within `tol` of each other
     /// ([`solidcore::query::contact::meets`]). Neither body changes; `other` may be this body.
@@ -191,6 +247,25 @@ pub fn flush_contact_points(target: &Body, tool: &Body) -> Result<Vec<[f64; 3]>>
         },
     )?;
     Ok(points.into_iter().map(array).collect())
+}
+
+/// Whether `a` and `b` have a pair of analytic faces (parallel cylinders, or a cylinder and a
+/// plane) that touch along a tangent generator segment longer than `tol` within `tol`
+/// ([`solidcore::query::line_contact::bodies_touch_along_line`]). Neither body changes.
+///
+/// # Errors
+/// [`Error::Refused`] for a tolerance not finite and positive; those of the session.
+pub fn bodies_touch_along_line(a: &Body, b: &Body, tol: f64) -> Result<bool> {
+    poisoned(&[a, b])?;
+    run_on(
+        "contact::bodies_touch_along_line",
+        &[("a", a), ("b", b)],
+        |k| {
+            let mut a = copy_of(k, a)?;
+            let mut b = copy_of(k, b)?;
+            line_contact::bodies_touch_along_line(k, &mut a, &mut b, tol)
+        },
+    )
 }
 
 #[cfg(test)]

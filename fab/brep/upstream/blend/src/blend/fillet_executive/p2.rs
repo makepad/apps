@@ -580,9 +580,12 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             global_merge: false,
             trimming: true,
             classification: true,
+            keep_in_fills: false,
+            run_on_past_gaps: false,
         };
         // the fork's (WR-631): no cliff overflow, no open ends yet
         self.cliff_overflow = false;
+        self.end_runs.clear();
         self.continued_cliffs.clear();
         self.open_ends.clear();
         // the fork's (WR-634): no overflow edges yet, no mitred edges (9ba2b12)
@@ -828,7 +831,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                     .max(brep_tol)
                     .min(stored)
             };
-            let approx_tol = TOL_FACTOR * accuracy;
+            let approx_tol = TOL_FACTOR * accuracy * self.tolerance_factor;
 
             let spec = match radius_type {
                 FilletSolverType::ConstRadius => {
@@ -1250,11 +1253,18 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
     {
         // Copy the FilletSolver pointers into a separate array.
         let mut solvers: Vec<Option<O>> = self.solvers.iter().copied().map(Some).collect();
+        let mut state = SmoothSolverIndex::new(&solvers, &self.law_sequence_edges, access)?;
         let mut sequence = Vec::new();
 
         // Each pass removes at least one solver from the list.
-        while solvers.len() > 1 {
-            self.collect_tangent_edge_sequence_narrow(k, access, &mut solvers, &mut sequence)?;
+        while state.live_count > 1 {
+            self.collect_tangent_edge_sequence_indexed(
+                k,
+                access,
+                &mut solvers,
+                &mut state,
+                &mut sequence,
+            )?;
             self.create_smooth_edge_sequence(k, access, &sequence)?;
         }
         Ok(())
@@ -1302,45 +1312,43 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
     where
         A: SmoothSequenceAccess<O> + ?Sized,
     {
-        sequence.clear();
-
         if solvers.len() < 2 {
+            sequence.clear();
             return Ok(());
         }
+        let mut state = SmoothSolverIndex::new(solvers, &self.law_sequence_edges, access)?;
+        self.collect_tangent_edge_sequence_indexed(k, access, solvers, &mut state, sequence)?;
+        // CompressZeros
+        solvers.retain(Option::is_some);
+        Ok(())
+    }
+
+    fn collect_tangent_edge_sequence_indexed<A>(
+        &self,
+        k: &Kernel,
+        access: &A,
+        solvers: &mut [Option<O>],
+        state: &mut SmoothSolverIndex<O>,
+        sequence: &mut Vec<O>,
+    ) -> Result<()>
+    where
+        A: SmoothSequenceAccess<O> + ?Sized,
+    {
+        sequence.clear();
 
         // Check whether these FilletSolvers are in a Law sequence.
-        let mut start_edge: Option<O> = None;
-        for list in &self.law_sequence_edges {
-            for fs in solvers.iter() {
-                let fs = fs.ok_or_else(|| {
-                    null_defect(
-                        "a solver slot to walk is empty: the pass starts from the executive's \
-                         live solvers and compresses the list after each walk",
-                    )
-                })?;
-                let this_edge = access.smooth_solver_edge(fs)?;
-                if list.contains(&this_edge) {
-                    start_edge = list.first().copied(); // First in list.
-                    break;
-                }
-            }
-            if start_edge.is_some() {
-                break;
-            }
-        }
+        let start_edge = state.active_start_edge(&self.law_sequence_edges);
 
         // Each tangent walk visits each solver at most once before it closes or ends.
-        let bound = solvers.len() + 1;
-        let mut idx = 0usize; // `lIdx`: FindElement leaves it unchanged on a miss
-        let mut ii = 0;
+        let bound = state.live_count + 1;
+        let mut idx = state.first_live; // `lIdx`: FindElement leaves it unchanged on a miss
+        let mut ii = state.first_live;
         while ii < solvers.len() {
             let Some(mut fs) = solvers.get(ii).copied().flatten() else {
                 ii += 1;
                 continue;
             };
-            if let Some(slot) = solvers.get_mut(ii) {
-                *slot = None;
-            }
+            state.clear_slot(solvers, ii);
             ii += 1;
 
             // Traverse backwards, unless the start edge is given.
@@ -1357,6 +1365,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                 }
 
                 // If there is one, put the current FS into the list.
+                let back_start = sequence.len();
                 if prev_fs.is_some() {
                     sequence.push(fs);
                 }
@@ -1369,13 +1378,11 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                         return Err(invalid("tangent solver chain longer than the solver list"));
                     }
                     // Add it to the list, and remove it from the main list.
-                    sequence.insert(0, prev);
-                    if let Some(found) = solvers.iter().position(|s| *s == Some(prev)) {
+                    sequence.push(prev);
+                    if let Some(found) = state.find_live(solvers, &prev) {
                         idx = found;
                     }
-                    if let Some(slot) = solvers.get_mut(idx) {
-                        *slot = None;
-                    }
+                    state.clear_slot(solvers, idx);
 
                     let prev_corner = access
                         .smooth_solver_other_corner(self, prev, curr_corner)?
@@ -1383,6 +1390,9 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                     curr_fs = prev;
                     prev_fs = access.smooth_corner_tangent_solver(k, self, prev_corner, curr_fs)?;
                     curr_corner = prev_corner;
+                }
+                if let Some(tail) = sequence.get_mut(back_start..) {
+                    tail.reverse();
                 }
             }
 
@@ -1435,12 +1445,10 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                 }
                 // Add it to the list, and remove it from the main list.
                 sequence.push(next);
-                if let Some(found) = solvers.iter().position(|s| *s == Some(next)) {
+                if let Some(found) = state.find_live(solvers, &next) {
                     idx = found;
                 }
-                if let Some(slot) = solvers.get_mut(idx) {
-                    *slot = None;
-                }
+                state.clear_slot(solvers, idx);
 
                 let next_corner = access
                     .smooth_solver_other_corner(self, next, curr_corner)?
@@ -1456,9 +1464,115 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             }
         }
 
-        // CompressZeros
-        solvers.retain(Option::is_some);
+        state.first_live = ii;
         Ok(())
+    }
+}
+
+struct SmoothSolverIndex<O: Ord> {
+    solver_pos: std::collections::BTreeMap<O, Vec<usize>>,
+    live_count: usize,
+    first_live: usize,
+    law_lists_by_slot: Vec<Vec<usize>>,
+    law_live_count: Vec<usize>,
+    active_laws: std::collections::BTreeSet<usize>,
+}
+
+impl<O: ClassObject + SolutionObject + Ord> SmoothSolverIndex<O> {
+    fn new<A>(solvers: &[Option<O>], law_sequence_edges: &[Vec<O>], access: &A) -> Result<Self>
+    where
+        A: SmoothSequenceAccess<O> + ?Sized,
+    {
+        let mut solver_pos: std::collections::BTreeMap<O, Vec<usize>> =
+            std::collections::BTreeMap::new();
+        let mut live_count = 0usize;
+        for (pos, slot) in solvers.iter().enumerate().rev() {
+            if let Some(fs) = *slot {
+                solver_pos.entry(fs).or_default().push(pos);
+                live_count += 1;
+            }
+        }
+
+        let mut law_lists_by_slot = Vec::new();
+        let mut law_live_count = Vec::new();
+        let mut active_laws = std::collections::BTreeSet::new();
+        if !law_sequence_edges.is_empty() {
+            let mut edge_to_laws: std::collections::BTreeMap<O, Vec<usize>> =
+                std::collections::BTreeMap::new();
+            for (li, list) in law_sequence_edges.iter().enumerate() {
+                for &edge in list {
+                    let entry = edge_to_laws.entry(edge).or_default();
+                    if entry.last().copied() != Some(li) {
+                        entry.push(li);
+                    }
+                }
+            }
+            law_lists_by_slot = vec![Vec::new(); solvers.len()];
+            law_live_count = vec![0usize; law_sequence_edges.len()];
+            for (pos, slot) in solvers.iter().enumerate() {
+                let fs = (*slot).ok_or_else(|| {
+                    null_defect(
+                        "a solver slot to walk is empty: the pass starts from the executive's \
+                         live solvers and compresses the list after each walk",
+                    )
+                })?;
+                let this_edge = access.smooth_solver_edge(fs)?;
+                if let Some(laws) = edge_to_laws.get(&this_edge) {
+                    if let Some(dst) = law_lists_by_slot.get_mut(pos) {
+                        dst.clone_from(laws);
+                    }
+                    for &li in laws {
+                        if let Some(c) = law_live_count.get_mut(li) {
+                            *c += 1;
+                            if *c == 1 {
+                                active_laws.insert(li);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(Self {
+            solver_pos,
+            live_count,
+            first_live: 0,
+            law_lists_by_slot,
+            law_live_count,
+            active_laws,
+        })
+    }
+
+    fn find_live(&mut self, solvers: &[Option<O>], target: &O) -> Option<usize> {
+        let positions = self.solver_pos.get_mut(target)?;
+        while let Some(pos) = positions.pop() {
+            if solvers.get(pos).copied().flatten().is_some() {
+                return Some(pos);
+            }
+        }
+        None
+    }
+
+    fn clear_slot(&mut self, solvers: &mut [Option<O>], idx: usize) {
+        if solvers.get_mut(idx).and_then(Option::take).is_none() {
+            return;
+        }
+        self.live_count = self.live_count.saturating_sub(1);
+        if let Some(laws) = self.law_lists_by_slot.get(idx) {
+            for &li in laws {
+                if let Some(c) = self.law_live_count.get_mut(li) {
+                    *c = c.saturating_sub(1);
+                    if *c == 0 {
+                        self.active_laws.remove(&li);
+                    }
+                }
+            }
+        }
+    }
+
+    fn active_start_edge(&self, law_sequence_edges: &[Vec<O>]) -> Option<O> {
+        let &li = self.active_laws.first()?;
+        law_sequence_edges.get(li)?.first().copied()
     }
 }
 

@@ -42,6 +42,97 @@
         assert!(cubic().is_line(3, 1e-9).unwrap().is_none());
     }
 
+    /// #36318: a cubic along x from 0 to 8 whose control points are evenly spaced but for one
+    /// raised `h` where no sampled point sees it. A cubic B-spline's basis function at an inner
+    /// even knot reaches 2/3, so the curve rises to `2 h / 3`: a line within any tolerance over
+    /// that, not within one under it.
+    #[test]
+    fn a_narrow_bump_between_the_sampled_points_is_not_linear() {
+        let n = 200_usize;
+        let curve = |h: f64| {
+            // clamped, its inner knots even; control points at the Greville abscissae, so a
+            // flat one is the line at constant speed
+            let last = n - 3;
+            let mut knots = vec![0.0; 3];
+            knots.extend((0..=last).map(|i| 8.0 * i as f64 / last as f64));
+            knots.extend([8.0; 3]);
+            let points: Vec<CPoint> = (0..n)
+                .map(|i| {
+                    let x = (knots[i + 1] + knots[i + 2] + knots[i + 3]) / 3.0;
+                    CPoint::new(x, if i == 71 { h } else { 0.0 }, 0.0, NOW)
+                })
+                .collect();
+            BSplineCurve::from_nurb(Curve::new(points, 3, knots).unwrap(), 3, false)
+        };
+        let k = Kernel::default();
+        let linear = |h: f64, tol: f64, deviation: bool| {
+            let c = crate::curve::curve::p2::Curve::from(curve(h));
+            c.is_linear(&k, tol, deviation).unwrap().linear
+        };
+        for deviation in [false, true] {
+            assert!(linear(0.0, 1e-9, deviation));
+            for h in [0.3, 1e-3] {
+                assert!(!linear(h, 0.66 * h, deviation), "{h}");
+                assert!(linear(h, 0.67 * h, deviation), "{h}");
+            }
+        }
+        // (the samples alone still take it for one that may be a line)
+        for h in [0.0, 0.3, 1e-3] {
+            let c = crate::curve::curve::p2::Curve::from(curve(h));
+            assert!(c.may_be_linear(&k, 1e-9).unwrap(), "{h}");
+        }
+    }
+
+    /// A straight cubic far from the origin, turned: rounding leaves its control points off its
+    /// line by about a rounding step of a coordinate (1.8e-12 at 10 000 to 16 000), over a
+    /// tolerance of 1e-12. It is linear all the same; one raised 0.003, far over the rounding, is
+    /// not, there or further out.
+    #[test]
+    fn a_straight_spline_far_from_the_origin_is_linear() {
+        let (s, c) = (cad_geom::det::sin(0.7), cad_geom::det::cos(0.7));
+        let k = Kernel::default();
+        let mut off = 0.0_f64;
+        for far in [0.0, 5000.0, 20_000.0, 200_000.0] {
+            for h in [0.0, 0.003] {
+                let points: Vec<CPoint> = (0..40)
+                    .map(|i| {
+                        let (x, y) = (f64::from(i) / 3.0, if i == 17 { h } else { 0.0 });
+                        CPoint::new(c * x - s * y - far, s * x + c * y + 0.3 * far, 0.0, NOW)
+                    })
+                    .collect();
+                let mut knots = vec![0.0; 4];
+                knots.extend((1..37).map(f64::from));
+                knots.extend([37.0; 4]);
+                let (first, last) = (&points[0], &points[39]);
+                let start = Vec3::new(first.x, first.y, 0.0);
+                let base = Vec3::new(last.x, last.y, 0.0) - start;
+                if h == 0.0 {
+                    let unit = base / base.length();
+                    for p in &points {
+                        let d = Vec3::new(p.x, p.y, 0.0) - start;
+                        off = off.max((d - unit * d.dot(unit)).length());
+                    }
+                }
+                let b = BSplineCurve::from_nurb(Curve::new(points, 3, knots).unwrap(), 3, false);
+                assert_eq!(
+                    stays_on_line(&b, start, base, 1e-12).unwrap(),
+                    h == 0.0,
+                    "{far} {h}"
+                );
+                let whole = crate::curve::curve::p2::Curve::from(b);
+                assert_eq!(
+                    whole.is_linear(&k, 1e-9, false).unwrap().linear,
+                    h == 0.0,
+                    "{far} {h}"
+                );
+            }
+        }
+        assert!(
+            off > 1e-12,
+            "the points are off their line by rounding: {off:e}"
+        );
+    }
+
     #[test]
     fn unique_knots_and_c0() {
         let c = cubic();
@@ -93,6 +184,44 @@
         ];
         assert!(BSplineCurve::create_by_joining(&mut gap, None).is_err());
         assert!(BSplineCurve::create_by_joining(&mut [], None).is_err());
+    }
+
+    /// #33569: the quartic Bezier x(t) = t - 27 t (t - 1/3)(t - 2/3)(t - 1), with x control
+    /// values 0, 7/4, -2, 9/4, 1, is at 0, 1/3, 2/3, 1 at the four points `is_line` reads, so it
+    /// was boxed by its two ends, x in [0, 1]. It reaches x = 1.2214 near t = 0.9024 and
+    /// x = -0.2214 near t = 0.0976: the box covers both. A degree-elevated line, whose control
+    /// points are evenly spaced, is still boxed by its ends.
+    #[test]
+    fn bounding_box_of_a_quartic_through_evenly_spaced_points_covers_its_overshoot() {
+        let bezier = |xs: [f64; 5]| {
+            let cpts = xs.map(|x| CPoint::new(x, 0.0, 0.0, NOW)).to_vec();
+            let u = vec![0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+            BSplineCurve::from_nurb(Curve::new(cpts, 4, u).unwrap(), 3, false)
+        };
+        let req = BoundingBoxRequest {
+            normal: true,
+            pseudo: true,
+            polar: true,
+        };
+        let c = bezier([0.0, 1.75, -2.0, 2.25, 1.0]);
+        // the curve does pass for a line at four points
+        assert!(c.is_line(4, EFF_ZERO).unwrap().is_some());
+        let at = c.evaluate_point(0.9024).unwrap();
+        assert!((at.x - 1.2214).abs() < 1e-4, "{at:?}");
+        let b = c
+            .calculate_bounding_box(&c.natural_interval(), req)
+            .unwrap();
+        let nb = b.normal.unwrap();
+        assert!(nb.max().x >= 1.2215 && nb.min().x <= -0.2215, "{nb:?}");
+        assert!(b.pseudo.is_some() && b.polar.is_some());
+        // a line of degree 4: its ends
+        let straight = bezier([0.0, 0.25, 0.5, 0.75, 1.0]);
+        let nb = straight
+            .calculate_bounding_box(&straight.natural_interval(), req)
+            .unwrap()
+            .normal
+            .unwrap();
+        assert_eq!((nb.min().x, nb.max().x), (0.0, 1.0));
     }
 
     /// A span whose squared extent overflows sets no basis (`MakeUnitOrthoVectors`

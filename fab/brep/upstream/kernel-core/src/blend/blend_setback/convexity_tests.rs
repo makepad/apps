@@ -429,6 +429,86 @@
         assert!(skipped > 0, "well-inside rows still use the cheap bound");
     }
 
+    /// The rows a scan proves still skipped from an earlier scan's values (`Seen`) are the
+    /// rows a first scan at the same `y` skips: the same violated rows, slacks and exact rows
+    /// built as a new programme's scan, over `y` moving by steps from 1e-14 to 10.
+    #[test]
+    fn later_scans_are_a_first_scans_bits() {
+        const FREE: usize = 40;
+        let scalar = |c| {
+            vec![Tensor {
+                p: 0,
+                q: 2,
+                c: vec![c, 0.5 * c, -0.25 * c],
+            }]
+        };
+        let base: Vec<f64> = (0..FREE)
+            .map(|f| if f % 3 == 0 { -0.75 } else { 1.125 })
+            .collect();
+        let patch = |delta: f64| {
+            let mut pc0 = Vec::new();
+            let mut pcf = Vec::new();
+            for k in 0..3 {
+                let mut sum = 0.0;
+                for (f, &yf) in base.iter().enumerate() {
+                    let sign = if (f + k) % 2 == 0 { 1.0 } else { -1.0 };
+                    let c = sign * ((f % 7 + 1) as f64 / 13.0) * (k + 1) as f64;
+                    sum += yf * c;
+                    pcf.push(scalar(c));
+                }
+                pc0.push(scalar(-sum + delta + k as f64));
+            }
+            (pc0, pcf)
+        };
+        let theta: Vec<f64> = (0..=GRAPH_DIRECTIONS)
+            .map(|k| PI * k as f64 / GRAPH_DIRECTIONS as f64)
+            .collect();
+        let mut skipped_later = 0;
+        for side in [-1.0, 1.0] {
+            for delta in [-1.0, -1e-9, 0.0, 1e-9, 1.0, 50.0] {
+                let make = || {
+                    let (pc0, pcf) = patch(delta);
+                    let mut rows = SectorRows::new(FREE);
+                    rows.add_patch(&theta, side, 1.0, 1e-12, pc0, &pcf).unwrap();
+                    rows
+                };
+                let kept = make();
+                for native in [false, true] {
+                    for (step, size) in [0.0, 1e-14, 1e-10, 1e-6, 1e-3, 0.1, 10.0]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let y: Vec<f64> = base
+                            .iter()
+                            .enumerate()
+                            .map(|(f, &v)| v + size * if (f + step) % 2 == 0 { 1.0 } else { -0.5 })
+                            .collect();
+                        let taken: Vec<bool> = (0..kept.slot_count())
+                            .map(|i| (i + step) % 11 == 0)
+                            .collect();
+                        let fresh = make();
+                        let before = kept.rows_built();
+                        let later = kept.violated(&y, 1e-13, &taken, native).unwrap();
+                        let first = fresh.violated(&y, 1e-13, &taken, native).unwrap();
+                        let bits = |v: &[(f64, usize)]| {
+                            v.iter()
+                                .map(|&(slack, slot)| (slack.to_bits(), slot))
+                                .collect::<Vec<_>>()
+                        };
+                        assert_eq!(
+                            bits(&later),
+                            bits(&first),
+                            "side={side} delta={delta} native={native} size={size}"
+                        );
+                        assert_eq!(kept.rows_built() - before, fresh.rows_built());
+                        skipped_later += kept.slot_count() - fresh.rows_built();
+                    }
+                }
+            }
+        }
+        assert!(skipped_later > 0);
+    }
+
     #[test]
     fn native_row_order_fixture_matches_integrated_streamed_solver() {
         use super::super::qp::{dual_qp_source, QpOutcome, QpStats};

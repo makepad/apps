@@ -6,15 +6,15 @@
     /// they are recorded with (#21871).
     #[test]
     fn b_spline_causes_have_their_class_whatever_their_status() {
+        crate::error::tests::assert_reviewed_class(&[(
+            NurbsFailure::BSpline(BSplineFailure::DegreeOutside {
+                given: 9,
+                min: 1,
+                max: 3,
+            }),
+            ErrorKind::InvalidInput,
+        )]);
         let cases = [
-            (
-                BSplineFailure::DegreeOutside {
-                    given: 9,
-                    min: 1,
-                    max: 3,
-                },
-                ErrorKind::Failed,
-            ),
             (BSplineFailure::EndsCoincide, ErrorKind::Failed),
             (BSplineFailure::ExpansionChangesCounts, ErrorKind::Failed),
             (BSplineFailure::Failed("x"), ErrorKind::Failed),

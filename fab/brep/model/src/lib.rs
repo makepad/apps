@@ -20,6 +20,8 @@ pub mod text_bevel;
 
 pub use engine::{draft_mesh_recipe, engine_for, evaluated_body, probe_recipe, resolve_durable_face, EvaluatedBody, FeatureMap};
 pub use makepad_csg_graph::edges::{DurableFaceRef, FaceResolve, FeatureRef, RigidFaceFrame};
-pub use guard::{guarded, stack_size, BrepError, CancelToken};
+pub use guard::{guarded, on_helper_stack, stack_size, BrepError, CancelToken};
+/// The kernel's work shared out over threads: an app installs its workers there.
+pub use makepad_csg_brep_par as par;
 pub use ops::{new_kernel, Body, Modelling};
 pub use tess::{tessellate, TessMesh, TessOptions};

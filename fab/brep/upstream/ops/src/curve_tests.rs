@@ -1,6 +1,81 @@
 
     use super::*;
 
+    #[test]
+    fn iges_closed_direction_ignores_knot_spacing() {
+        let points = vec![
+            [1., 0., 0.],
+            [0., 1., 0.],
+            [-1., 0., 0.],
+            [0., -1., 0.],
+            [1., 0., 0.],
+        ];
+        let a = Curve::Spline {
+            knots: vec![0., 0., 0.7, 0.8, 0.9, 1., 1.],
+            points: points.clone(),
+        };
+        let b = Curve::Spline {
+            knots: vec![0., 0., 0.25, 0.5, 0.75, 1., 1.],
+            points: points.clone(),
+        };
+        assert!(closed_runs_forward(&a, [0., 1.], &b, [0., 1.]).unwrap());
+        let mut reversed = points;
+        reversed.reverse();
+        let c = Curve::Spline {
+            knots: vec![0., 0., 0.25, 0.5, 0.75, 1., 1.],
+            points: reversed,
+        };
+        assert!(!closed_runs_forward(&a, [0., 1.], &c, [0., 1.]).unwrap());
+    }
+
+    #[test]
+    fn iges_edge_samples_use_vertices_inside_longer_curves() {
+        let a = Curve::Line {
+            start: [-1., 0., 0.],
+            end: [11., 0., 0.],
+        };
+        let ends = [[0., 0., 0.], [10., 0., 0.]];
+        let samples = edge_vertex_samples(&a, [0., 1.], ends, 1e-6, &[0., 0.5, 1.]).unwrap();
+        // The bounded line is x=10t, hence its midpoint is x=5.
+        for (sample, want) in samples.iter().zip([ends[0], [5., 0., 0.], ends[1]]) {
+            for (got, expected) in sample.point.iter().zip(want) {
+                assert!((got - expected).abs() < 1e-6);
+            }
+        }
+    }
+
+    /// An ellipse in the XY plane, found from its centre, the end of its major axis and the
+    /// plane's normal, is as long as the record ellipse with that frame; equal radii make a
+    /// circle, and a major end on the centre or a normal of no length are refused.
+    #[test]
+    fn an_ellipse_in_a_plane_is_as_long_as_its_record_ellipse() {
+        let (center, normal) = ([1.0, 2.0, 3.0], [0.0, 0.0, 1.0]);
+        let len = ellipse_length_in_plane(center, [1.0, 9.0, 3.0], normal, 3.0).unwrap();
+        let record = Curve::Ellipse {
+            frame: solidcore_record::brep::Frame {
+                origin: center,
+                x_axis: [0.0, 1.0, 0.0],
+                y_axis: [-1.0, 0.0, 0.0],
+            },
+            radii: [7.0, 3.0],
+        };
+        let want = arc_length(&record, Some([0.0, std::f64::consts::TAU])).unwrap();
+        assert_eq!(len, want);
+        let circle = ellipse_length_in_plane(center, [6.0, 2.0, 3.0], normal, 5.0).unwrap();
+        assert!(
+            (circle - 10.0 * std::f64::consts::PI).abs() < 1e-9,
+            "{circle}"
+        );
+        assert_eq!(
+            ellipse_length_in_plane(center, center, normal, 3.0),
+            Err(Error::Argument)
+        );
+        assert_eq!(
+            ellipse_length_in_plane(center, [6.0, 2.0, 3.0], [0.0; 3], 3.0),
+            Err(Error::Argument)
+        );
+    }
+
     /// A line and an arc lying in Z = 0 lie in it over their whole record intervals (the
     /// arc's in radians). The same line tilted out of the plane crosses it once, at its
     /// start, and an arc in a parallel plane misses it.
@@ -1059,6 +1134,96 @@
         assert!(dist(at(&c, 0.0), [8.0, 7.0, 0.5]) < 1e-12 * 20.0);
     }
 
+    /// A helix of radius 10 rising 20 mm in 2 turns, placed with its frame's x along world Y, its
+    /// y along world -X and its base at (1, 2, 5): it starts at (1, 12, 5), ends above it at
+    /// (1, 12, 25), keeps 10 from the axis through (1, 2) and turns first toward the frame's y
+    /// (world -X) when right-handed, toward its -y when left-handed.
+    #[test]
+    fn a_placed_helix_starts_on_its_frame_and_winds_on_its_cylinder() {
+        let matrix = [
+            [0.0, 1.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [1.0, 2.0, 5.0, 1.0],
+        ];
+        for right_handed in [true, false] {
+            let c = helix(&matrix, 20.0, 10.0, 10.0, 2.0, right_handed).unwrap();
+            let Curve::Spline { knots, .. } = &c else {
+                panic!("a spline: {c:?}")
+            };
+            let (t0, t1) = (knots[0], knots[knots.len() - 1]);
+            assert!(
+                dist(at(&c, t0), [1.0, 12.0, 5.0]) < 1e-6,
+                "{:?}",
+                at(&c, t0)
+            );
+            assert!(
+                dist(at(&c, t1), [1.0, 12.0, 25.0]) < 1e-6,
+                "{:?}",
+                at(&c, t1)
+            );
+            // Within the tolerance `helix` asks for: max(20, 10) * 1e-6.
+            let tol = 20.0 * 1e-6;
+            for i in 0..=200 {
+                let p = at(&c, t0 + (t1 - t0) * f64::from(i) / 200.0);
+                let r = ((p[0] - 1.0).powi(2) + (p[1] - 2.0).powi(2)).sqrt();
+                assert!((r - 10.0).abs() < tol, "{i}: radius {r}");
+                assert!(p[2] > 5.0 - tol && p[2] < 25.0 + tol, "{i}: {p:?}");
+            }
+            let early = at(&c, t0 + (t1 - t0) * 0.02);
+            assert_eq!(early[0] < 1.0, right_handed, "{early:?}");
+        }
+    }
+
+    /// A conical helix keeps its radius linear in its height.
+    #[test]
+    fn a_conical_helix_widens_with_its_height() {
+        let identity = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let c = helix(&identity, 10.0, 5.0, 15.0, 3.0, true).unwrap();
+        let Curve::Spline { knots, .. } = &c else {
+            panic!("a spline: {c:?}")
+        };
+        let (t0, t1) = (knots[0], knots[knots.len() - 1]);
+        for i in 0..=100 {
+            let p = at(&c, t0 + (t1 - t0) * f64::from(i) / 100.0);
+            let r = (p[0] * p[0] + p[1] * p[1]).sqrt();
+            assert!((r - (5.0 + p[2])).abs() < 1e-4, "{i}: radius {r} at {p:?}");
+        }
+    }
+
+    #[test]
+    fn a_helix_with_bad_numbers_is_refused() {
+        let identity = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        for (h, r0, r1, t) in [
+            (0.0, 1.0, 1.0, 1.0),
+            (1.0, 0.0, 1.0, 1.0),
+            (1.0, 1.0, -1.0, 1.0),
+            (1.0, 1.0, 1.0, 0.0),
+            (1.0, 1.0, 1.0, 500.0),
+            (f64::NAN, 1.0, 1.0, 1.0),
+            (1.0, 1.0, 1.0, f64::INFINITY),
+        ] {
+            assert_eq!(
+                helix(&identity, h, r0, r1, t, true),
+                Err(Error::Argument),
+                "{h} {r0} {r1} {t}"
+            );
+        }
+        let mut flat = identity;
+        flat[2] = [0.0; 4];
+        assert_eq!(helix(&flat, 1.0, 1.0, 1.0, 1.0, true), Err(Error::Argument));
+    }
+
     #[test]
     fn a_circle_with_a_bad_radius_or_frame_is_refused() {
         let (o, z, x) = ([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
@@ -1308,6 +1473,48 @@
             extend_curve(&line, CurveEndAt::End, 1.0, CurveExtension::Linear),
             Err(Error::Argument)
         );
+    }
+
+    /// `length_and_midpoint` is `arc_length`, then `point_at_arc_length` at half that length, to
+    /// the bit, and `None` where either refuses or the length is not positive.
+    #[test]
+    fn length_and_midpoint_is_the_two_queries_in_turn() {
+        let arc = Curve::Circle {
+            frame: solidcore_record::brep::Frame {
+                origin: [5.0, 0.0, 2.0],
+                x_axis: [1.0, 0.0, 0.0],
+                y_axis: [0.0, 1.0, 0.0],
+            },
+            radius: 10.0,
+        };
+        let line = Curve::Line {
+            start: [0.0, 0.0, 0.0],
+            end: [40.0, 3.0, 1.0],
+        };
+        let bits =
+            |found: Option<(f64, [f64; 3])>| found.map(|(l, m)| (l.to_bits(), m.map(f64::to_bits)));
+        for (curve, interval) in [
+            (&arc, Some([0.3, std::f64::consts::PI])),
+            (&arc, None),
+            (&line, Some([0.0, 1.0])),
+        ] {
+            let length = arc_length(curve, interval);
+            assert!(length.is_ok(), "{length:?}");
+            let expected = length.ok().and_then(|l| {
+                Some((
+                    l,
+                    point_at_arc_length(curve, interval, false, l * 0.5)
+                        .ok()?
+                        .point,
+                ))
+            });
+            let found = length_and_midpoint(curve, interval);
+            assert!(found.is_some());
+            assert_eq!(bits(found), bits(expected));
+        }
+        assert_eq!(arc_length(&arc, Some([1.0, 0.5])), Err(Error::Argument));
+        assert_eq!(length_and_midpoint(&arc, Some([1.0, 0.5])), None);
+        assert_eq!(length_and_midpoint(&line, Some([0.5, 0.5])), None);
     }
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

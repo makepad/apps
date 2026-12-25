@@ -418,4 +418,106 @@
         assert!(Arc::ptr_eq(&first, &s.continuities(&k).unwrap()));
     }
 
+    /// solidcraft#27976: a circle in plane `x = -8.0` dipping 0.002 mm past the crest
+    /// (`x = -7.998`) of a radius-7 Z-cylinder has two shallow crossings straddling a
+    /// stationary penetration extremum where `C'(t) · n == 0`. Starting `local_curve_intersect`
+    /// right at that saddle point escapes it via `saddle_crossing_seeds` and converges to a
+    /// real crossing; a circle stopping 0.008 mm outside the crest (`x = -7.99`, `h · h'' > 0`)
+    /// still returns `None`.
+    #[test]
+    fn local_curve_intersect_escapes_shallow_penetration_saddle() {
+        use crate::curve::ellipse::{Ellipse, EllipseOptions};
+        use crate::surface::cone::Cone;
+
+        let k = Kernel::default();
+        let cyl = Surface::from(Cone::new_cylinder_bounded(
+            Point3::new(-14.998, -25.812, -51.0),
+            Vec3::X,
+            Vec3::Y,
+            7.0,
+            -20.0,
+            20.0,
+            102.0,
+            false,
+            false,
+            false,
+        ));
+        let domain = cyl.natural_uv_domain_with_nurb(&k).unwrap();
+        let full = Extent1d::from_min_max(0.0, 360.0);
+        let mk_circle = |x: f64| {
+            Curve::from(
+                Ellipse::new_circle(
+                    &k,
+                    Point3::new(x, -19.99, 25.0),
+                    -Vec3::Y,
+                    Vec3::Z,
+                    full,
+                    9.0,
+                    &EllipseOptions::default(),
+                )
+                .unwrap(),
+            )
+        };
+
+        // At y = -25.812 (the cylinder crest) on the lower half (z ≈ 18.138), the circle's
+        // tangent lies in x = const, orthogonal to the cylinder normal +X.
+        let dy = -25.812 - (-19.99); // -5.822
+        let dz = -(9.0_f64 * 9.0 - dy * dy).sqrt();
+        let c_in = mk_circle(-8.0);
+        let nat = c_in.natural_interval();
+        let angle = crate::math::det::atan2(dz, -dy).rem_euclid(2.0 * PI);
+        let t_guess = nat.evaluate(angle / (2.0 * PI));
+        let t_saddle = c_in
+            .local_point_solve::<()>(
+                &k,
+                &nat,
+                SolverOperation::Minimize,
+                Point3::new(-8.0, -25.812, 25.0 + dz),
+                &PointSolveOptions::default(),
+                t_guess,
+            )
+            .unwrap()
+            .1
+            .start
+            .param(0)
+            .unwrap();
+        let half_leaf = 0.05 * (nat.max() - nat.min());
+        let interval = Extent1d::from_min_max(
+            (t_saddle - half_leaf).max(nat.min()),
+            (t_saddle + half_leaf).min(nat.max()),
+        );
+        let uv_saddle = cyl
+            .local_point_solve::<()>(
+                &k,
+                &domain,
+                SolverOperation::Minimize,
+                Point3::new(-7.998, -25.812, 25.0 + dz),
+                domain.evaluate(0.5, 0.5),
+            )
+            .unwrap()
+            .solution
+            .start;
+        let uv_guess = Point2::new(uv_saddle.param(0).unwrap(), uv_saddle.param(1).unwrap());
+
+        // Dipping 0.002 mm inside the cylinder: escapes the saddle to an exact crossing.
+        let hit = cyl
+            .local_curve_intersect(&k, &domain, &c_in, &interval, 1e-5, uv_guess, t_saddle)
+            .unwrap()
+            .expect("shallow 0.002 mm dip must escape the saddle and find a crossing");
+        assert!(hit.deviation < 1e-10, "deviation={}", hit.deviation);
+        let p = c_in.evaluate_point(&k, hit.t).unwrap();
+        let r_cyl = (crate::math::det::hypot(p.x + 14.998, p.y + 25.812) - 7.0).abs();
+        assert!(r_cyl < 1e-9, "crossing must lie on cylinder: r_err={r_cyl}");
+
+        // Stopping 0.008 mm outside the cylinder: genuine minimum (`h * h'' > 0`), no crossing.
+        let c_out = mk_circle(-7.99);
+        let miss = cyl
+            .local_curve_intersect(&k, &domain, &c_out, &interval, 1e-5, uv_guess, t_saddle)
+            .unwrap();
+        assert!(
+            miss.is_none(),
+            "0.008 mm clearance must not report a crossing: {miss:?}"
+        );
+    }
+
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

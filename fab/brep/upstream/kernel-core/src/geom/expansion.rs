@@ -17,7 +17,8 @@
 //!
 //! Deviations: out-of-range products are `None` rather than an inexact value. Zero
 //! components are eliminated in-place during grow-expansion (Shewchuk 1997, Theorem 12)
-//! while preserving exact non-overlapping sums. No recursion. Shared by the local
+//! while preserving exact non-overlapping sums. `two_sum` takes Dekker's `Fast2Sum` when
+//! Knuth's `s - a` overflows under a finite sum. No recursion. Shared by the local
 //! operation's exact plane and axis tests and the native affine trim's exact corner products.
 
 use crate::math::Vec3;
@@ -31,16 +32,27 @@ use crate::math::Vec3;
 const LEAST_EXACT_PRODUCT: f64 = f64::MIN_POSITIVE * 18_014_398_509_481_984.0;
 
 /// `a + b` as `(s, e)`: `s = fl(a + b)` and its rounding error (Knuth's `TwoSum`).
+///
+/// Whenever `s` is finite, so is `e`, and `s + e = a + b` exactly. Knuth's `s - a` can
+/// round past `f64::MAX` while `s` itself is finite (`a = -3 * 2^970`, `b = f64::MAX`:
+/// `s - a` is the tie `f64::MAX + 2^970`, which rounds to infinity), so that case takes
+/// Dekker's `Fast2Sum` with the larger magnitude first, whose `s - big` is exact.
 #[inline]
 pub fn two_sum(a: f64, b: f64) -> (f64, f64) {
     let s = a + b;
     let bb = s - a;
-    (s, (a - (s - bb)) + (b - bb))
+    let e = (a - (s - bb)) + (b - bb);
+    if e.is_finite() || !s.is_finite() {
+        return (s, e);
+    }
+    let (big, small) = if a.abs() >= b.abs() { (a, b) } else { (b, a) };
+    (s, small - (s - big))
 }
 
 /// `a b` as `(err, prod)` on the stack without allocating: `(0.0, 0.0)` when either factor
-/// is zero (and both are finite), or `(fma(a, b, -p), p)` when both are normal and `|p|` is
-/// in range (`>= LEAST_EXACT_PRODUCT`). `None` out of range.
+/// is zero (and both are finite), or the exact residual and rounded product when both
+/// are normal and `|p| >= LEAST_EXACT_PRODUCT`. The residual is exact on either the
+/// guarded wasm32 split route or the fused-multiply-add route. `None` out of range.
 #[inline]
 pub(crate) fn product_pair(a: f64, b: f64) -> Option<(f64, f64)> {
     if a == 0.0 || b == 0.0 {
@@ -49,7 +61,73 @@ pub(crate) fn product_pair(a: f64, b: f64) -> Option<(f64, f64)> {
     let p = a * b;
     let in_range =
         a.is_normal() && b.is_normal() && p.is_finite() && p.abs() >= LEAST_EXACT_PRODUCT;
-    in_range.then(|| (a.mul_add(b, -p), p))
+    in_range.then(|| (product_residual(a, b, p), p))
+}
+
+/// On wasm32, use Dekker's error-free product of Veltkamp halves when
+/// its intermediate products are safe. The public exactness guard above
+/// still governs admission; other admitted products use fused multiply-add.
+/// Scalar WebAssembly has no FMA instruction. Rust's `mul_add` remains fused
+/// there in software, including the fallback outside the splitter range.
+/// See Ogita, Rump and Oishi (2005), Algorithms 3.2–3.3.
+/// The guard follows [scx-num's `two_prod`][scx-two-prod], Copyright (c) 2026
+/// The solidcorex contributors (Apache-2.0).
+///
+/// [scx-two-prod]: https://github.com/tangency-labs/scx/blob/8fe861b6317db167223b090053735926599506b3/crates/scx-num/src/eft.rs#L37-L143
+#[inline]
+fn product_residual(a: f64, b: f64, p: f64) -> f64 {
+    #[cfg(target_arch = "wasm32")]
+    if split_product_is_safe(a, b) {
+        let (a_hi, a_lo) = split_factor(a);
+        let (b_hi, b_lo) = split_factor(b);
+        let e = a_lo * b_lo - (((p - a_hi * b_hi) - a_lo * b_hi) - a_hi * b_lo);
+        return e + 0.0; // Match the fused residual's positive exact zero.
+    }
+    a.mul_add(b, -p)
+}
+
+/// Exponent fields 1..=2018 mean normal factors below 2^996, so the
+/// splitter cannot overflow. A field sum of 1078..=3065 places the
+/// exact product in [2^-968, 2^1021). The product lattice spacing is
+/// at least 2^-1072 (52 fraction bits per factor), so nonzero split
+/// terms and residuals cannot round to zero. With the upper limit the
+/// split factors and their products leave exponent headroom.
+#[cfg(target_arch = "wasm32")]
+#[inline]
+fn split_product_is_safe(a: f64, b: f64) -> bool {
+    let exp = |x: f64| (x.to_bits() >> 52) & 0x7ff;
+    let ea = exp(a);
+    let eb = exp(b);
+    (1..=2018).contains(&ea) && (1..=2018).contains(&eb) && (1078..=3065).contains(&(ea + eb))
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline]
+fn split_factor(x: f64) -> (f64, f64) {
+    let wide = 134_217_729.0 * x; // 2^27 + 1
+    let high = wide - (wide - x);
+    (high, x - high)
+}
+
+/// Error-free floating product as `(rounded, error)`, or `None` outside
+/// the normal-input, underflow-safe range of the shared product transform.
+#[must_use]
+pub fn two_product(a: f64, b: f64) -> Option<(f64, f64)> {
+    product_pair(a, b).map(|(error, rounded)| (rounded, error))
+}
+
+/// Compensated dot product of pairs of entries, following Ogita, Rump and
+/// Oishi (2005), §4.3. This is an estimate, not a certified sign predicate.
+#[must_use]
+pub fn dot2(x: &[f64], y: &[f64]) -> f64 {
+    let (mut p, mut s) = (0.0_f64, 0.0_f64);
+    for (&a, &b) in x.iter().zip(y) {
+        let h = a * b;
+        let (q, e) = two_sum(p, h);
+        p = q;
+        s += e + a.mul_add(b, -h);
+    }
+    p + s
 }
 
 /// Adds scalar `b` into expansion `acc` in place (Shewchuk's Grow-Expansion with zero

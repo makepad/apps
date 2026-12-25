@@ -391,6 +391,62 @@
         assert!(near(ends.end, def(0.0, 1.0).point_at(2.5).unwrap()));
     }
 
+    /// #29629: two arcs of nearly one circle (centres 6.4e-6 apart, radii 0.5 and 0.5000059,
+    /// from an imported drawing) join into an arc from the first's start to the second's end,
+    /// to rounding, both proved on its circle to the tolerance. On the first's circle, the
+    /// arc ended 5.7e-6 from the second's end, where the next curve of the profile starts.
+    #[test]
+    fn an_open_run_of_nearly_one_circle_joins_end_to_end() {
+        let k = Kernel::default();
+        // As drawn, and moved 1e6 mm along x, where the rounding is a million times larger
+        // but still far under the 5.7e-6 gap.
+        for shift in [0.0, 1e6] {
+            let arc = |c: [f64; 2], radius: f64, from: f64, to: f64| ArcDefinition {
+                centre: Point3::new(c[0] + shift, c[1], 0.0),
+                axis: Vec3::new(0.0, 0.0, 1.0),
+                reference: Vec3::new(1.0, 0.0, 0.0),
+                radius,
+                start: from.to_radians(),
+                end: to.to_radians(),
+            };
+            let a = arc(
+                [-5.930429996274423, -22.47064000154307],
+                0.4999999868724225,
+                314.9999998231548,
+                359.99999896937163,
+            );
+            let b = arc(
+                [-5.930435892062919, -22.470642463827772],
+                0.5000058826669371,
+                0.00028112310683724997,
+                52.775691578052836,
+            );
+            let tol = 1e-5;
+            let run = pieces(&k, &[a, b]);
+            let (joined, e) = join_arcs(&k, &run, Join::Open, tol).unwrap();
+            let ends = e.base().ends().unwrap();
+            let (s, z) = (a.point_at(a.start).unwrap(), b.point_at(b.end).unwrap());
+            let close = 1e-13 * (1.0 + shift);
+            assert!(
+                (ends.start - s).length() < close,
+                "{shift}: {:?} {s:?}",
+                ends.start
+            );
+            assert!(
+                (ends.end - z).length() < close,
+                "{shift}: {:?} {z:?}",
+                ends.end
+            );
+            for piece in [a, b] {
+                assert!(arcs_on_one_circle(&joined, &piece, tol)
+                    .unwrap()
+                    .circle
+                    .is_yes());
+            }
+            assert!((joined.sweep() - (b.end + TAU - a.start)).abs() < 1e-5);
+        }
+    }
+
     #[test]
     fn a_closed_run_is_the_full_circle_with_its_seam_where_asked() {
         let k = Kernel::default();

@@ -77,7 +77,6 @@ pub fn new_kernel(m: Modelling) -> Kernel {
     set_shortcuts(&mut k, m.shortcuts());
     k.cancel = crate::guard::current_token();
     k.fixes.closed_smooth_pole_tangent_limit = true;
-    k.fixes.edgeuse_convexity_propagates_step_off_failure = true;
     k.fixes.fillet_chamfer_cone_on_arc = true;
     k.fixes.fillet_exact_round_classes = true;
     k.fixes.fillet_knife_edge_rounds = true;
@@ -1760,7 +1759,7 @@ fn blend(
         }
         // Multi-edge chamfers whose Ends meet across an unblended edge: two-pass plan.
         if work_edges.len() > 1 {
-            match crossing_end_plan(k, &mut work, &work_edges, &work_sizes) {
+            match crossing_end_plan(k, &mut work, &work_edges, &work_sizes, false) {
                 Ok(CrossingEndPlan::Passes(passes)) => {
                     let mut cross_body = p3::brep_copy(k, &work)?;
                     let res = passes.build(k, &mut cross_body, |k, body, es, szs| {
@@ -2165,7 +2164,7 @@ fn blend_failure<O, E>(
     let fit_hint = fit.map(|f| format_fit_hint(f.size, size)).unwrap_or_default();
     let why = match info.code {
         c if c == T::NoRoom as i32 => format!("the {size} mm {what} does not fit{fit_hint}: a face it runs onto is narrower than that (a smaller size, or more material beside the edge)"),
-        c if c == T::BadMerge as i32 || c == T::BadTrim as i32 || c == T::BadInt as i32 => format!("the {size} mm {what} runs into a neighbouring face it cannot trim against (often too large for the material beside the edge: try a smaller size)"),
+        c if c == T::BadMerge as i32 || c == T::BadTrim as i32 || c == T::BadInt as i32 => format!("the {size} mm {what} runs into a neighbouring face it cannot trim against{fit_hint} (often too large for the material beside the edge: try a smaller size)"),
         c if c == T::VertexProblem as i32 || c == T::CornerUnsupported as i32 => format!("the {size} mm {what} cannot close a corner where the selected edges meet"),
         c if c == T::EdgeProblem as i32 => format!("the {size} mm {what} cannot be built along a selected edge"),
         _ => return e.into(),
@@ -3022,6 +3021,7 @@ mod seam_blend_tests {
                 blend_copy(&mut k, &u_cc, &seams_cc, 2.0, true).expect("cyl+cyl_cross chamfer 2mm");
                 let err_cc = blend_copy(&mut k, &u_cc, &seams_cc, 3.5, false).unwrap_err().to_string();
                 assert!(err_cc.contains("fits up to 2.9 mm"), "expected 2.9 mm fit hint on cyl+cyl: {err_cc}");
+                blend_copy(&mut k, &u_cc, &seams_cc, 2.9, false).expect("the hinted size builds on cyl+cyl");
 
                 // 6. 3D offset boxes: multi-plane L-shaped union seam fillet and equal-distance chamfer.
                 let sb1 = make_box(&mut k, [20.0, 20.0, 20.0]).unwrap();

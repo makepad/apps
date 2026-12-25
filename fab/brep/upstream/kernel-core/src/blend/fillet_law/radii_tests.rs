@@ -1,7 +1,23 @@
 
     use super::*;
+    use crate::blend::fillet_law::RunOn;
     use crate::geom::extent1d::Extent1d;
     use crate::math::det;
+
+    /// #32976: a law's round is proved as it always was, unless its trace runs on per end or
+    /// its chain was refused before.
+    #[test]
+    fn only_a_round_not_tried_before_is_proved_shortly() {
+        let law = FilletLaw::of_radii(1, &[0.0, 0.0, 1.0, 1.0], &[1.0, 2.0], false).unwrap();
+        assert!(!law.proves_shortly());
+        assert!(!law.clone().with_run_on(RunOn::Held).proves_shortly());
+        assert!(law.clone().with_run_on(RunOn::PerEnd).proves_shortly());
+        let chain = FilletLaw {
+            short_proof: true,
+            ..law
+        };
+        assert!(chain.with_run_on(RunOn::Held).proves_shortly());
+    }
 
     #[test]
     fn chain_radius_maps_reject_collapsed_normalization() {

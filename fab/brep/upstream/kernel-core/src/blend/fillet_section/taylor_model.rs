@@ -110,6 +110,30 @@ fn mul0(a: Ivl, b: Ivl) -> Ivl {
     }
 }
 
+/// `mul0(x, power_range(j))`, bit for bit, without the general product where `j > 0` and
+/// `x`'s ends are finite: the four end products with `[-1, 1]` are `+-x.lo`, `+-x.hi`
+/// (exact), so their least and greatest are `-+max(|x.lo|, |x.hi|)`; with `[0, 1]` they are
+/// `x.lo`, `x.hi` and two zeros, whose sign the outward rounding drops (`-0` and `0` both
+/// widen alike). Either way the same ends go through the same [`Ivl::checked`]. A Taylor
+/// model's range and truncation take this product once per coefficient.
+#[inline]
+fn times_power_range(x: Ivl, j: usize) -> Ivl {
+    if j == 0 || is_zero(x) || !(x.lo.is_finite() && x.hi.is_finite()) {
+        return mul0(x, power_range(j));
+    }
+    if j % 2 == 1 {
+        let (a, b) = (x.lo.abs(), x.hi.abs());
+        let m = if a < b { b } else { a };
+        Ivl::checked(-m, m)
+    } else {
+        let lo = if x.lo < 0.0 { x.lo } else { 0.0 };
+        let lo = if x.hi < lo { x.hi } else { lo };
+        let hi = if x.lo > 0.0 { x.lo } else { 0.0 };
+        let hi = if x.hi > hi { x.hi } else { hi };
+        Ivl::checked(lo, hi)
+    }
+}
+
 /// A Taylor model in t on `[-1, 1]` with `N` coefficients, `N <= TM_MAX` (see the
 /// [module](self) for what it encloses). Past [`TM_MAX`] a product is the whole line.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -152,7 +176,7 @@ impl<const N: usize> TmN<N> {
         for (j, &x) in coeffs.iter().enumerate() {
             match c.get_mut(j) {
                 Some(cj) => *cj = x,
-                None => rem = add0(rem, mul0(x, power_range(j))),
+                None => rem = add0(rem, times_power_range(x, j)),
             }
         }
         Self { c, rem }
@@ -175,7 +199,7 @@ impl<const N: usize> TmN<N> {
         for (j, &x) in p.iter().enumerate() {
             match c.get_mut(j) {
                 Some(cj) => *cj = Ivl::from(x),
-                None => rem = add0(rem, mul0(Ivl::from(x), power_range(j))),
+                None => rem = add0(rem, times_power_range(Ivl::from(x), j)),
             }
         }
         Self { c, rem }
@@ -226,7 +250,7 @@ impl<const N: usize> TmN<N> {
     pub fn poly_range(&self) -> Ivl {
         let mut r = ZERO;
         for (j, &cj) in self.c.iter().enumerate() {
-            r = add0(r, mul0(cj, power_range(j)));
+            r = add0(r, times_power_range(cj, j));
         }
         r
     }
@@ -392,7 +416,7 @@ impl<const N: usize> Mul for TmN<N> {
         for (n, &fnn) in full.iter().enumerate().take((2 * N).saturating_sub(1)) {
             match c.get_mut(n) {
                 Some(cn) => *cn = fnn,
-                None => rem = add0(rem, mul0(fnn, power_range(n))),
+                None => rem = add0(rem, times_power_range(fnn, n)),
             }
         }
         if !is_zero(self.rem) {

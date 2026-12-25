@@ -1,6 +1,155 @@
 
     use super::*;
 
+    /// tangency-labs/scx#79, krev: an End's patch is built on its face's analytic only where
+    /// its face builds there; a face that does not build on it (forced here) is built on the
+    /// spline copy main builds it on, never refused for it. A copy that is already the
+    /// spline's is not tried; a cancelled trial stops the blend.
+    #[test]
+    fn an_end_patch_that_does_not_build_on_its_face_s_analytic_takes_the_spline_copy() {
+        use crate::math::Vec2;
+        let k = Kernel::default();
+        let mut plane = Plane::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(-1.0, -1.0, 2.0, 2.0),
+        );
+        plane.make_nurb().unwrap();
+        let plane = Surface::from(plane);
+        let spline = Surface::from(
+            crate::blend::fillet_section::station::as_b_spline(&k, &plane)
+                .unwrap()
+                .unwrap()
+                .into_owned(),
+        );
+        assert!(matches!(spline.kind(), SurfaceKind::BSpline(_)));
+        let is_plane = |s: &Surface| matches!(s.kind(), SurfaceKind::Plane(_));
+        let failed = || SolidError::invalid_input("test", "the face does not build");
+        // builds on the analytic: the analytic
+        let got = end_patch_choice(spline.clone(), plane.clone(), |_| Ok(true)).unwrap();
+        assert!(is_plane(&got));
+        // forced not to build, or to fail building: the copy
+        let got = end_patch_choice(spline.clone(), plane.clone(), |_| Ok(false)).unwrap();
+        assert!(!is_plane(&got));
+        let got = end_patch_choice(spline.clone(), plane.clone(), |_| Err(failed())).unwrap();
+        assert!(!is_plane(&got));
+        // the copy itself: no trial
+        let got = end_patch_choice(spline.clone(), spline.clone(), |_| {
+            panic!("no trial of the copy")
+        })
+        .unwrap();
+        assert!(!is_plane(&got));
+        // a cancelled trial stops the blend
+        let stopped = end_patch_choice(spline, plane, |_| Err(SolidError::cancelled("test")));
+        assert!(stopped.is_err_and(|e| e.is_unported_or_cancelled()));
+    }
+
+    /// rev-51: a cancel met in the trial of an End's patch on its face's analytic stops the
+    /// blend with `Cancelled`, whatever the trial's face builder reports (here the corner has no
+    /// edges, so the face is not made at all): never `false`, which would build the patch on
+    /// the spline copy. Uncancelled, the same failed trial is `false`. The corner's surfaces are
+    /// as they were after either.
+    #[test]
+    fn a_cancel_met_in_the_end_patch_trial_is_a_cancel() {
+        use crate::blend::fillet_corner::p3::IndexedSolvers;
+        use crate::geom::attribute::AttributeStore;
+        use crate::topology::topology::NotifyRecords;
+        let plane = {
+            let mut p = Plane::new(
+                Point3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                crate::math::Vec2::new(1.0, 1.0),
+                &Extent2d::from_bounds(-1.0, -1.0, 2.0, 2.0),
+            );
+            p.make_nurb().unwrap();
+            Surface::from(p)
+        };
+        let trial = |cancelled: bool| {
+            let token = crate::kernel::CancelToken::new();
+            if cancelled {
+                token.cancel();
+            }
+            let mut k = Kernel {
+                cancel: Some(token),
+                ..Kernel::default()
+            };
+            let target = Brep::new_with_infinite_region().unwrap();
+            let mut pseudo = FilletBrep::new();
+            let mut fillet = Brep::new_with_infinite_region().unwrap();
+            let (mut records, mut attributes) = (NotifyRecords::new(), AttributeStore::default());
+            let mut made = CornerFilletBrep {
+                brep: &mut fillet,
+                notify: edge::NotifyEnv {
+                    records: &mut records,
+                    attributes: &mut attributes,
+                    context: None,
+                    key_of: &scratch_key_of,
+                },
+            };
+            let mut note = |_: &FilletCorner| {};
+            let solvers: Vec<FilletSolver> = Vec::new();
+            let store = IndexedSolvers(&solvers);
+            let mut env = CornerPatchEnv {
+                k: &mut k,
+                target: &target,
+                pseudo: &mut pseudo,
+                solvers: &store,
+                fillet: Some(&mut made),
+                note_face_error: &mut note,
+            };
+            let mut corner =
+                FilletCorner::new(FilletCornerKind::NByOne, None, None, None, 1e-3, 0.1);
+            let got = corner.end_patch_builds_on(&mut env, &plane);
+            assert!(corner.surfaces.is_empty() && corner.surface_faces.is_empty());
+            got
+        };
+        assert!(
+            matches!(trial(true), Err(SolidError::Cancelled { .. })),
+            "{:?}",
+            trial(true)
+        );
+        assert!(matches!(trial(false), Ok(false)), "{:?}", trial(false));
+    }
+
+    /// rev-51 (CodeRabbit): the search for the face's analytic under an End's patch stops the
+    /// blend when it is cancelled, never builds the patch on the copy for it; any other failure
+    /// of the search leaves main's spline copy, and a patch the analytic does not hold too.
+    #[test]
+    fn a_cancelled_search_for_the_end_patch_s_analytic_stops_the_blend() {
+        let k = Kernel::default();
+        let mut plane = Plane::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            crate::math::Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(-1.0, -1.0, 2.0, 2.0),
+        );
+        plane.make_nurb().unwrap();
+        let plane = Surface::from(plane);
+        let spline = Surface::from(
+            crate::blend::fillet_section::station::as_b_spline(&k, &plane)
+                .unwrap()
+                .unwrap()
+                .into_owned(),
+        );
+        let is_plane = |s: &Surface| matches!(s.kind(), SurfaceKind::Plane(_));
+        let stopped = settle_end_patch(Err(SolidError::cancelled("test")), spline.clone());
+        assert!(stopped.is_err_and(|e| e.is_unported_or_cancelled()));
+        let failed = SolidError::invalid_input("test", "the drop failed");
+        assert!(!is_plane(
+            &settle_end_patch(Err(failed), spline.clone()).unwrap()
+        ));
+        assert!(!is_plane(
+            &settle_end_patch(Ok(None), spline.clone()).unwrap()
+        ));
+        assert!(is_plane(
+            &settle_end_patch(Ok(Some(plane)), spline).unwrap()
+        ));
+    }
+
     #[test]
     fn edge_failure_retains_completed_prefix_and_reads_live_merge_flag() {
         use crate::blend::fillet_geom::p1::FilletCornerId;

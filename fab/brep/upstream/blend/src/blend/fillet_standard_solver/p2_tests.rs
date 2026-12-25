@@ -242,6 +242,151 @@
         )
     }
 
+    /// #36730: a bar's top drawn as one spline, flat up to y = 0.7925 and bent up from there. Under
+    /// a line on the flat it is the plane z = 8; under one on the bend, or across the joint, it is
+    /// none. Its control points moved by more than their rounding are no plane either.
+    #[test]
+    fn a_spline_face_is_a_plane_only_under_a_line_on_its_flat_part() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::nurbs::srf_basic::Surface as Nurb;
+        use crate::surface::surface::SurfaceKind;
+        let top = |lift: f64| {
+            let rows = [
+                (-8.0, 8.0),
+                (-3.686, 8.0 + lift),
+                (0.7925, 8.0),
+                (5.271, 8.0),
+                (8.0, 11.0),
+            ];
+            let net = rows
+                .iter()
+                .map(|&(y, z)| [-20.0, 20.0].map(|x| CPoint::new(x, y, z, NOW)).to_vec())
+                .collect();
+            let u = vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0];
+            let net = Nurb::new(net, 2, 1, u, vec![0.0, 0.0, 40.0, 40.0]).unwrap();
+            Surface::from(BSplineSurface::from_nurb(net, false))
+        };
+        let line = |u0: f64, u1: f64| {
+            let (a, b) = (Point3::new(u0, 0.0, 0.0), Point3::new(u1, 18.0, 0.0));
+            BSplineCurve::create_line_segment(2, a, b).unwrap()
+        };
+        let flat = flat_under(&top(0.0), &line(0.05, 0.05)).unwrap().unwrap();
+        let SurfaceKind::Plane(plane) = flat.kind() else {
+            panic!("a plane");
+        };
+        assert_eq!(plane.position().origin().z, 8.0);
+        assert!(plane.position().z_axis().cross(Vec3::Z).length() < 1e-15);
+        assert!(flat_under(&top(0.0), &line(0.05, 1.0)).unwrap().is_some());
+        for (u0, u1) in [(1.5, 1.5), (0.05, 1.5)] {
+            assert!(flat_under(&top(0.0), &line(u0, u1)).unwrap().is_none());
+        }
+        assert!(flat_under(&top(1e-9), &line(0.05, 0.05)).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_mixed_support_round_keeps_the_ordinary_skin_when_refinement_cannot_certify_it() {
+        use crate::blend::fillet_solver::p1::FilletSurfaceGenerator;
+        use crate::nurbs::b_spline_surface::SurfParamType;
+        use crate::surface::offset_surface::OffsetSurface as SurfaceOffset;
+        use crate::surface::surface::SurfaceKind;
+
+        let k = Kernel::default();
+        let radius = 1.0;
+        let tolerance = 1e-8;
+        let ball = CircleBall {
+            radii: Some([radius; 2]),
+            chord: None,
+            chamfer: None,
+            keeps_own_offset: false,
+            ang_tol_rad: 1e-3,
+            law: None,
+        };
+        let support = Surface::from(Plane::new(
+            Vec3::X,
+            Vec3::Y,
+            Vec3::Z,
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0),
+        ));
+        let support = Surface::from(SurfaceOffset::new(&k, -radius, support, true, 0).unwrap());
+        // The rail's xy projection is a unit quarter circle. Adding (-y, x)
+        // to that rail gives the second boundary of a ruled tangent support.
+        // The centre and both rails use the same rational z parameter.
+        let curve = |xy: [(f64, f64); 3]| {
+            let points = xy
+                .into_iter()
+                .zip([0.0, 0.5, 1.0])
+                .zip([1.0, std::f64::consts::FRAC_1_SQRT_2, 1.0])
+                .map(|(((x, y), z), w)| CPoint::weighted(p(x, y, z), w))
+                .collect();
+            BSplineCurve::from_nurb(
+                NurbCurve::new(points, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap(),
+                3,
+                false,
+            )
+        };
+        for approximate_arcs in [true, false] {
+            let fsg = CircularCrossSectionFsg {
+                approximate_arcs,
+                ..Default::default()
+            };
+            let xy = if approximate_arcs {
+                [(0.0, 1.0); 3]
+            } else {
+                [(1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+            };
+            let mut centre = curve([(0.0, 0.0); 3]);
+            let mut left = curve([(1.0, 0.0); 3]);
+            let mut right = curve(xy);
+            let outer = curve(xy.map(|(x, y)| (x - y, y + x)));
+            let spline =
+                BSplineSurface::create_ruled_surface(&right, &outer, SurfParamType::V).unwrap();
+            let spline =
+                Surface::from(SurfaceOffset::new(&k, radius, spline.into(), true, 0).unwrap());
+            let mut uv_left = line(Vec3::ZERO, Vec3::Y);
+            let mut uv_right = line(Vec3::ZERO, Vec3::X);
+            let mut ordinary_centre = centre.copy();
+            let mut ordinary_left = left.copy();
+            let mut ordinary_right = right.copy();
+            let ordinary = fsg
+                .create_surface(
+                    &k,
+                    tolerance,
+                    FilletSolverType::ConstRadius,
+                    &mut ordinary_centre,
+                    &mut ordinary_left,
+                    &mut ordinary_right,
+                )
+                .unwrap();
+            let (surface, pieces) = FilletSurfaceGenerator::Circular(fsg)
+                .create_surface_replacing_uv(
+                    &k,
+                    tolerance,
+                    FilletSolverType::ConstRadius,
+                    Some(&mut centre),
+                    &mut left,
+                    &mut right,
+                    &[],
+                    [&support, &spline],
+                    [&mut uv_left, &mut uv_right],
+                    Some(&ball),
+                )
+                .unwrap();
+            assert!(pieces.is_none());
+            let SurfaceKind::BSpline(skin) = surface.kind() else {
+                panic!("expected the ordinary circular skin");
+            };
+            assert_eq!(skin.gw_nurb().unwrap(), ordinary.gw_nurb().unwrap());
+            assert_eq!(
+                centre.gw_nurb().unwrap(),
+                ordinary_centre.gw_nurb().unwrap()
+            );
+            assert_eq!(left.gw_nurb().unwrap(), ordinary_left.gw_nurb().unwrap());
+            assert_eq!(right.gw_nurb().unwrap(), ordinary_right.gw_nurb().unwrap());
+        }
+    }
+
     #[test]
     fn a_collapsed_round_keeps_the_original_fit_when_no_radius_bound_passes() {
         let k = Kernel::default();
@@ -698,7 +843,7 @@
     /// first guess is the edge point at the fan's middle, also off the seam.
     #[test]
     fn an_edge_support_s_foot_guess_is_on_the_edge_at_the_fan_s_middle() {
-        use crate::blend::edge_support::edge_support;
+        use crate::blend::edge_support::{edge_support, FanReach};
         use crate::curve::ellipse::Ellipse;
         use crate::geom::axis2_placement::Axis2Placement;
 
@@ -708,9 +853,18 @@
             .unwrap()
             .into();
         let ivl = Extent1d::from_min_max(0.0, 360.0);
-        let e = edge_support(&k, &curve, ivl, [Vec3::Z, Vec3::X], 0.0, 10.0)
-            .unwrap()
-            .unwrap();
+        let e = edge_support(
+            &k,
+            &curve,
+            ivl,
+            [Vec3::Z, Vec3::X],
+            0.0,
+            10.0,
+            1e-9,
+            FanReach::Normals,
+        )
+        .unwrap()
+        .unwrap();
         let base = &e.surface;
         let domain = base.natural_uv_domain_with_nurb(&k).unwrap();
         let mid_v = 0.5 * (domain.min().y + domain.max().y);

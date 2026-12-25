@@ -112,6 +112,30 @@
         assert_eq!(pseudo.geom(ids[2]).unwrap().deviations[0], 0.0);
     }
 
+    /// #38009: a box's edge is a quarter turn seen from inside (not convex) and three quarters
+    /// seen from outside (convex): the side asked decides, not whichever side is convex.
+    #[test]
+    fn a_side_edge_is_judged_on_the_side_asked() {
+        let mut k = Kernel::default();
+        let mut target =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 10.0, 20.0, 30.0)
+                .unwrap();
+        let e = target.edges().ids().next().unwrap();
+        let outside_region = target.infinite_region();
+        let mut seen = [0, 0];
+        for edge_use in edge::edgeuses(&target, e, None, None).unwrap() {
+            let shell = eu::shell(&target, edge_use).unwrap().unwrap();
+            let outside = target.shell(shell).unwrap().region == outside_region;
+            let side = eu::faceuse(&target, edge_use).unwrap().unwrap();
+            assert_eq!(
+                sheet_side_edge_convexity(&k, &mut target, e, side, false).unwrap(),
+                outside
+            );
+            seen[usize::from(outside)] += 1;
+        }
+        assert_eq!(seen, [2, 2]);
+    }
+
     #[test]
     fn extension_lookup_uses_actual_oriented_endpoints_and_live_corners() {
         use crate::blend::fillet_corner::p3::FilletCornerKind;

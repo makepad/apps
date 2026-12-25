@@ -78,8 +78,8 @@ fn check_attribute(
         let key = name.to_string();
         let diagnostic = |message: &str| error_span(&format!("serde helper `{key}` {message}"), name.span());
         match key.as_str() {
-            "deny_unknown_fields" | "default" => {}
-            "rename_all" | "tag" | "content" | "skip_serializing_if" | "rename" | "from" | "into" => {
+            "deny_unknown_fields" | "default" | "skip" | "untagged" => {}
+            "rename_all" | "tag" | "content" | "skip_serializing_if" | "rename" | "from" | "try_from" | "into" => {
                 if !matches!(args.next(), Some(TokenTree::Punct(p)) if p.as_char() == '=') {
                     return Err(diagnostic("requires a string literal value"));
                 }
@@ -102,6 +102,12 @@ fn check_attribute(
                         uses.add("const _: fn(").stream(Some(ty.clone())).add(") ->")
                             .extend(item.clone().into()).add("= <").extend(item.clone().into())
                             .add("as ::core::convert::From<").stream(Some(ty)).add(">>::from;");
+                    }
+                    "try_from" => {
+                        let ty = rust_tokens()?;
+                        uses.add("const _: fn(").stream(Some(ty.clone())).add(") = |from| { let _ = <")
+                            .extend(item.clone().into()).add("as ::core::convert::TryFrom<")
+                            .stream(Some(ty)).add(">>::try_from(from); };");
                     }
                     "into" => {
                         let ty = rust_tokens()?;

@@ -168,6 +168,114 @@
         );
     }
 
+    /// #29930: a near-full rim fillet on an R = 10 cylinder (r = 9.99999, leaving a 1e-5
+    /// flat on top, and r = 9.999995 within `inputs.tol = 1e-5`) keeps the exact positive
+    /// remaining cylinder offset radius in its circle-class torus instead of collapsing
+    /// `major` to 0, so `supports_distance` stays at rounding level before and after any
+    /// rigid rotation (quarter turn about Z, quarter turn about X, and general rotation),
+    /// while a full r = 10.0 round still certifies at `major = 0`.
+    #[test]
+    fn near_full_rim_round_certifies_before_and_after_rotation() {
+        use crate::blend::fillet_executive::session::FilletSession;
+        use crate::surface::procedural_blend::BlendRef;
+        use crate::topology::face;
+
+        let rot_z = crate::geom::axis2_placement::Axis2Placement::new(
+            Point3::ZERO,
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(-1.0, 0.0, 0.0),
+        );
+        let rot_x = crate::geom::axis2_placement::Axis2Placement::new(
+            Point3::ZERO,
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        );
+        let gen_x = Vec3::new(0.36, 0.48, -0.8).unitize().unwrap();
+        let gen_y = Vec3::new(-0.8, 0.6, 0.0).unitize().unwrap();
+        let rot_gen = crate::geom::axis2_placement::Axis2Placement::new(
+            Point3::new(5.0, -7.0, 3.0),
+            gen_x,
+            gen_y,
+        );
+
+        for (r, expected_faces) in [
+            (9.9999_f64, 4_usize),
+            (9.99999_f64, 3_usize),
+            (9.999995_f64, 3_usize),
+            (10.0_f64, 3_usize),
+        ] {
+            let mut k = Kernel {
+                fixes: crate::kernel::UpstreamFixes::all(),
+                ..Kernel::default()
+            };
+            let mut b = crate::primitive::api_primitives::create_cylinder(
+                &mut k,
+                Point3::new(0.0, 0.0, 0.0),
+                10.0,
+                30.0,
+            )
+            .unwrap();
+            let rim = *b
+                .edge_list()
+                .iter()
+                .min_by(|&&x, &&y| {
+                    let d = |e| {
+                        crate::query::api_queries::edge_closest_point(
+                            &k,
+                            &b,
+                            e,
+                            Point3::new(6.0, 8.0, 30.0),
+                        )
+                        .unwrap()
+                        .closest
+                        .distance
+                    };
+                    d(x).total_cmp(&d(y))
+                })
+                .unwrap();
+            {
+                let mut s = FilletSession::new(&mut k, &mut b).unwrap();
+                s.prepare_constant_radius_edges(&mut k, &[rim], r, 1, 1, 1.0)
+                    .unwrap();
+                s.do_fillet(&mut k).unwrap();
+            }
+            assert_eq!(
+                b.face_list().len(),
+                expected_faces,
+                "r={r}: unexpected face count"
+            );
+            let surf = b
+                .face_list()
+                .iter()
+                .find_map(|&f| {
+                    let s = face::surface(&b, f).ok()??;
+                    matches!(
+                        s.procedural_blend(),
+                        Some(BlendRef::Exact { round, .. }) if round.class == ExactClass::Circle
+                    )
+                    .then(|| s.clone())
+                })
+                .expect("circle-class round face");
+            let Some(BlendRef::Exact { round, .. }) = surf.procedural_blend() else {
+                unreachable!()
+            };
+            let d0 = round.supports_distance(&k, &surf).unwrap();
+            assert!(d0 < 1e-11, "r={r}: unrotated supports_distance {d0:e}");
+            assert_eq!(round.recertify(&k, &surf).unwrap(), 0.0);
+
+            for (label, place) in [("rot_z", &rot_z), ("rot_x", &rot_x), ("rot_gen", &rot_gen)] {
+                let mut moved = surf.clone();
+                moved.transform(&k, place, None).unwrap();
+                let Some(BlendRef::Exact { round: mr, .. }) = moved.procedural_blend() else {
+                    panic!("r={r} {label}: lost exact round after transform");
+                };
+                let dm = mr.supports_distance(&k, &moved).unwrap();
+                assert!(dm < 1e-11, "r={r} {label}: supports_distance {dm:e}");
+                assert_eq!(mr.recertify(&k, &moved).unwrap(), 0.0);
+            }
+        }
+    }
+
     fn plane(point: Point3, normal: Vec3) -> BlendQuadric {
         BlendQuadric {
             kind: QuadricKind::Plane,
@@ -616,8 +724,37 @@
         assert_eq!(e.spine, BlendSpine::Traced);
         let e = collapsed(circle, plane(at, x), 2.0, at);
         assert_eq!(e.spine, BlendSpine::Traced);
-        // two collapsed offsets are not this class
+        // (solidcore #3650) two collapsed offsets crossing: the one ball about the crossing,
+        // either way round, the line in the circle's plane or a second circle across it
         let e = collapsed(circle, line, 2.0, at);
+        assert_eq!(e.spine, BlendSpine::Point);
+        assert!(e.point.distance(at) < 1e-15, "{:?}", e.point);
+        let e = collapsed(line, circle, 2.0, at + y * 1e-9);
+        assert_eq!(e.spine, BlendSpine::Point);
+        assert!(e.point.distance(at) < 1e-15, "{:?}", e.point);
+        let upright = BlendQuadric {
+            kind: QuadricKind::Circle,
+            point: Point3::new(5.0, 0.0, 3.0),
+            dir: y,
+            radius: 3.0,
+            ..BlendQuadric::default()
+        };
+        let e = collapsed(circle, upright, 2.0, at);
+        assert_eq!(e.spine, BlendSpine::Point);
+        assert!(e.point.distance(at) < 1e-14, "{:?}", e.point);
+        // a line touching the circle, one crossing it away from the centre, the circle
+        // itself: traced
+        let touching = BlendQuadric {
+            dir: y,
+            point: at,
+            ..line
+        };
+        let e = collapsed(circle, touching, 2.0, at);
+        assert_eq!(e.spine, BlendSpine::Traced);
+        let off = BlendQuadric { point: y, ..line };
+        let e = collapsed(circle, off, 2.0, at);
+        assert_eq!(e.spine, BlendSpine::Traced);
+        let e = collapsed(circle, circle, 2.0, at);
         assert_eq!(e.spine, BlendSpine::Traced);
     }
 
@@ -678,6 +815,126 @@
     }
 
     #[test]
+    fn curves_cross_in_closed_form() {
+        let tol = 1e-7;
+        let (x, y, z) = (
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        );
+        let line = |point: Point3, dir: Vec3| BlendQuadric {
+            kind: QuadricKind::Line,
+            point,
+            dir,
+            ..BlendQuadric::default()
+        };
+        let circle = |point: Point3, dir: Vec3, radius: f64| BlendQuadric {
+            kind: QuadricKind::Circle,
+            point,
+            dir,
+            radius,
+            ..BlendQuadric::default()
+        };
+        let close = |p: Option<Point3>, q: Point3, within: f64| {
+            let p = p.unwrap_or_else(|| panic!("no crossing, expected {q:?}"));
+            assert!(p.distance(q) <= within, "{p:?} vs {q:?}");
+        };
+
+        // a line in the circle's plane: both ends of its chord, the one nearest `near`, either
+        // way round; and far from the origin, the same points moved
+        let ring = circle(Point3::new(0.0, 0.0, 2.0), z, 12.0);
+        let axis = line(Point3::new(-5.0, 0.0, 2.0), y);
+        let r119 = 119.0f64.sqrt();
+        let hi = Point3::new(-5.0, r119, 2.0);
+        let lo = Point3::new(-5.0, -r119, 2.0);
+        close(
+            curves_cross(&axis, &ring, Point3::new(-4.0, 11.0, 3.0), tol),
+            hi,
+            1e-14,
+        );
+        close(
+            curves_cross(&ring, &axis, Point3::new(-4.0, -11.0, 3.0), tol),
+            lo,
+            1e-14,
+        );
+        let far = Vec3::new(1e6, -1e6, 1e6);
+        let moved = |mut q: BlendQuadric| {
+            q.point += far;
+            q
+        };
+        close(
+            curves_cross(&moved(axis), &moved(ring), hi + far, tol),
+            hi + far,
+            1e-8,
+        );
+        // a line across the circle's plane, through the circle and beside it
+        let upright = line(Point3::new(12.0, 0.0, -7.0), z);
+        close(
+            curves_cross(&upright, &ring, Point3::ZERO, tol),
+            Point3::new(12.0, 0.0, 2.0),
+            1e-14,
+        );
+        assert!(curves_cross(
+            &line(Point3::new(12.5, 0.0, 0.0), z),
+            &ring,
+            Point3::ZERO,
+            tol
+        )
+        .is_none());
+
+        // a line just inside the circle crosses it twice about 2 sqrt(24e-7) apart; one
+        // touching it (its chord within tol) or missing it does not
+        let xin = 12.0 - 1e-7;
+        let inside = line(Point3::new(xin, 0.0, 2.0), y);
+        let half = ((12.0 - xin) * (12.0 + xin)).sqrt();
+        close(
+            curves_cross(&inside, &ring, Point3::new(12.0, 1.0, 2.0), tol),
+            Point3::new(xin, half, 2.0),
+            1e-15,
+        );
+        for at in [12.0, 12.0 - 1e-16, 12.0 + 1e-9] {
+            let touching = line(Point3::new(at, 0.0, 2.0), y);
+            assert!(curves_cross(&touching, &ring, Point3::new(12.0, 0.0, 2.0), tol).is_none());
+        }
+
+        // two circles in planes square to each other, crossing once at (0, 1, 0) (the start
+        // a Newton step from (1, 0, 0) on the plane x = 0 would stand still at)
+        let unit = circle(Point3::ZERO, z, 1.0);
+        let across_it = circle(Point3::new(0.0, 0.5, 0.0), x, 0.5);
+        close(
+            curves_cross(&unit, &across_it, x, tol),
+            Point3::new(0.0, 1.0, 0.0),
+            1e-15,
+        );
+        // two circles in one plane: the ends of their common chord; touching, the same
+        // circle, or a circle of no radius: none
+        let beside = circle(x, z, 1.0);
+        let h = 0.75f64.sqrt();
+        close(
+            curves_cross(&unit, &beside, Point3::new(0.5, 1.0, 0.0), tol),
+            Point3::new(0.5, h, 0.0),
+            1e-15,
+        );
+        // two circles of radius 100 in planes 1e-8 apart in angle, both through (100, 0, 0):
+        // the crossing, either way round
+        let flat = circle(Point3::ZERO, z, 100.0);
+        let tilted = circle(
+            Point3::new(40.0, -80.0, 6e-7),
+            Vec3::new(1e-8, 0.0, 1.0),
+            100.0,
+        );
+        let at = Point3::new(100.0, 0.0, 0.0);
+        close(curves_cross(&flat, &tilted, at, tol), at, 1e-12);
+        close(curves_cross(&tilted, &flat, at, tol), at, 1e-12);
+        assert!(curves_cross(&unit, &circle(x * 2.0, z, 1.0), x, tol).is_none());
+        assert!(curves_cross(&unit, &unit, x, tol).is_none());
+        assert!(curves_cross(&axis, &circle(hi, z, 0.0), hi, tol).is_none());
+        // a NaN in either curve: none
+        assert!(curves_cross(&axis, &circle(hi, z, f64::NAN), hi, tol).is_none());
+        assert!(curves_cross(&line(Point3::new(f64::NAN, 0.0, 2.0), y), &ring, hi, tol).is_none());
+    }
+
+    #[test]
     fn fixed_centre_handles_two_intersecting_collapsed_lines() {
         let tol = 1e-7;
         let theta = 22.5_f64.to_radians();
@@ -699,6 +956,117 @@
         assert!(fixed_centre(&l0, &parallel, apex, tol).is_none());
         let skew = cylinder(apex + Vec3::new(0.0, 0.0, 1.0), d1, 2.0, -1.0).offset(2.0, 1e-9);
         assert!(fixed_centre(&l0, &skew, apex, tol).is_none());
+
+        // (solidcore #3650) a line and a torus's centre circle in one plane: the rib foot's
+        // axis x = -5 crossing the boss foot's circle rho = 12, both at z = 2, at
+        // (-5, sqrt(119), 2), either way round; a line touching the circle there has none
+        let foot = cylinder(
+            Point3::new(-5.0, 0.0, 2.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            2.0,
+            -1.0,
+        )
+        .offset(2.0, 1e-9);
+        let ring = BlendQuadric {
+            kind: QuadricKind::Torus,
+            point: Point3::new(0.0, 0.0, 2.0),
+            dir: Vec3::new(0.0, 0.0, 1.0),
+            radius: 12.0,
+            tube: 2.0,
+            side: -1.0,
+            ..BlendQuadric::default()
+        }
+        .offset(2.0, 1e-9);
+        assert_eq!(
+            (foot.kind, ring.kind),
+            (QuadricKind::Line, QuadricKind::Circle)
+        );
+        let ball = Point3::new(-5.0, 119.0f64.sqrt(), 2.0);
+        let near = Point3::new(-4.0, 11.0, 2.5);
+        for c in [
+            fixed_centre(&foot, &ring, near, tol).unwrap(),
+            fixed_centre(&ring, &foot, near, tol).unwrap(),
+        ] {
+            assert!(c.distance(ball) < 1e-13, "{c:?} vs {ball:?}");
+        }
+        let touching = BlendQuadric {
+            point: Point3::new(-12.0, 0.0, 2.0),
+            ..foot
+        };
+        assert!(fixed_centre(&touching, &ring, near, tol).is_none());
+    }
+
+    /// T-7758: a biquadratic patch whose boundary `u = 0` collapses to one point, as a chamfer
+    /// between two cylinders pinches out where they meet tangentially, its net there off that
+    /// point by rounding noise (1e-15). On that boundary `Sv` is that noise, `|Su x Sv|` is
+    /// about `|Su| |Sv|`, and the second derivatives against so small a first fundamental form
+    /// read curvatures of about 1e14: a face 1e-14 wide, which named a 1 mm round refused as
+    /// limited to 0 mm. The boundary is a pole: no bending is read there. Inside the patch
+    /// the bending reads as before, of the patch's own size (its net spans 10 with a bulge of
+    /// 2 to 4, so its curvatures are well under 1).
+    #[test]
+    fn a_collapsed_boundary_reads_no_bending() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
+        use crate::nurbs::math::{CPoint, NOW};
+        let k = Kernel::default();
+        let noise = 1e-15;
+        let row = |i: usize| -> Vec<CPoint> {
+            (0..3_i32)
+                .map(|j| {
+                    let jf = f64::from(j);
+                    match i {
+                        0 => CPoint::new(0.0, noise * jf, noise * jf * jf, NOW),
+                        1 => CPoint::new(5.0, -5.0 + 5.0 * jf, if j == 1 { 3.0 } else { 1.0 }, NOW),
+                        _ => CPoint::new(
+                            10.0,
+                            -10.0 + 10.0 * jf,
+                            if j == 1 { 4.0 } else { 0.0 },
+                            NOW,
+                        ),
+                    }
+                })
+                .collect()
+        };
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let s = Surface::from(BSplineSurface::from_nurb(
+            crate::nurbs::srf_basic::Surface::new(
+                vec![row(0), row(1), row(2)],
+                2,
+                2,
+                knots.clone(),
+                knots,
+            )
+            .unwrap(),
+            false,
+        ));
+        let at = Point2::new(0.0, 0.5);
+        // the old pole test alone (against |Su| |Sv|) does not see the pole here
+        let flags = EvaluateFlags {
+            u_side: Side::Left,
+            v_side: Side::Left,
+            only_upper_half: true,
+            non_zero_tangents: false,
+        };
+        let d = s.evaluate(&k, at, 1, 1, flags).unwrap();
+        let (su, sv) = (d[1][0], d[0][1]);
+        assert!(sv.length() < 1e-13 && su.length() > 1.0, "{su:?} {sv:?}");
+        assert!(su.cross(sv).length() > EFF_ZERO * su.length() * sv.length());
+        for off in [1.0, -1.0] {
+            assert!(
+                bending_toward_ball(&k, &s, at, off).unwrap().is_none(),
+                "{off}"
+            );
+            let inside = bending_toward_ball(&k, &s, Point2::new(0.5, 0.5), off)
+                .unwrap()
+                .expect("the bending reads inside the patch");
+            assert!(
+                inside.k_max.abs() < 1.0 && inside.k_min.abs() < 1.0,
+                "{} {}",
+                inside.k_max,
+                inside.k_min
+            );
+        }
     }
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

@@ -30,6 +30,100 @@
             .unwrap()
     }
 
+    /// The space behind the other face of an edge along x with the carried face up (`across` is
+    /// then y): behind a wall that leans back 3 in 5 (normal (0, -4, 3) / 5), it starts a hair
+    /// behind the wall's plane, reaches `room` further back and `room` to either side, runs
+    /// counter-clockwise and spans the edge and `room` past each end.
+    #[test]
+    fn the_space_behind_the_other_face_starts_at_its_plane() {
+        let (x, y) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        let b = behind_other(x, y, 7.0, [-0.8, 0.6], None, 10.0);
+        assert_eq!((b.x, b.y), (y, Vec3::new(0.0, 0.0, 1.0)));
+        assert_eq!(b.along, [-10.0, 17.0]);
+        let off: Vec<f64> = b.outline.iter().map(|p| p[1] * 0.6 - p[0] * 0.8).collect();
+        for (off, want) in off.iter().zip([-1e-4, -1e-4, -10.0001, -10.0001]) {
+            assert!((off - want).abs() < 1e-12, "{off} against {want}");
+        }
+        let area: f64 = (0..4)
+            .map(|i| {
+                let (p, q) = (b.outline[i], b.outline[(i + 1) % 4]);
+                (p[0] * q[1] - q[0] * p[1]) / 2.0
+            })
+            .sum();
+        assert!((area - 200.0).abs() < 1e-9, "{area}");
+    }
+
+    /// The same wall, rounded from 3 off the edge's line on so that it stands up to 2 behind its
+    /// plane there: the space keeps a hair behind the plane below 3, and past it starts 2 deeper,
+    /// so it is smaller by 2 times what is left of the 10 past 3 (and the hair, 1e-4, below it).
+    /// Rounds that start past the room change nothing; one deeper than the room leaves nothing
+    /// past its start. Whichever way the wall faces, the outline runs counter-clockwise.
+    #[test]
+    fn the_space_behind_a_wall_with_a_round_top_starts_deeper_there() {
+        let (x, y) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        for u in [-0.8, 0.8] {
+            let area = |turns: Option<[f64; 2]>| -> f64 {
+                let b = behind_other(x, y, 7.0, [u, 0.6], turns, 10.0);
+                for p in &b.outline {
+                    let (back, off) =
+                        (-p[0] * u - p[1] * 0.6, (p[1] * u - p[0] * 0.6) * u.signum());
+                    assert!((1e-4 - 1e-12..=10.0001 + 1e-9).contains(&back), "{back}");
+                    if let Some([from, deep]) = turns {
+                        assert!(off < from || back > deep || from > 10.0, "{off}, {back}");
+                    }
+                }
+                let n = b.outline.len();
+                (0..n)
+                    .map(|i| {
+                        let (p, q) = (b.outline[i], b.outline[(i + 1) % n]);
+                        (p[0] * q[1] - q[0] * p[1]) / 2.0
+                    })
+                    .sum()
+            };
+            assert!((area(None) - 200.0).abs() < 1e-9);
+            assert!((area(Some([3.0, 2.0])) - (200.0 - 2.0 * 7.0001)).abs() < 1e-9);
+            assert!((area(Some([11.0, 2.0])) - 200.0).abs() < 1e-9);
+            assert!((area(Some([3.0, 20.0])) - 10.0 * 12.9999).abs() < 1e-9);
+        }
+    }
+
+    /// A step 10 long whose wall, from the floor at y = 20 up to y = 36, turns back at the top in
+    /// a quarter round of 4: seen from the floor's concave edge the wall runs on into a face that
+    /// starts 16 off and reaches 4 back. The floor runs into nothing smooth.
+    #[test]
+    fn a_wall_with_a_round_top_turns_back() {
+        let mut k = Kernel::default();
+        let at = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+        let line = |a: Vec3, b: Vec3| Curve::from(create_line_segment(a, b).unwrap());
+        let round =
+            crate::primitive::api_curves::create_arc(at(16.0, 36.0), 4.0, 0.0, 90.0).unwrap();
+        let curves = [
+            line(at(0.0, 0.0), at(40.0, 0.0)),
+            line(at(40.0, 0.0), at(40.0, 20.0)),
+            line(at(40.0, 20.0), at(20.0, 20.0)),
+            line(at(20.0, 20.0), at(20.0, 36.0)),
+            Curve::from(round),
+            line(at(16.0, 40.0), at(0.0, 40.0)),
+            line(at(0.0, 40.0), at(0.0, 0.0)),
+        ];
+        let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+        let mut b = create_taper_extrude(&mut k, &refs, 10.0, 0.0, 3, false).unwrap();
+        let e = edge_at(&k, &b, Point3::new(20.0, 20.0, 5.0));
+        let found = carried_faces(&k, &mut b, e, 6.0).unwrap();
+        assert_eq!(found.len(), 2);
+        for c in &found {
+            if c.along.cross(c.across).y > 0.5 {
+                let [from, back] = c.other_turns.unwrap();
+                assert!(
+                    (from - 16.0).abs() < 1e-9 && (back - 4.0).abs() < 1e-9,
+                    "{from}, {back}"
+                );
+            } else {
+                assert_eq!(c.other_turns, None);
+            }
+        }
+    }
+
     /// An L of legs 40 and width 20, 10 high: its inner upright edge at (20, 20) is concave,
     /// between the planes y = 20 (facing +y) and x = 20 (facing +x), and ends on the flat top
     /// and bottom. Both faces can be carried on: the slab's frame starts at the edge's start,
@@ -197,6 +291,30 @@
             past_edge_outline(f64::NAN, [0.0, 0.25], &leaning, 1.0, 8.0),
             Err(SolidError::InvalidInput { .. })
         ));
+    }
+
+    /// The rim of the same L's top closes on itself in one plane, as a boss's foot does, but its
+    /// edges are convex: a round there takes material off, so no face is carried on.
+    #[test]
+    fn a_rim_of_convex_edges_is_no_foot() {
+        let mut k = Kernel::default();
+        let l = [
+            (0.0, 0.0),
+            (40.0, 0.0),
+            (40.0, 20.0),
+            (20.0, 20.0),
+            (20.0, 40.0),
+            (0.0, 40.0),
+        ];
+        let mut b = prism(&mut k, &l, 10.0);
+        let rim: Vec<EdgeId> = (0..l.len())
+            .map(|i| {
+                let (p, q) = (l[i], l[(i + 1) % l.len()]);
+                let middle = Point3::new(0.5 * (p.0 + q.0), 0.5 * (p.1 + q.1), 10.0);
+                edge_at(&k, &b, middle)
+            })
+            .collect();
+        assert_eq!(carried_loop(&k, &mut b, &rim, 2.0).unwrap(), None);
     }
 
     /// A convex edge of the same L has nothing to carry on, and neither has a concave edge

@@ -20,6 +20,18 @@
             ]
         );
         assert!(round_directions([0.0; 3], [0.0, 1.0, 0.0]).is_err());
+        // From (9, 0, 5) inside the wall of radii 8 and 10 about z, across +x to the outside:
+        // round the axis is z × x = +y.
+        assert_eq!(
+            wall_steps([0.0, 0.0, 2.0], [1.0, 0.0, 0.0]).unwrap(),
+            vec![
+                [0.0, 0.0, 1.0],
+                [0.0, 0.0, -1.0],
+                [0.0, 1.0, 0.0],
+                [0.0, -1.0, 0.0]
+            ]
+        );
+        assert!(wall_steps([0.0, 0.0, 1.0], [0.0, 0.0, 1.0]).is_err());
         // b from z = 50 downward: its 10..30 is a's 20..40.
         let a = CylinderFace {
             axis_point: o,
@@ -79,7 +91,7 @@
     fn a_plates_faces_pair_through_ops() {
         let top = at([0.0, 0.0, 2.0], [0.0, 0.0, 1.0]);
         let bottom = at([5.0, -3.0, 0.0], [0.0, 0.0, -1.0]);
-        let pair = facing_planes(&top, &bottom).unwrap().unwrap();
+        let pair = facing_planes(&top, &bottom, [10.0; 2]).unwrap().unwrap();
         assert!((pair.thickness - 2.0).abs() < 1e-12, "{pair:?}");
         assert!((pair.mid_point[2] - 1.0).abs() < 1e-12, "{pair:?}");
         assert!((pair.toward_first[2] - 1.0).abs() < 1e-12, "{pair:?}");
@@ -89,9 +101,11 @@
     fn air_between_is_no_pair_and_nonsense_is_refused() {
         let low = at([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
         let high = at([0.0, 0.0, 2.0], [0.0, 0.0, -1.0]);
-        assert_eq!(facing_planes(&low, &high).unwrap(), None);
-        assert!(facing_planes(&low, &at([f64::NAN, 0.0, 0.0], [0.0, 0.0, -1.0])).is_err());
-        assert!(facing_planes(&low, &at([0.0, 0.0, 0.0], [0.0, 0.0, 0.0])).is_err());
+        assert_eq!(facing_planes(&low, &high, [10.0; 2]).unwrap(), None);
+        assert!(
+            facing_planes(&low, &at([f64::NAN, 0.0, 0.0], [0.0, 0.0, -1.0]), [10.0; 2]).is_err()
+        );
+        assert!(facing_planes(&low, &at([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]), [10.0; 2]).is_err());
     }
 
     #[test]
@@ -102,7 +116,7 @@
         let (s4, c4) = (0.069_756_473_744_125_3, 0.997_564_050_259_824_2);
         let top = at([0.0, 0.0, 2.0], [-s4, 0.0, c4]);
         let bottom = at([0.0, 0.0, 0.0], [0.0, 0.0, -1.0]);
-        let d = drafted_planes(&top, &bottom).unwrap().unwrap();
+        let d = drafted_planes(&top, &bottom, [10.0; 2]).unwrap().unwrap();
         assert!((d.draft_degrees - 4.0).abs() < 1e-9, "{d:?}");
         // At the origin the bisector's normal chord meets the bottom at 0 and the top a little
         // above 2: positive, about 2.
@@ -117,7 +131,7 @@
         );
         // Parallel: no draft, and no thickness to read.
         let flat_top = at([0.0, 0.0, 2.0], [0.0, 0.0, 1.0]);
-        assert_eq!(drafted_planes(&flat_top, &bottom).unwrap(), None);
+        assert_eq!(drafted_planes(&flat_top, &bottom, [10.0; 2]).unwrap(), None);
         assert!(drafted_thickness(&flat_top, &bottom, &[[0.0, 0.0, 1.0]]).is_err());
         let moved = inset(&at([0.0, 0.0, 2.0], [0.0, 0.0, 4.0]), 0.5).unwrap();
         assert_eq!(moved, at([0.0, 0.0, 1.5], [0.0, 0.0, 1.0]));

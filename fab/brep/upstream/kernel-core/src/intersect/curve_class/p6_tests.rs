@@ -63,6 +63,23 @@
             .is_edge_merge_overreach());
     }
 
+    /// Validity §8: a construction bounds its merge's growth, a gap at the bound is within
+    /// it, and a gap with no certificate (a NaN) is past every bound. Imported data and a
+    /// read-only adapter keep upstream's growth.
+    #[test]
+    fn a_bounded_merge_refuses_only_a_gap_past_its_bound() {
+        assert!(gap_past_merge_bound(true, 2.0, 2.0).is_none());
+        let over = gap_past_merge_bound(true, 2.5, 2.0).expect("a gap past the bound");
+        assert!(matches!(
+            over,
+            BooleanFailure::EdgeMergeOverreaches { needed, limit }
+                if needed == 2.5 && limit == 2.0
+        ));
+        assert!(gap_past_merge_bound(true, f64::NAN, 2.0).is_some());
+        assert!(gap_past_merge_bound(false, 2.5, 2.0).is_none());
+        assert!(gap_past_merge_bound(false, f64::NAN, 2.0).is_none());
+    }
+
     #[test]
     fn full_interval_combines_all_three_classifications() {
         let (k, g, mut cc) = setup();

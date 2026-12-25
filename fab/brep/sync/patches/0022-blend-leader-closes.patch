@@ -1,25 +1,25 @@
 Solidsync-Patch: 0022 blend-leader-closes
 Crate: upstream/kernel-core
 What: `build` and `build_chord` close a centre line whose ends, and both rails' ends, meet within the tolerance before the stations are solved, and hand the closed curve back.
-Refreshed-At: 643b185a3f785f4c4a860adfb9b38850d3d722bc
+Refreshed-At: 0db854caa3cfd1ff76abb815bbcfdec08e13965e
 Why: A blend round a closed edge reads its definition at both ends of the leader. The ends must be one point for the face to read as periodic.
 Guard: makepad-csg-brep-kernel-core/lib::a_nearly_closed_leader_is_closed_exactly; makepad-csg-brep-model/lib::sweep_caps_fillet_chamfer_and_g2_watertight
 Upstreamable: yes: only a leader and rails already closed within the tolerance change
-Files: src/blend/fillet_section/section.rs base=bd4da06c09689acddb73c9c901d3cf2ce11c2d1fc133dc9fa466590e5cffb4c4 result=dabb0e8c69ebf5122a2d619ccb6e6063c402388af5ae4eda92d463271e3c7c95
+Files: src/blend/fillet_section/section.rs base=0432349926df8189aec47b13ceb03d8e1b634c51d54855b30538211887c815d8 result=7220b8284b4a165a188234f5582bf4dad6d791b10dc6b5a28201451eefe0075b
 ---
 diff --git a/src/blend/fillet_section/section.rs b/src/blend/fillet_section/section.rs
-index a968fa7..3ed9f1f 100644
+index 3fd0c7d..2d3c270 100644
 --- a/src/blend/fillet_section/section.rs
 +++ b/src/blend/fillet_section/section.rs
-@@ -1612,7 +1612,6 @@ impl GnSectionFsg {
+@@ -1733,7 +1733,6 @@ impl GnSectionFsg {
+                 "a radius law is for the ball's circle",
+             ));
          }
-         let gn_law = section_law(law_round.map(|l| l.law), chamfer)?;
-         let gn_law = gn_law.as_ref();
 -        let leader: &BSplineCurve = law_round.map_or(center, |l| l.leader);
          let n = self.order;
          let exact_circle = n == 1 && self.arcs.is_exact_circle();
          // the chord (#2486): a chamfer, its sizes given
-@@ -1624,7 +1623,20 @@ impl GnSectionFsg {
+@@ -1745,7 +1744,20 @@ impl GnSectionFsg {
              ));
          }
          let [rail1, rail2] = rails;
@@ -41,7 +41,7 @@ index a968fa7..3ed9f1f 100644
          // the stations: the unique knots of the rails and the centre line; with a law, the
          // solver's own stations' t (their feet the seeds) and the leader's and the law's
          // knots between
-@@ -1730,7 +1742,7 @@ impl GnSectionFsg {
+@@ -1856,7 +1868,7 @@ impl GnSectionFsg {
          let scale = smax(1.0, i_max - i_min);
          // the equal area thumbweight is resolved per station, from its own wedge
          let equal_area = self.thumbweight == GN_THUMBWEIGHT_EQUAL_AREA;
@@ -50,8 +50,8 @@ index a968fa7..3ed9f1f 100644
              if law_round.is_some() {
                  break;
              }
-@@ -2159,7 +2171,7 @@ impl GnSectionFsg {
-         if k.uncertified() {
+@@ -2340,7 +2352,7 @@ impl GnSectionFsg {
+         if k.uncertified() && chamfer.and_then(ChamferDefinition::station_size).is_none() {
              blend.mark_uncertified();
          }
 -        Ok(Some((Surface::from(blend), new_center)))
@@ -59,8 +59,8 @@ index a968fa7..3ed9f1f 100644
      }
  
      /// The certificate block of `Build`: a station wherever a foot crosses a knot line of
-@@ -2825,6 +2837,86 @@ impl GnSectionFsg {
-     }
+@@ -3412,6 +3424,86 @@ fn add_counts(k: &Kernel, more: &BlendCounts) {
+     k.blend_counts.set(c);
  }
  
 +/// Closes a nearly-closed leader B-spline curve to machine precision so a closed blend's
@@ -146,7 +146,7 @@ index a968fa7..3ed9f1f 100644
  #[cfg(test)]
  mod tests {
      use super::*;
-@@ -3359,4 +3451,49 @@ mod tests {
+@@ -4246,4 +4338,49 @@ mod tests {
          assert_eq!(e.upstream_status(), Some(crate::error::SM_ERR));
          assert!(e.is_unported_or_cancelled());
      }

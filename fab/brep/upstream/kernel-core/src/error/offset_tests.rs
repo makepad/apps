@@ -191,6 +191,24 @@
                 false,
                 true,
             ),
+            (
+                O::BossInsetsPart {
+                    face,
+                    distance: 2.0,
+                    below: 1.0,
+                },
+                ErrorKind::OffsetCollapses,
+                false,
+                false,
+                false,
+            ),
+            (
+                O::BreakthroughWindingUnresolved { face: Some(face) },
+                ErrorKind::Unsupported,
+                false,
+                false,
+                false,
+            ),
             (O::BrepNotGiven, ErrorKind::InvalidInput, false, false, true),
             (
                 O::Collapses {
@@ -516,9 +534,9 @@
             ),
             (
                 O::LocalFaceNotListed,
-                ErrorKind::InvalidInput,
+                ErrorKind::StageFailed,
                 false,
-                false,
+                true,
                 true,
             ),
             (
@@ -532,6 +550,18 @@
                 false,
                 true,
                 true,
+            ),
+            (
+                O::LoopGapOpen {
+                    face: None,
+                    beside: None,
+                    off: 2e-3,
+                    tolerance: 1e-3,
+                },
+                ErrorKind::Unsupported,
+                false,
+                false,
+                false,
             ),
             (
                 O::LoopGapPassLimit {
@@ -583,11 +613,21 @@
                 true,
             ),
             (
+                O::NarrowerThanWall {
+                    face,
+                    distance: -5.0,
+                },
+                ErrorKind::OffsetCollapses,
+                false,
+                false,
+                false,
+            ),
+            (
                 O::NotCertified {
                     face,
                     distance: 2.0,
                 },
-                ErrorKind::OffsetFolds,
+                ErrorKind::Unsupported,
                 false,
                 false,
                 false,
@@ -659,6 +699,53 @@
                 false,
                 false,
                 true,
+            ),
+            (
+                O::SheetClosedBesideOpen { face },
+                ErrorKind::Unsupported,
+                false,
+                false,
+                false,
+            ),
+            (
+                O::SheetFaceVanishes {
+                    face,
+                    distance: -21.0,
+                },
+                ErrorKind::OffsetCollapses,
+                false,
+                false,
+                false,
+            ),
+            (
+                O::SheetNonManifold {
+                    edge: EdgeId::from_index(2),
+                },
+                ErrorKind::Unsupported,
+                false,
+                false,
+                false,
+            ),
+            (
+                O::SheetNotJoined {
+                    defect: "CurveOffSheet",
+                    stage: "the closedness check (S2)",
+                    cause: None,
+                    face: Some(face),
+                    edge: Some(EdgeId::from_index(2)),
+                    unextended: None,
+                },
+                ErrorKind::Unsupported,
+                false,
+                false,
+                false,
+            ),
+            (
+                O::SheetOffsetEmpty { distance: -10.0 },
+                ErrorKind::OffsetCollapses,
+                false,
+                false,
+                false,
             ),
             (
                 O::ShellFaceNotOfBody { index: 1 },
@@ -897,8 +984,10 @@
             match o {
                 O::BlendRailWithoutSupport { .. } => "BlendRailWithoutSupport",
                 O::BlendSectionNotFound { .. } => "BlendSectionNotFound",
+                O::BreakthroughWindingUnresolved { .. } => "BreakthroughWindingUnresolved",
                 O::BrepNotGiven => "BrepNotGiven",
                 O::Collapses { .. } => "Collapses",
+                O::NarrowerThanWall { .. } => "NarrowerThanWall",
                 O::CrossingUndecided => "CrossingUndecided",
                 O::CurveKindUnsupported { .. } => "CurveKindUnsupported",
                 O::Defect { .. } => "Defect",
@@ -939,6 +1028,7 @@
                 O::LaminaEdgeOtherSide => "LaminaEdgeOtherSide",
                 O::LocalFaceNotListed => "LocalFaceNotListed",
                 O::LoopGapEndsAmbiguous { .. } => "LoopGapEndsAmbiguous",
+                O::LoopGapOpen { .. } => "LoopGapOpen",
                 O::LoopGapPassLimit { .. } => "LoopGapPassLimit",
                 O::LoopGapUncertified { .. } => "LoopGapUncertified",
                 O::LoopsCross { .. } => "LoopsCross",
@@ -954,6 +1044,12 @@
                 O::RailIntervalsDiffer { .. } => "RailIntervalsDiffer",
                 O::ReachUncertified { .. } => "ReachUncertified",
                 O::SeamOpened { .. } => "SeamOpened",
+                O::SectionOrderLost { .. } => "SectionOrderLost",
+                O::SheetClosedBesideOpen { .. } => "SheetClosedBesideOpen",
+                O::SheetNotJoined { .. } => "SheetNotJoined",
+                O::SheetFaceVanishes { .. } => "SheetFaceVanishes",
+                O::SheetNonManifold { .. } => "SheetNonManifold",
+                O::SheetOffsetEmpty { .. } => "SheetOffsetEmpty",
                 O::SelfIntersectionWithoutUvCurve { .. } => "SelfIntersectionWithoutUvCurve",
                 O::ShellFaceNotOfBody { .. } => "ShellFaceNotOfBody",
                 O::ShellFeatureOverhangsRound { .. } => "ShellFeatureOverhangsRound",
@@ -982,6 +1078,7 @@
                 O::VertexCurveNotArc => "VertexCurveNotArc",
                 O::VertexNotGiven => "VertexNotGiven",
                 O::WallsMeetAcross { .. } => "WallsMeetAcross",
+                O::BossInsetsPart { .. } => "BossInsetsPart",
                 O::WallsTouch { .. } => "WallsTouch",
             }
         };
@@ -1000,6 +1097,40 @@
             // their own, raised where no status was returned
             assert_eq!(o.replaces_upstream_status(), *replaces, "{o:?}");
         }
+    }
+
+    /// A joined offset that could not be closed says what was found and where, and nothing
+    /// more: the constructor builds no body, so the message claims no apart result (a caller
+    /// that moves the faces apart says so with its own result).
+    #[test]
+    fn a_sheet_not_joined_says_what_was_found_and_builds_nothing() {
+        let not_joined = |cause, unextended| OffsetFailure::SheetNotJoined {
+            defect: "CurveOffSheet",
+            stage: "the closedness check (S2)",
+            cause,
+            face: Some(FaceId::from_index(1)),
+            edge: Some(EdgeId::from_index(2)),
+            unextended,
+        };
+        assert_eq!(
+            not_joined(None, None).to_string(),
+            "the joined offset could not be closed at edge 2 of face 1 in the closedness \
+             check (S2) (CurveOffSheet)"
+        );
+        assert_eq!(
+            not_joined(
+                Some(ErrorKind::Failed),
+                Some((ErrorKind::OffsetFolds, "extend"))
+            )
+            .to_string(),
+            format!(
+                "the joined offset could not be closed at edge 2 of face 1 in the closedness \
+                 check (S2) (CurveOffSheet, {}; beside it a face's unmoved copy was not \
+                 extended: extend, {})",
+                ErrorKind::Failed.name(),
+                ErrorKind::OffsetFolds.name()
+            )
+        );
     }
 
     #[test]
@@ -1233,14 +1364,17 @@
             ),
         ];
         for (cause, status, entity) in samples {
+            // the creator's face list is the executive's own (`build_local`): a defect
+            let defect = matches!(cause, OffsetFailure::LocalFaceNotListed);
             assert!(cause.replaces_upstream_status(), "{cause:?}");
-            assert!(!cause.is_phrase() && !cause.is_defect(), "{cause:?}");
+            assert!(!cause.is_phrase(), "{cause:?}");
+            assert_eq!(cause.is_defect(), defect, "{cause:?}");
             let e = SolidError::offset("offset::op", cause);
             assert_eq!(e.upstream_status(), Some(status), "{cause:?}");
             assert_eq!(super::super::upstream_status(&e), Some(status));
             assert_eq!(e.sm_status(), Some(status), "{cause:?}");
             assert_eq!(e.entity(), entity, "{cause:?}");
-            assert!(!e.is_defect(), "{cause:?}");
+            assert_eq!(e.is_defect(), defect, "{cause:?}");
         }
         // a solidcore-native refusal (#21743) replaced no status: it is not an upstream
         // status, but reports `SM_ERR` to the comparison and names its edge

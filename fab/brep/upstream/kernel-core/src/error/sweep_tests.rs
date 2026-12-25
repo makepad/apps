@@ -284,6 +284,36 @@
         );
     }
 
+    /// The chord end condition's checks of its caller's sections (#15863) are refusals of
+    /// solidcore's own: status `SM_ERR`, class `invalid_input`, no upstream status, and each
+    /// names its end or its section count.
+    #[test]
+    fn the_chord_end_refusals_are_solidcores_own_invalid_input() {
+        let cases = [
+            (
+                SweepFailure::LoftChordEndSections { sections: 1 },
+                "a loft whose ends leave toward their neighbouring sections needs two sections, not 1",
+            ),
+            (
+                SweepFailure::LoftChordEndNoStep { end: 0 },
+                "loft end 0: no parameter step between the end section and its neighbour",
+            ),
+            (
+                SweepFailure::LoftChordEndNotFinite { end: 1 },
+                "loft end 1: the step toward the neighbouring section is not a finite number",
+            ),
+        ];
+        for (failure, says) in cases {
+            let e = SolidError::sweep("sweep::op", failure);
+            assert_eq!(e.sm_status(), Some(SM_ERR), "{failure:?}");
+            assert_eq!(e.kind(), ErrorKind::InvalidInput, "{failure:?}");
+            assert_eq!(e.upstream_status(), None, "{failure:?}");
+            assert!(!failure.replaces_upstream_status(), "{failure:?}");
+            assert_eq!(e.sweep_failure(), Some(&failure));
+            assert_eq!(e.to_string(), format!("sweep::op: {says}"));
+        }
+    }
+
     /// A railed loft's refusal reports what it reported before the sweep routines' failures
     /// joined it: status `SM_ERR`, kind `not_within_tolerance`, and no upstream status (it
     /// replaced none).

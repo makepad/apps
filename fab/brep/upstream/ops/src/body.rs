@@ -4,7 +4,7 @@
 //! Operations take a body and change it, as the kernel does; an application that keeps its
 //! input calls [`Body::copy`] first.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 
 use solidcore::kernel::Kernel;
@@ -17,16 +17,21 @@ use solidcore::mass::integrator::properties::{brep_volume, no_unsure_region, Pro
 use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use solidcore::primitive::api_primitives as primitives;
 use solidcore::query::api_queries::brep_is_closed_touching_solids;
+use solidcore::query::brep::KeptFaceCaches;
 use solidcore::topology::brep::mirror::transform_matrix;
 use solidcore::topology::brep::p2::{create_missing_uv_trim_curves, is_manifold_solid};
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::brep::primitive_outward::{is_outward_primitive, Template};
 use solidcore::topology::brep::sheet::turn_over_sheet;
+use solidcore::topology::brep::validation::{check_brep, BrepCheck, CheckLevel};
 use solidcore::topology::brep::{is_outward_solid, valid_and_outward_failure, SolidTest};
 use solidcore::topology::brep_cache::{make_brep_cache, BrepCache, CacheObject, CacheSource};
+use solidcore::topology::edgeuse::p1 as edgeuse_p1;
 use solidcore::topology::face::p2 as face_p2;
-use solidcore::topology::FaceId;
-use solidcore::{Brep, EntityRef, Vec3};
+use solidcore::topology::face::p4::upward_loopuses;
+use solidcore::topology::{loopuse, vertexuse};
+use solidcore::topology::{FaceId, NamingScheme};
+use solidcore::{Brep, EntityRef, SolidError, Vec3};
 
 /// The faces a record's open shells use backward, which a body built from its data turns over
 /// ([`Body::turn_over_listed`]).
@@ -85,6 +90,73 @@ pub(crate) struct RayCache {
     settings: Settings,
     state: RayState,
     cache: BrepCache,
+    /// The face surface caches (each face's trimmed cache and its tree) the solves of the
+    /// B-rep made, for the next ray's solves. When a solve changes the B-rep's state, the
+    /// caches of the faces whose [`FaceInputs`] it left as they were stay, and the others go.
+    /// Boxed: its key holds the kernel's settings, and a body is moved by value.
+    faces: Box<KeptFaceCaches>,
+    /// Each face's [`FaceInputs`] in that state, to tell which face caches a change leaves.
+    inputs: BTreeMap<FaceId, FaceInputs>,
+}
+
+/// What of a B-rep a face's surface cache build reads that a ray's solve may change: the body's
+/// and the face's tolerances and the face's UV domain; for each edge use of its loops, whether
+/// it and its mate hold a UV trim and its edge's tolerance; and the tolerance of each vertex of
+/// its loops. The build reads the face's surface, its loops' trims, vertex uses, edge and vertex
+/// tolerances (`CreateUVTrimCurves`, the implants, the tree's point classifications), and none
+/// of another face's; a solve changes only trims and tolerances (the topology, the surfaces and
+/// the domains stay). Equal inputs give the same cache, so a face cache kept across a change
+/// that leaves them equal answers as a cache built now (#24499's follow-up).
+#[derive(Debug, PartialEq)]
+struct FaceInputs {
+    bits: Vec<u64>,
+    domain: Extent2d,
+}
+
+impl FaceInputs {
+    /// The inputs of face `f` of `b` now.
+    fn of(b: &Brep, f: FaceId) -> solidcore::Result<FaceInputs> {
+        let face = b.face(f)?;
+        let mut bits = vec![b.tolerance().to_bits(), face.tolerance.to_bits()];
+        for lu in upward_loopuses(b, f, false, None)? {
+            for eu in loopuse::edgeuses(b, lu, None, None)? {
+                let record = b.edgeuse(eu)?;
+                bits.push(u64::from(record.uv_trim_curve.is_some()));
+                let mate_trim = match edgeuse_p1::mate(b, eu)? {
+                    Some(mate) => u64::from(b.edgeuse(mate)?.uv_trim_curve.is_some()),
+                    None => 2,
+                };
+                bits.push(mate_trim);
+                bits.push(match record.edge {
+                    Some(e) => b.edge(e)?.tolerance.to_bits(),
+                    None => u64::MAX,
+                });
+            }
+            for vu in loopuse::vertexuses(b, lu, None)? {
+                let v = match vu {
+                    Some(vu) => vertexuse::vertex(b, vu)?,
+                    None => None,
+                };
+                bits.push(match v {
+                    Some(v) => b.vertex(v)?.tolerance.to_bits(),
+                    None => u64::MAX,
+                });
+            }
+        }
+        Ok(FaceInputs {
+            bits,
+            domain: face.uv_domain,
+        })
+    }
+
+    /// The inputs of every face of `b` now (a face whose inputs cannot be read has none, and
+    /// keeps no cache across a change).
+    fn of_faces(b: &Brep) -> BTreeMap<FaceId, FaceInputs> {
+        b.faces()
+            .ids()
+            .filter_map(|f| FaceInputs::of(b, f).ok().map(|inputs| (f, inputs)))
+            .collect()
+    }
 }
 
 /// What of a B-rep a ray fire's solve may change and its B-rep cache reads: how many edge uses
@@ -124,27 +196,49 @@ impl RayState {
 impl RayCache {
     /// The cache `slot` keeps when it was made under `k`'s settings from `b` in the state it
     /// is in now, else the one made for `b` keyed by `keys` (as a ray fire without a kept
-    /// cache makes it, `BrepQuery::cache`), kept in `slot` from now on.
+    /// cache makes it, `BrepQuery::cache`), kept in `slot` from now on; with the face surface
+    /// caches kept beside it: those the earlier rays' solves made, less those of the faces
+    /// whose [`FaceInputs`] changed since (all of them under other settings).
     ///
     /// # Errors
     /// Those of the cache's build ([`make_brep_cache`]); the slot is then left empty.
-    pub(crate) fn kept<'c>(
+    pub(crate) fn kept_with_faces<'c>(
         slot: &'c mut Option<RayCache>,
         k: &Kernel,
         b: &Brep,
         keys: &dyn Fn(CacheObject) -> ObjectRef,
-    ) -> solidcore::Result<&'c BrepCache> {
+    ) -> solidcore::Result<(&'c BrepCache, &'c KeptFaceCaches)> {
         let settings = Settings::of(k);
         let state = RayState::of(b);
         let kept = match slot.take() {
             Some(kept) if kept.settings == settings && kept.state == state => kept,
+            Some(old) if old.settings == settings => {
+                // a solve made trims or raised tolerances: keep the caches of the faces
+                // whose inputs it left as they were
+                let inputs = FaceInputs::of_faces(b);
+                old.faces.retain_faces(|f| {
+                    old.inputs
+                        .get(&f)
+                        .is_some_and(|i| inputs.get(&f) == Some(i))
+                });
+                RayCache {
+                    settings,
+                    state,
+                    cache: make_brep_cache(k, CacheSource::Brep(b), keys)?,
+                    faces: old.faces,
+                    inputs,
+                }
+            }
             _ => RayCache {
                 settings,
                 state,
                 cache: make_brep_cache(k, CacheSource::Brep(b), keys)?,
+                faces: Box::new(KeptFaceCaches::new()),
+                inputs: FaceInputs::of_faces(b),
             },
         };
-        Ok(&slot.insert(kept).cache)
+        let kept = slot.insert(kept);
+        Ok((&kept.cache, &kept.faces))
     }
 }
 
@@ -285,7 +379,75 @@ impl std::ops::DerefMut for BodyGuard<'_> {
     }
 }
 
+// Not upstream: a body this thread's next change of it must find as it was, and how
+// many times its B-rep had been open to change then (`expecting_unchanged`).
+thread_local! {
+    static EXPECT_UNCHANGED: std::cell::Cell<Option<(usize, u64)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn body_key(body: &Body) -> usize {
+    std::ptr::from_ref(body) as usize
+}
+
+/// `f`, during which the first change of `body` this thread keeps ([`with_body`] and its kin
+/// committing, [`Body::take_from_unchanged`] installing) is kept only where the body is as it
+/// was when it had been open to change `edits` times: a retry of an operation that failed on
+/// `body` (whose rollback left that count, [`BodyGuard::reset_edits`]) never installs a result
+/// on a body another call changed meanwhile, as its picks, indices into the body's lists, may
+/// name other entities there. Where it was changed, that change is not kept and the call
+/// answers [`Error::ChangedMeanwhile`].
+pub(crate) fn expecting_unchanged<T>(body: &Body, edits: u64, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<(usize, u64)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            EXPECT_UNCHANGED.with(|c| c.set(before));
+        }
+    }
+    let _restore = Restore(EXPECT_UNCHANGED.with(|c| c.replace(Some((body_key(body), edits)))));
+    f()
+}
+
+/// Whether `body`, its lock held with the count `edits`, is not as [`expecting_unchanged`]
+/// expects it on this thread. False where nothing is expected of it.
+pub(crate) fn changed_since_expected(body: &Body, edits: u64) -> bool {
+    EXPECT_UNCHANGED.with(|c| {
+        c.get()
+            .is_some_and(|(key, want)| key == body_key(body) && want != edits)
+    })
+}
+
+/// A change of `body` was kept: what [`expecting_unchanged`] expected of it is answered.
+pub(crate) fn expected_change_kept(body: &Body) {
+    EXPECT_UNCHANGED.with(|c| {
+        if c.get().is_some_and(|(key, _)| key == body_key(body)) {
+            c.set(None);
+        }
+    });
+}
+
+impl Body {
+    /// How many times this body's B-rep has been open to change ([`Held::edits`]).
+    pub(crate) fn edits_now(&self) -> u64 {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).edits
+    }
+}
+
 impl BodyGuard<'_> {
+    /// How many times the B-rep has been open to change ([`Held::edits`]).
+    pub(crate) fn edits(&self) -> u64 {
+        self.0.edits
+    }
+
+    /// Not upstream: after an edit that was rolled back, the B-rep exactly as it was
+    /// when the lock was taken with the count `edits`: the count as it was, so a copy or an
+    /// expectation read before the edit still finds the body unchanged. The proof and the kept
+    /// ray structure the edit dropped stay dropped.
+    pub(crate) fn reset_edits(&mut self, edits: u64) {
+        self.0.edits = edits;
+    }
+
     /// A copy of the proof and template the body holds beside its B-rep, for an operation that
     /// works on a copy of the B-rep (the same content, so the same proof stands for it, as
     /// [`Body::copy_counted`]'s copy keeps it): [`Expect::of_held`] then reads it instead of
@@ -336,6 +498,52 @@ impl BodyGuard<'_> {
     /// Marks this body as one built from a record its caller trusts.
     pub(crate) fn set_trusted_record(&mut self) {
         self.0.trusted_record = true;
+    }
+
+    /// Replaces any attribute with `id` on each target entity with the supplied application
+    /// attribute, leaving geometry, topology and tolerances untouched so the body's proof,
+    /// primitive template and ray cache stay valid (solidcore#3714). Increments `edits` once
+    /// before the first attempted mutation in a non-empty batch so a stale copy taken earlier
+    /// (`Body::copy_counted`) cannot overwrite the new attributes via `Body::take_from_unchanged`.
+    pub(crate) fn replace_attributes(
+        &mut self,
+        id: u64,
+        entries: impl IntoIterator<Item = (EntityRef, solidcore::geom::attribute::Attribute)>,
+    ) -> solidcore::Result<()> {
+        let mut entries = entries.into_iter().peekable();
+        if entries.peek().is_none() {
+            return Ok(());
+        }
+        let held = &mut *self.0;
+        held.edits = held.edits.wrapping_add(1);
+        for (e, attr) in entries {
+            let old = held
+                .brep
+                .entity_attributes(e)
+                .into_iter()
+                .find(|(_, a)| a.attribute_id() == id)
+                .map(|(h, _)| h);
+            if let Some(h) = old {
+                held.brep.remove_attribute(e, h)?;
+            }
+            held.brep.add_attribute(e, attr)?;
+        }
+        Ok(())
+    }
+}
+
+/// What a [`Body`]'s B-rep is now, as a token ([`Body::stamp`]): two stamps are equal only when
+/// they are of the same B-rep with nothing written to it between them. For a caller that tells
+/// an operation something it found of the body (`crate::BlendOptions::input_checked`) and must
+/// tell it only of that body as it found it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BodyStamp(solidcore::topology::WriteStamps);
+
+impl Body {
+    /// This body's B-rep as it is now ([`BodyStamp`]).
+    #[must_use]
+    pub fn stamp(&self) -> BodyStamp {
+        BodyStamp(self.lock().write_stamps())
     }
 }
 
@@ -459,9 +667,10 @@ impl Body {
     /// body stays and the result built on the older one is not installed.
     pub(crate) fn take_from_unchanged(&self, other: &Body, seen: u64) -> bool {
         let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if held.edits != seen {
+        if held.edits != seen || changed_since_expected(self, held.edits) {
             return false;
         }
+        expected_change_kept(self);
         let (brep, proof) = other.take_held();
         held.brep = brep;
         held.outward = proof.outward;
@@ -590,7 +799,7 @@ impl Body {
     /// # Errors
     /// Those of [`Body::copy_with_order`].
     pub(crate) fn copy_counted_with_order(&self, order: &Order) -> Result<(Body, Order, u64)> {
-        let (copy, order, edits) = read_held("SmApiBrepCopy", self, |k, held| {
+        let (copy, order, trusted_record, edits) = read_held("SmApiBrepCopy", self, |k, held| {
             let b: &Brep = held;
             let (copy, map) = brep_copy_mapped(k, b)?;
             let Some(faces) = copies_of(&map, &order.faces, EntityRef::Face, |e| match e {
@@ -625,10 +834,15 @@ impl Body {
                     edges,
                     vertices,
                 },
+                held.0.trusted_record,
                 held.0.edits,
             )))
         })??;
-        Ok((Body::new(copy), order, edits))
+        let out = Body::new(copy);
+        if trusted_record {
+            out.lock().set_trusted_record();
+        }
+        Ok((out, order, edits))
     }
 
     /// Moves this body by the affine `matrix` (`SmBrep::Transform(matrix, TRUE)`): rows 0-2 the
@@ -647,8 +861,20 @@ impl Body {
         if map.is_regular(REGULAR_RATIO) != Verdict::Yes {
             return Err(Error::Argument);
         }
+        // A body built from a trusted record keeps the tolerances it states (#19593). A
+        // similarity keeps each edge's distance to its trims, times its scale, as the tolerances
+        // are scaled: only the rounding of the moved points is left, and the move proves and
+        // raises nothing. Any other map may widen a gap by more than it scales a tolerance, so
+        // there a trusted body is covered as every body is (#21780).
+        let keeps_stated = self.lock().trusted_record() && map.is_similarity();
         with_body("SmBrep::Transform", self, |k, b| {
-            Ok(transform_matrix(k, b, matrix, true).map_err(status))
+            let was = b.validate_only();
+            if keeps_stated {
+                b.set_validate_only(true);
+            }
+            let res = transform_matrix(k, b, matrix, true).map_err(status);
+            b.set_validate_only(was);
+            Ok(res)
         })?
     }
 
@@ -936,6 +1162,22 @@ impl Body {
         self.with_record("brep::to_record", |_, record, order| Ok((record, order)))
     }
 
+    /// [`Body::to_record`] of a sheet made only to read a file's trims from
+    /// ([`crate::pcurve::KernelTrims`]): the trims it builds raise their edges' tolerances by a
+    /// sampled distance, not a proved one ([`Kernel::with_sampled_trim_raise`]).
+    ///
+    /// # Errors
+    /// Those of [`Body::to_record`].
+    pub(crate) fn to_record_sampled(&self) -> Result<(Record, Order)> {
+        with_body("brep::to_record", self, |k, b| {
+            match k.with_sampled_trim_raise(|k| to_record(k, b)) {
+                Ok(made) => Ok(Ok(made)),
+                Err(Unsupported::Kernel(e)) => Err(e),
+                Err(e) => Ok(Err(refused(e))),
+            }
+        })?
+    }
+
     /// `f` on this body's kernel B-rep with its record and [`Order`] ([`Body::to_record`]), in
     /// one call under the body's lock, so the order is the one of the B-rep `f` reads. The body
     /// is edited as [`Body::to_record`] edits it.
@@ -982,7 +1224,9 @@ pub enum Contract {
     /// no validity check runs and no volume is computed, on the operand or on the result, so
     /// a volume whose sign the kernel cannot decide never refuses a result, and the result
     /// holds no proof. An application that wants a result checked asks for it
-    /// ([`Body::check_solid`]) when it chooses.
+    /// ([`Body::check_solid`]) when it chooses. A blend is the exception: where its operand is a
+    /// solid that passes the validity check at level 2, its result must pass it too
+    /// (`Expect::with_valid`).
     #[default]
     Closed,
     /// An operand counts as a solid only when it is closed and proved valid and facing out
@@ -1002,6 +1246,13 @@ pub struct Expect {
     solid: bool,
     /// A solid result may be solids touching along edges or at vertices (a boolean's).
     touching: bool,
+    /// The input is a solid that passes the validity check at level 2, so the result must
+    /// too ([`Expect::with_valid`]).
+    valid: bool,
+    /// Who judges that the result passes the check `valid` asks for: the caller's
+    /// [`FinishJudge`] where it gave one ([`Expect::judged_by`]), else the level-2 check of
+    /// the result.
+    judge: Option<FinishJudge>,
 }
 
 impl Expect {
@@ -1038,6 +1289,8 @@ impl Expect {
             return Ok(Expect {
                 solid,
                 touching: false,
+                valid: false,
+                judge: None,
             });
         }
         // (the trims only for a body the solid test will check: past its topology test)
@@ -1048,6 +1301,8 @@ impl Expect {
         Ok(Expect {
             solid,
             touching: false,
+            valid: false,
+            judge: None,
         })
     }
 
@@ -1080,6 +1335,8 @@ impl Expect {
         Ok(Expect {
             solid,
             touching: false,
+            valid: false,
+            judge: None,
         })
     }
 
@@ -1099,6 +1356,8 @@ impl Expect {
             Contract::Closed => Ok(Expect {
                 solid: is_manifold_solid(input)?,
                 touching: false,
+                valid: false,
+                judge: None,
             }),
             Contract::Proved => Expect::of_held(k, input, proof),
         }
@@ -1113,16 +1372,69 @@ impl Expect {
         }
     }
 
+    /// `self`, and a blend's result held to `input`'s validity: where `input` is a solid that
+    /// passes the validity check at level 2, the result must pass it too ([`finish_under`]).
+    /// The fillet sessions' own guards are what decide a blend's construction; without this,
+    /// under [`Contract::Closed`], a result one of them let through wrongly (an edge or a
+    /// vertex off its faces past its tolerance) would be returned as made. An input that
+    /// already fails the check (an imported body with gaps), or that the check cannot be run
+    /// on ([`level2`]), holds its result to nothing more than before. The check runs on
+    /// `input` in place, so that input and result are checked under the same naming (a
+    /// [`brep_copy`] is named afresh); it builds missing UV trims on a copy of its own and
+    /// leaves only its evaluation caches on `input`. It skips the faces, edges and vertices
+    /// the last clean check of the same geometry passed (the kernel's check memo).
+    ///
+    /// # Errors
+    /// The kernel's, from the check.
+    pub(crate) fn with_valid(self, k: &mut Kernel, input: &mut Brep) -> solidcore::Result<Expect> {
+        #[cfg(test)]
+        INPUT_CHECKS.with(|c| c.set(c.get() + 1));
+        let valid = self.solid && level2(k, input)?.is_some_and(|c| c.is_valid());
+        Ok(Expect { valid, ..self })
+    }
+
+    /// [`Expect::with_valid`] of an input whose level-2 check its caller already passed
+    /// (`crate::BlendOptions::input_checked`): what `with_valid` gives a passing input.
+    pub(crate) fn checked_valid(self) -> Expect {
+        Expect {
+            valid: self.solid,
+            ..self
+        }
+    }
+
+    /// `self`, holding the result to its input's validity as `held` does
+    /// ([`Expect::with_valid`]): for an expectation made again from the same input. It holds
+    /// even where `self` asks no solid: a Roll-over's expectation under [`Contract::Closed`]
+    /// asks the proof only where the input is proved ([`Expect::of`]), and an input whose
+    /// volume sign is negative or undecided passes the check without it ([`finish_proved`]).
+    pub(crate) fn valid_as(self, held: Expect) -> Expect {
+        Expect {
+            valid: held.valid,
+            judge: held.judge,
+            ..self
+        }
+    }
+
+    /// `self`, its result judged by `judge` where `self` holds it to its input's validity
+    /// ([`Expect::with_valid`]); `None` keeps the level-2 check of the result.
+    pub(crate) fn judged_by(self, judge: Option<FinishJudge>) -> Expect {
+        Expect { judge, ..self }
+    }
+
     /// A result that must be a solid (an operation whose every input is one).
     pub const SOLID: Expect = Expect {
         solid: true,
         touching: false,
+        valid: false,
+        judge: None,
     };
 
     /// A result of an operation with no solid input (a primitive, a sheet's).
     pub(crate) const FACES: Expect = Expect {
         solid: false,
         touching: false,
+        valid: false,
+        judge: None,
     };
 
     /// Whether a result must be a solid: closed, manifold, valid and facing out.
@@ -1165,13 +1477,31 @@ pub(crate) fn finish_closed(
 /// The kernel's error from the solid test.
 pub(crate) fn finish_proved(
     k: &mut Kernel,
-    mut b: Brep,
+    b: Brep,
     expect: Expect,
 ) -> solidcore::Result<Result<(Brep, Option<Outward>)>> {
+    finish_proved_or_keep(k, b, expect).map(|r| r.map_err(|(e, _)| e))
+}
+
+/// Result of finishing a body while keeping the refused `Brep` beside its error so a caller on
+/// the refusal path can inspect it without copying on the success path.
+pub(crate) type FinishOutcome = std::result::Result<(Brep, Option<Outward>), (Error, Brep)>;
+
+/// As [`finish_proved`], handing the refused `Brep` back beside its error so a caller on the
+/// refusal path can run diagnostics on it without copying on the success path.
+fn finish_proved_or_keep(
+    k: &mut Kernel,
+    mut b: Brep,
+    expect: Expect,
+) -> solidcore::Result<FinishOutcome> {
     if b.face_list().is_empty() {
-        return Ok(Err(Error::Empty));
+        return Ok(Err((Error::Empty, b)));
     }
     if !expect.solid {
+        // a Roll-over's result on an input not proved outward (`Expect::valid_as`)
+        if let Some(test) = invalid_as_held(k, &mut b, expect)? {
+            return Ok(Err((Error::NotSolidBecause(test), b)));
+        }
         return Ok(Ok((b, None)));
     }
     // is_outward_touching_solids / is_outward_solid, step by step, keeping the proof
@@ -1183,50 +1513,242 @@ pub(crate) fn finish_proved(
     let outward = if closed {
         match prove_naming(k, &mut b)? {
             Ok(outward) => outward,
-            Err(test) => return Ok(Err(Error::NotSolidBecause(test))),
+            Err(test) => return Ok(Err((Error::NotSolidBecause(test), b))),
         }
     } else {
         // the topology test failed first, so it is the one named
-        return Ok(Err(Error::NotSolidBecause(if expect.touching {
-            SolidTest::NotClosedSolids
-        } else {
-            SolidTest::NotManifold
-        })));
+        return Ok(Err((
+            Error::NotSolidBecause(if expect.touching {
+                SolidTest::NotClosedSolids
+            } else {
+                SolidTest::NotManifold
+            }),
+            b,
+        )));
     };
+    if let Some(test) = invalid_as_held(k, &mut b, expect)? {
+        return Ok(Err((Error::NotSolidBecause(test), b)));
+    }
     Ok(Ok((b, Some(outward))))
 }
 
-/// The result contract under `contract`. [`Contract::Proved`]: [`finish_proved`]'s.
+/// The validity check of `b` at level 2, or `None` where it cannot be run: `b` records no
+/// naming scheme, or a test it reaches is not ported (as [`Body::check`] refuses those,
+/// ops' check of a body).
+///
+/// # Errors
+/// The kernel's other errors from the check, a cancellation among them.
+fn level2(k: &mut Kernel, b: &mut Brep) -> solidcore::Result<Option<BrepCheck>> {
+    if b.naming() == NamingScheme::Unknown {
+        return Ok(None);
+    }
+    match check_brep(k, b, CheckLevel::Level2) {
+        Ok(c) => Ok(Some(c)),
+        Err(SolidError::Unported { .. }) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: the level-2 checks of an input this thread made ([`Expect::with_valid`]).
+    pub(crate) static INPUT_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A caller's judge of a blend's result as the caller keeps it, in place of the level-2 check
+/// of the result ([`crate::BlendOptions::judge`]). An application that keeps every result as a
+/// record and checks the body it builds from that record (SolidCraft) checks the same result
+/// twice otherwise: once here, on the B-rep the blend made, and once on the body it keeps,
+/// whose trims and curves the round trip through the record rebuilds. Judged on the kept body
+/// instead, its check is the one the application makes next, and the kernel's check memo
+/// answers that one.
+///
+/// The function gets a copy of the result, which it may take apart, and answers `Some(true)`
+/// where the body it keeps from it passes its check, `Some(false)` where it fails, and `None`
+/// where it cannot say (the level-2 check of the result decides then). It runs on a thread of
+/// its own, outside the blend's kernel call (a kernel call cannot be made from inside one),
+/// its calls run as the blend's call runs: under its stop token and fuel ([`crate::cancel`],
+/// [`crate::fuel`]), with its fixes and its "Certify geometry"
+/// ([`crate::session::certifying`]). Stopping the blend stops it, and the fuel it spends is
+/// the blend's.
+///
+/// Only `Some(true)` is taken as it is. A result it does not pass goes to the level-2 check
+/// as before, which names the test the result fails (or keeps it), so a judge can only spare
+/// a check, never refuse a result the check passes.
+#[derive(Clone, Copy)]
+pub struct FinishJudge(pub fn(Body) -> Option<bool>);
+
+impl PartialEq for FinishJudge {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::fn_addr_eq(self.0, other.0)
+    }
+}
+
+impl Eq for FinishJudge {}
+
+impl std::fmt::Debug for FinishJudge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FinishJudge")
+    }
+}
+
+/// `judge`'s verdict on a copy of `b` ([`FinishJudge`]), on a thread of its own whose calls
+/// run as `k`'s call runs: its stop token and fuel, its fixes and its "Certify geometry"
+/// ([`judged_apart`]). `None` where it cannot say or its thread panicked.
+///
+/// # Errors
+/// The kernel's, from the copy; the blend's stop or its fuel running out
+/// ([`Kernel::check_cancelled`]) when either stopped the judge.
+fn judged(k: &mut Kernel, b: &Brep, judge: FinishJudge) -> solidcore::Result<Option<bool>> {
+    let copy = Body::from_kernel(brep_copy(k, b)?);
+    let stop = k.cancel.clone();
+    let verdict = judged_apart(copy, judge, stop, k.fixes, k.certify_geometry);
+    k.check_cancelled("blend finish judge")?;
+    Ok(verdict)
+}
+
+/// `judge`'s verdict on `body`, taken apart, asked between a blend's kernel calls: on a thread
+/// of its own whose calls run as this thread's do ([`judged_apart`]), so what this thread keeps
+/// of the blend's last failure (its code and words, [`crate::session::take_failure_code`]) stays
+/// the blend's. `None` where it cannot say or its thread panicked.
+///
+/// # Errors
+/// [`Error::Cancelled`] where this thread's calls were stopped meanwhile.
+pub(crate) fn judged_between_calls(body: Body, judge: FinishJudge) -> Result<Option<bool>> {
+    let verdict = judged_apart(
+        body,
+        judge,
+        crate::cancel::current(),
+        crate::session::current_fixes(),
+        crate::session::certifies(),
+    );
+    if crate::cancel::is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    Ok(verdict)
+}
+
+/// `judge` on `copy` on a thread of its own, its calls under `stop`, this thread's fuel, the
+/// `fixes` and "Certify geometry" `certify`. `None` where it cannot say or its thread panicked.
+fn judged_apart(
+    copy: Body,
+    judge: FinishJudge,
+    stop: Option<solidcore::kernel::CancelToken>,
+    fixes: solidcore::kernel::UpstreamFixes,
+    certify: bool,
+) -> Option<bool> {
+    let fuel = crate::fuel::current();
+    std::thread::scope(|s| {
+        // A thread the system refuses (the browser build has none) is a judge that cannot say:
+        // the result goes to the level-2 check, as before there was a judge.
+        std::thread::Builder::new()
+            .spawn_scoped(s, move || {
+                let run = || {
+                    crate::session::with_thread_fixes(fixes, || {
+                        crate::session::certifying(certify, || {
+                            crate::fuel::within(fuel, || (judge.0)(copy))
+                        })
+                    })
+                };
+                match &stop {
+                    Some(token) => crate::cancel::within(token, run),
+                    None => run(),
+                }
+            })
+            .ok()?
+            .join()
+            .ok()
+            .flatten()
+    })
+}
+
+/// Where `expect` holds the result to its input's validity ([`Expect::with_valid`]), the test
+/// of the level-2 check that `b` fails: [`SolidTest::PointersInvalid`] where the pointer check
+/// fails (and `AssertValid` does not run), else [`SolidTest::Invalid`]. `None` where `b`
+/// passes, where the check cannot be run on it ([`level2`]), or where nothing is asked. With
+/// a judge ([`Expect::judged_by`]), a result it passes passes without the check.
+///
+/// # Errors
+/// The kernel's, from the check and the judge's copy.
+fn invalid_as_held(
+    k: &mut Kernel,
+    b: &mut Brep,
+    expect: Expect,
+) -> solidcore::Result<Option<SolidTest>> {
+    if !expect.valid {
+        return Ok(None);
+    }
+    // (only where the check runs on `b`: a body that records no naming scheme passes as before)
+    if let Some(judge) = expect.judge.filter(|_| b.naming() != NamingScheme::Unknown) {
+        if judged(k, b, judge)? == Some(true) {
+            return Ok(None);
+        }
+    }
+    let Some(c) = level2(k, b)? else {
+        return Ok(None);
+    };
+    if !c.is_valid() {
+        crate::session::keep_findings(&c.lines());
+    }
+    Ok(if c.is_valid() {
+        None
+    } else if !c.pointers.is_passed() || c.assert_valid.is_none() {
+        Some(SolidTest::PointersInvalid)
+    } else {
+        Some(SolidTest::Invalid)
+    })
+}
+
 /// [`Contract::Closed`]: a result has faces ([`Error::Empty`] if not), and a solid input gives
 /// a closed result ([`Error::NotSolid`] if not: a manifold solid, or where `expect` allows
 /// them solids touching along edges or at vertices), by the topology tests alone; no proof is
-/// made, so the result brings none.
+/// made, so the result brings none. Under either, a blend's result whose input is a solid that
+/// passed the validity check at level 2 must pass it too (`Expect::with_valid`;
+/// [`Error::NotSolidBecause`] naming [`SolidTest::PointersInvalid`] or [`SolidTest::Invalid`]
+/// if not).
 ///
 /// # Errors
-/// The kernel's error from the solid test.
+/// The kernel's error from the solid test and the validity check.
 pub fn finish_under(
     k: &mut Kernel,
     b: Brep,
     expect: Expect,
     contract: Contract,
 ) -> solidcore::Result<Result<(Brep, Option<Outward>)>> {
+    finish_under_or_keep(k, b, expect, contract).map(|r| r.map_err(|(e, _)| e))
+}
+
+/// As [`finish_under`], returning the refused `Brep` beside its error so a caller on the
+/// refusal path can inspect it without copying on the success path.
+pub(crate) fn finish_under_or_keep(
+    k: &mut Kernel,
+    mut b: Brep,
+    expect: Expect,
+    contract: Contract,
+) -> solidcore::Result<FinishOutcome> {
     if contract == Contract::Proved {
-        return finish_proved(k, b, expect);
+        return finish_proved_or_keep(k, b, expect);
     }
     if b.face_list().is_empty() {
-        return Ok(Err(Error::Empty));
+        return Ok(Err((Error::Empty, b)));
     }
     if expect.solid
         && !is_manifold_solid(&b)?
         && !(expect.touching && brep_is_closed_touching_solids(&b)?)
     {
-        return Ok(Err(Error::NotSolid));
+        return Ok(Err((Error::NotSolid, b)));
+    }
+    if let Some(test) = invalid_as_held(k, &mut b, expect)? {
+        return Ok(Err((Error::NotSolidBecause(test), b)));
     }
     Ok(Ok((b, None)))
 }
 
 /// Copies of each attribute `from` carries in `src`.
-fn attribute_copies(src: &Brep, from: EntityRef) -> Vec<solidcore::geom::attribute::Attribute> {
+pub(crate) fn attribute_copies(
+    src: &Brep,
+    from: EntityRef,
+) -> Vec<solidcore::geom::attribute::Attribute> {
     src.entity_attributes(from)
         .into_iter()
         .map(|(_, a)| a.make_copy())
@@ -1321,6 +1843,20 @@ pub fn make_wedge(
     .map(Body::new)
 }
 
+/// The tetrahedron with its corners at `corners`, in either order round.
+///
+/// # Errors
+/// [`Error::Argument`] for a corner that is not finite; [`Error::Refused`] for corners in one
+/// plane.
+pub fn make_tetrahedron(corners: [[f64; 3]; 4]) -> Result<Body> {
+    let [p, q, r, s] = corners;
+    let corners = [point(p)?, point(q)?, point(r)?, point(s)?];
+    run("create_tetrahedron", |k| {
+        primitives::create_tetrahedron(k, corners)
+    })
+    .map(Body::new)
+}
+
 /// A cylinder about +Z from its base centre, radius and height positive (`SmApiCreateCylinder`).
 ///
 /// # Errors
@@ -1403,7 +1939,40 @@ pub fn make_torus(center: [f64; 3], major_radius: f64, minor_radius: f64) -> Res
     })
 }
 
+/// A standalone point body holding one vertex shell at `at` (#30918).
+///
+/// # Errors
+/// [`Error::Argument`] for a coordinate that is not finite.
+pub fn make_point(at: [f64; 3]) -> Result<Body> {
+    let p = point(at)?;
+    run("create_point", |k| primitives::create_point(k, p)).map(Body::new)
+}
+
+/// A standalone wire body built from one connected chain of `curves`, open or closed (#30918).
+///
+/// Consecutive curves must meet end-to-start within the B-rep tolerance; if the last curve's
+/// end meets the first curve's start within that tolerance (including a single closed curve),
+/// the wire closes on its starting vertex.
+///
+/// # Errors
+/// [`Error::Argument`] for an empty or invalid curve list; [`Error::Refused`] when a curve is
+/// shorter than the B-rep tolerance or the curves do not form a connected chain.
+pub fn make_wire(curves: &[crate::sweep::Curve]) -> Result<Body> {
+    if curves.is_empty() {
+        return Err(Error::Argument);
+    }
+    run("create_wire", |k| {
+        let parsed = match crate::sweep::kernel_curves(k, curves) {
+            Ok(c) => c,
+            Err(e) => return Ok(Err(e)),
+        };
+        Ok(primitives::create_wire(k, &parsed)
+            .map(Body::new)
+            .map_err(status))
+    })?
+}
+
 #[cfg(test)]
 #[path = "body_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): D3, T1.

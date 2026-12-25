@@ -13,6 +13,7 @@
 //! | [`CurveFunction::multiply_crv`]       | `N_CrvFuncMultiplyCrv`       |
 //! | [`CurveFunction::multiply_crv_4d`]    | `N_CrvFuncMultiplyCrv4d`     |
 //! | `multiply` (private)                  | the shared body of the three products |
+//! | [`cross_crv_4d`]                      | none (not upstream)          |
 //!
 //! Deviations:
 //! - Upstream writes into an output object that is either NULL (allocated), an
@@ -54,7 +55,7 @@ use crate::nurbs::crv_basic::Curve;
 use crate::nurbs::funcs_basic::CurveFunction;
 use crate::nurbs::index::{get, oob, set, storage, sx, ux};
 use crate::nurbs::knots::{Side, MAX_DEGREE};
-use crate::nurbs::math::{float_op_is_bad, CPoint, FloatOp, RealMatrix};
+use crate::nurbs::math::{float_op_is_bad, CPoint, FloatOp, RealMatrix, NOZ};
 
 /// A function over whole arrays `fq[0..=n]`, `uq[0..=m]`.
 fn function(fq: Vec<f64>, p: usize, uq: Vec<f64>, op: &'static str) -> Result<CurveFunction> {
@@ -703,6 +704,67 @@ impl CurveFunction {
         let op = "nurbs::funcs_adv::CurveFunction::multiply_crv_4d";
         let r = multiply(self, g, func_multiply_crv_4d, CPoint::scale, op)?;
         Curve::with_indices(r.coefs, r.n, r.p, r.knots, r.m).map_err(|_| oob(op))
+    }
+}
+
+/// Not upstream: the cross product `a × b` of two vector splines, read in their first three
+/// homogeneous coordinates (`x w, y w, z w`; a missing `z` reads 0), as one exact spline of
+/// degree `p + q` whose weights are all 0 (a direction in homogeneous space).
+///
+/// Written as the products above are:
+/// `a × b = a_x (e_x × b) + a_y (e_y × b) + a_z (e_z × b)`, each term the product of one
+/// coordinate function of `a` with `b` turned (`e_x × b = (0, -b_z, b_y)` and its cyclic
+/// shifts), by [`CurveFunction::multiply_crv_4d`]: the knots refined to their union and the
+/// Bernstein product taken span by span (Piegl and Tiller,
+/// *The NURBS Book*, §5.3; Mørken, "Some identities for products and degree raising of
+/// splines", 1991). The three products have one knot vector (the same knots go into each
+/// merge), so the sum is taken coefficient by coefficient; no value is approximated.
+///
+/// Errors: `InvalidInput` when the three products do not come out on one knot vector (only
+/// for malformed inputs); the errors of [`CurveFunction::multiply_crv_4d`] (a degree sum
+/// above [`MAX_DEGREE`], a zero degree with more than one segment, knot vectors that cannot
+/// be merged).
+pub fn cross_crv_4d(a: &Curve, b: &Curve) -> Result<Curve> {
+    const OP: &str = "nurbs::funcs_adv::cross_crv_4d";
+    // (coordinate of `a`, `e_k × b` from `b`'s control point)
+    type Term = (fn(CPoint) -> f64, fn(CPoint) -> CPoint);
+    let terms: [Term; 3] = [
+        (|c| c.x, |c| CPoint::new(0.0, -z_or_0(c), c.y, 0.0)),
+        (|c| c.y, |c| CPoint::new(z_or_0(c), 0.0, -c.x, 0.0)),
+        (z_or_0, |c| CPoint::new(-c.y, c.x, 0.0, 0.0)),
+    ];
+    let mut sum: Option<Curve> = None;
+    for (coord, turn) in terms {
+        let values: Vec<f64> = a.cpts().iter().map(|&c| coord(c)).collect();
+        let mut f = CurveFunction::new(values, a.degree(), a.knots().to_vec())?;
+        let turned: Vec<CPoint> = b.cpts().iter().map(|&c| turn(c)).collect();
+        let mut g = Curve::new(turned, b.degree(), b.knots().to_vec())?;
+        let term = f.multiply_crv_4d(&mut g)?;
+        sum = Some(match sum {
+            None => term,
+            Some(mut acc) => {
+                if acc.knots() != term.knots() || acc.cpts().len() != term.cpts().len() {
+                    return Err(SolidError::invalid_input(
+                        OP,
+                        "the products came out on different knot vectors",
+                    ));
+                }
+                for (s, t) in acc.cpts_mut().iter_mut().zip(term.cpts()) {
+                    *s = CPoint::new(s.x + t.x, s.y + t.y, s.z + t.z, 0.0);
+                }
+                acc
+            }
+        });
+    }
+    sum.ok_or_else(|| oob(OP))
+}
+
+/// The `z` of a control point, 0 for a 2D one.
+fn z_or_0(c: CPoint) -> f64 {
+    if c.z == NOZ {
+        0.0
+    } else {
+        c.z
     }
 }
 

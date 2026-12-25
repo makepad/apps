@@ -199,8 +199,15 @@ pub(crate) fn sheet_starting(
     surface: BSplineSurface,
     first: Option<solidcore::surface::side::BoxSide>,
 ) -> solidcore::Result<Out<Brep>> {
+    sheet_surface(k, Surface::from(surface), first)
+}
+
+fn sheet_surface(
+    k: &mut Kernel,
+    surface: Surface,
+    first: Option<solidcore::surface::side::BoxSide>,
+) -> solidcore::Result<Out<Brep>> {
     let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT)?;
-    let surface = Surface::from(surface);
     let bx = surface.natural_uv_domain_with_nurb(k)?;
     let f = face_on(k, &mut b, surface, &bx)?;
     b.refresh_cached_topology();
@@ -336,7 +343,9 @@ fn sheet_of(k: &mut Kernel, patches: Vec<BSplineSurface>) -> solidcore::Result<O
 /// themselves. With `reversed`, `b` runs the other way first (its end is joined to `a`'s start).
 ///
 /// # Errors
-/// [`Error::Argument`] for a curve refused (as [`boundary`]); the kernel's status.
+/// [`Error::Argument`] for a curve refused (as [`boundary`]); [`Error::Refused`] when the
+/// resulting ruled surface has a flat corner that the body check would reject; the kernel's
+/// status.
 pub fn ruled(a: &Curve, b: &Curve, reversed: bool) -> Result<Record> {
     record(run("surface::ruled", |k| {
         let a = refused!(spline(k, a)?);
@@ -346,7 +355,20 @@ pub fn ruled(a: &Curve, b: &Curve, reversed: bool) -> Result<Record> {
         }
         let [a, b] = compatible(a, b)?;
         match BSplineSurface::create_ruled_surface(&a, &b, SurfParamType::V) {
-            Ok(s) => sheet(k, s),
+            Ok(s) => {
+                let surf = Surface::from(s);
+                if surf
+                    .flat_corners(k, solidcore::geom::tol::ANG_TOL_DEG, false)?
+                    .flags
+                    != 0
+                {
+                    return Ok(Err(Error::Refused {
+                        operation: "surface::ruled",
+                        reason: "ruled surface has a flat corner",
+                    }));
+                }
+                sheet_surface(k, surf, None)
+            }
             Err(e) => Ok(Err(status(e))),
         }
     }))

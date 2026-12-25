@@ -2,7 +2,7 @@
     use super::*;
     use crate::geom::extent1d::Extent1d;
     use crate::geom::solution_array::ObjectKind;
-    use crate::geom::tree::TreeNode;
+    use crate::geom::tree::{TreeNode, TreeOwner};
 
     #[derive(Debug, Clone, Copy, PartialEq)]
     struct Obj;
@@ -45,6 +45,80 @@
         s.start.solution_value = value;
         s.start.parameters[0] = p0;
         s
+    }
+
+    /// Only a minimisation asked for its single best answer, keeping one point solution at
+    /// that answer, caps the tolerance it culls with; every other solve, and that one before it
+    /// keeps such a solution, culls with its own.
+    #[test]
+    fn only_a_single_minimum_at_its_kept_point_caps_its_cull_tolerance() {
+        let mut s: GlobalSolver<'_, Obj> = GlobalSolver {
+            tolerance_3d: BIG_DOUBLE,
+            operation: SolverOperation::Minimize,
+            solution_requested: SolutionRequested::Single,
+            best_answer_so_far_sq: BIG_DOUBLE,
+            ..GlobalSolver::default()
+        };
+        // nothing kept yet
+        assert_eq!(s.cull_tolerance(), BIG_DOUBLE);
+
+        // a kept point at the best answer
+        s.solutions.add(&single(2.0, 0.5));
+        s.best_answer_so_far_sq = 4.0;
+        assert_eq!(s.cull_tolerance(), SINGLE_MINIMUM_CULL_MARGIN);
+        // (one preferred to an identical solution that set the best answer)
+        s.best_answer_so_far_sq = (2.0 - 0.5 * EFF_ZERO_SQRT) * (2.0 - 0.5 * EFF_ZERO_SQRT);
+        assert_eq!(s.cull_tolerance(), SINGLE_MINIMUM_CULL_MARGIN);
+        s.tolerance_3d = 1e-7;
+        assert_eq!(s.cull_tolerance(), 1e-7);
+        s.tolerance_3d = BIG_DOUBLE;
+
+        // a caller's bound that the kept point does not reach (a target distance)
+        s.best_answer_so_far_sq = 1.0;
+        assert_eq!(s.cull_tolerance(), BIG_DOUBLE);
+        s.best_answer_so_far_sq = 4.0;
+
+        // a kept range, a node candidate, more than one solution
+        s.solutions.reset();
+        s.solutions.add(&range(2.0, 0.0, 2.0, 1.0));
+        assert_eq!(s.cull_tolerance(), BIG_DOUBLE);
+        s.solutions.reset();
+        let mut nodes = single(2.0, 0.5);
+        nodes.solution_type = SolutionType::NodesOnly;
+        s.solutions.add(&nodes);
+        assert_eq!(s.cull_tolerance(), BIG_DOUBLE);
+        s.solutions.reset();
+        s.solutions.add(&single(2.0, 0.5));
+        s.solutions.add(&single(2.0, 0.7));
+        assert_eq!(s.cull_tolerance(), BIG_DOUBLE);
+
+        // every other request and operation
+        s.solutions.reset();
+        s.solutions.add(&single(2.0, 0.5));
+        s.solution_requested = SolutionRequested::All;
+        assert_eq!(s.cull_tolerance(), BIG_DOUBLE);
+        s.solution_requested = SolutionRequested::Single;
+        s.operation = SolverOperation::Maximize;
+        assert_eq!(s.cull_tolerance(), BIG_DOUBLE);
+        s.operation = SolverOperation::Minimize;
+
+        // (#27545) only over trees whose boxes hold what their local solves evaluate: a point
+        // tree's do, a cache's of fitted spans do not
+        let point: Tree<Obj> = Tree::from_point(Point3::ZERO, 0.0, false);
+        let fitted: Tree<Obj> = Tree::new(Some(TreeOwner::CurveCache));
+        s.num_trees = 2;
+        s.trees[0] = Some(&point);
+        s.trees[1] = Some(&fitted);
+        assert_eq!(s.cull_tolerance(), BIG_DOUBLE);
+        let mut exact = fitted.clone();
+        exact.set_boxes_hold_pieces(true);
+        s.trees[1] = Some(&exact);
+        assert_eq!(s.cull_tolerance(), SINGLE_MINIMUM_CULL_MARGIN);
+        s.trees[1] = None;
+        assert_eq!(s.cull_tolerance(), BIG_DOUBLE);
+        s.trees[0] = Some(&fitted);
+        s.trees[1] = Some(&exact);
+        assert_eq!(s.cull_tolerance(), BIG_DOUBLE);
     }
 
     fn range(v0: f64, p0: f64, v1: f64, p1: f64) -> Solution<Obj> {
@@ -241,6 +315,62 @@
         assert_eq!(sols.len(), 4);
         // maximize visits the far child first
         assert_eq!(sols.get(0).unwrap().nodes[0], Some(NodeId(1)));
+    }
+
+    /// SCX catalogue 147: every maximising operation starts its best answer from 0, as
+    /// `Maximize` does; `ProjectedMaximize` kept the "none" sentinel `BIG_DOUBLE`, which no answer
+    /// beats, so it found nothing.
+    #[test]
+    fn every_maximising_operation_resets_a_big_best_answer() {
+        let a = split_tree(0.0);
+        let b = split_tree(5.0);
+        let along = [Vec3::new(0.0, 0.0, 1.0); 3];
+        for op in [
+            SolverOperation::Maximize,
+            SolverOperation::DirectedMaximize,
+            SolverOperation::ProjectedMaximize,
+        ] {
+            let mut solver = GlobalSolver::with_trees(&a, &b, 0);
+            let mut sols = SolutionArray::new();
+            solver
+                .solve_it(
+                    &SolveRequest {
+                        operation: op,
+                        best_answer_so_far_sq: BIG_DOUBLE,
+                        opt_vectors: &along,
+                        ..SolveRequest::default()
+                    },
+                    &mut sols,
+                )
+                .unwrap();
+            assert_eq!(solver.best_answer_so_far_sq, 0.0, "{op:?}");
+            assert!(!sols.is_empty(), "{op:?}: no solution");
+        }
+    }
+
+    /// SCX catalogue 147: a Rayfire solve orders the halves of the node it splits by that
+    /// node's own children. With the ray's tree (tree 0) the one with children and the other a
+    /// lone leaf, splitting tree 0 read tree 1's leaf's missing children and failed.
+    #[test]
+    fn a_rayfire_split_reads_the_split_trees_children() {
+        let ray = split_tree(0.0);
+        let mut target = Tree::new(None);
+        let top = target.add_node(leaf([3.0, 0.0, 0.0], [4.0, 1.0, 1.0]));
+        target.set_top_node(Some(top));
+        let along = [Vec3::new(1.0, 0.0, 0.0)];
+        let mut solver = GlobalSolver::with_trees(&ray, &target, 0);
+        let mut sols = SolutionArray::new();
+        solver
+            .solve_it(
+                &SolveRequest {
+                    operation: SolverOperation::Rayfire,
+                    best_answer_so_far_sq: BIG_DOUBLE,
+                    opt_vectors: &along,
+                    ..SolveRequest::default()
+                },
+                &mut sols,
+            )
+            .unwrap();
     }
 
     #[test]
@@ -832,6 +962,101 @@
         solver
     }
 
+    struct Chunked {
+        base: GlobalSolver<'static, Obj>,
+        run: Option<SortedRun<Obj>>,
+    }
+
+    impl GlobalSolve<'static, Obj> for Chunked {
+        fn solver(&self) -> &GlobalSolver<'static, Obj> {
+            &self.base
+        }
+
+        fn solver_mut(&mut self) -> &mut GlobalSolver<'static, Obj> {
+            &mut self.base
+        }
+
+        fn sorted_run(&mut self) -> Option<&mut Option<SortedRun<Obj>>> {
+            Some(&mut self.run)
+        }
+    }
+
+    fn minimizer(tolerance: f64) -> GlobalSolver<'static, Obj> {
+        let mut solver = proof_single_solver();
+        solver.solution_requested = SolutionRequested::All;
+        solver.tolerance_3d = tolerance;
+        solver
+    }
+
+    /// Adds `(value, parameter)` pairs through a run and returns what it holds.
+    fn in_chunks(tolerance: f64, adds: &[(u32, u32)]) -> (Vec<(f64, f64)>, usize, usize) {
+        let mut solver = Chunked {
+            base: minimizer(tolerance),
+            run: Some(SortedRun::new()),
+        };
+        for &(v, p) in adds {
+            let s = single(f64::from(v), f64::from(p));
+            solver
+                .add_sorted_solution(&s, SortKey::ByValueWithParameter, true)
+                .unwrap();
+        }
+        let mut run = solver.run.take().unwrap();
+        run.drain_into(&mut solver.base.solutions);
+        let held = solver
+            .base
+            .solutions
+            .as_slice()
+            .iter()
+            .map(|s| (s.start.solution_value, s.start.parameters[0]))
+            .collect();
+        (held, run.compared, run.moved)
+    }
+
+    /// A plain list's answer: sorted by value then parameter, repeats dropped, and
+    /// only what lies within `tolerance` of the smallest value.
+    fn plain(tolerance: f64, adds: &[(u32, u32)]) -> Vec<(f64, f64)> {
+        let mut all = adds.to_vec();
+        all.sort_unstable();
+        all.dedup();
+        let best = all.first().map_or(0, |a| a.0);
+        all.into_iter()
+            .filter(|a| f64::from(a.0 - best) <= tolerance)
+            .map(|(v, p)| (f64::from(v), f64::from(p)))
+            .collect()
+    }
+
+    #[test]
+    fn a_chunked_list_keeps_the_order_and_duplicates_of_a_plain_one() {
+        // 7 and 600 share no factor: every value once, hitting front, back and middle
+        let mixed: Vec<(u32, u32)> = (0..600).map(|i| (i * 7 % 600, 0)).collect();
+        let rising: Vec<(u32, u32)> = (0..600).map(|i| (i, 0)).collect();
+        let falling: Vec<(u32, u32)> = (0..600).rev().map(|i| (i, 0)).collect();
+        // three parameters for each of 100 values, then all of them again
+        let equal: Vec<(u32, u32)> = (0..600).map(|i| (i % 100, i % 300 / 100)).collect();
+        for adds in [mixed, rising, falling.clone(), equal] {
+            assert_eq!(in_chunks(1.0e9, &adds).0, plain(1.0e9, &adds));
+        }
+        assert_eq!(in_chunks(200.5, &falling).0, plain(200.5, &falling));
+        // a value far below a long list leaves it alone, and the run goes flat again
+        let mut dropped: Vec<(u32, u32)> = falling.iter().map(|&(v, p)| (v + 1000, p)).collect();
+        dropped.extend([(0, 0), (0, 1)]);
+        assert_eq!(in_chunks(200.5, &dropped).0, [(0.0, 0.0), (0.0, 1.0)]);
+    }
+
+    #[test]
+    fn a_chunked_list_compares_and_moves_in_line_with_its_length() {
+        for n in [1000, 2000] {
+            // 7 shares no factor with either: every value once
+            let adds: Vec<(u32, u32)> = (0..n).map(|i| (i * 7 % n, 0)).collect();
+            let (held, compared, moved) = in_chunks(1.0e9, &adds);
+            assert_eq!(held.len(), n as usize);
+            // one chunk at most for each add
+            let bound = n as usize * RUN_CHUNK;
+            assert!(compared <= bound, "{compared} compared for {n}");
+            assert!(moved <= bound, "{moved} moved for {n}");
+        }
+    }
+
     #[test]
     fn optional_proof_single_insertion_retains_exact_sort_and_opaque_debug() {
         let mut ordinary = proof_single_solver();
@@ -840,7 +1065,7 @@
         observed.set_proof_work(Some(&work)).unwrap();
         for value in [single(2.0, 0.2), single(1.0, 0.1)] {
             // The second insertion is before the existing item, exercising
-            // insert_at's hidden split_off tail despite spare primary capacity.
+            // insert_at's tail move.
             ordinary
                 .add_sorted_solution(&value, SortKey::BySolutionValue, true)
                 .unwrap();

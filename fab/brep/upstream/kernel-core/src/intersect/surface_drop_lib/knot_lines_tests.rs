@@ -106,6 +106,17 @@
         knot: 1.0,
     };
 
+    #[test]
+    fn knot_line_collection_polls_cancellation() {
+        let mut k = Kernel::default();
+        k.set_cancel_token(crate::kernel::CancelToken::after_polls(2));
+        let domain = Extent2d::from_bounds(0.0, 0.0, 4.0, 2.0);
+        assert!(matches!(
+            KnotLines::for_crossing(&k, &patch(0.0, true), &domain),
+            Err(crate::error::SolidError::Cancelled { .. })
+        ));
+    }
+
     /// The lines are the interior knots of multiplicity at least the degree, inside the
     /// drop domain; a parameter within the parameter zero of one (1.2e-8 of the knot
     /// range) is put on it, and one past that is not.
@@ -143,6 +154,49 @@
             &whole,
         ));
         assert_eq!(KnotLines::of(&plane, &whole).unwrap(), KnotLines::none());
+    }
+
+    /// #38296: two `v` lines 2e-8 apart, under the parameter zero (1.2e-8 of the knot range 2,
+    /// 2.4e-8). A point on either is on that one, and a point between them on the nearer. The
+    /// sheet is flat, `x = u`, and `y` rises by 1, 5 and 3 per `v` before, between and after the
+    /// lines, so a derivative jumps across both.
+    #[test]
+    fn a_point_near_two_lines_is_put_on_the_nearer() {
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        let k = Kernel::default();
+        let (v1, v2) = (1.0, 1.0 + 2.0e-8);
+        let y2 = 1.0 + 1.0e-7;
+        let ys = [0.0, 0.5, 1.0, 1.0 + 0.5e-7, y2, y2 + 1.5, y2 + 3.0];
+        let rows: Vec<Vec<CPoint>> = [0.0, 1.0]
+            .iter()
+            .map(|&x| ys.iter().map(|&y| CPoint::new(x, y, 0.0, NOW)).collect())
+            .collect();
+        let v = vec![0.0, 0.0, 0.0, v1, v1, v2, v2, 2.0, 2.0, 2.0];
+        let net = NlSurface::new(rows, 1, 2, vec![0.0, 0.0, 1.0, 1.0], v).unwrap();
+        let sheet = Surface::from(BSplineSurface::from_nurb(net, false));
+        let lines = KnotLines::of(&sheet, &Extent2d::from_bounds(0.0, 0.0, 1.0, 2.0)).unwrap();
+        assert_eq!(lines.v, vec![v1, v2]);
+        for (at, knot) in [
+            (v1, v1),
+            (v2, v2),
+            (1.0 + 0.5e-8, v1),
+            (1.0 + 1.5e-8, v2),
+            (1.0 - 1.0e-8, v1),
+            (1.0 + 3.0e-8, v2),
+        ] {
+            let uv = Point2::new(0.5, at);
+            let (settled, on) = lines.settle(&k, &sheet, uv).unwrap();
+            assert_eq!(
+                (settled.x, settled.y, on),
+                (0.5, knot, [false, true]),
+                "{at}"
+            );
+            let direction = SurfParamType::V;
+            assert_eq!(
+                lines.within_zero(uv),
+                [None, Some(KnotLine { direction, knot })]
+            );
+        }
     }
 
     /// A point is put on a line only where the surface is smooth across it and a first
@@ -228,7 +282,7 @@
         let whole = Extent2d::from_bounds(0.0, 0.0, 4.0, 2.0);
         let flat = patch(0.0, true);
         let lines = KnotLines::of(&flat, &whole).unwrap();
-        assert_eq!(KnotLines::of_trace(&flat, &whole).unwrap(), lines);
+        assert_eq!(KnotLines::of_trace(&k, &flat, &whole).unwrap(), lines);
         let p = |x: f64, y: f64| Point2::new(x, y);
         let ahead = |from: Point2, x: f64, y: f64| lines.ahead_within_zero(from, Vec2::new(x, y));
         assert_eq!(ahead(p(1.0 - 1e-9, 0.4), 1.0, 0.2), Some(U_LINE));
@@ -239,6 +293,13 @@
         assert_eq!(ahead(p(1.0 - 1e-7, 0.4), 1.0, 0.0), None);
         assert_eq!(ahead(p(1.0, 0.4), 1.0, 0.0), None);
         assert_eq!(ahead(p(1.0 - 1e-9, 0.4), -1.0, 0.0), None);
+        // a reach of its own in each direction: 1e-7 before u = 1 is within a u reach of
+        // 1e-6, not within the same reach in v only
+        let within =
+            |from: Point2, reach: [f64; 2]| lines.ahead_within(from, Vec2::new(1.0, 0.0), reach);
+        assert_eq!(within(p(1.0 - 1e-7, 0.4), [1e-6, 0.0]), Some(U_LINE));
+        assert_eq!(within(p(1.0 - 1e-7, 0.4), [0.0, 1e-6]), None);
+        assert_eq!(within(p(1.0 - 2e-6, 0.4), [1e-6, 1e-6]), None);
     }
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

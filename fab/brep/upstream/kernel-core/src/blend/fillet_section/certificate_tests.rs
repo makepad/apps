@@ -25,6 +25,68 @@
         Nurbs::of(&as_b_spline(k, s).unwrap().unwrap()).unwrap()
     }
 
+    /// #13383: `varying_rows_floor`. With the thumbweight's enclosure the first station's
+    /// own w, every row's weight over it is `bar`'s, so the floor is `da_lo` itself (0.5,
+    /// exact: `x * 0.5 / x`). Over a wider enclosure each row's high weight is at least
+    /// its weight at every w in it (what the proof needs, checked at 11 points), so the
+    /// floor is under `da_lo` and under the least term a level whose rows sat at any of
+    /// those w could have. No enclosure (`[inf, -inf]`), a NaN end, a negative `da_lo`, no
+    /// rows, or rows with no positive weight give 0.
+    #[test]
+    fn the_varying_rows_floor_is_under_every_row_s_least_term() {
+        let n = 2;
+        let wbar = -0.52;
+        let bar = gn_form_normalized(n, Ivl::from(wbar));
+        let rows_over = |lo: f64, hi: f64| GnRowTerms {
+            w: [lo, hi],
+            ..no_rows(bar.w.len())
+        };
+        // degree 3n + 1: 3n + 2 weights
+        assert_eq!(bar.w.len(), 3 * n + 2);
+        assert_eq!(
+            varying_rows_floor(n, &bar, &rows_over(wbar, wbar), 0.5),
+            0.5
+        );
+        let (lo, hi) = (-0.53, -0.52);
+        let floor = varying_rows_floor(n, &bar, &rows_over(lo, hi), 0.5);
+        assert!(floor > 0.45 && floor <= 0.5, "{floor}");
+        let up = gn_form_normalized(n, Ivl::new(lo, hi));
+        for i in 0..=10 {
+            let ws = lo + (hi - lo) * f64::from(i) / 10.0;
+            let pt = gn_form_normalized(n, Ivl::from(ws));
+            let mut least = 0.0_f64;
+            for ((u, p), b) in up.w.iter().zip(&pt.w).zip(&bar.w) {
+                assert!(u.hi >= p.hi, "w {ws}: {u:?} under {p:?}");
+                if p.lo > 0.0 && b.hi > 0.0 {
+                    least = least.max(b.hi * 0.5 / p.lo);
+                }
+            }
+            assert!(floor <= least, "w {ws}: floor {floor} over {least}");
+        }
+        assert_eq!(
+            varying_rows_floor(n, &bar, &rows_over(f64::INFINITY, f64::NEG_INFINITY), 0.5),
+            0.0
+        );
+        assert_eq!(
+            varying_rows_floor(n, &bar, &rows_over(f64::NAN, hi), 0.5),
+            0.0
+        );
+        assert_eq!(varying_rows_floor(n, &bar, &rows_over(lo, hi), -0.5), 0.0);
+        let none = GnRowTerms {
+            w: [lo, hi],
+            ..no_rows(0)
+        };
+        assert_eq!(varying_rows_floor(n, &bar, &none, 0.5), 0.0);
+        let negative = GnSectionFormT {
+            w: vec![Ivl::from(-1.0); 3 * n + 2],
+            g: [Vec::new(), Vec::new()],
+        };
+        assert_eq!(
+            varying_rows_floor(n, &negative, &rows_over(lo, hi), 0.5),
+            0.0
+        );
+    }
+
     fn station(
         k: &Kernel,
         faces: [&Surface; 2],
@@ -661,6 +723,40 @@
             long.is_finite() && long < target && long >= jl,
             "{long} {jl}"
         );
+
+        // the pieces worked out beside each other ([`PiecesAhead`]) give the bound, bit for
+        // bit, and the work a kernel that works every piece itself counts (one whose cancel
+        // token counts its polls declines the workers, [`crate::beside::declines`])
+        let certify = |k: &Kernel| {
+            let _ = k.work_counters.take_counted();
+            let bound = gn_certify_span(
+                k,
+                [&np, &nc],
+                &ln,
+                faces,
+                &leader,
+                &a,
+                &lb,
+                rr,
+                side,
+                n,
+                target,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            (
+                bound.to_bits(),
+                format!("{:?}", k.work_counters.take_counted()),
+            )
+        };
+        let mut alone = Kernel::default();
+        alone.set_cancel_token(crate::kernel::CancelToken::after_polls(u64::MAX));
+        assert!(crate::beside::declines(&alone));
+        let one_by_one = certify(&alone);
+        assert_eq!(one_by_one.0, long.to_bits());
+        assert_eq!(certify(&k), one_by_one);
     }
 
     use crate::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};
@@ -1468,6 +1564,7 @@
                 None,
                 m,
                 &e4.x,
+                [None, None],
             )
             .unwrap()
             .unwrap_or_else(|| panic!("{case}: the models over [{sa}, {sb}] not proved"));
@@ -1742,6 +1839,174 @@
         assert!(over > target, "{over}");
         assert_eq!(over, f64::INFINITY);
         assert!(halved.kept.is_none() && halved.first.is_none());
+    }
+
+    /// solidcraft#38239: a span that ran out of levels goes on from the next one, and ends where
+    /// a run of all the levels from 0 ends, bit for bit, without the first ones again. The ball
+    /// of [`a_span_over_its_least_values_stops_at_its_first_piece`], to a target between the
+    /// span's least values and the bound its first levels reach. Every level's bound is over the
+    /// largest fourth derivative on the span and the least values are at its pieces' middles, so
+    /// there is such a target; halving finds one.
+    #[test]
+    fn a_span_out_of_levels_goes_on_from_the_next_one() {
+        let k = Kernel::default();
+        let (big_r, r) = (3.0, 1.0);
+        let (faces, nets, leader, side, feet) =
+            rolled_ball(&k, false, Vec3::ZERO, big_r, r, [10.0, 80.0]);
+        let [f0, f1] = &faces;
+        let [n0, n1] = &nets;
+        let ln = NurbsCurve::of(&leader).unwrap();
+        let rr = [r, r];
+        let station_at = |s: f64| {
+            let [fp, fc] = feet(s);
+            let (pu, pv) = nearest_uv(n0, fp);
+            let (u, v) = nearest_uv(n1, fc);
+            station(&k, [f0, f1], &leader, s, [pu, pv, u, v], rr, side)
+        };
+        let (a, b) = (station_at(0.25), station_at(0.75));
+        let certify = |target: f64, deeper: u32, resume: Option<SpanRanOut>| {
+            let mut reuse = SpanReuse {
+                to_target: true,
+                deeper,
+                resume,
+                ..SpanReuse::default()
+            };
+            let bound = gn_certify_span_reusing(
+                &k,
+                [n0, n1],
+                &ln,
+                [f0, f1],
+                &leader,
+                &a,
+                &b,
+                rr,
+                side,
+                1,
+                target,
+                None,
+                None,
+                None,
+                &mut reuse,
+            )
+            .unwrap();
+            (bound, reuse.ran_out, reuse.first)
+        };
+        let (mut under, mut over) = (0.0, certify(f64::MAX, 0, None).0);
+        assert!(over.is_finite());
+        let mut found = None;
+        for _ in 0..40 {
+            let target = 0.5 * (under + over);
+            let (bound, ran_out, _) = certify(target, 0, None);
+            if let Some(at) = ran_out {
+                assert!(bound > target && at.bound.to_bits() == bound.to_bits());
+                assert!(at.least <= target);
+                found = Some((target, at));
+                break;
+            }
+            if bound <= target {
+                over = target;
+            } else {
+                under = target;
+            }
+        }
+        let (target, at) = found.expect("a target the first levels do not settle");
+        let (whole, whole_out, _) = certify(target, 2, None);
+        let (rest, rest_out, first) = certify(target, 2, Some(at));
+        assert_eq!(rest.to_bits(), whole.to_bits(), "{rest} {whole}");
+        assert_eq!(rest_out.is_some(), whole_out.is_some());
+        assert!(first.is_none_or(|l| l > SPAN_MAX_LEVEL), "{first:?}");
+    }
+
+    /// solidcraft#38239: a level that does not certify a span is ruled out by two of its pieces,
+    /// where the level before it failed.
+    ///
+    /// The ball of [`a_span_over_its_least_values_stops_at_its_first_piece`], its feet alone
+    /// (n = 0). The plane's foot is the centre line's `(x, y)`, so its parameters' term is at
+    /// least `k4 (|x| + |y|)`, `k4 = h^4 / 384`. The arc is even about s = 0.5 (45
+    /// degrees) and the sum is largest there: call it `m`. (The cylinder's foot turns with the
+    /// centre line, both a quarter's or less of a circle whose middle is at 45 degrees, so its
+    /// parameter is linear in s and has no term.) A piece takes each parameter in its Taylor
+    /// form at the piece's middle, at least the fourth derivatives there and the fifth ones times
+    /// half its length, and x and y change opposite ways along the arc, so the two fifth ones do
+    /// not cancel. With `L_xy = 4 e^(i 45) (2 / (1 - i a (2 s - 1)) - 1)`, `a = tan 17.5`, that
+    /// is worked out in closed form.
+    ///
+    /// Over `[0.5, 0.75]` the first piece of a level is its worst: 1.0243 m, 1.0122 m and
+    /// 1.0061 m at the levels 4, 5 and 6. To a target of 1.002 m no level up to
+    /// [`SPAN_MAX_LEVEL`] certifies the span, and that piece says so each time: the three are
+    /// ruled out without their other 14, 30 and 62 pieces, and the finest level taken whole is
+    /// one of the first four. The least values are at most m, so the span is left to deeper
+    /// levels, which go on as a run of all of them does.
+    ///
+    /// Over `[0.25, 0.75]` the first pieces of a level are under a target of 1.005 m (0.81 m and
+    /// 0.94 m at the level 3) and the ones that keep it over lie further on (1.040 m and 1.092 m,
+    /// the third and the fourth). The level 4 is looked at there, not at its start, where it
+    /// would be taken whole: the halves of those pieces have 1.011 m and 1.048 m.
+    #[test]
+    fn a_level_over_the_target_is_ruled_out_by_two_of_its_pieces() {
+        let k = Kernel::default();
+        let (big_r, r) = (3.0, 1.0);
+        let (faces, nets, leader, side, feet) =
+            rolled_ball(&k, false, Vec3::ZERO, big_r, r, [10.0, 80.0]);
+        let [f0, f1] = &faces;
+        let [n0, n1] = &nets;
+        let ln = NurbsCurve::of(&leader).unwrap();
+        let rr = [r, r];
+        let station_at = |s: f64| {
+            let [fp, fc] = feet(s);
+            let (pu, pv) = nearest_uv(n0, fp);
+            let (u, v) = nearest_uv(n1, fc);
+            station(&k, [f0, f1], &leader, s, [pu, pv, u, v], rr, side)
+        };
+        let d4 = leader.evaluate(0.5, 4, true, false).unwrap()[4];
+        let certify = |[sa, sb]: [f64; 2], over: f64, deeper: u32, resume: Option<SpanRanOut>| {
+            let (a, b) = (station_at(sa), station_at(sb));
+            let h = sb - sa;
+            let target = over * h * h * h * h / 384.0 * (d4.x.abs() + d4.y.abs());
+            let mut reuse = SpanReuse {
+                to_target: true,
+                deeper,
+                resume,
+                ..SpanReuse::default()
+            };
+            let bound = gn_certify_span_reusing(
+                &k,
+                [n0, n1],
+                &ln,
+                [f0, f1],
+                &leader,
+                &a,
+                &b,
+                rr,
+                side,
+                0,
+                target,
+                None,
+                None,
+                None,
+                &mut reuse,
+            )
+            .unwrap();
+            if deeper == 0 {
+                assert!(bound > target, "{bound} {target}");
+            }
+            let taken = reuse.kept.map(|l| l.level);
+            (bound, reuse.ran_out, reuse.ruled_out, taken)
+        };
+        let (span, over) = ([0.5, 0.75], 1.002);
+        let (_, ran_out, ruled_out, taken) = certify(span, over, 0, None);
+        assert_eq!(ruled_out, 3);
+        assert!(taken.is_none_or(|l| l < 4), "{taken:?}");
+        let at = ran_out.expect("the span is left to deeper levels");
+        assert!(at.worst.is_some_and(|s| (s - 0.5).abs() < 0.25 / 64.0));
+        let (whole, whole_out, whole_ruled_out, _) = certify(span, over, 2, None);
+        let (rest, rest_out, rest_ruled_out, _) = certify(span, over, 2, Some(at));
+        assert_eq!(rest.to_bits(), whole.to_bits(), "{rest} {whole}");
+        assert_eq!(rest_out.is_some(), whole_out.is_some());
+        assert_eq!(whole_ruled_out, 3 + rest_ruled_out);
+        // the worst pieces past the level's first ones
+        let (_, _, ruled_out, _) = certify([0.25, 0.75], 1.005, 0, None);
+        assert!(ruled_out >= 1, "the level 4 is taken whole");
     }
 
     /// A cone of `bot` radius at z = 0 to `top` at z = `height` about the z axis, a whole
@@ -2599,6 +2864,247 @@
         }
     }
 
+    /// T-4812: a span whose feet end on a face's knot line below `C^2` (a station there, as a
+    /// definition's net has one where a foot crosses a line), enclosed to order 2 in s, which
+    /// the cell path does not take. The face is a floor folded at x = 0 (degree 1, a simple
+    /// knot: `C^0` by count), flat for x <= 0 and falling for x >= 0; the other the wall
+    /// y = -r. The ball's centre runs along `(x, 0, r)`, x from -0.004 to 0, its feet
+    /// `(x, -r, r)` and `(x, 0, 0)`, all on the flat piece. The one solve is not proved (its
+    /// box crosses the fold); on the piece the feet at the span's middle are in, continued,
+    /// it is proved and holds the feet. Held on the falling piece the continued root is off
+    /// that piece and nothing is proved; a span whose box crosses no such line is not this
+    /// case.
+    #[test]
+    fn feet_ending_on_a_low_knot_line_are_proved_on_the_held_piece() {
+        let k = Kernel::default();
+        let r = 1.0;
+        let net = |u: Vec<f64>, rows: &[[f64; 3]]| {
+            let mut pw = Vec::new();
+            for row in rows {
+                pw.extend([row[0], row[1], row[2], 1.0]);
+            }
+            Nurbs {
+                p: 1,
+                q: 1,
+                nu: rows.len() / 2,
+                nv: 2,
+                u,
+                v: vec![-3.0, -3.0, 3.0, 3.0],
+                pw,
+            }
+        };
+        let wall = net(
+            vec![-3.0, -3.0, 3.0, 3.0],
+            &[
+                [-3.0, -r, -3.0],
+                [-3.0, -r, 3.0],
+                [3.0, -r, -3.0],
+                [3.0, -r, 3.0],
+            ],
+        );
+        let floor = net(
+            vec![-1.0, -1.0, 0.0, 1.0, 1.0],
+            &[
+                [-1.0, -3.0, 0.0],
+                [-1.0, 3.0, 0.0],
+                [0.0, -3.0, 0.0],
+                [0.0, 3.0, 0.0],
+                [1.0, -3.0, -0.5],
+                [1.0, 3.0, -0.5],
+            ],
+        );
+        let (x0, x1) = (-0.004, 0.0);
+        let ln = NurbsCurve {
+            p: 1,
+            n: 2,
+            u: vec![0.0, 0.0, 1.0, 1.0],
+            pw: vec![x0, 0.0, r, 1.0, x1, 0.0, r, 1.0],
+        };
+        let x = |s: f64| x0 + (x1 - x0) * s;
+        let (rr, side) = ([r, r], [-1.0, 1.0]);
+        let ends = [EndContinuation::default(); 2];
+        let piece = |lo: f64, hi: f64| SpanAt {
+            s: Ivl::new(lo, hi),
+            xa: [x(lo), r, x(lo), 0.0],
+            xb: [x(hi), r, x(hi), 0.0],
+            ku: [0; 2],
+            kv: [0; 2],
+            leader: None,
+            piecewise: true,
+        };
+        let at = piece(0.0, 1.0);
+        let (_, b) = guess_box(&at);
+        assert_eq!(low_lines_in([&wall, &floor], &b), [false, true]);
+        // the one solve at order 2: its box crosses the fold, not proved
+        let one = gn_enclose_over_using(
+            &k,
+            [&wall, &floor],
+            &ln,
+            &at,
+            rr,
+            side,
+            0,
+            2,
+            None,
+            None,
+            ends,
+            2,
+        );
+        assert!(
+            matches!(one, Ok(None)),
+            "{:?}",
+            one.map(|e| e.map(|e| e.x[2].at(0, 0)))
+        );
+        let held = |u: f64| {
+            gn_enclose_on_held_pieces(
+                &k,
+                [&wall, &floor],
+                &ln,
+                &at,
+                rr,
+                side,
+                0,
+                2,
+                None,
+                ends,
+                [[x(0.5), r], [u, 0.0]],
+            )
+        };
+        // on the flat piece, the feet at the span's middle there
+        let (e, on_piece) = held(x(0.5)).unwrap().expect("proved on the held piece");
+        // the floor (across its fold) on its held piece, the wall hulled; only the floor's
+        // feet cross a line, so the part is smooth over the box
+        assert_eq!(on_piece, [false, true]);
+        assert_eq!(feet_cross_a_knot([&wall, &floor], &e), [false, true]);
+        assert!(every_crossing_face_held([&wall, &floor], &e, on_piece));
+        for s in [0.0, 1.0] {
+            let want = [Vec3::new(x(s), -r, r), Vec3::new(x(s), 0.0, 0.0)];
+            for (f, w) in want.into_iter().enumerate() {
+                let xs = &e.f[f];
+                let got = V3 {
+                    x: xs.a[0].c[0][0],
+                    y: xs.a[1].c[0][0],
+                    z: xs.a[2].c[0][0],
+                };
+                assert!(holds(got, w), "foot {f} at s {s}: {w:?} not in {got:?}");
+            }
+        }
+        let u = e.x[2].at(0, 0);
+        assert!(u.lo <= x0 && 0.0 <= u.hi && u.hi < 1.0e-6, "floor u {u:?}");
+        // held on the falling piece: its continued root is off that piece
+        assert!(matches!(held(0.5), Ok(None)));
+        // a span whose box stays on the flat piece: not this case
+        let away = gn_enclose_on_held_pieces(
+            &k,
+            [&wall, &floor],
+            &ln,
+            &piece(0.0, 0.25),
+            rr,
+            side,
+            0,
+            2,
+            None,
+            ends,
+            [[x(0.1), r], [x(0.1), 0.0]],
+        );
+        assert!(matches!(away, Ok(None)));
+    }
+
+    /// T-4812 kernel review of #28338: a box held on one face's piece across a low line while
+    /// the other face, hulled, crosses a `C^2` seam is not smooth over the box. The floor
+    /// folded at x = 0 (`C^0`) and the ball's run of
+    /// [`feet_ending_on_a_low_knot_line_are_proved_on_the_held_piece`], with the wall y = -r
+    /// now cubic in x with a simple knot at x = -0.002 (`C^2` by count, so not held: the
+    /// enclosure hulls it), its control points at the Greville abscissae so u = x exactly.
+    /// The feet are still proved on the held pieces, and the floor is on its piece; but the
+    /// wall's feet cross its knot, past which its third partials may jump, so the part is
+    /// refused as smooth (`partials_on` reports it not held and
+    /// `definition_partials_tm` keeps the interval enclosure).
+    #[test]
+    fn a_held_box_whose_hulled_face_crosses_a_c2_seam_is_not_smooth() {
+        let k = Kernel::default();
+        let r = 1.0;
+        let kn = -0.002;
+        let wall_u = vec![-3.0, -3.0, -3.0, -3.0, kn, 3.0, 3.0, 3.0, 3.0];
+        let mut pw = Vec::new();
+        // the Greville abscissae: the means of each control point's three inner knots
+        for w in wall_u.windows(3).skip(1).take(5) {
+            let g = w.iter().sum::<f64>() / 3.0;
+            for z in [-3.0, 3.0] {
+                pw.extend([g, -r, z, 1.0]);
+            }
+        }
+        let wall = Nurbs {
+            p: 3,
+            q: 1,
+            nu: 5,
+            nv: 2,
+            u: wall_u,
+            v: vec![-3.0, -3.0, 3.0, 3.0],
+            pw,
+        };
+        let mut fpw = Vec::new();
+        for row in [
+            [-1.0, -3.0, 0.0],
+            [-1.0, 3.0, 0.0],
+            [0.0, -3.0, 0.0],
+            [0.0, 3.0, 0.0],
+            [1.0, -3.0, -0.5],
+            [1.0, 3.0, -0.5],
+        ] {
+            fpw.extend([row[0], row[1], row[2], 1.0]);
+        }
+        let floor = Nurbs {
+            p: 1,
+            q: 1,
+            nu: 3,
+            nv: 2,
+            u: vec![-1.0, -1.0, 0.0, 1.0, 1.0],
+            v: vec![-3.0, -3.0, 3.0, 3.0],
+            pw: fpw,
+        };
+        let (x0, x1) = (-0.004, 0.0);
+        let ln = NurbsCurve {
+            p: 1,
+            n: 2,
+            u: vec![0.0, 0.0, 1.0, 1.0],
+            pw: vec![x0, 0.0, r, 1.0, x1, 0.0, r, 1.0],
+        };
+        let x = |s: f64| x0 + (x1 - x0) * s;
+        let at = SpanAt {
+            s: Ivl::new(0.0, 1.0),
+            xa: [x(0.0), r, x(0.0), 0.0],
+            xb: [x(1.0), r, x(1.0), 0.0],
+            ku: [0; 2],
+            kv: [0; 2],
+            leader: None,
+            piecewise: true,
+        };
+        let (_, b) = guess_box(&at);
+        // only the floor's fold is a low line: the wall's C^2 knot is hulled
+        assert_eq!(low_lines_in([&wall, &floor], &b), [false, true]);
+        let (e, on_piece) = gn_enclose_on_held_pieces(
+            &k,
+            [&wall, &floor],
+            &ln,
+            &at,
+            [r, r],
+            [-1.0, 1.0],
+            0,
+            2,
+            None,
+            [EndContinuation::default(); 2],
+            [[x(0.5), r], [x(0.5), 0.0]],
+        )
+        .unwrap()
+        .expect("proved on the held pieces");
+        assert_eq!(on_piece, [false, true]);
+        let wu = e.x[0].at(0, 0);
+        assert!(wu.lo < kn && kn < wu.hi, "wall u {wu:?} crosses its knot");
+        assert_eq!(feet_cross_a_knot([&wall, &floor], &e), [true, true]);
+        assert!(!every_crossing_face_held([&wall, &floor], &e, on_piece));
+    }
+
     /// #15183: a root on the circle's quarter knot just outside the guesses' box. The ball and
     /// cone of the quarter-knot test over pieces [0.5, 0.5 + h] (h = 0.004 halved as the
     /// certificate's levels halve it), whose start puts the cone foot exactly on `u = 0.25`
@@ -3137,6 +3643,23 @@
                     "outward={outward} n={n} bound={bound:e}"
                 );
             }
+        }
+    }
+
+    /// A centred Taylor model whose order passes the coefficient scratch keeps its top
+    /// term: order 9, the middle's coefficients zero, the top 1 and delta 1, so
+    /// coefficient 0 is `t^9`, which is 1 at `t = 1`.
+    #[test]
+    fn a_centred_model_past_its_scratch_keeps_its_top_term() {
+        let mid = [Ivl::from(0.0); 9];
+        let r = centred_tm_n::<10, 3>(&mid, Ivl::from(1.0), 9, 1.0);
+        for t in [-1.0, 1.0] {
+            let e = r.at(0).at(t);
+            let want = if t > 0.0 { 1.0 } else { -1.0 };
+            assert!(
+                e.lo <= want && want <= e.hi,
+                "coefficient 0 at t {t}: {e:?} misses {want}"
+            );
         }
     }
 

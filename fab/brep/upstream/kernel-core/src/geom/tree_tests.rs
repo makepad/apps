@@ -11,6 +11,67 @@
     }
 
     #[test]
+    fn a_tree_keeps_its_checked_height_until_it_changes() {
+        let mut t: Tree<u32> = Tree::new_spatial(&ext([0.0; 3], [10.0; 3]));
+        for i in 0..30u32 {
+            let x = f64::from(i) * 0.3;
+            t.add_to_spatial_tree(
+                &ext([x, 0.0, 0.0], [x + 0.1, 0.1, 0.1]),
+                Some(i),
+                NodeGeomType::Default,
+            )
+            .unwrap();
+        }
+        let top = t.top_node().unwrap();
+        let measured = std::cell::Cell::new(0);
+        let measure = || {
+            measured.set(measured.get() + 1);
+            Ok(4)
+        };
+        assert_eq!(t.checked_height(top, measure).unwrap(), (4, false));
+        assert_eq!(t.checked_height(top, measure).unwrap(), (4, true));
+        assert_eq!(measured.get(), 1, "an unchanged tree is measured once");
+        // Another node is measured each time; the kept one stays.
+        let other_node = NodeId(t.nodes().len() - 1);
+        assert_ne!(other_node, top);
+        assert_eq!(t.checked_height(other_node, || Ok(9)).unwrap(), (9, false));
+        assert_eq!(t.checked_height(top, measure).unwrap(), (4, true));
+        // A failed measure is not kept.
+        let fresh: Tree<u32> = t.clone();
+        let mut other = fresh.clone();
+        other.set_top_node(Some(top));
+        assert!(other
+            .checked_height(top, || Err(SolidError::InvalidInput {
+                operation: "test",
+                reason: "cyclic"
+            }))
+            .is_err());
+        assert_eq!(other.checked_height(top, measure).unwrap(), (4, false));
+        // What a tree is does not include what it kept.
+        assert_eq!(fresh, Tree::clone(&other));
+        // Any change forgets it: here a node added, and a node lent out mutably.
+        t.add_to_spatial_tree(&ext([5.0; 3], [5.1; 3]), Some(99), NodeGeomType::Default)
+            .unwrap();
+        // A copy with the same links shares what either checks: a curve cache hands each caller
+        // its tree retagged, and the height one caller's solve checked serves the next.
+        let copy = t.clone();
+        assert_eq!(
+            copy.checked_height(top, measure).unwrap(),
+            (4, false),
+            "the added node made the copy measure again"
+        );
+        assert_eq!(copy.checked_height(top, || Ok(7)).unwrap(), (4, true));
+        let retagged: Tree<u64> = t
+            .retag_curve_tree(None)
+            .unwrap_or_else(|| t.map_objects(|o| Ok(u64::from(o))).unwrap());
+        assert_eq!(retagged.checked_height(top, measure).unwrap(), (4, true));
+        assert_eq!(t.checked_height(top, measure).unwrap(), (4, true));
+        let _ = t.node_mut(top).unwrap();
+        assert_eq!(t.checked_height(top, measure).unwrap(), (4, false));
+        assert_eq!(measured.get(), 4);
+    }
+
+    #[test]
     fn spatial_insert_and_query() {
         let mut t: Tree<u32> = Tree::new_spatial(&ext([0.0; 3], [10.0; 3]));
         for i in 0..30u32 {
@@ -476,6 +537,56 @@
             ));
             assert!(short.is_disabled());
         }
+    }
+
+    #[test]
+    fn spatial_tree_insert_split_and_objects_in_box_preserve_all_items() {
+        let root_box = ext([0.0; 3], [64.0; 3]);
+        let mut tree: Tree<usize> = Tree::new_spatial(&root_box);
+        let mut boxes = Vec::new();
+        for i in 0..64usize {
+            let x = (i % 8) as f64 * 8.0;
+            let y = ((i / 8) % 8) as f64 * 8.0;
+            let b = ext([x + 0.5, y + 0.5, 0.5], [x + 7.5, y + 7.5, 7.5]);
+            boxes.push(b);
+            tree.add_to_spatial_tree(&b, Some(i), NodeGeomType::Default)
+                .unwrap();
+        }
+        assert!(tree.all_tree_nodes().len() > 1, "expected spatial splits");
+        assert_eq!(tree.object_list().unwrap().len(), 64);
+
+        let query = ext([10.0, 10.0, 0.0], [35.0, 45.0, 10.0]);
+        let mut got: Vec<usize> = tree
+            .objects_in_box(&query)
+            .unwrap()
+            .into_iter()
+            .flatten()
+            .collect();
+        got.sort_unstable();
+        let expected: Vec<usize> = boxes
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| !b.are_disjoint(&query, 0.0))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(got, expected);
+
+        // Mutating the root's aux_type away from ObjectList must prevent splitting without
+        // mutating split links or detaching objects.
+        let mut bad: Tree<usize> = Tree::new_spatial(&root_box);
+        let root_id = bad.top_id("test").unwrap();
+        bad.node_mut(root_id).unwrap().aux_type = AuxDataType::None;
+        let mut split_err = None;
+        for i in 0..16usize {
+            let b = ext([0.0, 0.0, 0.0], [64.0, 64.0, 64.0]);
+            if let Err(e) = bad.add_to_spatial_tree(&b, Some(i), NodeGeomType::Default) {
+                split_err = Some(e);
+                break;
+            }
+        }
+        assert!(matches!(split_err, Some(SolidError::InvalidInput { .. })));
+        assert_eq!(bad.all_tree_nodes().len(), 1);
+        assert!(bad.node(root_id).unwrap().list_head().is_some());
     }
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

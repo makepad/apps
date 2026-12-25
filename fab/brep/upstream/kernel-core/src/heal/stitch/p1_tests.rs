@@ -675,4 +675,49 @@
         assert!(k.context.user_notify_callback().is_some());
     }
 
+    #[test]
+    fn stitch_vertex_pairs_preserves_closed_sphere_pole() {
+        use crate::primitive::api_primitives::create_sphere;
+        use crate::topology::brep::p2::make_shell_vertex_topology;
+
+        let center = Point3::new(50.0, 0.0, 0.0);
+        let r = 2.5;
+        let north = Point3::new(50.0, 0.0, r);
+        let off_pole = Point3::new(50.0 + 3.74e-6, 1.0e-8, r - 2.8e-12);
+
+        for pole_in_keep_list in [true, false] {
+            let mut k = Kernel::default();
+            let mut b = create_sphere(&mut k, center, r).unwrap();
+            b.set_editing_enabled(true);
+            let pole_v = b
+                .vertex_list()
+                .iter()
+                .copied()
+                .find(|&v| b.vertex(v).unwrap().point.distance(north) < 1e-9)
+                .expect("north pole vertex");
+            let inf = b.infinite_region();
+            let (_, off_v) = make_shell_vertex_topology(&mut b, inf).unwrap();
+            b.vertex_mut(off_v).unwrap().point = off_pole;
+            b.vertex_mut(off_v).unwrap().tolerance = 1e-6;
+
+            let mut callback = DefaultStitchCallback::new();
+            let mut stitch = Stitch::new(&mut callback, 1e-4, false, false);
+            let (mut list1, mut list2) = if pole_in_keep_list {
+                (vec![Some(pole_v)], vec![Some(off_v)])
+            } else {
+                (vec![Some(off_v)], vec![Some(pole_v)])
+            };
+            let out = stitch
+                .stitch_vertex_pairs(&mut k, &mut b, &mut list1, &mut list2)
+                .unwrap();
+            assert_eq!(out.processed.len(), 1);
+            let survivor = out.processed[0];
+            assert!(
+                b.vertex(survivor).unwrap().point.distance(north) < 1e-12,
+                "pole_in_keep_list={pole_in_keep_list}: survivor moved to {:?}",
+                b.vertex(survivor).unwrap().point
+            );
+        }
+    }
+
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

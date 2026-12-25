@@ -134,8 +134,15 @@
             h.extent,
             Extent3d::from_bounds(0.5, 0.5, 0.0, 0.75, 1.0, 1.0)
         );
-        // below the box: the unsigned conversion wraps, then clamps high
-        let h = v.map_point_to_voxel(Vec3::new(-2.0, 0.1, 0.1)).unwrap();
+        // before the box: the nearest voxel, the first along that axis (SCX catalogue 148:
+        // it was the last, ix 3, across the box); past it: the last
+        for x in [-0.1, -0.3, -2.0] {
+            let h = v.map_point_to_voxel(Vec3::new(x, 0.1, 0.1)).unwrap();
+            assert_eq!((h.ix, h.iy, h.iz, h.index), (0, 0, 0, 0), "x {x}");
+        }
+        let h = v.map_point_to_voxel(Vec3::new(0.6, -5.0, 3.0)).unwrap();
+        assert_eq!((h.ix, h.iy, h.iz), (2, 0, 0));
+        let h = v.map_point_to_voxel(Vec3::new(9.0, 0.1, 0.1)).unwrap();
         assert_eq!(h.ix, 3);
         assert_eq!(v.map_voxel_index_to_indices(6).unwrap(), (2, 1, 0));
         let u: ObjsInVoxels<u32> = ObjsInVoxels::new(2, 2, 2, None, 0).unwrap();

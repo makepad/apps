@@ -148,6 +148,35 @@
         assert_eq!((c.polls(), d.polls()), (Some(2), Some(2)));
     }
 
+    /// Work beside the caller answers through `join`, counts its polls on the caller's token,
+    /// and, dropped unjoined, stops at its next poll without the caller's token firing.
+    #[test]
+    fn work_beside_answers_counts_its_polls_and_stops_when_dropped() {
+        let mut k = Kernel::default();
+        assert_eq!(k.spawn_beside(|_| 7).join(), Some(7));
+
+        let counted = CancelToken::after_polls(u64::MAX);
+        k.set_cancel_token(counted.clone());
+        let polled = k.spawn_beside(|view| view.check_cancelled("kernel::test"));
+        assert_eq!(polled.join(), Some(Ok(())));
+        assert_eq!(counted.polls(), Some(1));
+
+        let (started, ready) = std::sync::mpsc::channel();
+        let (stopped, done) = std::sync::mpsc::channel();
+        let beside = k.spawn_beside(move |view| {
+            let _ = started.send(());
+            while view.check_cancelled("kernel::test").is_ok() {
+                std::thread::yield_now();
+            }
+            let _ = stopped.send(());
+        });
+        ready.recv().unwrap();
+        drop(beside);
+        done.recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap();
+        assert!(!k.is_cancelled());
+    }
+
     #[test]
     fn cancel_token_round_trip() {
         let mut k = Kernel::default();
@@ -357,6 +386,32 @@
             .check_cancelled("query")
             .is_err_and(|e| matches!(e, SolidError::Cancelled { .. })));
         assert_eq!(token.polls(), Some(0));
+    }
+
+    #[test]
+    fn diagnostic_query_observes_external_cancel_without_spending_fuel() {
+        let fuel = CancelToken::with_fuel(1);
+        let stop = CancelToken::new();
+        let mut kernel = Kernel::default();
+        kernel.set_cancel_token(fuel.either(&stop));
+        kernel.with_diagnostic_query(|query| {
+            for _ in 0..3 {
+                assert!(query.check_cancelled("diagnostic").is_ok());
+            }
+            assert!(kernel.check_cancelled("geometry").is_ok());
+            assert!(kernel
+                .check_cancelled("geometry")
+                .is_err_and(|e| e.is_out_of_fuel()));
+            assert!(query
+                .check_cancelled("diagnostic")
+                .is_err_and(|e| e.is_out_of_fuel()));
+            stop.cancel();
+            assert!(matches!(
+                query.check_cancelled("diagnostic"),
+                Err(SolidError::Cancelled { .. })
+            ));
+        });
+        assert_eq!(fuel.polls(), Some(2));
     }
 
     #[test]

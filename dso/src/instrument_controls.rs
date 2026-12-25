@@ -111,18 +111,21 @@ impl Instrument {
         display_appearance::save_numbers(visible)
     }
 
-    const DOUBLE_TAP_TIME: Duration = Duration::from_millis(350);
+    /// Seconds between the taps by the window's own clock, however late a slow frame reads them.
+    const DOUBLE_TAP_TIME: f64 = 0.4;
+    /// Fingers land this far apart on the 7" panel, also across the line between two panes.
+    const DOUBLE_TAP_REACH: f64 = 40.;
 
-    pub(super) fn plot_tap(&mut self, now: Instant, pos: Vec2d) {
-        let channel = self.selected_channel();
-        if let Some((first, origin, previous)) = self.pending_plot_tap.take() {
-            if now.duration_since(first) <= Self::DOUBLE_TAP_TIME && origin.distance(&pos) <= 16.0 && previous == channel {
+    /// A tap on the scope screen, on whichever pane. The second one opens Settings.
+    pub(super) fn plot_tap(&mut self, time: f64, pos: Vec2d) {
+        if let Some((first, origin)) = self.pending_plot_tap.take() {
+            if time - first <= Self::DOUBLE_TAP_TIME && origin.distance(&pos) <= Self::DOUBLE_TAP_REACH {
                 self.set_trigger_menu(false);
                 self.set_focus(false);
                 return;
             }
         }
-        self.pending_plot_tap = Some((now, pos, channel));
+        self.pending_plot_tap = Some((time, pos));
     }
 
     pub(super) fn set_generator_menu(&mut self, open: bool) {

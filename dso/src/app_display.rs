@@ -1,8 +1,5 @@
 use super::*;
 
-/// The plot alone still shows its Settings button: in a window or on a web page nothing else
-/// tells of the double tap that opens the controls. On the scope it hides after its hint.
-const KEEPS_SETTINGS_BUTTON: bool = cfg!(any(target_os = "macos", target_arch = "wasm32"));
 /// How soon the app ticks by itself when no frame is asked for.
 const UNSEEN_TICK: Duration = Duration::from_millis(100);
 
@@ -120,7 +117,6 @@ impl App {
     }
 
     pub(super) fn start(&mut self, cx: &mut Cx) {
-        self.controls_hint_until = Some(Instant::now() + Duration::from_secs(3));
         let mut state = Instrument::default();
         state.theme=display_appearance::Theme::load();
         state.overlays_visible = display_appearance::load_numbers();
@@ -305,14 +301,14 @@ impl App {
             motion.window_size = size;
             let split_header = !self.panel.widget(cx, ids!(global_actions)).is_empty();
             for (id, min_width) in [(ids!(settings_quickbar), 890.), (ids!(views_strip), 760.), (ids!(time_controls), 480.), (ids!(display_shortcuts), 560.),
-                (ids!(network_main), 690.), (ids!(replay_columns), 690.), (ids!(pair_columns), 500.)] {
+                (ids!(network_main), 690.), (ids!(replay_columns), 690.), (ids!(web_lan_row), 400.), (ids!(web_link_row), 400.), (ids!(pair_qr), 400.)] {
                 if let Some(mut body) = self.panel.view(cx, id).borrow_mut() {
                     body.layout.flow = if w < min_width { Flow::Down } else { Flow::right() };
                 }
             }
             for (id, min_width) in [(ids!(settings_columns), 690.), (ids!(view_tools), 600.), (ids!(logic_pods), 540.), (ids!(trigger_main), 700.),
                 (ids!(system_setup), 710.), (ids!(acquisition_settings), 600.), (ids!(screen_controls), 640.), (ids!(wave_controls), 640.),
-                (ids!(usb_cards), 540.)] {
+                (ids!(usb_cards), 540.), (ids!(remote_cards), 820.)] {
                 stack_cards(&self.panel.view(cx, id), w < min_width);
             }
             stack_tiles(&self.panel.view(cx, ids!(gallery)), w < 560.);
@@ -559,7 +555,6 @@ impl App {
         let active_meter = state.meter();
         let meter = active_meter && !native_plot && enabled.iter().filter(|v| **v).count() <= 1;
         let focus = state.focus;
-        let overlays_visible = state.overlays_visible;
         let touch_locked = state.touch_locked;
         let waterfall = mode.is_3d();
         let page = self.settings_page(state);
@@ -587,8 +582,6 @@ impl App {
         let panes = self.panes(cx, enabled_mask != 0, fps_visible);
         let dirty = dirty || self.shown_panes != Some(panes);
         let state = inst(cx);
-        let hide_hint = self.controls_hint_until.is_some_and(|until| Instant::now() >= until);
-        if hide_hint { self.controls_hint_until = None; }
         if dirty {
             let trace_colors = state.trace_colors;
             self.panel.widget(cx, ids!(touch_unlock)).set_visible(cx, touch_locked);
@@ -599,14 +592,10 @@ impl App {
                 self.unlock_contact = None;
                 if let Some(mut plot) = self.panel.widget(cx, ids!(plot)).borrow_mut::<plot::DsoPlot>() { plot.cancel_swipe(cx); }
             }
-            let controls_toggle = self.panel.widget(cx, ids!(controls_toggle));
             self.panel.widget(cx, ids!(fps_badge)).set_visible(cx, fps_visible);
-            controls_toggle.set_text(cx, if focus { "Settings" } else { "Close" });
-            let show_settings = inst(cx).raw.source.is_none();
-            let controls_shown = show_settings && (!self.has_settings_modal || focus) &&
-                (!focus || panes.usb_has_settings_key()
-                    || overlays_visible && (KEEPS_SETTINGS_BUTTON || meter || self.controls_hint_until.is_some()));
-            controls_toggle.set_visible(cx, controls_shown);
+            // The scope has the whole screen; a double tap opens Settings. A drawer needs its way back.
+            let closes_drawer = !focus && !self.has_settings_modal && inst(cx).raw.source.is_none();
+            self.panel.widget(cx, ids!(controls_toggle)).set_visible(cx, closes_drawer);
             if let Some(mut plot) = self.panel.widget(cx, ids!(plot)).borrow_mut::<plot::DsoPlot>() {
                 plot.set_trace_colors(trace_colors);
                 for i in 0..4 {
@@ -765,9 +754,6 @@ impl App {
         }
         if usb_page && (dirty || self.last_labels.is_none_or(|t| t.elapsed() >= Duration::from_millis(150))) { self.show_usb_settings(cx); }
         self.show_usb(cx, panes);
-        if !KEEPS_SETTINGS_BUTTON && !dirty && hide_hint && focus && !meter && !panes.usb_has_settings_key() {
-            self.panel.widget(cx, ids!(controls_toggle)).set_visible(cx, false);
-        }
         let selection = trigger.map(|t| (t.sweep, t.source, t.slope));
         if menu && (dirty || selection != self.trigger_selection) {
             self.trigger_selection = selection;

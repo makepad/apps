@@ -627,6 +627,14 @@ impl App {
             !terminal.is_empty() && cx.has_key_focus(terminal)
         }
     }
+    /// Whether a point of the USB pane belongs to one of its deck's controls, whose taps are the device's.
+    pub(super) fn on_usb_control(&self, cx: &mut Cx, at: Vec2d) -> bool {
+        if !inst(cx).usb_gadget.open { return false; }
+        let mode = inst(cx).usb_gadget.deck.mode;
+        let deck = self.panel.widget(cx, if mode == Mode::Serial { ids!(usb_soft_keys) } else { ids!(usb_deck) });
+        let r = deck.area().rect(cx);
+        deck.visible() && r.contains(at) && inst(cx).usb_gadget.deck.cell_at(at - r.pos).is_some()
+    }
     /// Arrange the pane's bars and drawer for its size: a full screen, a half or a wide strip.
     pub(super) fn fit_usb(&mut self, cx: &mut Cx, panes: Panes) {
         const BAR: f64 = 44.;

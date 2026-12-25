@@ -3,8 +3,7 @@
 #![forbid(unsafe_code)]
 use super::*;
 
-/// The Settings button over the top right corner, with its margins.
-const SETTINGS_KEY: f64 = 108.;
+/// The FPS badge over the top right corner, with its margins.
 const FPS_BADGE: f64 = 70.;
 /// The window's own buttons over the top left corner on macOS.
 const WINDOW_KEYS: f64 = 76.;
@@ -38,17 +37,8 @@ impl Panes {
             (_, false) => dvec2(size.x, size.y * 0.6),
         };
         let left = if cfg!(target_os = "macos") && !signals { WINDOW_KEYS } else { 0. };
-        let right = match (signals && !beside, fps) {
-            (true, _) => 0.,
-            (_, false) => SETTINGS_KEY,
-            (_, true) => SETTINGS_KEY + FPS_BADGE,
-        };
+        let right = if fps && (beside || !signals) { FPS_BADGE } else { 0. };
         Self { traces, logic, usb, beside, usb_size, usb_inset: (left, right) }
-    }
-
-    /// The Settings button lies on the USB pane, which has no double tap to open them.
-    pub fn usb_has_settings_key(&self) -> bool {
-        self.usb && self.usb_inset.1 > 0.
     }
 }
 
@@ -82,16 +72,16 @@ mod tests {
 
     #[test]
     fn the_usb_pane_follows_the_channel_layout() {
-        let panes = |layout, size, analog, logic, usb| Panes::new(layout, size, analog, logic, usb, false);
+        let panes = |layout, size, analog, logic, usb| Panes::new(layout, size, analog, logic, usb, true);
         use ChannelLayout::*;
         let idle = panes(Grid, LCD, false, false, false);
-        assert!(idle.traces && !idle.usb && !idle.usb_has_settings_key());
+        assert!(idle.traces && !idle.usb);
         let solo = panes(Rows, LCD, false, false, true);
-        assert!(!solo.traces && solo.usb_size == LCD && solo.usb_has_settings_key());
+        assert!(!solo.traces && solo.usb_size == LCD && solo.usb_inset.1 == FPS_BADGE);
         let grid = panes(Grid, LCD, true, false, true);
-        assert!(grid.traces && grid.beside && grid.usb_size == dvec2(512., 600.) && grid.usb_has_settings_key());
+        assert!(grid.traces && grid.beside && grid.usb_size == dvec2(512., 600.) && grid.usb_inset.1 == FPS_BADGE);
         let rows = panes(Rows, LCD, true, true, true);
-        assert!(!rows.beside && rows.usb_size == dvec2(1024., 360.) && !rows.usb_has_settings_key());
+        assert!(!rows.beside && rows.usb_size == dvec2(1024., 360.) && rows.usb_inset.1 == 0.);
         let logic = panes(Columns, LCD, false, true, true);
         assert!(!logic.traces && logic.logic && logic.beside);
         assert!(!panes(Grid, dvec2(390., 800.), true, false, true).beside);
@@ -105,16 +95,16 @@ mod tests {
         let rect = |cx: &Cx, app: &App, id: LiveId| app.panel.widget(cx, &[id]).area().rect(cx);
         inst(&mut cx).usb_channel(true);
         app.tick(&mut cx, true);
-        // Only USB is on: it has the scope screen, and the Settings button stays reachable.
+        // Only USB is on: it has the whole scope screen, with no button over it.
         assert!(shown(&cx, &app, id!(instrument_workspace)) && shown(&cx, &app, id!(usb_gadget_workspace)));
-        assert!(!shown(&cx, &app, id!(signal_panes)) && shown(&cx, &app, id!(controls_toggle)));
+        assert!(!shown(&cx, &app, id!(signal_panes)) && !shown(&cx, &app, id!(controls_toggle)));
         frame(&mut cx, &app.panel);
         assert_eq!(rect(&cx, &app, id!(usb_gadget_workspace)).size, LCD);
         for (layout, usb, plot) in [
             (ChannelLayout::Grid, (512., 0., 512., 600.), (512., 600.)),
             (ChannelLayout::Rows, (0., 240., 1024., 360.), (1024., 240.)),
         ] {
-            let panes = Panes::new(layout, LCD, true, false, true, false);
+            let panes = Panes::new(layout, LCD, true, false, true, true);
             app.show_panes(&mut cx, panes);
             app.fit_usb(&mut cx, panes);
             cx.redraw_all();
@@ -122,7 +112,7 @@ mod tests {
             let r = rect(&cx, &app, id!(usb_gadget_workspace));
             assert_eq!((r.pos.x, r.pos.y, r.size.x, r.size.y), usb, "{layout:?}");
             assert_eq!(rect(&cx, &app, id!(scope_panel)).size, dvec2(plot.0, plot.1), "{layout:?}");
-            // Every control of the pane lies inside it, clear of the Settings button.
+            // Every control of the pane lies inside it, clear of the FPS badge.
             for id in [id!(usb_connect), id!(usb_debug), id!(usb_piano), id!(usb_composite), id!(usb_deck)] {
                 let c = rect(&cx, &app, id);
                 assert!(c.size.y > 20. && c.pos.x >= r.pos.x && c.pos.x + c.size.x <= r.pos.x + r.size.x, "{id:?} {c:?}");

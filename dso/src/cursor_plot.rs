@@ -122,7 +122,7 @@ pub(super) struct CursorDrag {
     channel: Channel,
     scale: Scale,
     index: usize,
-    digit: DigitId,
+    pub(super) digit: DigitId,
     pane: Rect,
     viewport: Rect,
     context: SwipeContext,

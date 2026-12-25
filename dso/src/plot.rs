@@ -1216,7 +1216,7 @@ impl DsoPlot {
         let mode_name = Preset::Wave(mode).label();
         let native_inset = if at_window_origin && cfg!(target_os = "macos") { 90.0 } else { 10.0 };
         let mut start = dvec2(plot.pos.x + native_inset, plot.pos.y + 9.0);
-        let mut available = plot.size.x - native_inset - 106.0;
+        let mut available = plot.size.x - native_inset - 80.0;
         if available < 270.0 {
             start = dvec2(plot.pos.x + 10.0, plot.pos.y + 44.0);
             available = plot.size.x - 20.0;
@@ -1629,7 +1629,8 @@ impl DsoPlot {
     pub fn finish_swipe(&mut self, cx: &mut Cx, pos: Vec2d, digit: Option<DigitId>, cancelled: bool, tap: bool) -> bool {
         // Some platforms coalesce the final move into the release.
         if !cancelled { self.move_swipe(cx, pos, digit); }
-        if self.end_cursor_drag(digit) { return true; }
+        let on_cursor = self.cursor_drag.is_some_and(|drag| Some(drag.digit) == digit);
+        if self.end_cursor_drag(digit) { return !(tap && on_cursor); }
         let Some(s) = self.swipe.as_mut() else { return false; };
         if s.digit != digit { return true; }
         match s.phase {

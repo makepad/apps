@@ -3,7 +3,7 @@ use mod.widgets.*
 use mod.dso.instrument_styles.*
 use mod.dso.panel_styles.*
 
-mod.dso.panels.meter_panel = Face{visible: false width: Fill height: Fill flow: Down
+mod.dso.panels.meter_panel = Face{visible: false width: Fill height: Fill flow: Down cursor: MouseCursor.Default grab_key_focus: false
     padding: Inset{left: 36 right: 24 top: 54 bottom: 24} spacing: 5
     View{width: 1 height: Fill}
     meter_channel := Caption{text: "INPUT  /  METER"}

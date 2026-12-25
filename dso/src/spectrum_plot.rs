@@ -932,7 +932,7 @@ impl DsoPlot {
         };
         let run = match trigger { TriggerStatus::Stopped => "STOP", TriggerStatus::Waiting => "WAIT", _ => "RUN" };
         let headers = [label.to_owned(), run.to_owned(), format!("{title} · {}", spectrum.source.label()), peak];
-        let right_inset = if at_origin { 108.0 } else { 10.0 };
+        let right_inset = if at_origin { 80.0 } else { 10.0 };
         let mut x = header.x;
         for (idx, text) in headers.iter().enumerate() {
             let w = Self::text_width(&self.draw_readout, cx, text);

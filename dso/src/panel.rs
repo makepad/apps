@@ -101,6 +101,14 @@ impl PanelKeys {
     }
 }
 
+/// How long the panel's reader may sleep: for good, unless a held key waits for its chord.
+#[cfg(any(makepad_os, test))]
+fn sleep_ms(pending: Option<(usize, Instant)>, now: Instant) -> u32 {
+    pending.map_or(u32::MAX, |(_, until)| {
+        until.saturating_duration_since(now).as_nanos().div_ceil(1_000_000).min(u32::MAX as u128) as u32
+    })
+}
+
 // A held single must resolve when the UART is silent. Poll only while one is
 // pending; the ordinary reader otherwise sleeps in read() as before.
 #[cfg(not(makepad_os))]
@@ -195,6 +203,18 @@ mod tests {
     }
 
     #[test]
+    fn the_reader_sleeps_for_good_unless_a_held_key_waits_for_its_chord() {
+        let mut wire = Wire::new();
+        assert_eq!(sleep_ms(wire.keys.pending, wire.start), u32::MAX);
+        wire.key(0, 2, 0x15);
+        assert_eq!(sleep_ms(wire.keys.pending, wire.start), 650);
+        assert_eq!(sleep_ms(wire.keys.pending, wire.start + Duration::from_micros(649_500)), 1, "never early");
+        assert_eq!(sleep_ms(wire.keys.pending, wire.start + Duration::from_millis(700)), 0);
+        wire.key(20, 3, 0);
+        assert_eq!(sleep_ms(wire.keys.pending, wire.start), u32::MAX);
+    }
+
+    #[test]
     fn horizontal_menu_toggles_once_per_press_and_preserves_knob_and_trigger_menu() {
         let mut wire = Wire::new();
         wire.key(0, 4, 0x15);
@@ -240,6 +260,7 @@ mod tests {
 #[cfg(makepad_os)]
 extern "C" {
     fn __mkp_dho900_panel_read(out: *mut u8, cap: usize) -> isize;
+    fn __mkp_dho900_panel_wait(timeout_ms: u32) -> i32;
     fn __mkp_dho900_panel_write(data: *const u8, len: usize) -> isize;
 }
 
@@ -253,18 +274,14 @@ pub(super) fn start(send: SyncSender<Request>) {
             if name != "release" { eprintln!("DSO front panel: {name} {delta}"); }
             if send.send(Request::Panel { code: name, delta }).is_ok() { SignalToUI::set_ui_signal(); }
         };
-        loop {
+        // Refused once another run of the app has the panel, and for good.
+        while unsafe { __mkp_dho900_panel_wait(sleep_ms(keys.pending, Instant::now())) } >= 0 {
             let n = unsafe { __mkp_dho900_panel_read(bytes.as_mut_ptr(), bytes.len()) };
             if n > 0 {
                 buf.extend_from_slice(&bytes[..(n as usize).min(bytes.len())]);
                 decode(&mut buf, |name, delta| keys.event(name, delta, Instant::now(), &mut emit));
-            } else {
-                if let Some((_, until)) = keys.pending {
-                    if Instant::now() >= until {
-                        keys.single(&mut emit);
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(8));
+            } else if keys.pending.is_some_and(|(_, until)| Instant::now() >= until) {
+                keys.single(&mut emit);
             }
         }
     });

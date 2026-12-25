@@ -6,15 +6,24 @@ use mod.dso.panel_styles.*
 mod.dso.panels.bus_panel = Section{visible: false spacing: 1
     ControlGroup{bus_back := Key{text: "‹  Logic"} bus_title := SectionTitle{width: Fill text: "Bus decode"}}
     bus_commands := Choices{bus_proto := Choice{text: "I2C"} bus_config := Choice{text: "Inputs & format"} bus_capture := Choice{text: "Capture & decode"}}
-    bus_controls := Section{visible: false
-        bus_source := Choice{text: "Digital pod"}
-        Choices{bus_data := Choice{text: "SDA   D0"} bus_clock := Choice{text: "SCL   D1"} bus_cs := Choice{text: "CS   D2"}}
+    bus_picker := Section{visible: false spacing: 1
+        Choices{bus_p0 := Choice{text: "I2C"} bus_p1 := Choice{text: "SPI"} bus_p2 := Choice{text: "UART"} bus_p3 := Choice{text: "1-Wire"} bus_p4 := Choice{text: "CAN"}}
+        Choices{bus_p5 := Choice{text: "LIN"} bus_p6 := Choice{text: "I2S"} bus_p7 := Choice{text: "SWD"} bus_p8 := Choice{text: "WS2812"} bus_p9 := Choice{text: "PWM/DShot"}}
+        Choices{bus_p10 := Choice{text: "JTAG"} bus_p11 := Choice{text: "USB"} bus_p12 := Choice{text: "CAN FD"} bus_p13 := Choice{text: "QSPI"} bus_p14 := Choice{text: "Parallel"}}
+        Choices{bus_p15 := Choice{text: "Quadrature"} bus_p16 := Choice{text: "IR remote"} bus_p17 := Choice{text: "Manchester"} bus_p18 := Choice{text: "MDIO"} bus_p19 := Choice{text: "Modbus RTU"}}
+        Choices{bus_p20 := Choice{text: "DMX512"} bus_p21 := Choice{text: "PS/2"} bus_p22 := Choice{text: "SD over SPI"}}
+    }
+    bus_controls := Section{visible: false spacing: 1
+        bus_pins0 := Choices{bus_pin0 := Choice{text: "SDA   D0"} bus_pin1 := Choice{text: "SCL   D1"} bus_pin2 := Choice{visible: false text: ""} bus_pin3 := Choice{visible: false text: ""}}
+        bus_pins1 := Choices{visible: false bus_pin4 := Choice{visible: false text: ""} bus_pin5 := Choice{visible: false text: ""} bus_pin6 := Choice{visible: false text: ""} bus_pin7 := Choice{visible: false text: ""}}
+        bus_pins2 := Choices{visible: false bus_pin8 := Choice{visible: false text: ""} bus_pin9 := Choice{visible: false text: ""} bus_pin10 := Choice{visible: false text: ""} bus_pin11 := Choice{visible: false text: ""}}
+        bus_pins3 := Choices{visible: false bus_pin12 := Choice{visible: false text: ""} bus_pin13 := Choice{visible: false text: ""} bus_pin14 := Choice{visible: false text: ""} bus_pin15 := Choice{visible: false text: ""}}
+        Choices{bus_in_pod := Choice{text: "Digital"} bus_in_scope := Choice{text: "Analog"} bus_in_pair := Choice{text: "Differential"} bus_in_off := Choice{visible: false text: "Not used"}
+            bus_in_prev := StepKey{text: "‹"} bus_in_next := StepKey{text: "›"}}
         bus_threshold_row := ControlGroup{visible: false bus_threshold := Ink{width: Fill} bus_threshold_down := StepKey{text: "−"} bus_threshold_up := StepKey{text: "+"}}
-        bus_spi_settings := Choices{visible: false bus_spi_mode := Choice{text: "Mode 0"} bus_cs_level := Choice{text: "Select low"}}
-        bus_uart_settings := Section{visible: false
-            Choices{bus_baud := Choice{text: "115200 baud"} bus_uart_bits := Choice{text: "8 bits"} bus_uart_stop := Choice{text: "1 stop"}}
-            Choices{bus_uart_parity := Choice{text: "Parity none"} bus_uart_invert := Choice{text: "Idle high"}}
-        }
+        bus_level_row := Choices{visible: false bus_auto := Choice{text: "Auto levels"} bus_preset := Choice{text: "Logic family"} bus_hysteresis := Choice{text: "Hysteresis"}}
+        bus_params0 := Choices{bus_param0 := Choice{text: ""} bus_param1 := Choice{text: ""} bus_param2 := Choice{text: ""}}
+        bus_params1 := Choices{visible: false bus_param3 := Choice{text: ""} bus_param4 := Choice{text: ""} bus_param5 := Choice{text: ""}}
     }
     bus_status := Ink{width: Fill text: ""}
     bus_events_table := Section{visible: false spacing: 1

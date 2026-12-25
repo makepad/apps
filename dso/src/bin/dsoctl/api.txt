@@ -187,7 +187,10 @@ recorded bus.
 
   bus_protocol(name)
   bus_inputs(source, data, clock, select)
-  bus_threshold(volts)
+  bus_pin(name, input, threshold, hysteresis)
+  bus_param(name, value)
+  bus_threshold(volts, hysteresis)
+  bus_auto_threshold()
   bus_spi(mode, cs_high)
   bus_uart(baud, bits, parity, stops, idle_low)
   bus_capture()
@@ -195,6 +198,59 @@ recorded bus.
   bus_find(query)
   bus_export()
   bus_event(index)
+
+Protocols are I2C, SPI, UART, 1-Wire, CAN, LIN, I2S, SWD, WS2812, PWM/DShot, JTAG, USB,
+CAN FD, QSPI, Parallel, Quadrature, IR remote, Manchester, MDIO, Modbus RTU, DMX512, PS/2
+and SD over SPI. Each keeps its own pins and settings. status().bus.pins and
+status().bus.settings list those of the selected one. bus_inputs sets the first three pins
+from one kind of input.
+
+bus_pin sets one pin, such as "SDA" or "MISO", to "D0" through "D15", "CH1" through
+"CH4", a pair such as "CH1-CH2", or "off" for an optional pin. Digital and analog pins
+can be mixed within one acquisition. Threshold and hysteresis are volts and optional.
+bus_auto_threshold measures both for every analog pin.
+
+bus_param takes a setting's shown text or its number. A baud or bitrate of 0 is
+measured from the signal.
+
+  I2C        pec (0, 1)
+  SPI        mode (0-3), cs_high (0, 1), bits (4-32), order (0 MSB first, 1 LSB first)
+  UART       baud, bits (5-9), parity (0 none, 1 even, 2 odd), stop_halves (2-4),
+             idle_low (0, 1), order (0 LSB first, 1 MSB first)
+  1-Wire     overdrive (0, 1)
+  CAN        bitrate, sample_point (50, 62, 75, 80, 87), dominant (0 auto, 1 low, 2 high)
+  LIN        baud, checksum (0 any, 1 classic, 2 enhanced)
+  I2S        format (0 Philips, 1 left-justified, 2 right-justified), bits (16, 24, 32),
+             left (0 auto, 1 WS low, 2 WS high)
+  SWD        turnaround (1-4)
+  WS2812     order (0 GRB, 1 RGB, 2 GRBW, 3 RGBW), khz (800, 400)
+  PWM/DShot  mode (0 PWM, 150, 300, 600 for DShot), invert (0, 1)
+  JTAG       from (0 starts in Run-Test/Idle, 1 wait for a reset), states (0, 1 to list
+             each state)
+  USB        speed (0 auto, 1 low, 2 full)
+  CAN FD     bitrate, data_bitrate, sample_point (50, 62, 75, 80, 87),
+             data_point (50, 62, 70, 75, 80, 87), dominant (0 auto, 1 low, 2 high),
+             crc (0 ISO, 1 non-ISO)
+  QSPI       lanes (0 auto, 111, 112, 122, 114, 144), address (0 auto, 24, 32),
+             dummy (0 auto, 255 none, 2, 4, 6, 8, 10), cs_high (0, 1)
+  Parallel   clock (0 every change, 1 rising, 2 falling, 3 either edge),
+             enable (0 none, 1 high, 2 low), bits (1-16), settle (1, 2, 4, 8, 16 samples)
+  Quadrature count (4, 2, 1), pulses (cycles of A in one turn), direction (0 A first is
+             clockwise, 1 B first), index (0 resets the count, 1 keeps it)
+  IR remote  protocol (0 any, 1 NEC, 2 RC-5, 3 SIRC), active (0 auto, 1 low, 2 high)
+  Manchester bitrate, convention (0 IEEE 802.3, 1 Thomas), bits (1-64),
+             order (0 MSB first, 1 LSB first)
+  MDIO       preamble (32 full, 1 short)
+  Modbus RTU baud, parity (0 none, 1 even, 2 odd), stop_halves (2-4), idle_low (0, 1)
+  DMX512     idle_low (0, 1)
+  PS/2       device (0 keyboard, 1 mouse, 2 wheel mouse, 3 plain bytes)
+  SD over SPI  crc (0 as the card checks it, 1 check every CRC)
+
+QSPI knows the usual flash opcodes. Its lanes setting is for others. The address setting is
+for a device in 4-byte mode, and dummy for one set to other dummy clocks.
+
+The Parallel pins are B0 to B13, EN/B14 and CLK/B15. A bus that uses all 16 bits has no pin
+left for a clock and is read at every change.
 
 Frequency response and waveform replay
 

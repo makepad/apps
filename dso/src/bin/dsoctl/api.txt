@@ -46,6 +46,10 @@ themes() lists available names. theme() reads the current theme.
 System → Numbers controls plot readouts. numbers_mode() returns "on" or "off".
 Use numbers_mode("off") or overlays_visible(false) to hide readouts. Single taps
 select the pane for the dials. A double tap anywhere on the scope screen opens Settings.
+ui_mode() returns "auto", "desktop" or "touch"; ui_mode("desktop") puts the bench
+around the signals and ui_mode("touch") the pages for the 7-inch screen. Auto shows
+the bench in windows at least 1050 wide, never on the built-in screen. The choice is
+kept. status().ui_mode reads it and status().ui_layout the layout in use.
 usb_device_open(true, "keyboard") turns the USB channel on: a pane beside the
 traces that is the device on the rear USB port. Devices are piano, keyboard,
 touchpad, gamepad, serial, media and composite. false detaches it.
@@ -59,6 +63,7 @@ touchpad, gamepad, serial, media and composite. false detaches it.
   screen_sync(enabled)
   themes()
   theme(name)
+  ui_mode(value)
   view(value)
   render_mode(value)
   channel_layout(value)

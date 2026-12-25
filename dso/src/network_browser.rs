@@ -56,6 +56,26 @@ fn public_part(link: &str) -> String {
 
 const NEEDS_TAP: &str = "Tap Show Link on the scope touchscreen to create a remote link";
 
+impl Instrument {
+    /// The page's address on this network, the single-use link with its state, and whether that exists.
+    pub(crate) fn browser_access(&self) -> (Option<String>, (String, String, bool), Option<String>) {
+        if self.viewer { return (None, describe(&LinkPhase::Off), None); }
+        let LinkState { phase, url } = remote().link().unwrap_or(LinkState { phase: LinkPhase::Off, url: None });
+        (named_address().or_else(|| remote().address(own_address(None))), describe(&phase), url)
+    }
+
+    /// Makes or ends the link from the bench. It hands out control, so on the instrument itself it
+    /// takes the tap that the touch layout checks.
+    pub(crate) fn bench_link(&self, make: bool) -> Result<(), String> {
+        if !make { remote().end_link(); return Ok(()); }
+        if self.viewer { return Err("Open Remote on the scope this window shows".into()); }
+        if cfg!(makepad_os) || self.network.local || std::env::var_os("MAKEPAD_DSO_PANEL").is_some() {
+            return Err("Make the link in the Touch layout: System, Remote".into());
+        }
+        remote().new_link(own_address(None)).map_err(|e| format!("Browser link: {e}"))
+    }
+}
+
 impl App {
     /// Marks the page for an update when the section would read differently.
     pub(super) fn tick_browser(&self, cx: &mut Cx) {

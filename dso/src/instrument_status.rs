@@ -220,7 +220,13 @@ pub(super) fn status(vm: &mut ScriptVm) -> ScriptValue {
     vm.set_value_def(obj, id_lut!(render_mode), mode_name);
     vm.set_value_def(obj, id_lut!(waterfall), mode.is_3d());
     vm.set_value_def(obj, id_lut!(waterfall_depth), depth);
-    let show_fps = vm.with_cx(|cx| cx.get_global_ref::<Instrument>().is_some_and(|s| s.show_fps));
+    let (ui_mode, desktop, show_fps) = vm.with_cx(|cx| cx.get_global_ref::<Instrument>()
+        .map_or_else(Default::default, |s| (s.ui_mode, s.desk.on, s.show_fps)));
+    let ui_mode = vm.new_string(ui_mode.name());
+    vm.set_value_def(obj, id_lut!(ui_mode), ui_mode);
+    // The layout in use: the setting, or what Auto found.
+    let ui_layout = vm.new_string(if desktop { "desktop" } else { "touch" });
+    vm.set_value_def(obj, id_lut!(ui_layout), ui_layout);
     vm.set_value_def(obj, id_lut!(show_fps), show_fps);
     vm.set_value_def(obj, id_lut!(display_fps), display_fps);
     let held = vm.with_cx(|cx| cx.get_global_ref::<Instrument>().is_some_and(|s| s.panel_render_held));

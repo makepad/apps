@@ -844,7 +844,7 @@ pub(crate) mod lan_tests {
     }
 
     /// A process has one capture session, so the tests that open one take turns.
-    static SESSION: Mutex<()> = Mutex::new(());
+    pub(crate) static SESSION: Mutex<()> = Mutex::new(());
 
     fn recording_sink(hub: &Hub) -> mpsc::Receiver<Control> {
         let (tx, rx) = mpsc::channel();

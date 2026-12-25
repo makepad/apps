@@ -46,8 +46,9 @@ impl App {
     pub(super) fn panes(&self, cx: &mut Cx, analog: bool, fps: bool) -> Panes {
         let size = self.scope_stage.map_or_else(|| self.ui.window(cx, ids!(main_window)).get_inner_size(cx), |r| r.size);
         let s = inst(cx);
-        let logic = self.has_logic_pane && s.logic_enabled() == Some(true);
-        Panes::new(s.channel_layout, size, analog, logic, s.usb_gadget.open, fps)
+        let bench = s.desk.on;
+        let logic = self.has_logic_pane && if bench { s.desk.space == desktop_mode::Space::Mixed } else { s.logic_enabled() == Some(true) };
+        Panes::new(s.channel_layout, size, analog || bench, logic, s.usb_gadget.open, fps)
     }
 
     pub(super) fn show_panes(&mut self, cx: &mut Cx, panes: Panes) {

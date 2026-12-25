@@ -17,6 +17,7 @@ mod.dso.panels.system_panel = ScrollYView{visible: false width: Fill height: Fil
             CardTitle{SectionTitle{width: Fill text: "Appearance & theme"} theme_name := Note{text: ""}}
             theme_mount := View{visible: false}
             Line{LineName{width: 60 text: "Grid"} graticule_full := Opt{text: "Full"} graticule_half := Opt{text: "Half"} graticule_none := Opt{text: "None"}}
+            Line{LineName{width: 60 text: "UI mode"} ui_mode_auto := Opt{text: "Auto" a11y_name: "UI mode Auto"} ui_mode_desktop := Opt{text: "Desktop" a11y_name: "UI mode Desktop"} ui_mode_touch := Opt{text: "Touch" a11y_name: "UI mode Touch"}}
             Line{spacing: 14
                 Row{height: Fill spacing: 6 LineName{width: 60 text: "FPS"} fps_on := Opt{text: "On" a11y_name: "Show display FPS"} fps_off := Opt{text: "Off" a11y_name: "Hide display FPS"}}
                 Row{height: Fill spacing: 6 LineName{width: 74 text: "Numbers"} numbers_on := Opt{text: "On" a11y_name: "Show numbers"} numbers_off := Opt{text: "Off" a11y_name: "Hide numbers"}}

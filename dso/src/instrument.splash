@@ -80,6 +80,7 @@ mod.dso.layout(SolidView{
     width: Fill height: Fill flow: Overlay show_bg: true
     draw_bg +: {theme_surface: instance(#x191127) pixel: fn(){return self.theme_surface}}
     instrument_workspace := View{width: Fill height: Fill flow: Overlay
+    desktop_mount := Mount{width: Fill height: Fill}
     scope_scene := View{width: Fill height: Fill flow: Down new_batch: true
         signal_panes := View{width: Fill height: Fill{weight: 2} flow: Down
             scope_panel := View{width: Fill height: Fill{weight: 2} new_batch: true cursor: MouseCursor.Default grab_key_focus: false

@@ -122,6 +122,13 @@ pub mod script_bench;
 mod splash_api;
 mod conditioning;
 mod signal_panel;
+mod desktop_mode;
+mod desktop_theme;
+mod desktop_widgets;
+mod desktop_log;
+mod desktop_view;
+mod desktop_actions;
+use desktop_mode::UiMode;
 mod stream;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -304,6 +311,8 @@ struct Instrument {
     trace_weight: f64,
     appearance: display_appearance::Appearance,
     theme: display_appearance::Theme,
+    ui_mode: UiMode,
+    desk: desktop_mode::Desk,
     graded_acquisitions: [u32; 4],
     graded_epoch: u64,
     needs_display_clear: bool,
@@ -367,7 +376,7 @@ impl Default for Instrument {
         Self {
             usb_gadget:Default::default(),audio:Default::default(),network:Default::default(),replay:Default::default(),fixture:Default::default(), bus: Default::default(), bus_log_watch: false, fra: Default::default(),
             statistics: Default::default(), capture: None, viewer: false, snapshot: None, record_history: Default::default(), startup_error: String::new(),
-            raw: Default::default(), cursors: Default::default(), wave_zoom: false, trace_weight: 2.5, appearance:Default::default(), theme:Default::default(), graded_acquisitions: [0; 4], graded_epoch: 0, needs_display_clear: false,
+            raw: Default::default(), cursors: Default::default(), wave_zoom: false, trace_weight: 2.5, appearance:Default::default(), theme:Default::default(), ui_mode: Default::default(), desk: Default::default(), graded_acquisitions: [0; 4], graded_epoch: 0, needs_display_clear: false,
             save_picture: false, confirm_default: false, logic_tab_requested: false,
             pending_layout: None, channel_meters: [false; 4], pane_channel: None, pending_channel_mask: None, peer_channel: None, peer_raw: None, screen_sync_enabled: true, screen_page: "ch1", screen_slide: None, focus: true, channel_modes: [RenderMode::Surface; 4], swipe_sets: Default::default(), phase_inputs: [[Channel::Ch1, Channel::Ch2]; 4], math: Default::default(), conditioning: Default::default(), fft_markers: [false; 4], fft_comparison: Default::default(), mode_detents: 0,
             view_groups: [0, 1, 2, 3], focus_order: CHANNELS,
@@ -456,6 +465,7 @@ pub struct App {
     #[rust] trigger_selection: Option<(TriggerSweep, TriggerSource, TriggerSlope)>,
     #[rust] last_error: Option<(Instant, String)>,
     #[rust] safe_mode: safe_mode::SafeModeBanner,
+    #[rust] bench: desktop_mode::Bench,
 }
 
 #[derive(Default)]
@@ -910,6 +920,10 @@ impl AppMain for App {
                 if !key.is_repeat && !key.modifiers.any() && !self.usb_typing(cx) {
                     let s = inst(cx);
                     match key.key_code {
+                        code if s.desk.on => {
+                            let done = s.desk_key(code).map(drop);
+                            self.report(done);
+                        }
                         KeyCode::KeyH => s.set_focus(!s.focus),
                         KeyCode::Escape => s.set_focus(true),
                         _ => {}
@@ -938,7 +952,7 @@ impl AppMain for App {
         }
         #[cfg(all(target_os="linux", target_arch="aarch64", not(makepad_os)))]
         if matches!(event, Event::Draw(_)) {
-            let safe = cx.get_global_ref::<Instrument>().is_some_and(|s| s.focus && s.screen_sync_enabled
+            let safe = cx.get_global_ref::<Instrument>().is_some_and(|s| s.focus && !s.desk.on && s.screen_sync_enabled
                 && !s.network.open && !s.fixture.open && !s.audio.open && !s.usb_gadget.open && !s.replay.open)
                 && self.settings_motion.amount == 0.0;
             shared_frames::before_draw(cx, safe, &mut self.shared_public_after);

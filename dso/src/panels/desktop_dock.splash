@@ -1,0 +1,50 @@
+// The dock below the signals.
+use mod.prelude.widgets.*
+use mod.widgets.*
+use mod.dso.desktop.*
+
+let Body = View{width: Fill height: Fill visible: false}
+let DockTab = Pick{height: 22}
+let Controller = Row{height: 17 spacing: 8 dk_open := Pick{width: 128 height: 17 draw_text.text_style.font_size: 8.0} dk_value := Small{width: Fill text: ""}}
+
+mod.dso.desktop.dock = Plate{width: Fill height: 184 flow: Down
+    HLine{}
+    Row{height: 28 spacing: 3 padding: Inset{left: 5 right: 5}
+        dk_dock_tabs := Row{width: 409 height: 22 spacing: 3
+            dk0 := DockTab{width: Fill{weight: 92} text: "Protocol Log"} dk1 := DockTab{width: Fill{weight: 100} text: "Measurements"}
+            dk2 := DockTab{width: Fill{weight: 116} text: "Display Emulator"} dk3 := DockTab{width: Fill{weight: 92} text: "Splash Bench"}
+        }
+        Gap{}
+        dk_tools0 := Row{width: Fit visible: false
+            dk_filter := Tray{width: 230 height: 22 dk0 := Pick{text: "All"} dk1 := Pick{text: "I2C"} dk2 := Pick{text: "SPI"} dk3 := Pick{text: "UART"} dk4 := Pick{text: "Errors"}}
+            dk_log_clear := Push{width: 50 height: 22 text: "Clear"}
+        }
+        dk_tools1 := Row{width: Fit visible: false dk_stats_note := Small{text: ""} dk_stats_reset := Push{width: 56 height: 22 text: "Reset"}}
+        dk_tools2 := Row{width: Fit visible: false dk_display_note := Small{text: ""}}
+        dk_tools3 := Row{width: Fit visible: false dk_script_note := Small{text: ""} dk_script_clear := Push{width: 56 height: 22 text: "Clear"} dk_script_run := Push{width: 64 height: 22 text: "Run"}}
+        dk_dock_close := Mark{a11y_name: "Close dock"}
+    }
+    HLine{}
+    View{width: Fill height: Fill flow: Overlay
+        dk_body0 := Body{dk_log := DsoDeskTable{}}
+        dk_body1 := Body{dk_stats := DsoDeskTable{}}
+        dk_body2 := Body{flow: Right align: Align{y: 0.5} spacing: 18 padding: Inset{left: 12 right: 12}
+            Screen{width: 264 height: 136 align: Center draw_bg.color: #x05070a dk_screen := Image{width: 256 height: 128 fit: ImageFit.Stretch}}
+            View{width: 270 height: 136 flow: Down spacing: 5
+                Row{height: 18 Bold{text: "Controller"} Gap{} dk_controller := Code{text: "" draw_text.color: c.accent}}
+                dk_ctl0 := Controller{} dk_ctl1 := Controller{} dk_ctl2 := Controller{} dk_ctl3 := Controller{}
+                Row{height: 24 dk_ctl_detect := Push{text: "Auto-Detect"} dk_ctl_next := Push{text: "Next controller"}}
+            }
+            View{width: Fill height: 136 flow: Down spacing: 3
+                Row{height: 18 Bold{text: "Frame source"}}
+                dk_frame_bus := Fact{dk_title +: {text: "Bus"}} dk_frame_size := Fact{dk_title +: {text: "Size"}}
+                dk_frame_note := Note{}
+            }
+        }
+        dk_body3 := Body{flow: Right
+            Plate{width: Fill{weight: 90} height: Fill padding: Inset{left: 12 top: 8 right: 8} draw_bg.color: c.well dk_script := Code{width: Fill text: "" draw_text.text_style.font_size: 8.0}}
+            VLine{}
+            dk_checks := DsoDeskTable{width: Fill{weight: 110}}
+        }
+    }
+}

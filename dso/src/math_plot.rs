@@ -1,6 +1,6 @@
 //! `A op B(t - delay)` in the place of the X–Y picture. X is A and Y is B.
 use super::*;
-use crate::{amount, math_channel::{MathConfig, MathOp, MathScratch, MathSource, MathTrace}, record_history::Frames, step_125};
+use crate::{amount, math_channel::{MathConfig, MathOp, MathUnit, MathScratch, MathSource, MathTrace}, record_history::Frames, step_125};
 
 /// The operators that have a key.
 pub(crate) const MATH_OPS: [MathOp; 7] = [MathOp::Sub, MathOp::Add, MathOp::Mul, MathOp::Div, MathOp::AbsDiff,
@@ -99,6 +99,12 @@ impl MathRecord {
 }
 
 impl DsoPlot {
+    /// The math trace of a view peak to peak, once it was drawn.
+    pub(crate) fn math_span(&self, view: Channel) -> Option<(f64, MathUnit)> {
+        let record = self.math_records[view.index()].as_ref().filter(|r| r.problem.is_none())?;
+        Some((f64::from(record.trace.max) - f64::from(record.trace.min), record.trace.unit))
+    }
+
     pub(super) fn math_plot(&mut self, cx: &mut Cx2d, plot: Rect, pixel: f64, pane: usize, config: MathConfig, frames: &Frames,
         overlays: bool, preview: bool, at_origin: bool) {
         self.grid(cx, plot, pixel);
@@ -112,7 +118,11 @@ impl DsoPlot {
             let time_div = displayed_time_div(a, self.wave_zoom);
             let trace = &record.trace;
             let span = 10. * time_div;
-            let ink = self.waveform_colors(CHANNELS[pane]).0;
+            // The bench's math trace has the colour of its row and keys.
+            let ink = match self.applied_theme.filter(|_| self.bench.is_some()) {
+                Some(theme) => crate::desktop_theme::Ink::Lead(crate::desktop_theme::MATH).color(theme),
+                None => self.waveform_colors(CHANNELS[pane]).0,
+            };
             let weight = self.line_weight();
             self.raw_stroke(cx, plot, &trace.samples, (a.delay_seconds - 0.5 * span - trace.t0) / trace.dt, span / trace.dt,
                 record.scale, 0., weight, ink, pixel, &[], false);

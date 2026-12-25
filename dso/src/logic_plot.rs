@@ -97,7 +97,7 @@ impl Widget for LogicPlot {
         let Some(state) = cx.get_global_ref::<Instrument>() else { return DrawStep::done() };
         let palette=state.theme.palette(); self.draw_text.color=palette.text;
         let Some(digital) = state.capture.as_ref().map(|c| c.logic()) else { return DrawStep::done() };
-        let trace_weight = state.trace_weight;
+        let (trace_weight, bench) = (state.trace_weight, state.desk.on);
         let horizontal = state.snapshot.as_ref().and_then(|s| s.setup.horizontal);
         let pixel = 1.0 / cx.current_dpi_factor().max(1.);
         let (left,top) = (rect.pos.x,rect.pos.y);
@@ -113,7 +113,9 @@ impl Widget for LogicPlot {
             .unwrap_or((trace.x_origin,trace.words.len() as f64*trace.x_increment));
         let summary=format!("D0–D15   {}/div", seconds(span/10.,2));
         self.draw_text.draw_abs(cx,dvec2(left+44.,top+5.),&summary);
-        let w = (rect.size.x-50.).max(1.);
+        // Beside the bench's other panes the lanes share their time axis, and the names lie over them.
+        let (inset, room) = if bench { (0., 0.) } else { (44., 50.) };
+        let w = (rect.size.x-room).max(1.);
         let n = (w/pixel).ceil() as usize;
         let key=(trace.hardware_frames,trace.x_increment.to_bits(),trace.x_origin.to_bits(),from.to_bits(),span.to_bits(),trace.words.len(),n);
         if self.key!=Some(key) { self.columns=project(trace,from,span,n);self.key=Some(key); }
@@ -122,7 +124,7 @@ impl Widget for LogicPlot {
             self.draw_text.draw_abs(cx,dvec2(left+9.,top+25.), "Select digital lines in the LA tab");
             return DrawStep::done();
         }
-        let x=left+44.; let h=(rect.size.y-25.)/f64::from(lines.count_ones());
+        let x=left+inset; let h=(rect.size.y-25.)/f64::from(lines.count_ones());
         for division in 0..=10 { self.fill(cx,x+w*division as f64/10.,top+23.,pixel,rect.size.y-23.,palette.grid); }
         let mut row=0;
         for line in 0..16 {

@@ -535,8 +535,10 @@ pub(super) fn panel_app() -> (Cx, App) {
 }
 
 #[cfg(test)]
-pub(super) fn test_frame(cx: &mut Cx) -> impl FnMut(&mut Cx, &WidgetRef) {
-    let size = dvec2(1024., 600.);
+pub(super) fn test_frame(cx: &mut Cx) -> impl FnMut(&mut Cx, &WidgetRef) { test_frame_sized(cx, dvec2(1024., 600.)) }
+
+#[cfg(test)]
+pub(super) fn test_frame_sized(cx: &mut Cx, size: Vec2d) -> impl FnMut(&mut Cx, &WidgetRef) {
     let pass = DrawPass::new(cx);
     let mut list = DrawList2d::new(cx);
     pass.set_size(cx, size);

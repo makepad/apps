@@ -31,12 +31,12 @@ impl App {
             if menu_open && force { show_input_switch(cx, &self.panel, id!(enable_logic), None); }
             return;
         };
-        capture.watch_generator((!instrument.focus && instrument.generator_open) || stream::generator_requested());
-        capture.watch_trigger_path((!instrument.focus && instrument.trigger_menu) || stream::trigger_path_requested());
+        capture.watch_generator((!instrument.focus && instrument.generator_open) || instrument.desk.needs_generator() || stream::generator_requested());
+        capture.watch_trigger_path((!instrument.focus && instrument.trigger_menu) || instrument.desk.needs_trigger_path() || stream::trigger_path_requested());
         let logic = capture.logic();
         // A passive state read discovers front-panel/external changes. Full blocks are
         // read for the digital UI, an active digital log, or a subscribed stream viewer.
-        capture.watch_logic(self.has_logic_pane || menu_open || instrument.bus_log_watch || stream::logic_requested());
+        capture.watch_logic(self.has_logic_pane || instrument.desk.needs_logic() || menu_open || instrument.bus_log_watch || stream::logic_requested());
         let enabled = instrument.snapshot.as_ref().and_then(|s| s.channel_enabled).unwrap_or([false;4]);
         // Each enabled input keeps a timed FFT history, even when another view is visible.
         // Uniform display records already supply it; capture adds RAW pages only for envelopes.
@@ -123,6 +123,7 @@ impl App {
         state.swipe_sets = display_appearance::load_swipe_sets();
         state.load_probes(&display_appearance::load_probes());
         state.show_fps = display_appearance::load_show_fps();
+        state.ui_mode = display_appearance::load_ui_mode();
         state.display = display_appearance::display_port();
         #[cfg(all(target_os = "linux", target_arch = "aarch64", not(makepad_os)))]
         if std::env::var_os("MAKEPAD_DSO_PANEL").is_some() {
@@ -222,6 +223,7 @@ impl App {
             self.settings_swipe = None;
             self.channel_page = ChannelPage::Main;
             self.scope_stage = None;
+            self.bench = Default::default();
             if draws_mac_caption(cx) {
                 self.panel.widget(cx, ids!(mac_lights_space)).set_visible(cx, true);
                 let handle = self.panel.widget(cx, ids!(caption_handle));
@@ -359,14 +361,16 @@ impl App {
     /// Lays the live scope into the Views page, and gives it the whole screen again elsewhere.
     fn place_scope(&mut self, cx: &mut Cx) {
         if self.custom_layout { return; }
+        let bench = inst(cx).desk.on;
         let s = inst(cx);
-        let open = self.has_settings_modal && !s.focus && !s.confirm_default && !s.fixture.open && s.raw.source.is_none()
+        let open = !bench && self.has_settings_modal && !s.focus && !s.confirm_default && !s.fixture.open && s.raw.source.is_none()
             && self.settings_page(s) == Page::Views;
         let stage = open.then(|| {
             let stage = self.panel.view(cx, ids!(settings_stage));
             // Its place is known once the page has been drawn.
             stage.visible().then(|| stage.area().rect(cx)).filter(|r| r.size.x > 8.0 && r.size.y > 8.0)
         }).flatten().map(|r| Rect { pos: r.pos + dvec2(1., 1.), size: r.size - dvec2(2., 2.) });
+        let stage = if bench { self.bench_stage(cx).or(self.scope_stage) } else { stage };
         if stage == self.scope_stage { return; }
         self.scope_stage = stage;
         let origin = self.panel.widget(cx, ids!(instrument_workspace)).area().rect(cx).pos;
@@ -380,7 +384,7 @@ impl App {
         let scene = self.panel.view(cx, ids!(scope_scene));
         scene.set_walk(cx, scope);
         let covered = stage.is_none() && self.settings_motion.amount == 1.0 && self.settings_motion.transparency == Some(0);
-        scene.set_visible(cx, !covered);
+        scene.set_visible(cx, if bench { stage.is_some() } else { !covered });
         let flat = self.panel.view(cx, ids!(settings_flat_backdrop));
         flat.set_uniform(cx, id!(stage), &hole);
         flat.redraw(cx);
@@ -401,7 +405,7 @@ impl App {
         #[cfg(all(target_os = "linux", not(makepad_os)))]
         let held = {
             let view = inst(cx);
-            let share = view.viewer && view.screen_sync_enabled && view.focus && !view.network.open
+            let share = view.viewer && !view.desk.on && view.screen_sync_enabled && view.focus && !view.network.open
                 && !view.replay.open && !view.fixture.open && !view.audio.open && !view.usb_gadget.open
                 && self.settings_motion.amount == 0.0;
             held || (view.viewer && worker_display::held(share))
@@ -461,6 +465,7 @@ impl App {
     pub(super) fn tick(&mut self, cx: &mut Cx, force: bool) {
         // A display that starts to show the scope has no picture of it yet.
         if inst(cx).follow_display() { self.ui.redraw(cx); }
+        self.sync_desktop(cx);
         self.sync_screen(cx);
         self.tick_network(cx);
         if force || inst(cx).dirty { self.load_visible_panels(cx); }
@@ -537,7 +542,7 @@ impl App {
             }
         }
         let spectrum_result = std::array::from_fn(|i| {
-            if matches!(pane_presets[i], Preset::Wave(m) if m.is_spectrum()) {
+            if state.desk.split() || matches!(pane_presets[i], Preset::Wave(m) if m.is_spectrum()) {
                 state.spectrum_for(frames[i].as_deref()?).map(|s| s.result_id)
             } else { None }
         });
@@ -569,7 +574,7 @@ impl App {
         let fra_open=state.fra.open;let fixture_open=state.fixture.open;
         let full_meter = has_meter_workspace && fixture_open;
         let views_open = channel_page && self.channel_page == ChannelPage::Main;
-        let fps_visible = state.show_fps && focus && !full_meter && state.raw.source.is_none();
+        let fps_visible = state.show_fps && focus && !state.desk.on && !full_meter && state.raw.source.is_none();
         let generator_open = state.generator_open;
         let replay_open = state.replay.open;
         let network_open=state.network.open;
@@ -808,6 +813,7 @@ impl App {
             }
         }
         self.tick_logic(cx, logic_page, !focus, dirty || channels_changed);
+        self.tick_desktop(cx, dirty);
         if focus && !meter && (self.has_controls_drawer || !self.custom_layout) { return; }
         // Update text independently from the waveform refresh cadence.
         if !(dirty || self.last_labels.is_none_or(|t| t.elapsed() >= Duration::from_millis(150))) { return; }
@@ -1044,7 +1050,7 @@ fn visible_in_panel(cx: &Cx, panel: &WidgetRef, widget: &WidgetRef) -> bool {
 
 /// On macOS the panel's own corner drags the window, beside the lights macOS draws. Under a
 /// window manager the window has the stock caption instead (`caption_under_wm`).
-fn draws_mac_caption(cx: &Cx) -> bool {
+pub(super) fn draws_mac_caption(cx: &Cx) -> bool {
     matches!(cx.os_type(), OsType::Macos) && !under_wm(cx)
 }
 

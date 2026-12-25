@@ -12,6 +12,10 @@ impl MatchEvent for App {
         self.safe_mode.handle_actions(cx, &self.ui, actions);
         self.handle_usb_gadget(cx,actions);
         if self.handle_audio(cx,actions) { return; }
+        if inst(cx).desk.on && inst(cx).raw.source.is_none() && !inst(cx).fixture.open {
+            self.handle_desktop(cx, actions);
+            return;
+        }
         self.handle_appearance(cx,actions);
         let clicks = self.panel.clicks(cx, actions);
         let clicked = |id| clicks.as_slice().contains(&id);
@@ -222,7 +226,7 @@ impl App {
         self.report(s.set(command));
     }
 
-    fn edit_swipe_set(&mut self, cx: &mut Cx, ch: Channel, change: impl FnOnce(&mut SwipeSet) -> bool) {
+    pub(super) fn edit_swipe_set(&mut self, cx: &mut Cx, ch: Channel, change: impl FnOnce(&mut SwipeSet) -> bool) {
         let s = edit(cx);
         if !change(&mut s.swipe_sets[ch.index()]) { return; }
         let saved = display_appearance::save_swipe_sets(&s.swipe_sets);
@@ -254,7 +258,7 @@ impl App {
 }
 
 #[cfg(test)]
-mod render_mode_tests {
+pub(super) mod render_mode_tests {
     use super::*;
     use makepad_widgets::event::{TouchPoint, TouchUpdateEvent};
 
@@ -282,7 +286,7 @@ mod render_mode_tests {
     }
 
     /// One quick touch, as the window delivers it.
-    fn tap(cx: &mut Cx, app: &mut App, start: f64, at: Vec2d) {
+    pub(crate) fn tap(cx: &mut Cx, app: &mut App, start: f64, at: Vec2d) {
         for (state, time) in [(TouchState::Start, start), (TouchState::Stop, start + 0.05)] {
             let point = TouchPoint { state, abs: at, time, uid: 7, rotation_angle: 0., force: 1., radius: dvec2(1., 1.),
                 handled: Default::default(), sweep_lock: Default::default() };

@@ -345,51 +345,76 @@ impl App {
             if id == id!(replay_open) {
                 s.set_replay_menu(true);
             }
-            if !s.replay.open {
-                continue;
+            if s.replay.open {
+                s.replay_click(&pool, id);
             }
-            let p = &mut s.replay;
-            let result = match id {
-                id!(replay_capture) => s.capture_replay(None),
-                id!(replay_rewind) => p.preview(0.),
-                id!(replay_play) => p.set_playing(p.playing.is_none()),
-                id!(replay_slot) => p.select_slot((p.slot + 1) % storage::SLOTS),
-                id!(replay_save) => p.file(&pool, FileOp::Save(false)),
-                id!(replay_load) => p.file(&pool, FileOp::Load),
-                id!(replay_export) => p.file(&pool, FileOp::Export),
-                id!(replay_prepare) => {
-                    p.confirmation = Confirm::ReplaceArb;
-                    Ok(())
-                }
-                id!(replay_arm) => p.driver.arm(),
-                id!(replay_stop) => {
-                    p.driver.stop();
-                    Ok(())
-                }
-                id!(replay_replace_slot) if p.confirmation == Confirm::ReplaceSlot => p.file(&pool, FileOp::Save(true)),
-                id!(replay_replace_arb) if p.confirmation == Confirm::ReplaceArb => {
-                    p.confirmation = Confirm::None;
-                    s.capture
-                        .as_ref()
-                        .ok_or_else(|| "No scope connection".to_string())
-                        .and_then(|capture| p.driver.load(capture, p.plan.clone()?, true))
-                }
-                id!(replay_replace_slot) | id!(replay_replace_arb) | id!(replay_cancel_slot) | id!(replay_cancel_arb) => {
-                    p.confirmation = Confirm::None;
-                    p.message.clear();
-                    Ok(())
-                }
-                _ => {
-                    let Some(channel) = choice_of(&SOURCE_KEYS, id) else { continue };
-                    p.channel = channel;
-                    p.confirmation = Confirm::None;
-                    Ok(())
-                }
-            };
-            if let Err(e) = result {
-                s.replay.message = e;
-            }
-            s.dirty = true;
         }
+    }
+}
+impl Instrument {
+    /// A key of the replay controls. The open page or bench keeps the electrical drive alive.
+    pub(super) fn replay_click(&mut self, pool: &TaskPool, id: LiveId) {
+        let s = self;
+        let p = &mut s.replay;
+        let result = match id {
+            id!(replay_capture) => s.capture_replay(None),
+            id!(replay_rewind) => p.preview(0.),
+            id!(replay_play) => p.set_playing(p.playing.is_none()),
+            id!(replay_slot) => p.select_slot((p.slot + 1) % storage::SLOTS),
+            id!(replay_save) => p.file(pool, FileOp::Save(false)),
+            id!(replay_load) => p.file(pool, FileOp::Load),
+            id!(replay_export) => p.file(pool, FileOp::Export),
+            id!(replay_prepare) => {
+                p.confirmation = Confirm::ReplaceArb;
+                Ok(())
+            }
+            id!(replay_arm) => p.driver.arm(),
+            id!(replay_stop) => {
+                p.driver.stop();
+                Ok(())
+            }
+            id!(replay_replace_slot) if p.confirmation == Confirm::ReplaceSlot => p.file(pool, FileOp::Save(true)),
+            id!(replay_replace_arb) if p.confirmation == Confirm::ReplaceArb => {
+                p.confirmation = Confirm::None;
+                s.capture
+                    .as_ref()
+                    .ok_or_else(|| "No scope connection".to_string())
+                    .and_then(|capture| p.driver.load(capture, p.plan.clone()?, true))
+            }
+            id!(replay_replace_slot) | id!(replay_replace_arb) | id!(replay_cancel_slot) | id!(replay_cancel_arb) => {
+                p.confirmation = Confirm::None;
+                p.message.clear();
+                Ok(())
+            }
+            _ => {
+                let Some(channel) = choice_of(&SOURCE_KEYS, id) else { return };
+                p.channel = channel;
+                p.confirmation = Confirm::None;
+                Ok(())
+            }
+        };
+        if let Err(e) = result {
+            s.replay.message = e;
+        }
+        s.dirty = true;
+    }
+    /// The input and slot in use, and the question that waits for an answer.
+    pub(super) fn replay_choice(&self) -> (Channel, usize, Option<&'static str>) {
+        let question = match self.replay.confirmation {
+            Confirm::None => None,
+            Confirm::ReplaceSlot => Some("Replace the recording in this slot?"),
+            Confirm::ReplaceArb => Some("Replace the generator's volatile ARB table?"),
+        };
+        (self.replay.channel, self.replay.slot, question)
+    }
+    /// Answers that question.
+    pub(super) fn replay_answer(&mut self, pool: &TaskPool, yes: bool) {
+        let id = match (self.replay.confirmation, yes) {
+            (Confirm::None, _) => return,
+            (Confirm::ReplaceSlot, true) => id!(replay_replace_slot),
+            (Confirm::ReplaceArb, true) => id!(replay_replace_arb),
+            (_, false) => id!(replay_cancel_slot),
+        };
+        self.replay_click(pool, id);
     }
 }

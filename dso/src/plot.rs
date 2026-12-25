@@ -1168,7 +1168,8 @@ impl DsoPlot {
         if !self.appearance.show_scale { return; }
         let bottom_y = plot.pos.y + plot.size.y - 18.0;
         let plot = plane;
-        let voltage_ticks: &[i32] = if plot.size.y >= 430.0 { &[-3, -2, -1, 0, 1, 2, 3] } else { &[-2, 0, 2] };
+        let voltage_ticks: &[i32] = if plot.size.y >= 430.0 { &[-3, -2, -1, 0, 1, 2, 3] }
+            else if plot.size.y >= 76.0 { &[-2, 0, 2] } else { &[0] };
         for &div in voltage_ticks {
             let v = f.volts_per_div * f64::from(-div) - f.offset_volts;
             let text = amount(v, 3, f.unit);
@@ -1179,7 +1180,8 @@ impl DsoPlot {
                 self.annotation(cx, dvec2(plot.pos.x + 7.0, y.max(plot.pos.y + 2.0)), &text, width, false);
             }
         }
-        let time_ticks: &[i32] = if plot.size.x >= 780.0 { &[-5, -2, 0, 2, 5] } else { &[-5, 0, 5] };
+        let time_ticks: &[i32] = if plot.size.x >= 780.0 { &[-5, -2, 0, 2, 5] }
+            else if plot.size.x >= 220.0 { &[-5, 0, 5] } else if plot.size.x >= 160.0 { &[-5, 5] } else { &[0] };
         for &div in time_ticks {
             let text = seconds(f.delay_seconds + f64::from(div) * time_div, 3);
             let width = Self::text_width(&self.draw_text, cx, &text);

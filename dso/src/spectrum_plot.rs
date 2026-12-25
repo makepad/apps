@@ -644,7 +644,7 @@ pub(super) fn hz(value: f64, digits: usize) -> String {
 }
 
 fn frequency_ticks(max: f64, available: f64) -> Vec<f64> {
-    let raw = max / (available / 135.0).clamp(3.0, 9.0);
+    let raw = max / (available / 135.0).clamp(1.0, 9.0);
     let decade = 10.0_f64.powf(raw.log10().floor());
     let step = [1.0, 2.0, 5.0, 10.0].into_iter().find(|m| m * decade >= raw).unwrap_or(10.0) * decade;
     let mut ticks = vec![0.0];
@@ -888,7 +888,7 @@ impl DsoPlot {
         let floor = reference - RANGE_DB;
         let newest = (cache.next + capacity) % (capacity + 1);
         let count = cache.occupied.min(capacity);
-        let ticks = frequency_ticks(span_hz, if horizontal { rect.size.y } else { rect.size.x });
+        let ticks = frequency_ticks(span_hz, if horizontal { rect.size.y } else { top.size.x });
         let scroll_extent = if horizontal { film.size.x } else { film.size.y };
         let clock = cache.reveal.shader_clock(pass_time, running, (capacity as f64 * pixel / scroll_extent) as f32);
 
@@ -1081,10 +1081,12 @@ impl DsoPlot {
             // Keep the axis labels on the data grid without covering the endpoints
             // of the frequency axis or the window controls.
             let frequency_label_y = chart.pos.y + chart.size.y - if flyout { 39.0 } else { 18.0 };
+            let mut last_y = header.y + 2.0;
             for n in 1..5 {
                 let text = format!("{:.0} dBV", reference - n as f32 * 20.0);
                 let y = top.pos.y + top.size.y * n as f64 / 5.0 - 15.0;
-                if y <= header.y + 19.0 || y + 18.0 > frequency_label_y { continue; }
+                if y < last_y + 18.0 || y + 18.0 > frequency_label_y { continue; }
+                last_y = y;
                 let w = Self::text_width(&self.draw_text, cx, &text);
                 self.annotation(cx, dvec2(top.pos.x + 7.0, y), &text, w, false);
             }
@@ -1145,6 +1147,18 @@ mod scroll_tests {
 
     fn phase(clock: Vec4f, pass: f32) -> f32 {
         (clock.x + (pass - clock.y).max(0.0) * clock.z).clamp(0.0, 1.0)
+    }
+
+    #[test]
+    fn narrow_frequency_axes_keep_room_for_the_nyquist_label() {
+        for width in [140., 240., 396., 544., 926., 1280.] {
+            for span in [40_000., 50_000., 125_000., 1_000_000.] {
+                let ticks = frequency_ticks(span, width);
+                assert_eq!(ticks.first(), Some(&0.));
+                assert_eq!(ticks.last(), Some(&span));
+                assert!(ticks.windows(2).all(|p| (p[1] - p[0]) * width / span >= 90.));
+            }
+        }
     }
 
     #[test]

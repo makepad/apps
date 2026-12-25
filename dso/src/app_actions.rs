@@ -202,6 +202,14 @@ impl App {
                     return self.report(if own { s.adjust_channel(ch, field, delta) } else { s.adjust(field, delta) });
                 } else {
                     if let Some(layout) = choice_of(&LAYOUT_KEYS, id) { s.set_channel_layout(layout); }
+                    if let Some(i) = PANE_KEYS.iter().position(|key| *key == id) {
+                        let result = s.toggle_in_pane(ch, CHANNELS[i]);
+                        return self.report(result);
+                    }
+                    if let Some(kind) = choice_of(&PANE_OVERLAY_KEYS, id) {
+                        let result = s.set_pane_overlay(ch, kind, !s.pane_overlay(ch, kind));
+                        return self.report(result);
+                    }
                     if let Some(i) = MERGE_KEYS.iter().position(|key| *key == id) { s.merge_channels(ch, CHANNELS[i]); }
                     if let Some(i) = app_display::SET_KEYS.iter().position(|key| *key == id) {
                         if let Some(&view) = s.swipe_sets[ch.index()].views().get(i) { s.set_preset(ch, view); }

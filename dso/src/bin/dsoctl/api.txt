@@ -72,6 +72,7 @@ touchpad, gamepad, serial, media and composite. false detaches it.
   channel_render_mode(number, value)
   merge_channels(a, b)
   unmerge_channel(a)
+  pane_overlay(number, kind, on)
   phase_inputs(view, x, y)
   math(view, op, delay)
   trace_color(value)
@@ -91,6 +92,12 @@ touchpad, gamepad, serial, media and composite. false detaches it.
   clear_phosphor()
   waterfall(value)
   waterfall_depth(value)
+
+channel_layout is rows, columns, grid or overlay. overlay merges every channel into one pane,
+and the others give each channel its own again. merge_channels and unmerge_channel move single
+channels. In a shared pane each channel keeps its own time-domain view, and spectra share one
+frequency and dBV grid. pane_overlay draws "math", "fft" or "la" over the traces of the pane
+that shows a channel: the A op B of math(), the spectrum, or the digital lanes in the same time.
 
 math shows A op B in the X–Y pane of a channel, where A and B are that pane's phase_inputs. The
 operator is sub, add, mul, div, absdiff, derivative or integral, and false goes back to X–Y.
@@ -388,7 +395,10 @@ shows a 6-digit code and waits. Compare it with the code on the instrument and
 tap Allow there. Each computer gets its own token, which System → Remote
 can revoke. Show QR Code on that page offers a one-time link for
 dso-ai.py pair --qr LINK. Manual key shows a shared pin and access key for
-dso-ai.py pair --manual SCOPE_IP. The on-instrument admin commands dso-boot eval
+dso-ai.py pair --manual SCOPE_IP. The scope's own six-word security phrase, which
+also signs its updates, works without a tap: dso-ai.py pair --phrase. Phrase on
+the same page shows it, and Rotate replaces it, which ends the access it gave.
+HTTPS requests may also send the phrase itself as the bearer. The on-instrument admin commands dso-boot eval
 --ai-pair prints that manual key and --ai-revoke removes every credential. Store
 the pairing record privately.
 

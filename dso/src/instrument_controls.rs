@@ -149,11 +149,16 @@ impl Instrument {
     }
 
     pub(super) fn set_channel_layout(&mut self, layout: ChannelLayout) {
-        if self.channel_layout != layout {
-            self.channel_layout = layout;
-            if layout != ChannelLayout::Overlay { self.last_multiview = layout; }
-            self.dirty = true;
+        let before = (self.channel_layout, self.view_groups);
+        // An overlay is one pane for all. Leaving it gives each channel its own again, while
+        // channels merged by hand stay together in the other layouts.
+        if layout == ChannelLayout::Overlay { self.view_groups = [0; 4]; }
+        else {
+            if self.shown_layout() == ChannelLayout::Overlay { self.view_groups = [0, 1, 2, 3]; }
+            self.last_multiview = layout;
         }
+        self.channel_layout = layout;
+        self.dirty |= before != (self.channel_layout, self.view_groups);
     }
 
     pub(super) fn channel_frames(&self) -> record_history::Frames {
@@ -259,6 +264,7 @@ impl Instrument {
                 if remaining & (1 << c.index()) != 0 { self.view_groups[c.index()] = anchor; }
             }
             self.view_groups[ch.index()] = ch.index() as u8;
+            if self.channel_layout == ChannelLayout::Overlay { self.channel_layout = self.last_multiview; }
             self.dirty = true;
         }
         true

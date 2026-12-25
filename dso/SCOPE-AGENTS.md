@@ -28,6 +28,8 @@ This finds the scope, then prints a 6-digit verification code. Ask the user to c
 
 If discovery finds nothing, pass the address shown on the scope under **System → Remote**: `dso-ai.py pair SCOPE_IP`. A user who prefers QR taps **Show QR Code** there and gives you the scanned link: `dso-ai.py pair --qr "makepad-scope://pair?..."`.
 
+With the scope's six-word security phrase no tap is needed: `dso-ai.py pair --phrase` reads it from `MAKEPAD_OTA_KEY`, or asks the user to type it. The scope first proves that it knows the phrase. Only a token made from the phrase is saved. The user finds the phrase under **System → Remote → Phrase**. Never ask for it in a chat: let the user type it at the prompt. **Rotate** there ends this access.
+
 The token is saved in `~/.config/makepad-dso/ai.json`, readable only by its owner. Never print it, copy it elsewhere or commit it. The user can revoke it on the scope at any time.
 
 ## 3. The loop

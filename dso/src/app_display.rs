@@ -1,4 +1,5 @@
 use super::*;
+use crate::pane_overlays::PaneOverlay;
 
 /// How soon the app ticks by itself when no frame is asked for.
 const UNSEEN_TICK: Duration = Duration::from_millis(100);
@@ -36,7 +37,8 @@ impl App {
         let logic = capture.logic();
         // A passive state read discovers front-panel/external changes. Full blocks are
         // read for the digital UI, an active digital log, or a subscribed stream viewer.
-        capture.watch_logic(self.has_logic_pane || instrument.desk.needs_logic() || menu_open || instrument.bus_log_watch || stream::logic_requested());
+        let overlaid = CHANNELS.iter().any(|&ch| instrument.shown_overlay(ch, PaneOverlay::Logic));
+        capture.watch_logic(self.has_logic_pane || overlaid || instrument.desk.needs_logic() || menu_open || instrument.bus_log_watch || stream::logic_requested());
         let enabled = instrument.snapshot.as_ref().and_then(|s| s.channel_enabled).unwrap_or([false;4]);
         // Each enabled input keeps a timed FFT history, even when another view is visible.
         // Uniform display records already supply it; capture adds RAW pages only for envelopes.
@@ -56,6 +58,7 @@ impl App {
             if self.has_logic_pane {
                 self.panel.widget(cx, ids!(logic_plot)).redraw(cx);
             }
+            if overlaid { self.panel.widget(cx, ids!(plot)).redraw(cx); }
             if menu_open {
                 // A new sample block refreshes the plot independently of the controls.
                 if force || previous.is_none_or(|last| last.0 != logic.enabled) {
@@ -72,7 +75,7 @@ impl App {
             sync_label(cx, &self.panel, ids!(logic_status), |_| &logic.status);
             sync_label(cx, &self.panel, ids!(logic_record), |_| match (logic.probe, &logic.trace) {
                 (Some(false), _) => "Connect the digital probe to the LA port".into(),
-                (_, Some(r)) => format!("{} samples   ·   {}/sample",r.words.len(),seconds(r.x_increment,3)),
+                (_, Some(r)) => format!("{} samples · {}",r.words.len(),seconds(r.x_increment,3)),
                 (Some(true), None) => "Probe connected".into(),
                 _ => "Probe detection unavailable".into(),
             });
@@ -241,7 +244,7 @@ impl App {
 
     pub(super) fn pane_accepts_input(&self, cx: &mut Cx, pos: Vec2d) -> bool {
         if inst(cx).raw.source.is_some() { return false; }
-        if let Some(stage) = self.scope_stage {
+        if let Some(stage) = self.scope_shown {
             if !stage.contains(pos) { return false; }
         } else if self.has_settings_modal && (!inst(cx).focus || self.settings_motion.amount > 0.0) {
             return false;
@@ -302,8 +305,7 @@ impl App {
         let w = size.x - 28.0;
         if resized {
             motion.window_size = size;
-            let split_header = !self.panel.widget(cx, ids!(global_actions)).is_empty();
-            for (id, min_width) in [(ids!(settings_quickbar), 890.), (ids!(views_strip), 760.), (ids!(time_controls), 480.), (ids!(display_shortcuts), 560.),
+            for (id, min_width) in [(ids!(settings_quickbar), 890.), (ids!(views_strip), 760.), (ids!(pane_strip), 690.), (ids!(time_controls), 480.), (ids!(display_shortcuts), 560.),
                 (ids!(network_main), 690.), (ids!(replay_columns), 690.), (ids!(web_lan_row), 400.), (ids!(web_link_row), 400.), (ids!(pair_qr), 400.)] {
                 if let Some(mut body) = self.panel.view(cx, id).borrow_mut() {
                     body.layout.flow = if w < min_width { Flow::Down } else { Flow::right() };
@@ -315,35 +317,13 @@ impl App {
                 stack_cards(&self.panel.view(cx, id), w < min_width);
             }
             stack_tiles(&self.panel.view(cx, ids!(gallery)), w < 560.);
-            if self.has_channel_tabs {
-                let stacked = w < if split_header { 890.0 } else { 710.0 };
-                if let Some(mut tabs) = self.panel.view(cx, ids!(settings_tabs)).borrow_mut() {
-                    tabs.layout.flow = if stacked { Flow::Down } else { Flow::right() };
-                }
-                if let Some(mut tabs) = self.panel.view(cx, ids!(channel_tabs)).borrow_mut() {
-                    let pair_rows = w < if split_header { 560.0 } else { 394.0 };
-                    tabs.layout.flow = if pair_rows { Flow::Down } else { Flow::right() };
-                }
-                let height = 56.0;
-                let full = Walk { height: Size::Fixed(height), ..Walk::fill() };
-                let fixed = Walk::fixed(if split_header { 446.0 } else { 178.0 }, height);
-                // Too narrow for one row: the pane tiles, then the actions.
-                let compact = split_header && w < 440.0;
-                let global = self.panel.view(cx, ids!(global_tabs));
-                if let Some(mut tabs) = global.borrow_mut() {
-                    tabs.layout.flow = if compact { Flow::Down } else { Flow::right() };
-                }
-                global.set_walk(cx, if compact { Walk { height: Size::Fixed(2.0 * height + 6.0), ..Walk::fill() } }
-                    else if stacked { full } else { fixed });
-                if split_header {
-                    self.panel.view(cx, ids!(pane_tiles)).set_walk(cx, if compact { full } else { Walk::fixed(220.0, height) });
-                    self.panel.widget(cx, ids!(global_tab_spacer)).set_visible(cx, stacked && !compact);
-                    self.panel.view(cx, ids!(global_actions)).set_walk(cx, if compact { full } else { Walk::fixed(220.0, height) });
-                }
-            }
+            for (id, min_width) in FOLDING_ROWS { fold_row(cx, &self.panel.view(cx, &[id]), w < min_width); }
+            fold_themes(&self.panel.view(cx, ids!(theme_controls)), w < 500.);
+            self.panel.ui(cx).show(id!(link_name), w >= 500.).show(id!(pane_strip_name), w >= 690.);
+            if self.has_channel_tabs { self.lay_out_tabs(cx, w); }
             contents.redraw(cx);
         }
-        let phase = [motion.amount as f32];
+        let phase = [self.settings_motion.amount as f32];
         if let Some((pass, _)) = contents.borrow().and_then(|v| v.texture_cache_ids()) {
             if cx.passes[pass].debug_name.is_empty() { cx.passes[pass].debug_name.push_str("DSO settings"); }
         }
@@ -358,6 +338,45 @@ impl App {
         };
     }
 
+    /// The pages and inputs in one row, or the inputs in a strip under the pages. The strip
+    /// scrolls where its tiles would become too narrow for a finger.
+    fn lay_out_tabs(&mut self, cx: &mut Cx, w: f64) {
+        const GAP: f64 = 6.;
+        const PAGES: f64 = 48.;
+        const INPUTS: f64 = 50.;
+        const TILE: f64 = 108.;
+        let two_rows = w < 890.;
+        let scrolls = w < 6. * TILE + 5. * GAP;
+        let height = if two_rows { INPUTS } else { 56. };
+        if let Some(mut tabs) = self.panel.view(cx, ids!(settings_tabs)).borrow_mut() {
+            tabs.layout.flow = if two_rows { Flow::Overlay } else { Flow::right() };
+        }
+        let page = if two_rows { ((w - 54. - 3. * GAP) / 3.).floor() } else { 74. };
+        self.panel.view(cx, ids!(views_page)).set_walk(cx, Walk::fixed(page, if two_rows { PAGES } else { 56. }));
+        self.panel.view(cx, ids!(global_actions)).set_walk(cx, if two_rows {
+            Walk { margin: Inset { left: page + GAP, ..Default::default() }, height: Size::Fixed(PAGES), ..Walk::fill() }
+        } else { Walk::fixed(220., height) });
+        let strip = self.panel.view(cx, ids!(input_strip));
+        strip.set_walk(cx, Walk { margin: Inset { top: if two_rows { PAGES + GAP } else { 0. }, ..Default::default() },
+            height: Size::Fixed(height), ..Walk::fill() });
+        if !scrolls { strip.set_scroll_pos(cx, dvec2(0., 0.)); }
+        for (id, wide) in [(ids!(input_pair1), Size::fill()), (ids!(input_pair2), Size::fill()),
+            (ids!(input_pair3), if two_rows { Size::fill() } else { Size::Fixed(220.) })] {
+            let width = if scrolls { Size::Fixed(2. * TILE + GAP) } else { wide };
+            self.panel.view(cx, id).set_walk(cx, Walk { width, height: Size::Fixed(height), ..Walk::fill() });
+        }
+    }
+
+    /// Brings the tile of the open input into the strip.
+    fn reveal_input(&mut self, cx: &mut Cx, tile: LiveId) {
+        let strip = self.panel.view(cx, ids!(input_strip));
+        let (tile, seen) = (self.panel.widget(cx, &[tile]).area().rect(cx), strip.area().rect(cx));
+        let Some(ext) = strip.scroll_extent().filter(|ext| ext.max().x > 0.5 && tile.size.x > 0.) else { return; };
+        let (left, right) = (tile.pos.x - seen.pos.x, tile.pos.x + tile.size.x - seen.pos.x - seen.size.x);
+        let by = if left < 0. { left } else if right > 0. { right } else { return; };
+        strip.set_scroll_pos(cx, dvec2((ext.pos.x + by).clamp(0., ext.max().x), 0.));
+    }
+
     /// Lays the live scope into the Views page, and gives it the whole screen again elsewhere.
     fn place_scope(&mut self, cx: &mut Cx) {
         if self.custom_layout { return; }
@@ -370,15 +389,26 @@ impl App {
             // Its place is known once the page has been drawn.
             stage.visible().then(|| stage.area().rect(cx)).filter(|r| r.size.x > 8.0 && r.size.y > 8.0)
         }).flatten().map(|r| Rect { pos: r.pos + dvec2(1., 1.), size: r.size - dvec2(2., 2.) });
+        // The page scrolls where it is higher than the window. The scope keeps its size, and shows
+        // through the part of its stage that is on the page.
+        let shown = (!bench).then(|| stage.map(|r| {
+            let page = self.panel.view(cx, ids!(settings_views)).area().rect(cx);
+            r.clip((page.pos, page.pos + page.size))
+        })).flatten();
         let stage = if bench { self.bench_stage(cx).or(self.scope_stage) } else { stage };
-        if stage == self.scope_stage { return; }
+        if (stage, shown) == (self.scope_stage, self.scope_shown) { return; }
+        let same_size = self.scope_stage.map(|r| r.size) == stage.map(|r| r.size);
         self.scope_stage = stage;
+        self.scope_shown = shown;
         let origin = self.panel.widget(cx, ids!(instrument_workspace)).area().rect(cx).pos;
         let mut scope = Walk::fill();
         let mut hole = [0.; 4];
         if let Some(r) = stage {
             let at = r.pos - origin;
             scope = Walk { margin: Inset { left: at.x, top: at.y, right: 0., bottom: 0. }, ..Walk::fixed(r.size.x, r.size.y) };
+        }
+        if let Some(r) = shown.filter(|r| r.size.y > 0.) {
+            let at = r.pos - origin;
             hole = [at.x as f32, at.y as f32, r.size.x as f32, r.size.y as f32];
         }
         let scene = self.panel.view(cx, ids!(scope_scene));
@@ -389,7 +419,8 @@ impl App {
         flat.set_uniform(cx, id!(stage), &hole);
         flat.redraw(cx);
         if let Some(mut plot) = self.panel.widget(cx, ids!(plot)).borrow_mut::<plot::DsoPlot>() { plot.cancel_swipe(cx); }
-        edit(cx);
+        // A page that only scrolled leaves every reading as it was.
+        if !same_size { edit(cx); }
     }
 
     pub(super) fn sync_display_lease(&mut self, cx: &mut Cx) {
@@ -515,13 +546,14 @@ impl App {
         let confirmed_enabled = state.snapshot.as_ref().and_then(|s| s.channel_enabled);
         let enabled = confirmed_enabled.unwrap_or([false; 4]);
         let channels_changed = self.drawn_channels != Some((confirmed_enabled, active_channel));
-        let layout = state.channel_layout;
+        let layout = state.shown_layout();
         let frames = state.plot_frames();
         let enabled_mask = enabled.iter().enumerate().fold(0u8, |mask, (i, &on)| mask | (u8::from(on) << i));
         let pane_presets = CHANNELS.map(|ch| {
             let primary = state.pane_primary(state.group_mask(ch) & enabled_mask);
             state.preset(CHANNELS[primary])
         });
+        let overlay_fft = CHANNELS.map(|ch| state.shown_overlay(ch, PaneOverlay::Fft));
         let sliding = state.screen_slide.filter(|slide| slide.position != 0);
         let mut comparison_stamp = [None; 4];
         for (i, pane) in pane_presets.iter().enumerate() {
@@ -542,11 +574,11 @@ impl App {
             }
         }
         let spectrum_result = std::array::from_fn(|i| {
-            if state.desk.split() || matches!(pane_presets[i], Preset::Wave(m) if m.is_spectrum()) {
+            if state.desk.split() || overlay_fft[i] || matches!(pane_presets[i], Preset::Wave(m) if m.is_spectrum()) {
                 state.spectrum_for(frames[i].as_deref()?).map(|s| s.result_id)
             } else { None }
         });
-        let waveform = std::array::from_fn(|i| frames[i].as_ref().map(|f| WaveformView::of(f, match pane_presets[i] {
+        let waveform = std::array::from_fn(|i| frames[i].as_ref().map(|f| WaveformView::of(f, match pane_overlays::member_preset(state.preset(CHANNELS[i]), pane_presets[i]) {
             Preset::Wave(mode) => mode, Preset::Meter => RenderMode::Trace,
         })));
         let now = Instant::now();
@@ -644,6 +676,7 @@ impl App {
             let view = state.preset(ch);
             let running = state.trigger().map(|t| (t.status != TriggerStatus::Stopped, t.sweep == TriggerSweep::Single));
             let pen = state.trace_weight;
+            let pane_chips = PaneChips::of(state, ch);
             let ui = &mut self.panel.ui(cx);
             ui.show(id!(reset_confirm), confirming)
                 .show(id!(logic_inputs), !self.settings_bus)
@@ -654,6 +687,7 @@ impl App {
                 .show(id!(render_settings), !meter)
                 .show(id!(depth_controls), waterfall && !edit_meter)
                 .choose(&LAYOUT_KEYS, Some(layout));
+            if views_page { show_pane_chips(ui, ch, &pane_chips); }
             for (id, weight) in WEIGHT_KEYS { ui.active(id, (weight-pen).abs()<0.01); }
             ui.show(id!(settings_subpage_bar), below.is_some() && !confirming)
                 .show(id!(settings_views), views_page && !confirming)
@@ -728,6 +762,17 @@ impl App {
             for (i, (tab, tile)) in EDIT_TABS.into_iter().zip(EDIT_TILES).enumerate() {
                 show_input_tab(ui, tab, tile, CHANNEL_KEYS[i].0, channel_page && ch.index() == i);
             }
+            let open_tile = match page {
+                Page::Channel(ch) => Some(EDIT_TILES[ch.index()]),
+                Page::Logic => Some(id!(logic_tile)),
+                Page::Usb => Some(id!(usb_tile)),
+                _ => None,
+            };
+            if self.revealed_tile != open_tile {
+                self.revealed_tile = open_tile;
+                if let Some(tile) = open_tile { self.reveal_input(cx, tile); }
+            }
+            let ui = &mut self.panel.ui(cx);
             let system = system_page && !confirming;
             let home = !fra_open && !generator_open && !fixture_open && !replay_open && !network_open;
             ui.choose(&RENDER_CHOICES, (!edit_meter).then_some(mode))
@@ -978,6 +1023,49 @@ fn stack_cards(cards: &ViewRef, stacked: bool) {
     }
 }
 
+/// Rows of two parts, or of a name and its keys, and the width of the page below which the parts
+/// stand under each other.
+const FOLDING_ROWS: [(LiveId, f64); 12] = [
+    (id!(fps_row), 500.), (id!(sync_row), 500.), (id!(tools_row1), 500.), (id!(tools_row2), 500.), (id!(tools_row3), 500.),
+    (id!(tools_row4), 500.), (id!(tools_row5), 500.), (id!(path_couplings), 500.), (id!(trig_sweep_row), 500.),
+    (id!(trig_base_level), 500.), (id!(path_holdoff_row), 500.), (id!(input_links_row), 500.),
+];
+
+fn fold_row(cx: &mut Cx, row: &ViewRef, folded: bool) {
+    let Some(mut row) = row.borrow_mut() else { return; };
+    let flow = if folded { Flow::Down } else { Flow::right() };
+    if row.layout.flow == flow { return; }
+    row.layout.flow = flow;
+    row.walk.height = if folded { Size::fit() } else { finger_height() };
+    let height = if folded { Size::Fixed(50.) } else { Size::fill() };
+    for (_, part) in &row.children {
+        if let Some(mut part) = part.borrow_mut::<View>() { part.walk.height = height; }
+    }
+    row.redraw(cx);
+}
+
+/// The height of a `Line`: rows share their card, and stay finger sized.
+fn finger_height() -> Size {
+    let mut height = Size::fill();
+    if let Size::Fill { min, max, .. } = &mut height { (*min, *max) = (Some(50.), Some(120.)); }
+    height
+}
+
+fn fold_themes(themes: &ViewRef, folded: bool) {
+    let Some(mut themes) = themes.borrow_mut() else { return; };
+    let flow = if folded { Flow::Down } else { Flow::right() };
+    if themes.layout.flow == flow { return; }
+    themes.layout.flow = flow;
+    let mut height = if folded { Size::fit() } else { Size::fill() };
+    if let Size::Fill { weight, min, .. } = &mut height { (*weight, *min) = (200., Some(122.)); }
+    themes.walk.height = height;
+    for (_, pair) in &themes.children {
+        let Some(mut pair) = pair.borrow_mut::<View>() else { continue };
+        pair.layout.flow = if folded { Flow::right() } else { Flow::Down };
+        pair.walk.height = if folded { Size::Fixed(58.) } else { Size::fill() };
+    }
+}
+
 /// The view tiles stand in pairs; a narrow window has one in each row, so that their names fit.
 fn stack_tiles(gallery: &ViewRef, stacked: bool) {
     fn stack_row(row: &mut View, stacked: bool) {
@@ -1019,6 +1107,30 @@ fn show_swipe_set(ui: &mut Ui, ch: Channel, set: &SwipeSet, view: Preset, narrow
         .text(id!(views_edit), format_args!("Edit CH{} set", ch.number()))
         .enable(id!(views_prev), set.neighbor(view, false) != view)
         .enable(id!(views_next), set.neighbor(view, true) != view);
+}
+
+struct PaneChips { on: [bool; 4], merged: [bool; 4], overlays: [bool; PANE_OVERLAY_KEYS.len()], time_axis: bool }
+
+impl PaneChips {
+    fn of(s: &Instrument, ch: Channel) -> Self {
+        let on = s.control_channel_mask().unwrap_or([false; 4]);
+        let group = s.view_groups[ch.index()];
+        Self { on, merged: std::array::from_fn(|i| on[i] && s.view_groups[i] == group),
+            overlays: PANE_OVERLAY_KEYS.map(|(_, kind)| s.pane_overlay(ch, kind)), time_axis: s.pane_preset(ch).is_wave() }
+    }
+}
+
+/// What the selected pane holds. Its own channel is named first and says so.
+fn show_pane_chips(ui: &mut Ui, ch: Channel, chips: &PaneChips) {
+    for (i, id) in PANE_KEYS.into_iter().enumerate() {
+        let own = i == ch.index();
+        let on = chips.merged[i] && (chips.on[ch.index()] || own);
+        ui.text(id, format_args!("{}CH{}{}", if on { "" } else { "+ " }, i + 1, if own && on { " main" } else { "" })).active(id, on);
+        set_instance(ui, id, id!(main), own && on);
+    }
+    for ((id, _), (name, on)) in PANE_OVERLAY_KEYS.into_iter().zip(["Math", "FFT", "LA"].into_iter().zip(chips.overlays)) {
+        ui.text(id, format_args!("{}{name}", if on { "" } else { "+ " })).active(id, on && chips.time_axis).enable(id, chips.time_axis);
+    }
 }
 
 fn show_gallery(ui: &mut Ui, set: &SwipeSet, view: Preset) {

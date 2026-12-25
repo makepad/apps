@@ -3,16 +3,23 @@ use mod.widgets.*
 use mod.dso.instrument_styles.*
 
 // A flat key in the theme's glass. Its rim and edge width use the density of the pass.
-let key_face = fn(uv: vec2, size: vec2, dpi: float, radius: float, active: float, hover: float, down: float, disabled: float, glass: vec4, accent: vec4) -> vec4 {
+// A key that does something stands proud (well 0). A choice lies in a well (well 1) until it is
+// the active one, which is solid in the accent.
+let key_face = fn(uv: vec2, size: vec2, dpi: float, radius: float, well: float, active: float, hover: float, down: float, disabled: float, glass: vec4, accent: vec4) -> vec4 {
     let sdf = Sdf2d.viewport_px(uv * size, dpi)
-    let rest = glass.rgb * 0.60 + vec3(0.022)
-    let lit = mix(glass.rgb * 0.55, accent.rgb, 0.27)
-    let face = mix(rest, lit, active) * (1.0 + 0.20 * hover - 0.28 * down)
-    let rim = mix(glass.rgb * 1.02 + vec3(0.075), accent.rgb * 0.86, active)
+    let rest = mix(glass.rgb * 0.60 + vec3(0.022), glass.rgb * 0.24 + vec3(0.006), well) * (1.0 + (0.20 + 0.50 * well) * hover - 0.28 * down)
+    let lit = accent.rgb * (1.0 - 0.18 * down) + vec3(0.05 * hover)
+    let face = mix(rest, lit, active)
+    let rim = mix(glass.rgb * (1.02 - 0.24 * well) + vec3(0.075 - 0.035 * well), mix(accent.rgb, vec3(1.0), 0.30), active)
     sdf.box(0.8, 0.8, size.x - 1.6, size.y - 1.6, radius)
     sdf.fill_keep(vec4(mix(face, glass.rgb * 0.34, disabled), 1.0))
     sdf.stroke(vec4(mix(rim, glass.rgb * 0.62, disabled), 1.0), 1.0 + 0.5 * active)
     return sdf.result
+}
+// What is drawn over a key's face: quiet at rest, and in the ink its text has on the accent.
+let key_ink = fn(active: float, accent: vec4) -> vec4 {
+    let bright = step(0.55, dot(accent.rgb, vec3(0.2126, 0.7152, 0.0722)))
+    return vec4(mix(vec3(0.72, 0.79, 0.81), mix(vec3(1.0), vec3(0.035, 0.055, 0.075), bright), active), 1.0)
 }
 let Value = Ink{draw_text.text_style: theme.font_code{font_size: 14}}
 let Rule = SolidView{width: Fill height: 1 show_bg: true draw_bg.color: #xacc9c629}
@@ -31,29 +38,37 @@ let Card = SolidView{width: Fill height: Fill flow: Down spacing: 8 padding: 12 
 }
 let Key = Key{height: 50
     draw_bg +: {pixel: fn(){
-        return key_face(self.pos, self.rect_size, self.draw_pass.dpi_factor, 6.0, 0.0, self.hover, self.down, self.disabled, self.theme_glass, self.theme_accent)
+        return key_face(self.pos, self.rect_size, self.draw_pass.dpi_factor, 6.0, 0.0, 0.0, self.hover, self.down, self.disabled, self.theme_glass, self.theme_accent)
     }}
 }
 let Tab = Key{
+    draw_text.color: #xb4c3c6
     draw_bg +: {pixel: fn(){
-        return key_face(self.pos, self.rect_size, self.draw_pass.dpi_factor, 6.0, self.active, self.hover, self.down, self.disabled, self.theme_glass, self.theme_accent)
+        return key_face(self.pos, self.rect_size, self.draw_pass.dpi_factor, 6.0, 1.0, self.active, self.hover, self.down, self.disabled, self.theme_glass, self.theme_accent)
     }}
 }
 let Choice = Tab{width: Fill height: 50 padding: 0}
+// A choice whose face, when it is the active one, has a signal's own colour.
+let SignalChoice = Choice{
+    draw_text +: {signal_ink: 1.0}
+    draw_bg +: {signal: instance(#x98ddcc) pixel: fn(){
+        return key_face(self.pos, self.rect_size, self.draw_pass.dpi_factor, 6.0, 1.0, self.active, self.hover, self.down, self.disabled, self.theme_glass, self.signal)
+    }}
+}
 let SettingsLink = Choice{
     width: Fill height: 52 align: Align{x: 0.0 y: 0.5}
     padding: Inset{left: 14 right: 28}
-    draw_text.text_style: theme.font_regular{font_size: 14}
+    draw_text +: {color: #xeaf1ed text_style: theme.font_regular{font_size: 14}}
     draw_bg +: {pixel: fn(){
         let size = self.rect_size
-        let face = key_face(self.pos, size, self.draw_pass.dpi_factor, 6.0, self.active, self.hover, self.down, self.disabled, self.theme_glass, self.theme_accent)
+        let face = key_face(self.pos, size, self.draw_pass.dpi_factor, 6.0, 0.0, self.active, self.hover, self.down, self.disabled, self.theme_glass, self.theme_accent)
         let sdf = Sdf2d.viewport_px(self.pos * size, self.draw_pass.dpi_factor)
         let x = size.x - 16.0
         let y = size.y * 0.5
         sdf.move_to(x - 2.0, y - 4.0)
         sdf.line_to(x + 2.0, y)
         sdf.line_to(x - 2.0, y + 4.0)
-        sdf.stroke(#xc9d1d4, 1.6)
+        sdf.stroke(key_ink(self.active, self.theme_accent), 1.6)
         return sdf.result + face * (1.0 - sdf.result.a)
     }}
 }
@@ -113,8 +128,8 @@ let CardTitle = Row{height: 24 spacing: 10}
 let Note = Caption{padding: 0 draw_text.text_style: theme.font_regular{font_size: 11}}
 
 mod.dso.panel_styles = {
-    key_face: key_face Key: Key Card: Card
-    Value: Value Rule: Rule Face: Face Tab: Tab Choice: Choice
+    key_face: key_face key_ink: key_ink Key: Key Card: Card
+    Value: Value Rule: Rule Face: Face Tab: Tab Choice: Choice SignalChoice: SignalChoice
     SettingsLink: SettingsLink InputSwitch: InputSwitch Choices: Choices PlotPercent: PlotPercent TraceWidth: TraceWidth StepKey: StepKey
     ControlGroup: ControlGroup StatName: StatName SectionTitle: SectionTitle Section: Section
     Cards: Cards Line: Line LineName: LineName Opt: Opt Step: Step CardTitle: CardTitle Note: Note

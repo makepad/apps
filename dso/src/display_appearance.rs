@@ -19,39 +19,41 @@ struct ThemeEntry {
     colors: [u32; 7],
     // Four ascending dBV stops above the plot surface. Paper grades toward ink.
     spectrum: [u32; 4],
+    // The face of the selected choices.
+    selected: u32,
 }
 
 const THEMES: [ThemeEntry; 10] = [
     ThemeEntry { name: "matrix", button: id!(theme_matrix),
         colors: [0x06120dff, 0x1e3929ff, 0x426d52ff, 0x9bbda6ff, 0xe3f7e8ff, 0xdaf97aff, 0x38e583ff],
-        spectrum: [0x125537ff, 0x24a15aff, 0xa1df64ff, 0xf1ffd6ff] },
+        spectrum: [0x125537ff, 0x24a15aff, 0xa1df64ff, 0xf1ffd6ff], selected: 0x86f29aff },
     ThemeEntry { name: "unicorn", button: id!(theme_unicorn),
         colors: [0x191127ff, 0x3e2d51ff, 0x745987ff, 0xc4acd9ff, 0xf4e9ffff, 0xffda85ff, 0xe383e8ff],
-        spectrum: [0x45356fff, 0xbd56a3ff, 0xffa77bff, 0xfff4b5ff] },
+        spectrum: [0x45356fff, 0xbd56a3ff, 0xffa77bff, 0xfff4b5ff], selected: 0xf7a1eaff },
     ThemeEntry { name: "graphite", button: id!(theme_graphite),
         colors: [0x141619ff, 0x303438ff, 0x596168ff, 0xb0b8beff, 0xf0f2f4ff, 0xf4f6f8ff, 0x93a5b0ff],
-        spectrum: [0x3a4149ff, 0x788792ff, 0xbac8d0ff, 0xf5fafcff] },
+        spectrum: [0x3a4149ff, 0x788792ff, 0xbac8d0ff, 0xf5fafcff], selected: 0x76e1d3ff },
     ThemeEntry { name: "amber", button: id!(theme_amber),
         colors: [0x150f05ff, 0x382a15ff, 0x725631ff, 0xcaad7fff, 0xfff1ccff, 0xffc54aff, 0xe47f1eff],
-        spectrum: [0x603715ff, 0xb76d16ff, 0xf5b84aff, 0xfff4bcff] },
+        spectrum: [0x603715ff, 0xb76d16ff, 0xf5b84aff, 0xfff4bcff], selected: 0xffc766ff },
     ThemeEntry { name: "glacier", button: id!(theme_glacier),
         colors: [0x0c1d29ff, 0x243d4cff, 0x436c81ff, 0xabc9d9ff, 0xecf9ffff, 0xb6f8ffff, 0x57abc9ff],
-        spectrum: [0x1d527aff, 0x348fb1ff, 0x81cfddff, 0xe9fffdff] },
+        spectrum: [0x1d527aff, 0x348fb1ff, 0x81cfddff, 0xe9fffdff], selected: 0xa2e9ffff },
     ThemeEntry { name: "cobalt", button: id!(theme_cobalt),
         colors: [0x09132cff, 0x1c3057ff, 0x425a8cff, 0xaabde4ff, 0xebf1ffff, 0xf6d566ff, 0x758fffff],
-        spectrum: [0x263c84ff, 0x457bc8ff, 0x67c3edff, 0xe2f5ffff] },
+        spectrum: [0x263c84ff, 0x457bc8ff, 0x67c3edff, 0xe2f5ffff], selected: 0x93b6ffff },
     ThemeEntry { name: "ember", button: id!(theme_ember),
         colors: [0x221210ff, 0x462823ff, 0x815248ff, 0xd2afa2ff, 0xffeee2ff, 0xff9665ff, 0xe45648ff],
-        spectrum: [0x692331ff, 0xc74c32ff, 0xf69a48ff, 0xffefadff] },
+        spectrum: [0x692331ff, 0xc74c32ff, 0xf69a48ff, 0xffefadff], selected: 0xffa27cff },
     ThemeEntry { name: "lagoon", button: id!(theme_lagoon),
         colors: [0x071d1eff, 0x183d40ff, 0x356f70ff, 0x9fc9c3ff, 0xe3fff6ff, 0x87f7c2ff, 0x27b6b7ff],
-        spectrum: [0x124e60ff, 0x138d92ff, 0x67d4acff, 0xdeffbdff] },
+        spectrum: [0x124e60ff, 0x138d92ff, 0x67d4acff, 0xdeffbdff], selected: 0x6fe6dcff },
     ThemeEntry { name: "orchid", button: id!(theme_orchid),
         colors: [0x221321ff, 0x43273fff, 0x795071ff, 0xd0adcaff, 0xffedfdff, 0xf9abd9ff, 0xae6cddff],
-        spectrum: [0x553574ff, 0xa05ca8ff, 0xe49cc5ff, 0xffe6e8ff] },
+        spectrum: [0x553574ff, 0xa05ca8ff, 0xe49cc5ff, 0xffe6e8ff], selected: 0xf5a8e0ff },
     ThemeEntry { name: "paper", button: id!(theme_paper),
         colors: [0xf3efdfff, 0xd5cebcff, 0xa99e87ff, 0x534d40ff, 0x29251dff, 0x815000ff, 0xb46c40ff],
-        spectrum: [0xc9bb9eff, 0x9a7759ff, 0x684a3fff, 0x2f232dff] },
+        spectrum: [0xc9bb9eff, 0x9a7759ff, 0x684a3fff, 0x2f232dff], selected: 0x0a7a70ff },
 ];
 
 impl Theme {
@@ -288,13 +290,17 @@ impl Palette {
 }
 
 impl Theme {
-    /// The glass and signal colours of the controls. The signal's alpha marks the rainbow theme.
+    /// The glass of the controls and the face of the selected ones. The latter's alpha marks the
+    /// rainbow theme.
     pub(crate) fn control_colors(self) -> (Vec4f, Vec4f) {
-        let p = self.palette();
         // Glass stays dark enough for white control labels, including on Paper.
-        let glass = if self == Theme::Paper { Vec4f::from_u32(0x473e30ff) } else { p.grid };
-        (vec4(glass.x, glass.y, glass.z, 1.), vec4(p.tail.x, p.tail.y, p.tail.z, f32::from(self == Theme::Unicorn)))
+        let glass = if self == Theme::Paper { Vec4f::from_u32(0x473e30ff) } else { self.palette().grid };
+        let accent = Vec4f::from_u32(self.entry().selected);
+        (vec4(glass.x, glass.y, glass.z, 1.), vec4(accent.x, accent.y, accent.z, f32::from(self == Theme::Unicorn)))
     }
+
+    /// Whether text on a selected control is white. Paper's accent is deep, the others are bright.
+    pub(crate) fn light_ink(self) -> bool { self == Theme::Paper }
 }
 
 impl Instrument {
@@ -309,7 +315,7 @@ impl Instrument {
 }
 
 // Only update instances when the panel or the selected theme changes.
-fn theme_controls(cx: &mut Cx, widget: &WidgetRef, surface: &[f32; 4], accent: &[f32; 4], glass: &[f32; 4]) {
+fn theme_controls(cx: &mut Cx, widget: &WidgetRef, surface: &[f32; 4], accent: &[f32; 4], glass: &[f32; 4], light_ink: &[f32; 1]) {
     let apply = |vars: &mut DrawVars| {
         vars.set_dyn_instance(cx, id!(theme_surface), surface);
         vars.set_dyn_instance(cx, id!(theme_accent), accent);
@@ -317,10 +323,11 @@ fn theme_controls(cx: &mut Cx, widget: &WidgetRef, surface: &[f32; 4], accent: &
     };
     if let Some(mut button) = widget.borrow_mut::<Button>() {
         apply(&mut button.draw_bg.draw_vars);
+        button.draw_text.draw_vars.set_dyn_instance(cx, id!(light_ink), light_ink);
     } else if let Some(mut view) = widget.borrow_mut::<View>() {
         apply(&mut view.draw_bg.draw_vars);
     }
-    widget.children(&mut |_, child| theme_controls(cx, &child, surface, accent, glass));
+    widget.children(&mut |_, child| theme_controls(cx, &child, surface, accent, glass, light_ink));
 }
 
 impl App {
@@ -337,7 +344,7 @@ impl App {
         let (glass, accent) = theme.control_colors();
         let opaque = |v: Vec4f| [v.x, v.y, v.z, 1.];
         let accent = [accent.x, accent.y, accent.z, accent.w];
-        theme_controls(cx, root, &opaque(theme.palette().surface), &accent, &opaque(glass));
+        theme_controls(cx, root, &opaque(theme.palette().surface), &accent, &opaque(glass), &[f32::from(theme.light_ink())]);
         if root.widget(cx, &[theme.entry().button]).is_empty() { return; }
         for choice in Theme::ALL {
             let swatch = choice.palette();
@@ -693,6 +700,26 @@ mod theme_tests {
         let named = Theme::file_in(|name| (name == "MAKEPAD_DSO_THEME_FILE").then(|| home.join("elsewhere/theme").into())).unwrap();
         assert_eq!(named, home.join("elsewhere/theme"));
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn selected_controls_stand_out_and_their_ink_reads_in_each_theme() {
+        let luminance = |c: Vec4f| {
+            let linear = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+            0.2126 * linear(c.x) + 0.7152 * linear(c.y) + 0.0722 * linear(c.z)
+        };
+        let contrast = |a: f32, b: f32| (a.max(b) + 0.05) / (a.min(b) + 0.05);
+        for theme in Theme::ALL {
+            let (glass, accent) = theme.control_colors();
+            let ink = if theme.light_ink() { Vec4f::from_u32(0xffffffff) } else { vec4(0.035, 0.055, 0.075, 1.) };
+            assert!(contrast(luminance(accent), luminance(ink)) >= 4.5, "{theme:?} ink");
+            // The well an unselected choice lies in, as `key_face` paints it.
+            let well = vec4(glass.x * 0.24 + 0.006, glass.y * 0.24 + 0.006, glass.z * 0.24 + 0.006, 1.);
+            assert!(contrast(luminance(accent), luminance(well)) >= 3.0, "{theme:?} face");
+            // `key_ink` picks the same ink from the accent alone.
+            let bright = accent.x * 0.2126 + accent.y * 0.7152 + accent.z * 0.0722 >= 0.55;
+            assert_eq!(bright, !theme.light_ink(), "{theme:?} icons");
+        }
     }
 
     #[test]

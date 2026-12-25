@@ -6,6 +6,7 @@
 use crate::{
     api_pair,
     control::{self, NetworkOp},
+    device_key::{revealed, Port},
 };
 use makepad_bounded_http::{BodyError, Conn, Head, HeadError, Method, Resp, Transport};
 use makepad_micro_serde::{DeJson, JsonValue, SerJson};
@@ -275,10 +276,22 @@ fn pair_route(hub: &Hub, dir: &Path, target: &str, body: &[u8], now_unix: u64) -
             field("proof"),
             now_unix,
         ),
+        "/v1/pair/phrase" => pair_phrase(hub, field("client_nonce")),
         _ => failure(404, "Unknown endpoint"),
     };
     SignalToUI::set_ui_signal();
     reply
+}
+
+/// Proves that the scope behind this certificate knows the device's phrase. Whoever typed it can
+/// then trust the certificate and send the token.
+fn pair_phrase(hub: &Hub, nonce: Option<&str>) -> Reply {
+    let Some(port) = Port::find() else { return failure(404, "This scope has no security phrase"); };
+    let cert = hub.state().cert.clone();
+    match nonce.and_then(|nonce| port.proof(nonce, &cert)) {
+        Some(proof) => (200, obj(vec![("proof", s(proof))]).to_json()),
+        None => failure(400, "Invalid client_nonce, or the scope has no phrase to compare"),
+    }
 }
 
 fn pair_start(hub: &Hub, label: Option<&str>, commitment: Option<&str>, now_unix: u64) -> Reply {
@@ -677,7 +690,7 @@ fn json(value: String) -> Resp {
     Resp::bytes(200, "application/json", value.into_bytes()).closing()
 }
 fn permitted(dir: &Path, key: &str) -> bool {
-    api_pair::permitted(dir, key, api_pair::now_unix())
+    api_pair::permitted(dir, key, api_pair::now_unix(), |key| Port::find().is_some_and(|port| port.admits(key)))
 }
 
 fn request(conn: &mut Conn<Socket>, dir: &Path, stop: &AtomicBool, hub: &Hub) -> io::Result<()> {
@@ -713,6 +726,9 @@ fn request(conn: &mut Conn<Socket>, dir: &Path, stop: &AtomicBool, hub: &Hub) ->
     conn.write_resp(false, &reply)
 }
 fn route(conn: &mut Conn<Socket>, head: &mut Head, dir: &Path, key: &str, stop: &AtomicBool) -> Resp {
+    if revealed() && !matches!(head.target.as_str(), "/v1/api" | "/v1/status") {
+        return error(503, "The scope shows its security phrase. Try again when it is hidden.");
+    }
     if head.method == Method::Get {
         return match head.target.as_str() {
             "/v1/api" => Resp::bytes(200, "text/plain; charset=utf-8", API.as_bytes().into()).closing(),
@@ -987,6 +1003,15 @@ mod tests {
         let (code, body) = call(port, &cert, "GET", "/v1/status", &token, "");
         assert_eq!(code, 503, "{body}");
         assert_eq!(call(port, &cert, "GET", "/v1/status", &"0".repeat(64), "").0, 401);
+
+        // The device's phrase, or the token made from it, once the scope has proved that it knows it.
+        use crate::device_key::tests::{PHRASE, TOKEN};
+        let (code, body) = post("/v1/pair/phrase", format!(r#"{{"client_nonce":"{}"}}"#, "0f".repeat(16)));
+        assert_eq!((code, text(&body, "proof")), (200, Port::find().unwrap().proof(&"0f".repeat(16), &cert).unwrap()));
+        assert_eq!(post("/v1/pair/phrase", "{}".into()).0, 400);
+        for key in [PHRASE, "Abacus Ability above absorb zoology zucchini", TOKEN] {
+            assert_eq!(call(port, &cert, "GET", "/v1/api", key, "").0, 200, "{key}");
+        }
 
         let session = SasSession::start().unwrap();
         let (id, server_nonce) = start(&session);

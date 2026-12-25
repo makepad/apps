@@ -22,8 +22,8 @@ let Revoke = Key{width: 78 height: 46 padding: 0 text: "Revoke"}
 mod.dso.panels.network_panel = ScrollYView{visible: false width: Fill height: Fill flow: Down spacing: 8
     remote_cards := Cards{
         Card{
-            CardTitle{SectionTitle{width: Fill text: "On this network"} Note{text: "LAN + PAIRING"}}
-            Choices{remote_lan := Choice{text: "LAN Browser"} remote_pair := Choice{text: "AI & Laptop Pairing"}}
+            CardTitle{SectionTitle{width: Fill text: "On this network"}}
+            Choices{remote_lan := Choice{text: "Browser"} remote_pair := Choice{text: "AI & Laptop"} remote_phrase := Choice{visible: false text: "Phrase"}}
             web_section := View{width: Fill height: Fit flow: Down
                 web_lan_row := CodeRow{
                     web_url_card := QrCard{visible: false web_url_qr := Code{}}
@@ -64,6 +64,14 @@ mod.dso.panels.network_panel = ScrollYView{visible: false width: Fill height: Fi
                     Choices{pair_more := Choice{visible: false text: ""} network_api_revoke := Choice{text: "Revoke All"}}
                     }
                 }
+            }
+            phrase_section := View{visible: false width: Fill height: Fit flow: Down spacing: 10
+                Heading{text: "Device security phrase"}
+                RemoteNote{text: "Signs updates and live coding. To pair a computer:\ndso-ai.py pair --phrase"}
+                // As high as the words need on a phone, so that nothing moves when they come.
+                Strip{height: 88 phrase_words := Value{width: Fill padding: 0 draw_text.wrap: Words draw_text.text_style.font_size: 18 text: ""}}
+                phrase_note := RemoteNote{text: ""}
+                Choices{phrase_show := Choice{text: "Reveal"} phrase_rotate := Choice{text: "Rotate"}}
             }
             View{width: Fill height: Fill{min: 0}}
             Strip{pair_foot := RemoteNote{text: ""}}

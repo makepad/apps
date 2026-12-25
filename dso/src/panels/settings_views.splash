@@ -3,11 +3,22 @@ use mod.widgets.*
 use mod.dso.instrument_styles.*
 use mod.dso.panel_styles.*
 
+// What the selected pane holds: a tap puts it in or takes it out. The bar marks the pane's own channel.
+let PaneChip = SignalChoice{height: 42 draw_text.text_style: theme.font_bold{font_size: 12}
+    draw_bg +: {main: instance(0.0) pixel: fn(){
+        let size = self.rect_size
+        let face = key_face(self.pos, size, self.draw_pass.dpi_factor, 6.0, 1.0, self.active, self.hover, self.down, self.disabled, self.theme_glass, self.signal)
+        let sdf = Sdf2d.viewport_px(self.pos * size, self.draw_pass.dpi_factor)
+        sdf.box(size.x * 0.5 - 17.0, size.y - 8.0, 34.0, 3.0, 1.5)
+        sdf.fill(vec4(#x0b1016.rgb, self.main))
+        return sdf.result + face * (1.0 - sdf.result.a)
+    }}
+}
 let SetKey = Choice{visible: false height: 52 draw_text.text_style: theme.font_bold{font_size: 11}}
 
 // The live scope itself shows through the stage. The sheet draws only its frame.
-mod.dso.panels.settings_views = View{visible: false width: Fill height: Fill flow: Down spacing: 10
-    settings_stage := SolidView{width: Fill height: Fill cursor: MouseCursor.Default grab_key_focus: false show_bg: true
+mod.dso.panels.settings_views = ScrollYView{visible: false width: Fill height: Fill flow: Down spacing: 10
+    settings_stage := SolidView{width: Fill height: Fill{min: 200} cursor: MouseCursor.Default grab_key_focus: false show_bg: true
         draw_bg +: {theme_glass: instance(#x3e2d51) pixel: fn(){
             let size = self.rect_size
             let p = self.pos * size
@@ -15,6 +26,20 @@ mod.dso.panels.settings_views = View{visible: false width: Fill height: Fill flo
             let rim = 1.0 - step(1.0, edge)
             return vec4((self.theme_glass.rgb * 0.92 + vec3(0.05)) * rim, rim)
         }}
+    }
+    pane_strip := View{width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
+        pane_strip_name := Note{width: 104 text: "Overlay in pane"}
+        pane_channels := View{width: Fill{weight: 400} height: 42 flow: Right spacing: 8
+            pane_ch1 := PaneChip{text: "+ CH1" a11y_name: "Channel 1 in this pane" draw_text.color: #xe4eb7d draw_bg.signal: #xe4eb7d}
+            pane_ch2 := PaneChip{text: "+ CH2" a11y_name: "Channel 2 in this pane" draw_text.color: #x65dcff draw_bg.signal: #x65dcff}
+            pane_ch3 := PaneChip{text: "+ CH3" a11y_name: "Channel 3 in this pane" draw_text.color: #xff83bd draw_bg.signal: #xff83bd}
+            pane_ch4 := PaneChip{text: "+ CH4" a11y_name: "Channel 4 in this pane" draw_text.color: #x83bbff draw_bg.signal: #x83bbff}
+        }
+        pane_extras := View{width: Fill{weight: 300} height: 42 flow: Right spacing: 8
+            pane_math := PaneChip{text: "+ Math" a11y_name: "Math over this pane" draw_text.color: #xffb45c draw_bg.signal: #xffb45c}
+            pane_fft := PaneChip{text: "+ FFT" a11y_name: "Spectrum over this pane" draw_text.color: #x76e1d3 draw_bg.signal: #x76e1d3}
+            pane_logic := PaneChip{text: "+ LA" a11y_name: "Digital lanes over this pane" draw_text.color: #x97dfcf draw_bg.signal: #x97dfcf}
+        }
     }
     views_strip := View{width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
         View{width: Fill height: 52 flow: Right spacing: 8 align: Align{y: 0.5}

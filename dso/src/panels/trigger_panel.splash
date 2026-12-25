@@ -4,7 +4,10 @@ use mod.dso.instrument_styles.*
 use mod.dso.panel_styles.*
 
 let Name = LineName{width: 92}
+// The keys of a row whose name stands above them in a narrow window.
+let Keys = Row{height: Fill spacing: 6}
 let Stepper = Line{height: 52}
+let SignalOpt = SignalChoice{height: Fill}
 
 mod.dso.panels.trigger_panel = ScrollYView{visible: false width: Fill height: Fill flow: Down
     trigger_main := Cards{
@@ -15,29 +18,29 @@ mod.dso.panels.trigger_panel = ScrollYView{visible: false width: Fill height: Fi
             Line{family_video := Opt{text: "Video"} family_nth := Opt{text: "Nth edge"} family_pattern := Opt{text: "Pattern"}}
             Line{family_duration := Opt{text: "Duration"} family_delay := Opt{text: "Delay"} family_setup_hold := Opt{text: "Setup/hold"}}
             path_couplings := Line{LineName{width: 76 text: "Coupling"}
-                path_dc := Opt{text: "DC"} path_ac := Opt{text: "AC"} path_lfr := Opt{text: "LF reject"} path_hfr := Opt{text: "HF reject"}}
+                Keys{path_dc := Opt{text: "DC"} path_ac := Opt{text: "AC"} path_lfr := Opt{text: "LF reject"} path_hfr := Opt{text: "HF reject"}}}
             qualifiers_open := SettingsLink{visible: false height: Fill{min: 50 max: 120} text: "Conditions"}
             Line{LineName{width: 128 text: "Noise rejection"} noise_on := Opt{text: "On"} noise_off := Opt{text: "Off"}}
         }
         Card{
             CardTitle{SectionTitle{width: Fill text: "Source & level"}}
             trig_source_choices := Line{trig_source_label := Name{text: "Source"}
-                trig_ch1 := Opt{text: "CH1" draw_text.color: #xe4eb7d} trig_ch2 := Opt{text: "CH2" draw_text.color: #x65dcff}
-                trig_ch3 := Opt{text: "CH3" draw_text.color: #xff83bd} trig_ch4 := Opt{text: "CH4" draw_text.color: #x83bbff}
+                trig_ch1 := SignalOpt{text: "CH1" draw_text.color: #xe4eb7d draw_bg.signal: #xe4eb7d} trig_ch2 := SignalOpt{text: "CH2" draw_text.color: #x65dcff draw_bg.signal: #x65dcff}
+                trig_ch3 := SignalOpt{text: "CH3" draw_text.color: #xff83bd draw_bg.signal: #xff83bd} trig_ch4 := SignalOpt{text: "CH4" draw_text.color: #x83bbff draw_bg.signal: #x83bbff}
             }
             trig_slope_choices := Line{Name{text: "Slope"}
                 trig_rise := Opt{text: "Rising"} trig_fall := Opt{text: "Falling"} trig_either := Opt{text: "Either"}
             }
-            Line{Name{text: "Sweep"}
+            trig_sweep_row := Line{Name{text: "Sweep"} Keys{
                 trig_free := Opt{text: "Free run"} trig_auto := Opt{text: "Auto"}
                 trig_normal := Opt{text: "Normal"} trig_single := Opt{text: "Single"}
-            }
-            trig_base_level := Line{trig_level_caption := Name{text: "Level"} trig_level := Value{width: Fill padding: 0 text: "— V"}
+            }}
+            trig_base_level := Line{trig_level_caption := Name{text: "Level"} Keys{trig_level := Value{width: Fill padding: 0 text: "— V"}
                 trig_lower := Step{width: 64 text: "−" a11y_name: "Lower trigger level"} trigger_mid := Key{width: 64 height: Fill padding: 0 text: "50%" a11y_name: "Trigger level to the middle"}
-                trig_higher := Step{width: 64 text: "+" a11y_name: "Raise trigger level"}}
-            Line{Name{text: "Holdoff"} path_holdoff := Value{width: Fill padding: 0 text: "—"}
+                trig_higher := Step{width: 64 text: "+" a11y_name: "Raise trigger level"}}}
+            path_holdoff_row := Line{Name{text: "Holdoff"} Keys{path_holdoff := Value{width: Fill padding: 0 text: "—"}
                 path_less := Step{width: 64 text: "−" a11y_name: "Decrease holdoff"} path_off := Key{width: 64 height: Fill padding: 0 text: "Off" a11y_name: "Turn holdoff off"}
-                path_more := Step{width: 64 text: "+" a11y_name: "Increase holdoff"}}
+                path_more := Step{width: 64 text: "+" a11y_name: "Increase holdoff"}}}
             Line{trig_arm := Opt{text: "Arm single"} trig_force := Opt{text: "Force trigger"}}
         }
     }

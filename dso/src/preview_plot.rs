@@ -108,7 +108,7 @@ impl DsoPlot {
         if let Preset::Wave(mode) = preset {
             if mode.is_spectrum() {
                 if let Some(spectrum) = spectrum {
-                    self.spectrum_plot(cx, rect, pixel, mode, depth, Some(&frame), Some(&spectrum), "", channel, "", false, false);
+                    self.spectrum_plot(cx, rect, pixel, mode, depth, Some(&frame), Some(&spectrum), "", channel, "", false, false, Default::default());
                 } else {
                     self.draw_rect.color = self.surface_color;
                     self.draw_rect.draw_abs(cx, rect);

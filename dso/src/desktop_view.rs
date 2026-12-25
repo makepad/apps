@@ -3,6 +3,7 @@ use super::*;
 use crate::{
     bus_display, bus_measure, conditioning::hertz, desktop_actions::*, desktop_mode::*, desktop_theme::{Ink, LOGIC, MATH, USB},
     desktop_widgets::{cell, Column, DsoDeskTable, Scene, TimePane}, display_appearance::Theme,
+    gated_measurement::Metric, measurement_gizmos::GizmoKind,
 };
 
 /// The panes beside the scope: as many as there are channels, and one for the math trace.
@@ -10,6 +11,8 @@ pub(crate) const PANES: [LiveId; 5] = [id!(dk_pane0), id!(dk_pane1), id!(dk_pane
 /// The cards and their switches, in the order of `CardKind::ALL`.
 pub(crate) const CARDS: [LiveId; 4] = [id!(dk_lens), id!(dk_measure), id!(dk_display), id!(dk_packet_card)];
 pub(crate) const CARD_KEYS: [LiveId; 4] = [id!(dk_t_lens), id!(dk_t_measure), id!(dk_t_display), id!(dk_t_packets)];
+/// In the order of `GizmoKind::ALL`. The two timing readings share a single span.
+pub(crate) const GIZMO_KEYS: [LiveId; 7] = [id!(dk_gate), id!(dk_vpp), id!(dk_vavg), id!(dk_freq_period), id!(dk_duty), id!(dk_ref), id!(dk_delay)];
 const READINGS: [LiveId; 5] = [id!(dk_row0), id!(dk_row1), id!(dk_row2), id!(dk_row3), id!(dk_row4)];
 const CHIPS: [LiveId; 7] = [id!(dk_ch1), id!(dk_ch2), id!(dk_ch3), id!(dk_ch4), id!(dk_la), id!(dk_math), id!(dk_usb)];
 /// The names of the workspaces, and those for a window with less room.
@@ -86,6 +89,7 @@ fn view_name(mode: RenderMode) -> &'static str {
 
 /// Gives a new bench the colours that stay as long as it does.
 pub(crate) fn prepare(cx: &mut Cx, bench: &Bench) {
+    inst(cx).hover_gizmo(None);
     let theme = inst(cx).theme;
     let caption = app_display::draws_mac_caption(cx);
     let ui = &mut bench.shell.ui(cx);
@@ -93,6 +97,7 @@ pub(crate) fn prepare(cx: &mut Cx, bench: &Bench) {
     let leads = [0, 1, 2, 3, LOGIC, MATH, USB];
     for (chip, lead) in CHIPS.into_iter().zip(leads) { ink(ui, &[chip], id!(accent), Ink::Lead(lead), theme); }
     let ui = &mut bench.over.ui(cx);
+    for (key, kind) in GIZMO_KEYS.into_iter().zip(GizmoKind::ALL) { ui.text(&[key, id!(dk_label)], kind.label()); }
     for (row, lead) in READINGS.into_iter().zip([0, 1, 2, 3, MATH]) { dot(ui, &[row, id!(dk_dot)], Ink::Lead(lead), theme); }
     dot(ui, &[id!(dk_lane), id!(dk_dot)], Ink::Lead(LOGIC), theme);
     ui.text(&[id!(dk_row4), id!(dk_name)], "Math");
@@ -147,7 +152,7 @@ impl App {
         let theme = s.theme;
         let trigger = s.trigger();
         let (word, color) = state_word(trigger.map(|t| t.status));
-        let (foot, times, volts) = (s.desk.foot, s.desk.times.on, s.desk.volts.on);
+        let (foot, times, volts, gizmos) = (s.desk.foot, s.desk.times.on, s.desk.volts.on, s.gizmos.enabled);
         let cards = CardKind::ALL.map(|kind| s.desk.card(kind).open);
         // Without a signal the line says what the instrument waits for.
         let status = if s.frame().is_none() { s.status().split_whitespace().take(10).collect::<Vec<_>>().join(" ") } else { String::new() };
@@ -159,7 +164,7 @@ impl App {
         color_text(ui, &[id!(dk_state)], color, theme);
         color_text(ui, &[id!(dk_note)], note, theme);
         ui.text(id!(dk_state), word).text(id!(dk_trigger), trigger.map_or_else(String::new, |t| trigger_text(&t))).text(id!(dk_note), recent.unwrap_or(status))
-            .active(id!(dk_times), times).active(id!(dk_volts), volts);
+            .active(id!(dk_times), times).active(id!(dk_volts), volts).active(id!(dk_gizmos), gizmos);
         for (key, open) in CARD_KEYS.into_iter().zip(cards) { ui.active(key, open); }
     }
 
@@ -203,7 +208,37 @@ impl App {
     }
 
     fn show_measurements(&self, cx: &mut Cx) {
-        if !inst(cx).desk.card(CardKind::Measure).open { return; }
+        let s = inst(cx);
+        let (open, expanded) = (s.desk.card(CardKind::Measure).open, s.gizmos.enabled);
+        if s.gizmos.hovered.is_some() && (!open || !expanded) { s.hover_gizmo(None); }
+        if !open { return; }
+        self.bench.over.ui(cx).show(id!(dk_readings), !expanded).show(id!(dk_gizmo_rows), expanded).show(id!(dk_gizmo_channel), expanded);
+        if expanded {
+            let s = inst(cx);
+            let ch = s.selected_channel();
+            // Header, five rows and their spacing, padding and bottom border.
+            s.desk.card_mut(CardKind::Measure).size.y = 28. + 5. * 24. + 4. * 3. + 10.;
+            let stats = &s.statistics[ch.index()];
+            let [from, to] = stats.gate;
+            let fresh = s.channel_frames()[ch.index()].is_some();
+            let hint = if fresh { stats.row(Metric::PeakToPeak).current.err().unwrap_or("Click to pin") } else { "Waiting for waveform" };
+            let [pp, avg, hz, period, duty] = [Metric::PeakToPeak, Metric::Mean, Metric::Frequency, Metric::Period, Metric::Duty]
+                .map(|m| if fresh { stats.gizmo_reading(m) } else { "—".into() });
+            let theme = s.theme;
+            let pins = GizmoKind::ALL.map(|kind| (s.gizmos.pinned(kind), s.gizmos.hovered == Some(kind)));
+            let ui = &mut self.bench.over.ui(cx);
+            ui.text(id!(dk_gizmo_channel), format_args!("CH{}   ·   {hint}", ch.number()))
+                .text(ids!(dk_gate.dk_label), format_args!("Gate  {from}–{to}%"))
+                .text(ids!(dk_vpp.dk_value), pp).text(ids!(dk_vavg.dk_value), avg)
+                .text(ids!(dk_freq_period.dk_value), format_args!("{hz}  ·  {period}")).text(ids!(dk_duty.dk_value), duty);
+            for (key, (pinned, hovered)) in GIZMO_KEYS.into_iter().zip(pins) {
+                let face = if pinned { Ink::Chip } else { Ink::Tile };
+                ink(ui, &[key], id!(color), face, theme);
+                ink(ui, &[key], id!(border_color), if hovered { Ink::Accent } else { face }, theme);
+                dot(ui, &[key, id!(dk_dot)], if pinned { Ink::Accent } else { Ink::Rim }, theme);
+            }
+            return;
+        }
         let plots = self.panes_with_time(cx).into_iter().chain([self.panel.widget(cx, ids!(plot))]);
         let span = plots.filter_map(|plot| plot.borrow::<plot::DsoPlot>().and_then(|p| p.math_span(MATH_VIEW))).next();
         let s = inst(cx);

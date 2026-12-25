@@ -18,6 +18,12 @@ let Reading = Row{height: 22 spacing: 0 padding: Inset{left: 12 right: 12}
     dk_hz := Code{width: Fill text: ""} dk_pp := Code{width: Fill text: ""} dk_rms := Code{width: Fill{weight: 80} text: ""}
 }
 let Heading = Small{width: Fill draw_text +: {color: c.dim text_style.font_size: 7.75}}
+let Pin = RoundedView{width: Fill height: 24 flow: Right align: Center spacing: 7 padding: Inset{left: 10 right: 10}
+    cursor: MouseCursor.Hand grab_key_focus: false
+    draw_bg +: {color: c.tile border_size: 1.0 border_radius: 3.0}
+    dk_dot := Dot{} dk_label := Bold{text: "" draw_text.text_style.font_size: 8.5}
+}
+let PinReading = Pin{Gap{} dk_value := Code{text: ""}}
 
 mod.dso.desktop.over = View{width: Fill height: Fill flow: Overlay
     dk_scene_head := Head{visible: false
@@ -53,10 +59,23 @@ mod.dso.desktop.over = View{width: Fill height: Fill flow: Overlay
         }
     }
     dk_measure := Card{
-        CardHead{dk_grip := Grip{Bold{text: "Measurements"}} dk_close := Mark{a11y_name: "Close measurements"}}
-        Row{height: 16 spacing: 0 padding: Inset{left: 26 right: 12} View{width: Fill{weight: 70} height: 1} Heading{text: "Freq"} Heading{text: "Vpp"} Heading{width: Fill{weight: 80} text: "Vrms"}}
-        dk_row0 := Reading{} dk_row1 := Reading{} dk_row2 := Reading{} dk_row3 := Reading{} dk_row4 := Reading{}
-        dk_empty := Small{margin: Inset{left: 12 top: 3} text: "Turn a channel on to measure it"}
+        CardHead{dk_grip := Grip{Bold{text: "Measurements"} dk_gizmo_channel := Small{text: ""}} dk_close := Mark{a11y_name: "Close measurements"}}
+        dk_readings := View{width: Fill height: Fit flow: Down
+            Row{height: 16 spacing: 0 padding: Inset{left: 26 right: 12} View{width: Fill{weight: 70} height: 1} Heading{text: "Freq"} Heading{text: "Vpp"} Heading{width: Fill{weight: 80} text: "Vrms"}}
+            dk_row0 := Reading{} dk_row1 := Reading{} dk_row2 := Reading{} dk_row3 := Reading{} dk_row4 := Reading{}
+            dk_empty := Small{margin: Inset{left: 12 top: 3} text: "Turn a channel on to measure it"}
+        }
+        dk_gizmo_rows := View{visible: false width: Fill height: Fit flow: Down spacing: 3 padding: Inset{left: 7 right: 7 top: 2 bottom: 7}
+            Row{height: 24 spacing: 4
+                dk_gate := Pin{width: 120 a11y_name: "Pin gate"}
+                dk_ref := Pin{a11y_name: "Pin references"}
+                dk_delay := Pin{a11y_name: "Pin delay"}
+            }
+            dk_vpp := PinReading{a11y_name: "Pin Vpp"}
+            dk_vavg := PinReading{a11y_name: "Pin Vavg"}
+            dk_freq_period := PinReading{a11y_name: "Pin frequency and period"}
+            dk_duty := PinReading{a11y_name: "Pin duty"}
+        }
     }
     dk_display := Card{
         CardHead{dk_grip := Grip{Bold{text: "Display"} dk_text := Small{width: Fill text: ""}} dk_close := Mark{a11y_name: "Close display"}}

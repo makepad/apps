@@ -1,8 +1,9 @@
 //! What the keys of the bench and the mouse on its signals do.
 use super::*;
 use crate::{
-    event::DigitId, desktop_mode::*, desktop_view::{CARDS, CARD_KEYS, PANES},
+    event::DigitId, desktop_mode::*, desktop_view::{CARDS, CARD_KEYS, GIZMO_KEYS, PANES},
     desktop_widgets::{DeskTableAction, DsoBenchSurface, Scene, SurfaceAction, TimePane},
+    measurement_gizmos::GizmoKind,
 };
 
 /// The keys of a choice.
@@ -90,6 +91,19 @@ impl App {
                 }
                 continue;
             }
+            if let Some(view @ (ViewAction::FingerHoverIn(_) | ViewAction::FingerHoverOut(_) | ViewAction::FingerUp(_))) = action.action.downcast_ref::<ViewAction>() {
+                let path = cx.widget_tree().path_to(action.widget_uid);
+                let Some(i) = GIZMO_KEYS.iter().position(|key| path.last() == Some(key)) else { continue };
+                let (s, kind) = (inst(cx), GizmoKind::ALL[i]);
+                match view {
+                    ViewAction::FingerHoverIn(_) => s.hover_gizmo(Some(kind)),
+                    ViewAction::FingerHoverOut(_) if s.gizmos.hovered == Some(kind) => s.hover_gizmo(None),
+                    ViewAction::FingerUp(up) if app_actions::is_tap(up) => s.toggle_gizmo(kind),
+                    ViewAction::FingerUp(up) if !up.is_over && s.gizmos.hovered == Some(kind) => s.hover_gizmo(None),
+                    _ => {}
+                }
+                continue;
+            }
             if !matches!(action.action.downcast_ref(), Some(ButtonAction::Clicked(_))) { continue; }
             // The key's name after those of the groups it lies in.
             let path = cx.widget_tree().path_to(action.widget_uid);
@@ -142,6 +156,10 @@ impl App {
             (id!(dk_settings), _) => s.set_focus(!s.focus),
             (id!(dk_times), _) => s.toggle_times(),
             (id!(dk_volts), _) => s.toggle_volts(),
+            (id!(dk_gizmos), _) => {
+                s.toggle_gizmos();
+                if s.gizmos.enabled && !s.desk.card(CardKind::Measure).open { s.toggle_card(CardKind::Measure); }
+            }
             (id!(dk_close), Some(kind)) => s.toggle_card(kind),
             (id!(dk_errors), _) => s.desk.errors = !s.desk.errors,
             (id!(dk_clear), _) => s.desk.log.clear(),
@@ -231,7 +249,8 @@ impl App {
                     Some(Held::Bar(bar, _)) => if bar.upright { MouseCursor::ColResize } else { MouseCursor::RowResize },
                     Some(Held::Time(..)) => MouseCursor::EwResize,
                     Some(Held::Volt(..)) => MouseCursor::NsResize,
-                    Some(Held::Plot(_)) if self.surface_scene(cx).flags.iter().any(|flag| flag.rect.contains(at)) => MouseCursor::Grab,
+                    Some(Held::Plot(plot)) => plot.borrow::<plot::DsoPlot>().and_then(|p| p.gizmo_cursor(at, false))
+                        .unwrap_or_else(|| if self.surface_scene(cx).flags.iter().any(|flag| flag.rect.contains(at)) { MouseCursor::Grab } else { MouseCursor::Default }),
                     _ => MouseCursor::Default,
                 };
                 cx.set_cursor(cursor);
@@ -257,11 +276,16 @@ impl App {
     /// What a press there moves.
     fn hit(&self, cx: &mut Cx, at: Vec2d) -> Option<Held> {
         let scene = self.surface_scene(cx);
-        if let Some(held) = scene.held(at) { return Some(held); }
+        let held = scene.held(at);
+        if matches!(held, Some(Held::Bar(..))) { return held; }
         let mut plots = self.panes_with_time(cx);
         if self.bench.plan.scene.is_some() && self.pane_accepts_input(cx, at) { plots.push(self.panel.widget(cx, ids!(plot))); }
         let s = cx.get_global_ref::<Instrument>()?;
-        plots.into_iter().find(|plot| plot.borrow::<plot::DsoPlot>().is_some_and(|p| p.flat_panes(s).any(|(rect, ..)| rect.contains(at)))).map(Held::Plot)
+        let plot = plots.into_iter().find(|plot| plot.borrow::<plot::DsoPlot>().is_some_and(|p| p.flat_panes(s).any(|(rect, ..)| rect.contains(at))));
+        if plot.as_ref().is_some_and(|w| w.borrow::<plot::DsoPlot>().is_some_and(|p| p.gizmo_cursor(at, true).is_some())) {
+            return plot.map(Held::Plot);
+        }
+        held.or_else(|| plot.map(Held::Plot))
     }
 
     /// Draws the cursors, flags and bars where they are now.

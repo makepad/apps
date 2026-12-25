@@ -122,6 +122,7 @@ mod reference;
 mod raw_test;
 mod raw_controls;
 mod plot;
+use plot::measurement_gizmos;
 mod spectrum;
 pub mod script_bench;
 mod splash_api;
@@ -310,6 +311,7 @@ struct Instrument {
     snapshot: Option<Arc<Snapshot>>,
     record_history: record_history::RecordHistory,
     statistics: [gated_measurement::Statistics; 4],
+    gizmos: measurement_gizmos::Gizmos,
     bus: bus_panel::Inspector,
     bus_log_watch: bool,
     fra: fra_panel::Inspector,
@@ -386,7 +388,7 @@ impl Default for Instrument {
     fn default() -> Self {
         Self {
             usb_gadget:Default::default(),audio:Default::default(),network:Default::default(),wifi:Default::default(),replay:Default::default(),fixture:Default::default(), bus: Default::default(), bus_log_watch: false, fra: Default::default(),
-            statistics: Default::default(), capture: None, viewer: false, snapshot: None, record_history: Default::default(), startup_error: String::new(),
+            statistics: Default::default(), gizmos: Default::default(), capture: None, viewer: false, snapshot: None, record_history: Default::default(), startup_error: String::new(),
             raw: Default::default(), cursors: Default::default(), wave_zoom: false, trace_weight: 2.5, appearance:Default::default(), theme:Default::default(), ui_mode: Default::default(), desk: Default::default(), graded_acquisitions: [0; 4], graded_epoch: 0, needs_display_clear: false,
             save_picture: false, confirm_default: false, logic_tab_requested: false,
             pending_layout: None, channel_meters: [false; 4], pane_channel: None, pending_channel_mask: None, peer_channel: None, peer_raw: None, screen_sync_enabled: true, screen_page: "ch1", screen_slide: None, focus: true, channel_modes: [RenderMode::Surface; 4], swipe_sets: Default::default(), phase_inputs: [[Channel::Ch1, Channel::Ch2]; 4], math: Default::default(), conditioning: Default::default(), fft_markers: [false; 4], fft_comparison: Default::default(), mode_detents: 0,
@@ -915,6 +917,7 @@ impl AppMain for App {
             if self.settings_pointer_event(cx, event) { return; }
             match event {
                 Event::WindowLostFocus(_) => {
+                    inst(cx).hover_gizmo(None);
                     self.cancel_raw_contact(cx);
                     if let Some(mut plot) = self.panel.widget(cx, ids!(plot)).borrow_mut::<plot::DsoPlot>() { plot.cancel_swipe(cx); }
                 }

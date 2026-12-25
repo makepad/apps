@@ -3,18 +3,30 @@ use mod.widgets.*
 use mod.dso.instrument_styles.*
 use mod.dso.panel_styles.*
 
-let TimingRow = Line{padding: Inset{left: 4 right: 8}}
+let TimingRow = Line{height: Fill{min: 38 max: 88} padding: Inset{left: 4 right: 8}}
 let TimingLabel = Ink{width: Fill padding: 0 draw_text.color: #xc1d6d0}
-let TimingValue = Value{padding: 0 draw_text.text_style.font_size: 26 text: "—"}
+let TimingValue = Value{padding: 0 draw_text.text_style.font_size: 21 text: "—"}
+let Gizmo = Choice{height: Fill draw_text.text_style.font_size: 12}
 // Only measured samples of the channel being edited are shown.
-mod.dso.panels.timing_panel = Card{visible: false height: Fill{min: 396}
+mod.dso.panels.timing_panel = Card{visible: false height: Fill{min: 396} spacing: 5
+    Row{height: 46 spacing: 5
+        gizmos := Gizmo{text: "Gizmos"} gizmo_gate := Gizmo{text: "Gate"}
+        gizmo_vpp := Gizmo{text: "Vpp"} gizmo_vavg := Gizmo{text: "Vavg"}
+    }
+    Row{height: 46 spacing: 5
+        gizmo_period := Gizmo{text: "Freq/T"} gizmo_duty := Gizmo{text: "Duty"}
+        gizmo_ref := Gizmo{text: "Ref"} gizmo_delay := Gizmo{text: "Delay"}
+    }
     TimingRow{TimingLabel{text: "Frequency"} timing_frequency := TimingValue{}}
     Rule{}
     TimingRow{TimingLabel{text: "Period"} timing_period := TimingValue{}}
     Rule{}
     TimingRow{TimingLabel{text: "Positive duty"} timing_duty := TimingValue{}}
     Rule{}
-    Line{padding: Inset{left: 4} timing_voltage := Ink{width: Fill padding: 0 text: ""}
-        stats_open := SettingsLink{width: 190 height: Fill text: "Statistics"}}
+    timing_voltage := Ink{width: Fill padding: Inset{left: 4} draw_text.text_style.font_size: 12 text: ""}
+    Row{height: 46 spacing: 5
+        gizmo_trace := Gizmo{visible: false text: "Show trace"}
+        stats_open := SettingsLink{height: Fill text: "Statistics"}
+    }
     timing_note := Note{width: Fill padding: Inset{left: 4} text: "Waiting for samples"}
 }

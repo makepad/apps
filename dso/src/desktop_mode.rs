@@ -340,6 +340,7 @@ impl Instrument {
     /// Puts the bench up or takes it down. The acquisition and every instrument setting stay as they are.
     fn set_desktop(&mut self, on: bool) {
         if self.desk.on == on { return; }
+        self.hover_gizmo(None);
         self.desk.on = on;
         self.link_screens();
         if on {
@@ -362,6 +363,7 @@ impl Instrument {
 
     pub(crate) fn set_space(&mut self, space: Space) {
         if self.desk.space == space { return; }
+        self.hover_gizmo(None);
         self.keep_space();
         self.desk.space = space;
         self.desk.spaces[space as usize].apply(self);
@@ -686,6 +688,7 @@ impl App {
 
     pub(crate) fn place_cards(&self, cx: &mut Cx) {
         let (room, origin) = (self.card_room(), self.workspace(cx).pos);
+        inst(cx).gizmos.card_room = room;
         for kind in CardKind::ALL {
             let card = inst(cx).desk.card(kind);
             let view = self.bench.over.view(cx, &[desktop_view::CARDS[kind as usize]]);

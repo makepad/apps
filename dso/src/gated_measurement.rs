@@ -77,31 +77,26 @@ impl Metric {
 type Reading = Result<f64, &'static str>;
 const N: usize = Metric::ALL.len();
 
-fn measure_all(samples: &[f32], axes: &Axes) -> [Reading; N] {
-    let (mut sum, mut squares) = (0., 0.);
-    let (mut min, mut max) = (f64::INFINITY, f64::NEG_INFINITY);
-    for &v in samples {
-        let v = f64::from(v);
-        if !v.is_finite() {
-            return [Err("Invalid sample"); N];
-        }
-        sum += v;
-        squares += v * v;
-        min = min.min(v);
-        max = max.max(v);
-    }
-    let count = samples.len() as f64;
-    let timing = crate::timing::measure(samples, axes.dt, axes.volts_div, axes.source);
-    Metric::ALL.map(|metric| match metric {
-        Metric::Mean => Ok(sum / count),
-        Metric::Rms => Ok((squares / count).sqrt()),
-        Metric::PeakToPeak => Ok(max - min),
-        Metric::Minimum => Ok(min),
-        Metric::Maximum => Ok(max),
+pub(crate) use crate::timing::MeasurementAnchors;
+
+fn measure_all(samples: &[f32], first: usize, axes: &Axes) -> ([Reading; N], Option<MeasurementAnchors>) {
+    let (anchors, timing) = match crate::timing::measure(samples, first, axes.origin, axes.dt, axes.volts_div, axes.source) {
+        Ok(result) => result,
+        Err(reason) => return ([Err(reason); N], None),
+    };
+    let min = anchors.min_pt.map(|(_, v)| v).ok_or("Invalid sample");
+    let max = anchors.max_pt.map(|(_, v)| v).ok_or("Invalid sample");
+    let rows = Metric::ALL.map(|metric| match metric {
+        Metric::Mean => anchors.mean_v.ok_or("Invalid sample"),
+        Metric::Rms => anchors.rms_v.ok_or("Invalid sample"),
+        Metric::PeakToPeak => max.and_then(|hi| min.map(|lo| hi - lo)),
+        Metric::Minimum => min,
+        Metric::Maximum => max,
         Metric::Frequency => timing.map(|t| t.frequency_hz),
         Metric::Period => timing.map(|t| t.period_seconds),
         Metric::Duty => timing.map(|t| t.positive_duty_percent),
-    })
+    });
+    (rows, Some(anchors))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -115,6 +110,56 @@ struct Axes {
     coupling: Coupling,
     options: InputOptions,
     session: Option<Instant>,
+}
+
+impl Axes {
+    fn from_frame(frame: &Frame, options: InputOptions, session: Option<Instant>) -> Option<(&[f32], Self)> {
+        if frame.synthetic_warmup || session.is_some_and(|s| frame.received_at < s) { return None; }
+        let (samples, dt, origin) = frame.timed_record()?;
+        if samples.len() < 2 || !(dt > 0. && dt.is_finite() && origin.is_finite()) { return None; }
+        Some((samples, Self {
+            origin,
+            dt,
+            len: samples.len(),
+            source: if frame.timed_samples == Some(true) { "timed_display" } else { "timed_raw" },
+            volts_div: frame.volts_per_div,
+            offset: frame.offset_volts,
+            coupling: frame.coupling,
+            options,
+            session,
+        }))
+    }
+
+    fn bounds(&self) -> (usize, usize) {
+        let len = self.len.min(crate::timing::MAX_POINTS);
+        let center = (self.len - len) / 2;
+        (center, center + len - 1)
+    }
+
+    fn time(&self, index: usize) -> f64 {
+        self.origin + index as f64 * self.dt
+    }
+}
+
+/// Measure a peer channel over the reference channel's absolute gate. Compare
+/// timestamps directly so an inclusive boundary survives fractional sample clocks.
+pub(crate) fn anchors_in_gate(frame: &Frame, gate_time: (f64, f64)) -> Option<MeasurementAnchors> {
+    if frame.clipped || !gate_time.0.is_finite() || !gate_time.1.is_finite() { return None; }
+    let (samples, axes) = Axes::from_frame(frame, Default::default(), None)?;
+    let (start, last) = axes.bounds();
+    let partition = |limit: f64, after_equal: bool| {
+        let (mut lo, mut hi) = (start, last + 1);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let t = axes.time(mid);
+            if t < limit || (after_equal && t == limit) { lo = mid + 1; } else { hi = mid; }
+        }
+        lo
+    };
+    let first = partition(gate_time.0, false);
+    let end = partition(gate_time.1, true);
+    if first >= end { return None; }
+    measure_all(&samples[first..end], first, &axes).1
 }
 
 #[derive(Clone, Copy)]
@@ -156,6 +201,7 @@ pub struct Statistics {
     pub window: usize,
     pub metric: Metric,
     pub aperture: Option<Aperture>,
+    pub anchors: Option<MeasurementAnchors>,
     // The legacy Splash endpoint addresses one selected metric.
     pub current: Reading,
     pub summary: Option<Summary>,
@@ -174,6 +220,7 @@ impl Default for Statistics {
             window: 16,
             metric: Metric::Mean,
             aperture: None,
+            anchors: None,
             current: Err("Waiting for waveform"),
             summary: None,
             rows: [Row::default(); N],
@@ -185,6 +232,14 @@ impl Default for Statistics {
 }
 
 impl Statistics {
+    /// Full time range on the current record before percentage gating.
+    pub fn gate_domain(&self) -> Option<(f64, f64)> {
+        let axes = self.axes?;
+        let (first, last) = axes.bounds();
+        let (start, end) = (axes.time(first), axes.time(last));
+        (start.is_finite() && end.is_finite() && start < end).then_some((start, end))
+    }
+
     pub fn row(&self, metric: Metric) -> Row {
         self.rows[metric as usize]
     }
@@ -204,15 +259,21 @@ impl Statistics {
         }
         self.sync_selected();
     }
+    /// Discard the current reading too when its samples or gate change.
+    pub fn invalidate(&mut self) {
+        self.axes = None;
+        self.last = None;
+        self.aperture = None;
+        self.anchors = None;
+        self.records.clear();
+        self.rows = [Row::default(); N];
+        self.sync_selected();
+    }
     pub fn configure(&mut self, gate: [u8; 2], metric: Metric, window: usize) {
         self.watching = true;
         if self.gate != gate {
             self.gate = gate;
-            self.axes = None;
-            self.last = None;
-            self.aperture = None;
-            self.rows = [Row::default(); N];
-            self.clear();
+            self.invalidate();
         }
         self.metric = metric;
         self.window = window.max(1);
@@ -289,48 +350,13 @@ impl Statistics {
             return;
         }
         if let Some(f) = frame { self.unit = f.unit; }
-        let timed = frame
-            .filter(|f| session.is_none_or(|s| f.received_at >= s))
-            .and_then(|f| {
-                let (samples, dt, origin, source) = if f.timed_samples == Some(true) {
-                    (&f.samples, f.x_increment, f.x_origin, "timed_display")
-                } else {
-                    let raw = f.phase_raw.as_ref()?;
-                    (&raw.samples, raw.x_increment, raw.x_origin, "timed_raw")
-                };
-                if samples.len() < 2 || !(dt > 0. && dt.is_finite() && origin.is_finite()) {
-                    return None;
-                }
-                Some((
-                    f,
-                    samples,
-                    Axes {
-                        origin,
-                        dt,
-                        len: samples.len(),
-                        source,
-                        volts_div: f.volts_per_div,
-                        offset: f.offset_volts,
-                        coupling: f.coupling,
-                        options,
-                        session,
-                    },
-                ))
-            });
-        let Some((f, samples, axes)) = timed else {
-            self.clear();
-            self.axes = None;
-            self.last = None;
-            self.aperture = None;
-            let error = if frame.is_some() {
-                "Timed samples unavailable"
-            } else {
-                "Waiting for waveform"
-            };
-            for row in &mut self.rows {
-                row.current = Err(error);
+        let timed = frame.and_then(|f| Axes::from_frame(f, options, session));
+        let (Some(f), Some((samples, axes))) = (frame, timed) else {
+            self.invalidate();
+            if frame.is_some() {
+                for row in &mut self.rows { row.current = Err("Timed samples unavailable"); }
+                self.sync_selected();
             }
-            self.sync_selected();
             return;
         };
         if self.axes != Some(axes) || self.last.is_some_and(|(n, _)| n > f.hardware_frames) {
@@ -344,18 +370,17 @@ impl Statistics {
         }
         let duplicate = self.last.is_some_and(|(n, _)| n == f.hardware_frames);
         self.last = Some(key);
-        let len = samples.len().min(crate::timing::MAX_POINTS);
-        let center = (samples.len() - len) / 2;
-        let first = center + ((len - 1) * usize::from(self.gate[0])).div_ceil(100);
-        let last = center + (len - 1) * usize::from(self.gate[1]) / 100;
+        let (center, end) = axes.bounds();
+        let first = center + ((end - center) * usize::from(self.gate[0])).div_ceil(100);
+        let last = center + (end - center) * usize::from(self.gate[1]) / 100;
         self.aperture = None;
-        let readings = if first > last {
-            [Err("No samples inside gate"); N]
+        let (readings, anchors) = if first > last {
+            ([Err("No samples inside gate"); N], None)
         } else {
-            let t1 = axes.origin + first as f64 * axes.dt;
-            let t2 = axes.origin + last as f64 * axes.dt;
+            let t1 = axes.time(first);
+            let t2 = axes.time(last);
             if !t1.is_finite() || !t2.is_finite() {
-                [Err("Time calibration unavailable"); N]
+                ([Err("Time calibration unavailable"); N], None)
             } else {
                 self.aperture = Some(Aperture {
                     source: axes.source,
@@ -364,12 +389,13 @@ impl Statistics {
                     points: last + 1 - first,
                 });
                 if f.clipped {
-                    [Err("Input clipped"); N]
+                    ([Err("Input clipped"); N], None)
                 } else {
-                    measure_all(&samples[first..=last], &axes)
+                    measure_all(&samples[first..=last], first, &axes)
                 }
             }
         };
+        self.anchors = anchors;
         for (row, value) in self.rows.iter_mut().zip(readings) {
             row.current = value;
         }
@@ -391,6 +417,115 @@ impl Statistics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gate_selects_one_complete_pwm_cycle_and_excludes_outside_peaks() {
+        let mut f = crate::plot::test_waveform(1);
+        f.timed_samples = Some(true);
+        f.x_origin = -25.;
+        f.x_increment = 0.25;
+        f.samples = (0..=200).map(|i| match i {
+            0..=39 => -7.,
+            121.. => 9.,
+            _ if i % 40 < 12 => 3.,
+            _ => -1.,
+        }).collect();
+        let mut stats = Statistics::default();
+        stats.configure([20, 60], Metric::Duty, 4);
+        stats.observe(Some(&f), Default::default(), None);
+        let a = stats.anchors.unwrap();
+        assert_eq!(stats.gate_domain(), Some((-25., 25.)));
+        assert_eq!(a.gate_time, (-15., 5.));
+        assert_eq!(a.max_pt, Some((-15., 3.)));
+        assert_eq!(a.min_pt, Some((-12., -1.)));
+        assert_eq!(a.mean_v, Some(19. / 81.));
+        assert_eq!(a.rms_v, Some((281_f64 / 81.).sqrt()));
+        assert_eq!(a.mid_v, Some(1.));
+        assert_eq!(a.first_edge_t, Some(-12.125));
+        assert_eq!(a.period_span, Some((-5.125, 4.875)));
+        assert_eq!(a.duty_high_span, Some((-5.125, -2.125)));
+        assert_eq!(stats.row(Metric::Mean).current.ok(), a.mean_v);
+        assert_eq!(stats.row(Metric::Rms).current.ok(), a.rms_v);
+        assert_eq!(stats.row(Metric::PeakToPeak).current, Ok(4.));
+        assert_eq!(stats.row(Metric::Period).current, Ok(10.));
+        assert_eq!(stats.row(Metric::Frequency).current, Ok(0.1));
+        assert_eq!(stats.current, Ok(30.));
+
+        stats.configure([20, 30], Metric::Duty, 4);
+        assert!(stats.anchors.is_none());
+        stats.observe(Some(&f), Default::default(), None);
+        let a = stats.anchors.unwrap();
+        assert_eq!(a.first_edge_t, Some(-12.125));
+        assert!(a.period_span.is_none() && a.duty_high_span.is_none() && stats.current.is_err());
+        f.clipped = true;
+        stats.observe(Some(&f), Default::default(), None);
+        assert!(stats.anchors.is_none());
+    }
+
+    #[test]
+    fn sine_peaks_and_crossings_use_the_calibrated_sample_clock() {
+        let mut f = crate::plot::test_waveform(1);
+        f.timed_samples = Some(true);
+        f.x_origin = -16.;
+        f.x_increment = 0.25;
+        f.samples = (0..64).map(|i| -(std::f64::consts::TAU * i as f64 / 16.).cos() as f32).collect();
+        let a = anchors_in_gate(&f, (-16., 0.)).unwrap();
+        assert_eq!(a.min_pt, Some((-16., -1.)));
+        assert_eq!(a.max_pt, Some((-14., 1.)));
+        assert!(a.mean_v.unwrap().abs() < 1e-14);
+        assert!((a.rms_v.unwrap() - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-7);
+        assert_eq!(a.mid_v, Some(0.));
+        assert_eq!(a.period_span, Some((-15., -11.)));
+        assert_eq!(a.duty_high_span, Some((-15., -13.)));
+    }
+
+    #[test]
+    fn delayed_square_uses_the_same_absolute_gate_with_a_different_origin() {
+        let mut f = crate::plot::test_waveform(1);
+        f.timed_samples = Some(true);
+        f.x_origin = -20.;
+        f.x_increment = 0.25;
+        let square = |delay| (0..=161).map(|i| {
+            if (i + 32 - delay) % 32 < 16 { 1. } else { -1. }
+        }).collect();
+        f.samples = square(4);
+        let a = anchors_in_gate(&f, (-12., 0.)).unwrap();
+        f.x_origin -= f.x_increment;
+        f.samples = square(13);
+        let b = anchors_in_gate(&f, a.gate_time).unwrap();
+        assert_eq!(a.gate_time, b.gate_time);
+        let dt = b.first_edge_t.unwrap() - a.first_edge_t.unwrap();
+        let (start, end) = a.period_span.unwrap();
+        assert_eq!(dt, 2.);
+        assert_eq!(360. * dt / (end - start), 90.);
+        assert!(anchors_in_gate(&f, (21., 32.)).is_none());
+    }
+
+    #[test]
+    fn both_inputs_use_the_centered_record_and_keep_empty_gates_draggable() {
+        let mut f = crate::plot::test_waveform(1);
+        f.timed_samples = Some(true);
+        f.x_increment = 1.;
+        f.x_origin = -10.;
+        f.samples = vec![2.; crate::timing::MAX_POINTS + 20];
+        f.samples[9] = -9.;
+        let mut stats = Statistics::default();
+        stats.configure([0, 100], Metric::Mean, 4);
+        stats.observe(Some(&f), Default::default(), None);
+        let domain = (0., (crate::timing::MAX_POINTS - 1) as f64);
+        assert_eq!(stats.gate_domain(), Some(domain));
+        let peer = anchors_in_gate(&f, (-10., domain.1 + 10.)).unwrap();
+        assert_eq!(peer.gate_time, domain);
+        assert_eq!(peer.min_pt, Some((0., 2.)));
+        assert_eq!(stats.anchors.unwrap().min_pt, peer.min_pt);
+        stats.invalidate();
+        assert!(stats.anchors.is_none() && stats.current.is_err());
+        f.samples.truncate(3);
+        stats.configure([20, 40], Metric::Mean, 4);
+        stats.observe(Some(&f), Default::default(), None);
+        assert_eq!(stats.gate_domain(), Some((-10., -8.)));
+        assert!(stats.anchors.is_none() && stats.aperture.is_none());
+    }
 
     #[test]
     fn simultaneous_rows_keep_one_window_and_copy_numeric_si_cells() {

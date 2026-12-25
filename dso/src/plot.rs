@@ -46,6 +46,8 @@ use cursor_plot::{CursorDrag, CursorOverlay};
 #[path = "desktop_plot.rs"]
 mod desktop_plot;
 use desktop_plot::{BenchDrag, BenchView};
+#[path = "measurement_gizmos.rs"]
+pub(crate) mod measurement_gizmos;
 
 script_mod! {
     use mod.prelude.widgets_internal.*
@@ -479,6 +481,19 @@ script_mod! {
             pixel: fn() { return self.image.sample(self.pos) * self.color.a }
         }
     }
+    // A single batch of rules, rings and badges. Dash lengths are in logical pixels.
+    set_type_default() do #(DrawGizmo::script_shader(vm)){
+        ..mod.draw.DrawQuad
+        ink: #xffffff radius: 0.0 dash: vec2(0.0)
+        pixel: fn() {
+            let at = self.pos * self.rect_size
+            let sdf = Sdf2d.viewport_px(at, self.draw_pass.dpi_factor)
+            sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, self.radius)
+            sdf.fill(self.ink)
+            return sdf.result * (1.0 - step(0.58, fract(dot(at, self.dash))))
+        }
+    }
+
     mod.widgets.DsoPlot = set_type_default() do #(DsoPlot::register_widget(vm)){
         width: Fill height: Fill
         history_bins: 0
@@ -628,6 +643,15 @@ pub struct DrawSpectrogram {
     #[live] scroll: Vec4f,
 }
 
+#[derive(Script, ScriptHook)]
+#[repr(C)]
+struct DrawGizmo {
+    #[deref] draw_super: DrawQuad,
+    #[live] ink: Vec4f,
+    #[live] radius: f32,
+    #[live] dash: Vec2f,
+}
+
 #[derive(Script, ScriptHook, Widget)]
 pub struct DsoPlot {
     #[uid] uid: WidgetUid,
@@ -635,6 +659,8 @@ pub struct DsoPlot {
     #[redraw] #[live] draw_rect: DrawColor,
     #[live] draw_text: DrawText,
     #[live] draw_readout: DrawText,
+    #[live] draw_gizmo: DrawGizmo,
+    #[rust] gizmo_overlay: measurement_gizmos::Overlay,
     #[live] draw_meter_key: DrawMeterKey,
     #[live] draw_meter_label: DrawText,
     #[live] draw_meter_stroke: DrawMeterStroke,
@@ -1142,6 +1168,7 @@ impl DsoPlot {
         let mut x = start.x;
         for (idx, text) in labels.iter().enumerate() {
             let width = Self::text_width(&self.draw_readout, cx, text);
+            x = self.gizmo_overlay.readout_x(x, start.y, width);
             if x + width > start.x + available { break; }
             self.draw_readout.color = if idx == 0 { self.channel_colors(f.channel).0 } else { normal };
             self.annotation(cx, dvec2(x, start.y), text, width, true);
@@ -1514,7 +1541,8 @@ impl DsoPlot {
     }
 
     pub fn start_swipe(&mut self, cx: &mut Cx, pos: Vec2d, digit: Option<DigitId>) {
-        if self.swipe.is_some() || self.cursor_drag.is_some() { return; }
+        if self.swipe.is_some() || self.cursor_drag.is_some() || self.bench_drag.is_some() { return; }
+        if digit.is_some_and(|id| self.press_gizmo(cx, pos, id, true)) { return; }
         let Some(&(pane, group, first)) = self.panes.iter().flatten().find(|(rect, _, _)| rect.contains(pos)) else { return; };
         let viewport = self.area.rect(cx);
         let state = cx.get_global::<Instrument>();
@@ -1529,12 +1557,17 @@ impl DsoPlot {
                 if self.start_cursor_drag(state, plane, viewport, pos, digit) { return; }
             }
         }
+        if digit.is_some_and(|id| self.press_gizmo(cx, pos, id, false)) { return; }
         self.clear_peer_swipe(cx);
         self.swipe = Some(PaneSwipe { context, viewport, pane, index, digit,
             start: pos, pos, fraction: 0.0, speed: 0.0, last_motion: Instant::now(), phase: SwipePhase::Pending });
     }
 
     pub fn move_swipe(&mut self, cx: &mut Cx, pos: Vec2d, digit: Option<DigitId>) {
+        if let Some(id) = digit {
+            if self.bench_drag.is_some() { return self.bench_move(cx, pos, id); }
+            if self.move_gizmo(cx, pos, id) { return; }
+        }
         if self.move_cursor_drag(cx, pos, digit) { return; }
         if let Some(s) = self.swipe.as_mut().filter(|s| s.digit == digit) {
             if s.move_to(pos) { cx.get_global::<Instrument>().focus_pane_channel(CHANNELS[s.index]); }
@@ -1543,6 +1576,10 @@ impl DsoPlot {
     }
 
     pub fn finish_swipe(&mut self, cx: &mut Cx, pos: Vec2d, digit: Option<DigitId>, cancelled: bool, tap: bool) -> bool {
+        if let Some(id) = digit {
+            if self.bench_drag.is_some() { self.bench_release(cx, pos, id, cancelled); return true; }
+            if self.release_gizmo(cx, pos, id, cancelled) { return true; }
+        }
         // Some platforms coalesce the final move into the release.
         if !cancelled { self.move_swipe(cx, pos, digit); }
         let on_cursor = self.cursor_drag.is_some_and(|drag| Some(drag.digit) == digit);
@@ -1610,6 +1647,7 @@ impl DsoPlot {
     fn cancel_plot_gesture(&mut self, cx: &mut Cx) {
         self.controls.cancel();
         self.cursor_drag = None;
+        self.gizmo_overlay.cancel();
         self.bench_drag = None;
         if self.swipe.take().is_some() | self.peer_swipe.take().is_some() { self.area.redraw(cx); }
     }
@@ -1773,6 +1811,9 @@ impl DsoPlot {
             self.history_scale(cx, plot, p, count, pixel);
         }
         let (named, bottom) = self.pane_overlays(cx, plane, pixel, primary, data);
+        if projection.is_none() && self.history_record.is_none() && self.swipe.is_none() && self.peer_swipe.is_none() {
+            self.draw_gizmos(cx, plane, pixel, group, &data.frames);
+        }
         if let Some(cursor) = data.cursor.filter(|o| o.channel.index() == primary) {
             self.draw_cursors(cx, plane, pixel, cursor, at_origin);
         }
@@ -1813,6 +1854,7 @@ impl Widget for DsoPlot {
 
     fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
         self.controls.clear();
+        self.gizmo_overlay.clear();
         let rect = cx.walk_turtle_with_area(&mut self.area, walk);
         if let Some((appearance,theme))=cx.get_global_ref::<Instrument>().map(|s| (s.appearance,s.theme)) {self.appearance=appearance;self.apply_plot_theme(cx, theme);}
         if self.meter_history_only {
@@ -2311,6 +2353,7 @@ mod pane_tests {
             super::script_mod(vm);
             for backend in ["metal", "hlsl", "glsl", "wgsl"] {
                 for (name, value) in [
+                    ("gizmos", script_eval!(vm, {mod.shader.test_compile_draw_source(mod.widgets.DsoPlot.draw_gizmo, #(backend.to_string()), false)})),
                     ("history", script_eval!(vm, {mod.shader.test_compile_draw_source(mod.widgets.DsoPlot.draw_waterfall, #(backend.to_string()), false)})),
                     ("fft history", script_eval!(vm, {mod.shader.test_compile_draw_source(mod.widgets.DsoPlot.draw_fft_flyout, #(backend.to_string()), false)})),
                     ("fft ribbons", script_eval!(vm, {mod.shader.test_compile_draw_source(mod.widgets.DsoPlot.draw_fft_panel, #(backend.to_string()), false)})),

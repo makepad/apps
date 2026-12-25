@@ -156,12 +156,30 @@ impl DsoPlot {
     /// Takes hold of what lies under the mouse. Whether anything did.
     pub(crate) fn bench_press(&mut self, cx: &mut Cx, pos: Vec2d, digit: DigitId) -> bool {
         if self.bench_drag.is_some() { return false; }
+        if self.press_gizmo(cx, pos, digit, true) { return true; }
         let state = cx.get_global::<Instrument>();
         let Some((pane, _, first)) = self.flat_panes(state).find(|(rect, ..)| rect.contains(pos)) else { return false; };
         let near = |r: Rect| Rect { pos: r.pos - dvec2(5., 4.), size: r.size + dvec2(10., 8.) }.contains(pos);
         // The trigger's flags lie over those of the traces.
         let grip = self.flags(state).into_iter().rev().find(|flag| near(flag.rect)).map_or(Grip::Picture { ch: CHANNELS[first], across: None }, |flag| flag.grip);
-        let ch = match grip { Grip::Level { source } => source, Grip::Offset(ch) => ch, _ => CHANNELS[first] };
+        if matches!(grip, Grip::Picture { .. }) && self.press_gizmo(cx, pos, digit, false) { return true; }
+        self.grab_bench(cx.get_global::<Instrument>(), grip, CHANNELS[first], pane, digit, pos)
+    }
+
+    pub(super) fn grab_offset(&mut self, state: &Instrument, ch: Channel, pane: Rect, digit: DigitId, pos: Vec2d) -> bool {
+        self.grab_bench(state, Grip::Offset(ch), ch, pane, digit, pos)
+    }
+
+    pub(super) fn offset_drag(&self, ch: Channel) -> Option<(f64, f64)> {
+        let drag = self.bench_drag?;
+        match drag.wanted? {
+            Control::ChannelOffset(moved, offset) if moved == ch => Some((offset, offset - drag.base[3])),
+            _ => None,
+        }
+    }
+
+    fn grab_bench(&mut self, state: &Instrument, grip: Grip, first: Channel, pane: Rect, digit: DigitId, pos: Vec2d) -> bool {
+        let ch = match grip { Grip::Level { source } => source, Grip::Offset(ch) => ch, _ => first };
         let (Some((delay, span)), Some((volts, offset, _))) = (state.time_window(), state.channel_setup(ch)) else { return false };
         self.bench_drag = Some(BenchDrag { grip, digit, pane, start: pos, base: [span * 0.1, delay, volts, offset],
             level: state.trigger().map_or(0., |t| t.level_volts), wanted: None, sent: None });
@@ -169,6 +187,7 @@ impl DsoPlot {
     }
 
     pub(crate) fn bench_move(&mut self, cx: &mut Cx, pos: Vec2d, digit: DigitId) {
+        if self.move_gizmo(cx, pos, digit) { return; }
         let Some(drag) = self.bench_drag.as_mut().filter(|d| d.digit == digit) else { return };
         if pos == drag.start && drag.wanted.is_none() { return; }
         let Some(control) = drag.control(pos) else { return };
@@ -179,6 +198,7 @@ impl DsoPlot {
 
     /// Lets go. A press that never moved selects the channel under it.
     pub(crate) fn bench_release(&mut self, cx: &mut Cx, pos: Vec2d, digit: DigitId, cancelled: bool) {
+        if self.release_gizmo(cx, pos, digit, cancelled) { return; }
         if !cancelled { self.bench_move(cx, pos, digit); }
         if self.bench_drag.is_none_or(|d| d.digit != digit) { return; }
         self.flush_bench_drag(cx, true);
@@ -249,6 +269,7 @@ impl DsoPlot {
     pub(crate) fn draw_bench_pane(&mut self, cx: &mut Cx2d, walk: Walk, show: Show) {
         let rect = cx.walk_turtle_with_area(&mut self.area, walk);
         self.controls.clear();
+        self.gizmo_overlay.clear();
         self.panes = [None; 4];
         self.channel_targets = [None; 4];
         if rect.size.x < 60. || rect.size.y < 40. { return; }

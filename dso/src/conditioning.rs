@@ -336,7 +336,9 @@ impl Instrument {
     fn recondition(&mut self, ch: Channel) {
         if let Some(acquired) = self.acquired().cloned() { self.snapshot = Some(self.conditioning.apply(acquired)); }
         self.meter_history[ch.index()] = Default::default();
-        self.statistics[ch.index()].clear();
+        self.statistics[ch.index()].invalidate();
+        self.gizmos.invalidate_peer();
+        if self.statistics[ch.index()].watching { self.refresh_statistics(ch); }
         self.needs_display_clear = true;
         self.dirty = true;
     }
@@ -367,8 +369,11 @@ mod tests {
         let first = snapshot(1, 0.5);
         s.accept_snapshot(first.clone());
         assert!(Arc::ptr_eq(s.snapshot.as_ref().unwrap(), &first), "without a filter nothing is copied");
+        s.start_statistics(Channel::Ch1);
+        assert!(s.statistics[0].anchors.unwrap().max_pt.unwrap().1 > 1.49);
         s.set_prefilter(Channel::Ch1, Filter::Notch50.config(1e4));
         let shown = s.channel_frames();
+        assert_eq!(s.statistics[0].anchors.unwrap().max_pt.unwrap().1, shown[0].as_ref().unwrap().max_volts);
         let ripple = |f: &Frame| f.max_volts - f.min_volts;
         assert!(ripple(shown[0].as_ref().unwrap()) < 0.02, "{}", ripple(shown[0].as_ref().unwrap()));
         assert!((shown[0].as_ref().unwrap().dc_volts - 1.).abs() < 1e-3);

@@ -2,13 +2,13 @@ use super::*;
 use crate::math_channel::MathUnit;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Axis { Time, Voltage }
+pub(super) enum Axis { Time, Voltage }
 
 #[derive(Clone, Copy, PartialEq)]
-struct Scale { axis: Axis, center: f64, span: f64, unit: MathUnit }
+pub(super) struct Scale { axis: Axis, center: f64, span: f64, unit: MathUnit }
 
 impl Scale {
-    fn for_frame(axis: Axis, f: &Frame, zoom: bool) -> Option<Self> {
+    pub(super) fn for_frame(axis: Axis, f: &Frame, zoom: bool) -> Option<Self> {
         let (center, span) = match axis {
             Axis::Time => (f.delay_seconds, 10.0 * displayed_time_div(f, zoom)),
             Axis::Voltage => (-f.offset_volts, -8.0 * f.volts_per_div),
@@ -16,8 +16,8 @@ impl Scale {
         (center.is_finite() && span.is_finite() && span != 0.0 && !f.samples.is_empty()).then_some(Self { axis, center, span, unit: f.unit })
     }
 
-    fn value(self, fraction: f64) -> f64 { self.center + (fraction - 0.5) * self.span }
-    fn fraction(self, value: f64) -> f64 { 0.5 + (value - self.center) / self.span }
+    pub(super) fn value(self, fraction: f64) -> f64 { self.center + (fraction - 0.5) * self.span }
+    pub(super) fn fraction(self, value: f64) -> f64 { 0.5 + (value - self.center) / self.span }
     fn at(self, pane: Rect, pos: Vec2d) -> f64 {
         match self.axis {
             Axis::Time => (pos.x - pane.pos.x) / pane.size.x,

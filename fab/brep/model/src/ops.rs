@@ -3577,6 +3577,20 @@ mod seam_blend_tests {
                                 fillet_with_mode(&mut k, &mut b, &mapped, 0.8, mode, None)
                                     .unwrap_or_else(|e| panic!("{name}/cap{cap_idx} {op_name} failed: {e}"));
                             }
+                            // A blend round a closed rim closes on one point, not within a tolerance.
+                            if name.starts_with("circle") || name.starts_with("ellipse") {
+                                let mut closed = 0;
+                                for &f in b.face_list() {
+                                    let Some(s) = b.face(f).ok().and_then(|ff| ff.surface.as_ref()) else { continue };
+                                    let SurfaceKind::ProceduralBlend(pb) = s.kind() else { continue };
+                                    let (leader, span) = (pb.leader(), pb.leader().natural_interval());
+                                    let ends = [span.min(), span.max()].map(|u| leader.evaluate_point(u).unwrap());
+                                    assert_eq!(ends[0], ends[1], "{name}/cap{cap_idx} {op_name}: the blend's leader stays open");
+                                    closed += 1;
+                                }
+                                // (a chordal blend is a plain spline, without a leader)
+                                assert_eq!(closed > 0, mode != FilletMode::Chordal, "{name}/cap{cap_idx} {op_name}: procedural blends");
+                            }
                             let tm = crate::tess::tessellate(&k, &mut b, &crate::tess::TessOptions::default())
                                 .unwrap_or_else(|e| panic!("{name}/cap{cap_idx} {op_name} tess failed: {e}"));
                             let mut dir = std::collections::HashMap::<(u32, u32), i32>::new();
@@ -3655,6 +3669,7 @@ mod seam_blend_tests {
                             let label = format!("{name} {mode:?} {} {sz}mm", if is_ch { "chamfer" } else { "fillet" });
                             let mut b = p3::brep_copy(&mut k, &base).unwrap();
                             let mapped = map_edges_by_index(&base, &b, &top_edges);
+                            k.work_counters.reset();
                             if is_ch {
                                 chamfer(&mut k, &mut b, &mapped, sz).unwrap_or_else(|e| panic!("{label} failed: {e}"));
                             } else {
@@ -3669,12 +3684,23 @@ mod seam_blend_tests {
 
                             // Verify closed-form wall-plane net compactness and Exact-mode recertification on ellipse chamfers & fillets.
                             if name == "ellipse_12pt_spline" {
+                                // The wall's curvature settles whether the ball fits: no scan of
+                                // the rim and dip pass (148 sections).
+                                let sections = k.work_counters.ball_sections();
+                                assert!(sections < 64, "{label}: the ball was scanned along the rim, {sections} sections");
                                 let exact_k = new_kernel(Modelling::Exact);
                                 let mut found_pb = false;
                                 for &f in b.face_list() {
                                     if let Ok(Some(s)) = makepad_csg_brep::topology::face::p2::surface(&b, f) {
                                         if let makepad_csg_brep::surface::surface::SurfaceKind::ProceduralBlend(pb) = s.kind() {
                                             found_pb = true;
+                                            // Built without a trace, on the profile's own parameter
+                                            // (one unit per spline segment); a traced blend runs on arc length.
+                                            let span = pb.leader().natural_interval();
+                                            assert!(
+                                                span.min().abs() < 1e-9 && (span.max() - 12.0).abs() < 1e-9,
+                                                "{label}: the blend was traced, on [{}, {}]", span.min(), span.max()
+                                            );
                                             let c = pb.net().canonical().unwrap();
                                             assert!(
                                                 c.control_points.len() < 600,

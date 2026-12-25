@@ -2049,4 +2049,4 @@ fn section_moves_rigidly(solver: &SolverObject, curve: &Curve) -> Result<bool> {
 #[cfg(test)]
 #[path = "ball_regular_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0030, T1.

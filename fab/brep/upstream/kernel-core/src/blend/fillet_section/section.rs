@@ -2920,4 +2920,4 @@ fn close_loop_leader(
 #[cfg(test)]
 #[path = "section_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): S4, T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): S4, patch 0022, T1.

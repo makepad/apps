@@ -532,4 +532,49 @@
         assert!(e.is_unported_or_cancelled());
     }
 
+    #[test]
+    fn a_nearly_closed_leader_is_closed_exactly() {
+        use crate::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};
+        // a loop whose last point misses its first by `gap`, square to the tangent there
+        let ring = |gap: f64| {
+            let cps = [
+                (10.0, 0.0),
+                (10.0, 6.0),
+                (-10.0, 6.0),
+                (-10.0, -6.0),
+                (10.0 + gap, -6.0),
+                (10.0 + gap, 0.0),
+            ]
+            .map(|(x, y)| Point3::new(x, y, 0.0));
+            BSplineCurve::create_canonical(&CanonicalData {
+                dim: 3,
+                degree: 3,
+                control_points: &cps,
+                form: BSplineCurveForm::Unspecified,
+                knot_multiplicities: &[4, 1, 1, 4],
+                knots: &[0.0, 1.0, 2.0, 3.0],
+                knot_type: KnotType::Unspecified,
+                weights: None,
+                trim: None,
+            })
+            .unwrap()
+        };
+        let tol = 1.0e-3;
+        let ends = |c: &BSplineCurve| {
+            let (a, b) = interval(c);
+            [a, b].map(|t| c.evaluate_point(t).unwrap())
+        };
+        let near = ring(1.0e-5);
+        let closed = close_loop_leader(&near, &near, &near, tol)
+            .unwrap()
+            .expect("a gap under the tolerance is closed");
+        let [start, end] = ends(&closed);
+        assert_eq!(start, end);
+        // closed already, open by more than the tolerance, or on rails that stay open: as it was
+        let (exact, open) = (ring(0.0), ring(1.0));
+        assert!(close_loop_leader(&exact, &exact, &exact, tol).unwrap().is_none());
+        assert!(close_loop_leader(&open, &near, &near, tol).unwrap().is_none());
+        assert!(close_loop_leader(&near, &near, &open, tol).unwrap().is_none());
+    }
+
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

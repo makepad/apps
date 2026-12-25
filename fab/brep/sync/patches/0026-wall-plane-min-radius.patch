@@ -1,0 +1,316 @@
+Solidsync-Patch: 0026 wall-plane-min-radius
+Crate: upstream/kernel-core
+What: Adds the least inward radius of curvature of a planar profile and of a wall extruded from one: `min_offset_radius`, `wall_inward_min_radius` and `wall_and_plane_min_radius`.
+Refreshed-At: 643b185a3f785f4c4a860adfb9b38850d3d722bc
+Why: Fab refuses an oversized bevel on a spline rim at once and names the size that fits. Patch 0030 judges the rolling ball by the same radius.
+Guard: makepad-csg-brep-kernel-core/lib::the_least_inward_radius_is_where_the_offset_folds; makepad-csg-brep-model/lib::ellipse_near_curvature_limit_builds_compact_and_overflow_refuses_instantly
+Upstreamable: yes: read-only queries on the closed form's own profile
+Files: src/blend/fillet_section/wall_plane.rs base=38ecc20dad04518195b6bbe368ee5db71d68794ed04fd6d4406fa66409bdc9c6 result=f2bb0d74433e15971b1a469827702300d50d48117da9606fb4cb8ea52282336b
+Files: src/nurbs/planar_offset.rs base=3ac631f6140fef3c07688e1d8b4910dc2a66e9d084ecc885291e33ebcc534a7e result=4f846ed7b5bde4970ed31a951723098cb62bb161d0f719412363427b78ebed19
+---
+diff --git a/src/blend/fillet_section/wall_plane.rs b/src/blend/fillet_section/wall_plane.rs
+index 240e91e..2b3bd32 100644
+--- a/src/blend/fillet_section/wall_plane.rs
++++ b/src/blend/fillet_section/wall_plane.rs
+@@ -48,8 +48,8 @@ use crate::nurbs::b_spline_surface::p1::CanonicalSurfaceData;
+ use crate::nurbs::b_spline_surface::{BSplineSurface, BSplineSurfaceForm};
+ use crate::nurbs::knots::Side;
+ use crate::nurbs::planar_offset::{
+-    bezier_pieces, certify_offset_piece, elevate_points, fit_planar_offset, profile_on_knots,
+-    restrict, PlanarSpline, ProfilePiece,
++    bezier_pieces, certify_offset_piece, elevate_points, fit_planar_offset, min_offset_radius,
++    profile_on_knots, restrict, PlanarSpline, ProfilePiece,
+ };
+ use crate::surface::procedural_blend::chamfer::ChamferDefinition;
+ use crate::surface::procedural_blend::{BlendDefinitionInput, ProceduralBlend};
+@@ -246,6 +246,168 @@ pub struct WallPlaneDirect {
+     pub uvs: [BSplineCurve; 2],
+ }
+ 
++/// Minimum inward radius of curvature for a closed straight-extruded polynomial B-spline wall
++/// (stored as `BSpline` or `SurfOfExtrusion`) shifted along its surface normal by `inward_sign`
++/// (`+1.0` or `-1.0`). Returns `None` when `wall_surface` is not a closed straight-extruded
++/// planar B-spline wall or never bends inward.
++///
++/// # Errors
++///
++/// Propagates NURB realization and canonical extraction errors from the surface.
++pub fn wall_inward_min_radius(
++    k: &Kernel,
++    wall_surface: &Surface,
++    inward_sign: f64,
++) -> Result<Option<f64>> {
++    if inward_sign.abs() == 0.0 || !inward_sign.is_finite() {
++        return Ok(None);
++    }
++    let bs_cow: std::borrow::Cow<'_, BSplineSurface> = match wall_surface.kind() {
++        SurfaceKind::BSpline(bs) => std::borrow::Cow::Borrowed(bs),
++        SurfaceKind::SurfOfExtrusion(ext) => ext.base_with_nurb(k)?,
++        _ => return Ok(None),
++    };
++    let c = bs_cow.canonical()?;
++    if !c.weights.is_empty() {
++        let w0 = c.weights.first().copied().unwrap_or(1.0);
++        if c.weights
++            .iter()
++            .any(|&w| (w - w0).abs() > SHAPE_REL * w0.abs())
++        {
++            return Ok(None);
++        }
++    }
++    let expand = |kn: &[f64], m: &[usize]| -> Vec<f64> {
++        kn.iter()
++            .zip(m)
++            .flat_map(|(&x, &n)| core::iter::repeat_n(x, n))
++            .collect()
++    };
++    let uk = expand(&c.u_knots, &c.u_multiplicities);
++    let vk = expand(&c.v_knots, &c.v_multiplicities);
++    let nu = uk.len().saturating_sub(c.u_degree + 1);
++    let nv = vk.len().saturating_sub(c.v_degree + 1);
++    if nu * nv != c.control_points.len() {
++        return Ok(None);
++    }
++    let at = |i: usize, j: usize| c.control_points.get(i * nv + j).copied();
++    let (swapped, degree, count, knots) = if c.v_degree == 1 && nv == 2 && c.u_degree >= 2 {
++        (false, c.u_degree, nu, uk)
++    } else if c.u_degree == 1 && nu == 2 && c.v_degree >= 2 {
++        (true, c.v_degree, nv, vk)
++    } else {
++        return Ok(None);
++    };
++    let mut base = Vec::with_capacity(count);
++    let mut push: Option<Vec3> = None;
++    let mut scale = 1.0_f64;
++    for i in 0..count {
++        let (a, b) = if swapped {
++            (at(0, i), at(1, i))
++        } else {
++            (at(i, 0), at(i, 1))
++        };
++        let (Some(a), Some(b)) = (a, b) else {
++            return Ok(None);
++        };
++        scale = scale.max(a.length()).max(b.length());
++        let d = b - a;
++        match push {
++            None => push = Some(d),
++            Some(p) => {
++                if (d - p).length() > SHAPE_REL * scale {
++                    return Ok(None);
++                }
++            }
++        }
++        base.push(a);
++    }
++    let Some(push) = push else {
++        return Ok(None);
++    };
++    let Some(plane_n) = unit(push) else {
++        return Ok(None);
++    };
++    let Some(&b0) = base.first() else {
++        return Ok(None);
++    };
++    if base
++        .iter()
++        .any(|&b| (b - b0).dot(plane_n).abs() > SHAPE_REL * scale)
++    {
++        return Ok(None);
++    }
++    let helper = if plane_n.x.abs() < 0.9 {
++        Vec3::X
++    } else {
++        Vec3::Y
++    };
++    let Some(ex) = unit(helper - plane_n * helper.dot(plane_n)) else {
++        return Ok(None);
++    };
++    let ey = plane_n.cross(ex);
++    let pts: Vec<Point2> = base
++        .iter()
++        .map(|&p| {
++            let r = p - b0;
++            Point2::new(r.dot(ex), r.dot(ey))
++        })
++        .collect();
++    let Some(pieces) = bezier_pieces(&PlanarSpline {
++        degree,
++        knots,
++        points: pts,
++    }) else {
++        return Ok(None);
++    };
++    // Require a closed planar profile (checked on evaluated Bezier endpoints so both clamped
++    // and periodic/unclamped B-splines are accepted).
++    let (Some(first), Some(last)) = (pieces.first(), pieces.last()) else {
++        return Ok(None);
++    };
++    let (Some(&p_start), Some(&p_end)) = (first.cps.first(), last.cps.last()) else {
++        return Ok(None);
++    };
++    if (p_end.x - p_start.x).hypot(p_end.y - p_start.y) > 1.0e-5 * scale {
++        return Ok(None);
++    }
++    let flip = if swapped { -1.0 } else { 1.0 };
++    Ok(min_offset_radius(&pieces, inward_sign.signum() * flip))
++}
++
++/// Minimum inward radius of curvature for a closed straight-extruded wall meeting a perpendicular
++/// plane, verified so that `r_plane` lies within the wall's height along `plane.n`.
++/// Returns `Ok(Some(r_min))` (`r_min` may be `f64::INFINITY` if the profile never bends inward
++/// toward `sides[iw]`), or `Ok(None)` when the pair is not a closed straight wall-and-plane pair
++/// or `r_plane` runs past the wall's height.
++///
++/// # Errors
++///
++/// Propagates surface evaluation and canonical extraction errors.
++pub fn wall_and_plane_min_radius(
++    k: &Kernel,
++    faces: [&Surface; 2],
++    sides: [f64; 2],
++    offsets: [f64; 2],
++) -> Result<Option<f64>> {
++    let Some(cf) = ClosedForm::of_offsets(k, faces, sides, offsets)? else {
++        return Ok(None);
++    };
++    let (Some(first), Some(last)) = (cf.profile.first(), cf.profile.last()) else {
++        return Ok(None);
++    };
++    let (Some(&p_start), Some(&p_end)) = (first.cps.first(), last.cps.last()) else {
++        return Ok(None);
++    };
++    let gap = Point2::new(p_end.x - p_start.x, p_end.y - p_start.y);
++    if (gap.x * gap.x + gap.y * gap.y).sqrt() > 1.0e-5 {
++        return Ok(None);
++    }
++    Ok(Some(
++        min_offset_radius(&cf.profile, cf.d.signum()).unwrap_or(f64::INFINITY),
++    ))
++}
++
+ /// A definition of one radius between such a pair, in closed form: the plane and its frame,
+ /// the wall, which support is the plane, the ball centre's height off the plane and the
+ /// plane foot's offset from the profile along the profile's right normal, and the profile
+diff --git a/src/nurbs/planar_offset.rs b/src/nurbs/planar_offset.rs
+index dd14aaf..cbb9039 100644
+--- a/src/nurbs/planar_offset.rs
++++ b/src/nurbs/planar_offset.rs
+@@ -716,6 +716,98 @@ pub fn bezier_pieces(c: &PlanarSpline) -> Option<Vec<ProfilePiece>> {
+     Some(out)
+ }
+ 
++/// Evaluates a planar Bezier curve `c` at `u` in `[0, 1]` by de Casteljau.
++fn eval_bezier(c: &[Point2], u: f64) -> Point2 {
++    let mut cur = c.to_vec();
++    while cur.len() > 1 {
++        for i in 0..cur.len() - 1 {
++            cur[i] = Point2::new(
++                cur[i].x + u * (cur[i + 1].x - cur[i].x),
++                cur[i].y + u * (cur[i + 1].y - cur[i].y),
++            );
++        }
++        cur.pop();
++    }
++    cur.first().copied().unwrap_or(Point2::new(0.0, 0.0))
++}
++
++/// Minimum inward radius of curvature `R_min` of `pieces` in offset direction `d_sign` (`+1.0`
++/// along the right normal `(B'_y, -B'_x)`, `-1.0` along the left normal): the largest `r > 0`
++/// for which `1 + d_sign * r * kappa(t) >= 0` everywhere along the profile, with
++/// `kappa = (B' × B'') / |B'|^3`. Returns `None` when the profile never bends toward `d_sign`.
++#[must_use]
++pub fn min_offset_radius(pieces: &[ProfilePiece], d_sign: f64) -> Option<f64> {
++    if pieces.is_empty() || d_sign.abs() == 0.0 || !d_sign.is_finite() {
++        return None;
++    }
++    let sign = d_sign.signum();
++    let golden = 0.5 * (5.0_f64.sqrt() - 1.0);
++    let mut max_fold = 0.0_f64;
++    for pc in pieces {
++        if pc.cps.len() < 3 {
++            continue;
++        }
++        let b1 = hodograph(&pc.cps);
++        let b2 = hodograph(&b1);
++        let fold_at = |u: f64| -> f64 {
++            let v = eval_bezier(&b1, u);
++            let w = eval_bezier(&b2, u);
++            let s = v.x * v.x + v.y * v.y;
++            if !(s > 1.0e-24 && s.is_finite()) {
++                return 0.0;
++            }
++            let c = v.x * w.y - v.y * w.x;
++            let kappa = c / (s * s.sqrt());
++            (-sign * kappa).max(0.0)
++        };
++        const SAMPLES: usize = 16;
++        let mut vals = [0.0_f64; SAMPLES + 1];
++        for (i, slot) in vals.iter_mut().enumerate() {
++            let u = i as f64 / SAMPLES as f64;
++            let f = fold_at(u);
++            *slot = f;
++            if f > max_fold {
++                max_fold = f;
++            }
++        }
++        // Refine every local maximum on the piece via golden-section search.
++        for i in 0..=SAMPLES {
++            let v = vals[i];
++            if v <= 0.0 {
++                continue;
++            }
++            let left_ok = i == 0 || v >= vals[i - 1];
++            let right_ok = i == SAMPLES || v >= vals[i + 1];
++            if !left_ok || !right_ok {
++                continue;
++            }
++            let mut a = if i == 0 { 0.0 } else { (i - 1) as f64 / SAMPLES as f64 };
++            let mut b = if i == SAMPLES { 1.0 } else { (i + 1) as f64 / SAMPLES as f64 };
++            let mut x1 = b - golden * (b - a);
++            let mut x2 = a + golden * (b - a);
++            let mut f1 = fold_at(x1);
++            let mut f2 = fold_at(x2);
++            for _ in 0..24 {
++                if f1 > f2 {
++                    b = x2;
++                    x2 = x1;
++                    f2 = f1;
++                    x1 = b - golden * (b - a);
++                    f1 = fold_at(x1);
++                } else {
++                    a = x1;
++                    x1 = x2;
++                    f1 = f2;
++                    x2 = a + golden * (b - a);
++                    f2 = fold_at(x2);
++                }
++            }
++            max_fold = max_fold.max(f1.max(f2));
++        }
++    }
++    (max_fold > 1.0e-12 && max_fold.is_finite()).then(|| 1.0 / max_fold)
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -840,4 +932,18 @@ mod tests {
+         back.swap(1, 4);
+         assert!(certify_offset_piece(&bz, &back, -0.995, 1.0e-4).is_none());
+     }
++
++    #[test]
++    fn the_least_inward_radius_is_where_the_offset_folds() {
++        let r = min_offset_radius(&parabola(), -1.0).expect("bends to its left");
++        assert!((r - 1.0).abs() < 1.0e-9, "{r}");
++        // it never bends to its right, and a line bends to neither side
++        assert!(min_offset_radius(&parabola(), 1.0).is_none());
++        let line = [ProfilePiece {
++            a: 0.0,
++            b: 1.0,
++            cps: vec![Point2::new(0.0, 0.0), Point2::new(1.0, 0.0), Point2::new(2.0, 0.0)],
++        }];
++        assert!(min_offset_radius(&line, 1.0).is_none() && min_offset_radius(&line, -1.0).is_none());
++    }
+ }

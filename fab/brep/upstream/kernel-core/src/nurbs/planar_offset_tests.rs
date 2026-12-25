@@ -81,4 +81,59 @@
         }
     }
 
+    /// The parabola y = x^2 / 2 over [-1, 1], one quadratic: its least radius of curvature is
+    /// 1, at the vertex, on the side of +y (the left of its tangent: a negative offset).
+    fn parabola() -> Vec<ProfilePiece> {
+        vec![ProfilePiece {
+            a: 0.0,
+            b: 1.0,
+            cps: vec![Point2::new(-1.0, 0.5), Point2::new(0.0, -0.5), Point2::new(1.0, 0.5)],
+        }]
+    }
+
+    #[test]
+    fn an_offset_close_to_a_radius_of_curvature_is_fitted_and_runs_forward() {
+        let pieces = parabola();
+        for d in [-0.95, -0.995] {
+            let fit = fit_planar_offset(&pieces, d, 1.0e-6).expect("short of the radius");
+            assert!(fit.bound <= 1.0e-6);
+            for sp in bezier_pieces(&fit.curve).expect("pieces") {
+                let speed = hodograph(&sp.cps);
+                for i in 0..=40 {
+                    let u = f64::from(i) / 40.0;
+                    let x = 2.0 * (sp.a + u * (sp.b - sp.a)) - 1.0;
+                    let v = eval(&speed, u);
+                    assert!(v.x + x * v.y > 0.0, "the fit at {d} turns back at x = {x}");
+                }
+            }
+        }
+        assert!(fit_planar_offset(&pieces, -1.01, 1.0e-6).is_none());
+    }
+
+    #[test]
+    fn a_fit_that_turns_back_is_not_proved() {
+        // the offset by -0.995 is short at the vertex: 0.005 of the profile's speed. A piece
+        // within the tolerance of it whose inner points change places there runs back
+        let bz = restrict(&parabola()[0].cps, 0.4995, 0.5005);
+        let good = hermite(&bz, 0.4995, 0.5005, -0.995).expect("piece");
+        assert!(certify_offset_piece(&bz, &good, -0.995, 1.0e-4).is_some());
+        let mut back = good;
+        back.swap(1, 4);
+        assert!(certify_offset_piece(&bz, &back, -0.995, 1.0e-4).is_none());
+    }
+
+    #[test]
+    fn the_least_inward_radius_is_where_the_offset_folds() {
+        let r = min_offset_radius(&parabola(), -1.0).expect("bends to its left");
+        assert!((r - 1.0).abs() < 1.0e-9, "{r}");
+        // it never bends to its right, and a line bends to neither side
+        assert!(min_offset_radius(&parabola(), 1.0).is_none());
+        let line = [ProfilePiece {
+            a: 0.0,
+            b: 1.0,
+            cps: vec![Point2::new(0.0, 0.0), Point2::new(1.0, 0.0), Point2::new(2.0, 0.0)],
+        }];
+        assert!(min_offset_radius(&line, 1.0).is_none() && min_offset_radius(&line, -1.0).is_none());
+    }
+
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

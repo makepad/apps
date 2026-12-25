@@ -1,5 +1,5 @@
 use super::*;
-use crate::{app_actions::render_mode_tests::tap, panels::{panel_app, test_frame, test_frame_sized}};
+use crate::{app_actions::render_mode_tests::tap, bus_decode::Protocol, desktop_actions::MATH_VIEW, event::{TouchPoint, TouchUpdateEvent}, panels::{panel_app, test_frame, test_frame_sized}};
 use makepad_widgets::makepad_script::script_eval;
 
 /// The bench as a window 1440 × 900 shows it.
@@ -22,11 +22,24 @@ impl Shown {
         }
     }
     fn click(&mut self, path: &[LiveId]) {
-        let rect = self.app.bench.shell.widget(&self.cx, path).area().rect(&self.cx);
+        let rect = self.app.panel.widget(&self.cx, path).area().rect(&self.cx);
         assert!(rect.size.x > 4. && rect.size.y > 4., "{path:?} is not shown: {rect:?}");
         self.time += 1.;
         tap(&mut self.cx, &mut self.app, self.time, rect.center());
         self.settle();
+    }
+    fn drag(&mut self, from: Vec2d, to: Vec2d) {
+        self.time += 1.;
+        for (step, state) in [(0., TouchState::Start), (0.5, TouchState::Move), (1., TouchState::Move), (1., TouchState::Stop)] {
+            let point = TouchPoint { state, abs: from + (to - from) * step, time: self.time + step, uid: 7, rotation_angle: 0., force: 1., radius: dvec2(1., 1.),
+                handled: Default::default(), sweep_lock: Default::default() };
+            let event = Event::TouchUpdate(TouchUpdateEvent { time: self.time + step, window_id: CxWindowPool::id_zero(), modifiers: Default::default(), touches: vec![point.clone()] });
+            let panel = self.app.panel.clone();
+            let actions = self.cx.capture_actions(|cx| panel.handle_event(cx, &event, &mut Scope::empty()));
+            self.cx.fingers.process_touch_update_end(&[point]);
+            self.app.handle_actions(&mut self.cx, &actions);
+            self.settle();
+        }
     }
     fn s(&mut self) -> &mut Instrument { inst(&mut self.cx) }
 }
@@ -87,7 +100,7 @@ fn switching_keeps_the_instrument_and_mounts_one_bench_only_while_it_shows() {
 }
 
 #[test]
-fn keys_run_the_instrument_and_fold_the_bench() {
+fn keys_run_the_instrument_and_open_the_cards() {
     let _session = crate::stream::lan_tests::SESSION.lock().unwrap_or_else(|e| e.into_inner());
     let capture = Capture::start_host_page().unwrap();
     capture.host_bytes(0, &[1]);
@@ -106,26 +119,24 @@ fn keys_run_the_instrument_and_fold_the_bench() {
     s.snapshot = trigger(TriggerStatus::Stopped);
     assert!(s.desk_key(KeyCode::Space).unwrap() && sent(&s) == "CTL running true\n");
     assert!(s.desk_key(KeyCode::KeyS).unwrap() && sent(&s) == "CTL single\n");
-    let panes = |s: &Instrument| (s.desk.rail_shown(), s.desk.inspector_shown(), s.desk.dock_shown());
-    assert_eq!(panes(&s), (true, true, true));
-    s.desk_key(KeyCode::KeyL).unwrap();
-    assert_eq!(panes(&s), (false, true, true));
-    s.desk_key(KeyCode::KeyI).unwrap();
-    s.desk_key(KeyCode::KeyB).unwrap();
-    assert_eq!(panes(&s), (false, false, false));
-    // From the maximized signals a key brings its own panel back.
-    (s.desk.rail, s.desk.inspector, s.desk.dock, s.desk.maximized) = (true, false, true, true);
-    s.desk_key(KeyCode::KeyI).unwrap();
-    assert_eq!(panes(&s), (true, true, true));
-    assert_eq!(s.cursors.mode_name(), "off");
-    s.desk_key(KeyCode::KeyC).unwrap();
-    assert_ne!(s.cursors.mode_name(), "off");
-    s.desk_key(KeyCode::KeyC).unwrap();
-    assert_eq!(s.cursors.mode_name(), "off");
+    for (key, kind) in [(KeyCode::KeyL, CardKind::Lens), (KeyCode::KeyM, CardKind::Measure), (KeyCode::KeyD, CardKind::Display), (KeyCode::KeyP, CardKind::Packets)] {
+        let open = s.desk.card(kind).open;
+        assert!(s.desk_key(key).unwrap() && s.desk.card(kind).open != open);
+        s.desk_key(key).unwrap();
+        assert_eq!(s.desk.card(kind).open, open);
+    }
+    s.desk_key(KeyCode::KeyF).unwrap();
+    assert!(!s.desk.foot);
+    let cursors = |s: &mut Instrument| { s.desk_key(KeyCode::KeyC).unwrap(); (s.desk.times.on, s.desk.volts.on) };
+    assert_eq!([(); 4].map(|_| cursors(&mut s)), [(true, false), (false, true), (true, true), (false, false)]);
+    // Beside the open sheet, whose fields take text, only the keys that close it work.
+    s.desk_key(KeyCode::KeyH).unwrap();
+    assert!(!s.focus && s.desk_key(KeyCode::KeyM) == Ok(false) && s.desk_key(KeyCode::Space) == Ok(false));
+    s.desk_key(KeyCode::Escape).unwrap();
+    assert!(s.focus);
     for (key, ch) in [KeyCode::Key1, KeyCode::Key2, KeyCode::Key3, KeyCode::Key4].into_iter().zip(CHANNELS) {
-        s.desk.tab = Tab::System;
         assert!(s.desk_key(key).unwrap());
-        assert_eq!((s.selected_channel(), s.desk.tab), (ch, Tab::Input));
+        assert_eq!(s.selected_channel(), ch);
     }
     assert_eq!(s.desk_key(KeyCode::KeyQ), Ok(false));
 }
@@ -157,34 +168,135 @@ fn scripts_choose_the_layout_and_read_it_back() {
 #[test]
 fn clicks_reach_the_group_they_lie_in() {
     let mut shown = Shown::new();
-    for id in desktop_actions::groups() { assert!(!shown.app.bench.shell.widget(&shown.cx, &[id]).is_empty(), "{id:?}"); }
     for (i, space) in Space::ALL.into_iter().enumerate().rev() {
         shown.click(&[id!(dk_space), desktop_actions::PICKS[i]]);
         assert_eq!(shown.s().desk.space, space);
     }
-    for (i, tab) in Tab::ALL.into_iter().enumerate().rev() {
-        shown.click(&[id!(dk_tabs), desktop_actions::PICKS[i]]);
-        assert_eq!(shown.s().desk.tab, tab);
+    for (i, view) in desktop_actions::VIEWS.into_iter().enumerate().rev() {
+        shown.click(&[id!(dk_view), desktop_actions::PICKS[i]]);
+        assert_eq!(shown.s().preset(Channel::Ch1), Preset::Wave(view));
     }
-    for (i, tab) in DockTab::ALL.into_iter().enumerate().rev() {
-        shown.click(&[id!(dk_dock_tabs), desktop_actions::PICKS[i]]);
-        assert_eq!(shown.s().desk.dock_tab, tab);
+    for kind in CardKind::ALL {
+        let (key, card) = (desktop_view::CARD_KEYS[kind as usize], desktop_view::CARDS[kind as usize]);
+        if !shown.s().desk.card(kind).open { shown.click(&[key]); }
+        assert!(shown.s().desk.card(kind).open && shown.app.panel.widget(&shown.cx, &[card]).visible());
+        shown.click(&[card, id!(dk_close)]);
+        assert!(!shown.s().desk.card(kind).open && !shown.app.panel.widget(&shown.cx, &[card]).visible());
     }
-    shown.click(&[id!(dk_filter), id!(dk4)]);
-    assert_eq!(shown.s().desk.filter, Filter::Errors);
-    shown.click(&[id!(dk_ch3), id!(dk_open)]);
-    assert_eq!((shown.s().selected_channel(), shown.s().desk.tab), (Channel::Ch3, Tab::Input));
+    shown.click(ids!(dk_times));
+    shown.click(ids!(dk_volts));
+    assert!(shown.s().desk.times.on && shown.s().desk.volts.on);
+    shown.click(ids!(dk_math));
+    assert!(shown.s().math(MATH_VIEW).enabled);
     let theme = shown.s().theme;
-    shown.click(ids!(dk_theme_next));
+    shown.click(ids!(dk_theme));
     assert_ne!(shown.s().theme, theme);
     assert_eq!(shown.app.panel.widget(&shown.cx, ids!(desktop_mount)).borrow::<View>().unwrap().children.len(), 1);
-    // Without a scope the bench says why a key did nothing, and the generator's switch stays off limits.
-    shown.click(&[id!(dk_afg), id!(dk_on)]);
-    assert_eq!(shown.s().desk.notice, "");
-    shown.click(ids!(dk_autoset));
-    assert_eq!(shown.s().desk.notice, "Acquisition unavailable");
-    shown.click(ids!(dk_show_dock));
-    assert!(!shown.s().desk.dock_shown());
-    shown.click(ids!(dk_touch_layout));
-    assert!(!shown.s().desk.on && shown.s().ui_mode == UiMode::Touch);
+    // The key above a pane steps its view, and only that pane's.
+    shown.click(&[id!(dk_space), id!(dk4)]);
+    let views = |shown: &Shown| shown.app.bench.plan.panes.iter().map(|p| p.1).collect::<Vec<_>>();
+    let before = views(&shown);
+    shown.click(&[id!(dk_pane1), id!(dk_next)]);
+    let after = views(&shown);
+    assert!(before[1] != after[1] && before[0] == after[0] && before[2] == after[2]);
+}
+
+#[test]
+fn the_sheet_stands_beside_the_signals_and_its_keys_work_once() {
+    let mut shown = Shown::new();
+    let stage = |shown: &Shown| shown.app.scope_stage.unwrap();
+    let wide = stage(&shown);
+    // The signals have nearly the whole window.
+    assert!(wide.size.x * wide.size.y >= 0.88 * 1440. * 900., "{wide:?}");
+    shown.click(ids!(dk_settings));
+    std::thread::sleep(Duration::from_millis(400));
+    shown.settle();
+    let sheet = shown.app.panel.widget(&shown.cx, ids!(settings_modal)).area().rect(&shown.cx);
+    let narrow = stage(&shown);
+    assert_eq!((sheet.size.x, narrow.size.x), (440., 1000.));
+    assert!(narrow.pos.x + narrow.size.x <= sheet.pos.x && sheet.pos.y == 42., "{narrow:?} {sheet:?}");
+    let usb = shown.s().usb_gadget.open;
+    shown.click(ids!(settings_close));
+    std::thread::sleep(Duration::from_millis(400));
+    shown.settle();
+    assert!(shown.s().focus && shown.s().desk.on && shown.s().usb_gadget.open == usb);
+    assert_eq!(stage(&shown), wide);
+}
+
+#[test]
+fn the_mouse_moves_cards_bars_and_cursors() {
+    let mut shown = Shown::new();
+    let room = shown.app.card_room();
+    let grip = |shown: &Shown| shown.app.panel.widget(&shown.cx, ids!(dk_lens.dk_grip)).area().rect(&shown.cx).center();
+    let from = grip(&shown);
+    shown.drag(from, from - dvec2(300., 200.));
+    let place = shown.app.card_place(&mut shown.cx, CardKind::Lens);
+    let moved = grip(&shown) - from;
+    assert!((moved.x + 300.).abs() <= 1. && (moved.y + 200.).abs() <= 1., "{moved:?}");
+    let corner = place.pos + place.size;
+    shown.drag(corner - dvec2(6., 6.), corner + dvec2(44., 24.));
+    let grown = shown.app.card_place(&mut shown.cx, CardKind::Lens);
+    assert!((grown.size.x - place.size.x - 50.).abs() <= 1. && (grown.size.y - place.size.y - 30.).abs() <= 1., "{grown:?}");
+    let at = grip(&shown);
+    shown.drag(at, dvec2(-500., -500.));
+    assert_eq!(shown.app.card_place(&mut shown.cx, CardKind::Lens).pos, room.pos);
+    // Another workspace has its own cards, and this one finds its own again.
+    shown.click(&[id!(dk_space), id!(dk4)]);
+    assert!(!shown.s().desk.card(CardKind::Lens).open);
+    for i in 0..2 {
+        let bar = shown.app.bench.plan.bars[i];
+        let middle = bar.rect.center();
+        // Beside the crossing, where only this bar lies.
+        let start = if bar.upright { dvec2(middle.x, bar.rect.pos.y + 60.) } else { dvec2(bar.rect.pos.x + 60., middle.y) };
+        shown.drag(start, start + dvec2(70., 70.));
+        let to = shown.app.bench.plan.bars[i].rect.center() - middle;
+        assert!((if bar.upright { to.x } else { to.y } - 70.).abs() <= 2., "{to:?}");
+    }
+    shown.click(&[id!(dk_space), id!(dk0)]);
+    assert_eq!(shown.app.card_place(&mut shown.cx, CardKind::Lens).pos, room.pos);
+}
+
+#[test]
+fn a_card_stays_in_its_room_and_at_the_side_it_was_put() {
+    let room = Rect { pos: dvec2(10., 60.), size: dvec2(1000., 600.) };
+    let mut card = Card { open: true, at: dvec2(0., 0.), size: dvec2(300., 200.) };
+    card.move_to(room, dvec2(400., 300.));
+    assert_eq!(card.rect(room).pos, dvec2(400., 300.));
+    card.move_to(room, dvec2(5000., 452.));
+    assert_eq!(card.rect(room).pos, dvec2(710., 460.));
+    // A smaller canvas moves it with its side.
+    let small = Rect { size: dvec2(560., 600.), ..room };
+    assert_eq!(card.rect(small).pos.x + 300., 570.);
+    card.resize(room, dvec2(0., 0.), dvec2(280., 160.));
+    assert_eq!((card.size, card.rect(room).pos), (dvec2(280., 160.), dvec2(710., 460.)));
+    card.resize(room, dvec2(9000., 9000.), dvec2(280., 160.));
+    assert_eq!((card.size, card.rect(room).pos), (dvec2(300., 200.), dvec2(710., 460.)));
+}
+
+#[test]
+fn every_workspace_fills_the_canvas_without_overlaps() {
+    let canvas = Rect { pos: dvec2(0., 42.), size: dvec2(1440., 832.) };
+    let mut desk = Desk { on: true, ..Desk::default() };
+    for space in Space::ALL {
+        desk.space = space;
+        for (channels, math, usb) in [([true; 4], true, false), ([true, true, false, false], false, false), ([false, true, false, false], true, false), ([false; 4], false, false), ([true; 4], true, true)] {
+            for _ in 0..2 {
+                let plan = desk.lay_out(canvas, channels, math, usb);
+                let parts: Vec<Rect> = plan.scene.into_iter().chain(plan.panes.iter().map(|p| p.0)).chain(plan.packets).collect();
+                assert!(!usb || plan.scene.is_some(), "the USB device lies in the scope's pane");
+                let area: f64 = parts.iter().chain(plan.bars.iter().map(|b| &b.rect)).map(|r| r.size.x * r.size.y).sum();
+                // Two bars of a workspace may cross once.
+                assert!((area - 1440. * 832.).abs() <= GAP * GAP + 1., "{space:?} {area}");
+                for (i, a) in parts.iter().enumerate() {
+                    assert!(a.pos.x >= 0. && a.pos.y >= 42. && a.pos.x + a.size.x <= 1440. && a.pos.y + a.size.y <= 874., "{space:?} {a:?}");
+                    for b in &parts[..i] {
+                        let (from, to) = (dvec2(a.pos.x.max(b.pos.x), a.pos.y.max(b.pos.y)), dvec2((a.pos.x + a.size.x).min(b.pos.x + b.size.x), (a.pos.y + a.size.y).min(b.pos.y + b.size.y)));
+                        assert!(to.x <= from.x || to.y <= from.y, "{space:?} {a:?} {b:?}");
+                    }
+                }
+                // Far beyond the end a bar still leaves both panes room.
+                for bar in plan.bars { desk.drag_bar(bar, 1e6); }
+            }
+        }
+    }
 }

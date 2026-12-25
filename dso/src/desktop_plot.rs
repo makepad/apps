@@ -1,15 +1,19 @@
-//! The live plot in the desktop bench: a second pane for the spectrum or the math trace, stored
-//! references, and a mouse that drags the picture, the trigger level and the cursors.
+//! The live plot in the desktop bench: the panes for the math trace and the spectrum below the
+//! signals, other views in panes of their own, stored references, and a mouse that drags the
+//! picture and the flags at its sides.
 use super::*;
-use crate::{capture::Control, desktop_actions::MATH_VIEW, desktop_mode::Space, math_channel::MathConfig, reference::COLORS};
+use crate::{capture::Control, desktop_actions::MATH_VIEW, desktop_mode::{Flag, Grip, Show, Space}, math_channel::MathConfig, reference::COLORS};
 use std::time::Duration;
 
 /// How often a drag sends its setting on. The release sends the last one at once.
 const SEND_PERIOD: Duration = Duration::from_millis(60);
 /// The mouse moves this far before a press becomes a drag.
 const SLOP: f64 = 4.;
-/// The tag at the right edge that holds the trigger level.
-const TAG: Vec2d = Vec2d { x: 20., y: 15. };
+/// A flag at the left or right side of a pane, and the marker at its top.
+const FLAG: Vec2d = Vec2d { x: 24., y: 17. };
+const MARKER: Vec2d = Vec2d { x: 15., y: 11. };
+/// The part of the spectrum view above its own history, which has a pane of its own here.
+const SPECTRUM_PART: f64 = 0.63;
 
 /// What of the plot is the bench's own.
 #[derive(Clone, Copy)]
@@ -17,6 +21,10 @@ pub(super) struct BenchView {
     pub math: Option<MathConfig>,
     pub spectrum: bool,
     trigger: Option<crate::TriggerSettings>,
+    /// The shares of the height above the math trace and above the spectrum.
+    cuts: [f64; 2],
+    /// The sides of the picture hold flags.
+    flags: bool,
 }
 
 impl BenchView {
@@ -28,30 +36,27 @@ impl BenchView {
             math: (math.enabled && state.desk.space != Space::Quad && mode.is_wave()).then_some(math),
             spectrum: state.desk.split() && mode.is_wave(),
             trigger: state.trigger(),
+            cuts: state.desk.scene_cuts(),
+            flags: true,
         })
     }
 
     /// The room for the signals, and for the math trace and the spectrum below them.
     pub(super) fn split(self, rect: Rect, pixel: f64) -> (Rect, [Option<Rect>; 2]) {
-        let wanted = [self.math.is_some(), self.spectrum];
-        let part = match wanted { [false, false] => return (rect, [None; 2]), [true, true] => 0.28, [true, false] => 0.34, _ => 0.46 };
-        let height = (rect.size.y * part / pixel).round() * pixel;
-        let count = wanted.iter().filter(|on| **on).count() as f64;
-        let top = rectangle(rect.pos.x, rect.pos.y, rect.size.x, rect.size.y - count * height);
-        let mut y = top.pos.y + top.size.y;
-        let below = wanted.map(|on| on.then(|| {
-            let pane = rectangle(rect.pos.x, y, rect.size.x, height);
-            y += height;
+        let below = |top: &mut Rect, cut: f64| {
+            let height = (top.size.y * cut / pixel).round() * pixel;
+            let pane = rectangle(top.pos.x, top.pos.y + height, top.size.x, top.size.y - height);
+            top.size.y = height;
             pane
-        }));
-        (top, below)
+        };
+        let mut top = rect;
+        let spectrum = self.spectrum.then(|| below(&mut top, self.cuts[1]));
+        let math = self.math.map(|_| below(&mut top, self.cuts[0]));
+        (top, [math, spectrum])
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Grip { Level { source: Channel }, Picture { ch: Channel, across: Option<bool> } }
-
-/// A drag of the picture or of the trigger's tag.
+/// A drag of the picture or of a flag.
 #[derive(Clone, Copy)]
 pub(super) struct BenchDrag {
     grip: Grip,
@@ -71,61 +76,88 @@ impl BenchDrag {
     fn control(&mut self, pos: Vec2d) -> Option<Control> {
         let [scale, delay, volts, offset] = self.base;
         let moved = pos - self.start;
-        match &mut self.grip {
-            Grip::Level { .. } => Some(Control::TriggerLevel(self.level - moved.y / self.pane.size.y * 8. * volts)),
+        let up = -moved.y / self.pane.size.y * 8. * volts;
+        let earlier = moved.x / self.pane.size.x * 10. * scale;
+        Some(match &mut self.grip {
+            Grip::Level { .. } => Control::TriggerLevel(self.level + up),
+            Grip::Offset(ch) => Control::ChannelOffset(*ch, offset + up),
+            Grip::Position => Control::DelaySeconds(delay - earlier),
             Grip::Picture { ch, across } => {
                 if across.is_none() && moved.x.abs().max(moved.y.abs()) < SLOP { return None; }
-                Some(if *across.get_or_insert(moved.x.abs() >= moved.y.abs()) { Control::DelaySeconds(delay - moved.x / self.pane.size.x * 10. * scale) }
-                    else { Control::ChannelOffset(*ch, offset - moved.y / self.pane.size.y * 8. * volts) })
+                if *across.get_or_insert(moved.x.abs() >= moved.y.abs()) { Control::DelaySeconds(delay - earlier) } else { Control::ChannelOffset(*ch, offset + up) }
             }
-        }
+        })
     }
 }
 
 /// Where a voltage lies in a pane, from its top.
-fn height_of(volts: f64, frame: &Frame) -> f64 { 0.5 - (volts + frame.offset_volts) / (8. * frame.volts_per_div) }
+fn height_of(volts: f64, volts_per_div: f64, offset: f64) -> f64 { 0.5 - (volts + offset) / (8. * volts_per_div) }
 
 impl DsoPlot {
-    fn tag(&self, pane: Rect, y: f64) -> Rect {
-        let y = (pane.pos.y + pane.size.y * y).clamp(pane.pos.y + TAG.y * 0.5, pane.pos.y + pane.size.y - TAG.y * 0.5);
-        Rect { pos: dvec2(pane.pos.x + pane.size.x - TAG.x, y - TAG.y * 0.5), size: TAG }
+    /// The panes of the last drawing with a time axis, and the channels in them.
+    pub(crate) fn wave_panes<'a>(&'a self, state: &'a Instrument) -> impl Iterator<Item = (Rect, u8, usize)> + 'a {
+        self.panes.iter().flatten().copied().filter(move |(.., first)| state.preset(CHANNELS[*first]).is_wave())
     }
 
-    /// The level a drag asks for, else the one read back.
-    fn shown_level(&self, trigger: crate::TriggerSettings) -> f64 {
-        match self.bench_drag.and_then(|d| d.wanted) { Some(Control::TriggerLevel(level)) => level, _ => trigger.level_volts }
+    /// The whole plot, and the panes for the math trace and the spectrum below the signals.
+    pub(crate) fn lower_panes(&self, cx: &Cx, state: &Instrument) -> (Rect, [Option<Rect>; 2]) {
+        let all = self.area.rect(cx);
+        (all, BenchView::read(state).map_or([None; 2], |view| view.split(all, 1.).1))
+    }
+
+    /// The flags of a pane: each trace's zero at the left, the trigger's level at the right and
+    /// its place in time at the top. One that is dragged is where the mouse has it.
+    pub(crate) fn flags(&self, state: &Instrument) -> Vec<Flag> {
+        let mut flags = Vec::new();
+        let Some((middle, span)) = state.time_window().filter(|_| self.bench.is_some_and(|bench| bench.flags)) else { return flags };
+        let trigger = state.trigger().filter(|t| t.sweep != TriggerSweep::FreeRun);
+        let wanted = self.bench_drag.and_then(|d| d.wanted);
+        for (pane, group, first) in self.wave_panes(state) {
+            // The histories in perspective have no straight line for a voltage.
+            if !matches!(state.preset(CHANNELS[first]), Preset::Wave(RenderMode::Trace | RenderMode::Phosphor)) { continue; }
+            let beside = |x: f64, share: f64| rectangle(x, (pane.pos.y + pane.size.y * share).clamp(pane.pos.y + FLAG.y * 0.5, pane.pos.y + pane.size.y - FLAG.y * 0.5) - FLAG.y * 0.5, FLAG.x, FLAG.y);
+            let setup = |ch: Channel| state.channel_setup(ch).filter(|_| group & 1 << ch.index() != 0).map(|(volts, offset, _)| {
+                (volts, match wanted { Some(Control::ChannelOffset(moved, to)) if moved == ch => to, _ => offset })
+            });
+            let first_flag = flags.len();
+            for ch in CHANNELS {
+                if let Some((volts, offset)) = setup(ch) {
+                    let mut rect = beside(pane.pos.x, height_of(0., volts, offset));
+                    // Flags at one height stand beside each other.
+                    while flags[first_flag..].iter().any(|flag: &Flag| flag.rect.pos.x == rect.pos.x && (flag.rect.pos.y - rect.pos.y).abs() < FLAG.y) { rect.pos.x += FLAG.x; }
+                    flags.push(Flag { grip: Grip::Offset(ch), rect, ink: self.channel_colors(ch).0 });
+                }
+            }
+            let Some((trigger, source)) = trigger.and_then(|t| if let TriggerSource::Channel(source) = t.source { Some((t, source)) } else { None }) else { continue };
+            let Some((volts, offset)) = setup(source) else { continue };
+            let ink = self.channel_colors(source).0;
+            let level = match wanted { Some(Control::TriggerLevel(level)) => level, _ => trigger.level_volts };
+            flags.push(Flag { grip: Grip::Level { source }, rect: beside(pane.pos.x + pane.size.x - FLAG.x, height_of(level, volts, offset)), ink });
+            let delay = match wanted { Some(Control::DelaySeconds(delay)) => delay, _ => middle };
+            let x = (pane.size.x * (0.5 - delay / span)).clamp(MARKER.x * 0.5, pane.size.x - MARKER.x * 0.5);
+            flags.push(Flag { grip: Grip::Position, rect: rectangle(pane.pos.x + x - MARKER.x * 0.5, pane.pos.y, MARKER.x, MARKER.y), ink });
+        }
+        flags
     }
 
     /// Takes hold of what lies under the mouse. Whether anything did.
     pub(crate) fn bench_press(&mut self, cx: &mut Cx, pos: Vec2d, digit: DigitId) -> bool {
-        if self.bench_drag.is_some() || self.cursor_drag.is_some() { return false; }
-        let Some(&(pane, group, first)) = self.panes.iter().flatten().find(|(rect, _, _)| rect.contains(pos)) else { return false; };
-        let viewport = self.area.rect(cx);
+        if self.bench_drag.is_some() { return false; }
         let state = cx.get_global::<Instrument>();
-        if !state.preset(CHANNELS[first]).is_wave() { return false; }
-        if first == state.selected_channel().index() && self.start_cursor_drag(state, pane, viewport, pos, digit) { return true; }
-        let frames = state.plot_frames();
-        let level = state.trigger().and_then(|t| {
-            let TriggerSource::Channel(source) = t.source else { return None };
-            let frame = frames[source.index()].as_deref().filter(|_| group & 1 << source.index() != 0)?;
-            let tag = self.tag(pane, height_of(t.level_volts, frame));
-            let near = Rect { pos: tag.pos - dvec2(6., 5.), size: tag.size + dvec2(6., 10.) };
-            near.contains(pos).then_some((source, t.level_volts))
-        });
-        let ch = level.map_or(CHANNELS[first], |l| l.0);
-        let Some((scale, delay)) = state.snapshot.as_ref().and_then(|s| s.setup.horizontal) else { return false };
-        let Some((volts, offset, _)) = state.channel_setup(ch) else { return false };
-        self.bench_drag = Some(BenchDrag {
-            grip: level.map_or(Grip::Picture { ch, across: None }, |(source, _)| Grip::Level { source }),
-            digit, pane, start: pos, base: [if state.wave_zoom { scale * 0.25 } else { scale }, delay, volts, offset],
-            level: level.map_or(0., |l| l.1), wanted: None, sent: None,
-        });
+        let Some((pane, _, first)) = self.wave_panes(state).find(|(rect, ..)| rect.contains(pos)) else { return false; };
+        let near = |r: Rect| Rect { pos: r.pos - dvec2(5., 4.), size: r.size + dvec2(10., 8.) }.contains(pos);
+        // The trigger's flags lie over those of the traces.
+        let grip = self.flags(state).into_iter().rev().find(|flag| near(flag.rect)).map_or(Grip::Picture { ch: CHANNELS[first], across: None }, |flag| flag.grip);
+        let ch = match grip { Grip::Level { source } => source, Grip::Offset(ch) => ch, _ => CHANNELS[first] };
+        let (Some((delay, span)), Some((volts, offset, _))) = (state.time_window(), state.channel_setup(ch)) else { return false };
+        self.bench_drag = Some(BenchDrag { grip, digit, pane, start: pos, base: [span * 0.1, delay, volts, offset],
+            level: state.trigger().map_or(0., |t| t.level_volts), wanted: None, sent: None });
         true
     }
 
     pub(crate) fn bench_move(&mut self, cx: &mut Cx, pos: Vec2d, digit: DigitId) {
-        if self.move_cursor_drag(cx, pos, Some(digit)) { return; }
         let Some(drag) = self.bench_drag.as_mut().filter(|d| d.digit == digit) else { return };
+        if pos == drag.start && drag.wanted.is_none() { return; }
         let Some(control) = drag.control(pos) else { return };
         drag.wanted = Some(control);
         self.area.redraw(cx);
@@ -135,7 +167,6 @@ impl DsoPlot {
     /// Lets go. A press that never moved selects the channel under it.
     pub(crate) fn bench_release(&mut self, cx: &mut Cx, pos: Vec2d, digit: DigitId, cancelled: bool) {
         if !cancelled { self.bench_move(cx, pos, digit); }
-        if self.end_cursor_drag(Some(digit)) { return; }
         if self.bench_drag.is_none_or(|d| d.digit != digit) { return; }
         self.flush_bench_drag(cx, true);
         let Some(drag) = self.bench_drag.take() else { return };
@@ -143,7 +174,11 @@ impl DsoPlot {
         if drag.wanted.is_some() || cancelled { return; }
         let state = cx.get_global::<Instrument>();
         let hit = (0..4).find(|&i| self.channel_targets[i].is_some_and(|t| t.hit(pos, state.overlays_visible)));
-        if let Grip::Picture { ch, .. } = drag.grip { state.focus_pane_channel(hit.map_or(ch, |i| CHANNELS[i])); }
+        match drag.grip {
+            Grip::Picture { ch, .. } => _ = state.focus_pane_channel(hit.map_or(ch, |i| CHANNELS[i])),
+            Grip::Offset(ch) => _ = state.focus_pane_channel(ch),
+            Grip::Level { .. } | Grip::Position => {}
+        }
     }
 
     /// Sends the wanted setting when it is due. The picture follows the readback.
@@ -156,27 +191,21 @@ impl DsoPlot {
         if cx.get_global::<Instrument>().set(control).is_err() { self.bench_drag = None; }
     }
 
-    /// The trigger level's line while it is dragged, and its tag, over the pane of its source.
+    pub(crate) fn send_bench_drag(&mut self, cx: &mut Cx) { self.flush_bench_drag(cx, false); }
+
+    /// The trigger level's line across the pane of its source while its flag is dragged.
     pub(super) fn draw_trigger_tag(&mut self, cx: &mut Cx2d, view: BenchView, pane: Rect, pixel: f64, group: u8, frames: &[Option<Arc<Frame>>; 4]) {
-        let Some(trigger) = view.trigger.filter(|t| t.sweep != TriggerSweep::FreeRun) else { return };
-        let TriggerSource::Channel(source) = trigger.source else { return };
+        let Some(BenchDrag { grip: Grip::Level { source }, wanted, .. }) = self.bench_drag else { return };
         let Some(frame) = frames[source.index()].as_deref().filter(|_| group & 1 << source.index() != 0) else { return };
-        let ink = self.channel_colors(source).0;
-        let height = height_of(self.shown_level(trigger), frame);
-        let tag = self.tag(pane, height);
-        if self.bench_drag.is_some_and(|d| matches!(d.grip, Grip::Level { .. })) && (0. ..=1.).contains(&height) {
-            self.draw_rect.color = ink;
-            self.draw_rect.begin_many_instances(cx);
-            for n in 0..((pane.size.x - TAG.x) / 8.) as usize {
-                self.draw_rect.draw_abs(cx, rectangle(pane.pos.x + n as f64 * 8., pane.pos.y + pane.size.y * height, 4., pixel));
-            }
-            self.draw_rect.end_many_instances(cx);
+        let level = match (wanted, view.trigger) { (Some(Control::TriggerLevel(level)), _) => level, (_, Some(t)) => t.level_volts, _ => return };
+        let height = height_of(level, frame.volts_per_div, frame.offset_volts);
+        if !(0. ..=1.).contains(&height) { return; }
+        self.draw_rect.color = self.channel_colors(source).0;
+        self.draw_rect.begin_many_instances(cx);
+        for n in 0..((pane.size.x - FLAG.x) / 8.) as usize {
+            self.draw_rect.draw_abs(cx, rectangle(pane.pos.x + n as f64 * 8., pane.pos.y + pane.size.y * height, 4., pixel));
         }
-        self.draw_rect.color = ink;
-        self.draw_rect.draw_abs(cx, tag);
-        let old = std::mem::replace(&mut self.draw_text.color, self.surface_color);
-        self.draw_text.draw_abs(cx, tag.pos + dvec2(6.5, 1.5), "T");
-        self.draw_text.color = old;
+        self.draw_rect.end_many_instances(cx);
     }
 
     /// The stored references on the time and voltage axes of the live traces.
@@ -202,6 +231,71 @@ impl DsoPlot {
             self.draw_text.color = old;
         }
     }
+
+    /// Draws another view of the live data, with the renderers and histories of a plot of its own.
+    pub(crate) fn draw_bench_pane(&mut self, cx: &mut Cx2d, walk: Walk, show: Show) {
+        let rect = cx.walk_turtle_with_area(&mut self.area, walk);
+        self.panes = [None; 4];
+        self.channel_targets = [None; 4];
+        if rect.size.x < 60. || rect.size.y < 40. { return; }
+        let Some((appearance, theme)) = cx.get_global_ref::<Instrument>().map(|s| (s.appearance, s.theme)) else { return };
+        self.appearance = appearance;
+        self.apply_plot_theme(cx, theme);
+        let pixel = 1. / cx.current_dpi_factor().max(1.);
+        let Some(state) = cx.get_global_ref::<Instrument>() else { return };
+        self.trace_weight = state.trace_weight;
+        self.trace_overrides = state.trace_colors;
+        self.wave_zoom = state.wave_zoom;
+        self.history_record = state.history_record();
+        let own = matches!(show, Show::Channel(_));
+        self.bench = BenchView::read(state).map(|view| BenchView { flags: own, ..view });
+        let bench = self.bench;
+        let frames = if self.history_record.is_some() { state.display_frames() } else { state.plot_frames() };
+        let (ch, preset) = match show {
+            Show::Channel(ch) => (ch, state.preset(ch)),
+            Show::View(mode, _) => (state.selected_channel(), Preset::Wave(mode)),
+            Show::Math => {
+                let math = state.math(MATH_VIEW);
+                self.clipped(cx, rect, |plot, cx| plot.math_plot(cx, rect, pixel, MATH_VIEW.index(), math, &frames, true, false, false));
+                return;
+            }
+        };
+        let i = ch.index();
+        // The histories belong to one channel. Those of others would keep their textures for nothing.
+        for other in (0..4).filter(|&other| other != i || frames[i].is_none()) { self.clear_channel(other); }
+        let spectral = matches!(preset, Preset::Wave(mode) if mode.is_spectrum());
+        let mut spectra = [None, None, None, None];
+        if spectral { spectra[i] = frames[i].as_ref().and_then(|f| state.spectrum_for(f)); }
+        let overlays = if own { CHANNELS.map(|ch| PaneOverlay::ALL.map(|kind| state.overlay_carrier(ch, kind).filter(|&by| by == i))) } else { Default::default() };
+        if overlays[i][PaneOverlay::Fft as usize].is_some() { spectra[i] = frames[i].as_ref().and_then(|f| state.spectrum_for(f)); }
+        let logic = overlays[i][PaneOverlay::Logic as usize].and_then(|_| state.capture.as_ref().map(|c| c.logic()));
+        let meter = Preset::Wave(RenderMode::Multimeter);
+        let data = PlotReadings {
+            meters: std::array::from_fn(|n| (n == i && preset == meter).then(|| state.pane_meter_readout(ch, state.meter_functions[i]))),
+            meter_driver: state.driving_meter_pane(), meter_functions: state.meter_functions, phase_inputs: state.phase_inputs,
+            math: CHANNELS.map(|ch| MathConfig { enabled: false, ..state.math(ch) }), filters: CHANNELS.map(|ch| state.prefilter_badge(ch)),
+            trends: std::array::from_fn(|n| if n == i && preset == Preset::Meter { MeterTrend::read(&state.meter_history[i], Instant::now()) } else { None }),
+            presets: [preset; 4], overlays, logic, horizontal: state.snapshot.as_ref().and_then(|s| s.setup.horizontal),
+            status: plot_status_for_frames(&frames, self.history_record, state.status()), frames, spectra, active: i, multiple: false,
+            overlays_visible: state.overlays_visible, cursor: None, depth: state.waterfall_depth, trigger: None,
+        };
+        if preset.is_wave() { self.panes[0] = Some((rect, 1 << i, i)); }
+        // The spectrum's own history has a pane beside it, so its curve gets all of this one.
+        let picture = if preset == Preset::Wave(RenderMode::Spectrum) { rectangle(rect.pos.x, rect.pos.y, rect.size.x, rect.size.y / SPECTRUM_PART) } else { rect };
+        self.clipped(cx, rect, |plot, cx| {
+            plot.picture(cx, picture, pixel, 1 << i, i, preset, false, &data);
+            if let Some(bench) = bench.filter(|_| own && preset.is_wave()) {
+                plot.draw_references(cx, rect, pixel, 1 << i, i, &data.frames);
+                plot.draw_trigger_tag(cx, bench, rect, pixel, 1 << i, &data.frames);
+            }
+        });
+    }
+
+    fn clipped(&mut self, cx: &mut Cx2d, rect: Rect, draw: impl FnOnce(&mut Self, &mut Cx2d)) {
+        cx.begin_turtle(Walk::abs_rect(rect), Layout { clip_x: true, clip_y: true, ..Layout::default() });
+        draw(self, cx);
+        cx.end_turtle();
+    }
 }
 
 #[cfg(test)]
@@ -211,17 +305,17 @@ mod tests {
     #[test]
     fn the_panes_share_the_height_without_gaps() {
         let rect = rectangle(228., 100., 900., 500.);
-        let view = BenchView { math: None, spectrum: false, trigger: None };
+        let view = BenchView { math: None, spectrum: false, trigger: None, cuts: [0.7, 0.6], flags: true };
         assert_eq!(view.split(rect, 0.5).0, rect);
         let (top, [math, spectrum]) = BenchView { math: Some(MathConfig::default()), spectrum: true, ..view }.split(rect, 0.5);
         let (math, spectrum) = (math.unwrap(), spectrum.unwrap());
-        assert_eq!(top.pos.y + top.size.y, math.pos.y);
+        assert_eq!((top.size.y, math.pos.y), (210., 310.));
         assert_eq!(math.pos.y + math.size.y, spectrum.pos.y);
-        assert_eq!(spectrum.pos.y + spectrum.size.y, 600.);
+        assert_eq!((spectrum.pos.y, spectrum.pos.y + spectrum.size.y), (400., 600.));
     }
 
     #[test]
-    fn a_drag_keeps_the_picture_and_the_level_under_the_mouse() {
+    fn a_drag_keeps_the_picture_and_the_flags_under_the_mouse() {
         let pane = rectangle(0., 0., 1000., 400.);
         let drag = BenchDrag { grip: Grip::Picture { ch: Channel::Ch2, across: None }, digit: live_id!(mouse).into(), pane, start: dvec2(500., 200.),
             base: [1e-3, 0., 0.5, 0.], level: 1., wanted: None, sent: None };
@@ -234,5 +328,10 @@ mod tests {
         assert!(matches!(down.control(dvec2(505., 250.)), Some(Control::ChannelOffset(Channel::Ch2, v)) if (v + 0.5).abs() < 1e-12));
         let mut level = BenchDrag { grip: Grip::Level { source: Channel::Ch1 }, ..drag };
         assert!(matches!(level.control(dvec2(500., 150.)), Some(Control::TriggerLevel(v)) if (v - 1.5).abs() < 1e-12));
+        // A flag moves along its own side only.
+        let mut offset = BenchDrag { grip: Grip::Offset(Channel::Ch3), ..drag };
+        assert!(matches!(offset.control(dvec2(700., 150.)), Some(Control::ChannelOffset(Channel::Ch3, v)) if (v - 0.5).abs() < 1e-12));
+        let mut position = BenchDrag { grip: Grip::Position, ..drag };
+        assert!(matches!(position.control(dvec2(400., 390.)), Some(Control::DelaySeconds(d)) if (d - 1e-3).abs() < 1e-12));
     }
 }

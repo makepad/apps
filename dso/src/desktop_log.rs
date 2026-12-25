@@ -1,5 +1,5 @@
 //! The frames the decoder found in the latest acquisitions, one line each.
-use crate::{bus_decode::{Detail, Event, Protocol}, bus_record::Record, desktop_mode::Filter, protocols::Kind};
+use crate::{bus_decode::{Detail, Event, Protocol}, bus_record::Record, protocols::Kind};
 use std::{collections::VecDeque, ops::Range, sync::{Arc, Weak}};
 
 /// The lines kept. Older ones make room for those of new acquisitions.
@@ -76,15 +76,8 @@ impl Log {
         }
     }
 
-    pub(crate) fn lines(&self, filter: Filter) -> impl Iterator<Item = &Line> {
-        self.lines.iter().filter(move |line| match filter {
-            Filter::All => true,
-            Filter::Bus(protocol) => line.protocol == protocol,
-            Filter::Errors => line.bad,
-        })
-    }
-
-    pub(crate) fn is_empty(&self) -> bool { self.lines.is_empty() }
+    /// The lines, or only those of frames with an error.
+    pub(crate) fn lines(&self, errors: bool) -> impl Iterator<Item = &Line> { self.lines.iter().filter(move |line| line.bad || !errors) }
 
     pub(crate) fn clear(&mut self) {
         self.lines.clear();
@@ -104,17 +97,17 @@ mod tests {
         let mut log = Log::default();
         log.add(&first);
         log.add(&first);
-        let frames: Vec<_> = log.lines(Filter::All).map(|l| l.frame).collect();
+        let frames: Vec<_> = log.lines(false).map(|l| l.frame).collect();
         assert_eq!(frames, ["Start", "Address write", "Data", "Data", "Stop"]);
-        let data: Vec<_> = log.lines(Filter::All).filter(|l| l.frame == "Data").map(|l| l.payload.split(' ').count()).collect();
+        let data: Vec<_> = log.lines(false).filter(|l| l.frame == "Data").map(|l| l.payload.split(' ').count()).collect();
         assert_eq!(data, [16, 5]);
-        assert_eq!((log.lines(Filter::Errors).count(), log.lines(Filter::Bus(Protocol::Spi)).count()), (0, 0));
+        assert_eq!(log.lines(true).count(), 0);
         // A device that does not answer stands under Errors.
         log.add(&Arc::new(record(Config::new(Protocol::I2c), i2c(&[&[0x78]], false), 1e-6)));
-        assert!(log.lines(Filter::Errors).any(|l| l.status == "NACK"));
-        let numbers: Vec<_> = log.lines(Filter::All).map(|l| l.number).collect();
+        assert!(log.lines(true).any(|l| l.status == "NACK"));
+        let numbers: Vec<_> = log.lines(false).map(|l| l.number).collect();
         assert!(numbers.windows(2).all(|n| n[1] == n[0] + 1));
         for _ in 0..200 { log.add(&Arc::new(record(Config::new(Protocol::I2c), i2c(&[&bytes], true), 1e-6))); }
-        assert_eq!(log.lines(Filter::All).count(), LINES);
+        assert_eq!(log.lines(false).count(), LINES);
     }
 }

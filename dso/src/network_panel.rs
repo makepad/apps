@@ -18,6 +18,19 @@ mod pairing;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "network_browser.rs"]
 mod browser;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "network_phrase.rs"]
+mod phrase;
+/// The device's phrase never leaves the instrument.
+#[cfg(target_arch = "wasm32")]
+mod phrase {
+    use super::*;
+    impl App {
+        pub(super) fn tick_phrase(&self, _cx: &mut Cx) {}
+        pub(super) fn show_phrase(&self, cx: &mut Cx) { self.panel.widget(cx, ids!(phrase_section)).set_visible(cx, false); }
+        pub(super) fn phrase_click(&self, _cx: &mut Cx, _id: LiveId) -> bool { false }
+    }
+}
 /// A page in a browser hands out no further ones.
 #[cfg(target_arch = "wasm32")]
 mod browser {
@@ -132,6 +145,8 @@ struct Draft {
     hold: Option<Contact>,
     #[cfg(not(target_arch = "wasm32"))]
     pairing: pairing::Draft,
+    #[cfg(not(target_arch = "wasm32"))]
+    phrase: phrase::Draft,
 }
 #[derive(Clone, Copy)]
 struct Contact {
@@ -156,6 +171,8 @@ enum Done {
     #[cfg(not(target_arch = "wasm32"))]
     Api(Option<String>),
 }
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Tab { #[default] Lan, Pairing, Phrase }
 #[derive(Default)]
 pub(super) struct Panel {
     pub open: bool,
@@ -166,8 +183,8 @@ pub(super) struct Panel {
     /// What became of the last tap on a browser link's keys.
     #[cfg(not(target_arch = "wasm32"))]
     link_notice: String,
-    /// The first card shows pairing in place of the address.
-    pairing_shown: bool,
+    /// What the first card shows.
+    tab: Tab,
     data: Option<Status>,
     last_ok: Option<Instant>,
     next: Option<Instant>,
@@ -177,6 +194,8 @@ pub(super) struct Panel {
     notice: String,
     #[cfg(not(target_arch = "wasm32"))]
     pairing: pairing::State,
+    #[cfg(not(target_arch = "wasm32"))]
+    phrase: phrase::State,
     /// A pairing card has the whole settings sheet.
     pub(super) staged: bool,
 }
@@ -459,6 +478,7 @@ impl App {
     pub(super) fn tick_network(&self, cx: &mut Cx) {
         self.stage_pairing(cx);
         self.tick_browser(cx);
+        self.tick_phrase(cx);
         let active = {
             let n = &inst(cx).network;
             n.open || n.task.is_some() || n.pairing_busy()
@@ -694,17 +714,19 @@ impl App {
         let subnets = list.len();
         let has_info = info.is_some();
         let ssh_admin = SSH_ADMIN && (has_info || p.local);
-        let pairing_shown = p.pairing_shown;
-        let foot = if !p.notice.is_empty() { p.notice.clone() } else { "• Pairing requires a tap on the scope touchscreen".into() };
+        let tab = p.tab;
+        let foot = if !p.notice.is_empty() { p.notice.clone() } else {
+            if p.tab == Tab::Phrase { "• Only a tap on the scope touchscreen shows it" } else { "• Pairing requires a tap on the scope touchscreen" }.into()
+        };
         let add_ready = !p.draft.entry.is_empty();
         let ui = &mut self.panel.ui(cx);
         for (id, text) in labels {
             ui.text(id, text);
         }
         ui.show(id!(remote_cards), cards)
-            .active(id!(remote_lan), !pairing_shown)
-            .active(id!(remote_pair), pairing_shown)
-            .show(id!(web_section), !pairing_shown)
+            .active(id!(remote_lan), tab == Tab::Lan)
+            .active(id!(remote_pair), tab == Tab::Pairing)
+            .show(id!(web_section), tab == Tab::Lan)
             .text(id!(pair_foot), foot)
             .show(id!(network_admin), ssh_admin)
             .show(id!(network_main), cards)
@@ -729,8 +751,9 @@ impl App {
             .enable(id!(network_add), add_ready)
             .enable(id!(network_lan_review), writable && lan_changed)
             .enable(id!(network_refresh), idle);
-        self.show_pairing(cx, host_ip, !remote, pairing_shown);
+        self.show_pairing(cx, host_ip, !remote, tab == Tab::Pairing);
         self.show_browser(cx, host_ip);
+        self.show_phrase(cx);
     }
     pub(super) fn handle_network(&self, cx: &mut Cx, actions: &Actions) {
         for id in self.panel.clicks(cx, actions) {
@@ -750,17 +773,19 @@ impl App {
                 inst(cx).network.next = None;
                 return;
             }
-            id!(remote_lan) | id!(remote_pair) => {
+            id!(remote_lan) | id!(remote_pair) | id!(remote_phrase) => {
                 let p = &mut edit(cx).network;
-                p.pairing_shown = id == id!(remote_pair);
+                p.tab = match id { id!(remote_pair) => Tab::Pairing, id!(remote_phrase) => Tab::Phrase, _ => Tab::Lan };
+                #[cfg(not(target_arch = "wasm32"))]
+                { p.draft.phrase = Default::default(); }
                 p.notice.clear();
                 // A one-time code must not stay valid off screen.
-                if !p.pairing_shown { p.hide_code(); }
+                if p.tab != Tab::Pairing { p.hide_code(); }
                 return;
             }
             _ => {}
         }
-        if self.pairing_click(cx, id) || self.browser_click(cx, id) || !inst(cx).network.writable() {
+        if self.pairing_click(cx, id) || self.browser_click(cx, id) || self.phrase_click(cx, id) || !inst(cx).network.writable() {
             return;
         }
         if !self.accepts_network_tap(cx, id) {

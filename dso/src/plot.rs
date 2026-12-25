@@ -5,6 +5,7 @@ use crate::WaveformRecord;
 use crate::{amount, capture::{Channel, Coupling, Frame, TriggerSource, TriggerStatus, TriggerSweep}, seconds, ChannelLayout, Instrument, Preset, RenderMode, SwipeSet, CHANNELS};
 use makepad_widgets::{event::{DigitId, ScrollEvent, ScrollPhase}, *};
 use crate::host::Instant;
+use crate::pane_overlays::{member_preset, PaneOverlay};
 use std::sync::Arc;
 #[path = "spectrum_plot.rs"]
 mod spectrum_plot;
@@ -22,6 +23,9 @@ use spectrum_plot::SpectrumHistory;
 mod phase_plot;
 #[path = "math_plot.rs"]
 mod math_plot;
+#[path = "overlay_plot.rs"]
+mod overlay_plot;
+use overlay_plot::{Entry, LogicLanes, SharedLogic};
 pub(crate) use math_plot::{MathViews, MATH_OPS};
 #[path = "meter_plot.rs"]
 mod meter_plot;
@@ -350,6 +354,8 @@ script_mod! {
         bins: texture_2d(float)
         levels: vec4(0.0)
         style: vec2(0.0)
+        tint: vec4(0.0)
+        opacity: 1.0
         // Across and down the plot, and the wash under the trace.
         spot: varying(vec3f)
         vertex: fn() {
@@ -362,9 +368,11 @@ script_mod! {
             // sampled left and right edge for a continuous antialiased trace.
             let uv = self.spot.xy
             let wash = self.spot.z
-            let mid = self.half3(self.fft_mid.rgb)
+            let own = f16(self.tint.w)
+            let color = self.half3(self.tint.rgb)
+            let mid = mix(self.half3(self.fft_mid.rgb), color, own)
             if self.style.x > 1.5 {
-                let fill = f16(wash)
+                let fill = f16(wash * self.opacity)
                 return self.widen(mid * fill, fill)
             }
             let band = self.bins.sample_nearest(vec2(uv.x, 0.5))
@@ -379,7 +387,7 @@ script_mod! {
             // only the background or fill. Two physical pixels cover the widest AA stroke.
             if y < lo_y - 2.5 { return vec4(0.0) }
             if y > hi_y + 2.5 {
-                let fill = f16((1.0 - self.style.x) * wash)
+                let fill = f16((1.0 - self.style.x) * wash * self.opacity)
                 return self.widen(mid * fill, fill)
             }
             let slope = (band.y - band.x) * px_per_db
@@ -392,10 +400,12 @@ script_mod! {
             let whisker = max(min(tip - y, y - lo_y), min(y - foot, hi_y - y))
             let stroke = f16(max(line, smoothstep(-0.55, 0.45, whisker)))
             let fill = f16((1.0 - self.style.x) * wash * smoothstep(-0.5, 1.0, y - line_y))
-            let live = mix(self.half3(self.fft_high.rgb), self.half3(self.fft_peak.rgb), f16(1.0 - uv.y))
+            let ramp = mix(self.half3(self.fft_high.rgb), self.half3(self.fft_peak.rgb), f16(1.0 - uv.y))
+            let live = mix(ramp, color, own)
             let tint = mix(live, vec3h(0.32h, 0.90h, 0.84h), f16(self.style.x))
             let alpha = stroke + (1.0h - stroke) * fill
-            return self.widen(tint * stroke + mid * fill * (1.0h - stroke), alpha)
+            let shown = f16(self.opacity)
+            return self.widen((tint * stroke + mid * fill * (1.0h - stroke)) * shown, alpha * shown)
         }
     }
 
@@ -679,6 +689,9 @@ pub struct DrawSpectrumTrace {
     #[live] levels: Vec4f,
     // Comparison ink and rotated frequency axis for the spectrogram side profile.
     #[live] style: Vec2f,
+    // A channel's own colour in place of the theme's, by its alpha.
+    #[live] tint: Vec4f,
+    #[live(1.0)] opacity: f32,
 }
 
 #[derive(Script, ScriptHook)]
@@ -745,6 +758,8 @@ pub struct DsoPlot {
     #[live] draw_fft_image: DrawSpectrumImage,
     #[rust] spectrum_history: [Option<SpectrumHistory>; 4],
     #[rust] scroll_history: [Option<SpectrumHistory>; 4],
+    #[rust] fft_inks: [Option<spectrum_plot::FftInk>; 4],
+    #[rust] logic_lanes: [LogicLanes; 4],
     #[live] history_bins: u32,
     #[live] preview_kind: u32,
     #[live] raw_inspection: bool,
@@ -1216,15 +1231,17 @@ impl DsoPlot {
         self.draw_text.draw_abs(cx, plot.pos + dvec2(inset, y), &text);
     }
 
-    fn annotations(&mut self, cx: &mut Cx2d, plot: Rect, mode: RenderMode, frame: Option<&Frame>, no_data: &str, channel_label: &str, at_window_origin: bool) {
-        let mode_name = Preset::Wave(mode).label();
+    /// Where the readouts of a pane start, and the width they have.
+    fn readout_line(plot: Rect, at_window_origin: bool) -> (Vec2d, f64) {
         let native_inset = if at_window_origin && cfg!(target_os = "macos") { 90.0 } else { 10.0 };
-        let mut start = dvec2(plot.pos.x + native_inset, plot.pos.y + 9.0);
-        let mut available = plot.size.x - native_inset - 80.0;
-        if available < 270.0 {
-            start = dvec2(plot.pos.x + 10.0, plot.pos.y + 44.0);
-            available = plot.size.x - 20.0;
-        }
+        let available = plot.size.x - native_inset - 80.0;
+        if available < 270.0 { (dvec2(plot.pos.x + 10.0, plot.pos.y + 44.0), plot.size.x - 20.0) }
+        else { (dvec2(plot.pos.x + native_inset, plot.pos.y + 9.0), available) }
+    }
+
+    fn annotations(&mut self, cx: &mut Cx2d, plot: Rect, mode: RenderMode, frame: Option<&Frame>, no_data: &str, channel_label: &str, at_window_origin: bool, bottom: f64) {
+        let mode_name = Preset::Wave(mode).label();
+        let (start, available) = Self::readout_line(plot, at_window_origin);
         let Some(f) = frame else {
             let status = no_data.split_whitespace().collect::<Vec<_>>().join(" ");
             let line = if status.is_empty() { format!("{mode_name}   Awaiting waveform") } else { format!("{mode_name}   {status}") };
@@ -1285,7 +1302,7 @@ impl DsoPlot {
             let width = Self::text_width(&self.draw_text, cx, &text);
             let y = plot.pos.y + plot.size.y * (0.5 + f64::from(div) / 8.0) - 15.0;
             let clear_fallback = fallback_y.is_none_or(|fy| y + 16.0 <= fy || y >= fy + 21.0);
-            if clear_fallback && (y > start.y + 21.0 || start.x - plot.pos.x > width + 12.0) {
+            if clear_fallback && y + 15.0 <= bottom && (y > start.y + 21.0 || start.x - plot.pos.x > width + 12.0) {
                 self.annotation(cx, dvec2(plot.pos.x + 7.0, y.max(plot.pos.y + 2.0)), &text, width, false);
             }
         }
@@ -1572,6 +1589,11 @@ struct PlotReadings {
     frames: [Option<Arc<Frame>>; 4],
     spectra: [Option<Arc<crate::spectrum::Spectrum>>; 4],
     trends: [Option<MeterTrend>; 4],
+    presets: [Preset; 4],
+    /// The channel that carries each overlay of a channel's pane.
+    overlays: [[Option<usize>; PaneOverlay::ALL.len()]; 4],
+    logic: SharedLogic,
+    horizontal: Option<(f64, f64)>,
     active: usize,
     multiple: bool,
     overlays_visible: bool,
@@ -1746,14 +1768,20 @@ impl DsoPlot {
 
     fn waves(&mut self, cx: &mut Cx2d, plot: Rect, pixel: f64, group: u8, primary: usize, mode: RenderMode, data: &PlotReadings) {
         let overlay = group.count_ones() > 1;
-        let sampled_trace = mode == RenderMode::Trace && (self.appearance.color_grade || self.appearance.sample_dots);
+        // Members of a pane keep their own time-domain views.
+        let modes: [RenderMode; 4] = std::array::from_fn(|i| match member_preset(data.presets[i], Preset::Wave(mode)) {
+            Preset::Wave(own) if i != primary => own,
+            _ => mode,
+        });
+        let sampled = self.appearance.color_grade || self.appearance.sample_dots;
         let mut fronts = [FrontStroke::Hidden; 4];
         // Draw independent histories before the full-resolution live front edges.
         for i in (0..4).filter(|&i| group & (1 << i) != 0) {
             if let Some(f) = data.frames[i].as_deref() {
+                let mode = modes[i];
                 if matches!(mode, RenderMode::Waterfall | RenderMode::Surface) {
                     self.draw_history(cx, plot, f, pixel, data.depth, mode == RenderMode::Surface, overlay);
-                } else if mode == RenderMode::Phosphor || sampled_trace {
+                } else if mode == RenderMode::Phosphor || sampled && mode == RenderMode::Trace {
                     let duration = self.appearance.duration(mode);
                     fronts[i] = self.phosphor_layer(cx, plot, f, pixel, duration);
                 }
@@ -1762,9 +1790,10 @@ impl DsoPlot {
         for i in (0..4).filter(|&i| i != primary).chain(std::iter::once(primary)).filter(|&i| group & (1 << i) != 0) {
             let Some(f) = data.frames[i].as_deref() else { continue; };
             let ink = self.waveform_colors(CHANNELS[i]).0;
+            let mode = modes[i];
             if uses_live_trace(mode, overlay) {
                 self.live_trace(cx, plot, f, pixel, ink);
-            } else if mode == RenderMode::Phosphor || sampled_trace {
+            } else if mode == RenderMode::Phosphor {
                 self.draw_front(cx, plot, f, pixel, ink, fronts[i]);
             }
             if data.overlays_visible { self.markers(cx, plot, pixel, f, data.trigger); }
@@ -1779,6 +1808,23 @@ impl DsoPlot {
             format!("CH{}{}{filter}{record}", CHANNELS[i].number(), if data.multiple && i == data.active { " active" } else { "" })
         };
         let member_count = group.count_ones() as usize;
+        if preset.shares_spectra() {
+            // One grid carries every member's spectrum. The first with a result leads.
+            let lead = std::iter::once(primary).chain((0..4).filter(|&i| group & (1 << i) != 0)).find(|&i| data.spectra[i].is_some()).unwrap_or(primary);
+            let others = Self::shared_spectra(group, lead, data);
+            let Preset::Wave(mode) = preset else { unreachable!() };
+            self.spectrum_plot(cx, plot, pixel, mode, data.depth, data.frames[lead].as_deref(), data.spectra[lead].as_deref(), &data.status,
+                CHANNELS[lead], &label(lead), at_origin, data.overlays_visible, others);
+            if member_count > 1 && data.overlays_visible {
+                let entries: Vec<_> = (0..4).filter(|&i| i != lead && group & (1 << i) != 0).map(|i| {
+                    let peak = others[i].and_then(|(_, s)| s.peak_hz.zip(s.peak_dbv));
+                    let peak = peak.map_or_else(|| "waiting".to_owned(), |(f, db)| format!("{}  {db:.1} dBV", spectrum_plot::hz(f, 4)));
+                    Entry { text: format!("CH{}  {peak}", i + 1), ink: self.channel_colors(CHANNELS[i]).0, channel: Some(i) }
+                }).collect();
+                self.legend(cx, plot, plot.pos.y + 32., 22., plot.pos.y + 30., &entries);
+            }
+            return;
+        }
         // A spectrogram has one calibrated scalar per pixel. Give each input
         // its own labeled band rather than mixing unrelated dBV histories.
         if !preset.is_wave() {
@@ -1803,7 +1849,7 @@ impl DsoPlot {
                     Preset::Meter => self.meter_pane(cx, band, pixel, data.frames[i].as_deref(), data.trends[i].as_ref(),
                         &label(i), self.channel_colors(ch).0, !data.multiple, at_origin && row == 0, data.overlays_visible),
                     Preset::Wave(mode) => self.spectrum_plot(cx, band, pixel, mode, data.depth, data.frames[i].as_deref(),
-                        data.spectra[i].as_deref(), &data.status, ch, &label(i), at_origin && row == 0, data.overlays_visible),
+                        data.spectra[i].as_deref(), &data.status, ch, &label(i), at_origin && row == 0, data.overlays_visible, Default::default()),
                 }
                 if member_count > 1 {
                     if row > 0 {
@@ -1819,6 +1865,7 @@ impl DsoPlot {
         self.grid(cx, plot, pixel);
         self.waves(cx, plot, pixel, group, primary, mode, data);
         self.draw_rect.end_many_instances(cx);
+        let (named, bottom) = self.pane_overlays(cx, plot, pixel, primary, data);
         if let Some(cursor) = data.cursor.filter(|o| o.channel.index() == primary) {
             self.draw_cursors(cx, plot, pixel, cursor, at_origin);
         }
@@ -1834,29 +1881,19 @@ impl DsoPlot {
         }
         let label = label(primary);
         let missing = if frame.is_none() && data.status.is_empty() { format!("{label} awaiting waveform") } else { data.status.clone() };
-        self.annotations(cx, plot, mode, frame, &missing, &label, at_origin);
         if (self.appearance.color_grade || self.appearance.sample_dots) && matches!(mode, RenderMode::Trace | RenderMode::Phosphor) && frame.is_some_and(|f| !f.synthetic_warmup) {
             self.grade_legend(cx, plot, primary);
         }
-        if member_count > 1 {
-            let mut x = plot.pos.x + 10.0;
-            let mut y = plot.pos.y + plot.size.y - 42.0;
-            let old = self.draw_readout.color;
-            for i in (0..4).filter(|&i| i != primary && group & (1 << i) != 0) {
-                let scale = data.frames[i].as_ref().map_or_else(|| "waiting".to_owned(), |f| format!("{}/div", amount(f.volts_per_div, 2, f.unit)));
-                let text = format!("CH{}  {scale}", CHANNELS[i].number());
-                let w = Self::text_width(&self.draw_readout, cx, &text);
-                if x + w > plot.pos.x + plot.size.x - 4.0 && x > plot.pos.x + 10.0 {
-                    x = plot.pos.x + 10.0;
-                    y -= 22.0;
-                }
-                self.draw_readout.color = self.channel_colors(CHANNELS[i]).0;
-                self.annotation(cx, dvec2(x,y), &text, w, true);
-                self.channel_targets[i] = Some(ChannelTarget::Label(rectangle(x - 4.0, y - 4.0, w + 8.0, 25.0)));
-                x += w + 15.0;
-            }
-            self.draw_readout.color = old;
-        }
+        let mut entries: Vec<_> = (0..4).filter(|&i| i != primary && group & (1 << i) != 0).map(|i| {
+            let scale = data.frames[i].as_ref().map_or_else(|| "waiting".to_owned(), |f| format!("{}/div", amount(f.volts_per_div, 2, f.unit)));
+            Entry { text: format!("CH{}  {scale}", i + 1), ink: self.channel_colors(CHANNELS[i]).0, channel: Some(i) }
+        }).collect();
+        entries.extend(named);
+        // A low pane has room for one row over its traces.
+        let y = (bottom - 24.).min(plot.pos.y + plot.size.y - 42.);
+        let top = (Self::readout_line(plot, at_origin).0.y + 21.).max(if plot.size.y < 260. { y } else { f64::MIN });
+        let bottom = self.legend(cx, plot, y, -22., top, &entries).min(bottom);
+        self.annotations(cx, plot, mode, frame, &missing, &label, at_origin, bottom);
     }
 
 
@@ -1947,7 +1984,7 @@ impl Widget for DsoPlot {
                 self.phosphor[i] = None;
                 self.waterfall_history[i] = None;
                 self.spectrum_history[i] = None;
-            } else if visible(RenderMode::Spectrum) || visible(RenderMode::SpectrumScroll) || visible(RenderMode::SpectrumFlyout) {
+            } else if state.shown_overlay(CHANNELS[i], PaneOverlay::Fft) || visible(RenderMode::Spectrum) || visible(RenderMode::SpectrumScroll) || visible(RenderMode::SpectrumFlyout) {
                 spectra[i] = frames[i].as_ref().and_then(|frame| state.spectrum_for(frame));
             }
 
@@ -1958,7 +1995,9 @@ impl Widget for DsoPlot {
             (enabled[i] && (visible[i].0 == meter || visible[i].1 == meter))
                 .then(|| state.pane_meter_readout(CHANNELS[i], state.meter_functions[i]))
         });
-        let data = PlotReadings { meters, meter_driver: state.driving_meter_pane(), meter_functions: state.meter_functions, phase_inputs: state.phase_inputs, math: CHANNELS.map(|ch| state.math(ch)), filters: CHANNELS.map(|ch| state.prefilter_badge(ch)), frames, spectra, trends, active, multiple: enabled.iter().filter(|v| **v).count() > 1, status,
+        let overlays = CHANNELS.map(|ch| PaneOverlay::ALL.map(|kind| state.overlay_carrier(ch, kind)));
+        let logic = CHANNELS.iter().any(|&ch| state.shown_overlay(ch, PaneOverlay::Logic)).then(|| state.capture.as_ref().map(|c| c.logic())).flatten();
+        let data = PlotReadings { presets: context.presets, overlays, logic, horizontal: state.snapshot.as_ref().and_then(|s| s.setup.horizontal), meters, meter_driver: state.driving_meter_pane(), meter_functions: state.meter_functions, phase_inputs: state.phase_inputs, math: CHANNELS.map(|ch| state.math(ch)), filters: CHANNELS.map(|ch| state.prefilter_badge(ch)), frames, spectra, trends, active, multiple: enabled.iter().filter(|v| **v).count() > 1, status,
             overlays_visible: state.overlays_visible, cursor: state.active_cursor(),
             depth: state.waterfall_depth, trigger: state.trigger_menu.then(|| state.trigger()).flatten() };
         for i in 0..4 {
@@ -1977,7 +2016,7 @@ impl Widget for DsoPlot {
             cx.get_global::<Instrument>().graded_acquisitions = [0; 4];
             self.grid(cx, rect, pixel);
             self.draw_rect.end_many_instances(cx);
-            if data.overlays_visible { self.annotations(cx, rect, modes[active], None, &data.status, "", true); }
+            if data.overlays_visible { self.annotations(cx, rect, modes[active], None, &data.status, "", true, f64::INFINITY); }
             else { self.empty_notice(cx, rect, true, if data.status.is_empty() { "Waiting for waveform" } else { &data.status }); }
             return DrawStep::done();
         }
@@ -2011,9 +2050,9 @@ impl Widget for DsoPlot {
                 cx.end_turtle();
             }
             if group & (1 << active) != 0 {
-                // An overlay shares its waveform area. FFT and meter groups have
+                // An overlay shares its waveform or spectrum area. Other groups have
                 // one band per channel. The outline stays stationary during swipes.
-                let bounds = if context.presets[primary].is_wave() {
+                let bounds = if context.presets[primary].is_wave() || context.presets[primary].shares_spectra() {
                     plot
                 } else {
                     let earlier = group & ((1 << active) - 1);
@@ -2039,6 +2078,8 @@ impl DsoPlot {
         self.waterfall_history[i] = None;
         self.spectrum_history[i] = None;
         self.scroll_history[i] = None;
+        self.fft_inks[i] = None;
+        self.logic_lanes[i] = Default::default();
     }
 
     pub fn set_trace_colors(&mut self, colors: [Option<Vec4f>; 4]) { self.trace_overrides = colors; }
@@ -2213,7 +2254,8 @@ mod pane_tests {
         let mut data = PlotReadings {
             meters: Default::default(), meter_driver: None, meter_functions: [None; 4],
             phase_inputs: [[Channel::Ch1, Channel::Ch2]; 4], math: Default::default(), filters: Default::default(), frames: Default::default(),
-            spectra: Default::default(), trends: Default::default(), active: 1, multiple: false,
+            spectra: Default::default(), trends: Default::default(), presets: [Preset::Meter; 4], overlays: Default::default(),
+            logic: None, horizontal: None, active: 1, multiple: false,
             overlays_visible: false, cursor: None, depth: 1., status: String::new(), trigger: None,
         };
         for mode in [RenderMode::Surface, RenderMode::Waterfall, RenderMode::Phosphor] {

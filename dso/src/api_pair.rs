@@ -1,9 +1,10 @@
 //! Pairing records belong to the instrument. They survive application updates
 //! in the same private preferences directory as the panel theme.
 //!
-//! Two kinds of credential open the API: a per-client 256-bit token kept as a
-//! hash in the client registry (code comparison or QR pairing), and the single
-//! shared 128-bit `access-key` of a manual pairing.
+//! Three kinds of credential open the API: a per-client 256-bit token kept as a
+//! hash in the client registry (code comparison or QR pairing), the single
+//! shared 128-bit `access-key` of a manual pairing, and the device's own
+//! security phrase, which the system keeps.
 use makepad_device_pair::{
     pin::{ClientRegistry, PairedClient},
     PairError,
@@ -154,9 +155,10 @@ pub fn revoke_all(dir: &Path) -> io::Result<()> {
     key
 }
 
-/// Whether `bearer` opens the API: a paired client's token or the manual key.
-pub fn permitted(dir: &Path, bearer: &str, now_unix: u64) -> bool {
-    match bearer.len() {
+/// Whether `bearer` opens the API: a paired client's token, the manual key, or
+/// what `device` admits for the device's phrase.
+pub fn permitted(dir: &Path, bearer: &str, now_unix: u64, device: impl FnOnce(&str) -> bool) -> bool {
+    let paired = match bearer.len() {
         32 => token(dir).is_ok_and(|expected| {
             expected.len() == bearer.len()
                 && tls::constant_time_eq(expected.as_bytes(), bearer.as_bytes())
@@ -174,7 +176,8 @@ pub fn permitted(dir: &Path, bearer: &str, now_unix: u64) -> bool {
         })
         .unwrap_or(false),
         _ => false,
-    }
+    };
+    paired || device(bearer)
 }
 
 pub fn prepare(dir: &Path) -> io::Result<()> {
@@ -219,6 +222,8 @@ mod tests {
         std::fs::write(dir.join(FINGERPRINT_FILE), "ab".repeat(32)).unwrap();
         pair(&dir).unwrap();
         let manual = token(&dir).unwrap();
+        let permitted = |dir: &Path, key: &str, now| super::permitted(dir, key, now, |_| false);
+        assert!(super::permitted(&dir, "six words", 1001, |key| key == "six words"));
         let issue = |label: &str| {
             update(&dir, |r| (r.issue_client(label, 1000).unwrap(), true)).unwrap()
         };

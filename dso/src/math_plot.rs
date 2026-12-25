@@ -110,18 +110,40 @@ impl DsoPlot {
         let a = frames[usize::from(config.source_a)].as_deref();
         if let (Some(a), None) = (a, &record.problem) {
             let time_div = displayed_time_div(a, self.wave_zoom);
-            let trace = &record.trace;
-            let span = 10. * time_div;
             let ink = self.waveform_colors(CHANNELS[pane]).0;
-            let weight = self.line_weight();
-            self.raw_stroke(cx, plot, &trace.samples, (a.delay_seconds - 0.5 * span - trace.t0) / trace.dt, span / trace.dt,
-                record.scale, 0., weight, ink, pixel, &[], false);
+            self.math_stroke(cx, plot, pixel, a, &record, ink);
             if overlays && !preview { self.math_labels(cx, plot, start, &name, a, time_div, &record, ink); }
         } else {
             self.draw_text.draw_abs(cx, start, &name);
             if !preview { self.draw_text.draw_abs(cx, start + dvec2(0., 18.), record.problem.as_deref().unwrap_or("Waiting for A")); }
         }
         self.math_records[pane] = Some(record);
+    }
+
+    /// The trace of `view`'s math on the time axis of a pane, and its name.
+    pub(super) fn math_overlay(&mut self, cx: &mut Cx2d, plot: Rect, pixel: f64, view: usize, config: MathConfig, frames: &Frames, ink: Vec4f) -> String {
+        // The phase view switches its own math trace on and off. Here the overlay's key does.
+        let config = MathConfig { enabled: true, ..config };
+        let mut record = self.math_records[view].take().unwrap_or_default();
+        record.refresh(config, frames);
+        let name = math_text(&config);
+        let text = match (frames[usize::from(config.source_a)].as_deref(), &record.problem) {
+            (Some(a), None) => {
+                self.math_stroke(cx, plot, pixel, a, &record, ink);
+                format!("{name}  {}/div", amount(record.scale, 2, record.trace.unit))
+            }
+            (_, problem) => format!("{name}  {}", problem.as_deref().unwrap_or("waiting")),
+        };
+        self.math_records[view] = Some(record);
+        text
+    }
+
+    fn math_stroke(&mut self, cx: &mut Cx2d, plot: Rect, pixel: f64, a: &Frame, record: &MathRecord, ink: Vec4f) {
+        let trace = &record.trace;
+        let span = 10. * displayed_time_div(a, self.wave_zoom);
+        let weight = self.line_weight();
+        self.raw_stroke(cx, plot, &trace.samples, (a.delay_seconds - 0.5 * span - trace.t0) / trace.dt, span / trace.dt,
+            record.scale, 0., weight, ink, pixel, &[], false);
     }
 
     fn math_labels(&mut self, cx: &mut Cx2d, plot: Rect, start: Vec2d, name: &str, a: &Frame, time_div: f64, record: &MathRecord, ink: Vec4f) {

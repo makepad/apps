@@ -14,6 +14,12 @@ fn config() -> Option<PathBuf> {
     env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(||env::var_os("HOME").map(|v|PathBuf::from(v).join(".config")))
         .map(|root|root.join("makepad-dso/ai.json"))
 }
+/// What a pairing record may send: 64 digits of a token, 32 of a manual access key, or the
+/// scope's security phrase. None of them can end the header line.
+fn bearer(key: &str) -> Option<String> {
+    if matches!(key.len(),32|64) && key.bytes().all(|b|b.is_ascii_hexdigit()) { return Some(key.into()); }
+    makepad_os_core::ota_phrase::normalize_ota_phrase(key).map(|phrase|phrase.as_str().into())
+}
 fn unavailable(e: impl ToString) -> Error { (503, e.to_string()) }
 
 pub(super) fn request(ip: IpAddr, op: &Op, cancelled: &AtomicBool) -> Result<String, Error> {
@@ -25,8 +31,8 @@ pub(super) fn request(ip: IpAddr, op: &Op, cancelled: &AtomicBool) -> Result<Str
     let record = parse(&record).map_err(|_|missing())?;
     let field = |key|record.get(key).and_then(Value::as_str).ok_or_else(missing);
     let host=field("host")?; let pin=field("pin")?; let key=field("key")?;
-    // 64 digits for a paired client token, 32 for a manual access key.
-    if !(pin.len()==64 && matches!(key.len(),32|64) && pin.bytes().chain(key.bytes()).all(|b|b.is_ascii_hexdigit())) { return Err(missing()); }
+    let key=bearer(key).ok_or_else(missing)?;
+    if pin.len()!=64 || !pin.bytes().all(|b|b.is_ascii_hexdigit()) { return Err(missing()); }
     if !(host, PORT).to_socket_addrs().map_err(unavailable)?.any(|addr| addr.ip()==ip) {
         return Err((403,"The connected acquisition and the saved scope pairing name different instruments".into()));
     }
@@ -97,6 +103,12 @@ fn response(input: impl Read) -> Result<String, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_pairing_record_holds_digits_or_the_phrase() {
+        for key in ["a".repeat(32),"0B".repeat(32)] { assert_eq!(bearer(&key),Some(key)); }
+        assert_eq!(bearer("Abacus ability above\r\nabsorb zoology zucchini").as_deref(),Some("abacus-ability-above-absorb-zoology-zucchini"));
+        for key in ["","abacus",&"a".repeat(33),&format!("{}\r\nX: 1","a".repeat(58))] { assert_eq!(bearer(key),None); }
+    }
     #[test]
     fn reads_exact_paired_replies_and_preserves_denied_access() {
         assert_eq!(response(&b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ntrue"[..]).unwrap(),"true");

@@ -7,27 +7,42 @@ let Reading = View{width: 84 height: Fill flow: Down spacing: 1 align: Align{x: 
 let ReadingName = Caption{padding: 0 draw_text.text_style: theme.font_regular{font_size: 10}}
 let ReadingValue = Value{padding: 0 draw_text.text_style.font_size: 13 text: "—"}
 let Bar = Row{width: Fit height: 52 spacing: 5}
-// One key with the panes it makes drawn before its name.
-let LayoutKey = Choice{height: 52 align: Align{x: 0.0 y: 0.5} padding: Inset{left: 34}
-    draw_bg +: {rows: instance(1.0) columns: instance(1.0) pixel: fn(){
+// One key with the panes it makes drawn above its name.
+let LayoutKey = Choice{height: 52 align: Align{x: 0.5 y: 1.0} padding: Inset{bottom: 6} draw_text.text_style: theme.font_bold{font_size: 11}
+    draw_bg +: {rows: instance(1.0) columns: instance(1.0) waves: instance(0.0) pixel: fn(){
         let size = self.rect_size
-        let face = key_face(self.pos, size, self.draw_pass.dpi_factor, 6.0, self.active, self.hover, self.down, self.disabled, self.theme_glass, self.theme_accent)
+        let face = key_face(self.pos, size, self.draw_pass.dpi_factor, 6.0, 1.0, self.active, self.hover, self.down, self.disabled, self.theme_glass, self.theme_accent)
         let sdf = Sdf2d.viewport_px(self.pos * size, self.draw_pass.dpi_factor)
-        let y = size.y * 0.5 - 8.0
-        sdf.box(10.0, y, 18.0, 16.0, 2.0)
-        sdf.stroke(#xdfe9ec, 1.4)
+        let x = floor(size.x * 0.5) - 11.0
+        let y = 8.0
+        let ink = key_ink(self.active, self.theme_accent)
+        sdf.box(x, y, 22.0, 15.0, 2.0)
+        sdf.stroke(ink, 1.4)
         if self.rows > 1.5 {
-            sdf.move_to(10.0, y + 8.0) sdf.line_to(28.0, y + 8.0)
-            sdf.stroke(#xdfe9ec, 1.4)
+            sdf.move_to(x, y + 7.5) sdf.line_to(x + 22.0, y + 7.5)
+            sdf.stroke(ink, 1.4)
         }
         if self.columns > 1.5 {
-            sdf.move_to(19.0, y) sdf.line_to(19.0, y + 16.0)
-            sdf.stroke(#xdfe9ec, 1.4)
+            sdf.move_to(x + 11.0, y) sdf.line_to(x + 11.0, y + 15.0)
+            sdf.stroke(ink, 1.4)
+        }
+        // Two traces that cross in one pane.
+        if self.waves > 0.5 {
+            let at = self.pos.x * size.x - x
+            if at > 2.0 && at < 20.0 {
+                let turn = (at - 2.0) * 0.349
+                let p = self.pos.y * size.y - y - 7.5
+                let slope = 1.0 / sqrt(1.0 + 2.2 * cos(turn) * cos(turn))
+                let gap = min(abs(p - 4.2 * sin(turn)), abs(p + 4.2 * sin(turn))) * slope
+                let line = 1.0 - smoothstep(0.35, 1.25, gap)
+                let over = ink * line + sdf.result * (1.0 - line)
+                return over + face * (1.0 - over.a)
+            }
         }
         return sdf.result + face * (1.0 - sdf.result.a)
     }}
 }
-let RunKey = Choice{height: 52}
+let RunKey = SignalChoice{height: 52}
 
 mod.dso.panels.settings_quickbar = View{width: Fill height: Fit flow: Right spacing: 12 align: Align{y: 0.5}
     time_controls := View{width: Fit height: Fit flow: Right spacing: 12
@@ -45,14 +60,15 @@ mod.dso.panels.settings_quickbar = View{width: Fill height: Fit flow: Right spac
     }
     display_shortcuts := View{width: Fill height: Fit flow: Right spacing: 12
         View{width: Fill{weight: 116} height: 52 flow: Right spacing: 5
-            view_rows := LayoutKey{width: Fill{weight: 90} text: "Rows" a11y_name: "Arrange panes in rows" draw_bg.rows: 2.0}
-            view_columns := LayoutKey{width: Fill{weight: 116} text: "Columns" a11y_name: "Arrange panes in columns" draw_bg.columns: 2.0}
-            view_grid := LayoutKey{width: Fill{weight: 90} text: "Grid" a11y_name: "Arrange panes in a grid" draw_bg.rows: 2.0 draw_bg.columns: 2.0}
+            view_rows := LayoutKey{width: Fill{weight: 64} text: "Rows" a11y_name: "Arrange panes in rows" draw_bg.rows: 2.0}
+            view_columns := LayoutKey{width: Fill{weight: 64} text: "Cols" a11y_name: "Arrange panes in columns" draw_bg.columns: 2.0}
+            view_grid := LayoutKey{width: Fill{weight: 64} text: "Grid" a11y_name: "Arrange panes in a grid" draw_bg.rows: 2.0 draw_bg.columns: 2.0}
+            view_overlay := LayoutKey{width: Fill{weight: 78} text: "Overlay" a11y_name: "Merge all channels into one pane" draw_bg.waves: 1.0}
         }
         View{width: Fill{weight: 84} height: 52 flow: Right spacing: 5
-            quick_run := RunKey{text: "Run" draw_text.color: #x8ff0ad}
-            quick_stop := RunKey{text: "Stop" draw_text.color: #xff9a94}
-            quick_single := RunKey{text: "Single" draw_text.color: #xffce7a}
+            quick_run := RunKey{text: "Run" draw_text.color: #x8ff0ad draw_bg.signal: #x62e6a0}
+            quick_stop := RunKey{text: "Stop" draw_text.color: #xff9a94 draw_bg.signal: #xff8b86}
+            quick_single := RunKey{text: "Single" draw_text.color: #xffce7a draw_bg.signal: #xffc05a}
         }
     }
 }

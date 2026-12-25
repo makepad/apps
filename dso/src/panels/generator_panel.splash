@@ -10,9 +10,9 @@ let GeneratorWaveKey = Choice{
         wave_kind: instance(0.0)
         pixel: fn(){
             let size = self.rect_size
-            let face = key_face(self.pos, size, self.draw_pass.dpi_factor, 6.0, self.active, self.hover, self.down, self.disabled, self.theme_glass, self.theme_accent)
+            let face = key_face(self.pos, size, self.draw_pass.dpi_factor, 6.0, 1.0, self.active, self.hover, self.down, self.disabled, self.theme_glass, self.theme_accent)
             let p = self.pos * size - vec2(size.x * 0.5 - 17.0, size.y * 0.5 - 9.0 + self.down * 0.7)
-            let ink = mix(mix(#xc0d3cc, #x91ffba, self.active), #x75817b, self.disabled)
+            let ink = mix(key_ink(self.active, self.theme_accent), #x75817b, self.disabled)
             if p.x < -2.0 || p.x > 36.0 || p.y < -2.0 || p.y > 20.0 {return face}
             if self.wave_kind < 0.5 {
                 let x = clamp(p.x, 0.0, 34.0)

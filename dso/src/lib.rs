@@ -42,6 +42,8 @@ use ai_service::InstrumentAi;
 #[cfg(not(target_arch = "wasm32"))]
 mod api_pair;
 #[cfg(not(target_arch = "wasm32"))]
+mod device_key;
+#[cfg(not(target_arch = "wasm32"))]
 mod lan_api;
 mod display_lease;
 mod meter_history;
@@ -61,6 +63,7 @@ mod settings_swipe;
 use settings_swipe::{ChannelPage, Page, TriggerPage};
 mod swipe_set;
 use swipe_set::SwipeSet;
+mod pane_overlays;
 mod screen_link;
 mod screen_sync;
 #[cfg(any(all(target_os="linux", target_arch="aarch64", not(makepad_os)), test))]
@@ -225,6 +228,10 @@ impl Preset {
     fn is_wave(self) -> bool {
         matches!(self, Self::Wave(RenderMode::Trace | RenderMode::Phosphor | RenderMode::Waterfall | RenderMode::Surface))
     }
+    /// Members of a pane stand on one frequency and dBV grid.
+    fn shares_spectra(self) -> bool {
+        matches!(self, Self::Wave(RenderMode::Spectrum | RenderMode::SpectrumFlyout))
+    }
     fn name(self) -> &'static str {
         match self { Self::Wave(mode) => mode.name(), Self::Meter => "meter" }
     }
@@ -338,6 +345,7 @@ struct Instrument {
     fft_comparison: [spectrum::CompareMode; 4],
     // Canonical zero-based representative of each explicit pane group.
     view_groups: [u8; 4],
+    carried_overlays: pane_overlays::CarriedOverlays,
     focus_order: [Channel; 4],
     meter_history: [meter_history::MeterHistory; 4],
     meter_functions: [Option<component_meter::Mode>; 4],
@@ -370,7 +378,7 @@ impl Default for Instrument {
             raw: Default::default(), cursors: Default::default(), wave_zoom: false, trace_weight: 2.5, appearance:Default::default(), theme:Default::default(), graded_acquisitions: [0; 4], graded_epoch: 0, needs_display_clear: false,
             save_picture: false, confirm_default: false, logic_tab_requested: false,
             pending_layout: None, channel_meters: [false; 4], pane_channel: None, pending_channel_mask: None, peer_channel: None, peer_raw: None, screen_sync_enabled: true, screen_page: "ch1", screen_slide: None, focus: true, channel_modes: [RenderMode::Surface; 4], swipe_sets: Default::default(), phase_inputs: [[Channel::Ch1, Channel::Ch2]; 4], math: Default::default(), conditioning: Default::default(), fft_markers: [false; 4], fft_comparison: Default::default(), mode_detents: 0,
-            view_groups: [0, 1, 2, 3], focus_order: CHANNELS,
+            view_groups: [0, 1, 2, 3], carried_overlays: Default::default(), focus_order: CHANNELS,
             overlays_visible: true, show_fps: false, display: None, display_state: None, touch_locked: false, requested_channel_tab: None, pending_plot_tap: None,
             meter_history: Default::default(),
             meter_functions: [Some(component_meter::Mode::Resistance); 4],
@@ -436,6 +444,9 @@ pub struct App {
     #[rust] settings_motion: SettingsMotion,
     /// Where the scope lies in the Views page; none while it has the whole screen.
     #[rust] scope_stage: Option<Rect>,
+    /// The part of it on the scrolled page.
+    #[rust] scope_shown: Option<Rect>,
+    #[rust] revealed_tile: Option<LiveId>,
     #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64", not(makepad_os))), allow(dead_code))]
     #[rust] shared_public_after: Option<u64>,
     #[rust] screen: screen_sync::Sync,
@@ -677,8 +688,14 @@ const GALLERY: [(LiveId, LiveId, Preset); 10] = [
 const COUPLING_KEYS: [(LiveId, Coupling); 3] =
     [(id!(coupling_dc), Coupling::DC), (id!(coupling_ac), Coupling::AC), (id!(coupling_gnd), Coupling::Ground)];
 const MERGE_KEYS: [LiveId; 4] = [id!(merge_ch1), id!(merge_ch2), id!(merge_ch3), id!(merge_ch4)];
-const LAYOUT_KEYS: [(LiveId, ChannelLayout); 3] = [
+const LAYOUT_KEYS: [(LiveId, ChannelLayout); 4] = [
     (id!(view_rows), ChannelLayout::Rows), (id!(view_columns), ChannelLayout::Columns), (id!(view_grid), ChannelLayout::Grid),
+    (id!(view_overlay), ChannelLayout::Overlay),
+];
+// The chips under the live scope: what its selected pane holds.
+const PANE_KEYS: [LiveId; 4] = [id!(pane_ch1), id!(pane_ch2), id!(pane_ch3), id!(pane_ch4)];
+const PANE_OVERLAY_KEYS: [(LiveId, pane_overlays::PaneOverlay); 3] = [
+    (id!(pane_math), pane_overlays::PaneOverlay::Math), (id!(pane_fft), pane_overlays::PaneOverlay::Fft), (id!(pane_logic), pane_overlays::PaneOverlay::Logic),
 ];
 
 const BANDWIDTH_KEYS: [(LiveId, input_options::Bandwidth); 3] = [

@@ -193,14 +193,15 @@ impl App {
 
     fn overflow_page(&self, cx: &mut Cx) -> Option<(ViewRef, ScrollPages)> {
         let id = self.scroll_body(inst(cx))?;
-        if id == ids!(audio_help) || id == ids!(fixture_body) || id == ids!(settings_views) || !self.has_settings_modal { return None; }
+        if id == ids!(audio_help) || id == ids!(fixture_body) || !self.has_settings_modal { return None; }
         let view = self.panel.view(cx, id);
         let ext = view.scroll_extent()?;
         Some((view, ScrollPages::new(ext.total.y, ext.visible.y, ext.pos.y)?))
     }
 
     pub(super) fn sync_settings_overflow(&mut self, cx: &mut Cx) {
-        let state = self.overflow_page(cx).map(|(_, p)| (p.position().round() as usize + 1, p.steps + 1,
+        // A phone's page scrolls under the finger and needs its width.
+        let state = (self.settings_motion.window_size.x >= 620.).then(|| self.overflow_page(cx)).flatten().map(|(_, p)| (p.position().round() as usize + 1, p.steps + 1,
             p.offset <= 0.5, p.offset >= p.max - 0.5));
         if self.settings_overflow == state { return; }
         self.settings_overflow = state;

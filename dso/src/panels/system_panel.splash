@@ -17,32 +17,33 @@ mod.dso.panels.system_panel = ScrollYView{visible: false width: Fill height: Fil
             CardTitle{SectionTitle{width: Fill text: "Appearance & theme"} theme_name := Note{text: ""}}
             theme_mount := View{visible: false}
             Line{LineName{width: 60 text: "Grid"} graticule_full := Opt{text: "Full"} graticule_half := Opt{text: "Half"} graticule_none := Opt{text: "None"}}
-            Line{spacing: 14
+            fps_row := Line{spacing: 14
                 Row{height: Fill spacing: 6 LineName{width: 60 text: "FPS"} fps_on := Opt{text: "On" a11y_name: "Show display FPS"} fps_off := Opt{text: "Off" a11y_name: "Hide display FPS"}}
                 Row{height: Fill spacing: 6 LineName{width: 74 text: "Numbers"} numbers_on := Opt{text: "On" a11y_name: "Show numbers"} numbers_off := Opt{text: "Off" a11y_name: "Hide numbers"}}
             }
-            Line{LineName{width: 100 text: "Screen sync"} screen_sync_on := Opt{text: "On" a11y_name: "Screen sync on"} screen_sync_off := Opt{text: "Off" a11y_name: "Screen sync off"}
-                screen_sync_state := Note{width: Fill{weight: 150} padding: Inset{left: 8} text: ""}}
+            sync_row := Line{
+                Row{width: Fill{weight: 236} height: Fill spacing: 6 LineName{width: 100 text: "Screen sync"} screen_sync_on := Opt{text: "On" a11y_name: "Screen sync on"} screen_sync_off := Opt{text: "Off" a11y_name: "Screen sync off"}}
+                screen_sync_state := Note{width: Fill{weight: 100} draw_text.wrap: Words text: ""}}
         }
         Card{
             CardTitle{SectionTitle{width: Fill text: "Instrument & tools"}}
-            Line{
+            tools_row1 := Line{
                 Tool{network_open := ToolKey{a11y_name: "Remote"} ToolText{ToolName{text: "Remote"} tool_remote := Note{text: "QR codes & pairing"}}}
                 Tool{screen_open := ToolKey{a11y_name: "Displays & HDMI"} ToolText{ToolName{text: "Displays & HDMI"} tool_screen := Note{text: "Screen & touch"}}}
             }
-            Line{
+            tools_row2 := Line{
                 Tool{wave_open := ToolKey{a11y_name: "Waveform & phosphor"} ToolText{ToolName{text: "Waveform & phosphor"} Note{text: "Trace, glow, grid"}}}
                 Tool{acquisition_settings_open := ToolKey{a11y_name: "Acquisition"} ToolText{ToolName{text: "Acquisition"} tool_acquisition := Note{text: "Run, autoset, record"}}}
             }
-            Line{
+            tools_row3 := Line{
                 Tool{history_settings_open := ToolKey{a11y_name: "History & cursors"} ToolText{ToolName{text: "History & cursors"} Note{text: "Time and voltage"}}}
                 Tool{generator_open := ToolKey{a11y_name: "Generator"} ToolText{ToolName{text: "Generator"} tool_generator := Note{text: "Signal output"}}}
             }
-            Line{
+            tools_row4 := Line{
                 Tool{fra_open := ToolKey{a11y_name: "Frequency response"} ToolText{ToolName{text: "Frequency response"} Note{text: "Gain and phase"}}}
                 Tool{replay_open := ToolKey{a11y_name: "Waveform replay"} ToolText{ToolName{text: "Waveform replay"} Note{text: "Capture to generator"}}}
             }
-            Line{
+            tools_row5 := Line{
                 Tool{audio_open := ToolKey{a11y_name: "Stereo audio"} ToolText{ToolName{text: "Stereo audio"} Note{text: "Loudness and RTA"}}}
                 data_log_tile := Tool{visible: false data_log_open := ToolKey{a11y_name: "Data log"} ToolText{ToolName{text: "Data log"} Note{text: "Readings to a file"}}}
             }

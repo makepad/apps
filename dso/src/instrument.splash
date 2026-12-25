@@ -54,6 +54,19 @@ let Key = ButtonFlat{
     draw_text +: {
         color: #xeaf1ed color_hover: #xffffff color_down: #xf1fff8
         text_style: theme.font_bold{font_size: 12}
+        // The ink on a selected key's solid face. The theme says whether its accent takes light
+        // ink; a key in a signal's own colour always takes dark.
+        light_ink: instance(0.0) signal_ink: instance(0.0)
+        get_color: fn() {
+            let chosen = mix(vec4(0.035, 0.055, 0.075, 1.0), vec4(1.0), self.light_ink * (1.0 - self.signal_ink))
+            let ink = self.color
+                .mix(self.color_focus, self.focus)
+                .mix(self.color_hover, self.hover)
+                .mix(self.color_down, self.down)
+                .mix(chosen, self.active)
+                .mix(self.color_disabled, self.disabled)
+            return vec4(ink.rgb, ink.a * (1.0 - self.loading))
+        }
     }
     draw_bg +: {
         theme_glass: instance(#x3e2d51) theme_accent: instance(#xe383e8ff)

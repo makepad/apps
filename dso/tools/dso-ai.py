@@ -27,6 +27,11 @@ HEX = set("0123456789abcdef")
 PROOF_CONTEXT = b"makepad-device-pair-v1\0"
 SAS_CONTEXT = b"makepad-device-pair-sas-v2\0"
 COMMIT_CONTEXT = b"makepad-device-pair-sas-commit-v2\0"
+# The same as os/core's ota_phrase and the scope's device_key.
+PHRASE_SALT = b"MKP-OTA-PHRASE-V1"
+PHRASE_ROUNDS = 200_000
+PHRASE_PROOF = b"makepad-dso-phrase-proof-v1"
+PHRASE_TOKEN = b"makepad-dso-phrase-token-v1"
 
 
 def is_hex(text, low, high):
@@ -52,6 +57,27 @@ def sas_code(client_nonce, server_nonce, cert):
 def pair_proof(pin, client_nonce, cert):
     message = b"\0".join((lower_hex(client_nonce, 32, 64), lower_hex(cert, 64, 64)))
     return hmac.new(pin.encode(), PROOF_CONTEXT + message, hashlib.sha256).hexdigest()
+
+
+def phrase_key(text):
+    """The device key named by six words, or by its 64 hexadecimal digits."""
+    text = text.strip().lower()
+    if is_hex(text, 64, 64):
+        return bytes.fromhex(text)
+    words = text.replace("-", " ").replace("_", " ").split()
+    if len(words) != 6 or not all(3 <= len(w) <= 8 and w.isascii() and w.isalpha() for w in words):
+        raise ValueError("Expected the six words shown on the scope under System > Remote")
+    return hashlib.pbkdf2_hmac("sha256", "-".join(words).encode(), PHRASE_SALT, PHRASE_ROUNDS)
+
+
+def phrase_proof(key, client_nonce, cert):
+    message = b"\0".join((lower_hex(client_nonce, 32, 64), lower_hex(cert, 64, 64)))
+    own = hmac.new(key, PHRASE_PROOF, hashlib.sha256).digest()
+    return hmac.new(own, message, hashlib.sha256).hexdigest()
+
+
+def phrase_token(key):
+    return hmac.new(key, PHRASE_TOKEN, hashlib.sha256).hexdigest()
 
 
 def parse_pair_uri(text):
@@ -162,6 +188,19 @@ def pair_by_qr(uri):
     if status != 200:
         raise refused(status, reply)
     return link["host"], link["port"], cert, token_of(reply)
+
+
+def pair_by_phrase(host, phrase, port=PORT):
+    """Returns (certificate, token). The phrase stays here: the scope proves that it knows it."""
+    key = phrase_key(phrase)
+    nonce = secrets.token_hex(16)
+    client, cert = connect(host, None, port)
+    status, reply = post(client, "/v1/pair/phrase", {"client_nonce": nonce})
+    if status != 200:
+        raise refused(status, reply)
+    if not hmac.compare_digest(str(reply.get("proof")).encode(), phrase_proof(key, nonce, cert).encode()):
+        raise ValueError("That is not this scope's phrase, or something else answers at its address")
+    return cert, phrase_token(key)
 
 
 def save(config, host, cert, key, port=PORT):
@@ -300,10 +339,12 @@ def choose_scope():
 
 def pair(args):
     if args.qr is not None:
-        if args.host or args.manual:
+        if args.host or args.manual or args.phrase:
             raise ValueError("--qr takes the whole address from the link")
         host, port, cert, token = pair_by_qr(args.qr)
         return save(args.config, host, cert, token, port)
+    if args.manual and args.phrase:
+        raise ValueError("Choose --manual or --phrase")
     if args.manual:
         if not args.host:
             raise ValueError("Usage: dso-ai.py pair --manual HOST")
@@ -328,7 +369,11 @@ def pair(args):
     else:
         scope = choose_scope()
         host, port = scope["ip"] or scope["host"], scope["port"]
-    cert, token = pair_by_code(host, port)
+    if args.phrase:
+        phrase = os.environ.get("MAKEPAD_OTA_KEY") or getpass.getpass("Security phrase: ")
+        cert, token = pair_by_phrase(host, phrase, port)
+    else:
+        cert, token = pair_by_code(host, port)
     save(args.config, host, cert, token, port)
 
 
@@ -341,6 +386,8 @@ def arguments():
     p.add_argument("host", nargs="?", help="address; omit to discover")
     p.add_argument("--qr", metavar="LINK", help="the makepad-scope:// link from the scope's QR code")
     p.add_argument("--manual", action="store_true", help="type the TLS pin and access key shown on the scope")
+    p.add_argument("--phrase", action="store_true",
+                   help="use the scope's six-word security phrase (MAKEPAD_OTA_KEY, or typed)")
     for name in ("api", "status", "stream", "screenshot"):
         sub.add_parser(name)
     call = sub.add_parser("call", help="invoke a mod.dso method with positional JSON arguments")

@@ -28,7 +28,7 @@ The timebase is in seconds per division. The waveform tool returns a page of cal
 
 ## Control from a PC over HTTPS
 
-On the PC run `python3 dso/tools/dso-ai.py pair`. It finds the scope (or takes its address) and shows a 6-digit code. Compare it with the code on the scope and tap **Allow** there. The client pins the scope’s TLS certificate and saves a private credential file for subsequent calls. [SCOPE-AGENTS.md](../SCOPE-AGENTS.md) has the QR and manual-key alternatives and a guide for coding agents.
+On the PC run `python3 dso/tools/dso-ai.py pair`. It finds the scope (or takes its address) and shows a 6-digit code. Compare it with the code on the scope and tap **Allow** there. The client pins the scope’s TLS certificate and saves a private credential file for subsequent calls. [SCOPE-AGENTS.md](../SCOPE-AGENTS.md) has the QR, manual-key and security-phrase alternatives and a guide for coding agents.
 
 ```sh
 python3 dso/tools/dso-ai.py api

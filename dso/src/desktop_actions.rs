@@ -205,7 +205,7 @@ impl App {
             if sizes { self.resize_card(cx, card, to); }
             else {
                 let room = self.card_room();
-                inst(cx).desk.card_mut(card).move_to(room, to);
+                room.drag(inst(cx).desk.card_mut(card), to);
             }
             self.place_cards(cx);
         }

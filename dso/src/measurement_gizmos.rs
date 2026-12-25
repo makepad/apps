@@ -4,7 +4,7 @@
 
 use super::{cursor_plot::{Axis, Scale}, *};
 use crate::{
-    desktop_mode::CardKind, desktop_theme::Ink, display_appearance::Theme,
+    desktop_mode::{CardKind, CardRoom}, desktop_theme::Ink, display_appearance::Theme,
     gated_measurement::{anchors_in_gate, MeasurementAnchors, Metric, Statistics},
     math_channel::MathUnit, quantity,
 };
@@ -78,7 +78,7 @@ pub(crate) struct Gizmos {
     // None measures from the trigger to the selected channel.
     targets: [Option<Channel>; 4],
     other: Option<OtherEdge>,
-    pub(crate) card_room: Rect,
+    pub(crate) card_room: CardRoom,
 }
 
 impl Gizmos {
@@ -544,7 +544,7 @@ impl DsoPlot {
         let theme = s.theme;
         let cards = CardKind::ALL.map(|kind| {
             let card = s.desk.card(kind);
-            (s.desk.on && card.open).then(|| card.rect(g.card_room))
+            (s.desk.on && card.open).then(|| card.rect(g.card_room.of(card)))
         });
         let (drag_offset, delta) = self.offset_drag(ch).map_or((f.offset_volts, None), |(v, d)| (v, Some(d)));
         let left = pane.pos.x;

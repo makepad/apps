@@ -275,7 +275,12 @@ fn the_sheet_stands_beside_the_signals_and_its_keys_work_once() {
     shown.settle();
     let sheet = shown.app.panel.widget(&shown.cx, ids!(settings_modal)).area().rect(&shown.cx);
     let narrow = stage(&shown);
-    assert_eq!((sheet.size.x, narrow.size.x), (440., 1000.));
+    assert_eq!((sheet.size.x, narrow.size.x), (480., 960.));
+    // Every input has its whole tile and switch inside the sheet.
+    for id in [id!(channel_tile1), id!(channel_tile2), id!(channel_tile3), id!(channel_tile4), id!(logic_tile), id!(usb_tile), id!(enable_ch4), id!(enable_usb), id!(system_tab), id!(settings_close)] {
+        let r = shown.app.panel.widget(&shown.cx, &[id]).area().rect(&shown.cx);
+        assert!(r.size.x >= 50. && r.pos.x >= sheet.pos.x + 12. && r.pos.x + r.size.x <= sheet.pos.x + sheet.size.x - 12., "{id:?} {r:?}");
+    }
     assert!(narrow.pos.x + narrow.size.x <= sheet.pos.x && sheet.pos.y == 42., "{narrow:?} {sheet:?}");
     let usb = shown.s().usb_gadget.open;
     shown.click(ids!(settings_close));
@@ -288,7 +293,7 @@ fn the_sheet_stands_beside_the_signals_and_its_keys_work_once() {
 #[test]
 fn the_mouse_moves_cards_bars_and_cursors() {
     let mut shown = Shown::new();
-    let room = shown.app.card_room();
+    let room = shown.app.card_room().all;
     let grip = |shown: &Shown| shown.app.panel.widget(&shown.cx, ids!(dk_lens.dk_grip)).area().rect(&shown.cx).center();
     let from = grip(&shown);
     shown.drag(from, from - dvec2(300., 200.));
@@ -316,6 +321,45 @@ fn the_mouse_moves_cards_bars_and_cursors() {
     }
     shown.click(&[id!(dk_space), id!(dk0)]);
     assert_eq!(shown.app.card_place(&mut shown.cx, CardKind::Lens).pos, room.pos);
+}
+
+#[test]
+fn cards_leave_the_usb_pane_free_until_one_is_dragged_there() {
+    let mut shown = Shown::new();
+    let place = |shown: &mut Shown, kind| shown.app.card_place(&mut shown.cx, kind);
+    let usb = |shown: &Shown| shown.app.panel.widget(&shown.cx, ids!(usb_gadget_workspace)).area().rect(&shown.cx);
+    let clear = |shown: &mut Shown| {
+        let pane = usb(shown);
+        assert!(pane.size.x > 400. && pane.size.y > 400., "{pane:?}");
+        for kind in CardKind::ALL {
+            let card = place(shown, kind);
+            assert!(card.pos.x + card.size.x <= pane.pos.x || card.pos.y + card.size.y <= pane.pos.y, "{kind:?} {card:?} {pane:?}");
+        }
+    };
+    let before = CardKind::ALL.map(|kind| place(&mut shown, kind));
+    shown.s().usb_channel(true);
+    shown.settle();
+    assert!(shown.s().desk.card(CardKind::Lens).open && shown.s().desk.card(CardKind::Measure).open);
+    clear(&mut shown);
+    let (lens, stage) = (place(&mut shown, CardKind::Lens), shown.app.scope_stage.unwrap());
+    assert!(lens.pos.y + lens.size.y <= stage.pos.y + stage.size.y - 2. * usb_strip::HEIGHT, "{lens:?}");
+    shown.s().channel_layout = ChannelLayout::Rows;
+    shown.s().dirty = true;
+    shown.settle();
+    clear(&mut shown);
+    shown.s().channel_layout = ChannelLayout::Overlay;
+    shown.s().usb_channel(false);
+    shown.settle();
+    assert_eq!(CardKind::ALL.map(|kind| place(&mut shown, kind)), before);
+    shown.s().usb_channel(true);
+    shown.settle();
+    let at = shown.app.panel.widget(&shown.cx, ids!(dk_measure.dk_grip)).area().rect(&shown.cx).center();
+    let from = place(&mut shown, CardKind::Measure).pos;
+    shown.drag(at, at + dvec2(300., 200.));
+    let to = place(&mut shown, CardKind::Measure).pos - from;
+    assert!((to.x - 300.).abs() <= 1. && (to.y - 200.).abs() <= 1., "{to:?}");
+    shown.drag(at + dvec2(300., 200.), at);
+    assert_eq!(place(&mut shown, CardKind::Measure).pos, from);
 }
 
 #[test]
@@ -350,7 +394,7 @@ fn a_history_in_perspective_turns_and_its_cursors_keep_its_time_axis() {
 #[test]
 fn a_card_stays_in_its_room_and_at_the_side_it_was_put() {
     let room = Rect { pos: dvec2(10., 60.), size: dvec2(1000., 600.) };
-    let mut card = Card { open: true, at: dvec2(0., 0.), size: dvec2(300., 200.) };
+    let mut card = Card { open: true, at: dvec2(0., 0.), size: dvec2(300., 200.), over_usb: false };
     card.move_to(room, dvec2(400., 300.));
     assert_eq!(card.rect(room).pos, dvec2(400., 300.));
     card.move_to(room, dvec2(5000., 452.));

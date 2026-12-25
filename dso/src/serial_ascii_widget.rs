@@ -249,7 +249,7 @@ pub(crate) fn show(cx: &mut Cx, card: &WidgetRef) {
 #[derive(Default)]
 pub(crate) struct Overlay { card: WidgetRef, theme: Option<display_appearance::Theme>, carry: Option<Carry> }
 
-pub(crate) fn touch_card() -> Card { Card { open: false, at: dvec2(0.5, 1.), size: dvec2(600., 270.) } }
+pub(crate) fn touch_card() -> Card { Card { open: false, at: dvec2(0.5, 1.), size: dvec2(600., 270.), over_usb: false } }
 
 impl App {
     fn ascii_room(&self, cx: &mut Cx) -> Rect {

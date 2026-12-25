@@ -114,6 +114,7 @@ mod raw_test;
 mod raw_controls;
 mod plot;
 mod spectrum;
+pub mod script_bench;
 mod splash_api;
 mod stream;
 

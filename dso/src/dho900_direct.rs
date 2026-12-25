@@ -7,10 +7,14 @@ use super::{
     Channel, Control, Coupling, Frame, InputSetup, Shared, TriggerSettings, TriggerSlope,
     TriggerSource, TriggerStatus, TriggerSweep,
 };
+use crate::generator::{Change, DirectLink, LevelCal, Request, Settings, WAVES};
+use crate::input_options::{self, Bandwidth};
+use std::collections::VecDeque;
 #[cfg(makepad_os)]
 use std::net::Ipv4Addr;
 #[cfg(makepad_os)]
-use std::sync::{atomic::Ordering, Arc};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::sync::OnceLock;
 use crate::host::Instant;
 use std::time::Duration;
@@ -55,6 +59,30 @@ const SOURCE: &str = "MakepadOS Direct FPGA";
 const ATTACHING: i64 = -11;
 /// The bridge's answer without an FPGA to acquire from (`-ENODEV`).
 const NO_FPGA: i64 = -19;
+const EINVAL: i32 = 22;
+/// The output range has no measured level scale (`-ENODATA`).
+const NO_SCALE: i32 = -61;
+
+/// A front end call's errno with what it means to the user.
+type Answer = Result<(), (i32, String)>;
+
+fn answer(rc: i32) -> Answer {
+    if rc == 0 { Ok(()) } else { Err((rc, refusal(rc))) }
+}
+
+fn waits(result: &Answer) -> bool {
+    matches!(result, Err((rc, _)) if i64::from(*rc) == ATTACHING)
+}
+
+/// What the front end's error means to the user.
+fn refusal(rc: i32) -> String {
+    match rc {
+        NO_SCALE => "GEN OUT stays off: this output range has no level calibration".into(),
+        UNSUPPORTED => "This system image has no input stage or generator control".into(),
+        rc if rc == -EINVAL => "The generator or input cannot make this setting".into(),
+        rc => format!("The front end refused the setting ({rc})"),
+    }
+}
 
 /// What the bridge's last answer said about the FPGA, shown while no frames arrive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,6 +114,115 @@ impl FpgaLink {
     }
 }
 
+/// The input stage and the generator behind the bridge; each call answers 0 or a negative errno.
+trait FrontEnd {
+    fn set_input(&mut self, ch: Channel, coupling: Coupling, bandwidth_mhz: u32) -> i32;
+    fn configure(&mut self, s: &Settings) -> i32;
+    fn load_wave(&mut self, samples: &[i16]) -> i32;
+    fn set_level_cal(&mut self, cal: LevelCal) -> i32;
+    fn output(&mut self, on: bool) -> i32;
+    fn safe_off(&mut self) -> i32;
+}
+
+/// The system image is from before these functions (`-ENOSYS`).
+const UNSUPPORTED: i32 = -38;
+
+#[cfg(makepad_os)]
+mod bridge {
+    use super::*;
+
+    /// Looked up by name, so the scope also runs on an image from before them.
+    fn symbol(name: &std::ffi::CStr) -> Option<*mut std::ffi::c_void> {
+        extern "C" {
+            fn dlsym(handle: *mut std::ffi::c_void, name: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+        }
+        // SAFETY: dlsym takes any handle on MakepadOS and a C string.
+        let entry = unsafe { dlsym(std::ptr::null_mut(), name.as_ptr()) };
+        (!entry.is_null()).then_some(entry)
+    }
+
+    pub struct Bridge {
+        set_input: unsafe extern "C" fn(u8, u8, u32) -> i32,
+        configure: unsafe extern "C" fn(u32, f64, f64, f64, f64, f64) -> i32,
+        load_wave: unsafe extern "C" fn(*const i16, usize) -> i32,
+        set_level_cal: unsafe extern "C" fn(u32, f64, f64, f64) -> i32,
+        output: unsafe extern "C" fn(u8) -> i32,
+        safe_off: unsafe extern "C" fn() -> i32,
+    }
+
+    impl Bridge {
+        pub fn find() -> Option<Self> {
+            use std::{ffi::c_void, mem::transmute};
+            // SAFETY: the bridge registers each name only for the function of this type
+            // (jit_host's dho900_afg_afe).
+            unsafe {
+                Some(Self {
+                    set_input: transmute::<*mut c_void, unsafe extern "C" fn(u8, u8, u32) -> i32>(symbol(c"__mkp_dho900_set_input_afe")?),
+                    configure: transmute::<*mut c_void, unsafe extern "C" fn(u32, f64, f64, f64, f64, f64) -> i32>(symbol(c"__mkp_dho900_afg_configure")?),
+                    load_wave: transmute::<*mut c_void, unsafe extern "C" fn(*const i16, usize) -> i32>(symbol(c"__mkp_dho900_afg_load_wave")?),
+                    set_level_cal: transmute::<*mut c_void, unsafe extern "C" fn(u32, f64, f64, f64) -> i32>(symbol(c"__mkp_dho900_afg_set_level_cal")?),
+                    output: transmute::<*mut c_void, unsafe extern "C" fn(u8) -> i32>(symbol(c"__mkp_dho900_afg_output")?),
+                    safe_off: transmute::<*mut c_void, unsafe extern "C" fn() -> i32>(symbol(c"__mkp_dho900_afg_safe_off")?),
+                })
+            }
+        }
+    }
+
+    // SAFETY (every call): the functions stay for the life of the system, take plain values, and
+    // `load_wave` reads `len` samples during the call only.
+    impl FrontEnd for Bridge {
+        fn set_input(&mut self, ch: Channel, coupling: Coupling, bandwidth_mhz: u32) -> i32 {
+            let coupling = match coupling {
+                Coupling::AC => 1,
+                Coupling::Ground => 2,
+                _ => 0,
+            };
+            unsafe { (self.set_input)(ch.number(), coupling, bandwidth_mhz) }
+        }
+        fn configure(&mut self, s: &Settings) -> i32 {
+            let percent = if WAVES[s.wave].0 == "RAMP" { s.symmetry } else { s.duty };
+            unsafe { (self.configure)(s.wave as u32, s.hz, s.vpp, s.offset, 0.0, percent) }
+        }
+        fn load_wave(&mut self, samples: &[i16]) -> i32 {
+            unsafe { (self.load_wave)(samples.as_ptr(), samples.len()) }
+        }
+        fn set_level_cal(&mut self, c: LevelCal) -> i32 {
+            unsafe { (self.set_level_cal)(c.range, c.amp_per_volt, c.offset_zero, c.offset_per_volt) }
+        }
+        fn output(&mut self, on: bool) -> i32 {
+            unsafe { (self.output)(u8::from(on)) }
+        }
+        fn safe_off(&mut self) -> i32 {
+            unsafe { (self.safe_off)() }
+        }
+    }
+}
+
+/// The front end while acquisition runs. However that ends, `GEN OUT` goes off.
+struct Session<'a, H: FrontEnd> {
+    hw: Option<H>,
+    link: &'a DirectLink,
+}
+
+impl<'a, H: FrontEnd> Session<'a, H> {
+    fn new(hw: Option<H>, link: &'a DirectLink) -> Self {
+        link.set_present(hw.is_some());
+        Self { hw, link }
+    }
+}
+
+impl<H: FrontEnd> Drop for Session<'_, H> {
+    fn drop(&mut self) {
+        self.link.set_present(false);
+        if let Some(hw) = &mut self.hw {
+            let rc = hw.safe_off();
+            if rc != 0 {
+                eprintln!("DSO: GEN OUT may still be on ({rc})");
+            }
+        }
+    }
+}
+
 struct FrameValues {
     channel: Channel,
     synthetic_warmup: bool,
@@ -110,6 +247,16 @@ pub(super) struct DirectState {
     volts_per_div: [f64; 4],
     offset_volts: [f64; 4],
     coupling: [Coupling; 4],
+    /// Volts at the probe's tip per volt at the BNC. V/div, offsets and trigger levels are the
+    /// tip's, as the samples are.
+    probe: [f64; 4],
+    bandwidth: [Bandwidth; 4],
+    /// None until the bridge confirmed that the output is off.
+    generator: Option<Settings>,
+    changes: VecDeque<(Change, bool)>,
+    /// The front end's refusal, shown until a later setting succeeds.
+    fault: Option<String>,
+    setup_dirty: bool,
     seconds_per_div: f64,
     delay_seconds: f64,
     running: bool,
@@ -132,6 +279,12 @@ impl DirectState {
             volts_per_div: [1.0; 4],
             offset_volts: [0.0; 4],
             coupling: [Coupling::DC; 4],
+            probe: [1.0; 4],
+            bandwidth: [Bandwidth::Full; 4],
+            generator: None,
+            changes: VecDeque::new(),
+            fault: None,
+            setup_dirty: false,
             seconds_per_div: 100e-6, // 100 us/div => 1 ms window at 1 MSa/s
             delay_seconds: 0.0,
             running: true,
@@ -212,10 +365,29 @@ impl DirectState {
                 self.volts_per_div[self.focus.index()] = v;
                 self.cfg_dirty = true;
             }
-            Control::ChannelVoltsPerDiv(ch, v) | Control::ChannelInputScaleStep(ch, v) => {
+            Control::ChannelVoltsPerDiv(ch, v) => {
                 self.volts_per_div[ch.index()] = v;
                 self.cfg_dirty = true;
             }
+            Control::ChannelInputScaleStep(ch, v) => {
+                self.volts_per_div[ch.index()] = v * self.probe[ch.index()];
+                self.cfg_dirty = true;
+            }
+            Control::ProbeRatio(ch, ratio) => self.set_probe(ch, ratio),
+            Control::Bandwidth(ch, band) => match band {
+                Bandwidth::Megahertz(20 | 70 | 100 | 125) | Bandwidth::Full | Bandwidth::Ground => {
+                    self.bandwidth[ch.index()] = band;
+                    self.cfg_dirty = true;
+                    self.setup_dirty = true;
+                }
+                Bandwidth::Auto | Bandwidth::Megahertz(250) => {
+                    self.bandwidth[ch.index()] = Bandwidth::Full;
+                    self.cfg_dirty = true;
+                    self.setup_dirty = true;
+                }
+                Bandwidth::Megahertz(_) => self.refuse("The bandwidth limits are 20, 70, 100 and 125 MHz".into()),
+            },
+            Control::Generator(change, expected) => self.changes.push_back((change, expected)),
             Control::OffsetVolts(v) => {
                 self.offset_volts[self.focus.index()] = v;
                 self.cfg_dirty = true;
@@ -306,8 +478,183 @@ impl DirectState {
                 self.trigger.status = TriggerStatus::Auto;
                 self.trigger.level_volts = 0.0;
                 self.cfg_dirty = true;
+                if matches!(ctrl, Control::DefaultSetup) {
+                    self.probe = [1.0; 4];
+                    self.coupling = [Coupling::DC; 4];
+                    self.bandwidth = [Bandwidth::Full; 4];
+                    self.changes.clear();
+                    if let Some(g) = self.generator {
+                        self.changes.push_back((Change::Output(false), g.on));
+                    }
+                }
+                // One volt per division at the BNC, whatever probe is on it.
+                self.volts_per_div = self.probe;
+                self.setup_dirty = true;
             }
             _ => {}
+        }
+    }
+
+    /// The probe changes what the trace means, not where it is on the screen.
+    fn set_probe(&mut self, ch: Channel, ratio: f64) {
+        let i = ch.index();
+        let change = ratio / self.probe[i];
+        self.probe[i] = ratio;
+        self.volts_per_div[i] *= change;
+        self.offset_volts[i] *= change;
+        if self.trigger.source == TriggerSource::Channel(ch) {
+            self.trigger.level_volts *= change;
+        }
+        self.cfg_dirty = true;
+        self.setup_dirty = true;
+    }
+
+    /// The trigger channel (1 to 4) with its V/div and level at the BNC, for the hardware.
+    fn hardware_trigger(&self) -> (u8, f64, f64) {
+        let ch = match self.trigger.source {
+            TriggerSource::Channel(c) => c,
+            _ => Channel::Ch1,
+        };
+        let i = ch.index();
+        (ch.number(), self.volts_per_div[i] / self.probe[i], self.trigger.level_volts / self.probe[i])
+    }
+
+    fn refuse(&mut self, fault: String) {
+        self.fault = Some(fault);
+        self.setup_dirty = true;
+    }
+
+    fn status(&self) -> String {
+        match (&self.fault, self.link) {
+            (Some(fault), FpgaLink::Live) => fault.clone(),
+            _ => self.link.status().into(),
+        }
+    }
+
+    /// Coupling and filter of all four inputs: new acquisition settings reset what grounds one.
+    fn send_inputs(&mut self, hw: Option<&mut impl FrontEnd>) {
+        let Some(hw) = hw else {
+            let plain = |i: usize| self.coupling[i] == Coupling::DC && self.bandwidth[i] == Bandwidth::Full;
+            if !(0..4).all(plain) {
+                self.refuse(refusal(UNSUPPORTED));
+            }
+            return;
+        };
+        for ch in Channel::ALL {
+            let i = ch.index();
+            let (coupling, mhz) = match self.bandwidth[i] {
+                Bandwidth::Ground => (Coupling::Ground, 0),
+                Bandwidth::Megahertz(mhz) => (self.coupling[i], u32::from(mhz)),
+                _ => (self.coupling[i], 0),
+            };
+            let rc = hw.set_input(ch, coupling, mhz);
+            if rc != 0 {
+                self.cfg_dirty |= i64::from(rc) == ATTACHING;
+                return self.refuse(refusal(rc));
+            }
+        }
+    }
+
+    /// Carries out what the UI and scripts asked of the generator. While the FPGA attaches
+    /// everything waits; the first thing it hears is off, as a killed app may have left it on.
+    fn drive_generator<H: FrontEnd>(&mut self, session: &mut Session<H>) {
+        let Some(hw) = &mut session.hw else {
+            if !self.changes.is_empty() {
+                self.changes.clear();
+                self.refuse(refusal(UNSUPPORTED));
+            }
+            return;
+        };
+        if self.generator.is_none() {
+            if hw.safe_off() != 0 {
+                return;
+            }
+            self.generator = Some(Settings::default());
+            self.setup_dirty = true;
+        }
+        while let Some((ticket, request)) = session.link.next() {
+            let result = match request {
+                Request::Configure(next) => self.configure(hw, next),
+                Request::Table(samples) => answer(hw.load_wave(&samples)),
+                // The bridge ends an output whose range got a new scale; so does this side for
+                // any, which keeps the two agreed.
+                Request::LevelCal(cal) => answer(hw.set_level_cal(cal)).and_then(|()| self.output(hw, false)),
+                Request::Output(on) => self.output(hw, on),
+            };
+            if waits(&result) {
+                return;
+            }
+            session.link.finish(ticket, self.outcome(result));
+        }
+        while let Some(&(change, expected)) = self.changes.front() {
+            let Some(current) = self.generator else { return };
+            if current.on != expected {
+                self.changes.pop_front();
+                self.refuse("Generator output changed or could not be confirmed".into());
+                continue;
+            }
+            let (used, result) = if let Change::Output(on) = change {
+                (1, self.output(hw, on))
+            } else {
+                // One turn of a knob is many changes: only the last matters.
+                let mut next = current;
+                let mut used = 0;
+                for &(change, _) in self.changes.iter().take_while(|(c, e)| *e == expected && !matches!(c, Change::Output(_))) {
+                    match change {
+                        Change::Wave(v) => next.wave = v,
+                        Change::Hz(v) => next.hz = v,
+                        Change::Vpp(v) => next.vpp = v,
+                        Change::Offset(v) => next.offset = v,
+                        Change::Duty(v) => next.duty = v,
+                        Change::Symmetry(v) => next.symmetry = v,
+                        Change::Output(_) => {}
+                    }
+                    used += 1;
+                }
+                (used, self.configure(hw, next))
+            };
+            if waits(&result) {
+                return;
+            }
+            self.changes.drain(..used);
+            let _ = self.outcome(result);
+        }
+    }
+
+    fn configure(&mut self, hw: &mut impl FrontEnd, next: Settings) -> Answer {
+        next.check().map_err(|error| (-EINVAL, error))?;
+        answer(hw.configure(&next))?;
+        self.generator = self.generator.map(|g| Settings { on: g.on, ..next });
+        Ok(())
+    }
+
+    fn output(&mut self, hw: &mut impl FrontEnd, on: bool) -> Answer {
+        if on {
+            // The bridge has no settings before the first change of them.
+            if let Some(settings) = self.generator {
+                answer(hw.configure(&settings))?;
+            }
+            answer(hw.output(true))?;
+        } else {
+            answer(hw.safe_off())?;
+        }
+        self.generator = self.generator.map(|g| Settings { on, ..g });
+        Ok(())
+    }
+
+    fn outcome(&mut self, result: Answer) -> Result<(), String> {
+        self.setup_dirty = true;
+        let result = result.map_err(|(_, error)| error);
+        self.fault = result.clone().err();
+        result
+    }
+
+    /// Shows settings that changed without a waveform to carry them.
+    fn announce_setup(&mut self, shared: &Shared) {
+        if std::mem::take(&mut self.setup_dirty) {
+            let status = self.status();
+            Arc::make_mut(&mut shared.mailbox.lock().unwrap().latest).status = status;
+            shared.revise_setup(|setup| *setup = self.input_setup());
         }
     }
 
@@ -347,7 +694,9 @@ impl DirectState {
         setup.horizontal = Some((self.seconds_per_div, self.delay_seconds));
         for i in 0..4 {
             setup.vertical[i] = Some((self.volts_per_div[i], self.offset_volts[i], self.coupling[i]));
+            setup.options[i] = input_options::InputOptions { probe_ratio: Some(self.probe[i]), bandwidth: Some(self.bandwidth[i]) };
         }
+        setup.generator = self.generator;
         setup
     }
 
@@ -439,7 +788,7 @@ impl DirectState {
             self.all_off_published = true;
             self.stopped_dirty = false;
             shared.publish_channels(
-                self.link.status().into(),
+                self.status(),
                 std::array::from_fn(|_| None),
                 None,
                 Some(self.enabled),
@@ -453,7 +802,7 @@ impl DirectState {
     fn publish_stopped_if_needed(&mut self, shared: &Shared) {
         if !self.running && !self.force_pending && std::mem::take(&mut self.stopped_dirty) {
             shared.publish(
-                self.link.status().into(),
+                self.status(),
                 None,
                 Some(self.enabled),
                 Some(self.trigger),
@@ -525,6 +874,8 @@ pub(super) fn run(mut state: DirectState, shared: Arc<Shared>) {
     let mut raw_buf = vec![32768u16; 4 * CAP_PER_CH];
     let mut ethernet_ip: Option<Ipv4Addr> = None;
     let mut next_ip_probe = Instant::now();
+    // Leaves with the thread, also when it unwinds.
+    let mut session = Session::new(bridge::Bridge::find(), &crate::generator::DIRECT);
 
     while !shared.stopping.load(Ordering::Acquire) {
         refresh_ethernet_ip(&mut ethernet_ip, &mut next_ip_probe);
@@ -535,21 +886,19 @@ pub(super) fn run(mut state: DirectState, shared: Arc<Shared>) {
                 state.apply_control(ctrl);
             }
         }
+        state.drive_generator(&mut session);
 
         let ch_mask = state.ch_mask();
         if ch_mask == 0 {
             state.publish_all_off_if_needed(&shared);
+            state.announce_setup(&shared);
             std::thread::park_timeout(Duration::from_millis(20));
             continue;
         }
 
         let rate_hz = state.rate_hz();
         if state.cfg_dirty {
-            let trig_ch = match state.trigger.source {
-                TriggerSource::Channel(c) => c.number(),
-                _ => 1,
-            };
-            let trig_scale = state.volts_per_div[usize::from(trig_ch.saturating_sub(1)).min(3)];
+            let (trig_ch, trig_scale, trig_level) = state.hardware_trigger();
             let trig_rising = u8::from(!matches!(state.trigger.slope, TriggerSlope::Falling));
             let auto_trig = u8::from(matches!(state.trigger.sweep, TriggerSweep::Auto | TriggerSweep::FreeRun));
             // Refused (`-EAGAIN`) while the FPGA attaches: sent again until the bridge takes them,
@@ -562,7 +911,7 @@ pub(super) fn run(mut state: DirectState, shared: Arc<Shared>) {
                     trig_scale,
                     trig_ch,
                     trig_rising,
-                    state.trigger.level_volts,
+                    trig_level,
                     auto_trig,
                 )
             };
@@ -572,6 +921,7 @@ pub(super) fn run(mut state: DirectState, shared: Arc<Shared>) {
                 continue;
             }
             state.cfg_dirty = false;
+            state.send_inputs(session.hw.as_mut());
             if state.link != FpgaLink::Live {
                 state.link = FpgaLink::Live;
                 last_fps_at = Instant::now();
@@ -586,6 +936,7 @@ pub(super) fn run(mut state: DirectState, shared: Arc<Shared>) {
 
         if !state.running && !state.force_pending {
             state.publish_stopped_if_needed(&shared);
+            state.announce_setup(&shared);
             std::thread::park_timeout(Duration::from_millis(25));
             continue;
         }
@@ -649,6 +1000,7 @@ pub(super) fn run(mut state: DirectState, shared: Arc<Shared>) {
                 continue;
             }
             let raw = &raw_buf[i * CAP_PER_CH..i * CAP_PER_CH + n];
+            // V/div is the probe tip's, so this holds the probe's ratio.
             let scale = state.volts_per_div[i] / COUNTS_PER_DIV;
             let mut samples = Vec::with_capacity(n);
             let mut sum = 0.0f64;
@@ -693,8 +1045,9 @@ pub(super) fn run(mut state: DirectState, shared: Arc<Shared>) {
             }));
         }
 
+        state.setup_dirty = false;
         shared.publish_channels(
-            SOURCE.into(),
+            state.status(),
             frames,
             state.active_channel(),
             Some(state.enabled),
@@ -835,5 +1188,132 @@ mod tests {
         assert_eq!(snap.status, "FPGA unavailable");
         assert!(snap.frame.is_none());
         assert!(snap.frames.iter().all(Option::is_none));
+    }
+
+    #[derive(Default)]
+    struct Fake {
+        log: Vec<String>,
+        attaching: bool,
+        uncalibrated: bool,
+        on: bool,
+    }
+    impl Fake {
+        fn note(&mut self, call: String) -> i32 {
+            if self.attaching { return ATTACHING as i32; }
+            self.log.push(call);
+            0
+        }
+    }
+    impl FrontEnd for &std::cell::RefCell<Fake> {
+        fn set_input(&mut self, ch: Channel, coupling: Coupling, mhz: u32) -> i32 { self.borrow_mut().note(format!("input {} {coupling:?} {mhz}", ch.number())) }
+        fn configure(&mut self, s: &Settings) -> i32 { self.borrow_mut().note(format!("{} {} {} {}", WAVES[s.wave].0, s.hz, s.vpp, s.offset)) }
+        fn load_wave(&mut self, samples: &[i16]) -> i32 { self.borrow_mut().note(format!("table {}", samples.len())) }
+        fn set_level_cal(&mut self, cal: LevelCal) -> i32 { self.borrow_mut().note(format!("cal {:#x}", cal.range)) }
+        fn output(&mut self, on: bool) -> i32 {
+            let mut fake = self.borrow_mut();
+            if fake.uncalibrated { return NO_SCALE; }
+            let rc = fake.note(format!("output {on}"));
+            if rc == 0 { fake.on = on; }
+            rc
+        }
+        fn safe_off(&mut self) -> i32 {
+            let mut fake = self.borrow_mut();
+            let rc = fake.note("off".into());
+            if rc == 0 { fake.on = false; }
+            rc
+        }
+    }
+
+    #[test]
+    fn a_probe_scales_samples_offset_and_trigger_alike_and_the_hardware_not_at_all() {
+        let mut s = DirectState::new();
+        for ctrl in [Control::ChannelVoltsPerDiv(Channel::Ch1, 0.5), Control::ChannelOffset(Channel::Ch1, 0.25), Control::TriggerLevel(0.2)] { s.apply_control(ctrl); }
+        let before = s.hardware_trigger();
+        s.apply_control(Control::ProbeRatio(Channel::Ch1, 10.0));
+        assert_eq!((s.volts_per_div[0], s.offset_volts[0], s.trigger.level_volts), (5.0, 2.5, 2.0));
+        assert_eq!(s.hardware_trigger(), before, "the BNC sees what it saw");
+        s.apply_control(Control::ProbeRatio(Channel::Ch2, 100.0));
+        assert_eq!(s.trigger.level_volts, 2.0, "only the trigger's own probe moves its level");
+        s.apply_control(Control::ChannelInputScaleStep(Channel::Ch1, 0.2));
+        assert_eq!(s.volts_per_div[0], 2.0, "input steps are the BNC's");
+        let setup = s.input_setup();
+        assert_eq!((setup.options[0].probe_ratio, setup.options[1].probe_ratio), (Some(10.0), Some(100.0)));
+        s.apply_control(Control::Autoset);
+        assert_eq!((s.probe[0], s.volts_per_div[0]), (10.0, 10.0), "Autoset keeps the probe");
+        s.apply_control(Control::DefaultSetup);
+        assert_eq!((s.probe[0], s.volts_per_div[0]), (1.0, 1.0));
+    }
+
+    #[test]
+    fn coupling_and_bandwidth_reach_every_input_after_a_configure() {
+        let fake = std::cell::RefCell::new(Fake::default());
+        let mut s = DirectState::new();
+        s.apply_control(Control::ChannelCoupling(Channel::Ch1, Coupling::AC));
+        s.apply_control(Control::Bandwidth(Channel::Ch1, Bandwidth::Megahertz(20)));
+        s.apply_control(Control::ChannelCoupling(Channel::Ch2, Coupling::Ground));
+        s.apply_control(Control::Bandwidth(Channel::Ch3, Bandwidth::Ground));
+        s.apply_control(Control::Bandwidth(Channel::Ch4, Bandwidth::Auto));
+        s.send_inputs(Some(&mut &fake));
+        assert_eq!(fake.borrow().log, ["input 1 AC 20", "input 2 Ground 0", "input 3 Ground 0", "input 4 DC 0"]);
+        assert!(s.fault.is_none());
+        s.apply_control(Control::Bandwidth(Channel::Ch1, Bandwidth::Megahertz(33)));
+        assert!(s.fault.is_some() && s.bandwidth[0] == Bandwidth::Megahertz(20), "refused, and the old one stays");
+        let mut old_image = DirectState::new();
+        old_image.send_inputs(None::<&mut &std::cell::RefCell<Fake>>);
+        assert!(old_image.fault.is_none(), "DC and full bandwidth are what it has");
+        old_image.apply_control(Control::Coupling(Coupling::AC));
+        old_image.send_inputs(None::<&mut &std::cell::RefCell<Fake>>);
+        assert!(old_image.fault.is_some());
+    }
+
+    #[test]
+    fn the_generator_waits_for_the_fpga_starts_off_and_ends_off() {
+        let fake = std::cell::RefCell::new(Fake { attaching: true, on: true, ..Default::default() });
+        let link = DirectLink::new();
+        let mut session = Session::new(Some(&fake), &link);
+        let mut s = DirectState::new();
+        s.apply_control(Control::Generator(Change::Hz(5_000.0), false));
+        s.apply_control(Control::Generator(Change::Vpp(2.0), false));
+        s.apply_control(Control::Generator(Change::Output(true), false));
+        s.drive_generator(&mut session);
+        assert!(s.generator.is_none() && s.changes.len() == 3, "nothing is lost and nothing claimed");
+        fake.borrow_mut().attaching = false;
+        s.drive_generator(&mut session);
+        assert_eq!(fake.borrow().log, ["off", "SIN 5000 2 0", "SIN 5000 2 0", "output true"], "a knob's turns are one change");
+        assert_eq!(s.input_setup().generator, Some(Settings { on: true, hz: 5_000.0, vpp: 2.0, ..Default::default() }));
+
+        // A stale view of the output, and a level out of range: refused, the output as it was.
+        s.apply_control(Control::Generator(Change::Hz(1.0), false));
+        s.drive_generator(&mut session);
+        assert!(s.fault.take().is_some());
+        s.apply_control(Control::Generator(Change::Offset(4.5), true));
+        s.drive_generator(&mut session);
+        assert!(s.fault.as_deref().unwrap().contains("within 5 V") && s.generator.unwrap().offset == 0.0 && fake.borrow().on);
+
+        let table = link.submit(Request::Table(vec![0, 100])).unwrap();
+        let arb = link.submit(Request::Configure(Settings { wave: 6, ..Default::default() })).unwrap();
+        s.drive_generator(&mut session);
+        assert!([table, arb].iter().all(|t| link.wait(*t, Duration::ZERO).is_ok()) && s.fault.is_none());
+        assert!(s.generator.unwrap().on, "new settings leave the output as it is");
+        s.apply_control(Control::DefaultSetup);
+        s.drive_generator(&mut session);
+        assert!(!fake.borrow().on && !s.generator.unwrap().on);
+
+        fake.borrow_mut().uncalibrated = true;
+        let on = link.submit(Request::Output(true)).unwrap();
+        s.drive_generator(&mut session);
+        assert!(link.wait(on, Duration::ZERO).unwrap_err().contains("no level calibration") && !s.generator.unwrap().on);
+        assert!(s.status().contains("no level calibration"));
+        let shared = test_shared();
+        s.announce_setup(&shared);
+        let shown = shared.mailbox.lock().unwrap().latest.clone();
+        assert!(shown.status.contains("no level calibration") && shown.setup.generator == s.generator && !s.setup_dirty);
+
+        fake.borrow_mut().on = true;
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _session = session;
+            panic!("acquisition died");
+        }));
+        assert!(unwound.is_err() && !fake.borrow().on && !link.present());
     }
 }

@@ -4,22 +4,36 @@
 use std::fmt::{self, Display};
 
 mod can;
+mod can_fd;
+mod dmx512;
 mod i2c;
 mod i2s;
+mod ir_remote;
+mod jtag;
 mod lin;
+mod manchester;
+mod mdio;
+mod modbus_rtu;
 mod onewire;
+mod parallel;
+mod ps2;
 mod pwm_dshot;
+mod qspi;
+mod quadrature;
 pub mod signal;
 mod spi;
+mod spi_sd;
 mod swd;
 #[cfg(test)]
 mod tests;
 mod uart;
+mod usb_ls_fs;
 mod ws2812;
 
 pub use signal::{PinSource, SampledBus};
 
-pub const MAX_PINS: usize = 4;
+/// One bit of a `SampledBus` word each.
+pub const MAX_PINS: usize = 16;
 pub const MAX_PARAMS: usize = 6;
 /// Setting values in the order of the protocol's `Spec::params`.
 pub type Params = [u32; MAX_PARAMS];
@@ -37,10 +51,26 @@ pub enum Protocol {
     Swd,
     Ws2812,
     Pwm,
+    Jtag,
+    Usb,
+    CanFd,
+    Qspi,
+    Parallel,
+    Quadrature,
+    Infrared,
+    Manchester,
+    Mdio,
+    Modbus,
+    Dmx,
+    Ps2,
+    SdCard,
 }
 impl Protocol {
-    pub const ALL: [Self; 10] =
-        [Self::I2c, Self::Spi, Self::Uart, Self::OneWire, Self::Can, Self::Lin, Self::I2s, Self::Swd, Self::Ws2812, Self::Pwm];
+    pub const ALL: [Self; 23] = [
+        Self::I2c, Self::Spi, Self::Uart, Self::OneWire, Self::Can, Self::Lin, Self::I2s, Self::Swd, Self::Ws2812, Self::Pwm,
+        Self::Jtag, Self::Usb, Self::CanFd, Self::Qspi, Self::Parallel, Self::Quadrature, Self::Infrared, Self::Manchester,
+        Self::Mdio, Self::Modbus, Self::Dmx, Self::Ps2, Self::SdCard,
+    ];
     pub fn spec(self) -> &'static Spec {
         match self {
             Self::I2c => &i2c::SPEC,
@@ -53,6 +83,19 @@ impl Protocol {
             Self::Swd => &swd::SPEC,
             Self::Ws2812 => &ws2812::SPEC,
             Self::Pwm => &pwm_dshot::SPEC,
+            Self::Jtag => &jtag::SPEC,
+            Self::Usb => &usb_ls_fs::SPEC,
+            Self::CanFd => &can_fd::SPEC,
+            Self::Qspi => &qspi::SPEC,
+            Self::Parallel => &parallel::SPEC,
+            Self::Quadrature => &quadrature::SPEC,
+            Self::Infrared => &ir_remote::SPEC,
+            Self::Manchester => &manchester::SPEC,
+            Self::Mdio => &mdio::SPEC,
+            Self::Modbus => &modbus_rtu::SPEC,
+            Self::Dmx => &dmx512::SPEC,
+            Self::Ps2 => &ps2::SPEC,
+            Self::SdCard => &spi_sd::SPEC,
         }
     }
     pub fn name(self) -> &'static str {
@@ -162,6 +205,10 @@ pub enum Kind {
     Color,
     Pulse,
     Frame,
+    State,
+    Step,
+    Index,
+    Repeat,
     Error,
 }
 impl Kind {
@@ -189,6 +236,10 @@ impl Kind {
             Self::Color => "Color",
             Self::Pulse => "Pulse",
             Self::Frame => "Frame",
+            Self::State => "State",
+            Self::Step => "Step",
+            Self::Index => "Index",
+            Self::Repeat => "Repeat",
             Self::Error => "Bus error",
         }
     }
@@ -209,6 +260,21 @@ pub enum Detail {
     Swd { access_port: bool, read: bool, address: u8 },
     Pulse { period_s: f64, high_s: f64 },
     DShot { throttle: u16, telemetry: bool },
+    /// A payload length in bytes.
+    Bytes(u8),
+    /// How long a condition lasted, in seconds.
+    Duration(f64),
+    /// The position of a DMX value after the start code, from 1.
+    Slot(u32),
+    /// An encoder step. A rate of zero is unknown.
+    Step { clockwise: bool, count: i32, steps_per_s: f32, rpm: f32 },
+    /// An encoder's index pulse and the count it arrived at.
+    Index { number: u32, count: i32 },
+    Key { name: &'static str, released: bool },
+    /// Mouse buttons: left, right and middle from bit 0.
+    Buttons(u8),
+    Moved { axis: char, by: i16 },
+    SdCommand { index: u8, application: bool },
 }
 impl Display for Detail {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -237,6 +303,24 @@ impl Display for Detail {
                     _ => write!(f, "throttle {}", throttle - 48)?,
                 }
                 f.write_str(if telemetry { " telemetry" } else { "" })
+            }
+            Self::Bytes(n) => write!(f, "{n} bytes"),
+            Self::Duration(s) => f.write_str(&crate::seconds(s, 4)),
+            Self::Slot(n) => write!(f, "slot {n}"),
+            Self::Step { clockwise, count, steps_per_s, rpm } => {
+                write!(f, "{} count {count}", if clockwise { "CW" } else { "CCW" })?;
+                if steps_per_s == 0. { Ok(()) } else { write!(f, " {steps_per_s:.1} steps/s {rpm:.1} rpm") }
+            }
+            Self::Index { number, count } => write!(f, "{number} at count {count}"),
+            Self::Key { name, released } => write!(f, "{name}{}", if released { " released" } else { "" }),
+            Self::Buttons(0) => f.write_str("no buttons"),
+            Self::Buttons(held) => {
+                let names = ["left", "right", "middle"].into_iter().enumerate().filter(|(i, _)| held >> i & 1 != 0);
+                names.enumerate().try_for_each(|(n, (_, name))| write!(f, "{}{name}", if n > 0 { " + " } else { "" }))
+            }
+            Self::Moved { axis, by } => write!(f, "{axis} {by:+}"),
+            Self::SdCommand { index, application } => {
+                write!(f, "{}{index} {}", if application { "ACMD" } else { "CMD" }, spi_sd::command_name(index, application))
             }
         }
     }
@@ -331,6 +415,8 @@ impl Event {
     pub fn short_text(self) -> String {
         match (self.kind, self.detail) {
             (Kind::Pulse, detail) | (Kind::Frame | Kind::Request, detail @ (Detail::DShot { .. } | Detail::Swd { .. })) => detail.to_string(),
+            (_, detail @ (Detail::Step { .. } | Detail::Key { .. } | Detail::Buttons(_) | Detail::Moved { .. } | Detail::SdCommand { .. })) => detail.to_string(),
+            (Kind::State, detail) => detail.to_string(),
             (_, Detail::Ascii(c)) => format!("{} '{}'", self.value_text(), char::from(c)),
             _ if self.value.is_some() => self.value_text(),
             _ => self.kind.name().into(),
@@ -365,8 +451,12 @@ impl DecodeResult {
             self.total_seen += lane.total_seen;
             self.events.extend(lane.events);
         }
-        self.events.sort_by_key(|e| e.start);
+        self.sort();
         self.events.truncate(MAX_EVENTS);
+    }
+    /// Puts events in order of their starts, for a decoder that finds overlapping ones by their ends.
+    fn sort(&mut self) {
+        self.events.sort_by_key(|e| e.start);
     }
 }
 
@@ -388,4 +478,8 @@ fn crc8_smbus(crc: u8, byte: u8) -> u8 {
 /// CRC-8 with polynomial 0x31, least significant bit first, as 1-Wire uses.
 fn crc8_onewire(crc: u8, byte: u8) -> u8 {
     (0..8).fold(crc ^ byte, |c, _| c >> 1 ^ if c & 1 != 0 { 0x8C } else { 0 })
+}
+/// CRC-16 with polynomial 0x8005, least significant bit first, as USB and Modbus use.
+fn crc16_reflected(crc: u16, byte: u8) -> u16 {
+    (0..8).fold(crc ^ u16::from(byte), |c, _| c >> 1 ^ if c & 1 != 0 { 0xA001 } else { 0 })
 }

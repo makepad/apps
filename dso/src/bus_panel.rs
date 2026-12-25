@@ -295,8 +295,15 @@ const KEYPAD_WORDS: [(LiveId, &str); 5] = [
 ];
 const PROTOCOL_KEYS: [LiveId; Protocol::ALL.len()] = [
     id!(bus_p0), id!(bus_p1), id!(bus_p2), id!(bus_p3), id!(bus_p4), id!(bus_p5), id!(bus_p6), id!(bus_p7), id!(bus_p8), id!(bus_p9),
+    id!(bus_p10), id!(bus_p11), id!(bus_p12), id!(bus_p13), id!(bus_p14), id!(bus_p15), id!(bus_p16), id!(bus_p17),
+    id!(bus_p18), id!(bus_p19), id!(bus_p20), id!(bus_p21), id!(bus_p22),
 ];
-const PIN_KEYS: [LiveId; MAX_PINS] = [id!(bus_pin0), id!(bus_pin1), id!(bus_pin2), id!(bus_pin3)];
+const PIN_KEYS: [LiveId; MAX_PINS] = [
+    id!(bus_pin0), id!(bus_pin1), id!(bus_pin2), id!(bus_pin3), id!(bus_pin4), id!(bus_pin5), id!(bus_pin6), id!(bus_pin7),
+    id!(bus_pin8), id!(bus_pin9), id!(bus_pin10), id!(bus_pin11), id!(bus_pin12), id!(bus_pin13), id!(bus_pin14), id!(bus_pin15),
+];
+/// The rows that hold them, four to a row.
+const PIN_ROWS: [LiveId; MAX_PINS / 4] = [id!(bus_pins0), id!(bus_pins1), id!(bus_pins2), id!(bus_pins3)];
 const PARAM_KEYS: [LiveId; MAX_PARAMS] =
     [id!(bus_param0), id!(bus_param1), id!(bus_param2), id!(bus_param3), id!(bus_param4), id!(bus_param5)];
 
@@ -509,6 +516,9 @@ impl App {
         for (id, protocol) in PROTOCOL_KEYS.into_iter().zip(Protocol::ALL) {
             ui.text(id, protocol.name()).active(id, protocol == c.protocol);
         }
+        for (row, id) in PIN_ROWS.into_iter().enumerate() {
+            ui.show(id, spec.pins.len() > 4 * row);
+        }
         for (i, id) in PIN_KEYS.into_iter().enumerate() {
             let text = spec.pins.get(i).map(|p| format!("{}   {}", p.name, c.pins[i].label()));
             ui.text_or_hide(id, text).active(id, i == pin);
@@ -552,7 +562,10 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plot::test_waveform;
+    use crate::{
+        capture::{LogicSnapshot, LogicTrace},
+        plot::test_waveform,
+    };
 
     fn key(app: &mut App, cx: &mut Cx, id: LiveId) {
         app.bus_click(cx, id).unwrap();
@@ -576,6 +589,9 @@ mod tests {
         // A square wave on one input and its opposite on the next.
         let square = |high: usize| wave((0..4000).map(|i| if (i / 20) % 2 == high { 3.3 } else { 0. }).collect());
         let frames = [square(0), square(1), square(0), None];
+        // Pins beyond the first three stay on the pod.
+        let trace = LogicTrace { words: (0..4000).map(|i| if (i / 40) % 2 == 0 { 0x5555 } else { 0xAAAA }).collect(), x_increment: 1e-7, x_origin: 0., hardware_frames: 5 };
+        let logic = Arc::new(LogicSnapshot { enabled: Some(true), lines: u16::MAX, trace: Some(Arc::new(trace)), ..Default::default() });
         for (id, protocol) in PROTOCOL_KEYS.into_iter().zip(Protocol::ALL) {
             key(&mut app, &mut cx, id!(bus_proto));
             assert!(inst(&mut cx).bus.picking);
@@ -596,7 +612,7 @@ mod tests {
             for (ch, pin) in c.pins.iter_mut().enumerate().take(protocol.spec().pins.len().min(3)) {
                 *pin = PinSource::Analog { ch: ch as u8, threshold_v: 1.65, hysteresis_v: 0.3 };
             }
-            let table = Record::capture(c, frames.clone(), Default::default()).unwrap();
+            let table = Record::capture(c, frames.clone(), logic.clone()).unwrap();
             let count = table.events().len();
             let bus = &mut inst(&mut cx).bus;
             bus.table = Some(Arc::new(table));

@@ -122,7 +122,7 @@ const DIFFERENTIAL: &Preset = &PRESETS[4];
 const CAN_PAIR: &Preset = &PRESETS[5];
 /// What a pin compares with once it reads a pair, whose levels lie around zero volts.
 pub fn pair_level(protocol: super::Protocol) -> (f32, f32) {
-    let preset = if protocol == super::Protocol::Can { CAN_PAIR } else { DIFFERENTIAL };
+    let preset = if matches!(protocol, super::Protocol::Can | super::Protocol::CanFd) { CAN_PAIR } else { DIFFERENTIAL };
     (preset.threshold_v, preset.hysteresis_v)
 }
 

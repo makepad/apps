@@ -9,7 +9,11 @@ const PARITY: usize = 2;
 const STOPS: usize = 3;
 const IDLE: usize = 4;
 const ORDER: usize = 5;
-const RATES: &[u32] =
+pub const PARITY_PARAM: ParamSpec = choice("parity", 0, &[(0, "No parity"), (1, "Even parity"), (2, "Odd parity")]);
+/// In half bits.
+pub const STOP_PARAM: ParamSpec = choice("stop_halves", 2, &[(2, "1 stop"), (3, "1.5 stop"), (4, "2 stop")]);
+pub const IDLE_PARAM: ParamSpec = choice("idle_low", 0, &[(0, "Idle high"), (1, "Idle low")]);
+pub const RATES: &[u32] =
     &[0, 1200, 2400, 4800, 9600, 19200, 31250, 38400, 57600, 115_200, 230_400, 250_000, 460_800, 500_000, 921_600, 1_000_000, 2_000_000, 3_000_000];
 pub const SPEC: Spec = Spec {
     name: "UART",
@@ -19,10 +23,9 @@ pub const SPEC: Spec = Spec {
     params: &[
         number("baud", 115_200, RATES, (1, u32::MAX), "baud"),
         choice("bits", 8, &[(5, "5 bits"), (6, "6 bits"), (7, "7 bits"), (8, "8 bits"), (9, "9 bits")]),
-        choice("parity", 0, &[(0, "No parity"), (1, "Even parity"), (2, "Odd parity")]),
-        // In half bits.
-        choice("stop_halves", 2, &[(2, "1 stop"), (3, "1.5 stop"), (4, "2 stop")]),
-        choice("idle_low", 0, &[(0, "Idle high"), (1, "Idle low")]),
+        PARITY_PARAM,
+        STOP_PARAM,
+        IDLE_PARAM,
         choice("order", 0, &[(0, "LSB first"), (1, "MSB first")]),
     ],
     lanes: &["TX", "RX"],
@@ -32,20 +35,33 @@ pub const SPEC: Spec = Spec {
 const TOO_FAST: &str = "UART needs at least three samples per bit";
 
 fn decode(bus: &SampledBus, params: &Params, out: &mut DecodeResult) -> Result<(), String> {
-    let lines: Vec<usize> = [TX, RX].into_iter().filter(|p| bus.has(*p)).collect();
-    let period = if params[BAUD] != 0 {
-        period(bus, params[BAUD], 3., TOO_FAST)?
-    } else {
-        let Some(unit) = bus.bit_width(&lines) else { return Ok(()) };
-        let period = measured_period(bus, &lines, params, unit).ok_or(TOO_FAST)?;
-        let rate = 1. / (period * bus.dt);
-        let usual = usual_rate(rate, RATES);
-        out.note = format!("measured {} baud", usual.unwrap_or(rate.round() as u32));
-        usual.map_or(period, |r| 1. / (bus.dt * f64::from(r)))
-    };
-    let lanes = lines.iter().map(|&pin| line(bus, pin, params, period, usize::MAX));
+    let lines = lines(bus);
+    let Some(period) = bit_period(bus, &lines, params, out)? else { return Ok(()) };
+    let lanes = lines.iter().map(|&pin| {
+        let mut lane = DecodeResult::default();
+        characters(bus, pin, *params, period).for_each(|e| lane.push(e));
+        lane
+    });
     out.merge(lanes.collect::<Vec<_>>());
     Ok(())
+}
+
+/// The pins in use of a bus that is wired like a UART.
+pub fn lines(bus: &SampledBus) -> Vec<usize> {
+    [TX, RX].into_iter().filter(|p| bus.has(*p)).collect()
+}
+
+/// Samples per bit at the set baud rate, or at the measured one. None without traffic.
+pub fn bit_period(bus: &SampledBus, lines: &[usize], params: &Params, out: &mut DecodeResult) -> Result<Option<f64>, String> {
+    if params[BAUD] != 0 {
+        return period(bus, params[BAUD], 3., TOO_FAST).map(Some);
+    }
+    let Some(unit) = bus.bit_width(lines) else { return Ok(None) };
+    let period = measured_period(bus, lines, params, unit).ok_or(TOO_FAST)?;
+    let rate = 1. / (period * bus.dt);
+    let usual = usual_rate(rate, RATES);
+    out.note = format!("measured {} baud", usual.unwrap_or(rate.round() as u32));
+    Ok(Some(usual.map_or(period, |r| 1. / (bus.dt * f64::from(r)))))
 }
 
 /// The shortest pulse can span more than one bit. Of the bit times that explain it, takes the
@@ -54,7 +70,7 @@ fn measured_period(bus: &SampledBus, lines: &[usize], params: &Params, unit: f64
     const TRIAL: usize = 256;
     let mut best = None::<(f64, f64)>;
     for period in [1., 2., 3.].map(|n| unit / n).into_iter().filter(|p| *p >= 3.) {
-        let trial: Vec<_> = lines.iter().flat_map(|&pin| line(bus, pin, params, period, TRIAL).events).collect();
+        let trial: Vec<_> = lines.iter().flat_map(|&pin| characters(bus, pin, *params, period).take(TRIAL)).collect();
         let wrong = trial.iter().filter(|e| !e.error.is_empty()).count() as f64 / trial.len().max(1) as f64;
         if best.is_none_or(|(w, _)| wrong < w) {
             best = Some((wrong, period));
@@ -63,28 +79,25 @@ fn measured_period(bus: &SampledBus, lines: &[usize], params: &Params, unit: f64
     best.map(|(_, period)| period)
 }
 
-/// The first `most` characters on one line. TX is pin 0 and lane 0, RX pin 1 and lane 1.
-fn line(bus: &SampledBus, pin: usize, params: &Params, period: f64, most: usize) -> DecodeResult {
-    let mut out = DecodeResult::default();
+/// The characters on one line. TX is pin 0 and lane 0, RX pin 1 and lane 1.
+pub fn characters(bus: &SampledBus, pin: usize, params: Params, period: f64) -> impl Iterator<Item = Event> + '_ {
     let bits = params[BITS] as u8;
     let (parity, invert) = (params[PARITY], params[IDLE] != 0);
-    let high = |i: usize| bus.high(pin, i) != invert;
+    let high = move |i: usize| bus.high(pin, i) != invert;
     let parity_at = f64::from(bits) + 1.5;
     let stop_at = parity_at + f64::from(u8::from(parity != 0));
     // The middle of the first stop bit, and of what follows it.
     let last_stop = stop_at + match params[STOPS] { 3 => 0.75, 4 => 1., _ => 0. };
-    let mut from = 1;
-    while let Some(i) = bus.next_edge(pin, from, invert) {
-        if out.total_seen >= most {
-            break;
-        }
+    let mut from = Some(1);
+    std::iter::from_fn(move || loop {
+        let i = bus.next_edge(pin, from?, invert)?;
         let at = |bit: f64| i.saturating_add((bit * period).round() as usize);
         if at(0.5) >= bus.len() || !high(at(0.5)) && at(last_stop) >= bus.len() {
-            out.push(Event::new(i, bus.len() - 1, Kind::Partial).error("capture ended").lane(pin as u8));
-            break;
+            from = None;
+            return Some(Event::new(i, bus.len() - 1, Kind::Partial).error("capture ended").lane(pin as u8));
         }
         if high(at(0.5)) {
-            from = i + 1;
+            from = Some(i + 1);
             continue;
         }
         let mut word = 0u64;
@@ -108,8 +121,7 @@ fn line(bus: &SampledBus, pin: usize, params: &Params, period: f64, most: usize)
             });
             if (0x20..0x7F).contains(&word) { e.detail(Detail::Ascii(word as u8)) } else { e }
         };
-        from = e.end + 1;
-        out.push(e.lane(pin as u8));
-    }
-    out
+        from = Some(e.end + 1);
+        return Some(e.lane(pin as u8));
+    })
 }

@@ -101,7 +101,7 @@ mod.dso.layout(SolidView{
             align: Align{x: 0.5 y: 0.5}
             draw_bg +: {theme_glass: instance(#x3e2d51) pixel: fn(){
                 let size = self.rect_size
-                let sdf = Sdf2d.viewport(self.pos * size)
+                let sdf = Sdf2d.viewport_px(self.pos * size, self.draw_pass.dpi_factor)
                 sdf.box(0.0, 0.0, size.x, size.y, 6.0)
                 sdf.fill(vec4(self.theme_glass.rgb * 0.60, 0.94))
                 return sdf.result

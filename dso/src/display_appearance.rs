@@ -157,15 +157,8 @@ pub(super) fn save_usb_macros(names: &str) {
     }
 }
 
-/// What the scope's HDMI head shows. The words are the ones MakepadOS persists for
-/// `rk3399_display::multi_head::HdmiOutputMode`, and the default is that type's default.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum HdmiOutputMode {
-    Off,
-    Scope1080p,
-    #[default]
-    MakepadOsDesktop,
-}
+pub(crate) use rk3399_display::multi_head::{HdmiOutputMode, PanelPower};
+pub(crate) use rk3399_display::port::{DisplayPort, DisplayState};
 
 const HDMI_MODE_BUTTONS: [(LiveId, HdmiOutputMode); 3] = [
     (id!(hdmi_off), HdmiOutputMode::Off),
@@ -173,56 +166,52 @@ const HDMI_MODE_BUTTONS: [(LiveId, HdmiOutputMode); 3] = [
     (id!(hdmi_desktop), HdmiOutputMode::MakepadOsDesktop),
 ];
 
-impl HdmiOutputMode {
-    pub const ALL: [Self; 3] = [Self::Off, Self::Scope1080p, Self::MakepadOsDesktop];
+const PANEL_BUTTONS: [(LiveId, PanelPower); 2] = [(id!(panel_on), PanelPower::On), (id!(panel_off), PanelPower::Off)];
 
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Scope1080p => "scope-1080p",
-            Self::MakepadOsDesktop => "makepados-desktop",
+/// The display service of the scope this app runs on; none elsewhere. It keeps the HDMI output
+/// and the built-in screen's setting, applies a change at once and saves it.
+pub(crate) fn display_port() -> Option<DisplayPort> {
+    #[cfg(makepad_os)]
+    {
+        extern "C" {
+            fn dlsym(handle: *mut std::ffi::c_void, name: *const std::ffi::c_char) -> *mut std::ffi::c_void;
         }
+        let name = std::ffi::CString::new(rk3399_display::port::SYMBOL).ok()?;
+        // Looked up by name, so the scope also runs on an image from before the service.
+        // SAFETY: dlsym takes any handle on MakepadOS and a C string.
+        let entry = unsafe { dlsym(std::ptr::null_mut(), name.as_ptr()) };
+        if entry.is_null() { return None; }
+        // SAFETY: this name is registered only for a function of this type (jit_host's dho900_bridge).
+        DisplayPort::new(unsafe { std::mem::transmute::<*mut std::ffi::c_void, rk3399_display::port::DisplayCall>(entry) })
     }
-
-    pub fn parse(s: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|mode| mode.as_str() == s.trim())
-    }
-
-    /// `/cache/dho900_hdmi_mode` on MakepadOS, where the system reads it; elsewhere `hdmi-mode`
-    /// beside the theme file.
-    fn file() -> Option<std::path::PathBuf> {
-        if cfg!(makepad_os) {
-            return Some("/cache/dho900_hdmi_mode".into());
-        }
-        Theme::file().map(|path| path.with_file_name("hdmi-mode"))
-    }
-
-    fn read(path: &std::path::Path) -> Option<Self> {
-        std::fs::read_to_string(path).ok().and_then(|s| Self::parse(&s))
-    }
-
-    pub fn load() -> Self {
-        Self::file().and_then(|path| Self::read(&path)).unwrap_or_default()
-    }
-
-    /// MakepadOS writes a `/cache` file back to its store when it closes and syncs no folders,
-    /// so a plain write is the whole save there.
-    fn save(self, path: &std::path::Path) -> std::io::Result<()> {
-        if cfg!(makepad_os) {
-            return std::fs::write(path, format!("{}\n", self.as_str()));
-        }
-        save_preference(path, self.as_str())
-    }
+    #[cfg(not(makepad_os))]
+    { None }
 }
 
 impl Instrument {
-    pub(super) fn set_hdmi_mode(&mut self, mode: HdmiOutputMode) -> std::io::Result<()> {
-        if self.hdmi_mode == mode {
-            return Ok(());
-        }
-        self.hdmi_mode = mode;
-        self.dirty = true;
-        HdmiOutputMode::file().map_or(Ok(()), |path| mode.save(&path))
+    /// Follows the display service; whether anything changed.
+    pub(super) fn follow_display(&mut self) -> bool {
+        let now = self.display.and_then(|d| d.state());
+        let changed = self.display_state != now;
+        self.display_state = now;
+        self.dirty |= changed;
+        changed
+    }
+
+    /// Has the display service take a change.
+    fn change_display(&mut self, change: impl FnOnce(&DisplayPort) -> bool) -> Result<(), String> {
+        let taken = self.display.is_some_and(|d| change(&d));
+        self.follow_display();
+        if taken { Ok(()) } else { Err("The scope did not take the display setting".into()) }
+    }
+}
+
+/// What the page says about the built-in screen.
+fn panel_note(state: DisplayState) -> &'static str {
+    match (state.panel, state.panel_dark) {
+        (PanelPower::Off, true) => "Tap the screen to switch it on",
+        (PanelPower::Off, false) => "On until HDMI shows a picture",
+        (PanelPower::On, _) => "",
     }
 }
 
@@ -475,7 +464,7 @@ impl App {
     pub(super) fn sync_appearance(&self, cx: &mut Cx) {
         let s = inst(cx);
         let mut a = s.appearance;
-        let (show_fps, hdmi, numbers, theme) = (s.show_fps, s.hdmi_mode, s.overlays_visible, s.theme);
+        let (show_fps, display, numbers, theme) = (s.show_fps, s.display_state, s.overlays_visible, s.theme);
         let ui = &mut self.panel.ui(cx);
         ui.show(id!(system_setup), self.appearance_page == Page::System);
         for (page, controls, _, _) in PAGES { ui.show(controls, self.appearance_page == page); }
@@ -492,7 +481,12 @@ impl App {
                 show_input_switch(ui.cx, &self.panel, id!(fps_switch), Some(show_fps));
                 ui.active(id!(scale_on), a.show_scale)
                     .active(id!(scale_off), !a.show_scale)
-                    .choose(&HDMI_MODE_BUTTONS, Some(hdmi));
+                    .show(id!(display_outputs), display.is_some());
+                if let Some(state) = display {
+                    ui.choose(&HDMI_MODE_BUTTONS, Some(state.output))
+                        .choose(&PANEL_BUTTONS, Some(state.panel))
+                        .text(id!(panel_note), panel_note(state));
+                }
             }
             Page::System => _ = ui.choose(&NUMBER_BUTTONS, Some(numbers)),
             Page::Acquisition | Page::History => {}
@@ -574,8 +568,12 @@ impl App {
                 a.grid = grid;
             }
             (Page::Screen, _) => {
-                let Some(mode) = choice_of(&HDMI_MODE_BUTTONS, id) else { return };
-                return self.report(s.set_hdmi_mode(mode).map_err(|err| format!("Saving HDMI output: {err}")));
+                let result = if let Some(mode) = choice_of(&HDMI_MODE_BUTTONS, id) {
+                    s.change_display(|d| d.set_output(mode))
+                } else if let Some(power) = choice_of(&PANEL_BUTTONS, id) {
+                    s.change_display(|d| d.set_panel(power))
+                } else { return };
+                return self.report(result);
             }
             (Page::System, _) => {
                 let Some(on) = choice_of(&NUMBER_BUTTONS, id) else { return };
@@ -641,31 +639,35 @@ mod theme_tests {
     }
 
     #[test]
-    fn hdmi_mode_round_trips_with_the_system_words() {
-        use std::fs;
-        // The words and the default are MakepadOS's own (`rk3399_display::multi_head`).
-        let words = HdmiOutputMode::ALL.map(HdmiOutputMode::as_str);
-        assert_eq!(words, ["off", "scope-1080p", "makepados-desktop"], "persisted words");
-        assert_eq!(HdmiOutputMode::default(), HdmiOutputMode::MakepadOsDesktop, "default mode");
-        assert_eq!(HdmiOutputMode::parse("Scope"), None, "partial word");
-
-        let dir = std::env::temp_dir().join(format!("dso-hdmi-test-{}", std::process::id()));
-        let path = dir.join("hdmi-mode");
-        assert_eq!(HdmiOutputMode::read(&path), None, "a missing file is no mode");
-        fs::create_dir_all(&dir).unwrap();
-        for mode in HdmiOutputMode::ALL {
-            mode.save(&path).unwrap();
-            assert_eq!(fs::read_to_string(&path).unwrap(), format!("{}\n", mode.as_str()), "file of {mode:?}");
-            assert_eq!(HdmiOutputMode::read(&path), Some(mode), "{mode:?} reads back");
+    fn the_display_settings_are_the_services_and_never_a_copy() {
+        use rk3399_display::port::{OP_SET_OUTPUT, OP_SET_PANEL, OP_STATE, OP_VERSION, PORT_VERSION};
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static BITS: AtomicU32 = AtomicU32::new(0);
+        let start = DisplayState { output: HdmiOutputMode::MakepadOsDesktop, panel: PanelPower::On, panel_dark: false, monitor: true };
+        BITS.store(start.to_bits(), Ordering::Relaxed);
+        extern "C" fn service(op: u32, arg: u32) -> i64 {
+            let mut state = DisplayState::from_bits(BITS.load(Ordering::Relaxed)).unwrap();
+            match op {
+                OP_VERSION => return PORT_VERSION,
+                OP_STATE => return i64::from(state.to_bits()),
+                OP_SET_OUTPUT => state.output = HdmiOutputMode::from_u8(arg as u8).unwrap(),
+                OP_SET_PANEL => state.panel = if arg == 1 { PanelPower::Off } else { PanelPower::On },
+                _ => return -1,
+            }
+            BITS.store(state.to_bits(), Ordering::Relaxed);
+            0
         }
-        fs::write(&path, "hdmi\n").unwrap();
-        assert_eq!(HdmiOutputMode::read(&path), None, "an unknown word is no mode");
-
-        let mut state = Instrument::default();
-        assert_eq!(state.hdmi_mode, HdmiOutputMode::MakepadOsDesktop, "instrument default");
-        state.dirty = false;
-        state.set_hdmi_mode(HdmiOutputMode::MakepadOsDesktop).unwrap();
-        assert!(!state.dirty, "choosing the shown mode changes nothing");
-        fs::remove_dir_all(dir).unwrap();
+        let mut s = Instrument::default();
+        assert!(!s.follow_display() && s.change_display(|d| d.set_panel(PanelPower::Off)).is_err(), "no service on this machine");
+        s.display = DisplayPort::new(service);
+        s.dirty = false;
+        assert!(s.follow_display() && s.dirty && s.display_state == Some(start));
+        s.change_display(|d| d.set_output(HdmiOutputMode::Scope1080p)).unwrap();
+        s.change_display(|d| d.set_panel(PanelPower::Off)).unwrap();
+        assert_eq!(s.display_state, Some(DisplayState { output: HdmiOutputMode::Scope1080p, panel: PanelPower::Off, ..start }));
+        assert!(!s.follow_display());
+        // Another app's change, or a tap on the dark screen.
+        BITS.store(DisplayState { panel_dark: true, ..start }.to_bits(), Ordering::Relaxed);
+        assert!(s.follow_display() && s.display_state.unwrap().panel_dark);
     }
 }

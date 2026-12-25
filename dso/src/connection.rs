@@ -118,7 +118,15 @@ impl Connection {
     }
 
     pub fn start(self) -> Result<Capture, String> {
-        crate::screen_link::configure(!self.is_viewer(), self.screen);
+        use crate::screen_link::Side;
+        let side = match &self.source {
+            #[cfg(makepad_os)]
+            Source::DirectDho900 => Side::Scope,
+            Source::TcpStream(address) => Side::Lan(address.clone()),
+            _ if self.is_viewer() => Side::None,
+            _ => Side::Instrument,
+        };
+        crate::screen_link::configure(side, self.screen);
         match self.source {
             Source::Instrument(address) => {
                 match address.parse() {

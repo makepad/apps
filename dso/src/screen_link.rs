@@ -3,7 +3,7 @@
 use std::{
     collections::BTreeMap,
     io::{self, Read, Write},
-    net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
+    net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
     path::PathBuf,
     sync::{Arc, Condvar, Mutex, OnceLock},
     thread,
@@ -29,7 +29,28 @@ enum Role {
     Scope,
     Direct,
     Forwarded(PathBuf),
+    /// A viewer of a MakepadOS scope's LAN stream: its `host:port` here.
+    Lan(String),
 }
+
+/// Which side of the presentation link the capture's source makes this app.
+#[derive(Debug)]
+pub(crate) enum Side {
+    /// It reads an instrument over SCPI. On the stock scope's own panel it is the scope.
+    Instrument,
+    /// It reads the MakepadOS scope it runs on. Every other app, on the scope's HDMI desktop or
+    /// on the LAN, is its viewer.
+    #[cfg(any(makepad_os, test))]
+    Scope,
+    /// It views the LAN stream at `host:port`.
+    Lan(String),
+    /// It views a stream that has no presentation link of its own.
+    None,
+}
+
+/// The name a MakepadOS scope gives its viewers. They found it by address, as they found its
+/// stream and controls, so they need not know a serial number.
+const LAN_SCOPE: &str = "MakepadOS-DSO";
 
 #[derive(Clone)]
 struct View {
@@ -245,27 +266,40 @@ fn enable_on(link: &Link, enabled: bool) {
     }
 }
 
-/// Only the direct DSI scope process may own listeners. Desktop loopback
-/// captures (including SSH forwards) and desktop --remote never own one.
-pub(crate) fn configure(direct: bool, forwarded: Option<PathBuf>) {
+/// The link's role, and the address and name it starts with.
+fn role(side: Side, panel: bool, forwarded: Option<PathBuf>) -> (Role, Option<Ipv4Addr>, &'static str) {
+    match (side, forwarded) {
+        (_, Some(p)) => (Role::Forwarded(p), None, ""),
+        // On every address: loopback for the desktop's viewer, the rest for the LAN.
+        #[cfg(any(makepad_os, test))]
+        (Side::Scope, _) => (Role::Scope, Some(Ipv4Addr::UNSPECIFIED), LAN_SCOPE),
+        (Side::Lan(stream), _) => {
+            // The link is beside the stream, at the same host.
+            let host = stream.rsplit_once(':').map_or(stream.as_str(), |(host, _)| host);
+            (Role::Lan(format!("{host}:{PORT}")), None, "")
+        }
+        (Side::Instrument, _) if panel => (Role::Scope, None, ""),
+        (Side::Instrument, _) => (Role::Direct, None, ""),
+        (Side::None, _) => (Role::Offline, None, ""),
+    }
+}
+
+/// Only the app that is the scope owns listeners. Desktop loopback captures
+/// (including SSH forwards), stream viewers and desktop --remote never own one.
+pub(crate) fn configure(side: Side, forwarded: Option<PathBuf>) {
     let hardware = cfg!(target_os = "linux")
         && std::env::var_os("MAKEPAD_DSO_PANEL").as_deref()
             == Some(std::ffi::OsStr::new("/dev/ttyS0"))
         && std::env::var_os("MAKEPAD_DRM_CONNECTOR").as_deref()
             == Some(std::ffi::OsStr::new("DSI-1"));
-    let role = match (direct, hardware, forwarded) {
-        (_, _, Some(p)) => Role::Forwarded(p),
-        (true, true, _) => Role::Scope,
-        (true, false, _) => Role::Direct,
-        _ => Role::Offline,
-    };
+    let (role, address, serial) = role(side, hardware, forwarded);
     let link = global();
     {
         let mut s = link.state.lock().unwrap();
         s.role = role;
         s.endpoint = None;
-        s.serial.clear();
-        s.address = None;
+        s.serial = serial.into();
+        s.address = address;
         s.reset();
     }
     link.wake.notify_all();
@@ -352,6 +386,7 @@ fn valid_serial(serial: &[u8]) -> bool {
 enum Route {
     Listen(Option<Ipv4Addr>),
     Tcp(SocketAddr),
+    Host(String),
     Unix(PathBuf),
 }
 
@@ -363,6 +398,7 @@ fn route(s: &State) -> Option<Route> {
         Role::Scope if !s.serial.is_empty() => Some(Route::Listen(s.address)),
         Role::Direct => s.endpoint.map(Route::Tcp),
         Role::Forwarded(p) => Some(Route::Unix(p.clone())),
+        Role::Lan(host) => Some(Route::Host(host.clone())),
         _ => None,
     }
 }
@@ -380,7 +416,15 @@ fn supervise(link: Arc<Link>) {
             }
         };
         match path {
-            Route::Listen(ip) => listen(&link, generation, ip, &serial),
+            Route::Listen(ip) => listen(&link, generation, ip.map(|ip| (ip, PORT)), &serial),
+            // This thread may wait for the name's address.
+            Route::Host(host) => {
+                let sock = host.to_socket_addrs().ok().into_iter().flatten()
+                    .find_map(|addr| TcpStream::connect_timeout(&addr, RETRY).ok());
+                if let Some(sock) = sock {
+                    connect(&link, generation, Socket::Tcp(sock), &serial);
+                }
+            }
             Route::Tcp(addr) => {
                 if let Ok(sock) = TcpStream::connect_timeout(&addr, RETRY) {
                     connect(&link, generation, Socket::Tcp(sock), &serial);
@@ -401,7 +445,7 @@ fn supervise(link: Arc<Link>) {
     }
 }
 
-fn listen(link: &Arc<Link>, generation: u64, ip: Option<Ipv4Addr>, serial: &str) {
+fn listen(link: &Arc<Link>, generation: u64, at: Option<(Ipv4Addr, u16)>, serial: &str) {
     #[cfg(not(makepad_os))]
     let unix = endpoint::directory()
         .and_then(|p| endpoint::bind(&p, "screen"))
@@ -413,7 +457,7 @@ fn listen(link: &Arc<Link>, generation: u64, ip: Option<Ipv4Addr>, serial: &str)
             return;
         }
     }
-    let tcp = ip.and_then(|ip| TcpListener::bind((ip, PORT)).ok());
+    let tcp = at.and_then(|at| TcpListener::bind(at).ok());
     if let Some(l) = &tcp {
         if l.set_nonblocking(true).is_err() {
             return;
@@ -460,7 +504,7 @@ fn listen(link: &Arc<Link>, generation: u64, ip: Option<Ipv4Addr>, serial: &str)
                 .unwrap(),
         );
         // Retry an interface that was announced before it was bindable.
-        if tcp.is_none() && ip.is_some() && started.elapsed() >= RETRY {
+        if tcp.is_none() && at.is_some() && started.elapsed() >= RETRY {
             break;
         }
     }
@@ -546,7 +590,8 @@ fn hello(s: &mut Socket, serial: &str, authority: bool) -> io::Result<()> {
         Socket::Tcp(tcp) => tcp.peer_addr()?.ip() == tcp.local_addr()?.ip(),
     };
     if authority {
-        if name != serial.as_bytes() && !(forwarded && name.is_empty()) {
+        let unnamed = name.is_empty() && (forwarded || serial == LAN_SCOPE);
+        if name != serial.as_bytes() && !unnamed {
             return Err(invalid("unexpected scope identity"));
         }
         put(s, serial.as_bytes())?;
@@ -818,6 +863,84 @@ mod tests {
         wait_value(&viewer, b"CH3 grid while disconnected");
         assert!(poll_from(&host).is_none());
         stop(all);
+    }
+
+    #[test]
+    fn a_makepad_os_scope_is_the_authority_of_its_desktop_and_lan_viewers() {
+        let stream = |a: &str| Side::Lan(a.into());
+        assert_eq!(role(Side::Scope, false, None), (Role::Scope, Some(Ipv4Addr::UNSPECIFIED), LAN_SCOPE));
+        assert!(valid_serial(LAN_SCOPE.as_bytes()));
+        assert_eq!(role(stream("127.0.0.1:5558"), false, None).0, Role::Lan("127.0.0.1:5559".into()));
+        assert_eq!(role(stream("[2001:db8::7]:6000"), false, None).0, Role::Lan("[2001:db8::7]:5559".into()));
+        assert_eq!(role(stream("dso.example:5558"), false, Some("/s".into())).0, Role::Forwarded("/s".into()));
+        assert_eq!(role(Side::Instrument, true, None).0, Role::Scope);
+        assert_eq!(role(Side::Instrument, false, None).0, Role::Direct);
+        assert_eq!(role(Side::None, true, None).0, Role::Offline);
+    }
+
+    /// The panel's app, the desktop's window beside it and a viewer on the LAN, over their real
+    /// routes: they follow one another while the setting is on, each side can stop, and it
+    /// resumes with the scope's picture.
+    #[test]
+    fn screen_sync_follows_its_setting_between_a_scope_and_its_viewers() {
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let scope = link(Role::Scope);
+        scope.state.lock().unwrap().serial = LAN_SCOPE.into();
+        let host = Arc::clone(&scope);
+        let mut work = vec![thread::spawn(move || loop {
+            let (enabled, ended, generation) = {
+                let s = host.state.lock().unwrap();
+                (s.enabled, s.ended, s.generation)
+            };
+            if ended { return; }
+            if enabled { listen(&host, generation, Some((Ipv4Addr::UNSPECIFIED, port)), LAN_SCOPE); }
+            thread::sleep(Duration::from_millis(5));
+        })];
+        let viewers = [0, 1].map(|_| link(Role::Lan(format!("localhost:{port}"))));
+        for viewer in &viewers {
+            let viewer = Arc::clone(viewer);
+            work.push(thread::spawn(move || supervise(viewer)));
+        }
+        let [desktop, lan] = &viewers;
+        let until = |what: &str, done: &dyn Fn() -> bool| {
+            let limit = Instant::now() + Duration::from_secs(6);
+            while !done() {
+                assert!(Instant::now() < limit, "{what}");
+                thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let peers = |l: &Link| l.state.lock().unwrap().peers.values().filter(|p| p.ready).count();
+
+        put(&scope, b"scope: grid");
+        until("both joined", &|| peers(desktop) == 1 && peers(lan) == 1);
+        for viewer in &viewers { wait_value(viewer, b"scope: grid"); }
+        put(desktop, b"desktop: FFT");
+        wait_value(&scope, b"desktop: FFT");
+        wait_value(lan, b"desktop: FFT");
+        put(&scope, b"scope: meter");
+        for viewer in &viewers { wait_value(viewer, b"scope: meter"); }
+
+        // One viewer stops alone.
+        enable_on(lan, false);
+        until("the viewer left", &|| peers(&scope) == 1 && lan.state.lock().unwrap().peers.is_empty());
+        put(&scope, b"scope: rows");
+        wait_value(desktop, b"scope: rows");
+        assert!(poll_from(lan).is_none());
+        // The scope stops: nobody is connected and an edit stays where it was made.
+        enable_on(&scope, false);
+        until("all left", &|| peers(&scope) == 0 && peers(desktop) == 0);
+        put(desktop, b"desktop: alone");
+        thread::sleep(Duration::from_millis(100));
+        assert!(poll_from(&scope).is_none() && poll_from(desktop).is_none());
+        // On again: the scope's picture, not what a viewer did meanwhile.
+        enable_on(&scope, true);
+        enable_on(lan, true);
+        put(&scope, b"scope: again");
+        until("both back", &|| peers(desktop) == 1 && peers(lan) == 1);
+        for viewer in &viewers { wait_value(viewer, b"scope: again"); }
+
+        for link in viewers.iter().chain([&scope]) { link.end(); }
+        for work in work { work.join().unwrap(); }
     }
 
     #[test]

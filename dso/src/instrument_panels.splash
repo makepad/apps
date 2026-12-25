@@ -21,7 +21,7 @@ let SettingsLink = Choice{
     draw_text.text_style: theme.font_regular{font_size: 14}
     draw_bg +: {pixel: fn(){
         let size = self.rect_size
-        let sdf = Sdf2d.viewport(self.pos * size)
+        let sdf = Sdf2d.viewport_px(self.pos * size, self.draw_pass.dpi_factor)
         let tint = mix(self.theme_glass.rgb, vec3(1.0), 0.065 + self.hover * 0.035 + self.down * 0.085)
         sdf.box(0.5, 0.5, size.x - 1.0, size.y - 1.0, 10.0)
         sdf.fill(vec4(tint, 0.94))
@@ -43,7 +43,9 @@ let InputSwitch = ToggleFlat{
     draw_bg +: {
         signal: instance(#x98ddcc) size: 24.0 pill_aspect: 1.833333 border_size: 0.0 knob_inset: 0.0
         pixel: fn(){
-            let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+            // The pass's own density: an edge width read from neighbouring pixels breaks on Mali
+            // where the two triangles of the quad meet, across the knob.
+            let sdf = Sdf2d.viewport_px(self.pos * self.rect_size, self.draw_pass.dpi_factor)
             let c = self.rect_size * 0.5
             let width = self.size * self.pill_aspect
             let t = mix(mix(self.active, self.drag_pos, self.drag), 0.5, self.mixed)

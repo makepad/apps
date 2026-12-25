@@ -10,7 +10,7 @@ let ChannelUnit = SolidView{width: Fill height: 52 flow: Right
         pixel: fn(){
             let size = self.rect_size
             let p = self.pos * size
-            let sdf = Sdf2d.viewport(p)
+            let sdf = Sdf2d.viewport_px(p, self.draw_pass.dpi_factor)
             let ink = mix(vec3(0.48, 0.56, 0.58), self.signal.rgb, self.selected)
             let body = mix(self.theme_glass.rgb * 0.74, self.signal.rgb * 0.25, self.selected)
             let crown = 0.09 * (1.0 - smoothstep(0.0, 0.55, self.pos.y))
@@ -30,7 +30,7 @@ let InputTab = Choice{
     draw_bg +: {
         pixel: fn(){
             let size = self.rect_size
-            let sdf = Sdf2d.viewport(self.pos * size)
+            let sdf = Sdf2d.viewport_px(self.pos * size, self.draw_pass.dpi_factor)
             sdf.box(3.5, 4.0, size.x - 7.0, size.y - 8.0, 4.0)
             sdf.fill_keep(vec4(1.0, 1.0, 1.0, 0.055 * self.hover + 0.10 * self.down))
             sdf.stroke(vec4(1.0, 1.0, 1.0, 0.72 * self.focus), 1.0)
@@ -43,7 +43,7 @@ let CloseKey = Choice{
     draw_text +: {color: #x00000000 color_hover: #x00000000 color_down: #x00000000 color_focus: #x00000000}
     draw_bg +: {pixel: fn(){
         let size = self.rect_size
-        let sdf = Sdf2d.viewport(self.pos * size)
+        let sdf = Sdf2d.viewport_px(self.pos * size, self.draw_pass.dpi_factor)
         let face = glass_lens(self.pos, size, 22.0, 0.0, self.hover, self.down, 0.0, self.theme_glass, self.theme_accent)
         let mid = size * 0.5 + vec2(0.0, self.down * 0.7)
         sdf.move_to(mid.x - 6.0, mid.y - 6.0)

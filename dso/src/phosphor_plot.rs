@@ -38,9 +38,58 @@ fn light_columns(mask: &mut [u8], width: usize, x: (f32, f32), top: f32, bottom:
     }
 }
 
+/// The stamps kept on the GPU: a pass that is never cleared draws each new sweep over the last
+/// ones. A browser copies every upload to its GPU process, and a sweep that swings over the
+/// whole plot dirties most of the image's rows.
+struct DrawnStamps {
+    pass: DrawPass,
+    list: DrawList2d,
+    /// The sweep to draw: columns from and to, rows from and to.
+    spans: Vec<[usize; 4]>,
+}
+
+impl DrawnStamps {
+    fn wanted(cx: &Cx) -> bool { cfg!(target_arch = "wasm32") && cx.gpu_info().float_color_targets }
+
+    /// The image itself, zero everywhere.
+    fn new(cx: &mut Cx, width: usize, height: usize) -> (Texture, Self) {
+        let texture = Texture::new_with_format(cx, TextureFormat::RenderRf32 { size: TextureSize::Fixed { width, height }, initial: true });
+        texture.set_transient(cx, false);
+        let pass = DrawPass::new_with_name(cx, "phosphor stamps");
+        pass.set_color_texture(cx, &texture, DrawPassClearColor::InitWith(vec4(0.0, 0.0, 0.0, 0.0)));
+        pass.set_size(cx, dvec2(width as f64, height as f64));
+        (texture, Self { pass, list: DrawList2d::new(cx), spans: Vec::new() })
+    }
+
+    fn add(&mut self, col: usize, start: usize, stop: usize) {
+        match self.spans.last_mut() {
+            Some([_, to, top, bottom]) if *to == col && (*top, *bottom) == (start, stop) => *to = col + 1,
+            _ => self.spans.push([col, col + 1, start, stop]),
+        }
+    }
+
+    fn draw(&mut self, cx: &mut Cx2d, sweep: &mut DrawPhosphorSweep, stamp: f32, width: usize, height: usize) {
+        cx.make_child_pass(&self.pass);
+        cx.begin_pass(&self.pass, Some(1.0));
+        self.list.begin_always(cx);
+        cx.begin_root_turtle(dvec2(width as f64, height as f64), Layout::flow_overlay());
+        sweep.stamp = stamp;
+        sweep.begin_many_instances(cx);
+        for [from, to, top, bottom] in self.spans.drain(..) {
+            sweep.draw_abs(cx, rectangle(from as f64, top as f64, (to - from) as f64, (bottom - top) as f64));
+        }
+        sweep.end_many_instances(cx);
+        cx.end_pass_sized_turtle();
+        self.list.end(cx);
+        cx.end_pass(&self.pass);
+    }
+}
+
 pub(super) struct PhosphorHistory {
     calibration: PlotCalibration,
     texture: Texture,
+    /// Vector sweeps where `texture` is drawn, not uploaded.
+    drawn: Option<DrawnStamps>,
     // Graded samples store a full-resolution count, vectors a soft R8 image
     // of the latest sweep. Sample dots leave this filtered binding unused.
     detail: Texture,
@@ -59,9 +108,14 @@ pub(super) struct PhosphorHistory {
 impl PhosphorHistory {
     fn new(cx: &mut Cx, calibration: PlotCalibration, origin: Instant, epoch: u64, sample_source: Option<(crate::spectrum::SampleSource, usize)>, graded: bool, dot_radius: usize) -> Self {
         let (width, height) = (calibration.columns, calibration.rows);
-        let texture = Texture::new_with_format(cx, TextureFormat::VecRf32 {
-            width, height, data: Some(vec![0.0; width * height]), updated: TextureUpdated::Full,
-        });
+        let (texture, drawn) = if !graded && sample_source.is_none() && DrawnStamps::wanted(cx) {
+            let (texture, drawn) = DrawnStamps::new(cx, width, height);
+            (texture, Some(drawn))
+        } else {
+            (Texture::new_with_format(cx, TextureFormat::VecRf32 {
+                width, height, data: Some(vec![0.0; width * height]), updated: TextureUpdated::Full,
+            }), None)
+        };
         let detail = Texture::new_with_format(cx, if graded {
             TextureFormat::VecBGRAu8_32 {
                 width, height, data: Some(vec![0; width * height]), updated: TextureUpdated::Full,
@@ -73,7 +127,7 @@ impl PhosphorHistory {
             }
         });
         Self {
-            calibration, texture, detail, graded, dot_radius, sample_source, observations: 0, clock: crate::persistence::Clock::new(origin), epoch, record: None, latest_stamp: 0.0,
+            calibration, texture, drawn, detail, graded, dot_radius, sample_source, observations: 0, clock: crate::persistence::Clock::new(origin), epoch, record: None, latest_stamp: 0.0,
             row_stamps: vec![0.0; height], latest_rows: 0..0,
         }
     }
@@ -87,7 +141,7 @@ impl PhosphorHistory {
         self.latest_stamp = stamp;
         let (width, height) = (self.calibration.columns, self.calibration.rows);
         let pixel = self.calibration.pixel;
-        let mut data = self.texture.take_vec_f32(cx);
+        let mut data = if self.drawn.is_some() { Vec::new() } else { self.texture.take_vec_f32(cx) };
         let mut counts = self.graded.then(|| self.detail.take_vec_u32(cx));
         if counts.is_some() { self.observations += 1; }
         let mut first = height;
@@ -146,7 +200,8 @@ impl PhosphorHistory {
                 });
                 first = first.min(start);
                 end = end.max(stop);
-                for y in start..stop { data[y * width + col] = stamp; }
+                if let Some(drawn) = &mut self.drawn { drawn.add(col, start, stop); }
+                else { for y in start..stop { data[y * width + col] = stamp; } }
             });
             if let Some(part) = lit { light(part); }
             self.detail.put_back_vec_u8(cx, mask, None);
@@ -157,6 +212,7 @@ impl PhosphorHistory {
         } else {
             self.latest_rows = 0..0;
         }
+        if self.drawn.is_some() { return; }
         // DHO flat traces usually touch very few rows. The retained texture
         // uploads those rows on acquisition and needs no writes during decay.
         let dirty = if first < end {
@@ -263,6 +319,11 @@ impl DsoPlot {
         let stopped = !frame.running || browsing;
         let now = history.clock.advance(if browsing { frame.received_at } else { Instant::now() }, stopped);
         history.deposit(cx, plot, frame);
+        if let Some(drawn) = history.drawn.as_mut().filter(|drawn| !drawn.spans.is_empty()) {
+            self.draw_rect.end_many_instances(cx);
+            drawn.draw(cx, &mut self.draw_phosphor_sweep, history.latest_stamp, history.calibration.columns, height);
+            self.draw_rect.begin_many_instances(cx);
+        }
         let last_only = minimum || stopped && !self.appearance.hold_history;
         if last_only && !sampled {
             return FrontStroke::Live;

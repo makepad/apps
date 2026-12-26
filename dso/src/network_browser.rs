@@ -25,8 +25,7 @@ fn own_address(host_ip: Option<Ipv4Addr>) -> Option<Ipv4Addr> {
 }
 
 fn named_address() -> Option<String> {
-    let port = web_remote::served_port().filter(|_| lan_api::hub().named())?;
-    Some(web_remote::named_url(lan_api::WEB_NAME, port))
+    if lan_api::hub().named() { remote().address_at(lan_api::WEB_NAME) } else { None }
 }
 
 fn clock(until: Instant) -> String {

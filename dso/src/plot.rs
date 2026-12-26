@@ -195,6 +195,13 @@ script_mod! {
         }
     }
 
+    // One sweep's stamp in the retained exposure image.
+    set_type_default() do #(DrawPhosphorSweep::script_shader(vm)){
+        ..mod.draw.DrawQuad
+        color_format: @Rf32
+        pixel: fn() { return vec4(self.stamp, 0.0, 0.0, 1.0) }
+    }
+
     set_type_default() do #(DrawPhosphor::script_shader(vm)){
         ..mod.draw.DrawQuad,
         ..HalfInk
@@ -593,6 +600,13 @@ pub struct DrawPhaseStroke {
 
 #[derive(Script, ScriptHook)]
 #[repr(C)]
+pub struct DrawPhosphorSweep {
+    #[deref] draw_super: DrawQuad,
+    #[live] stamp: f32,
+}
+
+#[derive(Script, ScriptHook)]
+#[repr(C)]
 pub struct DrawPhosphor {
     #[deref] draw_super: DrawQuad,
     #[live] ink: Vec4f,
@@ -673,6 +687,7 @@ pub struct DsoPlot {
     #[rust] applied_theme: Option<crate::display_appearance::Theme>,
     #[rust] appearance: crate::display_appearance::Appearance,
     #[live] draw_phosphor: DrawPhosphor,
+    #[live] draw_phosphor_sweep: DrawPhosphorSweep,
     #[rust] phosphor: [Option<PhosphorHistory>; 4],
     #[rust] camera: Camera,
     #[rust] controls: surface_plot::HistoryControls,
@@ -2379,6 +2394,7 @@ mod pane_tests {
                     ("stroke", script_eval!(vm, {mod.shader.test_compile_draw_source(mod.draw.DsoStroke, #(backend.to_string()), false)})),
                     ("phase", script_eval!(vm, {mod.shader.test_compile_draw_source(mod.draw.DsoPhaseStroke, #(backend.to_string()), false)})),
                     ("fading", script_eval!(vm, {mod.shader.test_compile_draw_source(mod.widgets.DsoPlot.draw_fading_stroke, #(backend.to_string()), false)})),
+                    ("phosphor sweep", script_eval!(vm, {mod.shader.test_compile_draw_source(mod.widgets.DsoPlot.draw_phosphor_sweep, #(backend.to_string()), false)})),
                     ("phosphor", script_eval!(vm, {mod.shader.test_compile_draw_source(mod.widgets.DsoPlot.draw_phosphor, #(backend.to_string()), false)})),
                     ("spectrum", script_eval!(vm, {mod.shader.test_compile_draw_source(mod.widgets.DsoPlot.draw_spectrum, #(backend.to_string()), false)})),
                     ("spectrogram", script_eval!(vm, {mod.shader.test_compile_draw_source(mod.widgets.DsoPlot.draw_spectrogram, #(backend.to_string()), false)})),

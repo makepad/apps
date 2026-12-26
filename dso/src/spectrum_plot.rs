@@ -1,6 +1,6 @@
 //! Calibrated, one-sided dBV RMS spectrum and scrolling time-frequency history.
 //! Each displayed column keeps the extrema of every FFT bin that falls into it.
-use super::surface_plot::{ring_slot, SpectrumView, FRONT_TO_BACK};
+use super::surface_plot::{ring_slot, SpectrumView, StripOrder};
 use super::{rectangle, DrawWaterfall, DrawSpectrumTrace, DsoPlot};
 use crate::{capture::{Channel, Coupling, Frame, TriggerStatus}, spectrum::{CompareMode, Comparison, Spectrum}};
 use makepad_widgets::*;
@@ -144,9 +144,10 @@ struct PanelRibbons {
     current: Vec<Knot>,
     geometry: Geometry,
     by_slot: Vec<Vec<u32>>,
-    indices: Vec<u32>,
+    order: StripOrder,
     vertices: Vec<f32>,
-    dirty: bool,
+    /// Sweeps since the strips were last put in order.
+    fresh: usize,
 }
 
 impl PanelRibbons {
@@ -156,7 +157,7 @@ impl PanelRibbons {
         geometry.resize_vertices_f32(cx, capacity * slot_vertices * 2);
         Self { columns, stride: bins.next_power_of_two(), slot_vertices, geometry,
             previous: Vec::new(), current: Vec::new(), by_slot: vec![Vec::new(); capacity],
-            indices: Vec::new(), vertices: Vec::new(), dirty: false }
+            order: StripOrder::new(3 * slot_vertices, capacity), vertices: Vec::new(), fresh: 0 }
     }
 
     fn deposit(&mut self, cx: &mut Cx, slot: usize, bins: &[f32]) {
@@ -174,22 +175,17 @@ impl PanelRibbons {
                 v[0] += v[0].signum() * (slot * self.stride) as f32;
             }
             self.geometry.update_vertex_slice_f32(cx, base * 2, &self.vertices);
-            self.dirty = true;
+            self.fresh += 1;
         }
         std::mem::swap(&mut self.current, &mut self.previous);
     }
 
     fn batch(&mut self, cx: &mut Cx, next: usize, count: usize) -> GeometryId {
-        if self.dirty {
-            self.indices.clear();
-            let total = count.saturating_sub(1);
-            for step in 0..total {
-                let rank = if FRONT_TO_BACK { step } else { total - 1 - step };
-                let slot = ring_slot(next, self.by_slot.len(), rank);
-                self.indices.extend_from_slice(&self.by_slot[slot]);
-            }
-            self.geometry.update_indices_with_recycled_buffer(cx, &mut self.indices);
-            self.dirty = false;
+        if self.fresh > 0 {
+            let by_slot = &self.by_slot;
+            self.order.lay(cx, &self.geometry, count.saturating_sub(1), self.fresh == 1,
+                |rank, indices| indices.extend_from_slice(&by_slot[ring_slot(next, by_slot.len(), rank)]));
+            self.fresh = 0;
         }
         self.geometry.geometry_id()
     }
@@ -1219,11 +1215,11 @@ mod scroll_tests {
             let count = (sweep + 1).min(24);
             let gid = ribbons.batch(&mut cx, (sweep + 1) % 24, count);
             let v = cx.geometries[gid].vertices.as_f32().unwrap();
-            let indices = cx.geometries[gid].indices.as_u32().unwrap();
-            assert_eq!(indices.len(), (count - 1) * 6 * 12);
-            for (rank, strip) in indices.chunks_exact(6 * 12).enumerate() {
+            let strips = crate::plot::surface_plot::tests::strips_drawn(cx.geometries[gid].indices.as_u32().unwrap(), 3 * ribbons.slot_vertices);
+            assert!(strips.len() == count - 1 && strips.iter().all(|strip| strip.len() == 6 * 12));
+            for (rank, strip) in strips.into_iter().enumerate() {
                 let mut found = [[false; 13]; 2];
-                for &index in strip {
+                for index in strip {
                     let i = 2 * index as usize;
                     let edge = usize::from(v[i] < 0.0);
                     let address = v[i].abs() as usize - 1;

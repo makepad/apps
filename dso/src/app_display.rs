@@ -205,8 +205,10 @@ impl App {
         // Only the DSO that reads the instrument has its stream to pass on. One started beside
         // the instrument's own leaves the usual port to it.
         #[cfg(not(target_arch = "wasm32"))]
-        match web_remote::port(std::env::args().skip(1), std::env::var("MAKEPAD_DSO_WEB_PORT").ok(), if lane { 0 } else { web_remote::WEB_PORT }) {
-            Ok(port) if !state.viewer => web_remote::serve(port),
+        let usual = if lane { web_remote::Ports::NONE } else { web_remote::Ports::usual(cfg!(makepad_os)) };
+        #[cfg(not(target_arch = "wasm32"))]
+        match web_remote::Ports::chosen(&std::env::args().skip(1).collect::<Vec<_>>(), |name| std::env::var(name).ok(), usual) {
+            Ok(ports) if !state.viewer => web_remote::serve(ports),
             Ok(_) => {}
             Err(reason) => state.startup_error = reason,
         }

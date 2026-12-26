@@ -381,6 +381,52 @@ impl DrawWaterfall {
     }
 }
 
+/// The indices of a history's strips in drawing order, newest first where strips are drawn front
+/// to back. A sweep writes its own strip before the others and blanks the oldest: the rest stay
+/// where they are, on the GPU too, until the room in front is used up.
+pub(super) struct StripOrder {
+    /// Indices each strip has room for; those it does not need draw nothing.
+    room: usize,
+    /// Blank strips in front after all are laid out anew.
+    spare: usize,
+    head: usize,
+    count: usize,
+    indices: Vec<u32>,
+}
+
+impl StripOrder {
+    /// Back to front, every sweep moves all the strips.
+    pub(super) fn new(room: usize, strips: usize) -> Self {
+        Self { room, spare: if FRONT_TO_BACK { strips.div_ceil(4) } else { 0 }, head: 0, count: 0, indices: Vec::new() }
+    }
+
+    /// Orders `count` strips. `strip` appends the indices of the one of a rank, 0 the newest.
+    /// `one_sweep` says that only the newest was added since the last time.
+    pub(super) fn lay(&mut self, cx: &mut Cx, geometry: &Geometry, count: usize, one_sweep: bool, strip: impl Fn(usize, &mut Vec<u32>)) {
+        let room = self.room;
+        self.indices.clear();
+        if one_sweep && self.head > 0 && (self.count..=self.count + 1).contains(&count) {
+            self.head -= 1;
+            strip(0, &mut self.indices);
+            self.indices.resize(room, 0);
+            geometry.update_index_slice_u32(cx, self.head * room, &self.indices);
+            if count == self.count {
+                self.indices.fill(0);
+                geometry.update_index_slice_u32(cx, (self.head + count) * room, &self.indices);
+            }
+        } else {
+            self.head = self.spare;
+            self.indices.resize(self.spare * room, 0);
+            for step in 0..count {
+                strip(if FRONT_TO_BACK { step } else { count - 1 - step }, &mut self.indices);
+                self.indices.resize((self.spare + step + 1) * room, 0);
+            }
+            geometry.update_indices_with_recycled_buffer(cx, &mut self.indices);
+        }
+        self.count = count;
+    }
+}
+
 struct StripCache {
     slots: usize,
     dirty: Vec<bool>,
@@ -416,18 +462,24 @@ impl StripCache {
         self.dirty[next] = true;
     }
 
-    /// Writes each changed strip to its fixed slot. Indices give the active front-to-back order.
-    /// Returns whether indices changed and how many strips were rebuilt.
+    /// The indices of the strip of a rank, 0 the newest.
+    fn strip(&self, next: usize, rank: usize) -> std::ops::Range<u32> {
+        let near = ring_slot(next, self.slots, rank);
+        let base = (near * self.max_strip_verts) as u32;
+        base..base + self.slot_vert_counts[near] as u32
+    }
+
+    /// Writes each changed strip to its fixed slot. Returns whether the strips changed, and
+    /// whether only by those of one more sweep.
     fn sync(
         &mut self,
         rows: &[f32],
         next: usize,
         len: usize,
-        indices: &mut Vec<u32>,
         mut write_slot: impl FnMut(usize, &[f32]),
-    ) -> (bool, usize) {
+    ) -> (bool, bool) {
         let stride = rows.len() / self.slots;
-        let mut retessellated = 0usize;
+        let (mut newest, mut older) = (false, false);
 
         for rank in 1..len {
             let far = ring_slot(next, self.slots, rank);
@@ -440,45 +492,30 @@ impl StripCache {
                 self.slot_vert_counts[near] = self.scratch.len() / 8;
                 write_slot(near, &self.scratch);
                 self.dirty[near] = false;
-                retessellated += 1;
+                if rank == 1 { newest = true } else { older = true }
             }
         }
 
-        let order_changed = self.assembled != Some((next, len));
-        let geom_changed = retessellated > 0 || order_changed;
-        if geom_changed {
-            indices.clear();
-            let count = len.saturating_sub(1);
-            for step in 0..count {
-                let rank = if FRONT_TO_BACK { step + 1 } else { len - 1 - step };
-                let near = ring_slot(next, self.slots, rank - 1);
-                let base = (near * self.max_strip_verts) as u32;
-                indices.extend(base..base + self.slot_vert_counts[near] as u32);
-            }
-            self.assembled = Some((next, len));
-        }
-
-        (geom_changed, retessellated)
+        let before = self.assembled.replace((next, len));
+        let one_sweep = newest && !older
+            && before.is_some_and(|(at, count)| (at + 1) % self.slots == next && (count == len || count + 1 == len));
+        (newest || older || before != self.assembled, one_sweep)
     }
 }
 
 pub(super) struct PanelSurface {
     geometry: Geometry,
     cache: StripCache,
-    indices: Vec<u32>,
+    order: StripOrder,
 }
 
 impl PanelSurface {
     pub(super) fn new(cx: &mut Cx, slots: usize, bins: usize) -> Self {
         let cache = StripCache::new(slots, bins);
-        let max_verts = slots.saturating_sub(1) * cache.max_strip_verts;
         let geometry = Geometry::new(cx);
         geometry.resize_vertices_f32(cx, slots * cache.max_strip_floats);
-        Self {
-            geometry,
-            cache,
-            indices: Vec::with_capacity(max_verts),
-        }
+        let order = StripOrder::new(cache.max_strip_verts, slots);
+        Self { geometry, cache, order }
     }
 
     pub(super) fn invalidate(&mut self, slot: usize) {
@@ -493,11 +530,12 @@ impl PanelSurface {
         len: usize,
     ) -> GeometryId {
         let slot_floats = self.cache.max_strip_floats;
-        let (geom_changed, _) = self.cache.sync(rows, next, len, &mut self.indices, |slot, data| {
+        let (changed, one_sweep) = self.cache.sync(rows, next, len, |slot, data| {
             self.geometry.update_vertex_slice_f32(cx, slot * slot_floats, data);
         });
-        if geom_changed {
-            self.geometry.update_indices_with_recycled_buffer(cx, &mut self.indices);
+        if changed {
+            let cache = &self.cache;
+            self.order.lay(cx, &self.geometry, len.saturating_sub(1), one_sweep, |rank, indices| indices.extend(cache.strip(next, rank)));
         }
         self.geometry.geometry_id()
     }
@@ -536,7 +574,7 @@ fn surface_strip(near: &[f32], far: &[f32], slot: f32, indices: &mut Vec<u32>, v
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn controls_in(pane: Rect) -> (HistoryControls, RotateGizmo) {
@@ -831,7 +869,6 @@ mod tests {
         let mut cache = StripCache::new(slots, detail_bins);
         let slot_floats = cache.max_strip_floats;
         let mut fixed_vb = vec![0.0; slots * slot_floats];
-        let mut batch_i = Vec::new();
         let (mut ref_near, mut ref_far) = (vec![0.0f32; detail_bins * 4], vec![0.0f32; detail_bins * 4]);
 
         for sweep in 0..50usize {
@@ -859,19 +896,20 @@ mod tests {
             if len <= 1 {
                 continue;
             }
-            let (geom_changed, retessellated) =
-                cache.sync(&stored_rows, next, len, &mut batch_i, |slot, data| {
-                    let start = slot * slot_floats;
-                    fixed_vb[start..start + data.len()].copy_from_slice(data);
-                });
-            assert!(geom_changed);
+            let mut retessellated = 0;
+            let (changed, one_sweep) = cache.sync(&stored_rows, next, len, |slot, data| {
+                let start = slot * slot_floats;
+                fixed_vb[start..start + data.len()].copy_from_slice(data);
+                retessellated += 1;
+            });
+            assert!(changed && one_sweep == (sweep >= 2), "sweep {sweep}");
             if sweep >= 2 {
                 assert_eq!(retessellated, 1, "sweep {sweep}: only the newly-arrived strip should re-tessellate");
             }
 
             // Steady-state frame with no new acquisition must perform zero work.
-            let (g2, r2) = cache.sync(&stored_rows, next, len, &mut batch_i, |_, _| panic!("unchanged strip write"));
-            assert!(!g2 && r2 == 0, "sweep {sweep}: unchanged frame must not rebuild");
+            let again = cache.sync(&stored_rows, next, len, |_, _| panic!("unchanged strip write"));
+            assert_eq!(again, (false, false), "sweep {sweep}: unchanged frame must not rebuild");
 
             // Reference: build every strip independently in exact front-to-back rank order.
             let (mut ref_v, mut ref_i) = (Vec::new(), Vec::new());
@@ -891,8 +929,18 @@ mod tests {
                 }
             }
 
+            let batch_i: Vec<u32> = (0..len - 1).flat_map(|rank| cache.strip(next, rank)).collect();
             assert_indexed_surface(&fixed_vb, &batch_i, &ref_v);
         }
+    }
+
+    /// The strips that draw something, without their blank room.
+    pub(in super::super) fn strips_drawn(indices: &[u32], room: usize) -> Vec<Vec<u32>> {
+        indices.chunks_exact(room).map(|strip| {
+            let used = strip.chunks_exact(3).take_while(|corners| **corners != [0; 3]).count() * 3;
+            assert!(strip[used..].iter().all(|&index| index == 0));
+            strip[..used].to_vec()
+        }).filter(|strip| !strip.is_empty()).collect()
     }
 
     fn assert_indexed_surface(vertices: &[f32], indices: &[u32], reference: &[f32]) {
@@ -939,10 +987,14 @@ mod tests {
             let full = g.dirty_vertices;
             let mut uploaded: usize = g.dirty_vertex_ranges.drain(..).map(|r| r.len()).sum();
             if full { uploaded = g.vertices.byte_len(); }
+            let order_uploaded: usize = if g.dirty_indices { g.indices.as_bytes().len() } else { g.dirty_index_ranges.iter().map(|r| r.len()).sum() };
+            g.dirty_index_ranges.clear();
             g.dirty_vertices = false;
             g.dirty_indices = false;
             g.dirty = false;
-            let indices = g.indices.as_u32().unwrap();
+            let room = panel.cache.max_strip_verts;
+            assert!(order_uploaded == if sweep % 9 == 0 { (slots - 1 + 8) * room * 4 } else { 2 * room * 4 }, "sweep {sweep}: {order_uploaded}");
+            let indices = &strips_drawn(g.indices.as_u32().unwrap(), room).concat();
             let vertices = g.vertices.as_f32().unwrap();
             if sweep >= 2 {
                 let full_active_vb_bytes = indices.len() * 8 * 4;

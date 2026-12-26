@@ -72,7 +72,11 @@ impl MatchEvent for App {
             }
             if let Some(up) = stage.finger_up(actions) {
                 let tap = is_tap(&up) && self.pane_accepts_input(cx, up.abs);
-                let consumed = plot.as_mut().is_some_and(|plot| plot.finish_swipe(cx, up.abs, Some(up.digit_id), up.cancelled, tap));
+                let rotate_taps = if up.was_tap() { up.tap_count } else { 0 };
+                let consumed = plot.as_mut().is_some_and(|plot| {
+                    plot.release_rotate(cx, up.abs, up.digit_id, rotate_taps, up.cancelled)
+                        || plot.finish_swipe(cx, up.abs, Some(up.digit_id), up.cancelled, tap)
+                });
                 if tap && !consumed && self.scope_stage.is_none() { inst(cx).plot_tap(up.time, up.abs); }
             }
             // The other panes of the scope screen open Settings with the same double tap.

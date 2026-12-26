@@ -624,7 +624,7 @@ fn serve_on(
             true
         });
         if let Some(announcer) = &mut announcer {
-            announcer.tick(crate::web_remote::served_port());
+            announcer.tick(crate::web_remote::http_port());
         }
         if refreshed.elapsed() >= REFRESH {
             refreshed = Instant::now();

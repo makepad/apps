@@ -11,16 +11,53 @@ use makepad_wasm_remote::{
     host::BundleHost,
     pack::{keep_wire_forms, PackProfile},
     rtc::{LinkState, RtcConfig, RtcHost},
-    server::{page_url, WebServer},
+    server::{Scheme, WebServer},
     session::{LinkOut, RemoteApp, Session, LINES, LIVE},
+    tls::{Names, SelfSigned},
 };
-use makepad_widgets::{log, SignalToUI};
+use makepad_widgets::{log, makepad_platform::home::app_state_home, SignalToUI};
 use std::{io, net::Ipv4Addr, path::{Path, PathBuf}, sync::{Arc, Mutex, OnceLock}, thread, time::Duration};
 
-/// The instrument serves where a browser looks without being told. A desktop leaves port 80,
-/// which needs root on some systems, alone.
-const fn default_port(instrument: bool) -> u16 { if instrument { 80 } else { 8080 } }
-pub(crate) const WEB_PORT: u16 = default_port(cfg!(makepad_os));
+/// Where the panel is served; 0 is not at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Ports {
+    /// The page over HTTPS. A browser gives only such a page WebGPU and worker threads, and
+    /// Safari runs one from the local network in the clear without compiling its code.
+    pub(crate) https: u16,
+    /// Leads to the HTTPS page. Without one, the page itself.
+    pub(crate) http: u16,
+}
+
+impl Ports {
+    pub(crate) const NONE: Self = Self { https: 0, http: 0 };
+
+    /// The instrument serves where a browser looks without being told. A desktop leaves the
+    /// ports under 1024, which need root on some systems, alone.
+    pub(crate) const fn usual(instrument: bool) -> Self {
+        if instrument { Self { https: 443, http: 80 } } else { Self { https: 8443, http: 8080 } }
+    }
+
+    /// `--web-port` and `--web-tls-port`, or `MAKEPAD_DSO_WEB_PORT` and `MAKEPAD_DSO_WEB_TLS_PORT`,
+    /// else those of `usual`. Port 0 for the first alone turns both off, as it always has.
+    pub(crate) fn chosen(args: &[String], env: impl Fn(&str) -> Option<String>, usual: Self) -> Result<Self, String> {
+        let port = |option: &str, var: &str| option_value(args, option).or_else(|| env(var))
+            .map(|value| value.trim().parse().map_err(|_| format!("{option} expects a port number, not {value:?}"))).transpose();
+        let http = port("--web-port", "MAKEPAD_DSO_WEB_PORT")?;
+        let https = port("--web-tls-port", "MAKEPAD_DSO_WEB_TLS_PORT")?;
+        Ok(Self { https: https.unwrap_or(if http == Some(0) { 0 } else { usual.https }), http: http.unwrap_or(usual.http) })
+    }
+}
+
+/// The last value given for an option, as `--name value` or `--name=value`.
+fn option_value(args: &[String], name: &str) -> Option<String> {
+    let (mut args, mut chosen) = (args.iter(), None);
+    while let Some(arg) = args.next() {
+        if arg == name { chosen = Some(args.next().cloned().unwrap_or_default()); }
+        else if let Some(value) = arg.strip_prefix(name).and_then(|rest| rest.strip_prefix('=')) { chosen = Some(value.into()); }
+    }
+    chosen
+}
+
 /// The page a scanned link opens. It serves only the static files of `rtc::PEER_PAGE` and the
 /// mailbox the two ends find each other by; nothing of the instrument passes through it.
 const PEER_PAGE: &str = "https://makepad.nl/remote/";
@@ -92,19 +129,34 @@ fn precompile_one(spec: &'static BundleSpec, dir: &Path, chosen: Option<&str>, s
     std::fs::metadata(dir.join(&br)).map(|file| file.len()).map_err(|e| format!("{br}: {e}"))
 }
 
-/// The port of `--web-port` or `MAKEPAD_DSO_WEB_PORT`, else `default`; 0 turns the web server off.
-pub(crate) fn port(mut args: impl Iterator<Item = String>, env: Option<String>, default: u16) -> Result<u16, String> {
-    let mut chosen = env;
-    while let Some(arg) = args.next() {
-        if arg == "--web-port" { chosen = Some(args.next().unwrap_or_default()); }
-        else if let Some(value) = arg.strip_prefix("--web-port=") { chosen = Some(value.into()); }
-    }
-    chosen.map_or(Ok(default), |value| value.trim().parse().map_err(|_| format!("--web-port expects a port number, not {value:?}")))
+/// The key and certificate of the HTTPS page, made by this machine for itself.
+fn identity() -> io::Result<SelfSigned> {
+    let home = if cfg!(makepad_os) { PathBuf::from("/home/.makepad") } else { app_state_home() };
+    SelfSigned::open(&home.join("dso/web-tls"), "Makepad DSO", || Names { dns: own_names(), ips: lan_address().into_iter().collect() })
 }
 
-/// The page at a name: `http://<name>[:port]/`.
-pub(crate) fn named_url(name: &str, port: u16) -> String {
-    if port == 80 { format!("http://{name}/") } else { format!("http://{name}:{port}/") }
+/// The names this machine has on its network.
+#[cfg(makepad_os)]
+fn own_names() -> Vec<String> { vec![crate::lan_api::WEB_NAME.into()] }
+
+#[cfg(not(makepad_os))]
+fn own_names() -> Vec<String> {
+    static NAME: OnceLock<Option<String>> = OnceLock::new();
+    NAME.get_or_init(|| {
+        let name = std::env::var("COMPUTERNAME").ok()
+            // Not every Linux has the command.
+            .or_else(|| std::fs::read_to_string("/proc/sys/kernel/hostname").ok())
+            .or_else(|| Some(String::from_utf8_lossy(&std::process::Command::new("hostname").output().ok()?.stdout).into_owned()))?;
+        local_name(&name)
+    }).iter().cloned().collect()
+}
+
+/// The mDNS name of a machine called `host`.
+#[cfg(any(not(makepad_os), test))]
+fn local_name(host: &str) -> Option<String> {
+    let label = host.trim().split('.').next()?.to_ascii_lowercase();
+    let named = !label.is_empty() && label.len() < 64 && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    named.then(|| format!("{label}.local"))
 }
 
 /// The browsers of both paths, as viewers of this process's stream.
@@ -155,9 +207,25 @@ fn send_records(mut viewer: Viewer, out: &LinkOut) {
     }
 }
 
+/// The servers of the local network.
+#[derive(Default)]
+struct Served {
+    /// The page itself.
+    page: Option<WebServer>,
+    /// The way there for a browser that asks in the clear.
+    lead: Option<WebServer>,
+}
+
+impl Served {
+    /// The port of plain HTTP, whatever it answers there.
+    fn http(&self) -> Option<u16> {
+        self.lead.iter().chain(&self.page).find(|server| server.scheme() == Scheme::Http).map(WebServer::port)
+    }
+}
+
 pub(crate) struct Remote {
     host: Arc<BundleHost>,
-    server: Mutex<Option<WebServer>>,
+    served: Mutex<Served>,
     link: Mutex<Option<RtcHost>>,
 }
 
@@ -177,23 +245,23 @@ pub(crate) fn remote() -> &'static Remote {
         };
         let (store, builder) = bundle(&SPEC);
         let host = BundleHost::with_threads("Makepad DSO", store, builder, bundle(&THREADS));
-        Remote { host, server: Mutex::new(None), link: Mutex::new(None) }
+        Remote { host, served: Mutex::default(), link: Mutex::new(None) }
     })
 }
 
-/// The port the panel's page is served at. None while it is not.
-pub(crate) fn served_port() -> Option<u16> { REMOTE.get()?.served_port() }
+/// The port a browser finds the panel at by plain HTTP. None while there is none.
+pub(crate) fn http_port() -> Option<u16> { REMOTE.get()?.served.lock().unwrap().http() }
 
 /// Serves the panel on the local network. Returns at once.
-pub(crate) fn serve(port: u16) {
-    if port == 0 { return; }
+pub(crate) fn serve(ports: Ports) {
+    if ports == Ports::NONE { return; }
     let started = thread::Builder::new().name("dso-web-start".into()).spawn(move || {
         let mut reported = None;
         loop {
-            match remote().listen(port) {
+            match remote().listen(ports) {
                 Ok(()) => return,
-                // Early in an instrument's boot its network can still refuse the port.
-                Err(error) => if reported != Some(error.kind()) {
+                // Early in an instrument's boot its network can still refuse the ports.
+                Err((port, error)) => if reported != Some(error.kind()) {
                     log!("DSO web panel, port {port}: {error}");
                     reported = Some(error.kind());
                 }
@@ -208,26 +276,41 @@ pub(crate) fn serve(port: u16) {
 /// The app shuts down: nothing is served any more.
 pub(crate) fn end() {
     let Some(remote) = REMOTE.get() else { return };
-    let ended = (remote.server.lock().unwrap().take(), remote.link.lock().unwrap().take());
+    let ended = (std::mem::take(&mut *remote.served.lock().unwrap()), remote.link.lock().unwrap().take());
     drop(ended);
 }
 
 impl Remote {
-    fn listen(&self, port: u16) -> io::Result<()> {
-        let server = WebServer::start(self.host.clone(), browsers(), "dso", port)?;
-        let address = lan_address().map_or_else(|| format!("port {}", server.port()), |ip| page_url(ip.into(), server.port()));
-        log!("DSO web panel: {address}");
-        *self.server.lock().unwrap() = Some(server);
-        SignalToUI::set_ui_signal();
+    /// Opens what is not open yet of `ports`. An error comes with the port it is about.
+    fn listen(&self, ports: Ports) -> Result<(), (u16, io::Error)> {
+        let page = self.served.lock().unwrap().page.is_some();
+        if !page {
+            let (host, app) = (self.host.clone(), browsers());
+            let port = if ports.https == 0 { ports.http } else { ports.https };
+            let server = if ports.https == 0 { WebServer::start(host, app, "dso", port) }
+                else { identity().and_then(|identity| WebServer::start_https(host, app, "dso", port, Arc::new(identity))) };
+            self.served.lock().unwrap().page = Some(server.map_err(|error| (port, error))?);
+            log!("DSO web panel: {}", self.address(lan_address()).unwrap_or_else(|| format!("port {port}")));
+            SignalToUI::set_ui_signal();
+        }
+        let mut served = self.served.lock().unwrap();
+        if ports.https != 0 && ports.http != 0 && served.lead.is_none() {
+            let Some(page) = &served.page else { return Ok(()) };
+            served.lead = Some(page.redirect(ports.http).map_err(|error| (ports.http, error))?);
+            SignalToUI::set_ui_signal();
+        }
         Ok(())
     }
 
-    fn served_port(&self) -> Option<u16> { Some(self.server.lock().unwrap().as_ref()?.port()) }
+    /// The page's address at `host`, a name or an IP address. None while it is not served.
+    pub(crate) fn address_at(&self, host: &str) -> Option<String> {
+        let served = self.served.lock().unwrap();
+        let page = served.page.as_ref()?;
+        Some(page.scheme().origin(host, page.port()) + "/")
+    }
 
     /// The local address of the panel's page. None while it is not served.
-    pub(crate) fn address(&self, ip: Option<Ipv4Addr>) -> Option<String> {
-        Some(page_url(ip?.into(), self.served_port()?))
-    }
+    pub(crate) fn address(&self, ip: Option<Ipv4Addr>) -> Option<String> { self.address_at(&ip?.to_string()) }
 
     /// Makes a new link for one browser. The one before ends, with its connection.
     pub(crate) fn new_link(&self, ip: Option<Ipv4Addr>) -> Result<(), String> {
@@ -351,13 +434,33 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_port_comes_from_the_option_before_the_environment() {
-        let port = |args: &str, env: Option<&str>| super::port(args.split_whitespace().map(str::to_owned), env.map(str::to_owned), WEB_PORT);
-        assert_eq!([port("", None), port("--web-port 0", Some("81")), port("--web-port=9000", None), port("--connect x", Some("81"))],
-            [Ok(WEB_PORT), Ok(0), Ok(9000), Ok(81)]);
-        assert_eq!((default_port(true), default_port(false)), (80, 8080));
-        assert_eq!(WEB_PORT, default_port(cfg!(makepad_os)));
-        assert!(port("--web-port", None).is_err() && port("--web-port=99999", None).is_err());
+    fn the_ports_come_from_the_options_before_the_environment() {
+        let ports = |args: &str, http: Option<&str>, https: Option<&str>, usual| {
+            let args: Vec<String> = args.split_whitespace().map(str::to_owned).collect();
+            let env = |name: &str| match name { "MAKEPAD_DSO_WEB_PORT" => http, "MAKEPAD_DSO_WEB_TLS_PORT" => https, _ => None }.map(str::to_owned);
+            Ports::chosen(&args, env, usual).map(|ports| (ports.https, ports.http))
+        };
+        let usual = Ports::usual(false);
+        for (args, http, https, expected) in [
+            ("", None, None, (8443, 8080)),
+            ("--web-port=9000", None, Some("9443"), (9443, 9000)),
+            ("--web-tls-port 0", None, Some("9443"), (0, 8080)),
+            ("--connect x", Some("81"), None, (8443, 81)),
+            ("--web-port 0", Some("81"), None, (0, 0)),
+            ("--web-port 0 --web-tls-port=9443", None, None, (9443, 0)),
+        ] {
+            assert_eq!(ports(args, http, https, usual), Ok(expected), "{args}");
+        }
+        // One that runs beside the instrument's own serves only where it is told.
+        assert_eq!((ports("", None, None, Ports::NONE), ports("--web-port 9000", None, None, Ports::NONE)), (Ok((0, 0)), Ok((0, 9000))));
+        assert_eq!(Ports::usual(true), Ports { https: 443, http: 80 });
+        for wrong in ["--web-port", "--web-port=99999", "--web-tls-port x"] { assert!(ports(wrong, None, None, usual).is_err(), "{wrong}"); }
+    }
+
+    #[test]
+    fn a_host_name_is_known_by_its_first_label() {
+        assert_eq!(local_name("Scope-Desk.example.org\n").as_deref(), Some("scope-desk.local"));
+        assert_eq!([local_name(""), local_name("two words"), local_name("a;b")], [None, None, None]);
     }
 
     /// An instrument has its sources beside it, but serves the bundle it was installed with.
@@ -379,11 +482,30 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// The page is served over HTTPS beside the way there, or in the clear alone.
     #[test]
-    fn port_80_is_left_out_of_an_address() {
-        let ip = Ipv4Addr::new(192, 0, 2, 7).into();
-        assert_eq!((named_url("rigol.local", 80), page_url(ip, 80)), ("http://rigol.local/".into(), "http://192.0.2.7/".into()));
-        assert_eq!((named_url("rigol.local", 8080), page_url(ip, 8080)), ("http://rigol.local:8080/".into(), "http://192.0.2.7:8080/".into()));
+    fn an_address_says_how_the_page_is_served() {
+        let dir = std::env::temp_dir().join(format!("makepad-dso-web-address-{}", std::process::id()));
+        let identity = SelfSigned::open(&dir, "DSO", Names::default).unwrap();
+        let driver = Arc::new(NoCompiler { workspace: None, mode: "", why: "" });
+        let builder = BundleBuilder::new(&SPEC, dir.clone(), Arc::new(|_| {}), driver, false);
+        let host = BundleHost::new("DSO", BundleStore::with_dirs(&SPEC, vec![dir.clone()]), builder);
+        let app = || Arc::new(Browsers(Box::new(|| None)));
+        let remote = Remote { host: host.clone(), served: Mutex::default(), link: Mutex::new(None) };
+        assert_eq!((remote.address_at("rigol.local"), remote.served.lock().unwrap().http()), (None, None));
+        let page = WebServer::start_https(host.clone(), app(), "dso", 0, Arc::new(identity)).unwrap();
+        let (port, lead) = (page.port(), page.redirect(0).unwrap());
+        let http = lead.port();
+        *remote.served.lock().unwrap() = Served { page: Some(page), lead: Some(lead) };
+        assert_eq!(remote.address(Some(Ipv4Addr::new(192, 0, 2, 7))), Some(format!("https://192.0.2.7:{port}/")));
+        assert_eq!(remote.served.lock().unwrap().http(), Some(http));
+        let page = WebServer::start(host, app(), "dso", 0).unwrap();
+        let port = page.port();
+        *remote.served.lock().unwrap() = Served { page: Some(page), lead: None };
+        assert_eq!(remote.address_at("rigol.local"), Some(format!("http://rigol.local:{port}/")));
+        assert_eq!(remote.served.lock().unwrap().http(), Some(port));
+        drop(remote);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The longest link there is still fits the code on the network page.

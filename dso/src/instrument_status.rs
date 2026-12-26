@@ -1,10 +1,16 @@
 use super::*;
-use crate::pane_overlays::PaneOverlay;
+use crate::{capture::Frame, pane_overlays::PaneOverlay, spectrum::Spectrum};
+
+/// The spectrum of `frame`, also where no pane shows one. `known` was read for the same status.
+fn spectrum_of(s: &Instrument, frame: &Frame, known: Option<&Arc<Spectrum>>) -> Option<Arc<Spectrum>> {
+    known.filter(|k| k.channel == frame.channel && k.hardware_frames == frame.hardware_frames).cloned()
+        .or_else(|| s.capture.as_ref()?.read_spectrum(frame))
+}
 
 pub(super) fn status(vm: &mut ScriptVm) -> ScriptValue {
     let (frame, spectrum, trigger, channels, ethernet_ip, status, meter, menu, focus, mode, depth, display_fps) = vm.with_cx(|cx| {
         cx.get_global_ref::<Instrument>().map(|s| {
-            (s.frame(), s.spectrum(), s.trigger(), s.snapshot.as_ref().and_then(|s| s.channel_enabled), s.snapshot.as_ref().and_then(|s| s.ethernet_ip), s.status().to_owned(),
+            (s.frame(), s.frame().and_then(|f| spectrum_of(s, &f, None)), s.trigger(), s.snapshot.as_ref().and_then(|s| s.channel_enabled), s.snapshot.as_ref().and_then(|s| s.ethernet_ip), s.status().to_owned(),
                 s.meter(), s.trigger_menu, s.focus, s.render_mode(), s.waterfall_depth, s.display_fps)
         }).unwrap_or_else(|| (None, None, None, None, None, "Starting".into(), false, false, true, RenderMode::Surface, DEFAULT_WATERFALL_DEPTH, 0.0))
     });
@@ -47,7 +53,7 @@ pub(super) fn status(vm: &mut ScriptVm) -> ScriptValue {
     raw_api::status(vm, obj);
     let panes = vm.with_cx(|cx| cx.get_global_ref::<Instrument>().map(|s| {
         let frames = s.channel_frames();
-        let spectra = frames.each_ref().map(|entry| entry.as_ref().and_then(|f| s.spectrum_for(f)));
+        let spectra = frames.each_ref().map(|entry| entry.as_ref().and_then(|f| spectrum_of(s, f, spectrum.as_ref())));
         let comparisons = spectra.each_ref().map(|v| v.as_ref().and_then(|scan| s.comparison_for(scan)));
         let meters = Channel::ALL.map(|ch| {
             (s.preset(ch) == crate::Preset::Wave(RenderMode::Multimeter))

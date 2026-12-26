@@ -492,11 +492,6 @@ impl Instrument {
         self.snapshot.as_ref().map(|s| s.status.as_str()).unwrap_or(&self.startup_error)
     }
 
-    pub(super) fn spectrum(&self) -> Option<Arc<spectrum::Spectrum>> {
-        let frame = self.frame()?;
-        self.spectrum_for(&frame)
-    }
-
     pub(super) fn spectrum_for(&self, frame: &Frame) -> Option<Arc<spectrum::Spectrum>> {
         if frame.synthetic_warmup { return None; }
         self.capture.as_ref()?.spectrum_for(frame.channel).latest_for(frame)

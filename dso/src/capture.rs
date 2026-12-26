@@ -849,6 +849,10 @@ struct Shared {
     deep_endpoint: Mutex<Option<(SocketAddr,String)>>,
     deep_busy: AtomicBool,
     phase_mask: std::sync::atomic::AtomicU8,
+    /// The channels whose spectrum something shows or compares. The others get no FFT.
+    spectrum_mask: std::sync::atomic::AtomicU8,
+    /// How many more display ticks a status read keeps every channel's spectrum computed.
+    spectrum_reads: std::sync::atomic::AtomicU8,
     generator_wanted: AtomicBool,
     trigger_path_wanted: AtomicBool,
     session_started: Mutex<Option<Instant>>,
@@ -867,7 +871,7 @@ impl Shared {
     fn new(status: String, publish_stream: bool) -> Self {
         Self {
             deep_endpoint: Default::default(), deep_busy: Default::default(),
-            phase_mask: Default::default(), generator_wanted: Default::default(), trigger_path_wanted: Default::default(),
+            phase_mask: Default::default(), spectrum_mask: Default::default(), spectrum_reads: Default::default(), generator_wanted: Default::default(), trigger_path_wanted: Default::default(),
             session_started: Mutex::new(None),
             logic: Arc::new(logic_capture::LogicBus::new(publish_stream)),
             spectra: Default::default(),
@@ -894,6 +898,30 @@ impl Shared {
 
     fn phase_wanted(&self) -> bool { self.phase_mask.load(Ordering::Relaxed) != 0 }
 
+    /// Queues the FFT of each frame whose channel is in `mask`. The caller holds the mailbox, so
+    /// a frame arriving as its channel becomes wanted is offered once and in order.
+    fn offer_spectra(&self, frames: &[Option<Arc<Frame>>; 4], mask: u8) {
+        for (i, (slot, frame)) in self.spectra.iter().zip(frames).enumerate() {
+            if let Some(f) = frame.as_ref().filter(|f| !f.synthetic_warmup) {
+                if mask & (1 << i) != 0 { slot.get_or_init(Default::default).offer(Arc::clone(f)); }
+            } else if let Some(worker) = slot.get() {
+                worker.clear();
+            }
+        }
+    }
+
+    /// Computes the spectra of the channels in `mask` from now on. A channel new to it starts
+    /// with the frame on display: a stopped scope sends no other.
+    fn watch_spectrum(&self, mask: u8) {
+        let reads = self.spectrum_reads.load(Ordering::Relaxed);
+        if reads > 0 { self.spectrum_reads.store(reads - 1, Ordering::Relaxed); }
+        let mask = if reads > 0 { 0x0f } else { mask };
+        if self.spectrum_mask.load(Ordering::Relaxed) == mask { return; }
+        let mailbox = self.mailbox.lock().unwrap();
+        let fresh = mask & !self.spectrum_mask.swap(mask, Ordering::Relaxed);
+        self.offer_spectra(&mailbox.latest.frames, fresh);
+    }
+
     fn publish(
         &self,
         status: String,
@@ -914,14 +942,8 @@ impl Shared {
         let setup = setup.unwrap_or_else(|| InputSetup::from_frames(&frames));
         let frames = frames.map(|entry| entry.map(Arc::new));
         let frame = active_channel.and_then(|ch| frames[ch.index()].clone());
-        for (slot, frame) in self.spectra.iter().zip(&frames) {
-            if let Some(f) = frame.as_ref().filter(|f| !f.synthetic_warmup) {
-                slot.get_or_init(Default::default).offer(Arc::clone(f));
-            } else if let Some(worker) = slot.get() {
-                worker.clear();
-            }
-        }
         let mut mailbox = self.mailbox.lock().unwrap();
+        self.offer_spectra(&frames, self.spectrum_mask.load(Ordering::Relaxed));
         let status = if frame.is_some() {
             mailbox.viewer_control_error.clone().unwrap_or(status)
         } else {
@@ -1223,6 +1245,21 @@ impl Capture {
 
     pub fn watch_phase(&self, mask: u8) {
         self.shared.phase_mask.store(mask, Ordering::Relaxed);
+    }
+
+    /// The channels whose spectrum the display shows or compares, told each display tick.
+    pub fn set_spectrum_mask(&self, mask: u8) { self.shared.watch_spectrum(mask); }
+
+    /// The spectrum of `frame` for a reader without a pane. A channel without FFTs gets one here
+    /// and is computed for a while, so that readings in a row cost no more.
+    pub fn read_spectrum(&self, frame: &Frame) -> Option<Arc<crate::spectrum::Spectrum>> {
+        if frame.synthetic_warmup { return None; }
+        self.shared.spectrum_reads.store(120, Ordering::Relaxed);
+        let worker = self.spectrum_for(frame.channel);
+        if self.shared.spectrum_mask.load(Ordering::Relaxed) & (1 << frame.channel.index()) != 0 {
+            return worker.latest_for(frame);
+        }
+        worker.analyze_here(frame).map(Arc::new)
     }
 
     pub fn watch_logic(&self, wanted: bool) {
@@ -2017,6 +2054,84 @@ mod publication_tests {
             });
             assert_eq!([picture, setting, logic], [publish_stream; 3]);
         }
+    }
+}
+
+#[cfg(test)]
+mod spectrum_demand_tests {
+    use super::*;
+    use crate::{pane_overlays::PaneOverlay, spectrum::CompareMode, *};
+
+    /// A sweep of each of the first two channels.
+    fn publish(shared: &Shared, sequence: u64) {
+        let frames = std::array::from_fn(|i| (i < 2).then(|| Arc::into_inner(crate::stream::lan_tests::frame(
+            Channel::ALL[i], (0..256).map(|n| (n as f32 * 0.4).sin()).collect(), 1.0, sequence)).unwrap()));
+        shared.publish_channels(String::new(), frames, Some(Channel::Ch1), Some([true, true, false, false]), None, None, None);
+    }
+
+    /// The spectrum of the newest sweep, which its worker makes in its own time.
+    fn arrives(shared: &Shared, i: usize) -> u64 {
+        let frame = shared.mailbox.lock().unwrap().latest.frames[i].clone().unwrap();
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            let done = shared.spectra[i].get().unwrap().latest_for(&frame);
+            if let Some(done) = done.filter(|s| s.sequence == frame.sequence) { return done.sequence; }
+            assert!(Instant::now() < end, "no spectrum of sweep {}", frame.sequence);
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn only_wanted_channels_are_transformed_and_a_new_one_starts_with_the_sweep_on_display() {
+        let shared = Shared::new(String::new(), false);
+        for n in 1..=3 { publish(&shared, n); }
+        assert!(shared.spectra.iter().all(|slot| slot.get().is_none()), "nothing shows a spectrum: no thread, no FFT");
+        shared.watch_spectrum(0b01);
+        assert_eq!(arrives(&shared, 0), 3, "a stopped scope sends no other sweep");
+        publish(&shared, 4);
+        assert_eq!(arrives(&shared, 0), 4);
+        assert!(shared.spectra[1].get().is_none());
+        shared.watch_spectrum(0b10);
+        assert_eq!(arrives(&shared, 1), 4);
+        publish(&shared, 5);
+        assert_eq!(arrives(&shared, 1), 5);
+        let hidden = shared.mailbox.lock().unwrap().latest.frames[0].clone().unwrap();
+        assert_eq!(shared.spectra[0].get().unwrap().latest_for(&hidden).unwrap().sequence, 4);
+    }
+
+    #[test]
+    fn a_shown_overlay_a_comparison_and_a_status_read_each_ask_for_their_channels() {
+        let _session = crate::stream::lan_tests::SESSION.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut cx, mut app) = panels::panel_app();
+        let shared = {
+            let capture = Capture::start_host_page().unwrap();
+            let shared = capture.shared.clone();
+            let s = inst(&mut cx);
+            s.channel_modes = [RenderMode::Trace; 4];
+            s.capture = Some(capture);
+            shared
+        };
+        let mut mask_after = |change: &dyn Fn(&mut Instrument)| {
+            change(inst(&mut cx));
+            publish(&shared, 1);
+            app.tick(&mut cx, true);
+            shared.spectrum_mask.load(Ordering::Relaxed)
+        };
+        assert_eq!(mask_after(&|_| {}), 0);
+        assert_eq!(mask_after(&|s| s.set_pane_overlay(Channel::Ch1, PaneOverlay::Fft, true).unwrap()) & 1, 1);
+        assert_eq!(arrives(&shared, 0), 1);
+        assert_eq!(mask_after(&|s| s.set_pane_overlay(Channel::Ch1, PaneOverlay::Fft, false).unwrap()), 0);
+        assert_eq!(mask_after(&|s| s.channel_modes[1] = RenderMode::Spectrum) & 0b10, 0b10);
+        assert_eq!(mask_after(&|s| s.channel_modes[1] = RenderMode::Trace), 0);
+        assert_eq!(mask_after(&|s| s.fft_comparison[1] = CompareMode::Average), 0b10);
+        assert_eq!(mask_after(&|s| s.fft_comparison[1] = CompareMode::Live), 0);
+        let read = |s: &mut Instrument| {
+            let frame = s.channel_frames()[0].clone().unwrap();
+            assert!(s.capture.as_ref().unwrap().read_spectrum(&frame).unwrap().peak_hz.is_some());
+        };
+        assert_eq!(mask_after(&read), 0x0f, "further reads find the spectrum made");
+        for _ in 0..120 { app.tick(&mut cx, false); }
+        assert_eq!(shared.spectrum_mask.load(Ordering::Relaxed), 0);
     }
 }
 

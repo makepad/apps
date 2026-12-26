@@ -8,6 +8,13 @@ const UNSEEN_TICK: Duration = Duration::from_millis(100);
 const HELD_TICK: Duration = Duration::from_micros(16_667);
 
 impl Instrument {
+    /// No pane is in sight: only comparisons still gather spectra.
+    fn watch_compared_spectra(&self) {
+        let Some(capture) = &self.capture else { return };
+        capture.set_spectrum_mask(CHANNELS.iter().filter(|ch| self.fft_comparison[ch.index()] != spectrum::CompareMode::Live)
+            .fold(0, |mask, ch| mask | 1 << ch.index()));
+    }
+
     /// Whether nothing changes before the next event: the scope captures nothing, no panel with
     /// work of its own is open, no output is driven and no viewer is connected.
     /// A finished task signals the UI, which is an event.
@@ -44,6 +51,27 @@ impl App {
             };
             self.report(inst(cx).set(command));
         }
+    }
+
+    /// Has the FFT run for the channels whose spectrum a pane, an overlay, a card or a preview
+    /// shows, a swipe is about to show, or a comparison gathers. `gallery` previews one channel.
+    fn tick_spectra(&self, cx: &mut Cx, enabled: [bool; 4], panes: [Preset; 4], moving: bool, gallery: Option<Channel>) {
+        let state = inst(cx);
+        let Some(capture) = &state.capture else { return };
+        let spectral = |preset| matches!(preset, Preset::Wave(mode) if mode.is_spectrum());
+        let selected = state.desk.on && (state.desk.card(desktop_mode::CardKind::Lens).open
+            || self.bench.plan.panes.iter().any(|(_, show)| matches!(show, desktop_mode::Show::View(mode, _) if mode.is_spectrum())));
+        let swiping = moving || state.screen_slide.is_some_and(|slide| slide.position != 0);
+        let shown = |ch: Channel| {
+            let i = ch.index();
+            spectral(panes[i]) || state.shown_overlay(ch, PaneOverlay::Fft) || gallery == Some(ch)
+                || state.fft_comparison[i] != spectrum::CompareMode::Live
+                || state.desk.split() || state.desk.on && spectral(state.preset(ch)) || selected && ch == state.selected_channel()
+                || swiping && CHANNELS.iter().any(|&member| state.group_mask(ch) & (1 << member.index()) != 0
+                    && [false, true].into_iter().any(|next| spectral(state.swipe_neighbor(member, next))))
+        };
+        let mask = CHANNELS.iter().filter(|ch| enabled[ch.index()] && shown(**ch)).fold(0u8, |mask, ch| mask | 1 << ch.index());
+        capture.set_spectrum_mask(mask);
     }
 
     pub(super) fn tick_logic(&mut self, cx: &mut Cx, logic_page: bool, menu_open: bool, force: bool) {
@@ -515,6 +543,7 @@ impl App {
         state.finish_event_work();
         state.dirty |= state.fra.poll();
         state.dirty |= state.bus.drain();
+        state.watch_compared_spectra();
         if let Some(capture) = &state.capture { state.accept_snapshot(capture.latest()); }
         state.publish_without_capture();
         if state.audio.open {
@@ -561,7 +590,10 @@ impl App {
         self.tick_screenshot(cx);
         self.service_usb(cx);
         self.tick_ascii(cx);
-        if self.tick_audio(cx) { return; }
+        if self.tick_audio(cx) {
+            inst(cx).watch_compared_spectra();
+            return;
+        }
         let state = inst(cx);
         if std::mem::take(&mut state.needs_display_clear) {
             for widget in std::iter::once(self.panel.widget(cx, ids!(plot))).chain(self.preview_tiles.iter().cloned()) {
@@ -912,6 +944,7 @@ impl App {
                 tile.redraw(cx);
             }
         }
+        self.tick_spectra(cx, enabled, pane_presets, moving, gallery.then_some(ch));
         self.tick_logic(cx, logic_page, !focus, dirty || channels_changed);
         self.tick_desktop(cx, dirty);
         if focus && !meter && (self.has_controls_drawer || !self.custom_layout) { return; }

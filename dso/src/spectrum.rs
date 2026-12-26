@@ -385,6 +385,12 @@ impl SpectrumWorker {
         if m.display_calibration.take().is_some() { m.reset(); m.selection = Default::default(); }
     }
 
+    /// The spectrum of `frame` at once, outside the histories.
+    pub fn analyze_here(&self, frame: &Frame) -> Option<Spectrum> {
+        let prefilter = self.shared.0.lock().unwrap().prefilter;
+        Analyzer::default().analyze_from(frame, frame.phase_raw.is_some(), prefilter)
+    }
+
     pub fn latest_for(&self, frame: &Frame) -> Option<Arc<Spectrum>> {
         let m = self.shared.0.lock().unwrap();
         if !m.compatible(frame) { return None; }

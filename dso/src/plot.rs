@@ -676,6 +676,7 @@ pub struct DsoPlot {
     #[rust] phosphor: [Option<PhosphorHistory>; 4],
     #[rust] camera: Camera,
     #[rust] controls: surface_plot::HistoryControls,
+    #[rust] stage_active: bool,
     #[rust] history_layers: HistoryLayers,
     #[live] draw_waterfall: DrawWaterfall,
     #[live] draw_panel_surface: DrawWaterfall,
@@ -1547,8 +1548,13 @@ impl DsoPlot {
         }
     }
 
+    pub(crate) fn set_stage_active(&mut self, active: bool) {
+        self.stage_active = active;
+    }
+
     pub fn start_swipe(&mut self, cx: &mut Cx, pos: Vec2d, digit: Option<DigitId>) {
-        if self.swipe.is_some() || self.cursor_drag.is_some() || self.bench_drag.is_some() { return; }
+        if self.swipe.is_some() || self.cursor_drag.is_some() || self.bench_drag.is_some() || self.controls.is_dragging() { return; }
+        if digit.is_some_and(|id| self.press_rotate(cx, pos, id)) { return; }
         if digit.is_some_and(|id| self.press_gizmo(cx, pos, id, true)) { return; }
         let Some(&(pane, group, first)) = self.panes.iter().flatten().find(|(rect, _, _)| rect.contains(pos)) else { return; };
         let viewport = self.area.rect(cx);
@@ -1572,6 +1578,7 @@ impl DsoPlot {
 
     pub fn move_swipe(&mut self, cx: &mut Cx, pos: Vec2d, digit: Option<DigitId>) {
         if let Some(id) = digit {
+            if self.move_rotate(cx, pos, id) { return; }
             if self.bench_drag.is_some() { return self.bench_move(cx, pos, id); }
             if self.move_gizmo(cx, pos, id) { return; }
         }
@@ -1584,6 +1591,7 @@ impl DsoPlot {
 
     pub fn finish_swipe(&mut self, cx: &mut Cx, pos: Vec2d, digit: Option<DigitId>, cancelled: bool, tap: bool) -> bool {
         if let Some(id) = digit {
+            if self.release_rotate(cx, pos, id, 0, cancelled) { return true; }
             if self.bench_drag.is_some() { self.bench_release(cx, pos, id, cancelled); return true; }
             if self.release_gizmo(cx, pos, id, cancelled) { return true; }
         }

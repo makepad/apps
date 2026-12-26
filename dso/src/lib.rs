@@ -1009,6 +1009,14 @@ impl AppMain for App {
             self.load_visible_panels(cx);
         }
         self.ui.handle_event(cx, event, &mut Scope::empty());
+        if let Event::MouseMove(mv) = event {
+            if self.scope_stage.is_some() && !inst(cx).desk.on {
+                let over = self.pane_accepts_input(cx, mv.abs).then_some(mv.abs);
+                if let Some(mut plot) = self.panel.widget(cx, ids!(plot)).borrow_mut::<plot::DsoPlot>() {
+                    plot.hover_rotate(cx, over);
+                }
+            }
+        }
         if let Event::Draw(draw) = event { self.finish_boot_prewarm(cx, draw); }
         #[cfg(not(target_arch = "wasm32"))]
         control::handle_event(cx);

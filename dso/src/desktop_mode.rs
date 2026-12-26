@@ -552,6 +552,9 @@ impl App {
         if on != s.desk.on {
             s.set_desktop(on);
             self.scope_stage = None;
+            if let Some(mut plot) = self.panel.widget(cx, ids!(plot)).borrow_mut::<plot::DsoPlot>() {
+                plot.set_stage_active(false);
+            }
             self.panel.widget(cx, ids!(desktop_mount)).set_visible(cx, on);
             // The signals wait until the bench has a place for them.
             self.panel.widget(cx, ids!(scope_scene)).set_visible(cx, !on);

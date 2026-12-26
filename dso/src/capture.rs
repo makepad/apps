@@ -858,8 +858,11 @@ struct Shared {
     session_started: Mutex<Option<Instant>>,
     logic: Arc<logic_capture::LogicBus>,
     spectra: [OnceLock<crate::spectrum::SpectrumWorker>; 4],
-    /// Where [`Capture::step_spectra`] continues.
-    next_spectrum: std::sync::atomic::AtomicUsize,
+    /// Starts the threads a page may have. Without it the page's own thread does their work.
+    #[cfg(target_arch = "wasm32")]
+    spawner: OnceLock<makepad_widgets::makepad_platform::thread::ThreadSpawner>,
+    /// The channel where [`Capture::step_spectra`] continues, and not before when.
+    next_spectrum: Mutex<(usize, Option<Instant>)>,
     mailbox: Mutex<Mailbox>,
     stopping: AtomicBool,
     /// This process acquires, so its stream subscribers get each publication at once. Never
@@ -875,6 +878,8 @@ impl Shared {
             session_started: Mutex::new(None),
             logic: Arc::new(logic_capture::LogicBus::new(publish_stream)),
             spectra: Default::default(),
+            #[cfg(target_arch = "wasm32")]
+            spawner: Default::default(),
             next_spectrum: Default::default(),
             stopping: AtomicBool::new(false),
             publish_stream,
@@ -896,6 +901,13 @@ impl Shared {
         }
     }
 
+    fn spectrum(&self, i: usize) -> &crate::spectrum::SpectrumWorker {
+        #[cfg(target_arch = "wasm32")]
+        return self.spectra[i].get_or_init(|| crate::spectrum::SpectrumWorker::in_page(self.spawner.get()));
+        #[cfg(not(target_arch = "wasm32"))]
+        self.spectra[i].get_or_init(Default::default)
+    }
+
     fn phase_wanted(&self) -> bool { self.phase_mask.load(Ordering::Relaxed) != 0 }
 
     /// Queues the FFT of each frame whose channel is in `mask`. The caller holds the mailbox, so
@@ -903,7 +915,7 @@ impl Shared {
     fn offer_spectra(&self, frames: &[Option<Arc<Frame>>; 4], mask: u8) {
         for (i, (slot, frame)) in self.spectra.iter().zip(frames).enumerate() {
             if let Some(f) = frame.as_ref().filter(|f| !f.synthetic_warmup) {
-                if mask & (1 << i) != 0 { slot.get_or_init(Default::default).offer(Arc::clone(f)); }
+                if mask & (1 << i) != 0 { self.spectrum(i).offer(Arc::clone(f)); }
             } else if let Some(worker) = slot.get() {
                 worker.clear();
             }
@@ -1232,8 +1244,12 @@ impl Capture {
         })
     }
 
+    /// Lets this capture's analyses run on the page's worker threads. Call it before the first.
+    #[cfg(target_arch = "wasm32")]
+    pub fn use_threads(&self, spawner: makepad_widgets::makepad_platform::thread::ThreadSpawner) { let _ = self.shared.spawner.set(spawner); }
+
     pub fn spectrum_for(&self, channel: Channel) -> &crate::spectrum::SpectrumWorker {
-        self.shared.spectra[channel.index()].get_or_init(Default::default)
+        self.shared.spectrum(channel.index())
     }
 
     pub fn latest(&self) -> Arc<Snapshot> {
@@ -1322,12 +1338,16 @@ impl Capture {
     }
 
     /// Runs one waiting spectrum here when no thread does, a channel at a time so that a
-    /// frame never pays for all of them.
+    /// frame never pays for all of them. They get a fifth of the time: a page whose code the
+    /// browser only interprets keeps its frames, and shows the spectra it has the time for.
     pub fn step_spectra(&self) {
-        let start = self.shared.next_spectrum.load(Ordering::Relaxed);
-        for i in (0..4).map(|i| (start + i) % 4) {
+        let mut next = self.shared.next_spectrum.lock().unwrap();
+        let begun = Instant::now();
+        if next.1.is_some_and(|at| begun < at) { return; }
+        for i in (0..4).map(|i| (next.0 + i) % 4) {
             if self.shared.spectra[i].get().is_some_and(|worker| worker.step()) {
-                self.shared.next_spectrum.store((i + 1) % 4, Ordering::Relaxed);
+                let done = Instant::now();
+                *next = ((i + 1) % 4, Some(done + (done - begun) * 4));
                 return;
             }
         }

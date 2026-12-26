@@ -29,11 +29,18 @@ pub(crate) const STATES: u8 = 3;
 /// With nothing new for this long, the last picture goes out once more: it may have been lost.
 const REPEAT: Duration = Duration::from_millis(400);
 
-static SPEC: BundleSpec = BundleSpec {
-    stem: "dso", format: "dso-web-1", package: "makepad-dso", wasm_path: "dso.wasm", max_brotli_bytes: 16 << 20,
-    fonts: WIDGET_FONTS, forbidden_fonts: LARGE_FONTS, assets: &[WIDGET_ICONS],
-    inputs: &[FingerprintInput::Closure { dir: "apps/apps/dso" }],
-};
+/// The web app as every page can open it, on one thread.
+static SPEC: BundleSpec = spec("dso");
+/// The same app with worker threads, for the pages where a browser allows them.
+static THREADS: BundleSpec = spec("dso-threads");
+
+const fn spec(stem: &'static str) -> BundleSpec {
+    BundleSpec {
+        stem, format: "dso-web-1", package: "makepad-dso", wasm_path: "dso.wasm", max_brotli_bytes: 16 << 20,
+        fonts: WIDGET_FONTS, forbidden_fonts: LARGE_FONTS, assets: &[WIDGET_ICONS],
+        inputs: &[FingerprintInput::Closure { dir: "apps/apps/dso" }],
+    }
+}
 
 /// The checkout this app was built from. None for a packaged app.
 fn workspace() -> Option<PathBuf> {
@@ -41,35 +48,47 @@ fn workspace() -> Option<PathBuf> {
     locate_workspace_root(&SPEC, root, "apps/apps/dso/src/web_remote.rs")
 }
 
-fn bundle_dir() -> PathBuf {
-    if cfg!(makepad_os) { "/cache/wasm/dso".into() } else { std::env::temp_dir().join("makepad-dso-wasm") }
+fn bundle_dir(spec: &BundleSpec) -> PathBuf {
+    if cfg!(makepad_os) { Path::new("/cache/wasm").join(spec.stem) } else { std::env::temp_dir().join(format!("makepad-{}-wasm", spec.stem)) }
 }
 
 /// A desktop keeps the web app in step with its checkout. An instrument serves the one it was
 /// installed with: its own sources, which it cannot compile, are not even looked at, as walking
 /// them for a page's status would hold up its live records.
-fn builder(instrument: bool, dir: PathBuf, wake: Arc<dyn Fn(BuildEvent) + Send + Sync>) -> BundleBuilder {
+fn builder(spec: &'static BundleSpec, instrument: bool, dir: PathBuf, wake: Arc<dyn Fn(BuildEvent) + Send + Sync>) -> BundleBuilder {
     let driver: Arc<dyn WasmCompileDriver> = if instrument {
-        Arc::new(NoCompiler { workspace: None, mode: Compiler::Relax.mode(false), why: "This instrument cannot build its web app yet. Install a release that includes it." })
+        Arc::new(NoCompiler { workspace: None, mode: Compiler::Relax.mode(threaded(spec)), why: "This instrument cannot build its web app yet. Install a release that includes it." })
     } else {
-        Arc::new(compiler(Ok(Compiler::Relax)))
+        Arc::new(compiler(spec, Ok(Compiler::Relax)))
     };
-    BundleBuilder::new(&SPEC, dir, wake, driver, !instrument)
+    BundleBuilder::new(spec, dir, wake, driver, !instrument)
 }
 
-fn compiler(compiler: Result<Compiler, String>) -> SubprocessDriver {
-    SubprocessDriver { spec: &SPEC, workspace: workspace(), compiler, single_threaded: true }
+fn threaded(spec: &BundleSpec) -> bool { spec.stem == THREADS.stem }
+
+fn compiler(spec: &'static BundleSpec, compiler: Result<Compiler, String>) -> SubprocessDriver {
+    SubprocessDriver { spec, workspace: workspace(), compiler, single_threaded: !threaded(spec) }
 }
 
-/// Builds the web app as a release ships it, into `dir`, and returns its Brotli size.
-pub fn precompile(dir: &Path, chosen: Option<&str>, mut step: impl FnMut(&str, u8)) -> Result<u64, String> {
-    let driver = compiler(Compiler::select(chosen.map(Compiler::parse).transpose()?, std::env::var("MAKEPAD_WASM_COMPILER")));
+/// Builds the web app as a release ships it, each form into its own folder of `out`. Tells
+/// `done` of each: its folder and Brotli size.
+pub fn precompile(out: &Path, chosen: Option<&str>, mut step: impl FnMut(&str, u8), mut done: impl FnMut(&Path, u64)) -> Result<(), String> {
+    for spec in [&SPEC, &THREADS] {
+        let dir = out.join(spec.stem);
+        let size = precompile_one(spec, &dir, chosen, &mut step)?;
+        done(&dir, size);
+    }
+    Ok(())
+}
+
+fn precompile_one(spec: &'static BundleSpec, dir: &Path, chosen: Option<&str>, step: &mut impl FnMut(&str, u8)) -> Result<u64, String> {
+    let driver = compiler(spec, Compiler::select(chosen.map(Compiler::parse).transpose()?, std::env::var("MAKEPAD_WASM_COMPILER")));
     let plan = driver.preflight().map_err(|(_, why)| why)?;
-    let fingerprint = SourceFingerprintCache::new(&SPEC, None).with_build_mode(driver.build_mode(Some(&plan.toolchain)))
+    let fingerprint = SourceFingerprintCache::new(spec, None).with_build_mode(driver.build_mode(Some(&plan.toolchain)))
         .compute_now(&plan.workspace_root).map_err(|e| e.to_string())?;
     driver.build(&plan, PackProfile::Production, dir, Some(&fingerprint), &BuildStop::default(), &mut |at| step(at.phase.wire_str(), at.percent))?;
-    keep_wire_forms(&SPEC, dir).map_err(|e| e.to_string())?;
-    let br = SPEC.files()[1].clone();
+    keep_wire_forms(spec, dir).map_err(|e| e.to_string())?;
+    let br = spec.files()[1].clone();
     std::fs::metadata(dir.join(&br)).map(|file| file.len()).map_err(|e| format!("{br}: {e}"))
 }
 
@@ -147,14 +166,17 @@ static REMOTE: OnceLock<Remote> = OnceLock::new();
 /// This process's remote. Its first use starts nothing yet.
 pub(crate) fn remote() -> &'static Remote {
     REMOTE.get_or_init(|| {
-        let dir = bundle_dir();
-        let wake = Arc::new(|event| match event {
+        let wake: Arc<dyn Fn(BuildEvent) + Send + Sync> = Arc::new(|event| match event {
             BuildEvent::Finished { .. } => log!("DSO web app: built"),
             BuildEvent::Failed { local_error, .. } => log!("DSO web app: {local_error}"),
             BuildEvent::Progress(_) => {}
         });
-        let builder = builder(cfg!(makepad_os), dir.clone(), wake);
-        let host = BundleHost::new("Makepad DSO", false, BundleStore::with_dirs(&SPEC, vec![dir]), builder);
+        let bundle = |spec| {
+            let dir = bundle_dir(spec);
+            (BundleStore::with_dirs(spec, vec![dir.clone()]), builder(spec, cfg!(makepad_os), dir, wake.clone()))
+        };
+        let (store, builder) = bundle(&SPEC);
+        let host = BundleHost::with_threads("Makepad DSO", store, builder, bundle(&THREADS));
         Remote { host, server: Mutex::new(None), link: Mutex::new(None) }
     })
 }
@@ -324,7 +346,7 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!("makepad-dso-web-test-{}", std::process::id()));
         let driver = Arc::new(NoCompiler { workspace: None, mode: "", why: "" });
         let builder = BundleBuilder::new(&SPEC, dir.clone(), Arc::new(|_| {}), driver, false);
-        let host = BundleHost::new("DSO", false, BundleStore::with_dirs(&SPEC, vec![dir]), builder);
+        let host = BundleHost::new("DSO", BundleStore::with_dirs(&SPEC, vec![dir]), builder);
         WebServer::start(host, Arc::new(Browsers(Box::new(attach))), "dso", 0).unwrap()
     }
 
@@ -342,7 +364,7 @@ pub(crate) mod tests {
     #[test]
     fn an_instrument_serves_its_bundle_without_looking_at_sources() {
         let dir = std::env::temp_dir().join(format!("makepad-dso-instrument-bundle-{}", std::process::id()));
-        let builder = |instrument| super::builder(instrument, dir.clone(), Arc::new(|_| panic!("a build started")));
+        let builder = |instrument| super::builder(&SPEC, instrument, dir.clone(), Arc::new(|_| panic!("a build started")));
         let input = PackInput { host_js: b"host".to_vec(), wasm: b"\0asm\x01\0\0\0".to_vec(),
             fonts: vec![("a.ttf".into(), vec![1; 16])], assets: vec![("a.svg".into(), vec![2; 16])], build_id: "installed".into() };
         let mut bundle = pack_mtwb(&SPEC, &input, PackProfile::OnDemand).unwrap();
@@ -350,8 +372,8 @@ pub(crate) mod tests {
         write_bundle_atomic(&SPEC, &dir, &bundle).unwrap();
         let instrument = builder(true);
         assert_eq!(instrument.expected_fingerprint(), None);
-        let host = BundleHost::new("DSO", false, BundleStore::with_dirs(&SPEC, vec![dir.clone()]), instrument);
-        let status = host.status();
+        let host = BundleHost::new("DSO", BundleStore::with_dirs(&SPEC, vec![dir.clone()]), instrument);
+        let status = host.status(false);
         assert!(!status.stale && matches!(status.build, BuildState::Idle));
         assert_eq!(status.bundle.unwrap().manifest.build_id, "installed");
         std::fs::remove_dir_all(dir).unwrap();

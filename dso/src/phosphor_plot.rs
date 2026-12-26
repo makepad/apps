@@ -12,21 +12,25 @@ pub(super) enum FrontStroke {
 // three texels from the vertical interval swept by a physical column.
 const GLOW_RADIUS: f32 = 3.0;
 
+/// The device pixels along a side of a texel of the glow.
+fn glow_step(cal: &PlotCalibration) -> usize { (4.0 / cal.pixel).ceil() as usize }
+
 fn glow_size(cal: &PlotCalibration) -> (usize, usize) {
-    let step = (4.0 / cal.pixel).ceil() as usize;
+    let step = glow_step(cal);
     (cal.columns.div_ceil(step), cal.rows.div_ceil(step))
 }
 
-fn light_column(mask: &mut [u8], width: usize, x: f32, top: f32, bottom: f32) {
-    let left = (x - GLOW_RADIUS).ceil() as usize;
-    let right = ((x + GLOW_RADIUS).ceil() as usize).min(width);
+/// Lights the mask around the columns from `x.0` to `x.1`.
+fn light_columns(mask: &mut [u8], width: usize, x: (f32, f32), top: f32, bottom: f32) {
+    let left = (x.0 - GLOW_RADIUS).ceil() as usize;
+    let right = ((x.1 + GLOW_RADIUS).ceil() as usize).min(width);
     let start = (top - GLOW_RADIUS).ceil() as usize;
     let end = ((bottom + GLOW_RADIUS).ceil() as usize).min(mask.len() / width);
     for y in start..end {
         let dy = (top - y as f32).max(y as f32 - bottom).max(0.);
         let row = &mut mask[y * width..(y + 1) * width];
         for col in left..right {
-            let dx = x - col as f32;
+            let dx = (x.0 - col as f32).max(col as f32 - x.1).max(0.);
             let k = (1. - (dx*dx + dy*dy) / (GLOW_RADIUS * GLOW_RADIUS)).max(0.);
             // Repeated samples within the same spot cannot blow out the glow.
             row[col] = row[col].max((255. * k*k*k) as u8);
@@ -126,16 +130,25 @@ impl PhosphorHistory {
             mask.fill(0);
             let scale_x = w as f32 / width as f32;
             let scale_y = h as f32 / (height as f64 * pixel) as f32;
+            let at = |col: usize| (col as f32 + 0.5) * scale_x - 0.5;
+            // The columns of half a texel light the soft mask as one.
+            let half = (glow_step(&self.calibration) / 2).max(1);
+            let mut light = |(first, last, top, bottom): (usize, usize, f64, f64)|
+                light_columns(&mut mask, w, (at(first), at(last)), top as f32 * scale_y - 0.5, bottom as f32 * scale_y - 0.5);
+            let mut lit: Option<(usize, usize, f64, f64)> = None;
             trace_columns(plot, frame, &self.calibration, |col, top, bottom| {
                 let row = |y: f64| (y / pixel - 0.5).ceil().clamp(0.0, height as f64) as usize;
                 let (start, stop) = (row(top), row(bottom));
                 if start >= stop { return; }
-                light_column(&mut mask, w, (col as f32 + 0.5) * scale_x - 0.5,
-                    top as f32 * scale_y - 0.5, bottom as f32 * scale_y - 0.5);
+                lit = Some(match lit {
+                    Some((from, _, a, b)) if from / half == col / half => (from, col, a.min(top), b.max(bottom)),
+                    before => { if let Some(part) = before { light(part); } (col, col, top, bottom) }
+                });
                 first = first.min(start);
                 end = end.max(stop);
                 for y in start..stop { data[y * width + col] = stamp; }
             });
+            if let Some(part) = lit { light(part); }
             self.detail.put_back_vec_u8(cx, mask, None);
         }
         if first < end {

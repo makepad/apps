@@ -146,7 +146,9 @@ impl Widget for LogicPlot {
             self.draw_text.font_scale=(h/13.).clamp(0.58,1.) as f32;
             self.draw_text.draw_abs(cx,dvec2(left+7.,y+(h-12.).max(0.)*0.5),&format!("D{line}"));
             let weight = trace_weight.min(h * 0.22).max(pixel);
+            self.draw_rect.begin_many_instances(cx);
             rail(&mut self.draw_rect, cx, &self.columns, bit, Rect { pos: dvec2(x, y), size: dvec2(w, h) }, w / n as f64, weight, color);
+            self.draw_rect.end_many_instances(cx);
         }
         self.draw_text.font_scale=1.0;
         if let Some(strip) = strip {

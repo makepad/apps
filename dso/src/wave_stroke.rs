@@ -2,11 +2,12 @@ use super::*;
 
 /// A physical display column covers the portion of the piecewise-linear record
 /// between its edges. Keep the positions of both actual extrema inside it.
+/// Each is a position in the record and its volts.
 struct Interval {
-    a: Vec2d,
-    b: Vec2d,
-    top: Vec2d,
-    bottom: Vec2d,
+    a: (f64, f64),
+    b: (f64, f64),
+    top: (f64, f64),
+    bottom: (f64, f64),
 }
 
 #[derive(Clone, Copy)]
@@ -25,6 +26,7 @@ impl Projection<'_> {
         Self { extrema: &[], first: (cal.delay_seconds - span*0.5 - cal.x_origin)/cal.x_increment,
             span: span/cal.x_increment, scale: cal.volts_per_div, offset: cal.offset_volts, pixel: cal.pixel }
     }
+    fn y(&self, plot: Rect, volts: f64) -> f64 { (0.5 - (volts + self.offset) / (8.0 * self.scale)) * plot.size.y }
 }
 
 // The block index contains the actual sample positions, including isolated
@@ -50,16 +52,17 @@ fn intervals(plot: Rect, samples: &[f32], axis: Projection<'_>, mut emit: impl F
     let start = axis.first;
     let samples_per_px = axis.span / plot.size.x;
     let last = (samples.len() - 1) as f64;
-    let point = |sample: f64, volts: f64| dvec2((sample - start) / samples_per_px,
-        (0.5 - (volts + axis.offset) / (8.0 * axis.scale)) * plot.size.y);
+    // Where one column ends the next begins.
+    let mut edge = None;
     for col in 0..(plot.size.x/axis.pixel).ceil() as usize {
         let left = start + col as f64 * axis.pixel * samples_per_px;
         let right = start + ((col + 1) as f64 * axis.pixel).min(plot.size.x) * samples_per_px;
         if right < 0.0 || left > last { continue; }
         let a = left.clamp(0.0, last);
         let b = right.clamp(a, last);
-        let first = sample_at(samples, a);
+        let first = edge.unwrap_or_else(|| sample_at(samples, a));
         let end = sample_at(samples, b);
+        edge = Some(end);
         let mut high = (a, first);
         let mut low = high;
         let mut include = |i:usize| {
@@ -70,15 +73,15 @@ fn intervals(plot: Rect, samples: &[f32], axis: Projection<'_>, mut emit: impl F
         candidates(a.ceil() as usize, b.floor() as usize + 1, axis.extrema, &mut include);
         if end > high.1 { high = (b, end); }
         if end < low.1 { low = (b, end); }
-        emit(col, Interval { a: point(a, first), b: point(b, end),
-            top: point(high.0, high.1), bottom: point(low.0, low.1) });
+        emit(col, Interval { a: (a, first), b: (b, end), top: high, bottom: low });
     }
 }
 
 pub(super) fn trace_columns(plot: Rect, frame: &Frame, cal: &PlotCalibration, mut emit: impl FnMut(usize, f64, f64)) {
-    intervals(plot, &frame.samples, Projection::display(cal), |col, r| {
-        let top = (r.top.y - cal.pixel * 0.7).max(0.0);
-        let bottom = (r.bottom.y + cal.pixel * 0.7).min(plot.size.y);
+    let axis = Projection::display(cal);
+    intervals(plot, &frame.samples, axis, |col, r| {
+        let top = (axis.y(plot, r.top.1) - cal.pixel * 0.7).max(0.0);
+        let bottom = (axis.y(plot, r.bottom.1) + cal.pixel * 0.7).min(plot.size.y);
         if bottom > top { emit(col, top, bottom); }
     });
 }
@@ -93,7 +96,7 @@ fn sample_dots(plot: Rect, samples: &[f32], axis: Projection<'_>, out: &mut Vec<
     if columns == 0 { return; }
     let bound = |n: f64| (n.max(0.0) as usize).min(samples.len());
     let mut point = |i: usize| {
-        let y = (0.5 - (f64::from(samples[i]) + axis.offset) / (8.0 * axis.scale)) * plot.size.y;
+        let y = axis.y(plot, f64::from(samples[i]));
         if !(0.0..=plot.size.y).contains(&y) { return; }
         let x = (i as f64 - axis.first) / axis.span * plot.size.x;
         let at = vec2f(x as f32, y as f32);
@@ -135,26 +138,44 @@ fn push_segment(out: &mut Vec<Segment>, a: Vec2f, b: Vec2f) {
 
 fn trace_segments(plot: Rect, samples: &[f32], axis: Projection<'_>, out: &mut Vec<Segment>) {
     out.clear();
-    intervals(plot, samples, axis, |_, r| {
-        let mut append = |from: Vec2d, to: Vec2d| {
-            // The measured centerline can lie far off screen. Clip before
-            // converting to GPU precision, allowing the maximum pen radius.
-            let lo = -8.0;
-            let hi = plot.size.y + 8.0;
-            if from.y.max(to.y) < lo || from.y.min(to.y) > hi { return; }
-            let clipped = |p: Vec2d| {
-                let y = p.y.clamp(lo, hi);
-                let x = if y == p.y { p.x } else { from.x + (to.x-from.x) * ((y-from.y)/(to.y-from.y)) };
-                vec2f(x as f32, y as f32)
-            };
-            push_segment(out, clipped(from), clipped(to));
+    let mut append = |from: Vec2d, to: Vec2d| {
+        // The measured centerline can lie far off screen. Clip before
+        // converting to GPU precision, allowing the maximum pen radius.
+        let lo = -8.0;
+        let hi = plot.size.y + 8.0;
+        if from.y.max(to.y) < lo || from.y.min(to.y) > hi { return; }
+        let clipped = |p: Vec2d| {
+            let y = p.y.clamp(lo, hi);
+            let x = if y == p.y { p.x } else { from.x + (to.x-from.x) * ((y-from.y)/(to.y-from.y)) };
+            vec2f(x as f32, y as f32)
         };
-        let mut prev = r.a;
-        let (first, second) = if r.top.x <= r.bottom.x { (r.top, r.bottom) } else { (r.bottom, r.top) };
-        for p in [first, second] {
-            if p != prev && p != r.b { append(prev, p); prev = p; }
+        push_segment(out, clipped(from), clipped(to));
+    };
+    if samples.is_empty() || !(axis.span.is_finite() && axis.span > 0. && axis.scale > 0.) { return; }
+    // With no more samples than columns, the lines between the samples are fewer than the columns' pieces.
+    if axis.span * axis.pixel <= plot.size.x {
+        let last = (samples.len() - 1) as f64;
+        let (from, to) = (axis.first.max(0.), (axis.first + axis.span).min(last));
+        if from > to { return; }
+        let point = |sample: f64| dvec2((sample - axis.first) / axis.span * plot.size.x,
+            axis.y(plot, sample_at(samples, sample)));
+        let mut prev = point(from);
+        for next in (from.floor() as usize + 1..to.ceil() as usize).map(|i| i as f64).chain([to]) {
+            let next = point(next);
+            append(prev, next);
+            prev = next;
         }
-        append(prev, r.b);
+        return;
+    }
+    let samples_per_px = axis.span / plot.size.x;
+    let point = |(sample, volts): (f64, f64)| dvec2((sample - axis.first) / samples_per_px, axis.y(plot, volts));
+    intervals(plot, samples, axis, |_, r| {
+        let (mut prev, end) = (point(r.a), point(r.b));
+        let (first, second) = if r.top.0 <= r.bottom.0 { (r.top, r.bottom) } else { (r.bottom, r.top) };
+        for p in [first, second].map(point) {
+            if p != prev && p != end { append(prev, p); prev = p; }
+        }
+        append(prev, end);
     });
 }
 
@@ -311,5 +332,21 @@ mod tests {
         trace_segments(rect,&f.samples,Projection::display(&cal),&mut segments);
         assert_eq!(segments.len(),1);
         assert_eq!(segments[0].a.y,segments[0].b.y);
+    }
+
+    #[test]
+    fn a_sparse_record_is_the_lines_between_its_samples_cut_at_the_edges_of_the_plot() {
+        let samples = [0.0, 1.0, -1.0, 0.5, 0.0];
+        let plot = rectangle(0.0, 0.0, 300.0, 80.0);
+        let axis = Projection { first: 0.5, span: 3.0, scale: 0.5, offset: 0.0, pixel: 0.5, extrema: &[] };
+        let mut out = Vec::new();
+        trace_segments(plot, &samples, axis, &mut out);
+        let ends: Vec<_> = out.iter().map(|s| (s.a.x, s.a.y)).chain([(out[3].b.x, out[3].b.y)]).collect();
+        assert_eq!(ends, [(0.0, 30.0), (50.0, 20.0), (150.0, 60.0), (250.0, 30.0), (300.0, 35.0)]);
+        // The record ends inside the plot, and so does its line.
+        trace_segments(plot, &samples, Projection { first: 2.0, span: 4.0, ..axis }, &mut out);
+        assert_eq!((out.len(), out[1].b.x), (2, 150.0));
+        trace_segments(plot, &samples, Projection { first: 6.0, ..axis }, &mut out);
+        assert!(out.is_empty());
     }
 }

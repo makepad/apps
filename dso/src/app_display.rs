@@ -61,18 +61,23 @@ impl App {
         let spectral = |preset| matches!(preset, Preset::Wave(mode) if mode.is_spectrum());
         let selected = state.desk.on && (state.desk.card(desktop_mode::CardKind::Lens).open
             || self.bench.plan.panes.iter().any(|(_, show)| matches!(show, desktop_mode::Show::View(mode, _) if mode.is_spectrum())));
+        let strip = self.shows_spectrum_strip(state);
         let swiping = moving || state.screen_slide.is_some_and(|slide| slide.position != 0);
         let shown = |ch: Channel| {
             let i = ch.index();
             spectral(panes[i]) || state.shown_overlay(ch, PaneOverlay::Fft) || gallery == Some(ch)
                 || state.fft_comparison[i] != spectrum::CompareMode::Live
-                || state.desk.split() || state.desk.on && spectral(state.preset(ch)) || selected && ch == state.selected_channel()
+                || strip || state.desk.on && spectral(state.preset(ch)) || selected && ch == state.selected_channel()
                 || swiping && CHANNELS.iter().any(|&member| state.group_mask(ch) & (1 << member.index()) != 0
                     && [false, true].into_iter().any(|next| spectral(state.swipe_neighbor(member, next))))
         };
         let mask = CHANNELS.iter().filter(|ch| enabled[ch.index()] && shown(**ch)).fold(0u8, |mask, ch| mask | 1 << ch.index());
         capture.set_spectrum_mask(mask);
     }
+
+    /// Split shows a spectrum below the traces while they share one pane. Channels in panes of
+    /// their own have none.
+    fn shows_spectrum_strip(&self, state: &Instrument) -> bool { state.desk.split() && self.bench.plan.scene.is_some() }
 
     pub(super) fn tick_logic(&mut self, cx: &mut Cx, logic_page: bool, menu_open: bool, force: bool) {
         let instrument = inst(cx);
@@ -189,6 +194,8 @@ impl App {
             c.start()
         }) {
             Ok(capture) => {
+                #[cfg(target_arch = "wasm32")]
+                capture.use_threads(cx.thread_spawner());
                 state.snapshot = Some(capture.latest());
                 state.capture = Some(capture);
             }
@@ -663,8 +670,9 @@ impl App {
                     .and_then(|scan| state.comparison_for(&scan)).map(|c| (c.epoch,c.result_id,c.mode));
             }
         }
+        let strip = self.shows_spectrum_strip(state);
         let spectrum_result = std::array::from_fn(|i| {
-            if state.desk.split() || overlay_fft[i] || matches!(pane_presets[i], Preset::Wave(m) if m.is_spectrum()) {
+            if strip || overlay_fft[i] || matches!(pane_presets[i], Preset::Wave(m) if m.is_spectrum()) {
                 state.spectrum_for(frames[i].as_deref()?).map(|s| s.result_id)
             } else { None }
         });

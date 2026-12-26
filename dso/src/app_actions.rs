@@ -186,6 +186,9 @@ impl App {
             }
             id!(mode_meter) => { s.set_channel_meter(ch, true); return; }
             id!(unmerge_channel) => { s.unmerge_channel(ch); return; }
+            id!(fft_style_2d) => { s.set_spectrum_view(ch, plot::SpectrumView::Trace); return; }
+            id!(fft_style_surface) => { s.set_spectrum_view(ch, plot::SpectrumView::Surface); return; }
+            id!(fft_style_waterfall) => { s.set_spectrum_view(ch, plot::SpectrumView::Waterfall); return; }
             id!(fft_compare_mode) => { s.set_fft_comparison(ch, s.fft_comparison[ch.index()].next()); return; }
             id!(fft_compare_clear) => { s.clear_fft_comparison(ch); return; }
             id!(fft_marker_toggle) => { s.set_fft_markers(ch, !s.fft_markers[ch.index()]); return; }

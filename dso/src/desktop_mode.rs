@@ -49,9 +49,11 @@ impl UiMode {
     }
 }
 
-/// Whether this app draws on the instrument's built-in screen. With that screen switched off the
-/// app has the HDMI monitor to itself.
-fn on_lcd(display: Option<display_appearance::DisplayState>) -> bool {
+/// Whether this app draws on the instrument's built-in screen. A stream viewer
+/// (such as a window inside MakepadOS Desktop) is never on the 7" LCD, and with
+/// that screen switched off the scope has the HDMI monitor to itself.
+fn on_lcd(display: Option<display_appearance::DisplayState>, viewer: bool) -> bool {
+    if viewer { return false; }
     let embedded = cfg!(any(makepad_os, target_os = "none")) || cfg!(target_os = "linux") && std::env::var_os("MAKEPAD_DSO_PANEL").is_some();
     embedded && !display.is_some_and(|d| d.monitor && d.panel == display_appearance::PanelPower::Off
         && d.output == display_appearance::HdmiOutputMode::Scope1080p)
@@ -524,7 +526,7 @@ impl App {
     pub(super) fn sync_desktop(&mut self, cx: &mut Cx) {
         let width = self.ui.window(cx, ids!(main_window)).get_inner_size(cx).x;
         let s = inst(cx);
-        let on = !self.custom_layout && !self.panel.is_empty() && s.ui_mode.is_desktop(width, on_lcd(s.display_state));
+        let on = !self.custom_layout && !self.panel.is_empty() && s.ui_mode.is_desktop(width, on_lcd(s.display_state, s.viewer));
         if on != s.desk.on {
             s.set_desktop(on);
             self.scope_stage = None;

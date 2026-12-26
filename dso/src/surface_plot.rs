@@ -144,53 +144,82 @@ impl HistoryControls {
         true
     }
 
-    fn accepts(state: &Instrument) -> bool { !state.touch_locked && state.focus && state.raw.source.is_none() }
+    pub(super) fn is_dragging(&self) -> bool { self.press.is_some() }
+
+    fn accepts(state: &Instrument, stage_active: bool) -> bool {
+        !state.touch_locked && (state.focus || state.desk.on || stage_active) && state.raw.source.is_none()
+    }
 }
 
 impl DsoPlot {
+    pub(crate) fn hover_rotate(&mut self, cx: &mut Cx, pos: Option<Vec2d>) {
+        if self.controls.handles.is_empty() && self.controls.hover.is_none() { return; }
+        let Some(state) = cx.get_global_ref::<Instrument>() else { return; };
+        if !HistoryControls::accepts(state, self.stage_active) {
+            if self.controls.hover.take().is_some() { self.area.redraw(cx); }
+            return;
+        }
+        let over = pos.and_then(|p| self.controls.hit(p));
+        if over.is_some() {
+            cx.set_cursor(MouseCursor::Grab);
+        }
+        let hover = over.map(|(rect, _)| rect);
+        if self.controls.hover != hover {
+            self.controls.hover = hover;
+            self.area.redraw(cx);
+        }
+    }
+
+    pub(crate) fn press_rotate(&mut self, cx: &mut Cx, pos: Vec2d, digit: DigitId) -> bool {
+        if self.controls.press.is_some() { return true; }
+        let Some(state) = cx.get_global_ref::<Instrument>() else { return false; };
+        if !HistoryControls::accepts(state, self.stage_active) { return false; }
+        if self.controls.press(pos, digit, self.camera) {
+            self.area.redraw(cx);
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn move_rotate(&mut self, cx: &mut Cx, pos: Vec2d, digit: DigitId) -> bool {
+        let Some(p) = self.controls.press.filter(|p| p.digit == digit) else { return false; };
+        if matches!(p.handle, Handle::Orbit) {
+            cx.set_cursor(MouseCursor::Grabbing);
+            self.camera = p.turned(pos);
+            self.area.redraw(cx);
+        }
+        true
+    }
+
+    pub(crate) fn release_rotate(&mut self, cx: &mut Cx, pos: Vec2d, digit: DigitId, taps: u32, cancelled: bool) -> bool {
+        let Some(p) = self.controls.press.filter(|p| p.digit == digit) else { return false; };
+        self.controls.cancel();
+        match p.handle {
+            Handle::Orbit => self.camera = p.released(pos, taps, cancelled),
+        }
+        self.area.redraw(cx);
+        true
+    }
+
     pub(super) fn history_event(&mut self, cx: &mut Cx, event: &Event) {
         if self.controls.handles.is_empty() && self.controls.press.is_none() && self.controls.hover.is_none() { return; }
         let Some(state) = cx.get_global_ref::<Instrument>() else { return; };
-        if !HistoryControls::accepts(state) {
+        if !HistoryControls::accepts(state, self.stage_active) {
             self.controls.cancel();
             self.controls.hover = None;
             return;
         }
-        let controls = &mut self.controls;
-        let hit = event.hits_with_test(cx, self.area, |pos, rect, _| rect.contains(pos) && controls.hit(pos).is_some());
+        let hit = {
+            let controls = &self.controls;
+            event.hits_with_test(cx, self.area, |pos, rect, _| rect.contains(pos) && controls.hit(pos).is_some())
+        };
         match hit {
-            Hit::FingerHoverIn(e) | Hit::FingerHoverOver(e) => {
-                let over = controls.hit(e.abs);
-                if over.is_some() {
-                    cx.set_cursor(MouseCursor::Grab);
-                }
-                let hover = over.map(|(rect, _)| rect);
-                if controls.hover != hover {
-                    controls.hover = hover;
-                    self.area.redraw(cx);
-                }
-            }
-            Hit::FingerHoverOut(_) => {
-                if controls.hover.take().is_some() { self.area.redraw(cx); }
-            }
-            Hit::FingerDown(e) if e.is_primary_hit() && controls.press.is_none() => {
-                if controls.press(e.abs, e.digit_id, self.camera) { self.area.redraw(cx); }
-            }
-            Hit::FingerMove(e) => {
-                let Some(p) = controls.press.filter(|p| p.digit == e.digit_id) else { return; };
-                if matches!(p.handle, Handle::Orbit) {
-                    cx.set_cursor(MouseCursor::Grabbing);
-                    self.camera = p.turned(e.abs);
-                    self.area.redraw(cx);
-                }
-            }
+            Hit::FingerHoverIn(e) | Hit::FingerHoverOver(e) => self.hover_rotate(cx, Some(e.abs)),
+            Hit::FingerHoverOut(_) => self.hover_rotate(cx, None),
+            Hit::FingerDown(e) if e.is_primary_hit() => { self.press_rotate(cx, e.abs, e.digit_id); }
+            Hit::FingerMove(e) => { self.move_rotate(cx, e.abs, e.digit_id); }
             Hit::FingerUp(e) => {
-                let Some(p) = controls.press.filter(|p| p.digit == e.digit_id) else { return; };
-                controls.cancel();
-                match p.handle {
-                    Handle::Orbit => self.camera = p.released(e.abs, if e.was_tap() { e.tap_count } else { 0 }, e.cancelled),
-                }
-                self.area.redraw(cx);
+                self.release_rotate(cx, e.abs, e.digit_id, if e.was_tap() { e.tap_count } else { 0 }, e.cancelled);
             }
             _ => {}
         }
@@ -199,7 +228,7 @@ impl DsoPlot {
     /// Draws the handle that turns the view, as a small box seen by the same camera, and returns
     /// its place. `top` is the end of the pane's header.
     pub(super) fn rotate_gizmo(&mut self, cx: &mut Cx2d, pane: Rect, top: f64, pixel: f64) -> Option<Rect> {
-        let state = cx.get_global_ref::<Instrument>().filter(|s| HistoryControls::accepts(s))?;
+        let state = cx.get_global_ref::<Instrument>().filter(|s| HistoryControls::accepts(s, self.stage_active))?;
         let theme = state.theme;
         let mut cards = [Rect::default(); CardKind::ALL.len()];
         let mut open = 0;
@@ -581,6 +610,22 @@ mod tests {
         let g = RotateGizmo::place(pane, 40., &cards).unwrap();
         assert!(cards.iter().all(|card| !card.intersects(g.touch)) && g.touch.is_inside_of(pane));
         assert!(RotateGizmo::place(pane, 40., &[pane]).is_none());
+    }
+
+    #[test]
+    fn rotate_gizmo_accepts_fullscreen_views_stage_and_desktop_but_not_covered_tabs() {
+        let mut state = Instrument::default();
+        assert!(HistoryControls::accepts(&state, false), "fullscreen scope");
+        state.focus = false;
+        assert!(!HistoryControls::accepts(&state, false), "covered settings tab");
+        assert!(HistoryControls::accepts(&state, true), "Views stage reveals the live scope");
+        state.desk.on = true;
+        assert!(HistoryControls::accepts(&state, false), "desktop mode keeps scope beside sheet");
+        state.touch_locked = true;
+        assert!(!HistoryControls::accepts(&state, true), "touch lock blocks gizmo");
+        state.touch_locked = false;
+        state.raw.source = Some(Channel::Ch1);
+        assert!(!HistoryControls::accepts(&state, true), "raw inspection blocks gizmo");
     }
 
     #[test]

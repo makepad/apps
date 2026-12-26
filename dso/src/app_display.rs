@@ -282,6 +282,9 @@ impl App {
             self.settings_swipe = None;
             self.channel_page = ChannelPage::Main;
             self.scope_stage = None;
+            if let Some(mut plot) = self.panel.widget(cx, ids!(plot)).borrow_mut::<plot::DsoPlot>() {
+                plot.set_stage_active(false);
+            }
             self.bench = Default::default();
             self.ascii = Default::default();
             if draws_mac_caption(cx) {
@@ -491,7 +494,10 @@ impl App {
         let flat = self.panel.view(cx, ids!(settings_flat_backdrop));
         flat.set_uniform(cx, id!(stage), &hole);
         flat.redraw(cx);
-        if let Some(mut plot) = self.panel.widget(cx, ids!(plot)).borrow_mut::<plot::DsoPlot>() { plot.cancel_swipe(cx); }
+        if let Some(mut plot) = self.panel.widget(cx, ids!(plot)).borrow_mut::<plot::DsoPlot>() {
+            plot.set_stage_active(stage.is_some());
+            plot.cancel_swipe(cx);
+        }
         // A page that only scrolled leaves every reading as it was.
         if !same_size { edit(cx); }
     }

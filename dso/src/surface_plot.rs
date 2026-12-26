@@ -56,8 +56,13 @@ pub(super) struct Projection {
     shift: Vec2d,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(super) enum SpectrumView {
+/// GPUs with hardware depth writes draw 3D histories front-to-back for early-Z rejection.
+/// Backends without depth writes (e.g. Midgard Mali-T860 on MakepadOS) draw back-to-front
+/// so front sweeps paint over older skirts instead of older skirts erasing front sweeps.
+pub(super) const FRONT_TO_BACK: bool = !cfg!(makepad_os);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SpectrumView {
     #[default]
     Trace,
     Surface,
@@ -67,7 +72,6 @@ pub(super) enum SpectrumView {
 #[derive(Clone, Copy)]
 enum Handle {
     Orbit,
-    Select(usize, SpectrumView),
 }
 
 /// The handle that turns the 3D views. The rest of the pane stays free for swipes.
@@ -123,7 +127,6 @@ pub(super) struct HistoryControls {
     handles: Vec<(Rect, Handle)>,
     press: Option<Press>,
     hover: Option<Rect>,
-    pub(super) spectra: [SpectrumView; 4],
 }
 
 impl HistoryControls {
@@ -158,10 +161,10 @@ impl DsoPlot {
         match hit {
             Hit::FingerHoverIn(e) | Hit::FingerHoverOver(e) => {
                 let over = controls.hit(e.abs);
-                if let Some((_, handle)) = over {
-                    cx.set_cursor(match handle { Handle::Orbit => MouseCursor::Grab, Handle::Select(..) => MouseCursor::Hand });
+                if over.is_some() {
+                    cx.set_cursor(MouseCursor::Grab);
                 }
-                let hover = over.filter(|(_, handle)| matches!(handle, Handle::Orbit)).map(|(rect, _)| rect);
+                let hover = over.map(|(rect, _)| rect);
                 if controls.hover != hover {
                     controls.hover = hover;
                     self.area.redraw(cx);
@@ -185,11 +188,7 @@ impl DsoPlot {
                 let Some(p) = controls.press.filter(|p| p.digit == e.digit_id) else { return; };
                 controls.cancel();
                 match p.handle {
-                    Handle::Select(i, view) if crate::app_actions::is_tap(&e) && p.rect.contains(e.abs) => {
-                        controls.spectra[i] = view;
-                    }
                     Handle::Orbit => self.camera = p.released(e.abs, if e.was_tap() { e.tap_count } else { 0 }, e.cancelled),
-                    _ => return,
                 }
                 self.area.redraw(cx);
             }
@@ -289,39 +288,6 @@ impl DsoPlot {
             }
         }
     }
-
-    /// The FFT style belongs to the plot, so a change reuses the measured
-    /// history and leaves the channel's saved preset and swipe order intact.
-    pub(super) fn spectrum_selector(&mut self, cx: &mut Cx2d, pane: Rect, right: f64, i: usize) -> f64 {
-        let span = (right - pane.pos.x - 8.0).min(224.);
-        if span < 142. || pane.size.y < 55. { return right; }
-        let x = right - span;
-        let old = self.draw_text.color;
-        let mut left = x;
-        let compact = span < 202.;
-        for (view, title, part) in [
-            (SpectrumView::Trace, "2D", 0.20),
-            (SpectrumView::Surface, if compact { "Surf" } else { "Surface" }, 0.37),
-            (SpectrumView::Waterfall, if compact { "Fall" } else { "Waterfall" }, 0.43),
-        ] {
-            let width = span * part;
-            let rect = rectangle(left, pane.pos.y + 3., width, 29.);
-            self.controls.handles.push((rect, Handle::Select(i, view)));
-            let active = self.controls.spectra[i] == view;
-            self.draw_rect.color = if active { self.grid_color } else { self.surface_color };
-            self.draw_rect.draw_abs(cx, rect);
-            self.draw_text.color = if active { self.draw_readout.color } else { old };
-            if active {
-                self.draw_rect.color = self.channel_colors(CHANNELS[i]).0;
-                self.draw_rect.draw_abs(cx, rectangle(left, rect.pos.y + 27., width, 2.));
-            }
-            let w = Self::text_width(&self.draw_text, cx, title);
-            self.draw_text.draw_abs(cx, rect.pos + dvec2((width - w) * 0.5, 7.), title);
-            left += width;
-        }
-        self.draw_text.color = old;
-        x - 8.
-    }
 }
 
 /// One list per visible mesh, including both pages of a swipe. Hold the
@@ -362,12 +328,19 @@ impl HistoryLayers {
 
 impl DrawWaterfall {
     /// Each instance joins two sweeps (surface) or one sweep to its own
-    /// baseline (waterfall). The first instance always owns the front edge.
+    /// baseline (waterfall). Draws front-to-back when depth writes are stored,
+    /// and back-to-front otherwise so front sweeps occlude older ones.
     pub(super) fn strips(&mut self, cx: &mut Cx2d, rect: Rect, next: usize, slots: usize, count: usize) {
+        self.strips_ordered(cx, rect, next, slots, count, FRONT_TO_BACK);
+    }
+
+    pub(super) fn strips_ordered(&mut self, cx: &mut Cx2d, rect: Rect, next: usize, slots: usize, count: usize, front_to_back: bool) {
         let surface = self.format.x > 0.5;
         let dz = 1.0 / (count - 1).max(1) as f32;
+        let total = count - usize::from(surface);
         self.begin_many_instances(cx);
-        for rank in 0..count - usize::from(surface) {
+        for step in 0..total {
+            let rank = if front_to_back { step } else { total - 1 - step };
             let far = rank + usize::from(surface);
             let near_slot = ring_slot(next, slots, rank);
             self.pair = vec4f(slot_center(near_slot, slots), slot_center(ring_slot(next, slots, far), slots),
@@ -446,7 +419,9 @@ impl StripCache {
         let geom_changed = retessellated > 0 || order_changed;
         if geom_changed {
             indices.clear();
-            for rank in 1..len {
+            let count = len.saturating_sub(1);
+            for step in 0..count {
+                let rank = if FRONT_TO_BACK { step + 1 } else { len - 1 - step };
                 let near = ring_slot(next, self.slots, rank - 1);
                 let base = (near * self.max_strip_verts) as u32;
                 indices.extend(base..base + self.slot_vert_counts[near] as u32);
@@ -649,13 +624,13 @@ mod tests {
         let next = 7;
         let rows = vec![0.; slots * 64 * 4];
         let texture = history_atlas(&mut cx, HistoryDetail::Bins64, &rows, slots);
-        for surface in [false, true] {
+        for (surface, front_to_back) in [(false, true), (true, true), (false, false), (true, false)] {
             let draw = &mut plot.draw_waterfall;
             let layer = plot.history_layers.begin(&mut cx, draw, projection, plot.trace_color, 1., true);
             draw.format = vec4f(if surface { 1. } else { 0. }, 1. / 64., 0., 0.);
             draw.draw_vars.geometry_id = Some(history_geometry(&mut cx, HistoryDetail::Bins64));
             draw.draw_vars.set_texture(0, &texture);
-            draw.strips(&mut cx, projection.front, next, slots, count);
+            draw.strips_ordered(&mut cx, projection.front, next, slots, count, front_to_back);
             layer.end(&mut cx);
             let list = &cx.draw_lists[layer.id()];
             assert!(cx.passes[cx.current_pass_id()].depth_texture.is_some());
@@ -667,16 +642,22 @@ mod tests {
             let pair = map.find(id!(pair)).unwrap().offset;
             let camera = map.find(id!(camera)).unwrap().offset;
             let instances = item.instances.as_ref().unwrap().chunks_exact(map.total_slots);
-            assert_eq!(instances.len(), count - usize::from(surface));
+            let total = count - usize::from(surface);
+            assert_eq!(instances.len(), total);
             let step = cx.passes[cx.current_pass_id()].zbias_step;
-            let mut last = list.zbias_hold.unwrap() as f32 * step;
-            for (rank, row) in instances.enumerate() {
+            let mut last = if front_to_back { list.zbias_hold.unwrap() as f32 * step } else { -1.0 };
+            for (idx, row) in instances.enumerate() {
+                let rank = if front_to_back { idx } else { total - 1 - idx };
                 let expected = |age| slot_center(ring_slot(next, slots, age), slots);
                 assert_eq!(row[pair], expected(rank));
                 assert_eq!(row[pair + 1], expected(rank + usize::from(surface)));
                 let depth = row[camera + 2] * (1. - row[pair + 2]);
                 // A D24 attachment in a 200-unit ortho volume.
-                assert!(depth >= 0. && last - depth > 200. / 16_777_216.);
+                if front_to_back {
+                    assert!(depth >= 0. && last - depth > 200. / 16_777_216.);
+                } else {
+                    assert!(depth >= 0. && depth - last > 200. / 16_777_216.);
+                }
                 last = depth;
             }
         }

@@ -175,7 +175,6 @@ impl App {
         state.swipe_sets = display_appearance::load_swipe_sets();
         state.load_probes(&display_appearance::load_probes());
         state.show_fps = display_appearance::load_show_fps();
-        state.ui_mode = display_appearance::load_ui_mode();
         state.display = display_appearance::display_port();
         #[cfg(all(target_os = "linux", target_arch = "aarch64", not(makepad_os)))]
         if std::env::var_os("MAKEPAD_DSO_PANEL").is_some() {
@@ -195,6 +194,7 @@ impl App {
             }
             Err(reason) => state.startup_error = reason,
         }
+        state.ui_mode = display_appearance::load_ui_mode(state.viewer);
         // Only the DSO that reads the instrument has its stream to pass on. One started beside
         // the instrument's own leaves the usual port to it.
         #[cfg(not(target_arch = "wasm32"))]
@@ -678,7 +678,8 @@ impl App {
         let meter = active_meter && !native_plot && enabled.iter().filter(|v| **v).count() <= 1;
         let focus = state.focus;
         let touch_locked = state.touch_locked;
-        let waterfall = mode.is_3d();
+        let spectrum_view = state.spectrum_view(ch);
+        let waterfall = mode.is_3d() || (mode == RenderMode::Spectrum && spectrum_view != plot::SpectrumView::Trace);
         let page = self.settings_page(state);
         let below = self.settings_below(state);
         let system_page = self.has_channel_tabs && page == Page::System;
@@ -835,7 +836,14 @@ impl App {
             for id in [id!(channel_trace_width), id!(plot_trace_width)] {
                 if ui.at(id).as_slider().value().is_some_and(|width| width != pen) { ui.value(id, pen); }
             }
+            const FFT_STYLE_KEYS: [(LiveId, plot::SpectrumView); 3] = [
+                (id!(fft_style_2d), plot::SpectrumView::Trace),
+                (id!(fft_style_surface), plot::SpectrumView::Surface),
+                (id!(fft_style_waterfall), plot::SpectrumView::Waterfall),
+            ];
             ui.show(id!(fft_marker_controls), wave && mode.is_spectrum())
+                .show(id!(fft_style_row), mode == RenderMode::Spectrum)
+                .choose(&FFT_STYLE_KEYS, Some(spectrum_view))
                 .active(id!(fft_marker_toggle), show_peaks)
                 .text(id!(fft_marker_toggle), if show_peaks { "Peak markers   On" } else { "Peak markers   Off" })
                 .active(id!(fft_compare_mode), comparison != spectrum::CompareMode::Live)

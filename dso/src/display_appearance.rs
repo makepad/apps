@@ -137,15 +137,30 @@ pub(super) fn load_show_fps() -> bool {
 }
 
 const UI_MODE_FILE: &str = "ui-mode";
+const VIEWER_UI_MODE_FILE: &str = "viewer-ui-mode";
 
-pub(super) fn load_ui_mode() -> UiMode { Theme::file().map_or_else(Default::default, |theme| read_ui_mode(&theme)) }
-
-fn read_ui_mode(theme: &std::path::Path) -> UiMode {
-    std::fs::read_to_string(theme.with_file_name(UI_MODE_FILE)).ok().and_then(|value| UiMode::parse(&value)).unwrap_or_default()
+fn ui_mode_file(viewer: bool) -> &'static str {
+    if cfg!(makepad_os) && viewer { VIEWER_UI_MODE_FILE } else { UI_MODE_FILE }
 }
 
+pub(super) fn load_ui_mode(viewer: bool) -> UiMode {
+    Theme::file().map_or_else(Default::default, |theme| read_ui_mode_named(&theme, ui_mode_file(viewer)))
+}
+
+fn read_ui_mode_named(theme: &std::path::Path, file: &str) -> UiMode {
+    std::fs::read_to_string(theme.with_file_name(file)).ok().and_then(|value| UiMode::parse(&value)).unwrap_or_default()
+}
+
+#[cfg(test)]
+fn read_ui_mode(theme: &std::path::Path) -> UiMode { read_ui_mode_named(theme, UI_MODE_FILE) }
+
+fn write_ui_mode_named(theme: &std::path::Path, file: &str, mode: UiMode) -> std::io::Result<()> {
+    save_preference(&theme.with_file_name(file), mode.name())
+}
+
+#[cfg(test)]
 fn write_ui_mode(theme: &std::path::Path, mode: UiMode) -> std::io::Result<()> {
-    save_preference(&theme.with_file_name(UI_MODE_FILE), mode.name())
+    write_ui_mode_named(theme, UI_MODE_FILE, mode)
 }
 
 const UI_MODE_BUTTONS: [(LiveId, UiMode); 3] =
@@ -156,7 +171,8 @@ impl Instrument {
     pub(super) fn set_ui_mode(&mut self, mode: UiMode) -> std::io::Result<()> {
         self.dirty |= self.ui_mode != mode;
         self.ui_mode = mode;
-        Theme::file().map_or(Ok(()), |theme| write_ui_mode(&theme, mode))
+        let file = ui_mode_file(self.viewer);
+        Theme::file().map_or(Ok(()), |theme| write_ui_mode_named(&theme, file, mode))
     }
 
     pub(super) fn set_show_fps(&mut self, visible: bool) -> std::io::Result<()> {

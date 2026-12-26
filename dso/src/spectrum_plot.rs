@@ -1,6 +1,6 @@
 //! Calibrated, one-sided dBV RMS spectrum and scrolling time-frequency history.
 //! Each displayed column keeps the extrema of every FFT bin that falls into it.
-use super::surface_plot::{ring_slot, SpectrumView};
+use super::surface_plot::{ring_slot, SpectrumView, FRONT_TO_BACK};
 use super::{rectangle, DrawWaterfall, DrawSpectrumTrace, DsoPlot};
 use crate::{capture::{Channel, Coupling, Frame, TriggerStatus}, spectrum::{CompareMode, Comparison, Spectrum}};
 use makepad_widgets::*;
@@ -182,7 +182,9 @@ impl PanelRibbons {
     fn batch(&mut self, cx: &mut Cx, next: usize, count: usize) -> GeometryId {
         if self.dirty {
             self.indices.clear();
-            for rank in 0..count - 1 {
+            let total = count.saturating_sub(1);
+            for step in 0..total {
+                let rank = if FRONT_TO_BACK { step } else { total - 1 - step };
                 let slot = ring_slot(next, self.by_slot.len(), rank);
                 self.indices.extend_from_slice(&self.by_slot[slot]);
             }
@@ -785,7 +787,9 @@ impl DsoPlot {
         let flyout = mode == crate::RenderMode::SpectrumFlyout;
         let title = if horizontal { "Spectrogram" } else if flyout { "FFT Flyout" } else { "Spectrum" };
         let selectable = mode == crate::RenderMode::Spectrum && self.preview_kind == 0;
-        let view = if selectable { self.controls.spectra[channel.index()] } else { SpectrumView::Trace };
+        let view = if selectable {
+            cx.get_global_ref::<crate::Instrument>().map_or(SpectrumView::Trace, |s| s.spectrum_view(channel))
+        } else { SpectrumView::Trace };
         let spatial = flyout || view != SpectrumView::Trace;
         let split = if spatial { 0.73 } else { 0.63 };
         let chart = if flyout { rect } else { rectangle(rect.pos.x, rect.pos.y, rect.size.x, (rect.size.y * split / pixel).round() * pixel) };
@@ -921,9 +925,10 @@ impl DsoPlot {
                 history_count = visible;
                 let panel = rows.as_ref().is_some_and(|r| matches!(r.storage, FlyoutStorage::Ribbons(_)));
                 let draw = if panel { &mut self.draw_fft_panel } else { &mut self.draw_fft_flyout };
-                let list = self.history_layers.begin(cx, draw, projection, inks[i], (1.0 / pixel).max(1.0) as f32, self.detached_preview);
-                let bins = rows.as_ref().map_or(width, |r| r.atlas.bins);
                 let surface = view != SpectrumView::Waterfall;
+                let ridge = if surface { (1.0 / pixel).max(1.0) } else { (1.35 / pixel).max(1.35) } as f32;
+                let list = self.history_layers.begin(cx, draw, projection, inks[i], ridge, self.detached_preview);
+                let bins = rows.as_ref().map_or(width, |r| r.atlas.bins);
                 draw.format = vec4f(if surface { 1.0 } else { 0.0 }, 1.0 / (bins - 1) as f32, 1.0 / RANGE_DB, floor);
                 if let Some(rows) = rows {
                     match &mut rows.storage {
@@ -1028,8 +1033,7 @@ impl DsoPlot {
         let run = match trigger { TriggerStatus::Stopped => "STOP", TriggerStatus::Waiting => "WAIT", _ => "RUN" };
         let headers = [label.to_owned(), run.to_owned(), format!("{title} · {}", spectrum.source.label()), peak];
         let right_inset = if at_origin { 80.0 } else { 10.0 };
-        let right = rect.pos.x + rect.size.x - right_inset;
-        let limit = if selectable { self.spectrum_selector(cx, chart, right, i) } else { right };
+        let limit = rect.pos.x + rect.size.x - right_inset;
         let mut x = header.x;
         for (idx, text) in headers.iter().enumerate() {
             let w = Self::text_width(&self.draw_readout, cx, text);

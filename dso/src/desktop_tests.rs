@@ -52,6 +52,8 @@ fn auto_gives_wide_windows_the_bench_and_the_built_in_screen_the_touch_layout() 
     }
     for mode in UiMode::ALL { assert_eq!(UiMode::parse(mode.name()), Some(mode)); }
     assert_eq!((UiMode::parse(" Desktop\n"), UiMode::parse("tablet"), UiMode::default()), (Some(UiMode::Desktop), None, UiMode::Auto));
+    // A stream viewer window (such as MakepadOS Desktop over Desk Link / HDMI) is never on the 7" LCD.
+    assert!(!on_lcd(None, true));
 }
 
 #[test]

@@ -319,7 +319,7 @@ impl DsoPlot {
         let plane = if spatial_wave(1 << i, i, preset, &data.presets) { self.camera.project(rect, data.depth).front } else { rect };
         if preset.is_wave() { self.panes[0] = Some((plane, 1 << i, i)); }
         // The spectrum's own history has a pane beside it, so its curve gets all of this one.
-        let part = if self.controls.spectra[i] == SpectrumView::Trace { SPECTRUM_PART } else { SPATIAL_PART };
+        let part = if state.spectrum_view(ch) == SpectrumView::Trace { SPECTRUM_PART } else { SPATIAL_PART };
         let picture = if preset == Preset::Wave(RenderMode::Spectrum) { rectangle(rect.pos.x, rect.pos.y, rect.size.x, rect.size.y / part) } else { rect };
         self.clipped(cx, rect, |plot, cx| {
             plot.picture(cx, picture, pixel, 1 << i, i, preset, false, &data);

@@ -163,7 +163,7 @@ script_mod! {
         ui: Root{
             main_window := Window{
                 window.title: "Makepad DSO"
-                window.inner_size: vec2(1024, 600)
+                window.inner_size: vec2(1160, 660)
                 show_caption_bar: false
                 caption_under_wm: true
                 touch_first: true
@@ -368,6 +368,7 @@ struct Instrument {
     conditioning: conditioning::Conditioning,
     fft_markers: [bool; 4],
     fft_comparison: [spectrum::CompareMode; 4],
+    spectrum_views: [plot::SpectrumView; 4],
     // Canonical zero-based representative of each explicit pane group.
     view_groups: [u8; 4],
     carried_overlays: pane_overlays::CarriedOverlays,
@@ -404,7 +405,7 @@ impl Default for Instrument {
             ascii: Default::default(), ascii_card: serial_ascii_widget::touch_card(), ascii_since: None,
             raw: Default::default(), cursors: Default::default(), wave_zoom: false, trace_weight: 2.5, appearance:Default::default(), theme:Default::default(), ui_mode: Default::default(), desk: Default::default(), graded_acquisitions: [0; 4], graded_epoch: 0, needs_display_clear: false,
             save_picture: false, confirm_default: false, logic_tab_requested: false,
-            pending_layout: None, channel_meters: [false; 4], pane_channel: None, pending_channel_mask: None, peer_channel: None, peer_raw: None, screen_sync_enabled: true, screen_page: "ch1", screen_slide: None, focus: true, channel_modes: [RenderMode::Surface; 4], swipe_sets: Default::default(), phase_inputs: [[Channel::Ch1, Channel::Ch2]; 4], math: Default::default(), conditioning: Default::default(), fft_markers: [false; 4], fft_comparison: Default::default(), mode_detents: 0,
+            pending_layout: None, channel_meters: [false; 4], pane_channel: None, pending_channel_mask: None, peer_channel: None, peer_raw: None, screen_sync_enabled: true, screen_page: "ch1", screen_slide: None, focus: true, channel_modes: [RenderMode::Surface; 4], swipe_sets: Default::default(), phase_inputs: [[Channel::Ch1, Channel::Ch2]; 4], math: Default::default(), conditioning: Default::default(), fft_markers: [false; 4], fft_comparison: Default::default(), spectrum_views: Default::default(), mode_detents: 0,
             view_groups: [0, 1, 2, 3], carried_overlays: Default::default(), focus_order: CHANNELS,
             overlays_visible: true, show_fps: false, display: None, display_state: None, touch_locked: false, requested_channel_tab: None, pending_plot_tap: None,
             meter_history: Default::default(),

@@ -34,6 +34,16 @@ impl Instrument {
         *slot = show;
     }
 
+    pub(super) fn spectrum_view(&self, channel: Channel) -> plot::SpectrumView {
+        self.spectrum_views[channel.index()]
+    }
+
+    pub(super) fn set_spectrum_view(&mut self, channel: Channel, view: plot::SpectrumView) {
+        let slot = &mut self.spectrum_views[channel.index()];
+        self.dirty |= *slot != view;
+        *slot = view;
+    }
+
     pub(super) fn set_trace_weight(&mut self, weight: f64) -> bool {
         if !weight.is_finite() || !(1.0..=6.0).contains(&weight) { return false; }
         self.trace_weight = weight;

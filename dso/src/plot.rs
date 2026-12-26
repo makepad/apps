@@ -38,6 +38,7 @@ pub(crate) use preview_plot::DsoPreviewLayer;
 mod axis_navigation;
 #[path = "surface_plot.rs"]
 mod surface_plot;
+pub(crate) use surface_plot::SpectrumView;
 use surface_plot::{Camera, HistoryLayers, PanelSurface};
 #[path = "cursor_plot.rs"]
 mod cursor_plot;
@@ -350,7 +351,7 @@ script_mod! {
                 wash = 0.23 + 0.34 * light + 0.10 * mesh + 0.14 * haze + 0.09 * self.domain.y
             } else {
                 let fade = self.domain.y / max(0.0001, self.facet.w)
-                wash = fade * (0.04 + 0.18 * self.domain.y) + 0.21 * haze
+                wash = fade * (0.09 + 0.24 * self.domain.y) + 0.28 * haze
             }
             let fill = mix(self.ground.rgb, self.tint, wash * (1.0 - paper * 0.27))
             let line = mix(wire, vec3(1.0), (1.0 - paper) * (0.07 + 0.14 * self.facet.z))
@@ -1022,7 +1023,11 @@ impl DsoPlot {
         let calibration = PlotCalibration::new(plot, pixel, frame, self.wave_zoom);
         let preview = self.preview_kind != 0;
         let desktop = cfg!(target_os = "macos") || (pixel < 0.8 && calibration.columns >= 1200);
-        let ridge = (self.line_weight() * 0.65 / pixel).max(0.85) as f32;
+        let ridge = if surface {
+            (self.line_weight() * 0.65 / pixel).max(0.85) as f32
+        } else {
+            (self.line_weight() * 0.85 / pixel).max(1.25) as f32
+        };
         let active_channels = frame.channel_enabled.iter().filter(|&&on| on).count().max(1);
         let detail = if preview { HistoryDetail::Bins64 } else { HistoryDetail::select(calibration.columns, self.history_bins, desktop, active_channels) };
         if self.waterfall_history[i].as_ref().is_none_or(|h| h.calibration != calibration

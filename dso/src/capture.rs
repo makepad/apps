@@ -2077,7 +2077,7 @@ mod spectrum_demand_tests {
             let done = shared.spectra[i].get().unwrap().latest_for(&frame);
             if let Some(done) = done.filter(|s| s.sequence == frame.sequence) { return done.sequence; }
             assert!(Instant::now() < end, "no spectrum of sweep {}", frame.sequence);
-            thread::sleep(Duration::from_millis(1));
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 

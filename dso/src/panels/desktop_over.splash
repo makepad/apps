@@ -4,7 +4,7 @@ use mod.prelude.widgets.*
 use mod.widgets.*
 use mod.dso.desktop.*
 
-let Head = Row{height: 24 spacing: 7 padding: Inset{left: 12 right: 8}}
+let Head = Row{new_batch: true height: 24 spacing: 7 padding: Inset{left: 12 right: 8}}
 let Pane = View{visible: false width: 100 height: 100 flow: Down new_batch: true
     Head{dk_dot := Dot{} dk_title := Bold{text: "" draw_text.text_style.font_size: 8.5} dk_text := Small{width: Fill text: ""} dk_next := Toggle{text: "" a11y_name: "Next view"}}
     dk_plot := DsoBenchPane{}

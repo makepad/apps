@@ -6,6 +6,8 @@ use crate::capture::{Channel, Coupling, Frame};
 use crate::host::Instant;
 use crate::prefilter::{PrefilterConfig, PrefilterKind, PrefilterScratch};
 use makepad_widgets::{log, Cx, CxThreadPriority};
+#[cfg(target_arch = "wasm32")]
+use makepad_widgets::makepad_platform::thread::{ThreadOptions, ThreadSpawner};
 use std::{
     collections::VecDeque,
     sync::{Arc, Condvar, Mutex},
@@ -266,30 +268,53 @@ impl Default for SpectrumWorker {
 }
 
 impl SpectrumWorker {
+    /// A worker with a thread of its own, or [`Self::stepped`] where there can be none.
     pub fn new() -> Self {
-        // A browser page has no worker thread here; the display's frames run the analysis.
-        if cfg!(target_arch = "wasm32") { return Self::stepped(); }
-        let shared = Arc::new((Mutex::new(Mailbox {
+        let shared = Self::mailbox();
+        let state = shared.clone();
+        let thread = thread::Builder::new().name("dso-spectrum".into()).spawn(move || {
+            Cx::set_thread_priority(CxThreadPriority::Utility);
+            Self::analyze(&state);
+        });
+        match thread {
+            Ok(thread) => Self { shared, driver: Driver::Thread(Some(thread)) },
+            Err(_) => Self::stepped(),
+        }
+    }
+
+    /// A worker in a browser: a thread where the page may have them, else [`Self::stepped`].
+    #[cfg(target_arch = "wasm32")]
+    pub fn in_page(spawner: Option<&ThreadSpawner>) -> Self {
+        let shared = Self::mailbox();
+        let state = shared.clone();
+        let options = ThreadOptions { name: Some("dso-spectrum".into()), priority: CxThreadPriority::Utility, ..Default::default() };
+        match spawner.map(|spawner| spawner.spawn_worker(options, move || Self::analyze(&state))) {
+            // A page's own thread never waits for another to end: `stop` lets this one leave.
+            Some(Ok(thread)) => { thread.detach(); Self { shared, driver: Driver::Thread(None) } }
+            _ => Self::stepped(),
+        }
+    }
+
+    fn mailbox() -> Arc<(Mutex<Mailbox>, Condvar)> {
+        Arc::new((Mutex::new(Mailbox {
             pending: VecDeque::with_capacity(COMPLETED_HISTORY),
             completed: VecDeque::with_capacity(COMPLETED_HISTORY),
             ..Default::default()
-        }), Condvar::new()));
-        let state = shared.clone();
-        let thread = thread::Builder::new().name("dso-spectrum".into()).spawn(move || {
-            let (mail, ready) = &*state;
-            let mut analysis = Analysis::default();
-            Cx::set_thread_priority(CxThreadPriority::Utility);
-            loop {
-                let pending = {
-                    let guard = mail.lock().unwrap();
-                    let mut m = ready.wait_while(guard, |m| !m.has_work() && !m.stopping).unwrap();
-                    if m.stopping { break; }
-                    m.take_work()
-                };
-                analysis.run(mail, pending);
-            }
-        }).expect("start DSO spectrum worker");
-        Self { shared, driver: Driver::Thread(Some(thread)) }
+        }), Condvar::new()))
+    }
+
+    /// A worker thread's life: each sweep as it comes, until [`Self::stop`].
+    fn analyze((mail, ready): &(Mutex<Mailbox>, Condvar)) {
+        let mut analysis = Analysis::default();
+        loop {
+            let pending = {
+                let guard = mail.lock().unwrap();
+                let mut m = ready.wait_while(guard, |m| !m.has_work() && !m.stopping).unwrap();
+                if m.stopping { break; }
+                m.take_work()
+            };
+            analysis.run(mail, pending);
+        }
     }
 
     /// A worker without a thread: each [`Self::step`] does one waiting analysis.

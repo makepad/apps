@@ -2,7 +2,7 @@
 //! nearly the whole window to the live signals. Both show the one `Instrument`; the bench adds
 //! only what it looks at (`Desk`) and where that lies (`Desk::lay_out`).
 use super::*;
-use crate::{desktop_log::Log, desktop_actions::MATH_VIEW, desktop_widgets::DsoBenchPane, screen_sync::CursorPositions};
+use crate::{desktop_log::Log, desktop_actions::MATH_VIEW, desktop_widgets::DsoBenchPane, pane_overlays::PaneOverlay, screen_sync::CursorPositions};
 
 /// The narrowest window that holds the bench's top bar.
 pub(crate) const DESKTOP_WIDTH: f64 = 1050.;
@@ -489,12 +489,33 @@ impl Instrument {
         self.dirty = true;
     }
 
+    /// What a pane with `show` would draw now.
+    fn pane_ink(&self, show: Show) -> Drawn {
+        let (ch, preset) = match show {
+            Show::Channel(ch) => (ch, self.preset(ch)),
+            Show::View(mode, _) => (self.selected_channel(), Preset::Wave(mode)),
+            Show::Math => (self.selected_channel(), Preset::Wave(RenderMode::Phase)),
+        };
+        let mode = if let Preset::Wave(mode) = preset { mode } else { RenderMode::Trace };
+        let frames = self.plot_frames();
+        let over = |kind| matches!(show, Show::Channel(_)) && self.shown_overlay(ch, kind);
+        // Math, X–Y, the meters and the logic lanes follow more than the pane's own record.
+        let alone = (preset.is_wave() || mode.is_spectrum()) && !over(PaneOverlay::Math) && !over(PaneOverlay::Logic);
+        let views = std::array::from_fn(|i| frames[i].as_deref().filter(|_| i == ch.index() || !alone)
+            .map(|f| WaveformView::of(f, if alone { mode } else { RenderMode::Trace })));
+        let spectral = mode.is_spectrum() || over(PaneOverlay::Fft);
+        (views, frames[ch.index()].as_deref().filter(|_| spectral).and_then(|f| self.spectrum_for(f)).map(|s| s.result_id))
+    }
+
     /// The channels that are on, as the scope read them back.
     pub(crate) fn channels_on(&self) -> [bool; 4] { self.snapshot.as_ref().and_then(|s| s.channel_enabled).unwrap_or([false; 4]) }
 }
 
-/// The samples and spectra the panes last drew.
-type Drawn = [Option<(usize, Option<u64>)>; 4];
+/// The view of the spectrum card.
+const LENS: Show = Show::View(RenderMode::Spectrum, 0);
+
+/// What a pane shows: its records, and the result of its spectrum. The same again is no new picture.
+type Drawn = ([Option<WaveformView>; 4], Option<u64>);
 
 /// The widgets of the bench in place.
 #[derive(Default)]
@@ -508,7 +529,8 @@ pub(crate) struct Bench {
     pub plan: Plan,
     /// The part of the window that the signals have.
     pub canvas: Rect,
-    drawn: Drawn,
+    /// What each pane last drew, and the lens after them.
+    drawn: [Option<Drawn>; desktop_view::PANES.len() + 1],
     /// The logic pane's own height in the touch layout.
     logic_walk: Option<Walk>,
     pub hold: Option<desktop_actions::Hold>,
@@ -647,7 +669,7 @@ impl App {
         for (i, id) in desktop_view::PANES.into_iter().enumerate() {
             if let Some(mut pane) = over.widget(cx, &[id, id!(dk_plot)]).borrow_mut::<DsoBenchPane>() { pane.show(cx, plan.panes.get(i).map(|p| p.1)); };
         }
-        if let Some(mut lens) = over.widget(cx, ids!(dk_lens.dk_plot)).borrow_mut::<DsoBenchPane>() { lens.show(cx, Some(Show::View(RenderMode::Spectrum, 0))); };
+        if let Some(mut lens) = over.widget(cx, ids!(dk_lens.dk_plot)).borrow_mut::<DsoBenchPane>() { lens.show(cx, Some(LENS)); };
     }
 
     /// The room that the cards move in: the canvas without the heads of the uppermost panes.
@@ -683,13 +705,16 @@ impl App {
         if inst(cx).desk.needs_bus() { bus_panel::follow(cx); }
         let s = inst(cx);
         if let Some(record) = s.bus.table.clone() { s.desk.log.add(&record); }
-        let frames = s.plot_frames();
-        let drawn = std::array::from_fn(|i| frames[i].as_ref().map(|f| (Arc::as_ptr(f) as usize, s.spectrum_for(f).map(|r| r.result_id))));
-        if dirty || drawn != self.bench.drawn {
-            self.bench.drawn = drawn;
-            for pane in desktop_view::PANES.map(|id| self.bench.over.widget(cx, &[id, id!(dk_plot)])).into_iter().chain([self.bench.over.widget(cx, ids!(dk_lens.dk_plot))]) {
-                pane.redraw(cx);
+        let lens = s.desk.card(CardKind::Lens).open.then_some(LENS);
+        let shows: [_; desktop_view::PANES.len() + 1] = std::array::from_fn(|i|
+            if i == desktop_view::PANES.len() { lens } else { self.bench.plan.panes.get(i).map(|pane| pane.1) });
+        for (i, show) in shows.into_iter().enumerate() {
+            let drawn = show.map(|show| inst(cx).pane_ink(show));
+            if drawn.is_some() && (dirty || drawn != self.bench.drawn[i]) {
+                let id = desktop_view::PANES.get(i).copied().unwrap_or(id!(dk_lens));
+                self.bench.over.widget(cx, &[id, id!(dk_plot)]).redraw(cx);
             }
+            self.bench.drawn[i] = drawn;
         }
         for pane in self.panes_with_time(cx) {
             if let Some(mut plot) = pane.borrow_mut::<plot::DsoPlot>() { plot.send_bench_drag(cx); };

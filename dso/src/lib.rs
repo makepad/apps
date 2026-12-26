@@ -859,7 +859,11 @@ impl AppMain for App {
         if self.logger.local_input(cx, &self.ui, event) { return; }
         if cx.has_global::<Instrument>() {
             #[cfg(target_arch = "wasm32")]
-            self.serve_host_page(cx, event);
+            {
+                self.serve_host_page(cx, event);
+                // The bytes are the capture's alone. The next frame shows what they brought.
+                if matches!(event, Event::WebHostBytes(_)) { return; }
+            }
             // A pinch releases widget captures while the fingers are still down.
             match event {
                 Event::TouchUpdate(e) => {

@@ -144,6 +144,27 @@ fn keys_run_the_instrument_and_open_the_cards() {
 }
 
 #[test]
+fn a_pane_draws_again_only_for_what_it_shows() {
+    let mut s = Instrument::default();
+    // The inks of a pane of Ch1, one of Ch2, a waterfall, a spectrum and the math trace.
+    let mut inks = |records: [u64; 2]| {
+        let mut frames = record_history::Frames::default();
+        for (i, record) in records.into_iter().enumerate() {
+            frames[i] = Some(Arc::new(Frame { channel: CHANNELS[i], sequence: record, ..plot::test_waveform(record) }));
+        }
+        s.snapshot = Some(Arc::new(Snapshot { channel_enabled: Some([true, true, false, false]), active_channel: Some(Channel::Ch1), setup: Default::default(),
+            frames, frame: None, trigger: None, ethernet_ip: None, status: String::new() }));
+        [Show::Channel(Channel::Ch1), Show::Channel(Channel::Ch2), Show::View(RenderMode::Waterfall, 1), LENS, Show::Math].map(|show| s.pane_ink(show))
+    };
+    let first = inks([1, 1]);
+    let mut changed = |records| { let next = inks(records); std::array::from_fn(|i| next[i] != first[i]) };
+    assert_eq!(changed([1, 1]), [false; 5]);
+    assert_eq!(changed([1, 2]), [false, true, false, false, true]);
+    // A spectrum follows its result, which is not there yet.
+    assert_eq!(changed([2, 1]), [true, false, true, false, true]);
+}
+
+#[test]
 fn scripts_choose_the_layout_and_read_it_back() {
     let (mut cx, mut app) = panel_app();
     app.tick(&mut cx, true);

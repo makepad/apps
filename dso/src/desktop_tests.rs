@@ -314,6 +314,72 @@ fn the_sheet_stands_beside_the_signals_and_its_keys_work_once() {
 }
 
 #[test]
+fn no_page_card_or_view_of_the_bench_waits_for_a_shader() {
+    let (mut cx, mut app) = panel_app();
+    let mut frame = test_frame_sized(&mut cx, dvec2(1440., 900.));
+    inst(&mut cx).set_ui_mode(UiMode::Desktop).unwrap();
+    app.prewarm_boot_settings(&mut cx);
+    app.tick(&mut cx, true);
+    frame(&mut cx, &app.panel);
+    app.finish_boot_prewarm(&mut cx, &DrawEvent::default());
+    for frame in 10..=16 { app.prewarm_settings(&mut cx, frame, frame as f64 / 83., Instant::now()); }
+    assert_eq!(app.panel_prewarm, crate::panels::PanelPrewarmStep::Done);
+    let mut shown = Shown { cx, app, frame: Box::new(frame), time: 10. };
+    shown.settle();
+    let mut known = shown.cx.draw_shaders.shaders.len();
+    let mut late = Vec::new();
+    let mut look = |shown: &mut Shown, what: &str| {
+        shown.settle();
+        let shaders = &shown.cx.draw_shaders.shaders;
+        late.extend(shaders[known..].iter().map(|s| format!("{what}: {}", s.debug_id)));
+        known = shaders.len();
+    };
+    let wave = |sequence| {
+        let mut wave = crate::plot::test_waveform(sequence);
+        wave.timed_samples = Some(true);
+        Some(Arc::new(wave))
+    };
+    let frames = [wave(1), wave(1), None, None];
+    shown.s().accept_snapshot(Arc::new(Snapshot { setup: Default::default(), ethernet_ip: None, trigger: None, status: String::new(), frame: None, frames,
+        active_channel: Some(Channel::Ch1), channel_enabled: Some([true, true, false, false]) }));
+    look(&mut shown, "signals");
+    for space in Space::ALL {
+        shown.s().set_space(space);
+        shown.s().dirty = true;
+        look(&mut shown, &format!("{space:?}"));
+        for kind in CardKind::ALL {
+            for _ in 0..2 {
+                shown.s().toggle_card(kind);
+                look(&mut shown, &format!("{space:?} {kind:?}"));
+            }
+        }
+    }
+    shown.s().set_space(Space::Focus);
+    for mode in RenderMode::ALL {
+        for ch in [Channel::Ch1, Channel::Ch2] { shown.s().set_preset(ch, Preset::Wave(mode)); }
+        look(&mut shown, mode.name());
+    }
+    shown.s().set_preset(Channel::Ch1, Preset::Meter);
+    look(&mut shown, "meter");
+    shown.s().set_focus(false);
+    look(&mut shown, "Settings");
+    for page in [Page::Channel(Channel::Ch1), Page::Logic, Page::Usb, Page::Trigger, Page::System, Page::Views] {
+        shown.app.show_settings_tab(page);
+        look(&mut shown, "a settings page");
+    }
+    shown.s().set_focus(true);
+    shown.s().usb_channel(true);
+    look(&mut shown, "USB");
+    shown.s().usb_channel(false);
+    shown.s().audio.open = true;
+    look(&mut shown, "Audio");
+    shown.s().audio.open = false;
+    shown.s().set_ui_mode(UiMode::Touch).unwrap();
+    look(&mut shown, "Touch");
+    assert_eq!(late, Vec::<String>::new());
+}
+
+#[test]
 fn the_mouse_moves_cards_bars_and_cursors() {
     let mut shown = Shown::new();
     let room = shown.app.card_room().all;

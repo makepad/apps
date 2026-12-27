@@ -732,6 +732,8 @@ pub struct DsoPlot {
     /// The parts that only the desktop bench shows; none in the touch layout.
     #[rust] bench: Option<BenchView>,
     #[rust] bench_drag: Option<BenchDrag>,
+    /// The setting a finished drag sent, and when: shown until the readback has it.
+    #[rust] bench_sent: Option<(Instant, crate::Control)>,
     #[rust] navigation: axis_navigation::Navigation,
     #[rust] wave_zoom: bool,
     #[rust] history_record: Option<u64>,
@@ -1522,6 +1524,9 @@ struct PlotReadings {
     math: [crate::math_channel::MathConfig; 4],
     filters: [Option<String>; 4],
     frames: [Option<Arc<Frame>>; 4],
+    /// The same records where a drag has them (`DsoPlot::dragged`), for what draws a time axis.
+    /// The spectra belong to `frames`.
+    waves: [Option<Arc<Frame>>; 4],
     spectra: [Option<Arc<crate::spectrum::Spectrum>>; 4],
     trends: [Option<MeterTrend>; 4],
     presets: [Preset; 4],
@@ -1740,7 +1745,7 @@ impl DsoPlot {
         let mut fronts = [FrontStroke::Hidden; 4];
         // Draw independent histories before the full-resolution live front edges.
         for i in (0..4).filter(|&i| group & (1 << i) != 0) {
-            if let Some(f) = data.frames[i].as_deref() {
+            if let Some(f) = data.waves[i].as_deref() {
                 let mode = modes[i];
                 if matches!(mode, RenderMode::Waterfall | RenderMode::Surface) {
                     self.draw_history(cx, plot, f, pixel, data.depth, mode == RenderMode::Surface, overlay);
@@ -1751,7 +1756,7 @@ impl DsoPlot {
             }
         }
         for i in (0..4).filter(|&i| i != primary).chain(std::iter::once(primary)).filter(|&i| group & (1 << i) != 0) {
-            let Some(f) = data.frames[i].as_deref() else { continue; };
+            let Some(f) = data.waves[i].as_deref() else { continue; };
             let ink = self.waveform_colors(CHANNELS[i]).0;
             let mode = modes[i];
             if uses_live_trace(mode, overlay) {
@@ -1766,7 +1771,7 @@ impl DsoPlot {
     }
 
     fn picture(&mut self, cx: &mut Cx2d, plot: Rect, pixel: f64, group: u8, primary: usize, preset: Preset, at_origin: bool, data: &PlotReadings) {
-        let frame = data.frames[primary].as_deref();
+        let frame = data.waves[primary].as_deref();
         let record = self.history_record.map_or_else(String::new, |id| format!("  Record {id}"));
         let label = |i: usize| {
             let filter = data.filters[i].as_ref().map_or_else(String::new, |f| format!(" {f}"));
@@ -1844,7 +1849,7 @@ impl DsoPlot {
         }
         let (named, bottom) = self.pane_overlays(cx, plot, plane, pixel, primary, data);
         if projection.is_none() && self.history_record.is_none() && self.swipe.is_none() && self.peer_swipe.is_none() {
-            self.draw_gizmos(cx, plane, pixel, group, &data.frames);
+            self.draw_gizmos(cx, plane, pixel, group, &data.waves);
         }
         if let Some(cursor) = data.cursor.filter(|o| o.channel.index() == primary) {
             self.draw_cursors(cx, plane, pixel, cursor, at_origin);
@@ -1994,7 +1999,7 @@ impl Widget for DsoPlot {
         });
         let overlays = CHANNELS.map(|ch| PaneOverlay::ALL.map(|kind| state.overlay_carrier(ch, kind)));
         let logic = CHANNELS.iter().any(|&ch| state.shown_overlay(ch, PaneOverlay::Logic)).then(|| state.capture.as_ref().map(|c| c.logic())).flatten();
-        let data = PlotReadings { presets: context.presets, overlays, logic, horizontal: state.snapshot.as_ref().and_then(|s| s.setup.horizontal), meters, meter_driver: state.driving_meter_pane(), meter_functions: state.meter_functions, phase_inputs: state.phase_inputs, math: CHANNELS.map(|ch| { let math = state.math(ch); crate::math_channel::MathConfig { enabled: math.enabled && bench.is_none(), ..math } }), filters: CHANNELS.map(|ch| state.prefilter_badge(ch)), frames, spectra, trends, active, multiple: enabled.iter().filter(|v| **v).count() > 1, status,
+        let data = PlotReadings { presets: context.presets, overlays, logic, horizontal: state.snapshot.as_ref().and_then(|s| s.setup.horizontal), meters, meter_driver: state.driving_meter_pane(), meter_functions: state.meter_functions, phase_inputs: state.phase_inputs, math: CHANNELS.map(|ch| { let math = state.math(ch); crate::math_channel::MathConfig { enabled: math.enabled && bench.is_none(), ..math } }), filters: CHANNELS.map(|ch| state.prefilter_badge(ch)), waves: self.dragged(&frames), frames, spectra, trends, active, multiple: enabled.iter().filter(|v| **v).count() > 1, status,
             overlays_visible: state.overlays_visible, cursor: state.active_cursor(),
             depth: state.waterfall_depth, trigger: state.trigger_menu.then(|| state.trigger()).flatten() };
         for i in 0..4 {
@@ -2046,8 +2051,8 @@ impl Widget for DsoPlot {
                 if let Some(bench) = bench.filter(|_| preset.is_wave()) {
                     let plane = self.panes[k].unwrap().0;
                     if plane.size.y >= 15. {
-                        self.draw_references(cx, plane, pixel, group, primary, &data.frames);
-                        self.draw_trigger_tag(cx, bench, plane, pixel, group, &data.frames);
+                        self.draw_references(cx, plane, pixel, group, primary, &data.waves);
+                        self.draw_trigger_tag(cx, bench, plane, pixel, group, &data.waves);
                     }
                 }
             }
@@ -2284,7 +2289,7 @@ mod pane_tests {
         let origin = Instant::now();
         let mut data = PlotReadings {
             meters: Default::default(), meter_driver: None, meter_functions: [None; 4],
-            phase_inputs: [[Channel::Ch1, Channel::Ch2]; 4], math: Default::default(), filters: Default::default(), frames: Default::default(),
+            phase_inputs: [[Channel::Ch1, Channel::Ch2]; 4], math: Default::default(), filters: Default::default(), frames: Default::default(), waves: Default::default(),
             spectra: Default::default(), trends: Default::default(), presets: [Preset::Meter; 4], overlays: Default::default(),
             logic: None, horizontal: None, active: 1, multiple: false,
             overlays_visible: false, cursor: None, depth: 1., status: String::new(), trigger: None,
@@ -2304,7 +2309,7 @@ mod pane_tests {
                 let view = crate::WaveformView::of(&frame, mode);
                 assert_eq!(previous.as_ref() == Some(&view), sequence == 4);
                 previous = Some(view);
-                data.frames[1] = Some(Arc::new(frame));
+                data.waves[1] = Some(Arc::new(frame));
                 plot.draw_rect.begin_many_instances(&mut cx);
                 plot.waves(&mut cx, rect, rect, 1., 2, 1, mode, &data);
                 plot.draw_rect.end_many_instances(&mut cx);

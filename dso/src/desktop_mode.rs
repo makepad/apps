@@ -600,6 +600,7 @@ impl App {
         self.show_over(cx, Some(over.clone()));
         self.bench = Bench { shell, over, theme: Some(theme), logic_walk: self.bench.logic_walk, ..Bench::default() };
         desktop_view::prepare(cx, &self.bench);
+        self.prewarm_bench(cx);
         mount.redraw(cx);
     }
 

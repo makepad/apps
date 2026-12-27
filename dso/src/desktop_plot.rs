@@ -7,6 +7,8 @@ use std::time::Duration;
 
 /// How often a drag sends its setting on. The release sends the last one at once.
 const SEND_PERIOD: Duration = Duration::from_millis(60);
+/// How long the setting a drag left is shown without a readback of it.
+const READBACK: Duration = Duration::from_millis(700);
 /// The mouse moves this far before a press becomes a drag.
 const SLOP: f64 = 4.;
 /// A flag at the left or right side of a pane, and the marker at its top.
@@ -98,7 +100,44 @@ impl BenchDrag {
 /// Where a voltage lies in a pane, from its top.
 fn height_of(volts: f64, volts_per_div: f64, offset: f64) -> f64 { 0.5 - (volts + offset) / (8. * volts_per_div) }
 
+impl Instrument {
+    /// The scope read this setting back, to a thousandth of a division.
+    fn reads_back(&self, control: Control) -> bool {
+        let near = |a: f64, b: f64, scale: f64| (a - b).abs() <= 1e-3 * scale;
+        match control {
+            Control::ChannelOffset(ch, to) => self.channel_setup(ch).is_some_and(|(volts, offset, _)| near(offset, to, volts)),
+            Control::DelaySeconds(to) => self.snapshot.as_ref().and_then(|s| s.setup.horizontal).is_some_and(|(scale, delay)| near(delay, to, scale)),
+            Control::TriggerLevel(to) => self.trigger().is_some_and(|t| match t.source {
+                TriggerSource::Channel(ch) => self.channel_setup(ch).is_some_and(|(volts, ..)| near(t.level_volts, to, volts)),
+                _ => t.level_volts == to,
+            }),
+            _ => true,
+        }
+    }
+}
+
 impl DsoPlot {
+    /// The setting that the mouse has now, or that a drag left on its way to the scope.
+    fn wanted(&self) -> Option<Control> {
+        match self.bench_drag { Some(drag) => drag.wanted, None => self.bench_sent.map(|(_, control)| control) }
+    }
+
+    /// The records where a drag has them. Their samples stay the voltages and times they are.
+    pub(super) fn dragged(&self, frames: &[Option<Arc<Frame>>; 4]) -> [Option<Arc<Frame>>; 4] {
+        let mut frames = frames.clone();
+        if self.history_record.is_some() { return frames; }
+        match self.wanted() {
+            Some(Control::ChannelOffset(ch, to)) => if let Some(f) = frames[ch.index()].as_mut().filter(|f| f.offset_volts != to) {
+                *f = Arc::new(Frame { offset_volts: to, ..Frame::clone(f) });
+            },
+            Some(Control::DelaySeconds(to)) => for f in frames.iter_mut().flatten().filter(|f| f.delay_seconds != to) {
+                *f = Arc::new(Frame { delay_seconds: to, ..Frame::clone(f) });
+            },
+            _ => {}
+        }
+        frames
+    }
+
     /// The panes of the last drawing with a time axis, and the channels in them.
     pub(crate) fn wave_panes<'a>(&'a self, state: &'a Instrument) -> impl Iterator<Item = (Rect, u8, usize)> + 'a {
         self.panes.iter().flatten().copied().filter(move |(.., first)| self.shown_preset(state, *first).is_wave())
@@ -124,7 +163,7 @@ impl DsoPlot {
         let mut flags = Vec::new();
         let Some((middle, span)) = state.time_window().filter(|_| self.bench.is_some_and(|bench| bench.flags)) else { return flags };
         let trigger = state.trigger().filter(|t| t.sweep != TriggerSweep::FreeRun);
-        let wanted = self.bench_drag.and_then(|d| d.wanted);
+        let wanted = self.wanted();
         for (pane, group, first) in self.wave_panes(state) {
             // The histories in perspective have no straight line for a voltage.
             if !matches!(state.preset(CHANNELS[first]), Preset::Wave(RenderMode::Trace | RenderMode::Phosphor)) { continue; }
@@ -181,6 +220,7 @@ impl DsoPlot {
     fn grab_bench(&mut self, state: &Instrument, grip: Grip, first: Channel, pane: Rect, digit: DigitId, pos: Vec2d) -> bool {
         let ch = match grip { Grip::Level { source } => source, Grip::Offset(ch) => ch, _ => first };
         let (Some((delay, span)), Some((volts, offset, _))) = (state.time_window(), state.channel_setup(ch)) else { return false };
+        self.bench_sent = None;
         self.bench_drag = Some(BenchDrag { grip, digit, pane, start: pos, base: [span * 0.1, delay, volts, offset],
             level: state.trigger().map_or(0., |t| t.level_volts), wanted: None, sent: None });
         true
@@ -203,6 +243,7 @@ impl DsoPlot {
         if self.bench_drag.is_none_or(|d| d.digit != digit) { return; }
         self.flush_bench_drag(cx, true);
         let Some(drag) = self.bench_drag.take() else { return };
+        self.bench_sent = drag.sent.map(|(_, control)| (Instant::now(), control));
         self.area.redraw(cx);
         if drag.wanted.is_some() || cancelled { return; }
         let state = cx.get_global::<Instrument>();
@@ -214,9 +255,15 @@ impl DsoPlot {
         }
     }
 
-    /// Sends the wanted setting when it is due. The picture follows the readback.
+    /// Sends the wanted setting when it is due, and after a drag waits for its readback.
     pub(super) fn flush_bench_drag(&mut self, cx: &mut Cx, last: bool) {
-        let Some(drag) = self.bench_drag.as_mut() else { return };
+        let Some(drag) = self.bench_drag.as_mut() else {
+            if self.bench_sent.is_some_and(|(at, control)| at.elapsed() > READBACK || cx.get_global::<Instrument>().reads_back(control)) {
+                self.bench_sent = None;
+                self.area.redraw(cx);
+            }
+            return;
+        };
         let Some(control) = drag.wanted else { return };
         let now = Instant::now();
         if drag.sent.is_some_and(|(at, sent)| sent == control || !last && now.duration_since(at) < SEND_PERIOD) { return; }
@@ -228,9 +275,9 @@ impl DsoPlot {
 
     /// The trigger level's line across the pane of its source while its flag is dragged.
     pub(super) fn draw_trigger_tag(&mut self, cx: &mut Cx2d, view: BenchView, pane: Rect, pixel: f64, group: u8, frames: &[Option<Arc<Frame>>; 4]) {
-        let Some(BenchDrag { grip: Grip::Level { source }, wanted, .. }) = self.bench_drag else { return };
+        let Some(BenchDrag { grip: Grip::Level { source }, .. }) = self.bench_drag else { return };
         let Some(frame) = frames[source.index()].as_deref().filter(|_| group & 1 << source.index() != 0) else { return };
-        let level = match (wanted, view.trigger) { (Some(Control::TriggerLevel(level)), _) => level, (_, Some(t)) => t.level_volts, _ => return };
+        let level = match (self.wanted(), view.trigger) { (Some(Control::TriggerLevel(level)), _) => level, (_, Some(t)) => t.level_volts, _ => return };
         let height = height_of(level, frame.volts_per_div, frame.offset_volts);
         if !(0. ..=1.).contains(&height) { return; }
         self.draw_rect.color = self.channel_colors(source).0;
@@ -312,7 +359,7 @@ impl DsoPlot {
             math: CHANNELS.map(|ch| MathConfig { enabled: false, ..state.math(ch) }), filters: CHANNELS.map(|ch| state.prefilter_badge(ch)),
             trends: std::array::from_fn(|n| if n == i && preset == Preset::Meter { MeterTrend::read(&state.meter_history[i], Instant::now()) } else { None }),
             presets: [preset; 4], overlays, logic, horizontal: state.snapshot.as_ref().and_then(|s| s.setup.horizontal),
-            status: plot_status_for_frames(&frames, self.history_record, state.status()), frames, spectra, active: i, multiple: false,
+            status: plot_status_for_frames(&frames, self.history_record, state.status()), waves: self.dragged(&frames), frames, spectra, active: i, multiple: false,
             overlays_visible: state.overlays_visible, cursor: None, depth: state.waterfall_depth, trigger: None,
         };
         // The axes of a history in perspective belong to its front plane.
@@ -324,8 +371,8 @@ impl DsoPlot {
         self.clipped(cx, rect, |plot, cx| {
             plot.picture(cx, picture, pixel, 1 << i, i, preset, false, &data);
             if let Some(bench) = bench.filter(|_| own && preset.is_wave()) {
-                plot.draw_references(cx, plane, pixel, 1 << i, i, &data.frames);
-                plot.draw_trigger_tag(cx, bench, plane, pixel, 1 << i, &data.frames);
+                plot.draw_references(cx, plane, pixel, 1 << i, i, &data.waves);
+                plot.draw_trigger_tag(cx, bench, plane, pixel, 1 << i, &data.waves);
             }
         });
     }
@@ -351,6 +398,44 @@ mod tests {
         assert_eq!((top.size.y, math.pos.y), (210., 310.));
         assert_eq!(math.pos.y + math.size.y, spectrum.pos.y);
         assert_eq!((spectrum.pos.y, spectrum.pos.y + spectrum.size.y), (400., 600.));
+    }
+
+    #[test]
+    fn a_dragged_record_moves_with_its_flag_until_the_scope_reads_it_back() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        let mut plot = cx.with_vm(|vm| { makepad_widgets::script_mod(vm); super::super::script_mod(vm); DsoPlot::script_new_with_default(vm) });
+        let mut frame = super::super::test_waveform(1);
+        frame.samples.fill(0.5);
+        let frames = [None, Some(Arc::new(frame)), None, None];
+        let row = |f: &Frame| { let mut bins = [0.; 64]; reduce_history(f, f.seconds_per_div, &mut bins); f64::from(bins[33]) };
+        let before = frames[1].as_ref().unwrap();
+        assert!((row(before) - height_of(0.5, 1., 0.25)).abs() < 1e-6);
+
+        // During the drag, and after it while its setting is on the way.
+        let mut drag = BenchDrag { grip: Grip::Offset(Channel::Ch2), digit: live_id!(mouse).into(), pane: rectangle(0., 0., 1000., 400.),
+            start: dvec2(0., 200.), base: [4e-3, 3e-3, 1., 0.25], level: 0., wanted: None, sent: None };
+        drag.wanted = drag.control(dvec2(0., 100.));
+        let control = drag.wanted.unwrap();
+        for release in [false, true] {
+            plot.bench_drag = (!release).then_some(drag);
+            plot.bench_sent = release.then(|| (Instant::now(), control));
+            let moved = plot.dragged(&frames)[1].clone().unwrap();
+            assert!((row(before) - row(&moved) - 0.25).abs() < 1e-6, "two divisions up, as the mouse went");
+            assert_eq!((&moved.samples, moved.dc_volts), (&before.samples, before.dc_volts));
+            assert!(Arc::ptr_eq(before, frames[1].as_ref().unwrap()));
+        }
+        cx.set_global(Instrument::default());
+        plot.flush_bench_drag(&mut cx, false);
+        assert!(plot.bench_sent.is_some(), "no readback yet");
+        plot.bench_sent = Some((Instant::now() - READBACK * 2, control));
+        plot.flush_bench_drag(&mut cx, false);
+        assert!(plot.bench_sent.is_none());
+
+        // The marker at the top moves the record along the time axis.
+        plot.bench_sent = Some((Instant::now(), Control::DelaySeconds(0.)));
+        let moved = plot.dragged(&frames)[1].clone().unwrap();
+        assert_eq!((moved.delay_seconds, moved.x_origin), (0., before.x_origin));
     }
 
     #[test]

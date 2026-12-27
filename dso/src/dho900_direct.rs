@@ -50,13 +50,15 @@ extern "C" {
     ) -> i64;
 }
 
-#[cfg(makepad_os)]
+#[cfg(any(makepad_os, test))]
 const RAW_MID: f64 = 32768.0;
-#[cfg(makepad_os)]
+#[cfg(any(makepad_os, test))]
 const COUNTS_PER_DIV: f64 = 7500.0;
 #[cfg(makepad_os)]
 const CAP_PER_CH: usize = 1024;
 const BASELINE_POINTS: usize = 1000;
+/// How often a stopped scope's record is published again.
+const HOLD_PERIOD: Duration = Duration::from_secs(1);
 const SOURCE: &str = "MakepadOS Direct FPGA";
 /// The bridge's answer while the FPGA still attaches after power-on (`-EAGAIN`).
 const ATTACHING: i64 = -11;
@@ -114,6 +116,41 @@ impl FpgaLink {
             Self::Initializing => super::WARMUP_STATUS,
             Self::Unavailable => "FPGA unavailable",
         }
+    }
+}
+
+/// What one channel's record says, at the probe's tip.
+#[cfg(any(makepad_os, test))]
+struct Reading {
+    samples: Vec<f32>,
+    mean: f64,
+    rms: f64,
+    min: f64,
+    max: f64,
+    clipped: bool,
+}
+
+#[cfg(any(makepad_os, test))]
+impl Reading {
+    /// The front end's offset DAC stays at its 0 V code (its scale is not known), so a code is
+    /// the input's voltage whatever offset the channel has: that only moves the picture. The
+    /// trigger's comparator counts the same codes.
+    fn new(raw: &[u16], volts_per_div: f64) -> Self {
+        let scale = volts_per_div / COUNTS_PER_DIV;
+        let mut r = Self { samples: Vec::with_capacity(raw.len()), mean: 0.0, rms: 0.0, min: f64::INFINITY, max: f64::NEG_INFINITY, clipped: false };
+        for &w in raw {
+            r.clipped |= w <= 16 || w >= 65519;
+            let v = (f64::from(w) - RAW_MID) * scale;
+            r.samples.push(v as f32);
+            r.mean += v;
+            r.rms += v * v;
+            r.min = r.min.min(v);
+            r.max = r.max.max(v);
+        }
+        let n = raw.len() as f64;
+        r.mean /= n;
+        r.rms = (r.rms / n).sqrt();
+        r
     }
 }
 
@@ -290,6 +327,8 @@ pub(super) struct DirectState {
     force_pending: bool,
     has_live_frame: bool,
     stopped_dirty: bool,
+    /// What a new probe ratio makes of the volts of the record a stopped scope holds.
+    held_ratio: [f64; 4],
     all_off_published: bool,
     link: FpgaLink,
     seq: u64,
@@ -324,6 +363,7 @@ impl DirectState {
             force_pending: false,
             has_live_frame: false,
             stopped_dirty: false,
+            held_ratio: [1.0; 4],
             all_off_published: false,
             link: FpgaLink::Live,
             seq: 0,
@@ -517,6 +557,8 @@ impl DirectState {
             }
             _ => {}
         }
+        // A stopped scope shows its record at the new settings.
+        self.stopped_dirty |= self.cfg_dirty && !self.running;
     }
 
     /// The probe changes what the trace means, not where it is on the screen.
@@ -524,6 +566,7 @@ impl DirectState {
         let i = ch.index();
         let change = ratio / self.probe[i];
         self.probe[i] = ratio;
+        self.held_ratio[i] *= change;
         self.volts_per_div[i] *= change;
         self.offset_volts[i] *= change;
         if self.trigger.source == TriggerSource::Channel(ch) {
@@ -745,7 +788,8 @@ impl DirectState {
             clipped: v.clipped,
             x_increment: (self.seconds_per_div * 10.0) / 1000.0,
             adc_sample_rate_hz: v.rate_hz as f64,
-            x_origin: -5.0 * self.seconds_per_div + self.delay_seconds,
+            // The FPGA always records the trigger in the middle: a delay moves the picture only.
+            x_origin: -5.0 * self.seconds_per_div,
             volts_per_div: self.volts_per_div[i],
             offset_volts: self.offset_volts[i],
             seconds_per_div: self.seconds_per_div,
@@ -827,16 +871,37 @@ impl DirectState {
         }
     }
 
-    fn publish_stopped_if_needed(&mut self, shared: &Shared) {
-        if !self.running && !self.force_pending && std::mem::take(&mut self.stopped_dirty) {
-            shared.publish(
-                self.status(),
-                None,
-                Some(self.enabled),
-                Some(self.trigger),
-                None,
-            );
+    /// A stopped scope keeps its last record, at the settings of now. It is sent again once in a
+    /// while, as what shows it takes one that is not for an instrument that went away.
+    fn publish_stopped_if_needed(&mut self, shared: &Shared, now: Instant) {
+        if self.running || self.force_pending { return; }
+        let (held, ip) = {
+            let mailbox = shared.mailbox.lock().unwrap();
+            (mailbox.latest.acquired_frames().clone(), mailbox.latest.ethernet_ip)
+        };
+        let mut held = held.into_iter().flatten().filter(|f| self.enabled[f.channel.index()]).peekable();
+        let due = held.peek().is_some_and(|f| now.saturating_duration_since(f.received_at) >= HOLD_PERIOD);
+        if !std::mem::take(&mut self.stopped_dirty) && !due { return; }
+        self.seq += 1;
+        let mut frames: [Option<Frame>; 4] = std::array::from_fn(|_| None);
+        for f in held {
+            let i = f.channel.index();
+            let ratio = std::mem::replace(&mut self.held_ratio[i], 1.0);
+            let samples = if ratio == 1.0 { f.samples.clone() } else { f.samples.iter().map(|v| (f64::from(*v) * ratio) as f32).collect() };
+            frames[i] = Some(Frame {
+                samples, dc_volts: f.dc_volts * ratio, mean_volts: f.mean_volts * ratio, rms_volts: f.rms_volts * ratio,
+                min_volts: f.min_volts * ratio, max_volts: f.max_volts * ratio, timing_cache: OnceLock::new(),
+                sequence: self.seq, channel_enabled: self.enabled, running: false, received_at: now,
+                volts_per_div: self.volts_per_div[i], offset_volts: self.offset_volts[i],
+                seconds_per_div: self.seconds_per_div, delay_seconds: self.delay_seconds,
+                trigger: Some(self.trigger), trigger_status: self.trigger.status, trigger_level: self.trigger.level_volts,
+                timed_samples: f.timed_samples, phase_raw: None, unit: f.unit, synthetic_warmup: false, channel: f.channel,
+                clipped: f.clipped, x_increment: f.x_increment, adc_sample_rate_hz: f.adc_sample_rate_hz, x_origin: f.x_origin,
+                coupling: f.coupling, source_elapsed_ns: f.source_elapsed_ns, trigger_clock: f.trigger_clock,
+                transfer_fps: f.transfer_fps, hardware_frames: f.hardware_frames, hardware_fps: f.hardware_fps,
+            });
         }
+        shared.publish_channels(self.status(), frames, self.active_channel(), Some(self.enabled), Some(self.trigger), ip, Some(self.input_setup()));
     }
 
     /// Handles a non-live return code (`<= 0`) from configure or capture. While initializing
@@ -864,7 +929,7 @@ impl DirectState {
             self.stopped_dirty = false;
             shared.publish(now_link.status().into(), None, Some(self.enabled), Some(self.trigger), None);
         } else {
-            self.publish_stopped_if_needed(shared);
+            self.publish_stopped_if_needed(shared, now);
         }
         wait
     }
@@ -892,13 +957,13 @@ fn rest(retry: bool, takes_requests: bool, next_probe: Instant, now: Instant) ->
 
 /// What a UI nobody sees must hear of: whether the scope runs, its inputs and its state.
 #[cfg(any(makepad_os, test))]
-type Told = (Option<TriggerSettings>, Option<[bool; 4]>, String);
+type Told = (Option<TriggerSettings>, Option<[bool; 4]>, String, [Option<(f64, f64, Coupling)>; 4], Option<(f64, f64)>);
 
 /// Wakes the UI when one of them changed. It looks at a waveform when it draws.
 #[cfg(any(makepad_os, test))]
 fn tell_ui(shared: &Shared, told: &mut Option<Told>, wake: impl FnOnce()) {
     let latest = shared.mailbox.lock().unwrap().latest.clone();
-    let now = Some((latest.trigger, latest.channel_enabled, latest.status.clone()));
+    let now = Some((latest.trigger, latest.channel_enabled, latest.status.clone(), latest.setup.vertical, latest.setup.horizontal));
     if *told != now {
         *told = now;
         wake();
@@ -1003,7 +1068,7 @@ pub(super) fn run(mut state: DirectState, shared: Arc<Shared>) {
         }
 
         if !state.running && !state.force_pending {
-            state.publish_stopped_if_needed(&shared);
+            state.publish_stopped_if_needed(&shared, Instant::now());
             state.announce_setup(&shared);
             tell_ui(&shared, &mut told, SignalToUI::set_ui_signal);
             std::thread::park_timeout(rest(retry, session.hw.is_some(), next_ip_probe, Instant::now()));
@@ -1035,6 +1100,7 @@ pub(super) fn run(mut state: DirectState, shared: Arc<Shared>) {
             transfer_fps = 0.0;
         }
         state.has_live_frame = true;
+        state.held_ratio = [1.0; 4];
         let clock = bridge::trigger_clock(times);
 
         state.seq += 1;
@@ -1071,26 +1137,7 @@ pub(super) fn run(mut state: DirectState, shared: Arc<Shared>) {
             }
             let raw = &raw_buf[i * CAP_PER_CH..i * CAP_PER_CH + n];
             // V/div is the probe tip's, so this holds the probe's ratio.
-            let scale = state.volts_per_div[i] / COUNTS_PER_DIV;
-            let mut samples = Vec::with_capacity(n);
-            let mut sum = 0.0f64;
-            let mut sum_sq = 0.0f64;
-            let mut min_v = f64::INFINITY;
-            let mut max_v = f64::NEG_INFINITY;
-            let mut clipped = false;
-            for &w in raw {
-                if w <= 16 || w >= 65519 {
-                    clipped = true;
-                }
-                let v = (f64::from(w) - RAW_MID) * scale - state.offset_volts[i];
-                samples.push(v as f32);
-                sum += v;
-                sum_sq += v * v;
-                min_v = min_v.min(v);
-                max_v = max_v.max(v);
-            }
-            let mean = sum / n as f64;
-            let rms = (sum_sq / n as f64).sqrt();
+            let Reading { samples, mean, rms, min, max, clipped } = Reading::new(raw, state.volts_per_div[i]);
             let dc_volts = if matches!(state.coupling[i], Coupling::DC) && !clipped {
                 mean
             } else {
@@ -1103,8 +1150,8 @@ pub(super) fn run(mut state: DirectState, shared: Arc<Shared>) {
                 dc_volts,
                 mean_volts: mean,
                 rms_volts: rms,
-                min_volts: min_v,
-                max_volts: max_v,
+                min_volts: min,
+                max_volts: max,
                 clipped,
                 trigger: state.trigger,
                 rate_hz,
@@ -1296,6 +1343,57 @@ mod tests {
         assert_eq!(snap.status, "FPGA unavailable");
         assert!(snap.frame.is_none());
         assert!(snap.frames.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn an_offset_moves_the_picture_and_neither_the_voltage_nor_the_trigger() {
+        let shared = test_shared();
+        let mut s = DirectState::new();
+        s.apply_control(Control::ChannelVoltsPerDiv(Channel::Ch1, 0.5));
+        s.apply_control(Control::TriggerLevel(0.25));
+        // The FPGA's comparator code of a level: 7500 counts a division around the middle.
+        let code = |s: &DirectState| { let (_, scale, level) = s.hardware_trigger(); (32768.0 + 7500.0 * level / scale) as u16 };
+        let raw = [32768 - 3750, 32768 + 3750, code(&s), code(&s)];
+        let before = Reading::new(&raw, s.volts_per_div[0]);
+        assert_eq!(before.samples, [-0.25, 0.25, 0.25, 0.25], "the comparator's code is the sample at the level");
+        assert!((before.mean - 0.125).abs() < 1e-9 && !before.clipped);
+
+        let publish = |s: &mut DirectState| {
+            let r = Reading::new(&raw, s.volts_per_div[0]);
+            s.seq += 1;
+            let frame = s.make_frame(FrameValues {
+                channel: Channel::Ch1, synthetic_warmup: false, samples: r.samples, dc_volts: r.mean, mean_volts: r.mean,
+                rms_volts: r.rms, min_volts: r.min, max_volts: r.max, clipped: r.clipped, trigger: s.trigger, rate_hz: 1,
+                now: Instant::now(), transfer_fps: 0.0, hardware_frames: 5, hardware_fps: 0.0, clock: None,
+            });
+            shared.publish_channels(String::new(), [Some(frame), None, None, None], Some(Channel::Ch1), Some(s.enabled), Some(s.trigger), None, Some(s.input_setup()));
+        };
+        let shown = || shared.mailbox.lock().unwrap().latest.frames[0].clone().expect("the record stays");
+        for offset in [1.67, -0.8] {
+            s.apply_control(Control::ChannelOffset(Channel::Ch1, offset));
+            publish(&mut s);
+            let f = shown();
+            assert_eq!((f.offset_volts, &f.samples, f.dc_volts), (offset, &before.samples, before.mean));
+            assert_eq!(code(&s), raw[2], "the trigger stays at its voltage");
+        }
+
+        // Stopped, the record follows the settings, and nothing else of it changes.
+        s.apply_control(Control::Running(false));
+        s.apply_control(Control::ChannelOffset(Channel::Ch1, 0.5));
+        s.apply_control(Control::DelaySeconds(2e-4));
+        s.apply_control(Control::TriggerLevel(-0.1));
+        let now = Instant::now();
+        s.publish_stopped_if_needed(&shared, now);
+        let f = shown();
+        assert_eq!((f.offset_volts, f.delay_seconds, f.trigger_level, f.running), (0.5, 2e-4, -0.1, false));
+        assert_eq!((&f.samples, f.dc_volts, f.x_origin, f.hardware_frames), (&before.samples, before.mean, -5e-4, 5));
+        s.publish_stopped_if_needed(&shared, now);
+        assert_eq!(shown().sequence, f.sequence, "nothing new, nothing sent");
+        s.publish_stopped_if_needed(&shared, now + HOLD_PERIOD);
+        assert_eq!(shown().received_at, now + HOLD_PERIOD, "a held record does not grow old");
+        s.apply_control(Control::ProbeRatio(Channel::Ch1, 10.0));
+        s.publish_stopped_if_needed(&shared, now);
+        assert_eq!((shown().samples[1], shown().volts_per_div), (2.5, 5.0));
     }
 
     #[derive(Default)]

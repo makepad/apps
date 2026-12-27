@@ -114,6 +114,7 @@ pub(super) enum PanelPrewarmStep {
     PageInputText,
     FirstDraw(std::ops::Range<usize>),
     Glyphs { font: usize, chunk: usize },
+    Workspace(usize),
     Done,
 }
 
@@ -267,7 +268,7 @@ impl App {
     // Reuse the normal mount sequence, including anything a startup script opened.
     pub(super) fn prewarm_boot_settings(&mut self, cx: &mut Cx) {
         use PanelPrewarmStep::*;
-        if self.custom_layout || self.panel.is_empty() || matches!(self.panel_prewarm, FirstDraw(_) | Done) { return; }
+        if self.custom_layout || self.panel.is_empty() || matches!(self.panel_prewarm, FirstDraw(_) | Workspace(_) | Done) { return; }
         let start = Instant::now();
         let first = cx.draw_shaders.shaders.len();
         makepad_platform::boot_progress::reset();
@@ -297,7 +298,7 @@ impl App {
             done += 1;
             makepad_platform::boot_progress::report(done, 2 * probes);
         }
-        self.panel_prewarm = Done;
+        self.panel_prewarm = Workspace(0);
 
         // Prepare the actual on-screen glyph format at the window's density.
         // A background SDF request doesn't warm small coverage text. A text-only
@@ -359,40 +360,7 @@ impl App {
             step @ (Shader(i) | PageShader(i)) => {
                 let pages = matches!(step, PageShader(_));
                 let path = if pages { PAGE_SHADERS[i] } else { SHADERS[i] };
-                let widget = self.panel.widget(cx, path);
-                if let Some(mut view) = widget.borrow_mut::<View>() {
-                    view.draw_bg.draw_vars.ensure_compiled(cx);
-                    // The sheet's unnamed dividers use the plain SolidView shader.
-                    if path == ids!(settings_contents) {
-                        for (_, child) in &view.children {
-                            if let Some(mut child) = child.borrow_mut::<View>() {
-                                if child.show_bg { child.draw_bg.draw_vars.ensure_compiled(cx); }
-                            }
-                        }
-                    }
-                } else if let Some(mut button) = widget.borrow_mut::<Button>() {
-                    button.draw_bg.draw_vars.ensure_compiled(cx);
-                    // A key that is off dims its icon, also when it has none.
-                    button.draw_icon.draw_vars.ensure_compiled(cx);
-                } else if let Some(mut input) = widget.borrow_mut::<TextInput>() {
-                    input.draw_bg.draw_vars.ensure_compiled(cx);
-                } else if let Some(mut image) = widget.borrow_mut::<Image>() {
-                    image.draw_bg.draw_vars.ensure_compiled(cx);
-                } else {
-                    // Toggle and slider keep their draw fields private. Compile
-                    // the very same shader object into the VM shader cache.
-                    let source = widget.script_source();
-                    cx.with_vm(|vm| {
-                        let value = vm.value(source, id!(draw_bg));
-                        if path == ids!(plot_trace_width) {
-                            let mut slider = slider::DrawSlider::script_from_value(vm, value);
-                            slider.draw_vars.shader_id_in(vm);
-                        } else {
-                            let mut draw = DrawQuad::script_from_value(vm, value);
-                            draw.draw_vars.shader_id_in(vm);
-                        }
-                    });
-                }
+                Self::compile_shaders(cx, &self.panel.widget(cx, path), path == ids!(plot_trace_width));
                 if pages {
                     if i+1 == PAGE_SHADERS.len() { PageInputText } else { PageShader(i+1) }
                 } else if i+1 == SHADERS.len() { Text(0) } else { Shader(i+1) }
@@ -431,8 +399,77 @@ impl App {
                 else if font + 1 < FONT_SIZES.len() * FONT_FACES.len() { Glyphs { font: font + 1, chunk: 0 } }
                 else { Done }
             }
+            Workspace(i) => {
+                self.prewarm_workspace(cx, WORKSPACES[i]);
+                if i+1 == WORKSPACES.len() { Done } else { Workspace(i+1) }
+            }
             step @ (FirstDraw(_) | Done) => step,
         };
+    }
+
+    /// Compiles what a widget of the shell or a page draws its ground with.
+    fn compile_shaders(cx: &mut Cx, widget: &WidgetRef, slider: bool) {
+        if let Some(mut view) = widget.borrow_mut::<View>() {
+            view.draw_bg.draw_vars.ensure_compiled(cx);
+            // The sheet's unnamed dividers use the plain SolidView shader.
+            for (_, child) in &view.children {
+                if let Some(mut child) = child.borrow_mut::<View>() {
+                    if child.show_bg { child.draw_bg.draw_vars.ensure_compiled(cx); }
+                }
+            }
+        } else if let Some(mut button) = widget.borrow_mut::<Button>() {
+            button.draw_bg.draw_vars.ensure_compiled(cx);
+            // A key that is off dims its icon, also when it has none.
+            button.draw_icon.draw_vars.ensure_compiled(cx);
+        } else if let Some(mut input) = widget.borrow_mut::<TextInput>() {
+            input.draw_bg.draw_vars.ensure_compiled(cx);
+        } else if let Some(mut image) = widget.borrow_mut::<Image>() {
+            image.draw_bg.draw_vars.ensure_compiled(cx);
+        } else {
+            // Toggle and slider keep their draw fields private. Compile
+            // the very same shader object into the VM shader cache.
+            let source = widget.script_source();
+            cx.with_vm(|vm| {
+                let value = vm.value(source, id!(draw_bg));
+                if slider {
+                    let mut slider = slider::DrawSlider::script_from_value(vm, value);
+                    slider.draw_vars.shader_id_in(vm);
+                } else {
+                    let mut draw = DrawQuad::script_from_value(vm, value);
+                    draw.draw_vars.shader_id_in(vm);
+                }
+            });
+        }
+    }
+
+    /// Draws a workspace that is not open once into a pass nobody shows, so that opening it finds
+    /// its source evaluated and its shaders made. It never joins the panel: it starts no service.
+    fn prewarm_workspace(&mut self, cx: &mut Cx, workspace: Panel) {
+        if !self.panel.widget(cx, &[workspace.name]).is_empty() { return; }
+        let widget = cx.with_vm(|vm| {
+            let value = workspace.register(vm);
+            WidgetRef::script_from_value(vm, value)
+        });
+        Self::apply_theme(cx, &widget);
+        widget.set_visible(cx, true);
+        let (pass, mut list, event) = (DrawPass::new(cx), DrawList2d::new(cx), DrawEvent::default());
+        let size = dvec2(1024., 600.);
+        pass.set_size(cx, size);
+        let mut draw = CxDraw::new(cx, &event);
+        let mut cx = Cx2d::new(&mut draw);
+        cx.begin_pass(&pass, Some(1.));
+        list.begin_always(&mut cx);
+        cx.begin_root_turtle(size, Layout::flow_overlay());
+        widget.draw_walk_all(&mut cx, &mut Scope::empty(), Walk::fill());
+        cx.end_pass_sized_turtle();
+        list.end(&mut cx);
+        cx.end_pass(&pass);
+    }
+
+    /// The bench's closed cards and quiet keys, in an app that made its pages at boot.
+    pub(super) fn prewarm_bench(&mut self, cx: &mut Cx) {
+        if !matches!(self.panel_prewarm, PanelPrewarmStep::FirstDraw(_) | PanelPrewarmStep::Workspace(_) | PanelPrewarmStep::Done) { return; }
+        for path in BENCH_SHADERS { Self::compile_shaders(cx, &self.bench.over.widget(cx, path), false); }
     }
 
     fn prewarm_font(&self, cx: &mut Cx, index: usize, chunk: usize) {
@@ -472,6 +509,10 @@ const SHADERS: &[&[LiveId]] = &[
 const PAGE_SHADERS: &[&[LiveId]] = &[
     ids!(theme_graphite), ids!(plot_trace_width), ids!(gen_wave_sine), ids!(pair_request),
     ids!(pair_countdown), ids!(pair_allow), ids!(bus_query), ids!(bus_screen),
+];
+// What the bench shows only once a card opens.
+const BENCH_SHADERS: &[&[LiveId]] = &[
+    ids!(dk_lens), ids!(dk_lens.dk_close), ids!(dk_size), ids!(dk_gate), ids!(dk_errors), ids!(dk_display.dk_next), ids!(dk_screen),
 ];
 const FONT_FACES: &[&[LiveId]] = &[ids!(timing_open), ids!(tab_ch1), ids!(time_div)];
 const FONT_SIZES: &[f32] = &[10., 11., 12., 13., 14., 15., 16., 18., 22.];
@@ -647,12 +688,13 @@ fn boot_prewarm_finishes_before_presentation_and_reuses_all_hidden_pages() {
     assert!(app.panel.widget(&cx, ids!(bus_query)).borrow::<TextInput>().unwrap().draw_text.draw_vars.draw_shader_id.is_some());
     assert_eq!(makepad_platform::shader_error::take(), None);
     app.finish_boot_prewarm(&mut cx, &DrawEvent::default());
-    assert_eq!(app.panel_prewarm, Done);
-    let shaders = cx.draw_shaders.shaders.len();
+    assert_eq!(app.panel_prewarm, Workspace(0));
     app.prewarm_boot_settings(&mut cx);
     app.finish_boot_prewarm(&mut cx, &DrawEvent::default());
     for frame in 1..=16 { app.prewarm_settings(&mut cx, frame, frame as f64 / 83., Instant::now()); }
-    assert_eq!(app.panel_prewarm, Done);
+    assert_eq!(app.panel_prewarm, Done, "the closed workspaces follow in idle frames");
+    let shaders = cx.draw_shaders.shaders.len();
+    app.prewarm_settings(&mut cx, 17, 17. / 83., Instant::now());
     assert_eq!(cx.draw_shaders.shaders.len(), shaders);
     assert_eq!(assert_hidden_settings(&mut cx, &app), pages);
     assert_eq!(plot.widget_uid(), app.panel.widget(&cx, ids!(plot)).widget_uid());
@@ -780,7 +822,7 @@ fn deferred_panels_follow_the_current_layout() {
                 assert_page_shader(app.panel.widget(&cx, PAGE_SHADERS[i]));
             }
             PageInputText => assert_eq!(app.panel_prewarm, Glyphs { font: 0, chunk: 0 }),
-            FirstDraw(_) => panic!("idle prewarm must not hold presentation"),
+            FirstDraw(_) | Workspace(_) => panic!("only a boot prewarm holds presentation or draws the closed workspaces"),
             Glyphs { font, chunk } => {
                 assert_eq!((font, chunk), (glyphs / GLYPH_CHUNKS.len(), glyphs % GLYPH_CHUNKS.len()));
                 glyphs += 1;

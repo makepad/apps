@@ -738,7 +738,7 @@ pub struct PhaseSamples {
     pub x_origin: f64,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Frame {
     pub(crate) timing_cache: OnceLock<crate::timing::Measurement>,
     /// A simultaneous raw memory window when the display transfer contains min/max pairs.

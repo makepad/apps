@@ -275,6 +275,11 @@ impl DsoPreviewLayer {
             10 => &mut plot.draw_spectrogram.draw_vars,
             11 => &mut plot.draw_fft_flyout.draw_vars,
             12 => &mut plot.draw_phase_stroke.draw_vars,
+            13 => &mut plot.draw_phosphor_sweep.draw_vars,
+            14 => &mut plot.draw_fft_panel.draw_vars,
+            15 => &mut plot.draw_gizmo.draw_vars,
+            16 => &mut plot.draw_meter_key.draw_vars,
+            17 => &mut plot.draw_meter_label.draw_vars,
             _ => return false,
         };
         vars.ensure_compiled(cx);

@@ -78,7 +78,7 @@ impl DsoPlot {
         let lane = (plot.size.y * LANES_SHARE / f64::from(count)).min(LANE);
         let height = lane * f64::from(count) + 6.;
         let plate = rectangle(plot.pos.x, bottom - height, plot.size.x, height);
-        let (center, div) = data.frames[primary].as_deref().map(|f| (f.delay_seconds, displayed_time_div(f, self.wave_zoom)))
+        let (center, div) = data.waves[primary].as_deref().map(|f| (f.delay_seconds, displayed_time_div(f, self.wave_zoom)))
             .or_else(|| data.horizontal.map(|(div, delay)| (delay, div)))
             .unwrap_or((trace.x_origin + 0.5 * trace.words.len() as f64 * trace.x_increment, 0.1 * trace.words.len() as f64 * trace.x_increment));
         let width = (plot.size.x / pixel).ceil().max(1.) as usize;

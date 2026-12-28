@@ -25,3 +25,6 @@ pub use states::{board_rows, board_texels, part_rows, sheet_rows, sheet_texels, 
 
 #[cfg(test)]
 mod states_tests;
+#[cfg(test)]
+#[path = "../../../../../../platform/src/test_alloc.rs"]
+mod test_alloc;

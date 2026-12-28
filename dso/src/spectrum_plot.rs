@@ -2,8 +2,9 @@
 //! Each displayed column keeps the extrema of every FFT bin that falls into it.
 use super::surface_plot::{ring_slot, SpectrumView, StripOrder};
 use super::{rectangle, DrawWaterfall, DrawSpectrumTrace, DsoPlot};
-use crate::{capture::{Channel, Coupling, Frame, TriggerStatus}, spectrum::{CompareMode, Comparison, Spectrum}};
-use makepad_widgets::*;
+use crate::{capture::{Channel, Coupling, Frame, TriggerStatus}, readout::{rewrite, Quantity}, spectrum::{CompareMode, Comparison, Spectrum}};
+use makepad_widgets::{makepad_platform::smallvec::{smallvec, SmallVec}, *};
+use std::fmt::{self, Display};
 use crate::host::Instant;
 
 const RANGE_DB: f32 = 100.0;
@@ -637,15 +638,21 @@ impl SpectrumHistory {
     }
 }
 
-pub(super) fn hz(value: f64, digits: usize) -> String {
-    crate::quantity(value, digits, "Hz", &[(1e9, "G"), (1e6, "M"), (1e3, "k"), (1.0, "")])
+/// The name of the `i`th peak: its place in a harmonic family, else its rank.
+fn peak_tag(order: Option<u8>, i: usize) -> impl Display {
+    fmt::from_fn(move |f| match order {
+        Some(1) => f.pad("f₀"),
+        Some(2) => f.pad("2f₀"),
+        Some(3) => f.pad("3f₀"),
+        _ => (i + 1).fmt(f),
+    })
 }
 
-fn frequency_ticks(max: f64, available: f64) -> Vec<f64> {
+fn frequency_ticks(max: f64, available: f64) -> SmallVec<[f64; 12]> {
     let raw = max / (available / 135.0).clamp(1.0, 9.0);
     let decade = 10.0_f64.powf(raw.log10().floor());
     let step = [1.0, 2.0, 5.0, 10.0].into_iter().find(|m| m * decade >= raw).unwrap_or(10.0) * decade;
-    let mut ticks = vec![0.0];
+    let mut ticks = smallvec![0.0];
     for i in 1..=10 {
         let f = i as f64 * step;
         if f >= max || (max - f) / max * available < 90.0 { break; }
@@ -682,29 +689,21 @@ impl DsoPlot {
         floor: f32, scroll: bool, below_header: f64) {
         if rect.size.x < 105.0 || rect.size.y < 76.0 { return; }
         let ink = self.applied_theme.unwrap_or_default().spectrum_ramp()[3];
-        let mut list = Vec::with_capacity(spectrum.peaks.len() + 1);
-        let mut add = |line: String| {
-            let width = Self::text_width(&self.draw_readout, cx, &line);
-            list.push((line, width));
-        };
-        let mut markers = Vec::with_capacity(spectrum.peaks.len());
-        let mut occupied = Vec::with_capacity(3 * spectrum.peaks.len() + 1);
+        let mut list = std::mem::take(&mut self.peak_lines);
+        list.clear();
+        let mut markers = SmallVec::<[_; 4]>::new();
+        let mut occupied = SmallVec::<[Rect; 16]>::new();
         if !spectrum.source.timed() {
-            add("Peak markers need timed samples".to_owned());
+            list.push("Peak markers need timed samples");
         } else if spectrum.peaks.is_empty() {
-            add("No spectral peaks".to_owned());
+            list.push("No spectral peaks");
         } else {
-            add(format!("Peaks  ·  Hann ENBW {}", hz(1.5 * spectrum.resolution_hz, 3)));
+            list.push(format_args!("Peaks  ·  Hann ENBW {}", Quantity::hertz(1.5 * spectrum.resolution_hz, 3)));
             let orders = crate::spectrum::SpectralPeak::harmonic_orders(&spectrum.peaks, spectrum.resolution_hz);
             for (i, (p, order)) in spectrum.peaks.iter().zip(orders).enumerate() {
-                let tag = match order {
-                    Some(1) => "f₀".to_owned(),
-                    Some(2) => "2f₀".to_owned(),
-                    Some(3) => "3f₀".to_owned(),
-                    _ => (i + 1).to_string(),
-                };
-                let f = if p.hz == 0.0 { "DC".into() } else { hz(p.hz, 5) };
-                add(format!("{tag:>3}  {f}  {:.1} dBV RMS", p.dbv));
+                let tag = peak_tag(order, i);
+                if p.hz == 0.0 { list.push(format_args!("{tag:>3}  DC  {:.1} dBV RMS", p.dbv)); }
+                else { list.push(format_args!("{tag:>3}  {}  {:.1} dBV RMS", Quantity::hertz(p.hz, 5), p.dbv)); }
                 let freq = p.hz / spectrum.nyquist_hz;
                 let level = (p.dbv - f64::from(floor)) / f64::from(RANGE_DB);
                 if !(0.0..=1.0).contains(&level) && !scroll { continue; }
@@ -717,7 +716,7 @@ impl DsoPlot {
                     else if scroll || at.x > trace.size.x - 8.0 { dvec2(-9.0, 0.0) }
                     else if tip.y < below_header + 11.0 || at.y < 11.0 { dvec2(0.0, 9.0) }
                     else { dvec2(0.0, -9.0) };
-                markers.push((tag, tip, tip + stem, dvec2(-stem.y, stem.x) * 0.55));
+                markers.push(((order, i), tip, tip + stem, dvec2(-stem.y, stem.x) * 0.55));
                 occupied.push(rectangle(tip.x - 11.0, tip.y - 11.0, 22.0, 22.0));
             }
         }
@@ -725,7 +724,8 @@ impl DsoPlot {
         let old = self.draw_readout.color;
         self.draw_readout.color = ink;
         let right = rect.pos.x + rect.size.x - 10.0;
-        let width = list.iter().map(|(_, w)| *w).fold(0.0, f64::max);
+        let widths: SmallVec<[f64; 4]> = (0..list.len()).map(|n| Self::text_width(&self.draw_readout, cx, list.get(n))).collect();
+        let width = widths.iter().copied().fold(0.0, f64::max);
         let start = (right - width).max(rect.pos.x + 6.0);
         let top = (rect.pos.y + 51.0).max(below_header);
         let height = list.len() as f64 * 20.0;
@@ -734,14 +734,15 @@ impl DsoPlot {
         let table = |x| rectangle(x - 4.0, top - 2.0, width + 8.0, height + 2.0);
         let x = if left + width < right && occupied.iter().any(|r| r.intersects(table(start)))
             && !occupied.iter().any(|r| r.intersects(table(left))) { left } else { start };
-        for (n,(line,w)) in list.into_iter().enumerate() {
+        for (n, w) in widths.into_iter().enumerate() {
             let y = top + n as f64 * 20.0;
             if y + 20.0 > rect.pos.y + rect.size.y - 19.0 { break; }
             if x + w <= right + 0.5 {
-                self.annotation(cx, dvec2(x,y), &line, w, true);
+                self.annotation(cx, dvec2(x,y), list.get(n), w, true);
                 occupied.push(rectangle(x - 4.0, y - 1.0, w + 8.0, 20.0));
             }
         }
+        self.peak_lines = list;
         if !markers.is_empty() {
             cx.push_clip_rect(trace);
             let draw = &mut self.draw_meter_stroke;
@@ -759,7 +760,9 @@ impl DsoPlot {
         // reading when the local plate would cover a neighbour or an axis.
         let room = rectangle(rect.pos.x + 62.0, below_header, rect.size.x - 66.0,
             trace.pos.y + trace.size.y - 21.0 - below_header);
-        for (tag, tip, base, _) in markers {
+        let mut tag = std::mem::take(&mut self.line_text);
+        for ((order, i), tip, base, _) in markers {
+            rewrite(&mut tag, peak_tag(order, i));
             let w = Self::text_width(&self.draw_readout, cx, &tag);
             let options = [
                 dvec2(base.x - 0.5*w, base.y + if base.y > tip.y { 4.0 } else { -22.0 }),
@@ -775,6 +778,7 @@ impl DsoPlot {
                 }
             }
         }
+        self.line_text = tag;
         self.draw_readout.color = old;
     }
 
@@ -801,7 +805,7 @@ impl DsoPlot {
             self.scroll_history[i] = None;
             self.paint_surface(cx, rect);
             let reason = if status.is_empty() { "Waiting for FFT" } else { status };
-            if overlays_visible { self.draw_readout.draw_abs(cx, header, &format!("{label}   {title}   {reason}")); }
+            if overlays_visible { self.draw_readout.draw_abs(cx, header, rewrite(&mut self.line_text, format_args!("{label}   {title}   {reason}"))); }
             else { self.empty_notice(cx, rect, at_origin, reason); }
             return;
         };
@@ -1021,34 +1025,40 @@ impl DsoPlot {
         if history_count > 0 { self.history_scale(cx, chart, projection, history_count, pixel, gizmo); }
         let old_header = self.draw_readout.color;
         let ink = self.channel_colors(channel).0;
-        let peak = match (spectrum.peak_hz, spectrum.peak_dbv) {
-            (Some(f), Some(db)) if spectrum.source.timed() => format!("Peak {}  {db:.1} dBV RMS", hz(f, 5)),
-            (Some(f), Some(db)) => format!("Display estimate ~{}  {db:.1} dBV", hz(f, 4)),
-            _ => "Peak —".to_owned(),
-        };
         let run = match trigger { TriggerStatus::Stopped => "STOP", TriggerStatus::Waiting => "WAIT", _ => "RUN" };
-        let headers = [label.to_owned(), run.to_owned(), format!("{title} · {}", spectrum.source.label()), peak];
+        let mut text = std::mem::take(&mut self.line_text);
         let right_inset = if at_origin { 80.0 } else { 10.0 };
         let limit = rect.pos.x + rect.size.x - right_inset;
         let mut x = header.x;
-        for (idx, text) in headers.iter().enumerate() {
-            let w = Self::text_width(&self.draw_readout, cx, text);
+        for idx in 0..4 {
+            match (idx, spectrum.peak_hz, spectrum.peak_dbv) {
+                (0, ..) => rewrite(&mut text, label),
+                (1, ..) => rewrite(&mut text, run),
+                (2, ..) => rewrite(&mut text, format_args!("{title} · {}", spectrum.source.label())),
+                (_, Some(f), Some(db)) if spectrum.source.timed() => rewrite(&mut text, format_args!("Peak {}  {db:.1} dBV RMS", Quantity::hertz(f, 5))),
+                (_, Some(f), Some(db)) => rewrite(&mut text, format_args!("Display estimate ~{}  {db:.1} dBV", Quantity::hertz(f, 4))),
+                _ => rewrite(&mut text, "Peak —"),
+            };
+            let w = Self::text_width(&self.draw_readout, cx, &text);
             if x + w > limit { break; }
             self.draw_readout.color = if idx == 0 { ink } else { old_header };
-            self.annotation(cx, dvec2(x, header.y), text, w, true);
+            self.annotation(cx, dvec2(x, header.y), &text, w, true);
             x += w + 14.0;
         }
         self.draw_readout.color = old_header;
 
         if comparing {
-            let detail = if !spectrum.source.timed() { "timed samples required".to_owned() }
-                else { comparison.as_ref().map_or_else(|| "waiting for sweep".to_owned(), |c| format!("{} {}", c.count, if c.count == 1 { "sweep" } else { "sweeps" })) };
-            let badge = format!("{}  ·  {detail}",compare_mode.label());
-            let w = Self::text_width(&self.draw_readout,cx,&badge);
+            let mode = compare_mode.label();
+            match comparison.as_ref() {
+                _ if !spectrum.source.timed() => rewrite(&mut text, format_args!("{mode}  ·  timed samples required")),
+                None => rewrite(&mut text, format_args!("{mode}  ·  waiting for sweep")),
+                Some(c) => rewrite(&mut text, format_args!("{mode}  ·  {} {}", c.count, if c.count == 1 { "sweep" } else { "sweeps" })),
+            };
+            let w = Self::text_width(&self.draw_readout,cx,&text);
             let x = rect.pos.x + inset;
             if x + w + 9.0 <= rect.pos.x + rect.size.x {
                 self.draw_readout.color = comparison_ink;
-                self.annotation(cx,dvec2(x,header.y+23.0),&badge,w,true);
+                self.annotation(cx,dvec2(x,header.y+23.0),&text,w,true);
                 self.draw_readout.color = if shared { ink } else { theme.spectrum_ramp()[3] };
                 if x+w+62.0 < rect.pos.x+rect.size.x {
                     self.annotation(cx,dvec2(x+w+16.0,header.y+23.0),"Live",30.0,true);
@@ -1065,23 +1075,23 @@ impl DsoPlot {
                 let y = rect.pos.y + (rect.size.y * (1.0 - f / spectrum.nyquist_hz) / pixel).round() * pixel;
                 self.draw_rect.color = self.axis_color;
                 self.draw_rect.draw_abs(cx, rectangle(rect.pos.x, y, 14.0, pixel));
-                let text = hz(f, 4);
+                rewrite(&mut text, Quantity::hertz(f, 4));
                 let w = Self::text_width(&self.draw_text, cx, &text);
                 self.annotation(cx, dvec2(rect.pos.x + 7.0, y - 16.0), &text, w, false);
             }
-            let high = format!("{} Nyquist", hz(spectrum.nyquist_hz, 4));
-            let w = Self::text_width(&self.draw_text, cx, &high);
+            rewrite(&mut text, format_args!("{} Nyquist", Quantity::hertz(spectrum.nyquist_hz, 4)));
+            let w = Self::text_width(&self.draw_text, cx, &text);
             let high_x = film.pos.x + film.size.x - w - right_inset;
             let high_y = if high_x > x + 8.0 { header.y } else { header.y + if comparing { 45.0 } else { 23.0 } };
-            self.annotation(cx, dvec2(high_x.max(rect.pos.x + 7.0), high_y), &high, w, false);
+            self.annotation(cx, dvec2(high_x.max(rect.pos.x + 7.0), high_y), &text, w, false);
             let dc = "DC · 0 Hz";
             let w = Self::text_width(&self.draw_text, cx, dc);
             self.annotation(cx, dvec2(rect.pos.x + 8.0, rect.pos.y + rect.size.y - 19.0), dc, w, false);
             timing_x += w + 23.0;
-            let latest = format!("{SCROLL_SECONDS} s history  ·  newest →");
-            let w = Self::text_width(&self.draw_text, cx, &latest);
+            rewrite(&mut text, format_args!("{SCROLL_SECONDS} s history  ·  newest →"));
+            let w = Self::text_width(&self.draw_text, cx, &text);
             if rect.size.x > w + 130.0 {
-                self.annotation(cx, dvec2((film.pos.x + film.size.x - w - 9.0).max(film.pos.x), rect.pos.y + rect.size.y - 39.0), &latest, w, false);
+                self.annotation(cx, dvec2((film.pos.x + film.size.x - w - 9.0).max(film.pos.x), rect.pos.y + rect.size.y - 39.0), &text, w, false);
             }
         } else {
             // Keep the axis labels on the data grid without covering the endpoints
@@ -1089,7 +1099,7 @@ impl DsoPlot {
             let frequency_label_y = chart.pos.y + chart.size.y - if flyout { 39.0 } else { 18.0 };
             let mut last_y = header.y + 2.0;
             for n in 1..5 {
-                let text = format!("{:.0} dBV", reference - n as f32 * 20.0);
+                rewrite(&mut text, format_args!("{:.0} dBV", reference - n as f32 * 20.0));
                 let y = top.pos.y + top.size.y * n as f64 / 5.0 - 15.0;
                 if y < last_y + 18.0 || y + 18.0 > frequency_label_y { continue; }
                 last_y = y;
@@ -1097,7 +1107,7 @@ impl DsoPlot {
                 self.annotation(cx, dvec2(top.pos.x + 7.0, y), &text, w, false);
             }
             for f in ticks {
-                let text = hz(f, 4);
+                rewrite(&mut text, Quantity::hertz(f, 4));
                 let w = Self::text_width(&self.draw_text, cx, &text);
                 let x = (top.size.x * f / span_hz - w * 0.5).clamp(7.0, (top.size.x - w - 7.0).max(7.0));
                 self.annotation(cx, dvec2(top.pos.x + x, frequency_label_y), &text, w, false);
@@ -1105,40 +1115,41 @@ impl DsoPlot {
             if !flyout {
                 self.draw_rect.color = self.axis_color;
                 self.draw_rect.draw_abs(cx, rectangle(film.pos.x, film.pos.y, film.size.x, pixel));
-                let latest = format!("{}Spectrogram   ↑ newest   {count} sweeps", if shared { format!("CH{}  ", channel.number()) } else { String::new() });
-                let w = Self::text_width(&self.draw_text, cx, &latest);
-                self.annotation(cx, dvec2(film.pos.x + 8.0, film.pos.y + 5.0), &latest, w, false);
+                if shared { rewrite(&mut text, format_args!("CH{}  Spectrogram   ↑ newest   {count} sweeps", channel.number())); }
+                else { rewrite(&mut text, format_args!("Spectrogram   ↑ newest   {count} sweeps")); }
+                let w = Self::text_width(&self.draw_text, cx, &text);
+                self.annotation(cx, dvec2(film.pos.x + 8.0, film.pos.y + 5.0), &text, w, false);
             }
 
         }
-        let timing = format!("FFT bin {}    1/T {}    Aperture {}", hz(spectrum.bin_hz, 3), hz(spectrum.resolution_hz, 3),
-            crate::seconds(spectrum.record_duration_s, 3));
-        let w = Self::text_width(&self.draw_text, cx, &timing);
+        // The ends of the key and of the slice beside it: the floor, then the reference.
+        let mut ends = std::mem::take(&mut self.peak_lines);
+        ends.clear();
+        ends.push(format_args!("{floor:.0}"));
+        ends.push(format_args!("{reference:.0} dBV"));
+        let [lw, rw] = [0, 1].map(|n| Self::text_width(&self.draw_text, cx, ends.get(n)));
+        rewrite(&mut text, format_args!("FFT bin {}    1/T {}    Aperture {}", Quantity::hertz(spectrum.bin_hz, 3),
+            Quantity::hertz(spectrum.resolution_hz, 3), Quantity::seconds(spectrum.record_duration_s, 3)));
+        let w = Self::text_width(&self.draw_text, cx, &text);
         let key_w = if rect.size.x >= 640.0 { 100.0 } else { 48.0 };
-        let left_label = format!("{floor:.0}");
-        let right_label = format!("{reference:.0} dBV");
-        let lw = Self::text_width(&self.draw_text, cx, &left_label);
-        let rw = Self::text_width(&self.draw_text, cx, &right_label);
         let key_x = film.pos.x + film.size.x - 13.0 - rw - key_w;
         let footer = rect.pos.y + rect.size.y - 19.0;
         if timing_x + w + 12.0 < key_x - lw - 8.0 {
-            self.annotation(cx, dvec2(timing_x, footer), &timing, w, false);
+            self.annotation(cx, dvec2(timing_x, footer), &text, w, false);
         }
-        self.annotation(cx, dvec2(key_x - lw - 6.0, footer), &left_label, lw, false);
+        self.annotation(cx, dvec2(key_x - lw - 6.0, footer), ends.get(0), lw, false);
         self.draw_spectrogram.ring.w = 1.0;
         self.draw_spectrogram.draw_abs(cx, rectangle(key_x, footer + 4.0, key_w, 6.0));
-        self.annotation(cx, dvec2(key_x + key_w + 6.0, footer), &right_label, rw, false);
+        self.annotation(cx, dvec2(key_x + key_w + 6.0, footer), ends.get(1), rw, false);
         if let Some(side) = side {
             // End labels align with the amplitude axis of the live/held slice.
-            let low = format!("{floor:.0}");
-            let high = format!("{reference:.0} dBV");
-            let a = Self::text_width(&self.draw_text,cx,&low);
-            let b = Self::text_width(&self.draw_text,cx,&high);
-            if a+b+14.0 < side.size.x {
-                self.annotation(cx,dvec2(side.pos.x+3.0,footer),&low,a,false);
-                self.annotation(cx,dvec2(side.pos.x+side.size.x-b-4.0,footer),&high,b,false);
+            if lw+rw+14.0 < side.size.x {
+                self.annotation(cx,dvec2(side.pos.x+3.0,footer),ends.get(0),lw,false);
+                self.annotation(cx,dvec2(side.pos.x+side.size.x-rw-4.0,footer),ends.get(1),rw,false);
             }
         }
+        self.line_text = text;
+        self.peak_lines = ends;
         let enabled = cx.get_global_ref::<crate::Instrument>().is_some_and(|s| s.fft_markers[channel.index()]);
         if enabled && !preview {
             self.spectral_markers(cx, rect, if horizontal {film} else {own_top}, pixel, spectrum, floor, horizontal,

@@ -661,7 +661,7 @@ mod trigger_tests {
         }
         reply.extend_from_slice(b"\r\n");
         let mut input = BufReader::with_capacity(3, reply.as_slice());
-        let batch = read_acquisition(&mut input, &mut Vec::new(), enabled, 7, 0).unwrap();
+        let batch = read_acquisition(&mut input, &mut Buffers::default(), enabled, 7, 0).unwrap();
         assert_eq!(batch.trigger.source, TriggerSource::Channel(Channel::Ch2));
         assert!(batch.frames[1].is_none() && batch.frames[3].is_none() && batch.non_voltage[3]);
         let a = batch.frames[0].as_ref().unwrap();
@@ -674,9 +674,40 @@ mod trigger_tests {
         assert_eq!((b.x_increment, b.x_origin), (0.00001, -0.0005));
         assert!(input.fill_buf().unwrap().is_empty());
         let idle = b"scope hw frames 53 ;CHAN2;NORM;NEG;0;0;0;0;0.001;0;0;WAIT;0.25\n";
-        let batch = read_acquisition(&mut &idle[..], &mut Vec::new(), [false; 4], 8, 0).unwrap();
+        let batch = read_acquisition(&mut &idle[..], &mut Buffers::default(), [false; 4], 8, 0).unwrap();
         assert!(batch.frames.iter().all(Option::is_none));
         assert_eq!(batch.trigger.status, TriggerStatus::Waiting);
+    }
+
+    /// Acquisitions take over the storage of the frames that readers let go, and only of those.
+    #[test]
+    fn a_running_scope_reuses_the_storage_of_retired_frames() {
+        const POINTS: usize = 512;
+        let shared = Shared::new(String::new(), false);
+        let mut buffers = Buffers::default();
+        let mut acquire = |n: u16| {
+            let mut reply = b"scope hw frames 52;CHAN1;FREE;POS;1;1;0;0;0.001;0;1e9;TD;0.25".to_vec();
+            for _ in 0..2 {
+                reply.extend_from_slice(format!(";VOLT;1;0;DC;0;1,0,{POINTS},1,0.00001,-0.0005,0,1,0,32768;#4{}", 2 * POINTS).as_bytes());
+                reply.extend((32768 + n).to_le_bytes().repeat(POINTS));
+            }
+            reply.push(b'\n');
+            crate::test_alloc::measured(|| {
+                shared.mailbox.lock().unwrap().retired.refill(&mut buffers);
+                let batch = read_acquisition(&mut reply.as_slice(), &mut buffers, [true, true, false, false], u64::from(n), 0).unwrap();
+                shared.publish_channels(String::new(), batch.frames, Some(Channel::Ch1), Some(batch.enabled), Some(batch.trigger), None, Some(batch.setup));
+            })
+        };
+        assert!((0..4).map(&mut acquire).max() > Some(4), "premise: the first acquisitions make the storage");
+        for n in 4..8 { assert_eq!(acquire(n), 1, "the snapshot alone is new"); }
+
+        let held = shared.mailbox.lock().unwrap().latest.clone();
+        for n in 8..14 { acquire(n); }
+        for frame in held.frames[..2].iter().flatten() {
+            assert!(frame.sequence == 7 && frame.samples == [7.; POINTS], "a frame that is being read never changes");
+        }
+        let latest = shared.mailbox.lock().unwrap().latest.clone();
+        assert!(latest.frames[1].as_ref().is_some_and(|f| f.sequence == 13 && f.samples == [13.; POINTS]));
     }
 
     #[test]
@@ -700,7 +731,7 @@ mod trigger_tests {
         }
         for flag in ["yes","no"] {
             let bytes=reply(flag);let mut input=&bytes[..];
-            let batch=read_acquisition(&mut input,&mut Vec::new(),mask,9,3).unwrap();
+            let batch=read_acquisition(&mut input,&mut Buffers::default(),mask,9,3).unwrap();
             assert!(input.is_empty());
             for (i,peak) in [(0,1.5),(1,2.5)] {
                 let frame=batch.frames[i].as_ref().unwrap();
@@ -838,8 +869,42 @@ impl Snapshot {
     }
 }
 
+/// The retired frames kept: two publications of every channel, as readers may still hold the last.
+const RETIRED_FRAMES: usize = 8;
+
+/// Frames that left the mailbox. Their storage carries later ones once no reader holds it.
+#[derive(Default)]
+struct Retired(VecDeque<Arc<Frame>>);
+
+impl Retired {
+    fn keep(&mut self, snapshot: &Snapshot) {
+        for frame in snapshot.frames.iter().flatten() {
+            if self.0.len() == RETIRED_FRAMES { self.0.pop_front(); }
+            self.0.push_back(frame.clone());
+        }
+    }
+
+    /// Gives `buffers` the samples' storage of the frames that nobody reads any more.
+    fn refill(&mut self, buffers: &mut Buffers) {
+        for frame in self.0.iter_mut().filter_map(Arc::get_mut) {
+            if frame.samples.capacity() > 0 && buffers.samples.len() < 4 { buffers.samples.push(std::mem::take(&mut frame.samples)); }
+            if buffers.phase.len() < 4 { buffers.phase.extend(frame.phase_raw.take().and_then(Arc::into_inner).map(|raw| raw.samples)); }
+        }
+    }
+
+    /// `frame` in the place of one that nobody reads any more, and that one: first those whose
+    /// samples' storage is already in use again.
+    fn share(&mut self, frame: Frame) -> (Arc<Frame>, Option<Frame>) {
+        let mut free = |emptied: bool| self.0.iter_mut().position(|f| Arc::get_mut(f).is_some_and(|f| !emptied || f.samples.capacity() == 0));
+        let Some(mut slot) = free(true).or_else(|| free(false)).and_then(|i| self.0.remove(i)) else { return (Arc::new(frame), None) };
+        let old = std::mem::replace(Arc::get_mut(&mut slot).unwrap(), frame);
+        (slot, Some(old))
+    }
+}
+
 struct Mailbox {
     latest: Arc<Snapshot>,
+    retired: Retired,
     online: bool,
     controls: VecDeque<Control>,
     viewer_control_error: Option<String>,
@@ -894,6 +959,7 @@ impl Shared {
                     active_channel: None,
                     channel_enabled: None,
                 }),
+                retired: Retired::default(),
                 online: false,
                 controls: VecDeque::new(),
                 viewer_control_error: None,
@@ -952,9 +1018,16 @@ impl Shared {
         channel_enabled: Option<[bool; 4]>, trigger: Option<TriggerSettings>, ethernet_ip: Option<std::net::Ipv4Addr>, setup: Option<InputSetup>)
     {
         let setup = setup.unwrap_or_else(|| InputSetup::from_frames(&frames));
-        let frames = frames.map(|entry| entry.map(Arc::new));
-        let frame = active_channel.and_then(|ch| frames[ch.index()].clone());
         let mut mailbox = self.mailbox.lock().unwrap();
+        // What the reused frames held, dropped after the mailbox is free again.
+        let mut spent = [const { None::<Frame> }; 4];
+        let mut frames = frames.into_iter().zip(&mut spent).map(|(entry, spent)| {
+            let (frame, old) = mailbox.retired.share(entry?);
+            *spent = old;
+            Some(frame)
+        });
+        let frames: [_; 4] = std::array::from_fn(|_| frames.next().flatten());
+        let frame = active_channel.and_then(|ch| frames[ch.index()].clone());
         self.offer_spectra(&frames, self.spectrum_mask.load(Ordering::Relaxed));
         let status = if frame.is_some() {
             mailbox.viewer_control_error.clone().unwrap_or(status)
@@ -974,6 +1047,7 @@ impl Shared {
                 channel_enabled,
             }),
         );
+        mailbox.retired.keep(&old);
         let published = mailbox.latest.clone();
         drop(mailbox);
         if self.publish_stream { crate::stream::publish(Some(&published)); }
@@ -1524,8 +1598,10 @@ struct Trace {
     clipped: bool,
 }
 
-fn decode(cal: &Calibration, payload: &[u8]) -> io::Result<Trace> {
-    let mut samples = Vec::with_capacity(cal.points);
+/// Decodes into the storage of `samples`.
+fn decode(cal: &Calibration, payload: &[u8], mut samples: Vec<f32>) -> io::Result<Trace> {
+    samples.clear();
+    samples.reserve_exact(cal.points);
     let (mut sum, mut squares, mut min, mut max) = (0.0, 0.0, f64::INFINITY, f64::NEG_INFINITY);
     let mut clipped = false;
     for word in payload.chunks_exact(2) {
@@ -1676,14 +1752,25 @@ struct Acquisition {
     non_voltage: [bool; 4],
 }
 
+/// What reading an acquisition writes into, kept from one to the next.
+#[derive(Default)]
+struct Buffers {
+    field: Vec<u8>,
+    payload: Vec<u8>,
+    /// The samples' storage of retired frames, for the next ones.
+    samples: Vec<Vec<f32>>,
+    phase: Vec<Vec<f32>>,
+}
+
 fn read_acquisition(
     input: &mut impl BufRead,
-    payload: &mut Vec<u8>,
+    buffers: &mut Buffers,
     requested: [bool; 4],
     sequence: u64,
     raw_mask: u8,
 ) -> io::Result<Acquisition> {
-    let mut reply = Response { input, scratch: Vec::new() };
+    let mut reply = Response { input, scratch: std::mem::take(&mut buffers.field) };
+    let payload = &mut buffers.payload;
     let status = reply.field(b';')?;
     let timed_samples = match status.split_once(" wave_pairs ").and_then(|(_, tail)| tail.split_whitespace().next()) {
         Some("no") => Some(true), Some("yes") => Some(false), _ => None,
@@ -1719,7 +1806,7 @@ fn read_acquisition(
         read_block(reply.input, cal.points, payload, if Some(i) == last && raw_mask == 0 {b'\n'} else {b';'})?;
         if !enabled[i] || non_voltage[i] || cal.points == 0 || adc_sample_rate_hz <= 0.0 ||
             matches!(source, TriggerSource::Reference(_)) { continue; }
-        let trace = decode(&cal, payload)?;
+        let trace = decode(&cal, payload, buffers.samples.pop().unwrap_or_default())?;
         let dc_volts = if dc.abs() < 9e37 && matches!(coupling, Coupling::DC | Coupling::DC50) { dc } else { f64::NAN };
         frames[i] = Some(Frame {
             timing_cache: Default::default(), unit: Default::default(), synthetic_warmup: false, phase_raw: None, timed_samples, sequence, channel, channel_enabled: enabled, samples: trace.samples, dc_volts,
@@ -1738,7 +1825,9 @@ fn read_acquisition(
         read_block(reply.input,cal.points,payload,if last { b'\n' } else { b';' })?;
         if phase_raw_available && cal.points > 1 {
             if let Some(frame) = &mut frames[i] {
-                let mut points = Vec::with_capacity(cal.points);
+                let mut points = buffers.phase.pop().unwrap_or_default();
+                points.clear();
+                points.reserve_exact(cal.points);
                 for word in payload.chunks_exact(2) {
                     let code = u16::from_le_bytes([word[0], word[1]]);
                     frame.clipped |= code == 0 || code == u16::MAX;
@@ -1750,6 +1839,7 @@ fn read_acquisition(
             }
         }
     }
+    buffers.field = reply.scratch;
     Ok(Acquisition { phase_raw_available, setup, frames, enabled, trigger, ethernet_ip, non_voltage })
 }
 
@@ -1816,7 +1906,7 @@ fn session(
     shared.mailbox.lock().unwrap().online = true;
     let mut rates = Rates::new();
     let mut message = String::new();
-    let mut payload = Vec::new();
+    let mut buffers = Buffers::default();
     let mut command_error = None;
     let mut controls = VecDeque::new();
     let mut family = crate::trigger_family::Settings::default();
@@ -1837,6 +1927,7 @@ fn session(
             // the next queued control only after the resulting mask is read back.
             let end = control_batch_end(&mailbox.controls);
             controls.extend(mailbox.controls.drain(..end));
+            mailbox.retired.refill(&mut buffers);
         }
         let requested_sweep = controls.iter().rev().find_map(|action| match action {
             Control::TriggerSweep(mode) => Some(*mode),
@@ -1942,7 +2033,7 @@ fn session(
             }
             last_setup_read = Some(Instant::now());
         }
-        let mut batch = read_acquisition(&mut input, &mut payload, requested, *sequence + 1, phase_mask)?;
+        let mut batch = read_acquisition(&mut input, &mut buffers, requested, *sequence + 1, phase_mask)?;
         phase_raw_available = batch.phase_raw_available;
         if refresh_logic { shared.logic.settings_changed(); }
         if requested_autoset && !observe_autoset && (!batch.enabled.iter().any(|on| *on)

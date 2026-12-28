@@ -10,8 +10,21 @@ const LANES_SHARE: f64 = 0.42;
 #[derive(Default)]
 pub(super) struct LogicLanes { key: Option<(u64, [u64; 4], usize, usize)>, columns: Vec<DigitalColumn> }
 
-/// A name under the header: its ink, and the channel that a tap on it selects.
-pub(super) struct Entry { pub text: String, pub ink: Vec4f, pub channel: Option<usize> }
+/// Names under the header: each has its ink, and the channel that a tap on it selects.
+#[derive(Default)]
+pub(super) struct Legend { names: TextLines, marks: Vec<(Vec4f, Option<usize>)> }
+
+impl Legend {
+    pub(super) fn clear(&mut self) {
+        self.names.clear();
+        self.marks.clear();
+    }
+
+    pub(super) fn push(&mut self, name: impl Display, ink: Vec4f, channel: Option<usize>) {
+        self.names.push(name);
+        self.marks.push((ink, channel));
+    }
+}
 
 impl DsoPlot {
     /// The math and digital inks, which no channel has.
@@ -21,22 +34,23 @@ impl DsoPlot {
     }
 
     /// Draws the overlays of a pane on its time axis, which is `plot`'s: the front of a history in
-    /// perspective leaves a part of the pane free. Returns their names, and the bottom of the
-    /// room that they leave for these.
-    pub(super) fn pane_overlays(&mut self, cx: &mut Cx2d, pane: Rect, plot: Rect, pixel: f64, primary: usize, data: &PlotReadings) -> (Vec<Entry>, f64) {
+    /// perspective leaves a part of the pane free. Adds their names to `names`, and returns the
+    /// bottom of the room that they leave for these.
+    pub(super) fn pane_overlays(&mut self, cx: &mut Cx2d, pane: Rect, plot: Rect, pixel: f64, primary: usize, data: &PlotReadings, names: &mut Legend) -> f64 {
         let carrier = |kind: PaneOverlay| data.overlays[primary][kind as usize];
-        let mut entries = Vec::new();
         let mut bottom = plot.pos.y + plot.size.y - if data.overlays_visible && self.appearance.show_scale { 20. } else { 3. };
-        if carrier(PaneOverlay::Fft).is_some() { entries.push(self.fft_overlay(cx, plot, pixel, primary, data)); }
+        let fft_ink = self.draw_readout.color;
+        let fft = carrier(PaneOverlay::Fft).map(|_| self.fft_overlay(cx, plot, pixel, primary, data));
         if let Some(view) = carrier(PaneOverlay::Math) {
             let ink = self.overlay_inks().0;
             let text = self.math_overlay(cx, plot, pixel, view, data.math[view], &data.frames, ink);
-            entries.insert(0, Entry { text, ink, channel: None });
+            names.push(text, ink, None);
         }
+        if let Some(name) = fft { names.push(name, fft_ink, None); }
         if carrier(PaneOverlay::Logic).is_some() {
             let ink = self.overlay_inks().1;
             let (text, top) = self.logic_overlay(cx, plot, pixel, bottom, primary, data, ink);
-            entries.push(Entry { text, ink, channel: None });
+            names.push(text, ink, None);
             bottom = top;
         }
         let frame = data.frames[primary].as_deref();
@@ -49,21 +63,24 @@ impl DsoPlot {
             crate::usb_strip::draw(cx, (&mut self.draw_rect, &mut self.draw_text), &skin, &strip, [pane, plot, track], pixel, &mut self.usb_targets);
             bottom = bottom.min(track.pos.y);
         }
-        (entries, bottom)
+        bottom
     }
 
-    fn fft_overlay(&mut self, cx: &mut Cx2d, plot: Rect, pixel: f64, i: usize, data: &PlotReadings) -> Entry {
-        let ink = self.draw_readout.color;
+    fn fft_overlay(&mut self, cx: &mut Cx2d, plot: Rect, pixel: f64, i: usize, data: &PlotReadings) -> impl Display + 'static {
+        let name = |reading: Option<(f64, f32)>| fmt::from_fn(move |f| {
+            let Some((nyquist_hz, reference)) = reading else { return f.write_str("FFT waiting") };
+            write!(f, "FFT  0–{}", Quantity::hertz(nyquist_hz, 3))?;
+            if plot.size.x >= 500. { write!(f, "  {reference:.0} dBV top")?; }
+            Ok(())
+        });
         let ready = data.frames[i].as_deref().zip(data.spectra[i].as_deref()).filter(|(f, s)| spectrum_plot::drawable(f, s));
         let Some((frame, spectrum)) = ready else {
             self.fft_inks[i] = None;
-            return Entry { text: "FFT waiting".into(), ink, channel: None };
+            return name(None);
         };
         let reference = self.fft_ink(cx, i, frame, spectrum, plot.size.x, pixel);
         if let Some(line) = &mut self.fft_inks[i] { line.draw(cx, &mut self.draw_spectrum, plot, pixel, reference, None, 0.62); }
-        let mut text = format!("FFT  0–{}", spectrum_plot::hz(spectrum.nyquist_hz, 3));
-        if plot.size.x >= 500. { text += &format!("  {reference:.0} dBV top"); }
-        Entry { text, ink, channel: None }
+        name(Some((spectrum.nyquist_hz, reference)))
     }
 
     /// Lanes along the bottom of the pane. Every column shows the same time as the traces above it.
@@ -107,11 +124,11 @@ impl DsoPlot {
             let old = (self.draw_text.color, self.draw_text.font_scale);
             (self.draw_text.color, self.draw_text.font_scale) = (ink, (lane / 16.).clamp(0.6, 1.) as f32);
             for (n, y) in on() {
-                let text = format!("D{n}");
-                let width = Self::text_width(&self.draw_text, cx, &text);
+                let text = rewrite(&mut self.line_text, format_args!("D{n}"));
+                let width = Self::text_width(&self.draw_text, cx, text);
                 self.draw_rect.color = back;
                 self.draw_rect.draw_abs(cx, rectangle(plot.pos.x + 4., y + 1., width + 6., lane - 2.));
-                self.draw_text.draw_abs(cx, dvec2(plot.pos.x + 7., y + (lane - 14. * f64::from(self.draw_text.font_scale)) * 0.5), &text);
+                self.draw_text.draw_abs(cx, dvec2(plot.pos.x + 7., y + (lane - 14. * f64::from(self.draw_text.font_scale)) * 0.5), text);
             }
             (self.draw_text.color, self.draw_text.font_scale) = old;
         }
@@ -120,11 +137,12 @@ impl DsoPlot {
     }
 
     /// Names in rows from `y` on, `step` apart and none above `top`. Returns the top of the last.
-    pub(super) fn legend(&mut self, cx: &mut Cx2d, plot: Rect, y: f64, step: f64, top: f64, entries: &[Entry]) -> f64 {
+    pub(super) fn legend(&mut self, cx: &mut Cx2d, plot: Rect, y: f64, step: f64, top: f64, Legend { names, marks }: &Legend) -> f64 {
         let left = plot.pos.x + 10.;
         let (mut x, mut y, mut last) = (left, y, f64::INFINITY);
         let old = self.draw_readout.color;
-        for Entry { text, ink, channel } in entries {
+        for (n, (ink, channel)) in marks.iter().enumerate() {
+            let text = names.get(n);
             let w = Self::text_width(&self.draw_readout, cx, text);
             if x + w > plot.pos.x + plot.size.x - 4. && x > left {
                 x = left;

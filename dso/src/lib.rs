@@ -128,6 +128,11 @@ mod raw_test;
 mod raw_controls;
 mod plot;
 use plot::measurement_gizmos;
+mod readout;
+use readout::Quantity;
+#[cfg(test)]
+#[path = "../../../../platform/src/test_alloc.rs"]
+mod test_alloc;
 mod spectrum;
 pub mod script_bench;
 mod splash_api;
@@ -759,14 +764,7 @@ fn trigger_status_text(status: TriggerStatus) -> &'static str {
 }
 
 fn quantity(value: f64, precision: usize, unit: &str, scales: &[(f64, &str)]) -> String {
-    if !value.is_finite() { return "—".into(); }
-    if value.abs() < scales.last().unwrap().0 * 0.001 {
-        return format!("0 {unit}");
-    }
-    let &(scale, prefix) = scales.iter().find(|(scale, _)| value.abs() >= *scale).unwrap_or(scales.last().unwrap());
-    let scaled = value / scale;
-    let decimals = (precision as i32 - 1 - scaled.abs().log10().floor() as i32).clamp(0, 5) as usize;
-    format!("{scaled:.decimals$} {prefix}{unit}")
+    Quantity::new(value, precision, unit, scales).to_string()
 }
 
 /// Where captures and exports are written. A browser has no such place.
@@ -785,16 +783,7 @@ fn capture_directory(folder:&str)->std::io::Result<std::path::PathBuf> {
 fn volts(value: f64, digits: usize) -> String { amount(value, digits, MathUnit::Volts) }
 
 /// A value in the unit of its channel or math trace.
-fn amount(value: f64, digits: usize, unit: MathUnit) -> String {
-    use MathUnit::*;
-    let scales: &[(f64, &str)] = match unit {
-        Volts | Amps | Watts | Joules => &[(1e3, "k"), (1., ""), (1e-3, "m"), (1e-6, "µ")],
-        // A prefix on a square would be squared with it.
-        VoltsSquared | AmpsSquared | Ratio | Mixed => &[(1., "")],
-        _ => &[(1e9, "G"), (1e6, "M"), (1e3, "k"), (1., ""), (1e-3, "m"), (1e-6, "µ"), (1e-9, "n")],
-    };
-    quantity(value, digits, unit.symbol(), scales).trim_end().to_owned()
-}
+fn amount(value: f64, digits: usize, unit: MathUnit) -> String { Quantity::amount(value, digits, unit).to_string() }
 
 fn dc_readout(frame: Option<&Frame>) -> (String, &'static str) {
     match frame {
@@ -808,7 +797,7 @@ fn dc_readout(frame: Option<&Frame>) -> (String, &'static str) {
 }
 
 fn seconds(value: f64, digits: usize) -> String {
-    quantity(value, digits, "s", &[(1., ""), (1e-3, "m"), (1e-6, "µ"), (1e-9, "n")])
+    Quantity::seconds(value, digits).to_string()
 }
 
 #[derive(Clone, Copy, PartialEq)]

@@ -18,7 +18,7 @@ use crate::model::bounds::{aabb_empty, aabb_is_empty, aabb_union, aabb_union_poi
 use crate::model::ids::ElementId;
 use crate::model::query::{Frustum, Ray, RayHit};
 use makepad_math::{Aabb, Vec3f};
-use makepad_widgets_core::makepad_platform::thread::TaskPool;
+use makepad_widgets_core::makepad_platform::{smallvec::SmallVec, thread::TaskPool};
 use std::sync::Mutex;
 
 /// Triangles per leaf, upper bound. Small leaves cost nodes; big leaves cost
@@ -28,6 +28,8 @@ pub const MAX_LEAF: usize = 8;
 const BINS: usize = 16;
 /// Relative cost of a node traversal vs. one triangle test.
 const TRAV_COST: f32 = 1.2;
+/// Nodes a walk of the tree holds on its own stack; a deeper tree's walk moves to the heap.
+const WALK_DEPTH: usize = 64;
 /// A subtree of this many triangles or more builds its two halves on the pool's workers.
 const SPREAD_MIN: usize = 16384;
 
@@ -252,8 +254,7 @@ impl Bvh {
         let mut best: Option<RayHit> = None;
         let mut best_t = opt.max_t;
         // (node, entry distance) — nearest child first, skip when already worse.
-        let mut stack: Vec<(u32, f32)> = Vec::with_capacity(48);
-        stack.push((0, 0.0));
+        let mut stack: SmallVec<[(u32, f32); WALK_DEPTH]> = SmallVec::from_slice(&[(0, 0.0)]);
         while let Some((ni, t_entry)) = stack.pop() {
             if t_entry >= best_t {
                 continue;
@@ -338,7 +339,7 @@ impl Bvh {
             return;
         }
         let r2 = radius * radius;
-        let mut stack: Vec<u32> = vec![0];
+        let mut stack: SmallVec<[u32; WALK_DEPTH]> = SmallVec::from_slice(&[0]);
         while let Some(ni) = stack.pop() {
             let node = self.nodes[ni as usize];
             if sphere_box_dist2(center, &node.bounds()) > r2 {
@@ -380,8 +381,7 @@ impl Bvh {
         let ny = n.y.abs();
         let nz = n.z.abs();
         let eid = element.0;
-        let mut stack: Vec<u32> = Vec::with_capacity(48);
-        stack.push(0);
+        let mut stack: SmallVec<[u32; WALK_DEPTH]> = SmallVec::from_slice(&[0]);
         while let Some(ni) = stack.pop() {
             let node = self.nodes[ni as usize];
             let cx = 0.5 * (node.min[0] + node.max[0]);
@@ -775,6 +775,28 @@ mod tests {
             }
         }
         assert!(hits > 100, "test rays never hit anything ({hits})");
+    }
+
+    /// A pick under the pointer and the snapping around it walk the tree on the stack.
+    #[test]
+    fn walking_the_tree_allocates_nothing() {
+        let batches = vec![grid_batch(4000)];
+        let bvh = Bvh::build(&batches);
+        let all = |_: ElementId| true;
+        let at = Vec3f { x: 20.5, y: 20.5, z: 0.0 };
+        let down = Vec3f { x: 0.0, y: 0.0, z: -1.0 };
+        let ray = Ray::new(Vec3f { z: 10.0, ..at }, down);
+        let (mut near, mut cut) = (Vec::with_capacity(8000), Vec::with_capacity(8000));
+        let mut hit = None;
+        let n = crate::test_alloc::measured(|| {
+            hit = bvh.raycast(&batches, &ray, &all);
+            bvh.triangles_in_sphere(at, 5.0, &all, &mut near);
+            if let Some(hit) = &hit {
+                bvh.triangles_on_plane(hit.element, at, Vec3f { x: 1.0, y: 0.0, z: 0.0 }, &mut cut);
+            }
+        });
+        assert!(hit.is_some() && !near.is_empty() && !cut.is_empty(), "each walk reaches its triangles");
+        assert_eq!(n, 0, "allocations of three walks");
     }
 
     #[test]

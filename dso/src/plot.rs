@@ -6,7 +6,8 @@ use crate::{amount, capture::{Channel, Coupling, Frame, TriggerSource, TriggerSt
 use makepad_widgets::{event::{DigitId, ScrollEvent, ScrollPhase}, *};
 use crate::host::Instant;
 use crate::pane_overlays::{member_preset, PaneOverlay};
-use std::sync::Arc;
+use crate::readout::{fit, rewrite, words, Quantity, TextLines};
+use std::{borrow::Cow, fmt::{self, Display}, sync::Arc};
 #[path = "spectrum_plot.rs"]
 mod spectrum_plot;
 #[path = "raw_plot.rs"]
@@ -25,7 +26,7 @@ mod phase_plot;
 mod math_plot;
 #[path = "overlay_plot.rs"]
 mod overlay_plot;
-use overlay_plot::{Entry, LogicLanes, SharedLogic};
+use overlay_plot::{Legend, LogicLanes, SharedLogic};
 pub(crate) use math_plot::{math_text, MathViews, MATH_OPS};
 #[path = "meter_plot.rs"]
 mod meter_plot;
@@ -738,6 +739,17 @@ pub struct DsoPlot {
     #[rust] wave_zoom: bool,
     #[rust] history_record: Option<u64>,
     #[rust] live_records: [Option<TraceRecord>; 4],
+    /// The texts of the last picture: their storage carries the next one's.
+    #[rust] picture_text: PictureText,
+    #[rust] line_text: String,
+    #[rust] peak_lines: TextLines,
+}
+
+#[derive(Default)]
+struct PictureText {
+    /// The name of the channel that is being drawn.
+    label: String,
+    names: Legend,
 }
 
 #[cfg(test)]
@@ -1095,17 +1107,16 @@ fn uses_live_trace(mode: RenderMode, overlay: bool) -> bool {
         || overlay && matches!(mode, RenderMode::Waterfall | RenderMode::Surface)
 }
 
-fn readout_dc_or_status(frame: &Frame, status: &str) -> String {
-    if frame.synthetic_warmup && !status.is_empty() {
-        return status.split_whitespace().collect::<Vec<_>>().join(" ");
-    }
-    match frame.coupling {
-        Coupling::AC => "AC coupled".to_owned(),
-        Coupling::Ground => "GND".to_owned(),
-        _ if frame.clipped => "DC clipped".to_owned(),
-        _ if !frame.dc_volts.is_finite() => "DC —".to_owned(),
-        _ => format!("DC {}", amount(frame.dc_volts, 4, frame.unit)),
-    }
+fn readout_dc_or_status<'a>(frame: &'a Frame, status: &'a str) -> impl Display + 'a {
+    fmt::from_fn(move |f| {
+        if frame.synthetic_warmup && !status.is_empty() { return words(status).fmt(f); }
+        match frame.coupling {
+            Coupling::AC => f.write_str("AC coupled"),
+            Coupling::Ground => f.write_str("GND"),
+            _ if frame.clipped => f.write_str("DC clipped"),
+            _ => write!(f, "DC {}", Quantity::amount(frame.dc_volts, 4, frame.unit)),
+        }
+    })
 }
 
 fn plot_status_for_frames(frames: &[Option<Arc<Frame>>; 4], history_record: Option<u64>, state_status: &str) -> String {
@@ -1148,9 +1159,8 @@ impl DsoPlot {
         let inset = if at_origin && cfg!(target_os = "macos") && plot.size.x > 210.0 { 90.0 } else { 10.0 };
         let y = if at_origin && cfg!(target_os = "macos") && inset < 90.0 { 34.0 } else { 9.0 };
         let max = ((plot.size.x - inset - 8.0) / 7.0).max(3.0) as usize;
-        let line = reason.split_whitespace().collect::<Vec<_>>().join(" ");
-        let text = if line.chars().count() > max { format!("{}…", line.chars().take(max - 1).collect::<String>()) } else { line };
-        self.draw_text.draw_abs(cx, plot.pos + dvec2(inset, y), &text);
+        rewrite(&mut self.line_text, words(reason));
+        self.draw_text.draw_abs(cx, plot.pos + dvec2(inset, y), fit(&mut self.line_text, max));
     }
 
     /// Where the readouts of a pane start, and the width they have.
@@ -1164,67 +1174,67 @@ impl DsoPlot {
     fn annotations(&mut self, cx: &mut Cx2d, plot: Rect, plane: Rect, mode: RenderMode, frame: Option<&Frame>, no_data: &str, channel_label: &str, at_window_origin: bool, bottom: f64) {
         let mode_name = Preset::Wave(mode).label();
         let (start, available) = Self::readout_line(plot, at_window_origin);
+        let mut text = std::mem::take(&mut self.line_text);
         let Some(f) = frame else {
-            let status = no_data.split_whitespace().collect::<Vec<_>>().join(" ");
-            let line = if status.is_empty() { format!("{mode_name}   Awaiting waveform") } else { format!("{mode_name}   {status}") };
-            let mut shown = line;
-            let max_chars = (available / 8.0).max(10.0) as usize;
-            if shown.chars().count() > max_chars {
-                shown = shown.chars().take(max_chars.saturating_sub(1)).collect();
-                shown.push('…');
-            }
-            let width = Self::text_width(&self.draw_readout, cx, &shown);
-            self.annotation(cx, start, &shown, width, true);
+            let status = if no_data.trim().is_empty() { "Awaiting waveform" } else { no_data };
+            rewrite(&mut text, format_args!("{mode_name}   {}", words(status)));
+            fit(&mut text, (available / 8.0).max(10.0) as usize);
+            let width = Self::text_width(&self.draw_readout, cx, &text);
+            self.annotation(cx, start, &text, width, true);
+            self.line_text = text;
             return;
         };
 
-        let dc = readout_dc_or_status(f, no_data);
         let run = match f.trigger_status {
             TriggerStatus::Stopped => "STOP",
             TriggerStatus::Waiting => "WAIT",
             _ => "RUN",
         };
         let time_div = displayed_time_div(f, self.wave_zoom);
-        let labels = [channel_label.to_owned(),
-            format!("{}/div", amount(f.volts_per_div, 2, f.unit)), format!("{}/div{}", seconds(time_div, 2), if self.wave_zoom { " (4×)" } else { "" }),
-            mode_name.to_owned(), dc, run.to_owned()];
         let normal = self.draw_readout.color;
         let mut drew_status = false;
         let mut x = start.x;
-        for (idx, text) in labels.iter().enumerate() {
-            let width = Self::text_width(&self.draw_readout, cx, text);
+        for idx in 0..6 {
+            match idx {
+                0 => rewrite(&mut text, channel_label),
+                1 => rewrite(&mut text, format_args!("{}/div", Quantity::amount(f.volts_per_div, 2, f.unit))),
+                2 => rewrite(&mut text, format_args!("{}/div{}", Quantity::seconds(time_div, 2), if self.wave_zoom { " (4×)" } else { "" })),
+                3 => rewrite(&mut text, mode_name),
+                4 => rewrite(&mut text, readout_dc_or_status(f, no_data)),
+                _ => rewrite(&mut text, run),
+            };
+            let width = Self::text_width(&self.draw_readout, cx, &text);
             x = self.gizmo_overlay.readout_x(x, start.y, width);
             if x + width > start.x + available { break; }
             self.draw_readout.color = if idx == 0 { self.channel_colors(f.channel).0 } else { normal };
-            self.annotation(cx, dvec2(x, start.y), text, width, true);
+            self.annotation(cx, dvec2(x, start.y), &text, width, true);
             if idx == 4 { drew_status = true; }
             x += width + 15.0;
         }
         self.draw_readout.color = normal;
         let fallback_y = if !drew_status && f.synthetic_warmup && !no_data.is_empty() && plot.size.y >= 42.0 {
             let max_w = (plot.size.x - 20.0).max(24.0);
-            let mut status = no_data.split_whitespace().collect::<Vec<_>>().join(" ");
-            let max_chars = (max_w / 8.0).max(6.0) as usize;
-            if status.chars().count() > max_chars {
-                status = status.chars().take(max_chars.saturating_sub(1)).collect();
-                status.push('…');
-            }
-            let width = Self::text_width(&self.draw_readout, cx, &status).min(max_w);
+            rewrite(&mut text, words(no_data));
+            fit(&mut text, (max_w / 8.0).max(6.0) as usize);
+            let width = Self::text_width(&self.draw_readout, cx, &text).min(max_w);
             let y = (start.y + 22.0).min(plot.pos.y + plot.size.y - 20.0);
-            self.annotation(cx, dvec2(plot.pos.x + 10.0, y), &status, width, true);
+            self.annotation(cx, dvec2(plot.pos.x + 10.0, y), &text, width, true);
             Some(y)
         } else {
             None
         };
 
-        if !self.appearance.show_scale { return; }
+        if !self.appearance.show_scale {
+            self.line_text = text;
+            return;
+        }
         let bottom_y = plot.pos.y + plot.size.y - 18.0;
         let plot = plane;
         let voltage_ticks: &[i32] = if plot.size.y >= 430.0 { &[-3, -2, -1, 0, 1, 2, 3] }
             else if plot.size.y >= 76.0 { &[-2, 0, 2] } else { &[0] };
         for &div in voltage_ticks {
             let v = f.volts_per_div * f64::from(-div) - f.offset_volts;
-            let text = amount(v, 3, f.unit);
+            rewrite(&mut text, Quantity::amount(v, 3, f.unit));
             let width = Self::text_width(&self.draw_text, cx, &text);
             let y = plot.pos.y + plot.size.y * (0.5 + f64::from(div) / 8.0) - 15.0;
             let clear_fallback = fallback_y.is_none_or(|fy| y + 16.0 <= fy || y >= fy + 21.0);
@@ -1235,12 +1245,13 @@ impl DsoPlot {
         let time_ticks: &[i32] = if plot.size.x >= 780.0 { &[-5, -2, 0, 2, 5] }
             else if plot.size.x >= 220.0 { &[-5, 0, 5] } else if plot.size.x >= 160.0 { &[-5, 5] } else { &[0] };
         for &div in time_ticks {
-            let text = seconds(f.delay_seconds + f64::from(div) * time_div, 3);
+            rewrite(&mut text, Quantity::seconds(f.delay_seconds + f64::from(div) * time_div, 3));
             let width = Self::text_width(&self.draw_text, cx, &text);
             let axis = plot.size.x * (0.5 + f64::from(div) / 10.0);
             let x = (axis - width * 0.5).clamp(7.0, (plot.size.x - width - 7.0).max(7.0));
             self.annotation(cx, dvec2(plot.pos.x + x, bottom_y), &text, width, false);
         }
+        self.line_text = text;
     }
 }
 
@@ -1499,11 +1510,13 @@ impl PaneSwipe {
     }
 
     /// The view the finger has reached and its place in the set.
-    fn caption(&self) -> String {
+    fn caption(&self) -> impl Display + '_ {
         let set = &self.context.sets[self.index];
         let view = if self.fraction.abs() < 0.5 { self.context.presets[self.index] } else { self.neighbor() };
-        let place = set.position(view).map_or_else(|| "–".to_owned(), |at| (at + 1).to_string());
-        format!("{place}/{}   {}", set.views().len(), view.label())
+        fmt::from_fn(move |f| {
+            match set.position(view) { Some(at) => write!(f, "{}", at + 1)?, None => f.write_str("–")? }
+            write!(f, "/{}   {}", set.views().len(), view.label())
+        })
     }
 
     fn release(&mut self, now: Instant, cancelled: bool) {
@@ -1771,12 +1784,22 @@ impl DsoPlot {
     }
 
     fn picture(&mut self, cx: &mut Cx2d, plot: Rect, pixel: f64, group: u8, primary: usize, preset: Preset, at_origin: bool, data: &PlotReadings) {
+        let mut text = std::mem::take(&mut self.picture_text);
+        text.names.clear();
+        self.picture_with(cx, plot, pixel, group, primary, preset, at_origin, data, &mut text);
+        self.picture_text = text;
+    }
+
+    fn picture_with(&mut self, cx: &mut Cx2d, plot: Rect, pixel: f64, group: u8, primary: usize, preset: Preset, at_origin: bool, data: &PlotReadings,
+        PictureText { label: label_text, names }: &mut PictureText) {
         let frame = data.waves[primary].as_deref();
-        let record = self.history_record.map_or_else(String::new, |id| format!("  Record {id}"));
-        let label = |i: usize| {
-            let filter = data.filters[i].as_ref().map_or_else(String::new, |f| format!(" {f}"));
-            format!("CH{}{}{filter}{record}", CHANNELS[i].number(), if data.multiple && i == data.active { " active" } else { "" })
-        };
+        let record = self.history_record;
+        let label = |i: usize| fmt::from_fn(move |f| {
+            write!(f, "CH{}{}", CHANNELS[i].number(), if data.multiple && i == data.active { " active" } else { "" })?;
+            if let Some(filter) = &data.filters[i] { write!(f, " {filter}")?; }
+            if let Some(id) = record { write!(f, "  Record {id}")?; }
+            Ok(())
+        });
         let member_count = group.count_ones() as usize;
         if preset.shares_spectra() {
             // One grid carries every member's spectrum. The first with a result leads.
@@ -1784,14 +1807,16 @@ impl DsoPlot {
             let others = Self::shared_spectra(group, lead, data);
             let Preset::Wave(mode) = preset else { unreachable!() };
             self.spectrum_plot(cx, plot, pixel, mode, data.depth, data.frames[lead].as_deref(), data.spectra[lead].as_deref(), &data.status,
-                CHANNELS[lead], &label(lead), at_origin, data.overlays_visible, others);
+                CHANNELS[lead], rewrite(label_text, label(lead)), at_origin, data.overlays_visible, others);
             if member_count > 1 && data.overlays_visible {
-                let entries: Vec<_> = (0..4).filter(|&i| i != lead && group & (1 << i) != 0).map(|i| {
-                    let peak = others[i].and_then(|(_, s)| s.peak_hz.zip(s.peak_dbv));
-                    let peak = peak.map_or_else(|| "waiting".to_owned(), |(f, db)| format!("{}  {db:.1} dBV", spectrum_plot::hz(f, 4)));
-                    Entry { text: format!("CH{}  {peak}", i + 1), ink: self.channel_colors(CHANNELS[i]).0, channel: Some(i) }
-                }).collect();
-                self.legend(cx, plot, plot.pos.y + 32., 22., plot.pos.y + 30., &entries);
+                for i in (0..4).filter(|&i| i != lead && group & (1 << i) != 0) {
+                    let ink = self.channel_colors(CHANNELS[i]).0;
+                    match others[i].and_then(|(_, s)| s.peak_hz.zip(s.peak_dbv)) {
+                        Some((f, db)) => names.push(format_args!("CH{}  {}  {db:.1} dBV", i + 1, Quantity::hertz(f, 4)), ink, Some(i)),
+                        None => names.push(format_args!("CH{}  waiting", i + 1), ink, Some(i)),
+                    }
+                }
+                self.legend(cx, plot, plot.pos.y + 32., 22., plot.pos.y + 30., names);
             }
             return;
         }
@@ -1817,9 +1842,9 @@ impl DsoPlot {
                             self.channel_colors(ch).0, data.meter_driver == Some(ch), data.overlays_visible);
                     }
                     Preset::Meter => self.meter_pane(cx, band, pixel, data.frames[i].as_deref(), data.trends[i].as_ref(),
-                        &label(i), self.channel_colors(ch).0, !data.multiple, at_origin && row == 0, data.overlays_visible),
+                        rewrite(label_text, label(i)), self.channel_colors(ch).0, !data.multiple, at_origin && row == 0, data.overlays_visible),
                     Preset::Wave(mode) => self.spectrum_plot(cx, band, pixel, mode, data.depth, data.frames[i].as_deref(),
-                        data.spectra[i].as_deref(), &data.status, ch, &label(i), at_origin && row == 0, data.overlays_visible, Default::default()),
+                        data.spectra[i].as_deref(), &data.status, ch, rewrite(label_text, label(i)), at_origin && row == 0, data.overlays_visible, Default::default()),
                 }
                 if member_count > 1 {
                     if row > 0 {
@@ -1847,7 +1872,14 @@ impl DsoPlot {
             }).max().unwrap_or(0);
             self.history_scale(cx, plot, p, count, pixel, gizmo);
         }
-        let (named, bottom) = self.pane_overlays(cx, plot, plane, pixel, primary, data);
+        for i in (0..4).filter(|&i| i != primary && group & (1 << i) != 0) {
+            let ink = self.channel_colors(CHANNELS[i]).0;
+            match &data.frames[i] {
+                Some(f) => names.push(format_args!("CH{}  {}/div", i + 1, Quantity::amount(f.volts_per_div, 2, f.unit)), ink, Some(i)),
+                None => names.push(format_args!("CH{}  waiting", i + 1), ink, Some(i)),
+            }
+        }
+        let bottom = self.pane_overlays(cx, plot, plane, pixel, primary, data, names);
         if projection.is_none() && self.history_record.is_none() && self.swipe.is_none() && self.peer_swipe.is_none() {
             self.draw_gizmos(cx, plane, pixel, group, &data.waves);
         }
@@ -1864,21 +1896,16 @@ impl DsoPlot {
             }
             return;
         }
-        let label = label(primary);
-        let missing = if frame.is_none() && data.status.is_empty() { format!("{label} awaiting waveform") } else { data.status.clone() };
+        let label = rewrite(label_text, label(primary));
+        let missing: Cow<str> = if frame.is_none() && data.status.is_empty() { format!("{label} awaiting waveform").into() } else { data.status.as_str().into() };
         if (self.appearance.color_grade || self.appearance.sample_dots) && matches!(mode, RenderMode::Trace | RenderMode::Phosphor) && frame.is_some_and(|f| !f.synthetic_warmup) {
             self.grade_legend(cx, plot, primary);
         }
-        let mut entries: Vec<_> = (0..4).filter(|&i| i != primary && group & (1 << i) != 0).map(|i| {
-            let scale = data.frames[i].as_ref().map_or_else(|| "waiting".to_owned(), |f| format!("{}/div", amount(f.volts_per_div, 2, f.unit)));
-            Entry { text: format!("CH{}  {scale}", i + 1), ink: self.channel_colors(CHANNELS[i]).0, channel: Some(i) }
-        }).collect();
-        entries.extend(named);
         // A low pane has room for one row over its traces.
         let y = (bottom - 24.).min(plot.pos.y + plot.size.y - 42.);
         let top = (Self::readout_line(plot, at_origin).0.y + 21.).max(if plot.size.y < 260. { y } else { f64::MIN });
-        let bottom = self.legend(cx, plot, y, -22., top, &entries).min(bottom);
-        self.annotations(cx, plot, plane, mode, frame, &missing, &label, at_origin, bottom);
+        let bottom = self.legend(cx, plot, y, -22., top, names).min(bottom);
+        self.annotations(cx, plot, plane, mode, frame, &missing, label, at_origin, bottom);
     }
 
 
@@ -2037,11 +2064,13 @@ impl Widget for DsoPlot {
                     self.picture(cx, page, pixel, group, swipe.index, preset, at_origin, &data);
                     cx.pop_clip_rect();
                 }
-                let caption = swipe.caption();
+                let mut caption = std::mem::take(&mut self.line_text);
+                rewrite(&mut caption, swipe.caption());
                 let width = Self::text_width(&self.draw_readout, cx, &caption);
                 let ink = self.channel_colors(CHANNELS[swipe.index]).0;
                 let ink = std::mem::replace(&mut self.draw_readout.color, ink);
                 self.annotation(cx, plot.pos + dvec2((plot.size.x - width) * 0.5, plot.size.y - 30.0), &caption, width, true);
+                self.line_text = caption;
                 self.draw_readout.color = ink;
             } else {
                 let preset = context.presets[primary];
@@ -2178,7 +2207,7 @@ mod pane_tests {
                 pos: dvec2(150.0, 75.0), fraction: 0.0, speed: 0.0, last_motion: Instant::now(), phase: SwipePhase::Pending };
             assert!(swipe.move_to(dvec2(150.0 + dx, 75.0)));
             context.presets[1] = swipe.neighbor();
-            seen.push(swipe.caption());
+            seen.push(swipe.caption().to_string());
         }
         assert_eq!(seen, ["2/3   X–Y · Math", "3/3   Trace", "1/3   DC meter", "3/3   Trace", "2/3   X–Y · Math"]);
         assert_eq!(context.presets[1], order[1]);
@@ -2484,8 +2513,8 @@ mod pane_tests {
         let warmup = frames[0].as_deref().unwrap();
         assert_eq!(plot_status_for_frames(&frames, None, "Initializing FPGA..."), "Initializing FPGA...");
         assert_eq!(plot_status_for_frames(&frames, None, "MakepadOS Direct FPGA"), "Initializing FPGA...");
-        assert_eq!(readout_dc_or_status(warmup, "Initializing FPGA..."), "Initializing FPGA...");
-        assert_eq!(readout_dc_or_status(warmup, ""), "DC —");
+        assert_eq!(readout_dc_or_status(warmup, "Initializing FPGA...").to_string(), "Initializing FPGA...");
+        assert_eq!(readout_dc_or_status(warmup, "").to_string(), "DC —");
         assert!(uses_live_trace(RenderMode::Trace, false));
         assert!(!uses_live_trace(RenderMode::Phosphor, false));
         for mode in [RenderMode::Waterfall, RenderMode::Surface] {
@@ -2510,11 +2539,11 @@ mod pane_tests {
         ac_real.min_volts = f64::NAN;
         ac_real.max_volts = f64::NAN;
         assert!(!ac_real.synthetic_warmup);
-        assert_eq!(readout_dc_or_status(&ac_real, "Initializing FPGA..."), "AC coupled");
+        assert_eq!(readout_dc_or_status(&ac_real, "Initializing FPGA...").to_string(), "AC coupled");
 
         let mut real = test_waveform(1);
         real.dc_volts = f64::NAN;
-        assert_eq!(readout_dc_or_status(&real, "Initializing FPGA..."), "DC —");
+        assert_eq!(readout_dc_or_status(&real, "Initializing FPGA...").to_string(), "DC —");
         real.dc_volts = 0.0;
         assert_eq!(plot_status_for_frames(&[Some(Arc::new(real)), None, None, None], None, "MakepadOS Direct FPGA"), "");
     }

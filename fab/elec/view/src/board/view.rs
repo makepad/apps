@@ -1859,7 +1859,7 @@ impl BoardPane {
     fn draw_drag(&mut self, cx: &mut Cx2d, theme: &BoardTheme, active: LayerId, base: &BoardUniforms) {
         let Some(t) = BoardDraws::templates(cx) else { return };
         let conn = self.conn(cx);
-        let held: Vec<ItemId> = self.st.hold().iter().map(|h| h.item).collect();
+        let held = self.st.hold().map(|h| h.item);
         let by = self.st.hold().map_or(P::new(0, 0), |h| h.by);
         let committed = self.st.hold().map(|h| h.board.clone());
         let at = |c: ConnItem| -> Option<P> {
@@ -1871,9 +1871,9 @@ impl BoardPane {
             }
         };
         let shown = self.st.drawn.as_ref().map(|d| d.board.clone());
-        self.st.rats.sync(conn.as_ref(), shown.as_ref(), &held, &at, &t.stroke);
+        self.st.rats.sync(conn.as_ref(), shown.as_ref(), held.as_slice(), &at, &t.stroke);
         let rats = BoardUniforms { thin_alpha: 1.0, ..*base };
-        self.st.rats.draw(cx, &mut self.draw_stroke.draw_vars, &rats, theme.rats, by, &t.stroke);
+        self.st.rats.draw(cx, &mut self.draw_stroke.draw_vars, &rats, theme.rats, by);
         if let Some(lines) = self.st.place_preview.as_mut().and_then(|p| p.lines.as_mut()) {
             let stroke = &mut self.draw_stroke.draw_vars;
             let mut ink = [0.0; 4];

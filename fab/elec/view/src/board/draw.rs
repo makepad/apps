@@ -77,6 +77,8 @@ script_mod! {
         sag: 0.0
         width: 0.1
         along0: 0.0
+        // how far this draw's ends are from `seg`: a's x and y, then b's
+        seg_by: uniform(vec4(0.0))
         live_nets: texture_2d(float)
         live_segs: texture_2d(float)
         live_parts: texture_2d(float)
@@ -160,8 +162,9 @@ script_mod! {
             let pose = mix(self.pose_a, self.pose_b, 1.0-t1*t1*t1)
             let co = cos(pose.z)
             let si = sin(pose.z)
-            let a = pose.xy+vec2(co*self.seg.x-si*self.seg.y, si*self.seg.x+co*self.seg.y)
-            let b = pose.xy+vec2(co*self.seg.z-si*self.seg.w, si*self.seg.z+co*self.seg.w)
+            let seg = self.seg+self.seg_by
+            let a = pose.xy+vec2(co*seg.x-si*seg.y, si*seg.x+co*seg.y)
+            let b = pose.xy+vec2(co*seg.z-si*seg.w, si*seg.z+co*seg.w)
             let ppd = max(self.cam.z*self.cam.w, 0.000001)
             let delta = b-a
             let len = length(delta)

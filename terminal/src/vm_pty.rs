@@ -1,5 +1,7 @@
 //! MakepadOS sessions use a private Linux serial console on the PTY reader
 //! thread. Host paths, environment and command lines never enter the guest.
+//! A machine without a guest to run gets the [`NativeShell`] instead.
+use crate::native_shell::NativeShell;
 use makepad_widgets::makepad_platform::thread::SignalToUI;
 use std::io;
 use std::path::Path;
@@ -34,6 +36,9 @@ pub struct PtyReader {
     started: bool,
     pending: Vec<u8>,
     sent: usize,
+    /// Reads the guest's console has answered, up to 2.
+    answers: u8,
+    shell: Option<NativeShell>,
 }
 
 pub struct PtyWriter {
@@ -49,7 +54,7 @@ impl Pty {
         let (input, rx) = mpsc::sync_channel(1);
         let closed = Arc::new(AtomicBool::new(false));
         let reader = PtyReader {
-            input: rx, closed: closed.clone(), started: false, pending: Vec::new(), sent: 0,
+            input: rx, closed: closed.clone(), started: false, pending: Vec::new(), sent: 0, answers: 0, shell: None,
         };
         Ok(Self { input, closed, reader: Some(reader) })
     }
@@ -104,6 +109,7 @@ impl PtyReader {
             if self.closed.load(Ordering::Acquire) || console(0, &mut []) < 0 { return None; }
             self.started = true;
         }
+        if self.shell.is_some() { return self.read_shell(); }
         let mut buf = [0; 4096];
         while !self.closed.load(Ordering::Acquire) {
             if self.sent == self.pending.len() {
@@ -122,9 +128,51 @@ impl PtyReader {
                     }
                 }
                 0 => {}
-                n if n > 0 => return Some(buf[..n as usize].to_vec()),
+                n if n > 0 => {
+                    self.answers = (self.answers + 1).min(2);
+                    return Some(buf[..n as usize].to_vec());
+                }
+                _ if self.closed.load(Ordering::Acquire) => break,
+                // The console closed right after its first message: it has no guest, and said why.
+                _ if self.answers == 1 => return self.start_shell(),
                 _ => break,
             }
+        }
+        self.closed.store(true, Ordering::Release);
+        None
+    }
+
+    fn start_shell(&mut self) -> Option<Vec<u8>> {
+        match NativeShell::start() {
+            Ok((shell, hello)) => {
+                self.shell = Some(shell);
+                Some(hello.into_bytes())
+            }
+            Err(e) => {
+                self.closed.store(true, Ordering::Release);
+                Some(format!("Cannot start a shell ({e})\r\n").into_bytes())
+            }
+        }
+    }
+
+    fn read_shell(&mut self) -> Option<Vec<u8>> {
+        let shell = self.shell.as_mut()?;
+        while !self.closed.load(Ordering::Acquire) && !shell.exited() {
+            if let Some(out) = shell.poll() { return Some(out.into_bytes()); }
+            // Closing the terminal drops both senders, which ends an idle wait.
+            let data = if shell.busy() {
+                match self.input.recv_timeout(Duration::from_millis(4)) {
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    data => data.ok(),
+                }
+            } else {
+                self.input.recv().ok()
+            };
+            let Some(data) = data else { break };
+            // Space for the UI's next batch.
+            SignalToUI::set_ui_signal();
+            let out = shell.input(&data);
+            if !out.is_empty() { return Some(out.into_bytes()); }
         }
         self.closed.store(true, Ordering::Release);
         None
@@ -141,6 +189,20 @@ impl Drop for PtyReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The console's refusal is on the screen already; the shell takes over the same reader.
+    #[test]
+    fn a_machine_without_a_guest_gets_the_native_shell() {
+        let mut pty = Pty::spawn(80, 24, None, None, &[], None).unwrap();
+        let mut writer = pty.writer_clone();
+        let mut reader = pty.take_reader();
+        let hello = String::from_utf8(reader.start_shell().unwrap()).unwrap();
+        assert!(hello.contains("MakepadOS shell"));
+        writer.send(b"echo hi\rexit\r".to_vec()).unwrap();
+        let mut shown = String::new();
+        while let Some(bytes) = reader.read_shell() { shown.push_str(&String::from_utf8(bytes).unwrap()); }
+        assert!(shown.contains("\r\nhi\r\n") && shown.ends_with("exit\r\n") && pty.child_exited(), "{shown:?}");
+    }
 
     #[test]
     fn buffered_input_survives_backpressure_and_detects_close() {

@@ -1,4 +1,5 @@
 use crate::{capture::Channel, gated_measurement::Metric, measurement_gizmos::GizmoKind, *};
+use makepad_widgets::makepad_platform::smallvec::SmallVec;
 
 impl Instrument {
     pub fn start_statistics(&mut self, ch: Channel) {
@@ -66,24 +67,31 @@ pub(super) fn display_unit(metric: Metric, peak: f64, input: MathUnit) -> (f64, 
         .find(|(scale, _)| peak >= *scale)
         .unwrap_or(*units.last().unwrap())
 }
-pub(super) fn cell_text(value: Option<f64>, scale: f64) -> String {
-    let Some(v) = value.map(|v| v / scale) else {
-        return "—".into();
-    };
-    if v == 0. {
-        return "0".into();
+/// A value of the table, in the unit of its row.
+struct Cell {
+    value: Option<f64>,
+    scale: f64,
+}
+impl Display for Cell {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let Some(v) = self.value.map(|v| v / self.scale) else {
+            return f.write_str("—");
+        };
+        if v == 0. {
+            return f.write_str("0");
+        }
+        if v.abs() < 0.001 || v.abs() >= 1e4 {
+            return write!(f, "{v:.1e}");
+        }
+        let digits = if v.abs() >= 100. {
+            1
+        } else if v.abs() >= 10. {
+            2
+        } else {
+            3
+        };
+        write!(f, "{v:.digits$}")
     }
-    if v.abs() < 0.001 || v.abs() >= 1e4 {
-        return format!("{v:.1e}");
-    }
-    let digits = if v.abs() >= 100. {
-        1
-    } else if v.abs() >= 10. {
-        2
-    } else {
-        3
-    };
-    format!("{v:.digits$}")
 }
 fn availability(state: &Instrument, ch: Channel) -> Option<&'static str> {
     if state
@@ -168,15 +176,15 @@ impl App {
                 s.row(Metric::Period).current.err().unwrap_or("First complete cycle")
             };
             let cells = [Metric::Frequency, Metric::Period, Metric::Duty, Metric::PeakToPeak, Metric::Mean]
-                .map(|m| if fresh { s.gizmo_reading(m) } else { "—".into() });
-            (cells, format!("Gate {from}–{to}%   ·   {info}"))
+                .map(|m| OrDash(fresh.then(|| s.gizmo_reading(m))));
+            (cells, [from, to], info)
         });
         let ui = &mut self.panel.ui(cx);
         ui.active(id!(gizmos), on).show(id!(gizmo_trace), on && trace_needed);
         for (key, active) in GIZMO_KEYS.into_iter().zip(pins) { ui.active(key, active); }
-        if let Some(([hz, period, duty, pp, mean], note)) = values {
+        if let Some(([hz, period, duty, pp, mean], [from, to], info)) = values {
             ui.text(id!(timing_frequency), hz).text(id!(timing_period), period).text(id!(timing_duty), duty)
-                .text(id!(timing_voltage), format_args!("Vavg  {mean}     ·     Vpp  {pp}")).text(id!(timing_note), note);
+                .text(id!(timing_voltage), format_args!("Vavg  {mean}     ·     Vpp  {pp}")).text(id!(timing_note), format_args!("Gate {from}–{to}%   ·   {info}"));
         }
         on
     }
@@ -192,7 +200,7 @@ impl App {
         } else {
             None
         };
-        let mut missing = Vec::new();
+        let mut missing = SmallVec::<[&str; 4]>::new();
         let rows = Metric::TABLE_ORDER.map(|metric| {
             let row = s.row(metric);
             let summary = row.summary.filter(|_| unavailable.is_none());
@@ -211,26 +219,30 @@ impl App {
                     missing.push(reason);
                 }
             }
-            let [now, min, max, mean, sd] = values.map(|v| cell_text(v, scale));
-            [metric.label().into(), unit.into(), now, min, max, mean, sd, count.to_string()]
+            (metric.label(), unit, values.map(|value| Cell { value, scale }), count)
         });
         let ([from, to], window) = (s.gate, s.window);
         let provenance = s.aperture.filter(|_| unavailable.is_none()).map(|a| {
             let source = if a.source == "timed_raw" { "RAW page" } else { "Timed display" };
-            format!("{source}   ·   {} to {}   ·   {} samples", seconds(a.first, 3), seconds(a.last, 3), a.points)
+            let [first, last] = [a.first, a.last].map(|t| Quantity::seconds(t, 3));
+            fmt::from_fn(move |f| write!(f, "{source}   ·   {first} to {last}   ·   {} samples", a.points))
         });
         let ui = &mut self.panel.ui(cx);
-        for (id, row) in TABLE_ROWS.into_iter().zip(rows) {
+        let [name, unit, values @ .., count] = CELLS;
+        for (id, (label, unit_name, row, n)) in TABLE_ROWS.into_iter().zip(rows) {
             let ui = &mut ui.within(id);
-            for (cell, text) in CELLS.into_iter().zip(row) {
-                ui.text(cell, text);
+            ui.text(name, label).text(unit, unit_name).text(count, n);
+            for (cell, value) in values.into_iter().zip(row) {
+                ui.text(cell, value);
             }
         }
         ui.text(id!(stats_title), format_args!("CH{} statistics", ch.number()))
             .text(id!(stats_gate), format_args!("Gate   {from}–{to}%"))
             .text(id!(stats_window), format_args!("Window   {window} acquisitions"))
             .text_or_hide(id!(stats_aperture), provenance)
-            .text_or_hide(id!(stats_missing), (!missing.is_empty()).then(|| missing.join(" · ")));
+            .text_or_hide(id!(stats_missing), (!missing.is_empty()).then(|| fmt::from_fn(|f| {
+                missing.iter().enumerate().try_for_each(|(i, reason)| write!(f, "{}{reason}", if i > 0 { " · " } else { "" }))
+            })));
     }
 }
 fn statistics_click(cx: &mut Cx, id: LiveId, ch: Channel) {

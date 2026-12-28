@@ -223,7 +223,7 @@ impl App {
             let fresh = s.channel_frames()[ch.index()].is_some();
             let hint = if fresh { stats.row(Metric::PeakToPeak).current.err().unwrap_or("Click to pin") } else { "Waiting for waveform" };
             let [pp, avg, hz, period, duty] = [Metric::PeakToPeak, Metric::Mean, Metric::Frequency, Metric::Period, Metric::Duty]
-                .map(|m| if fresh { stats.gizmo_reading(m) } else { "—".into() });
+                .map(|m| OrDash(fresh.then(|| stats.gizmo_reading(m))));
             let theme = s.theme;
             let pins = GizmoKind::ALL.map(|kind| (s.gizmos.pinned(kind), s.gizmos.hovered == Some(kind)));
             let ui = &mut self.bench.over.ui(cx);

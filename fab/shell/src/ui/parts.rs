@@ -167,6 +167,45 @@ fn folded(tree: &[Row], collapsed: &HashSet<u64>, row: &Row) -> bool {
     std::iter::successors(row.parent, |&k| row_of(tree, k).and_then(|r| r.parent)).any(|k| collapsed.contains(&k))
 }
 
+/// The rows a typed filter leaves, kept until the rows ([`RowFilter::forget`]) or the filter change.
+#[derive(Default)]
+struct RowFilter {
+    /// The rows' names in lower case, made when a filter first reads them.
+    names: Vec<String>,
+    text: String,
+    shown: Vec<usize>,
+}
+
+impl RowFilter {
+    fn forget(&mut self) {
+        self.names.clear();
+        self.text.clear();
+    }
+
+    /// The indices into `tree` that `filter` (not blank) leaves. A row that matches keeps its groups
+    /// above it and its rows under it: O(rows · depth) when something changed, else O(filter).
+    fn rows(&mut self, tree: &[Row], filter: &str) -> &[usize] {
+        if self.text != filter {
+            if self.names.is_empty() {
+                self.names.extend(tree.iter().map(|r| r.name.to_lowercase()));
+            }
+            let words: Vec<String> = filter.split_whitespace().map(|w| w.to_lowercase()).collect();
+            let hits: Vec<bool> = self.names.iter().map(|name| words.iter().all(|w| name.contains(w.as_str()))).collect();
+            let up = |i: usize| tree[i].parent.and_then(|k| tree.iter().position(|r| r.key == k));
+            let above = |i: usize| std::iter::successors(up(i), |&i| up(i));
+            let mut keep = hits.clone();
+            for i in (0..tree.len()).filter(|&i| hits[i]) {
+                for group in above(i) { keep[group] = true; }
+            }
+            self.shown.clear();
+            self.shown.extend((0..tree.len()).filter(|&i| keep[i] || above(i).any(|group| hits[group])));
+            self.text.clear();
+            self.text.push_str(filter);
+        }
+        &self.shown
+    }
+}
+
 /// A linked placement's row: its script's, or one right under it.
 fn linked(tree: &[Row], row: &Row) -> bool {
     row.kind == RowKind::Script || row.parent.and_then(|k| row_of(tree, k)).is_some_and(|p| p.kind == RowKind::Script)
@@ -1189,6 +1228,8 @@ pub struct FabPartsPanel {
     /// holds every word (folds are ignored meanwhile, so no match hides).
     #[rust]
     filter: String,
+    #[rust]
+    row_filter: RowFilter,
     /// Part rows whose feature tree the person closed (every tree starts open).
     #[rust]
     closed_trees: HashSet<u64>,
@@ -1203,9 +1244,21 @@ pub struct FabPartsPanel {
     /// Part rows with a feature tree, and the instance it is of (as last drawn).
     #[rust]
     tree_of: HashMap<u64, String>,
+    /// The rows of `tree` that can have a feature tree: parts, except an object's bodies (they are
+    /// one instance).
+    #[rust]
+    lone_parts: Vec<usize>,
     /// The list's items: a row of `tree` (its index), or an open part's feature tree (`true`).
     #[rust]
     items: Vec<(usize, bool)>,
+    /// Each item's top and height, as last drawn.
+    #[rust]
+    item_y: Vec<f64>,
+    #[rust]
+    item_h: Vec<f64>,
+    /// Scratch: the keys of `items`, to drop the widths of items that went.
+    #[rust]
+    live_items: HashSet<(u64, bool)>,
     #[rust]
     focused: Option<u64>,
     #[rust]
@@ -1515,14 +1568,38 @@ impl FabPartsPanel {
         if self.revision == Some(state.plate.revision) && !measurements_changed { return; }
         self.display_revision = None;
         self.tree = tree_rows(&state.plate, &[measurement_group(&state.measurements)]);
+        self.row_filter.forget();
+        self.tree_of.clear();
+        self.lone_parts.clear();
+        self.lone_parts.extend(self.tree.iter().enumerate().filter(|(_, r)| {
+            r.kind == RowKind::Part && !r.parent.and_then(|k| row_of(&self.tree, k)).is_some_and(|p| p.kind == RowKind::Object)
+        }).map(|(i, _)| i));
         self.revision = Some(state.plate.revision);
         if measurements_changed {
             self.measurement_labels = state.measurements.iter().map(|m| (m.name.clone(), m.label.clone(), m.kind)).collect();
         }
         let keys: HashSet<_> = self.tree.iter().map(|r| r.key).collect();
         self.collapsed.retain(|key| keys.contains(key));
+        // (a part whose tree is being read again keeps it closed: kept while its row stays)
+        self.closed_trees.retain(|key| keys.contains(key));
         if self.rename.as_ref().is_some_and(|(key, _, _)| !keys.contains(key)) { self.rename = None; }
         if self.focused.is_some_and(|key| !keys.contains(&key)) { self.focused = None; }
+    }
+
+    /// Bring `tree_of` up to date: a part's feature tree is its instance's, when that instance has
+    /// rows (programs are read again without a new plate revision). O(parts).
+    fn sync_feature_trees(&mut self, state: &AppState) {
+        for &i in &self.lone_parts {
+            let row = &self.tree[i];
+            let instance = state.plate.parts.get(row.rename).and_then(|p| p.object.split_once('/')).map(|(instance, _)| instance).filter(|&instance| {
+                if instance == state.source.instance { !state.source.features.is_empty() } else { state.source.trees.get(instance).is_some_and(|t| !t.rows.is_empty()) }
+            });
+            match instance {
+                Some(instance) if self.tree_of.get(&row.key).is_some_and(|i| i == instance) => {}
+                Some(instance) => { self.tree_of.insert(row.key, instance.to_string()); }
+                None => { self.tree_of.remove(&row.key); }
+            }
+        }
     }
 }
 
@@ -1933,16 +2010,7 @@ impl Widget for FabPartsPanel {
         if self.filter.trim().is_empty() {
             self.order.extend(self.tree.iter().enumerate().filter(|(_, r)| !folded(&self.tree, &self.collapsed, r)).map(|(i, _)| i));
         } else {
-            // a row that matches keeps its groups above it and its rows under it: O(rows · depth)
-            let words: Vec<String> = self.filter.split_whitespace().map(|w| w.to_lowercase()).collect();
-            let hit = |r: &Row| { let name = r.name.to_lowercase(); words.iter().all(|w| name.contains(w.as_str())) };
-            let mut keep: HashSet<u64> = HashSet::new();
-            for r in self.tree.iter().filter(|r| hit(r)) {
-                keep.insert(r.key);
-                keep.extend(std::iter::successors(r.parent, |&k| row_of(&self.tree, k).and_then(|p| p.parent)));
-            }
-            let under_hit = |r: &Row| std::iter::successors(r.parent, |&k| row_of(&self.tree, k).and_then(|p| p.parent)).any(|k| row_of(&self.tree, k).is_some_and(|p| hit(p)));
-            self.order.extend(self.tree.iter().enumerate().filter(|(_, r)| keep.contains(&r.key) || under_hit(r)).map(|(i, _)| i));
+            self.order.extend_from_slice(self.row_filter.rows(&self.tree, &self.filter));
             if let Some(target) = &reveal_target {
                 if !self.order.contains(&target.tree_idx) {
                     self.filter.clear();
@@ -1957,19 +2025,7 @@ impl Widget for FabPartsPanel {
                 }
             }
         }
-        // A part's feature tree: its instance's (an object's bodies are one instance: its row
-        // has none, nor have they), when that instance has rows.
-        self.tree_of.clear();
-        for row in &self.tree {
-            if row.kind != RowKind::Part || row.parent.and_then(|k| row_of(&self.tree, k)).is_some_and(|p| p.kind == RowKind::Object) { continue; }
-            let Some(p) = state.plate.parts.get(row.rename) else { continue };
-            let Some((instance, _)) = p.object.split_once('/') else { continue };
-            let has = if instance == state.source.instance { !state.source.features.is_empty() } else { state.source.trees.get(instance).is_some_and(|t| !t.rows.is_empty()) };
-            if has { self.tree_of.insert(row.key, instance.to_string()); }
-        }
-        // (a part whose tree is being read again keeps it closed: kept while its row stays)
-        let rows: HashSet<u64> = self.tree.iter().map(|r| r.key).collect();
-        self.closed_trees.retain(|key| rows.contains(key));
+        self.sync_feature_trees(state);
         self.reveal.retain(|key, _| self.tree_of.contains_key(key));
         self.items.clear();
         for &i in &self.order {
@@ -2054,13 +2110,14 @@ impl Widget for FabPartsPanel {
             shown.area = Area::Empty;
         }
         let snap_tree_idx = reveal_target.as_ref().filter(|t| t.feature.is_some()).map(|t| t.tree_idx);
-        let (item_y, item_h, total_h) = {
+        let (mut item_y, mut item_h) = (std::mem::take(&mut self.item_y), std::mem::take(&mut self.item_h));
+        item_y.clear();
+        item_h.clear();
+        let total_h = {
             let list = self.view.portal_list(cx, ids!(list));
-            let mut ys = Vec::with_capacity(self.items.len());
-            let mut hs = Vec::with_capacity(self.items.len());
             let mut h = 0.0;
             for (pos, &(i, is_tree)) in self.items.iter().enumerate() {
-                ys.push(h);
+                item_y.push(h);
                 let ih = if is_tree {
                     let key = self.tree[i].key;
                     let open = self.reveal.get(&key).map_or(if self.closed_trees.contains(&key) { 0.0 } else { 1.0 }, |(now, _)| *now);
@@ -2083,10 +2140,10 @@ impl Widget for FabPartsPanel {
                 } else {
                     34.0
                 };
-                hs.push(ih);
+                item_h.push(ih);
                 h += ih;
             }
-            (ys, hs, h)
+            h
         };
         let reveal_geom: Option<(usize, f64, f64, f64)> = reveal_target.as_ref().and_then(|target| {
             if let Some((inst, feat_id)) = &target.feature {
@@ -2293,8 +2350,9 @@ impl Widget for FabPartsPanel {
                 shown.area = item.area();
             }
         }
-        let live_keys: HashSet<(u64, bool)> = self.items.iter().map(|&(i, is_tree)| (self.tree[i].key, is_tree)).collect();
-        self.item_widths.retain(|k, _| live_keys.contains(k));
+        self.live_items.clear();
+        self.live_items.extend(self.items.iter().map(|&(i, is_tree)| (self.tree[i].key, is_tree)));
+        self.item_widths.retain(|k, _| self.live_items.contains(k));
         let content_w = self.item_widths.values().copied().fold(frame_max_w, f64::max);
         if let Some(state) = scope.data.get_mut::<AppState>() {
             state.ui.refresh_plate_keys(old_area, self.view.area());
@@ -2357,6 +2415,8 @@ impl Widget for FabPartsPanel {
                 }
             }
         }
+        self.item_y = item_y;
+        self.item_h = item_h;
         DrawStep::done()
     }
 }
@@ -3478,6 +3538,22 @@ mod tree_tests {
     fn part(script: &str, link: u32, name: &str) -> PlatePart {
         let instance = if link == 0 { script.to_string() } else { format!("{script}~{link}") };
         PlatePart { printed: true, object: format!("{instance}/body"), script: script.into(), link, file: format!("{script}.cad.splash"), name: name.into(), ..Default::default() }
+    }
+
+    /// A filter typed over an unchanged outliner reads its rows' names once; new rows read them again.
+    #[test]
+    fn a_kept_filter_allocates_nothing_and_follows_new_rows() {
+        let mut plate = PlateInfo { parts: (0..200).map(|i| part(&format!("p{i}"), 0, &format!("Bracket {i}"))).collect(), ..Default::default() };
+        let tree = tree_rows(&plate, &[]);
+        let mut filter = RowFilter::default();
+        assert_eq!(filter.rows(&tree, "bracket 19").len(), 12, "every number with a 19");
+        let mut kept = 0;
+        let n = crate::test_alloc::measured(|| kept = filter.rows(&tree, "bracket 19").len());
+        assert_eq!((kept, n), (12, 0), "rows and allocations of a second frame");
+        assert_eq!(filter.rows(&tree, "BRACKET 7").len(), 38, "every number with a 7");
+        plate.parts[7].name = "Wheel".into();
+        filter.forget();
+        assert_eq!(filter.rows(&tree_rows(&plate, &[]), "BRACKET 7").len(), 37, "the renamed part is no match");
     }
 
     #[test]

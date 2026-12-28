@@ -34,6 +34,10 @@ pub use model::Loader;
 
 use makepad_widgets_core::ScriptVm;
 
+#[cfg(test)]
+#[path = "../../../../../platform/src/test_alloc.rs"]
+mod test_alloc;
+
 /// Register every framework widget and shader in dependency order.
 pub fn script_mod(vm: &mut ScriptVm) {
     // The always-available pairing control, the server's frame sink and the mirror.

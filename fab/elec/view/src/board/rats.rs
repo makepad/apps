@@ -1,10 +1,10 @@
 //! Unrouted board connections as hairlines in the pane's main pass, after the holes.
 //!
 //! `sync` compares connectivity by Arc identity and held items by value. Only a change scans
-//! the lines: O(lines + held items) to split and publish the fixed lines. Unchanged inputs cost
-//! O(held items) to compare. Fixed lines keep their retained list; moving lines rebuild in
-//! O(moving lines) only on the first draw after a sync or when the nm offset changes. Otherwise
-//! drawing only updates the retained lists' uniforms.
+//! the lines: O(lines + held items) to split and publish them as up to three retained lists: the
+//! fixed lines, the lines with one held end and the lines with both held. Unchanged inputs cost
+//! O(held items) to compare. The drag's offset is a uniform of the moving lists (`seg_by`), so
+//! drawing only updates the retained lists' uniforms, whatever the offset does.
 //!
 //! Held pad ends follow the cursor in the same frame: each is drawn at its committed place plus
 //! the drag's delta, whichever board (committed or a preview) the connectivity came from, so a
@@ -22,7 +22,7 @@ use fab_elec_core::{ItemId, P};
 use makepad_widgets_core::makepad_platform::retained_instances::{
     InstanceSegment, RetainedInstances,
 };
-use makepad_widgets_core::{log, Cx2d, DrawVars};
+use makepad_widgets_core::{id, log, Cx2d, DrawVars, LiveId};
 
 use super::{
     inst::{self, Common, StrokeInst, StrokeTemplate},
@@ -35,16 +35,10 @@ pub struct RatsDraw {
     board: Option<Arc<Board>>,
     held: Vec<ItemId>,
     fixed: Option<StreamList>,
-    moving: Option<StreamList>,
-    moving_lines: Vec<MovingLine>,
-    by: Option<P>,
-}
-
-struct MovingLine {
-    pa: P,
-    pb: P,
-    move_a: bool,
-    move_b: bool,
+    /// Lines whose first end (`seg.xy`) is held.
+    one_held: Option<StreamList>,
+    /// Lines with both ends held.
+    both_held: Option<StreamList>,
 }
 
 impl RatsDraw {
@@ -74,9 +68,8 @@ impl RatsDraw {
         self.held.clear();
         self.held.extend_from_slice(held);
         self.fixed = None;
-        self.moving = None;
-        self.moving_lines.clear();
-        self.by = None;
+        self.one_held = None;
+        self.both_held = None;
 
         let Some(conn) = conn else { return };
         let held: HashSet<ItemId> = held.iter().copied().collect();
@@ -85,36 +78,27 @@ impl RatsDraw {
             ConnItem::Via(via) => held.contains(&via),
             _ => false,
         };
-        let mut data = Vec::new();
+        let (mut fixed, mut one_held, mut both_held) = (Vec::new(), Vec::new(), Vec::new());
         for line in &conn.ratsnest {
-            let move_a = moves(line.a);
-            let move_b = moves(line.b);
-            let (pa, pb) = line_ends(line, board.map(|b| &**b), [move_a, move_b], committed);
-            if move_a || move_b {
-                self.moving_lines.push(MovingLine { pa, pb, move_a, move_b });
-            } else {
-                append_line(&mut data, pa, pb, t);
+            let held = [moves(line.a), moves(line.b)];
+            let (pa, pb) = line_ends(line, board.map(|b| &**b), held, committed);
+            match held {
+                [false, false] => append_line(&mut fixed, pa, pb, t),
+                [true, false] => append_line(&mut one_held, pa, pb, t),
+                [false, true] => append_line(&mut one_held, pb, pa, t),
+                [true, true] => append_line(&mut both_held, pa, pb, t),
             }
         }
-        self.fixed = list(data, t);
+        self.fixed = list(fixed, t);
+        self.one_held = list(one_held, t);
+        self.both_held = list(both_held, t);
     }
 
-    /// Draw fixed lines from their retained list and held pad ends at their committed place plus
-    /// `by` (nm, world). Rebuild moving lines only after a sync or an offset change, in O(moving lines).
+    /// Draw the lines from their retained lists, held pad ends at their committed place plus `by`
+    /// (nm, world). O(uniforms).
     pub fn draw(
         &mut self, cx: &mut Cx2d, stroke: &mut DrawVars, base: &BoardUniforms, ink: [f32; 4], by: P,
-        t: &StrokeTemplate,
     ) {
-        if self.by != Some(by) {
-            let mut data = Vec::with_capacity(self.moving_lines.len() * t.slots());
-            for line in &self.moving_lines {
-                let pa = if line.move_a { line.pa.add(by) } else { line.pa };
-                let pb = if line.move_b { line.pb.add(by) } else { line.pb };
-                append_line(&mut data, pa, pb, t);
-            }
-            self.moving = list(data, t);
-            self.by = Some(by);
-        }
         let u = BoardUniforms {
             layer_ink: ink,
             layer_alpha: 1.0,
@@ -124,11 +108,15 @@ impl RatsDraw {
             ..*base
         };
         let tex = BoardTextures::default();
-        if let Some(list) = self.fixed.as_mut() {
-            list.draw(cx, stroke, &tex, &u);
-        }
-        if let Some(list) = self.moving.as_mut() {
-            list.draw(cx, stroke, &tex, &u);
+        let [x, y] = inst::pt(by);
+        for (list, seg_by) in [
+            (&mut self.fixed, [0.0; 4]),
+            (&mut self.one_held, [x, y, 0.0, 0.0]),
+            (&mut self.both_held, [x, y, x, y]),
+        ] {
+            if let Some(list) = list.as_mut() {
+                list.draw_with(cx, stroke, &tex, &u, &[(id!(seg_by), &seg_by)]);
+            }
         }
     }
 
@@ -225,5 +213,70 @@ mod tests {
             moved.vias[0].at = via.at.add(P::new(0, 500_000));
             assert_eq!(line_ends(&line, Some(&moved), [false, false], &none).1, moved.vias[0].at, "a via end is where the picture has the via");
         }
+    }
+
+    /// A drag moves the held ends by a uniform: as the pointer moves, no line is rebuilt or
+    /// recorded again and nothing is allocated.
+    #[test]
+    fn a_drag_offset_moves_the_held_ends_in_their_retained_lists() {
+        use makepad_widgets_core::*;
+        let design = fab_elec_fixtures::ledctl();
+        let board = design.units.iter().find_map(|unit| unit.board.clone()).expect("ledctl has a board");
+        let pad = |i: usize| ConnItem::Pad { placed: board.placed[i].id, pad: PadIx(0) };
+        let track = ConnItem::Track { item: board.tracks[0].id, seg: 0 };
+        let (at_a, at_b) = (P::mm(1.0, 2.0), P::mm(5.0, 2.0));
+        let line = |a, b| RatLine { net: NetId(0), a, b, pa: at_a, pb: at_b };
+        // held to free, free to held, held to held, free to free
+        let ratsnest = vec![line(pad(0), track), line(track, pad(0)), line(pad(0), pad(0)), line(track, track)];
+        let conn = Arc::new(Connectivity { ratsnest, ..Default::default() });
+        let held = [board.placed[0].id];
+        let committed = |_: ConnItem| Some(P::mm(9.0, 9.0));
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut stroke = cx.with_vm(|vm| {
+            makepad_widgets_core::script_mod_with(vm, Default::default(), &[]);
+            crate::live::script_mod(vm);
+            crate::canvas::draw::script_mod(vm);
+            super::super::draw::script_mod(vm);
+            super::super::draw::DrawBoardStroke::script_new_with_default(vm)
+        });
+        let t = StrokeTemplate::capture(&mut cx, &mut stroke.draw_vars).expect("the stroke shader compiles");
+        let mut rats = RatsDraw::new();
+        rats.sync(Some(&conn), None, &held, &committed, &t);
+        let rows = |list: &Option<StreamList>| list.as_ref().unwrap().publication().segments()[0].data().len() / t.slots();
+        assert_eq!([rows(&rats.fixed), rows(&rats.one_held), rows(&rats.both_held)], [1, 2, 1]);
+        let mut ends = Vec::new();
+        append_line(&mut ends, P::mm(9.0, 9.0), at_b, &t);
+        append_line(&mut ends, P::mm(9.0, 9.0), at_a, &t);
+        assert_eq!(rats.one_held.as_ref().unwrap().publication().segments()[0].data(), ends, "the held end comes first");
+
+        let pass = DrawPass::new(&mut cx);
+        let mut list = DrawList2d::new(&mut cx);
+        let mut frame = |cx: &mut Cx, rats: &mut RatsDraw, by: P| {
+            let size = dvec2(100.0, 100.0);
+            pass.set_size(cx, size);
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(cx, &event);
+            let mut frame = Cx2d::new(&mut draw);
+            frame.begin_pass(&pass, Some(1.0));
+            list.begin_always(&mut frame);
+            frame.begin_root_turtle(size, Layout::flow_down());
+            let n = crate::test_alloc::measured(|| {
+                rats.sync(Some(&conn), None, &held, &committed, &t);
+                rats.draw(&mut frame, &mut stroke.draw_vars, &BoardUniforms::default(), [1.0; 4], by);
+            });
+            frame.end_pass_sized_turtle();
+            list.end(&mut frame);
+            frame.end_pass(&pass);
+            n
+        };
+        let ids = |rats: &RatsDraw| [&rats.fixed, &rats.one_held, &rats.both_held].map(|l| l.as_ref().unwrap().publication().id());
+        let first = ids(&rats);
+        assert!(frame(&mut cx, &mut rats, P::mm(0.0, 0.0)) > 0, "the first frame records the lists");
+        frame(&mut cx, &mut rats, P::mm(1.0, 0.0));
+        for step in 2..6 {
+            assert_eq!(frame(&mut cx, &mut rats, P::mm(step as f64, 1.0)), 0, "allocations as the pointer moves");
+        }
+        assert_eq!(ids(&rats), first, "the lists that were published once");
     }
 }

@@ -6,7 +6,7 @@ use super::{cursor_plot::{Axis, Scale}, *};
 use crate::{
     desktop_mode::{CardKind, CardRoom}, desktop_theme::Ink, display_appearance::Theme,
     gated_measurement::{anchors_in_gate, MeasurementAnchors, Metric, Statistics},
-    math_channel::MathUnit, quantity,
+    math_channel::MathUnit,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,14 +28,17 @@ impl GizmoKind {
 }
 
 impl Statistics {
-    pub(crate) fn gizmo_reading(&self, metric: Metric) -> String {
-        let Ok(value) = self.row(metric).current else { return "—".into() };
-        match metric {
-            Metric::Frequency => quantity(value, 4, "Hz", &[(1e9, "G"), (1e6, "M"), (1e3, "k"), (1., ""), (1e-3, "m")]),
-            Metric::Period => seconds(value, 4),
-            Metric::Duty => format!("{value:.1}%"),
-            _ => amount(value, 4, self.unit),
-        }
+    pub(crate) fn gizmo_reading(&self, metric: Metric) -> impl Display + 'static {
+        let (value, unit) = (self.row(metric).current, self.unit);
+        fmt::from_fn(move |f| {
+            let Ok(value) = value else { return f.write_str("—") };
+            match metric {
+                Metric::Frequency => Quantity::new(value, 4, "Hz", &[(1e9, "G"), (1e6, "M"), (1e3, "k"), (1., ""), (1e-3, "m")]).fmt(f),
+                Metric::Period => Quantity::seconds(value, 4).fmt(f),
+                Metric::Duty => write!(f, "{value:.1}%"),
+                _ => Quantity::amount(value, 4, unit).fmt(f),
+            }
+        })
     }
 }
 
@@ -243,6 +246,8 @@ pub(super) struct Overlay {
     axes: Option<Axes>,
     targets: Vec<Target>,
     labels: Vec<Label>,
+    /// The labels' texts.
+    texts: TextLines,
     occupied: Vec<Rect>,
     drag: Option<Drag>,
 }
@@ -252,6 +257,7 @@ impl Overlay {
         self.axes = None;
         self.targets.clear();
         self.labels.clear();
+        self.texts.clear();
         self.occupied.clear();
     }
 
@@ -324,7 +330,8 @@ impl DsoPlot {
 
 struct Label {
     rect: Rect,
-    text: String,
+    /// Its line of `Overlay::texts`.
+    text: usize,
     ink: Vec4f,
     handle: Option<(Handle, f64)>,
 }
@@ -397,8 +404,9 @@ impl Painter<'_, '_, '_> {
         self.overlay.targets.push(Target { handle, bounds, badge, line });
     }
 
-    fn label(&mut self, center: Vec2d, text: String, ink: Vec4f, handle: Option<(Handle, f64)>) {
-        let width = DsoPlot::text_width(self.text, self.cx, &text).ceil() + 16.;
+    fn label(&mut self, center: Vec2d, text: impl Display, ink: Vec4f, handle: Option<(Handle, f64)>) {
+        let text = self.overlay.texts.push(text);
+        let width = DsoPlot::text_width(self.text, self.cx, self.overlay.texts.get(text)).ceil() + 16.;
         let rect = rectangle(center.x - width * 0.5, center.y - 11., width, 22.);
         self.overlay.labels.push(Label { rect, text, ink, handle });
     }
@@ -449,7 +457,7 @@ impl Painter<'_, '_, '_> {
         let old = self.text.color;
         for label in &self.overlay.labels {
             self.text.color = label.ink;
-            self.text.draw_abs(self.cx, label.rect.pos + dvec2(8., 4.), &label.text);
+            self.text.draw_abs(self.cx, label.rect.pos + dvec2(8., 4.), self.overlay.texts.get(label.text));
         }
         self.text.color = old;
     }
@@ -472,7 +480,7 @@ impl Painter<'_, '_, '_> {
                 self.solid(rectangle(grip - 11., y - 3., 22., 6.), ink, 3.);
                 self.target(handle, edge, rectangle(grip - 17., y - 13., 34., 26.), true);
             }
-            self.label(dvec2(edge, pos.y + 44.), format!("G{}", i + 1), ink, Some((handle, edge)));
+            self.label(dvec2(edge, pos.y + 44.), format_args!("G{}", i + 1), ink, Some((handle, edge)));
         }
     }
 
@@ -486,9 +494,9 @@ impl Painter<'_, '_, '_> {
             self.horizontal(left, right, y, 1., ink, true);
             self.target(Handle::Ref(i), y, rectangle(left, y - 10., right - left, 20.), false);
             let label = if reference == Reference::Mean { "Vavg  " } else { "" };
-            let value = value.map_or_else(|| "—".into(), |v| amount(v, 4, unit));
+            let value = Quantity::amount(value.unwrap_or(f64::NAN), 4, unit);
             let line = y.clamp(self.pane.pos.y, self.pane.pos.y + self.pane.size.y);
-            self.label(dvec2(right, y), format!("Ref {}  {label}{value}", i + 1), ink, Some((Handle::Ref(i), line)));
+            self.label(dvec2(right, y), format_args!("Ref {}  {label}{value}", i + 1), ink, Some((Handle::Ref(i), line)));
         }
     }
 
@@ -503,8 +511,8 @@ impl Painter<'_, '_, '_> {
             let w = f64::from(i);
             self.horizontal(x - w, x + w, y + w * (center - y).signum(), 1., ink, false);
         }
-        let readout = delta.map_or_else(|| format!("Offset {}", amount(offset, 4, unit)), |v| format!("Δ {}", amount(v, 4, unit)));
-        self.label(dvec2(x + 94., y), format!("0 {}  ·  {readout}", unit.symbol()), ink, Some((Handle::Offset, y)));
+        let (name, value) = delta.map_or(("Offset", offset), |v| ("Δ", v));
+        self.label(dvec2(x + 94., y), format_args!("0 {}  ·  {name} {}", unit.symbol(), Quantity::amount(value, 4, unit)), ink, Some((Handle::Offset, y)));
         self.target(Handle::Offset, y, rectangle(x - 14., y - 14., 28., 28.), true);
     }
 }
@@ -533,8 +541,8 @@ impl DsoPlot {
         if !(gate_on || pp || avg || period || duty || refs || offset) { return; }
         let pp_text = pp.then(|| stats.gizmo_reading(Metric::PeakToPeak));
         let avg_text = avg.then(|| stats.gizmo_reading(Metric::Mean));
-        let period_text = period.then(|| format!("T {}  ·  {}", stats.gizmo_reading(Metric::Period), stats.gizmo_reading(Metric::Frequency)));
-        let duty_text = duty.then(|| format!("Duty {}", stats.gizmo_reading(Metric::Duty)));
+        let period_text = period.then(|| (stats.gizmo_reading(Metric::Period), stats.gizmo_reading(Metric::Frequency)));
+        let duty_text = duty.then(|| stats.gizmo_reading(Metric::Duty));
         let references = g.references[i];
         let other = g.target(ch, s.channels_on());
         let can_select = s.channels_on().into_iter().filter(|&on| on).count() > 1;
@@ -564,12 +572,8 @@ impl DsoPlot {
             p.offset(ground, drag_offset, delta, f.unit);
             let ink = Ink::Lead(6).color(theme);
             let y = top + height * 0.81;
-            let name = match other {
-                None => format!("Trig → CH{}", ch.number()),
-                Some(b) => format!("CH{} → CH{}", ch.number(), b.number()),
-            };
             let mut center = pane.center().x;
-            let mut text = format!("{name}  ·  No edge");
+            let mut reading = None;
             if let Some((edge, mid)) = a.first_edge_t.zip(a.mid_v).filter(|_| other.is_none() || peer.is_some()) {
                 let (u, v) = (axes.x(edge), axes.y(mid));
                 let (x, y2) = match (other, peer) {
@@ -586,17 +590,29 @@ impl DsoPlot {
                 p.bracket(u, x, y, ink);
                 p.dot(u, v, ink);
                 if let Some(level) = y2 { p.dot(x, level, ink); }
-                if let Some((dt, phase)) = delay(a, peer.map(|(t, _)| t)) {
-                    text = format!("{name}   Δt {}", seconds(dt, 4));
-                    if let Some(degrees) = phase { text.push_str(&format!("  ·  {degrees:.1}°")); }
-                }
+                reading = delay(a, peer.map(|(t, _)| t));
                 if can_select {
                     p.dot(x, y, ink);
                     p.target(Handle::Delay, x, rectangle(x - 15., y - 15., 30., 30.), true);
                 }
             }
             let handle = can_select.then_some((Handle::Delay, center));
-            if can_select { text = format!("‹  {text}  ›"); }
+            let text = fmt::from_fn(|f| {
+                if can_select { f.write_str("‹  ")?; }
+                match other {
+                    None => write!(f, "Trig → CH{}", ch.number())?,
+                    Some(b) => write!(f, "CH{} → CH{}", ch.number(), b.number())?,
+                }
+                match reading {
+                    None => f.write_str("  ·  No edge")?,
+                    Some((dt, phase)) => {
+                        write!(f, "   Δt {}", Quantity::seconds(dt, 4))?;
+                        if let Some(degrees) = phase { write!(f, "  ·  {degrees:.1}°")?; }
+                    }
+                }
+                if can_select { f.write_str("  ›")?; }
+                Ok(())
+            });
             p.label(dvec2(center, y + 21.), text, ink, handle);
         }
         if x1 > right || x2 < left {
@@ -623,30 +639,30 @@ impl DsoPlot {
             p.dot(axes.x(t0), y0, ink);
             p.dot(axes.x(t1), y1, ink);
             let y = if avg || period || duty { y1 + (y0 - y1) * 0.36 } else { (y0 + y1) * 0.5 };
-            p.label(dvec2(x - 68., y), format!("Vpp {value}"), ink, None);
+            p.label(dvec2(x - 68., y), format_args!("Vpp {value}"), ink, None);
         }
         if let (Some(mean), Some(value)) = (a.mean_v, avg_text) {
             let ink = Ink::Lead(1).color(theme);
             let y = axes.y(mean);
             p.horizontal(x1, x2, y, 1., ink, true);
-            p.label(dvec2(x1.max(left) + 78., y - 17.), format!("Vavg {value}"), ink, None);
+            p.label(dvec2(x1.max(left) + 78., y - 17.), format_args!("Vavg {value}"), ink, None);
         }
         if let (Some((start, end)), Some((_, fall)), Some(mid)) = (a.period_span, a.duty_high_span, a.mid_v) {
             let (x, next, down, y) = (axes.x(start), axes.x(end), axes.x(fall), axes.y(mid));
             let timing = Ink::Lead(1).color(theme);
             let high = Ink::Lead(2).color(theme);
             if period || duty { p.horizontal(x1, x2, y, 1., alpha(timing, 0.65), true); }
-            if let Some(text) = period_text {
+            if let Some((period, frequency)) = period_text {
                 let line = top + (0.16 * height).max(28.);
                 for x in [x, next] { p.vertical(x, line, y, 1., alpha(timing, 0.8), true); }
                 p.bracket(x, next, line, timing);
-                p.label(dvec2((x + next) * 0.5, line - 19.), text, timing, None);
+                p.label(dvec2((x + next) * 0.5, line - 19.), format_args!("T {period}  ·  {frequency}"), timing, None);
                 p.dot(next, y, timing);
             }
-            if let Some(text) = duty_text {
+            if let Some(duty) = duty_text {
                 p.horizontal(x, down, y, 10., alpha(high, 0.20), false);
                 p.bracket(x, down, y, high);
-                p.label(dvec2((x + down) * 0.5, y + 23.), text, high, None);
+                p.label(dvec2((x + down) * 0.5, y + 23.), format_args!("Duty {duty}"), high, None);
                 p.dot(down, y, high);
             }
             if period || duty { p.dot(x, y, if period { timing } else { high }); }

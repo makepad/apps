@@ -67,7 +67,7 @@ fn read_record(input:&mut impl BufRead, channel:Channel) -> io::Result<Record> {
     }
     let mut payload=Vec::new();
     read_block(reply.input,cal.points,&mut payload,b'\n')?;
-    let trace=decode(&cal,&payload)?;
+    let trace=decode(&cal,&payload,Vec::new())?;
     let data=Arc::new(PhaseSamples { samples:trace.samples,x_origin:cal.first_time,x_increment:cal.time_step });
     let extrema=crate::raw_record::block_extrema(&data.samples);
     Ok(Record { session:None,id,channel,scale,offset,data,deep:true,extrema })

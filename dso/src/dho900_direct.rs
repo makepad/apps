@@ -984,6 +984,38 @@ fn refresh_ethernet_ip(current: &mut Option<Ipv4Addr>, next_probe: &mut Instant)
     }
 }
 
+/// One long record of a channel, for the probe of the generator's test tone. The traces pause
+/// for it, and the next capture needs the scope's own settings again.
+#[cfg(makepad_os)]
+fn probe_record(request: &crate::usb_audio::RecordRequest) -> Result<Vec<u16>, crate::usb_audio::Fault> {
+    use crate::usb_audio::Fault;
+    let channel = request.channel.min(3);
+    let mask = 1u8 << channel;
+    let mut raw = vec![0u16; 4 * request.points];
+    let mut counts = [0u32; 4];
+    let mut forced = 0u8;
+    // SAFETY: plain values; the capture writes at most `cap_per_ch` samples for each of the four
+    // channels and four counts, and keeps no pointer.
+    let (configured, captured) = unsafe {
+        let configured = __mkp_dho900_configure(mask, request.rate.into(), request.points as u32, request.volts / 4.0, Channel::ALL[channel].number(), 1, 0.0, 1);
+        let captured = if configured == 0 {
+            __mkp_dho900_capture(mask, raw.as_mut_ptr(), request.points as u32, counts.as_mut_ptr(), &mut forced)
+        } else {
+            configured.into()
+        };
+        (configured, captured)
+    };
+    let count = counts[channel] as usize;
+    match captured {
+        _ if configured != 0 => Err(Fault::NoScope),
+        // The image gives up on a record that takes longer than its trigger timeout.
+        0 => Err(Fault::ShortRecord),
+        1.. if count == request.points => Ok(raw[channel * request.points..][..count].to_vec()),
+        1.. => Err(Fault::ShortRecord),
+        _ => Err(Fault::NoScope),
+    }
+}
+
 #[cfg(makepad_os)]
 pub(super) fn run(mut state: DirectState, shared: Arc<Shared>) {
     unsafe { setpriority(0, 0, 4); }
@@ -1019,6 +1051,10 @@ pub(super) fn run(mut state: DirectState, shared: Arc<Shared>) {
             }
         }
         let retry = state.drive_generator(&mut session);
+        if let Some(request) = crate::usb_audio_record::RECORDS.take() {
+            crate::usb_audio_record::RECORDS.put(probe_record(&request));
+            state.cfg_dirty = true;
+        }
 
         let ch_mask = state.ch_mask();
         if ch_mask == 0 {

@@ -59,6 +59,13 @@ mod usb_decode;
 mod usb_passthrough;
 mod usb_passthrough_widgets;
 mod usb_strip;
+mod usb_audio;
+mod usb_audio_meter;
+mod usb_audio_panel;
+mod usb_audio_plot;
+#[cfg(any(makepad_os, test))]
+mod usb_audio_record;
+mod usb_audio_sim;
 mod usb_sync;
 mod audio_plot;
 mod fixture_drive;
@@ -864,7 +871,7 @@ impl AppMain for App {
                 _ => {}
             }
             if matches!(event,Event::Shutdown){
-                let s=inst(cx);s.fixture.stop();s.usb_gadget.close();if let Some(c)=&s.capture{c.end();}
+                let s=inst(cx);s.fixture.stop();s.usb_gadget.shut_down();if let Some(c)=&s.capture{c.end();}
                 // On the scope the process goes on, with another run of the app: a thread that
                 // stays keeps this run's memory.
                 #[cfg(not(target_arch = "wasm32"))]

@@ -16,11 +16,13 @@ pub enum Mode {
     Serial,
     Media,
     Composite,
+    /// A sound card, whose playback the audio view shows.
+    Audio,
     /// Not a device of its own: one from the front port, forwarded.
     Passthrough,
 }
 impl Mode {
-    pub const ALL: [(Self, &'static str); 8] = [
+    pub const ALL: [(Self, &'static str); 9] = [
         (Self::Piano, "piano"),
         (Self::Keyboard, "keyboard"),
         (Self::Touchpad, "touchpad"),
@@ -28,6 +30,7 @@ impl Mode {
         (Self::Serial, "serial"),
         (Self::Media, "media"),
         (Self::Composite, "composite"),
+        (Self::Audio, "audio"),
         (Self::Passthrough, "passthrough"),
     ];
     /// The device this mode is; `None` where a front device takes its place.
@@ -40,6 +43,7 @@ impl Mode {
             Self::Serial => GadgetProfile::CdcSerial,
             Self::Media => GadgetProfile::HidMedia,
             Self::Composite => GadgetProfile::CompositeDebug,
+            Self::Audio => GadgetProfile::UsbAudio,
             Self::Passthrough => return None,
         })
     }
@@ -217,7 +221,7 @@ pub fn layout(mode: Mode, size: Vec2d, octave: u8) -> Vec<Cell> {
     let area = rect(8., 6., size.x - 16., size.y - 14.);
     let (x, y, w, h) = (area.pos.x, area.pos.y, area.size.x, area.size.y);
     match mode {
-        Mode::Passthrough => {}
+        Mode::Audio | Mode::Passthrough => {}
         Mode::Keyboard => {
             let r = rows(area, &[0.8, 0.8, 1., 1., 1., 1., 1.]);
             row(&mut out, r[0], &[
@@ -917,8 +921,10 @@ mod tests {
 
     #[test]
     fn every_control_fits_the_panel_and_can_be_reached() {
-        assert!(layout(Mode::Passthrough, dvec2(1024., 556.), 3).is_empty());
-        for (mode, name) in Mode::ALL.into_iter().filter(|m| m.0.profile().is_some()) {
+        for mode in [Mode::Audio, Mode::Passthrough] {
+            assert!(layout(mode, dvec2(1024., 556.), 3).is_empty());
+        }
+        for (mode, name) in Mode::ALL.into_iter().filter(|m| !matches!(m.0, Mode::Audio | Mode::Passthrough)) {
             // Full width, beside the bus drawer, and the terminal's half-height keyboard.
             for size in [dvec2(1024., 556.), dvec2(684., 556.), dvec2(1024., 262.)] {
                 if size.y < 300. && mode != Mode::Serial {

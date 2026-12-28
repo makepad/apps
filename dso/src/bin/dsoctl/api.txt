@@ -54,7 +54,11 @@ ascii_overlay(true) lays the text of the serial inputs over any view: the lines 
 the decoded bus or the USB serial device spells. ascii_overlay() reads whether it shows.
 usb_device_open(true, "keyboard") turns the USB channel on: a pane beside the
 traces that is the device on the rear USB port. Devices are piano, keyboard,
-touchpad, gamepad, serial, media and composite. false detaches it.
+touchpad, gamepad, serial, media, composite, audio and passthrough. false detaches it.
+audio makes the port a USB sound card and shows what the host plays, beside sound recorded
+from cards on the front port. Its Monitor plays a stream on GEN OUT or a front USB DAC.
+usb_audio_status() reads whether it shows and plays, and the focused stream's sample_rate,
+peak_dbfs, rms_dbfs, hz and thd (a ratio); monitor and message say how the outputs do.
 
   layout(widget)
   panel(code, delta)
@@ -72,6 +76,7 @@ touchpad, gamepad, serial, media and composite. false detaches it.
   channel_layout(value)
   usb_device_open(open, device)
   usb_device_status()
+  usb_audio_status()
   channel_render_mode(number, value)
   merge_channels(a, b)
   unmerge_channel(a)

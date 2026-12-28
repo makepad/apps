@@ -5,6 +5,7 @@ use super::*;
 use crate::{
     usb_gadget_deck::{character, key, Deck, Mode, Output, Phase, ALT, CTRL, SHIFT},
     usb_decode::{line_coding, Kind},
+    usb_audio_panel::AudioView,
     usb_gadget_link::HardwareLink,
     usb_passthrough::{Custom, Filter, Passthrough, UsbTrigger},
     usb_sync,
@@ -21,7 +22,7 @@ use makepad_widgets::makepad_script::*;
 use panes::Panes;
 use std::collections::VecDeque;
 
-const MODES: [(LiveId, Mode); 8] = [
+const MODES: [(LiveId, Mode); 9] = [
     (id!(usb_piano), Mode::Piano),
     (id!(usb_keyboard), Mode::Keyboard),
     (id!(usb_touchpad), Mode::Touchpad),
@@ -29,10 +30,11 @@ const MODES: [(LiveId, Mode); 8] = [
     (id!(usb_serial), Mode::Serial),
     (id!(usb_media), Mode::Media),
     (id!(usb_composite), Mode::Composite),
+    (id!(usb_audio_device), Mode::Audio),
     (id!(usb_passthrough), Mode::Passthrough),
 ];
 /// The same devices on the settings sheet, where each has a name that fits its key.
-const SETTINGS_MODES: [(LiveId, Mode); 8] = [
+const SETTINGS_MODES: [(LiveId, Mode); 9] = [
     (id!(usb_as_piano), Mode::Piano),
     (id!(usb_as_keyboard), Mode::Keyboard),
     (id!(usb_as_touchpad), Mode::Touchpad),
@@ -40,6 +42,7 @@ const SETTINGS_MODES: [(LiveId, Mode); 8] = [
     (id!(usb_as_serial), Mode::Serial),
     (id!(usb_as_media), Mode::Media),
     (id!(usb_as_composite), Mode::Composite),
+    (id!(usb_as_audio), Mode::Audio),
     (id!(usb_as_passthrough), Mode::Passthrough),
 ];
 const TRIGGERS: [(LiveId, UsbTrigger); 6] = [
@@ -290,6 +293,9 @@ pub struct Panel {
     pub deck: Deck,
     pub console: Console,
     pub passthrough: Passthrough,
+    pub(crate) audio: AudioView,
+    /// Passthrough shows the forwarded sound in place of its packets.
+    forwarded_audio: bool,
     last_service: Instant,
     debug: bool,
     paused: bool,
@@ -309,6 +315,8 @@ impl Default for Panel {
             deck: Default::default(),
             console: Default::default(),
             passthrough: Default::default(),
+            audio: Default::default(),
+            forwarded_audio: false,
             last_service: Instant::now(),
             debug: false,
             paused: false,
@@ -331,6 +339,10 @@ impl Panel {
     /// The debug drawer is out. Passthrough has a log of its own.
     fn drawer(&self) -> bool {
         self.debug && self.deck.mode != Mode::Passthrough
+    }
+    /// The audio view has the body of the pane.
+    pub(super) fn shows_audio(&self) -> bool {
+        self.deck.mode == Mode::Audio || self.deck.mode == Mode::Passthrough && self.forwarded_audio
     }
     fn forwards(&self) -> bool {
         self.link.as_ref().is_none_or(Link::forwards)
@@ -473,8 +485,14 @@ impl Panel {
         self.connect();
         self.start_passthrough();
     }
+    /// The process stops: what the audio workers hold goes back before it does.
+    pub(super) fn shut_down(&mut self) {
+        self.close();
+        self.audio.finish();
+    }
     pub(super) fn close(&mut self) {
         if self.open {
+            self.audio.leave();
             self.release_inputs();
             self.stop_passthrough();
             if let Some(link) = &mut self.link {
@@ -549,6 +567,9 @@ impl Panel {
             Mode::Passthrough => self.passthrough.service(port, &self.status, now),
             _ => {}
         }
+        self.service_audio();
+        let Some(link) = &mut self.link else { return };
+        let port = link.port();
         if self.debug && !self.paused && self.seen != self.status.sequence {
             let mut events = Vec::new();
             port.events(self.seen, &mut events);
@@ -560,6 +581,14 @@ impl Panel {
                 self.log_revision += 1;
             }
         }
+    }
+    fn service_audio(&mut self) {
+        let forward = self.deck.mode == Mode::Passthrough;
+        // The packets may be up while the monitor plays what is forwarded.
+        let on = self.shows_audio() || forward && self.audio.at_work();
+        let live = self.status.configured();
+        self.audio.port_changed(forward);
+        self.audio.service(on, self.simulated(), live && !forward, live && forward && self.passthrough.forwarding().is_some());
     }
     fn click(&mut self, id: LiveId) {
         let c = &mut self.console;
@@ -573,6 +602,8 @@ impl Panel {
                 self.connect();
             }
             id!(usb_debug) => self.debug = !self.debug,
+            id!(usb_forward_audio) => self.forwarded_audio = true,
+            id!(usb_audio_packets) => self.forwarded_audio = false,
             id!(usb_pause) => self.paused = !self.paused,
             id!(usb_log_clear) => {
                 self.log.clear();
@@ -588,7 +619,12 @@ impl Panel {
             id!(usb_line_end) => c.line_end = c.line_end.next(),
             id!(usb_clear) => c.clear(),
             _ => {
-                let Some(mode) = choice_of(&MODES, id) else { return self.click_passthrough(id) };
+                let Some(mode) = choice_of(&MODES, id) else {
+                    if !self.audio.click(id) {
+                        self.click_passthrough(id);
+                    }
+                    return;
+                };
                 self.select(mode);
             }
         }
@@ -673,7 +709,7 @@ impl Instrument {
 }
 pub(super) fn install(vm: &mut ScriptVm, module: ScriptObject) {
     // The second argument names a device: piano, keyboard, touchpad, gamepad, serial, media,
-    // composite or passthrough.
+    // composite, audio or passthrough.
     vm.add_method(module, id_lut!(usb_device_open), script_args!(open = NIL, device = NIL), |vm, args| {
         let Some(open) = vm.value(args, id!(open)).as_bool() else {
             return script_err_invalid_args!(vm.trap(), "Expected channel visibility");
@@ -699,6 +735,7 @@ pub(super) fn install(vm: &mut ScriptVm, module: ScriptObject) {
         .into()
     });
     vm.add_method(module, id_lut!(usb_device_status), script_args!(), |vm, _| status(vm));
+    vm.add_method(module, id_lut!(usb_audio_status), script_args!(), |vm, _| crate::usb_audio_panel::status(vm));
 }
 pub(super) fn status(vm: &mut ScriptVm) -> ScriptValue {
     let Some((open, sim, badge, profile, message, seq)) = vm.with_cx(|cx| {
@@ -721,7 +758,8 @@ pub(super) fn status(vm: &mut ScriptVm) -> ScriptValue {
 /// What the panel last showed, so a frame touches only what changed.
 #[derive(Default, PartialEq, Clone)]
 pub(super) struct Shown {
-    fit: Option<(Panes, bool, bool, bool)>,
+    fit: Option<(Panes, bool, bool, bool, crate::usb_audio_panel::Tab)>,
+    audio: (u64, u64),
     bars: Option<Bars>,
     deck: u64,
     console: u64,
@@ -735,6 +773,7 @@ pub(super) type StripStamp = (Option<(u32, u32)>, Option<u32>, bool, bool);
 #[derive(PartialEq, Clone)]
 struct Bars {
     mode: Mode,
+    audio: bool,
     badge: String,
     live: bool,
     detached: bool,
@@ -769,6 +808,9 @@ impl App {
     pub(super) fn on_usb_control(&self, cx: &mut Cx, at: Vec2d) -> bool {
         if !inst(cx).usb_gadget.open { return false; }
         let mode = inst(cx).usb_gadget.deck.mode;
+        if inst(cx).usb_gadget.shows_audio() {
+            return self.panel.view(cx, ids!(usb_audio)).area().rect(cx).contains(at);
+        }
         if mode == Mode::Passthrough {
             let body = self.panel.view(cx, ids!(usb_forward));
             return body.area().rect(cx).contains(at);
@@ -845,6 +887,9 @@ impl App {
         // Descriptors scroll where they would leave the log no room.
         let info = if stacked || size.y < 480. { fill } else { Walk { height: Size::fit(), ..fill } };
         self.panel.view(cx, ids!(usb_info)).set_walk(cx, info);
+        let bar = self.panel.view(cx, ids!(usb_bar)).area().rect(cx).size.y.max(if one_bar { BAR } else { 2. * BAR });
+        let height = (size.y - bar) * if stacked && debug { CONTROLS } else { 1. };
+        self.fit_usb_audio(cx, dvec2(size.x - if debug && !stacked { DRAWER } else { 0. }, height));
         let keys = (room * 0.6).clamp(LOW_KEYS, KEYS).min(room - LAST_LINES).max(0.);
         self.panel.view(cx, ids!(usb_soft_keys)).set_walk(cx, Walk { height: Size::Fixed(keys), ..fill });
     }
@@ -854,7 +899,7 @@ impl App {
             self.shown_usb = None;
             return;
         }
-        let fit = (panes, p.drawer(), p.passthrough.forwarding().is_some(), p.passthrough.selected.is_some());
+        let fit = (panes, p.drawer(), p.passthrough.forwarding().is_some(), p.passthrough.selected.is_some(), p.audio.tab);
         if self.shown_usb.get_or_insert_default().fit != Some(fit) {
             self.fit_usb(cx, panes);
         }
@@ -864,6 +909,7 @@ impl App {
         let (mode, status) = (p.deck.mode, p.status);
         let bars = Bars {
             mode,
+            audio: p.shows_audio(),
             badge: p.badge(),
             live: status.configured(),
             detached: status.state == LinkState::Detached,
@@ -883,8 +929,12 @@ impl App {
         let log_changed = std::mem::replace(&mut shown.log, p.log_revision) != p.log_revision;
         let counters_changed = std::mem::replace(&mut shown.counters, counters) != counters;
         let passthrough_changed = std::mem::replace(&mut shown.passthrough, p.passthrough.revision) != p.passthrough.revision;
+        let audio_changed = shown.audio.0 != p.audio.revision;
+        let words_changed = shown.audio.1 != p.audio.words;
+        shown.audio = (p.audio.revision, p.audio.words);
         let ui = &mut self.panel.ui(cx);
         if bars_changed {
+            let audio = bars.audio;
             let forward = mode == Mode::Passthrough;
             let serial = mode == Mode::Serial;
             let [keys, hex, echo, loopback] = bars.toggles;
@@ -898,8 +948,9 @@ impl App {
                 .show(id!(usb_message), !bars.message.is_empty())
                 .text(id!(usb_message), bars.message)
                 .active(id!(usb_pause), bars.paused)
-                .show(id!(usb_deck), !serial && !forward)
-                .show(id!(usb_forward), forward)
+                .show(id!(usb_deck), !serial && !forward && !audio)
+                .show(id!(usb_forward), forward && !audio)
+                .show(id!(usb_audio), audio)
                 // Its own log takes the place of the drawer, and each device has its button.
                 .show(id!(usb_connect), !forward)
                 .show(id!(usb_debug), !forward)
@@ -935,7 +986,11 @@ impl App {
                 ui.at(id).redraw(ui.cx);
             }
         }
-        if mode == Mode::Passthrough && (bars_changed || counters_changed || passthrough_changed) {
+        let audio = shown.bars.as_ref().is_some_and(|b| b.audio);
+        if audio && (bars_changed || audio_changed) {
+            self.show_usb_audio(cx, bars_changed || words_changed);
+        }
+        if mode == Mode::Passthrough && !audio && (bars_changed || counters_changed || passthrough_changed) {
             self.show_passthrough(cx);
         }
     }
@@ -1087,7 +1142,7 @@ mod tests {
 
     #[test]
     fn every_mode_reaches_its_host_and_leaving_detaches() {
-        for (mode, name) in Mode::ALL.into_iter().filter(|m| m.0 != Mode::Passthrough) {
+        for (mode, name) in Mode::ALL.into_iter().filter(|m| !matches!(m.0, Mode::Audio | Mode::Passthrough)) {
             let mut p = open(mode);
             assert_eq!(p.badge(), "Simulated · HS", "{name}");
             assert_eq!(Some(p.status.profile), mode.profile());
@@ -1099,7 +1154,7 @@ mod tests {
                 Mode::Gamepad => Role::Cross,
                 Mode::Serial => Role::Key(4),
                 Mode::Media => Role::Consumer(0xcd, "Play / Pause"),
-                Mode::Passthrough => unreachable!(),
+                Mode::Audio | Mode::Passthrough => unreachable!(),
             };
             tap(&mut p, role);
             assert!(p.status.counters.tx_packets > before, "{name}");

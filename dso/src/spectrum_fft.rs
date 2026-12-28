@@ -9,12 +9,15 @@ struct Plan {
     sin: Vec<f64>,
 }
 
+/// The shortest transform with a plan, which USB audio uses.
+pub(crate) const SHORTEST: usize = 8192;
+
 impl Plan {
     fn for_size(n: usize) -> &'static Self {
-        const SIZES: usize = (super::MAX_POINTS / super::MIN_FFT_POINTS).ilog2() as usize + 1;
+        const SIZES: usize = (super::MAX_POINTS / SHORTEST).ilog2() as usize + 1;
         static PLANS: [OnceLock<Plan>; SIZES] = [const { OnceLock::new() }; SIZES];
-        debug_assert!(n.is_power_of_two() && (super::MIN_FFT_POINTS..=super::MAX_POINTS).contains(&n));
-        let slot = (n / super::MIN_FFT_POINTS).ilog2() as usize;
+        debug_assert!(n.is_power_of_two() && (SHORTEST..=super::MAX_POINTS).contains(&n));
+        let slot = (n / SHORTEST).ilog2() as usize;
         PLANS[slot].get_or_init(|| Self::new(n))
     }
 
@@ -119,7 +122,7 @@ mod tests {
     #[test]
     fn every_interior_bin_matches_the_reference_including_padded_records_and_deep_nulls() {
         let mut fft = RealFft::default();
-        for (n, used) in [(16_384, 4093), (32_768, 32_768), (32_768, 16_384), (16_384, 2)] {
+        for (n, used) in [(8192, 8192), (16_384, 4093), (32_768, 32_768), (32_768, 16_384), (16_384, 2)] {
             let mut input = vec![0.; n];
             for (i, v) in input[..used].iter_mut().enumerate() {
                 let angle = std::f64::consts::TAU * i as f64 / used as f64;

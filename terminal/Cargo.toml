@@ -40,10 +40,19 @@ makepad-wm-api = { path = "../../../libs/wm_api" }
 # The environment its shell starts with (child_env::scrub).
 makepad-app-registry = { path = "../../../libs/app_registry" }
 
+# The shell of a machine without a Linux guest (src/native_shell.rs).
+[target.'cfg(makepad_os)'.dependencies]
+makepad-msh-core = { path = "../../../libs/msh_core" }
+makepad-msh-splash = { path = "../../../libs/msh_splash" }
+
 [target.'cfg(windows)'.dependencies.windows]
 package = "makepad-windows-sys"
 path = "../../../libs/windows/sys"
 version = "0.1.0"
+
+[dev-dependencies]
+makepad-msh-core = { path = "../../../libs/msh_core" }
+makepad-msh-splash = { path = "../../../libs/msh_splash" }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)'] }

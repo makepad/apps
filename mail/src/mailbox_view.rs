@@ -5695,7 +5695,7 @@ mod tests {
                     assert_eq!(req.method, "POST");
                     assert_eq!(req.body, b"allow=yes");
                     reply.status = 303;
-                    reply.headers.push(("Location".into(), self.callback.clone()));
+                    reply.headers.push(("Location".into(), self.callback.as_str().into()));
                 } else {
                     return Err(NetError::NoMockRoute);
                 }
@@ -5834,7 +5834,7 @@ mod tests {
                 assert_eq!(req.body, b"allow=yes");
                 reply.status = 303;
                 let callback = self.callback.lock().unwrap().clone().expect("the sign-in's callback is known");
-                reply.headers.push(("Location".into(), callback));
+                reply.headers.push(("Location".into(), callback.into()));
             } else {
                 return Err(NetError::NoMockRoute);
             }

@@ -16,9 +16,13 @@ let Plate = SolidView{align: Align{x: 0.5 y: 0.5} show_bg: true
     }}
 }
 let ModePill = Pill{padding: Inset{left: 6 right: 6}}
+// Nine of them stand in a row on the built-in screen.
+let ModeTab = Pill{padding: Inset{left: 5 right: 5} draw_text.text_style: theme.font_regular{font_size: 10.5}}
 let StepPill = Pill{width: 34 padding: 0}
 // Chips of one height that wrap in a narrow pane; the names among them stand in the middle.
 let Chips = View{width: Fill height: Fit flow: Right{wrap: true} spacing: 4 wrap_spacing: 4 align: Align{y: 0.5}}
+// Controls that stay on one line.
+let Group = View{width: Fit height: Fit flow: Right spacing: 4 align: Align{y: 0.5}}
 let Name = Plain{width: 50 height: Fit margin: Inset{top: 4}}
 // The app arranges the bars, the drawer and the soft keys for the pane's size.
 mod.widgets.UsbGadgetWorkspace = SolidView{
@@ -30,18 +34,19 @@ mod.widgets.UsbGadgetWorkspace = SolidView{
             Ink{padding: 0 margin: Inset{left: 2 right: 2} draw_text.color: #xc4a5ff draw_text.text_style: theme.font_bold{font_size: 12} text: "USB"}
             Plate{width: Fit{min: 138} height: 28 padding: Inset{left: 10 right: 10} usb_status := Plain{text: "Detached"}}
             usb_connect := Pill{width: 86 padding: 0 text: "Connect"}
-            usb_debug := Pill{text: "Bus Debug"}
+            usb_debug := Pill{text: "Debug" a11y_name: "Bus Debug"}
         }
-        usb_mode_bar := View{width: Fill height: Fit padding: Inset{left: 8 right: 8 top: 5 bottom: 5} spacing: 4 wrap_spacing: 5
+        usb_mode_bar := View{width: Fill height: Fit padding: Inset{left: 8 right: 8 top: 5 bottom: 5} spacing: 3 wrap_spacing: 5
             flow: Right{wrap: true}
-            usb_piano := ModePill{text: "Piano" a11y_name: "MIDI piano"}
-            usb_keyboard := ModePill{text: "Keyboard"}
-            usb_touchpad := ModePill{text: "Touchpad"}
-            usb_gamepad := ModePill{text: "Gamepad"}
-            usb_serial := ModePill{text: "Serial"}
-            usb_media := ModePill{text: "Media"}
-            usb_composite := ModePill{text: "Composite"}
-            usb_passthrough := ModePill{text: "Passthrough"}
+            usb_piano := ModeTab{text: "Piano" a11y_name: "MIDI piano"}
+            usb_keyboard := ModeTab{text: "Keyboard"}
+            usb_touchpad := ModeTab{text: "Touchpad"}
+            usb_gamepad := ModeTab{text: "Gamepad"}
+            usb_serial := ModeTab{text: "Serial"}
+            usb_media := ModeTab{text: "Media"}
+            usb_composite := ModeTab{text: "Composite"}
+            usb_audio_device := ModeTab{text: "Audio" a11y_name: "USB audio device"}
+            usb_passthrough := ModeTab{text: "Passthrough"}
         }
     }
     usb_body := View{width: Fill height: Fill flow: Right
@@ -74,9 +79,45 @@ mod.widgets.UsbGadgetWorkspace = SolidView{
                         usb_show_out := ModePill{text: "OUT"} usb_show_stall := ModePill{text: "STALL"} usb_show_ep := ModePill{text: "EP any"}
                         usb_show_gap := View{width: 12 height: 1}
                         usb_sync := ModePill{text: "Sync on Scope" a11y_name: "Sync on Scope"} usb_hold := ModePill{text: "Pause"} usb_packets_clear := ModePill{text: "Clear"}
+                        usb_forward_audio := ModePill{text: "Audio" a11y_name: "Show forwarded audio"}
                     }
                     usb_packet_log := UsbPacketLog{}
                     usb_packet_detail := View{width: Fill height: 148 UsbPacketDetail{}}
+                }
+            }
+            usb_audio := View{visible: false width: Fill height: Fill flow: Right spacing: 8 padding: Inset{left: 8 right: 8 top: 2 bottom: 8}
+                usb_audio_side := View{width: 330 height: Fill flow: Down spacing: 5
+                    Row{height: 34 spacing: 4
+                        usb_audio_title := SectionTitle{width: Fill text: "Audio streams"}
+                        usb_audio_tab_sources := Pill{visible: false text: "Sources"} usb_audio_tab_monitor := Pill{visible: false text: "Monitor"}
+                        usb_audio_gap := View{visible: false width: Fill height: 1}
+                        usb_audio_packets := Pill{visible: false text: "Packets"}
+                    }
+                    usb_audio_sources := View{width: Fill height: Fill usb_audio_list := UsbAudioList{}}
+                    usb_audio_monitor := View{width: Fill height: Fit flow: Down spacing: 5
+                        Chips{
+                            usb_audio_from := ModePill{text: "From: in focus" a11y_name: "Monitored stream"}
+                            usb_audio_card := ModePill{text: "USB DAC: off" a11y_name: "Monitor on USB DAC"}
+                            Group{usb_audio_generator := ModePill{text: "GEN OUT" a11y_name: "Monitor on GEN OUT"}
+                                usb_audio_less := StepPill{text: "−" a11y_name: "Lower level"} View{width: 62 height: 34 align: Align{x: 0.5 y: 0.5} usb_audio_level := Plain{text: "1 Vpp"}} usb_audio_more := StepPill{text: "+" a11y_name: "Higher level"}}
+                            usb_audio_direct := ModePill{text: "Offset DAC"}
+                            Group{usb_audio_left := StepPill{text: "L" a11y_name: "Left"} usb_audio_right := StepPill{text: "R" a11y_name: "Right"}
+                                usb_audio_sum := ModePill{text: "L+R"} usb_audio_difference := ModePill{text: "L−R"}}
+                            usb_audio_pinned := ModePill{text: "Own core" a11y_name: "Pin to a core"}
+                            usb_audio_play := Pill{width: 62 padding: 0 text: "Play"}
+                            Group{usb_audio_probe := ModePill{text: "Hardware Probe"} usb_audio_probe_channel := ModePill{text: "on CH1" a11y_name: "Probe channel"}}
+                        }
+                        usb_audio_state := Mono{width: Fill}
+                        usb_audio_note := Ink{visible: false width: Fill padding: 0 draw_text.wrap: Words draw_text.color: #xffcb8b draw_text.text_style.font_size: 11}
+                    }
+                }
+                View{width: Fill height: Fill flow: Down spacing: 5
+                    Chips{
+                        usb_audio_spectrum := ModePill{text: "Spectrum"} usb_audio_waterfall := ModePill{text: "Waterfall"} usb_audio_ridges := ModePill{text: "3D"}
+                        View{width: 10 height: 1}
+                        usb_audio_span := ModePill{text: "20 ms" a11y_name: "Waveform span"} usb_audio_hold := ModePill{text: "Hold"}
+                    }
+                    usb_audio_plot := UsbAudioPlot{}
                 }
             }
             usb_console := View{visible: false width: Fill height: Fill flow: Down

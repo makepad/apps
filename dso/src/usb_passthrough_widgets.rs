@@ -43,26 +43,26 @@ script_mod! {
 
 #[derive(Script, ScriptHook)]
 #[repr(C)]
-struct DrawUsbPlate {
+pub struct DrawUsbPlate {
     #[deref] draw_super: DrawQuad,
     #[live] face: Vec4f,
     #[live] edge: Vec4f,
     #[live] radius: f32,
 }
 impl DrawUsbPlate {
-    fn put(&mut self, cx: &mut Cx2d, x: f64, y: f64, w: f64, h: f64, radius: f64, face: Vec4f, edge: Vec4f) {
+    pub(crate) fn put(&mut self, cx: &mut Cx2d, x: f64, y: f64, w: f64, h: f64, radius: f64, face: Vec4f, edge: Vec4f) {
         (self.face, self.edge, self.radius) = (face, edge, radius as f32);
         self.draw_abs(cx, Rect { pos: dvec2(x, y), size: dvec2(w, h) });
     }
 }
 
 /// The advance of a line, and its height.
-fn size(cx: &mut Cx2d, draw: &DrawText, text: &str) -> Vec2d {
+pub(crate) fn size(cx: &mut Cx2d, draw: &DrawText, text: &str) -> Vec2d {
     let s = draw.layout(cx, 0., 0., None, false, Align::default(), text).size_in_lpxs;
     dvec2(f64::from(s.width), f64::from(s.height))
 }
 /// A line from `x`, centred on `y`, cut where its room ends.
-fn write(cx: &mut Cx2d, draw: &mut DrawText, x: f64, y: f64, room: f64, ink: Vec4f, text: &str) -> f64 {
+pub(crate) fn write(cx: &mut Cx2d, draw: &mut DrawText, x: f64, y: f64, room: f64, ink: Vec4f, text: &str) -> f64 {
     let mut s = size(cx, draw, text);
     draw.color = ink;
     if s.x <= room {
@@ -81,7 +81,7 @@ fn write(cx: &mut Cx2d, draw: &mut DrawText, x: f64, y: f64, room: f64, ink: Vec
         keep -= 1;
     }
 }
-fn skin(cx: &Cx2d) -> Option<Skin> {
+pub(crate) fn skin(cx: &Cx2d) -> Option<Skin> {
     Some(Skin::new(cx.get_global_ref::<Instrument>()?.theme))
 }
 

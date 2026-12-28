@@ -183,4 +183,56 @@ mod tests {
             assert!(!app.panel.widget(&cx, ids!(usb_connect)).visible() && !app.panel.widget(&cx, ids!(usb_deck)).visible());
         }
     }
+
+    #[test]
+    fn the_audio_view_fits_every_pane() {
+        use crate::{usb_audio_panel::Tab, usb_gadget_deck::Mode};
+        let (mut cx, mut app) = panel_app();
+        let mut frame = test_frame(&mut cx);
+        let rect = |cx: &Cx, app: &App, id: LiveId| app.panel.widget(cx, &[id]).area().rect(cx);
+        cx.with_vm(|vm| script_eval!(vm, { mod.dso.usb_device_open(true, "audio") }));
+        assert!(inst(&mut cx).usb_gadget.deck.mode == Mode::Audio);
+        // Its own threads bring the simulated host's stream.
+        let end = Instant::now() + Duration::from_secs(5);
+        while inst(&mut cx).usb_gadget.audio.streams().is_empty() {
+            assert!(Instant::now() < end);
+            inst(&mut cx).usb_gadget.service();
+            std::thread::yield_now();
+        }
+        app.tick(&mut cx, true);
+        for (layout, analog, tab) in [(ChannelLayout::Grid, false, Tab::Sources), (ChannelLayout::Grid, true, Tab::Sources), (ChannelLayout::Grid, true, Tab::Monitor),
+            (ChannelLayout::Rows, true, Tab::Sources), (ChannelLayout::Rows, true, Tab::Monitor)] {
+            inst(&mut cx).usb_gadget.audio.tab = tab;
+            let panes = Panes::new(layout, LCD, analog, false, true, true);
+            app.show_panes(&mut cx, panes);
+            // The bars wrap in a narrow pane; their height is known once they are drawn.
+            for _ in 0..2 {
+                app.fit_usb(&mut cx, panes);
+                cx.redraw_all();
+                frame(&mut cx, &app.panel);
+            }
+            let pane = rect(&cx, &app, id!(usb_gadget_workspace));
+            let tabs = analog;
+            for (id, shown, least) in [(id!(usb_audio_device), true, 30.), (id!(usb_audio_plot), true, 170.), (id!(usb_audio_spectrum), true, 30.), (id!(usb_audio_hold), true, 30.),
+                (id!(usb_audio_list), !tabs || tab == Tab::Sources, 100.), (id!(usb_audio_generator), !tabs || tab == Tab::Monitor, 30.),
+                (id!(usb_audio_more), !tabs || tab == Tab::Monitor, 30.), (id!(usb_audio_difference), !tabs || tab == Tab::Monitor, 30.),
+                (id!(usb_audio_probe), !tabs || tab == Tab::Monitor, 30.), (id!(usb_audio_probe_channel), !tabs || tab == Tab::Monitor, 30.),
+                (id!(usb_audio_state), !tabs || tab == Tab::Monitor, 8.), (id!(usb_audio_tab_monitor), tabs, 30.)] {
+                let group = [id!(usb_audio_list)].contains(&id);
+                assert_eq!(app.panel.widget(&cx, &[if group { id!(usb_audio_sources) } else if shown { id } else { id!(usb_audio_monitor) }]).visible(),
+                    if group || shown { shown } else { tab == Tab::Monitor && tabs || !tabs }, "{layout:?} {analog} {tab:?} {id:?}");
+                if !shown {
+                    continue;
+                }
+                let c = rect(&cx, &app, id);
+                assert!(c.size.x > 30. && c.size.y >= least, "{layout:?} {analog} {tab:?} {id:?} {c:?}");
+                assert!(c.pos.x >= pane.pos.x - 0.5 && c.pos.x + c.size.x <= pane.pos.x + pane.size.x + 0.5 && c.pos.y + c.size.y <= pane.pos.y + pane.size.y + 0.5,
+                    "{layout:?} {analog} {tab:?} {id:?} {c:?} {pane:?}");
+            }
+            assert!(!app.panel.widget(&cx, ids!(usb_deck)).visible() && app.panel.widget(&cx, ids!(usb_connect)).visible());
+            let at = rect(&cx, &app, id!(usb_audio_plot)).center();
+            assert!(app.on_usb_control(&mut cx, at));
+        }
+        inst(&mut cx).usb_gadget.shut_down();
+    }
 }

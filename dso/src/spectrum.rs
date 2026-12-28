@@ -16,7 +16,7 @@ use std::{
 
 #[path = "spectrum_fft.rs"]
 mod spectrum_fft;
-pub(crate) use spectrum_fft::RealFft;
+pub(crate) use spectrum_fft::{RealFft, SHORTEST};
 #[path = "spectrum_peaks.rs"]
 mod spectrum_peaks;
 #[path = "spectrum_compare.rs"]

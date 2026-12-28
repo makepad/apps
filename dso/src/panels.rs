@@ -84,7 +84,7 @@ impl Panel {
         if self.name == LOGIC.name { logic_plot::script_mod(vm); }
         if self.name == BUS.name { bus_timeline::script_mod(vm); }
         if self.name == AUDIO.name { audio_plot::script_mod(vm); }
-        if self.name == USB.name { usb_gadget_widgets::script_mod(vm); usb_passthrough_widgets::script_mod(vm); }
+        if self.name == USB.name { usb_gadget_widgets::script_mod(vm); usb_passthrough_widgets::script_mod(vm); usb_audio_plot::script_mod(vm); }
         if self.name == REPLAY.name { replay_plot::script_mod(vm); }
         if self.name == NETWORK.name || self.name == PAIR.name {
             let widgets = vm.module(id!(widgets));

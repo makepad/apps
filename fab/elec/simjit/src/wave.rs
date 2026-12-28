@@ -85,8 +85,8 @@ fn build(plan: &WavePlan, ops: u32) -> Option<Func> {
 
     let mut f = Func::new("wave".into(), 0);
     let [samples, consts, a, u, y, b] = std::array::from_fn(|_| f.vreg(Cls::I));
-    f.params.extend([samples, consts, a, u, y, b]);
-    f.rets.push(Cls::I);
+    f.params.extend([samples, consts, a, u, y, b].into_iter().map(relax_backend::rir::Param::from));
+    f.push_ret(Cls::I);
     let entry = f.block();
     let sample = f.block();
     let done = f.block();

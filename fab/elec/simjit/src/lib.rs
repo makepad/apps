@@ -158,8 +158,8 @@ fn build(plan: &LuPlan, tail_only: bool) -> Option<Func> {
     let name = if tail_only { "refactor_tail" } else { "sparse_lu" };
     let mut f = Func::new(name.into(), 0);
     let [op, vals, slots, recip, b, w] = std::array::from_fn(|_| f.vreg(Cls::I));
-    f.params.extend([op, vals, slots, recip, b, w]);
-    f.rets.push(Cls::I);
+    f.params.extend([op, vals, slots, recip, b, w].into_iter().map(relax_backend::rir::Param::from));
+    f.push_ret(Cls::I);
     let entry = f.block();
     let vals = Array { base: vals, len: plan.vals };
     let slots = Array { base: slots, len: plan.slots };
@@ -211,7 +211,7 @@ impl Builder {
 
     fn ret(&mut self, result: i64) {
         let v = self.value(Cls::I, |d| Inst::Iconst(d, result));
-        self.term(Term::Ret(vec![v]));
+        self.term(Term::Ret1(v));
     }
 
     fn float(&mut self, x: f64) -> VReg {

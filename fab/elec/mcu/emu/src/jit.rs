@@ -90,8 +90,8 @@ impl UnitBuilder {
         let pc_raw = f.vreg(Cls::I);
         let pc = f.vreg(Cls::I);
         let dispatch = f.block();
-        f.params.extend([ctx, pc_raw]);
-        f.rets.push(Cls::I);
+        f.params.extend([ctx, pc_raw].into_iter().map(Into::into));
+        f.push_ret(Cls::I);
         Self {
             f,
             current,
@@ -156,7 +156,7 @@ impl UnitBuilder {
 
     /// Ends the current block by returning `value` (an integer register) as the exit code.
     pub fn ret(&mut self, value: VReg) {
-        self.f.blocks[self.current as usize].term = Term::Ret(vec![value]);
+        self.f.blocks[self.current as usize].term = Term::Ret1(value);
     }
 
     /// Ends the current block by entering the dispatch again at guest PC `pc` (a 32-bit value
@@ -176,7 +176,8 @@ impl UnitBuilder {
     /// Emits a host helper call and returns its single integer result register.
     pub fn call(&mut self, helper: Sym, args: &[VReg]) -> VReg {
         let result = self.f.vreg(Cls::I);
-        self.emit(Inst::Call(Callee::Host(helper), args.to_vec(), vec![result]));
+        let call = self.f.ops.call(Callee::Host(helper), args, [result]);
+        self.emit(call);
         result
     }
 
@@ -189,7 +190,7 @@ impl UnitBuilder {
         let block = self.block();
         self.switch_to(block);
         let result = self.iconst(i64::from(code));
-        self.f.blocks[block as usize].term = Term::Ret(vec![result]);
+        self.f.blocks[block as usize].term = Term::Ret1(result);
         self.switch_to(previous);
         self.exits.push((code, block));
         block

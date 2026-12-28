@@ -303,7 +303,6 @@ script_mod! {
                 ScanView := FabScanView{}
                 Force := FabForcePanel{}
                 Analysis := FabAnalysisPanel{}
-                Ai := FabAiPanel{}
                 Board := BoardPane{
                     flags +: {radius: fab.radius radius_lg: fab.radius_lg}
                     // The Board canvas's one tool strip, down its left edge
@@ -735,6 +734,8 @@ script_mod! {
         // bar's left end (a layer of the shell, so the workspace's flow never moves it; it takes
         // presses before the dock).
         area_nubs := mod.widgets.FabAreaNotches{}
+        // the AI chat floating over the 3D view: a pill that unfolds with the focus
+        ai_float := mod.widgets.FabAiFloat{}
         // the printer camera floating over the window (the Camera panel's Floating)
         camera_float := mod.widgets.FabCameraFloat{}
         keymap_help := FabKeymapHelp{}
@@ -761,6 +762,7 @@ const ADD_MENU: LiveId = live_id!(area_add_menu);
 const VIEW_DESIGN: LiveId = live_id!(area_view_design);
 const VIEW_PRINT: LiveId = live_id!(area_view_print);
 const VIEW_ANALYSIS: LiveId = live_id!(area_view_analysis);
+const VIEW_MONITOR: LiveId = live_id!(area_view_monitor);
 const VIEW_PRODUCT: LiveId = live_id!(area_view_product);
 const TOOLS: LiveId = live_id!(area_tools);
 
@@ -769,17 +771,19 @@ const TOOLS: LiveId = live_id!(area_tools);
 enum ViewportMenuMode {
     Design,
     Print,
+    Monitor,
     Analysis,
     Product,
 }
 
 impl ViewportMenuMode {
-    const ALL: [Self; 4] = [Self::Design, Self::Analysis, Self::Print, Self::Product];
+    const ALL: [Self; 5] = [Self::Design, Self::Analysis, Self::Print, Self::Monitor, Self::Product];
 
     fn id(self) -> LiveId {
         match self {
             Self::Design => VIEW_DESIGN,
             Self::Print => VIEW_PRINT,
+            Self::Monitor => VIEW_MONITOR,
             Self::Analysis => VIEW_ANALYSIS,
             Self::Product => VIEW_PRODUCT,
         }
@@ -789,6 +793,7 @@ impl ViewportMenuMode {
         match self {
             Self::Design => "Design",
             Self::Print => "Print",
+            Self::Monitor => "Monitor",
             Self::Analysis => "Analysis",
             Self::Product => "Product",
         }
@@ -803,6 +808,8 @@ impl ViewportMenuMode {
             Self::Product
         } else if state.analysis_mode() {
             Self::Analysis
+        } else if state.ui.in_mode(PlateMode::Monitor) {
+            Self::Monitor
         } else if state.modeling() {
             Self::Design
         } else {
@@ -833,6 +840,13 @@ impl ViewportMenuMode {
                 cx.action(ShellAction::SetRenderMode(RenderMode::Slice));
                 if state.is_none_or(|s| !s.ui.on_screen(Editor::Slicer)) {
                     cx.action(ShowPanel(Editor::Slicer));
+                }
+            }
+            Self::Monitor => {
+                cx.action(ShellAction::SetModeling(false));
+                cx.action(ShellAction::SetPlateMode(PlateMode::Monitor));
+                if state.is_some_and(|s| s.print.test_mode) {
+                    cx.action(crate::print::PrintAction::TestMode(false));
                 }
             }
             Self::Analysis => {
@@ -1206,9 +1220,6 @@ pub struct FabShell {
     /// (the draw that brings the editor forward, or makes it).
     #[rust]
     library_search: bool,
-    /// Opening or toggling the AI editor asks its composer input to take focus after the next draw.
-    #[rust]
-    focus_ai: bool,
     /// The window's width at the last draw.
     #[rust]
     width: f64,
@@ -2752,7 +2763,13 @@ impl FabShell {
         if let Some(mut nubs) = self.view.widget(cx, ids!(area_nubs)).borrow_mut::<FabAreaNotches>() {
             // A maximized or animating area shows no sibling or sash to split or join with: no corners.
             nubs.set_corners_enabled(cx, !self.compact && effective_max.is_none() && self.collapse_anim.is_none());
-            nubs.set_areas(cx, dock, areas);
+            nubs.set_areas(cx, dock.clone(), areas);
+        }
+        // the AI chat sits over the lead 3D view, where one shows
+        let over = self.areas.as_ref().filter(|_| self.page.is_none())
+            .and_then(|tree| Some(tree.instance(tree.lead_plate_area(effective_max)?)?.tab()));
+        if let Some(mut ai) = self.view.widget(cx, ids!(ai_float)).borrow_mut::<crate::ui::ai_panel::FabAiFloat>() {
+            ai.set_over(cx, dock, over);
         }
         self.sync_focus(cx);
     }
@@ -3852,20 +3869,6 @@ impl Widget for FabShell {
             }
         }
         self.view.handle_event(cx, event, scope);
-        // Keep the resident AI dock panel's engine pumped on background events even when its tab
-        // is closed or stacked behind another editor.
-        if matches!(event, Event::Signal | Event::NextFrame(_) | Event::Timer(_) | Event::Actions(_))
-            && !self.is_closing_tab(Editor::Ai.tab())
-            && scope.data.get::<AppState>().is_none_or(|s| !s.ui.on_screen(Editor::Ai))
-        {
-            let resident_ai = {
-                let dock = self.view.dock(cx, ids!(main.dock));
-                dock.borrow_mut().and_then(|mut d| d.items().get(&Editor::Ai.tab()).map(|(_, body)| body.clone()))
-            };
-            if let Some(body) = resident_ai {
-                body.handle_event(cx, event, scope);
-            }
-        }
 
         if let Event::Actions(actions) = event {
             // the temporary layout's strip: Keep moves it into the row, Back drops it
@@ -3948,8 +3951,7 @@ impl Widget for FabShell {
                 Some(ShellAction::ToggleAi) => state.is_some_and(|s| s.ui.ai_visible()),
                 _ => false,
             }) {
-                self.focus_editor = Some(Editor::Ai);
-                self.focus_ai = true;
+                self.focus_ai_input(cx);
             }
             // An electronics view's focus, plain or from its widget: the board pane answers it.
             for a in actions.iter() {
@@ -4174,10 +4176,6 @@ impl Widget for FabShell {
             let library = self.view.dock(cx, ids!(main.dock)).item(Editor::Library.tab());
             library.widget(cx, ids!(library.search)).set_key_focus(cx);
         }
-        if self.focus_ai && scope.data.get::<AppState>().is_some_and(|s| s.ui.on_screen(Editor::Ai)) {
-            self.focus_ai = false;
-            self.focus_ai_input(cx);
-        }
         let chip = scope.data.get::<AppState>().and_then(|s| s.ui.drop_chip.clone());
         self.draw_drop_chip(cx, chip.as_ref());
         DrawStep::done()
@@ -4185,23 +4183,18 @@ impl Widget for FabShell {
 }
 
 impl FabShell {
-    /// Returns the resident `AiChatPanel` inside Fab's docked `FabAiPanel` (`Editor::Ai`),
-    /// instantiating the dock item lazily on first access so the conversation and engine stay
-    /// resident across tab closes and workspace switches.
+    /// The `AiChatPanel` inside the floating AI chat, resident whether it is unfolded or not.
     pub fn ai_panel(&self, cx: &mut Cx) -> Option<WidgetRef> {
-        let dock = self.view.dock(cx, ids!(main.dock));
-        let body = dock.item_or_create(cx, Editor::Ai.tab(), Editor::Ai.kind())?;
-        let chat = body.widget(cx, ids!(chat));
+        let float = self.view.widget(cx, ids!(ai_float));
+        let chat = float.borrow::<crate::ui::ai_panel::FabAiFloat>()?.chat(cx);
         (!chat.is_empty()).then_some(chat)
     }
 
-    /// Focuses the composer input of Fab's docked AI assistant (`Editor::Ai`).
+    /// The AI chat's composer takes the keyboard, once the unfolding chat shows it.
     pub fn focus_ai_input(&self, cx: &mut Cx) {
-        let dock = self.view.dock(cx, ids!(main.dock));
-        let body = dock.item(Editor::Ai.tab());
-        if let Some(ai) = body.borrow::<crate::ui::ai_panel::FabAiPanel>() {
-            ai.focus_input(cx);
-        };
+        if let Some(mut float) = self.view.widget(cx, ids!(ai_float)).borrow_mut::<crate::ui::ai_panel::FabAiFloat>() {
+            float.focus_input(cx);
+        }
     }
 
     /// The Schematic's Library float shows only while no Library editor is on screen (it is the

@@ -1270,7 +1270,7 @@ pub struct PrintState {
     /// changes take less time there: kept until a better choice replaces them, the colour is
     /// saved to a tray, or the printer's heads change.
     pub head_moves: Vec<colours::Moved>,
-    /// The Print button was pressed: the confirm card shows (nothing is sent yet) until Cancel,
+    /// Prepare print was pressed: the confirm card shows (nothing is sent yet) until Cancel,
     /// Start print or Stop.
     pub confirm_print: Option<PrintConfirm>,
     /// Counts the presses of Print: each one brings the confirm card back into view.

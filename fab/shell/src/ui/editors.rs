@@ -96,7 +96,7 @@ pub enum Editor {
     Journal,
     /// Consolidated analysis editor: Slice, Strength, Force and Mechanics in folding sections.
     Analysis,
-    /// Fab's docked AI assistant editor (`FabAiPanel`).
+    /// Retired: the AI chat floats over the 3D view (`FabAiFloat`). Kept so saved layouts still read.
     Ai,
 }
 
@@ -116,10 +116,9 @@ pub enum Family {
 
 /// The area menu's groups (Blender's editor-type menu): a heading and its editors, in order.
 /// Experimental's editors are offered only while View › Experimental has their family on.
-pub const MENU: [(&str, &[Editor]); 6] = [
+pub const MENU: [(&str, &[Editor]); 5] = [
     ("3D views", &[Editor::Viewport]),
     ("Plate data", &[Editor::Plates, Editor::Code]),
-    ("Assistant", &[Editor::Ai]),
     ("Print", &[Editor::Slicer, Editor::Overrides, Editor::Printer]),
     ("Electronics", &[Editor::Circuit, Editor::Board, Editor::Library, Editor::Checks, Editor::Requirements, Editor::Bom, Editor::Bench, Editor::BoardControls, Editor::Scope, Editor::Transport, Editor::Firmware]),
     ("Experimental", &[Editor::Arm, Editor::ArmCell, Editor::ArmCompare, Editor::Scan, Editor::ScanView]),
@@ -265,7 +264,7 @@ impl Editor {
 
     /// An editor no area shows any more (it went into another), kept for the layouts that name it.
     pub fn retired(self) -> bool {
-        matches!(self, Editor::Device | Editor::Parts | Editor::Part | Editor::Parameters | Editor::Paint | Editor::Camera | Editor::Calibrate | Editor::Jobs | Editor::Settings | Editor::TestPrints | Editor::Performance | Editor::Journal | Editor::Steps | Editor::Slice | Editor::Strength | Editor::Force | Editor::Mechanics | Editor::Analysis | Editor::ModelSources)
+        matches!(self, Editor::Device | Editor::Parts | Editor::Part | Editor::Parameters | Editor::Paint | Editor::Camera | Editor::Calibrate | Editor::Jobs | Editor::Settings | Editor::TestPrints | Editor::Performance | Editor::Journal | Editor::Steps | Editor::Slice | Editor::Strength | Editor::Force | Editor::Mechanics | Editor::Analysis | Editor::ModelSources | Editor::Ai)
     }
 
     pub fn of_kind(kind: LiveId) -> Option<Editor> {

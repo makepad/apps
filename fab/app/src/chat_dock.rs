@@ -1,11 +1,11 @@
-//! Fab's native AI dock coordinator: connects the `fab.*` service ports, conversation turn
+//! Fab's native AI chat coordinator: connects the `fab.*` service ports, conversation turn
 //! tracking, undo/layout buttons, viewport annotation marks, voice dictation, and F10 / `/ai`
-//! requests directly to `FabShell`'s docked `Editor::Ai` (`FabAiPanel`) — completely detached from
+//! requests directly to `FabShell`'s floating chat (`FabAiFloat`) — completely detached from
 //! `makepad_app_shell`'s external splitter drawer.
 
 use makepad_ai_services::engine::{ModelImage, ServiceRegistry};
 use makepad_ai_services::port::{AiServicePort, PortEvent};
-use makepad_ai_services::state::{EngineState, Entry, LineFate};
+use makepad_ai_services::state::{EngineState, Entry, LineFate, ToolStatus};
 use makepad_ai_services::wire::{CallOrigin, ServiceManifest, TaskCard, ToolResult};
 use makepad_ai_services::{Suggestion, Target};
 use makepad_app_aichat::attach::Source;
@@ -160,7 +160,7 @@ pub enum ChatOut {
     Propose { app: String, tool: String, prefill: String },
     Say(String),
     SayTracked { receipt: u64, words: String },
-    /// Send a tracked prompt directly to the resident AI engine without popping open the AI tab.
+    /// Send a tracked prompt to the resident AI engine without unfolding the chat.
     SayTrackedQuiet { receipt: u64, words: String },
 }
 
@@ -365,7 +365,7 @@ impl ChatDock {
         heard
     }
 
-    /// Resolve the resident `AiChatPanel` inside `FabShell`'s Dock (`Editor::Ai`).
+    /// Resolve the resident `AiChatPanel` inside `FabShell`'s floating chat.
     pub fn panel(&mut self, cx: &mut Cx, window: &WidgetRef) -> Option<WidgetRef> {
         if let Some(panel) = &self.panel {
             if !panel.is_empty() {
@@ -426,6 +426,8 @@ pub trait ChatHost {
     fn chat_refused(&mut self, _cx: &mut Cx, _tool: &str, _call_id: &str, _raw_args: &str, _reason: &str, _caller: ChatCaller) {}
     fn chat_turn_started(&mut self, _cx: &mut Cx, _turn: u64) {}
     fn chat_said(&mut self, _cx: &mut Cx, _receipt: u64, _said: ChatSaid) {}
+    /// Whether a call waits for the person's answer.
+    fn chat_waits(&mut self, _cx: &mut Cx, _waits: bool) {}
     fn chat_turn_action(&mut self, _cx: &mut Cx, _turn: u64, _id: &str) {}
     fn chat_answer(&mut self, call_id: &str, id: u64) -> Option<ToolResult>;
     fn chat_progress(&self, id: u64) -> Option<(String, u16)>;
@@ -466,7 +468,7 @@ pub trait ChatHost {
     }
 }
 
-/// Show or hide Fab's docked `Editor::Ai` tab.
+/// Unfold or fold the floating chat.
 pub fn set_open<H: ChatHost>(host: &mut H, cx: &mut Cx, open: bool) {
     host.chat_set_open(cx, open);
     let shown = host.chat_is_open();
@@ -475,12 +477,6 @@ pub fn set_open<H: ChatHost>(host: &mut H, cx: &mut Cx, open: bool) {
     cx.global::<AiSlotRequests>().is_open = shown;
     if shown {
         dock.checked = 0.0;
-        let window = host.chat_window();
-        if let Some(panel) = host.chat_dock().panel(cx, &window) {
-            if let Some(chat) = panel.borrow::<AiChatPanel>() {
-                chat.focus_input(cx);
-            }
-        }
     }
     host.chat_shown(cx);
     cx.redraw_all();
@@ -562,7 +558,7 @@ pub fn retarget<H: ChatHost>(host: &mut H, cx: &mut Cx) -> Option<WidgetRef> {
 
 pub fn pump<H: ChatHost>(host: &mut H, cx: &mut Cx) {
     link(host, cx);
-    // Keep Window's external F10 overlay permanently detached: Fab owns AI inside its Dock.
+    // Keep Window's external F10 overlay permanently detached: the chat is the shell's own.
     if !cx.global::<AiSlotRequests>().docked {
         cx.global::<AiSlotRequests>().docked = true;
     }
@@ -604,7 +600,7 @@ pub fn pump<H: ChatHost>(host: &mut H, cx: &mut Cx) {
         }
     }
     drain_outbox(host, cx, &panel);
-    // Fab's Dock workspace tree is the single source of truth for whether the AI editor shows.
+    // `UiState::ai_open` is the single source of truth for whether the chat is unfolded.
     let shown = host.chat_is_open();
     if shown != host.chat_dock().open {
         let dock = host.chat_dock();
@@ -613,7 +609,9 @@ pub fn pump<H: ChatHost>(host: &mut H, cx: &mut Cx) {
         cx.global::<AiSlotRequests>().is_open = shown;
         host.chat_shown(cx);
     }
-    if !shown {
+    // Folded, the chat still says on its pill what the next line would be about; one never yet
+    // unfolded has no engine to tell.
+    if !shown && panel.borrow::<AiChatPanel>().is_none_or(|chat| chat.state().is_none()) {
         return;
     }
     let now = cx.seconds_since_app_start();
@@ -633,7 +631,7 @@ pub fn pump<H: ChatHost>(host: &mut H, cx: &mut Cx) {
     }
     pump_marks(host, cx, &panel);
     let dock = host.chat_dock();
-    if dock.look.grab.is_some() || now - dock.looked >= LOOK_EVERY {
+    if shown && (dock.look.grab.is_some() || now - dock.looked >= LOOK_EVERY) {
         dock.looked = now;
         pump_look(host, cx, &panel);
     }
@@ -800,12 +798,15 @@ fn run_calls<H: ChatHost>(host: &mut H, cx: &mut Cx) {
 }
 
 fn follow_log<H: ChatHost>(host: &mut H, cx: &mut Cx, panel: &WidgetRef) {
-    let heard = {
+    let (heard, waits) = {
         let Some(chat) = panel.borrow::<AiChatPanel>() else { return };
         let Some(state) = chat.state() else { return };
-        host.chat_dock().read_log(state)
+        let waits = state.status.is_busy() && state.entries.iter().rev().take_while(|e| !matches!(e, Entry::User { .. }))
+            .any(|e| matches!(e, Entry::Tool(t) if matches!(t.status, ToolStatus::Confirm)));
+        (host.chat_dock().read_log(state), waits)
     };
     tell(host, cx, heard);
+    host.chat_waits(cx, waits);
 }
 
 fn tell<H: ChatHost>(host: &mut H, cx: &mut Cx, heard: Vec<Heard>) {

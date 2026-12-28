@@ -206,7 +206,6 @@ script_mod! {
         Jobs := Notch{tip +: {text: "Jobs" chip +: {a11y: {label: "Jobs: area menu"} draw_icon +: {svg: crate_resource("self://resources/icons/layers.svg")}}}}
         ModelSources := Notch{tip +: {text: "Model sources" chip +: {a11y: {label: "Model sources: area menu"} draw_icon +: {svg: crate_resource("self://resources/icons/import.svg")}}}}
         Analysis := Notch{tip +: {text: "Analysis" chip +: {a11y: {label: "Analysis: area menu"} draw_icon +: {svg: crate_resource("self://resources/icons/section.svg")}}}}
-        Ai := Notch{tip +: {text: "AI assistant" chip +: {a11y: {label: "AI assistant: area menu"} draw_icon +: {svg: crate_resource("self://resources/icons/spark.svg")}}}}
     }
 }
 
@@ -337,7 +336,7 @@ pub(crate) fn in_toolbar(kind: LiveId) -> bool {
     matches!(
         Editor::of_kind(kind),
         Some(Plates | Parts | Part | Slicer | Settings | Printer | Calibrate | Mechanics | Features | Slice | Arm | Scan | Force
-            | Overrides | TestPrints | Strength | Analysis | Library | Checks | BoardControls | Paint | Jobs | Code | Viewport | Device | Ai)
+            | Overrides | TestPrints | Strength | Analysis | Library | Checks | BoardControls | Paint | Jobs | Code | Viewport | Device)
     )
 }
 

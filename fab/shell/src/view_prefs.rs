@@ -15,6 +15,7 @@
 //! Mesh behind for the next run on that box.
 
 use crate::api::{Lighting, MechContact, Modelling, Overlays, PartLook, Shading, SlicedDetail, TracedDetail};
+use crate::ui::ai_panel::AiCard;
 use fab_sdf_tiles::trace::DragDetail;
 use makepad_math::makepad_micro_serde::{DeJson, SerJson};
 use std::path::PathBuf;
@@ -84,6 +85,7 @@ pub struct ViewPrefs {
     pub modelling: Modelling,
     pub invert_wheel: bool,
     pub part_side_w: Option<f64>,
+    pub ai_card: AiCard,
     pub arm: bool,
     pub scan: bool,
     pub workspaces: crate::workspaces::Workspaces,
@@ -116,6 +118,7 @@ impl ViewPrefs {
             nav: v("nav").and_then(crate::api::NavScheme::from_key).unwrap_or_default(),
             invert_wheel: v("invert_wheel") == Some("1"),
             part_side_w: v("part_side_w").and_then(parse_part_side_w),
+            ai_card: v("ai_card").map(parse_ai_card).unwrap_or_default(),
             arm: v("arm") == Some("1"),
             scan: v("scan") == Some("1"),
             workspaces,
@@ -191,18 +194,6 @@ pub fn save_code(shown: bool, width: Option<f64>) {
     }
 }
 
-/// The AI dock panel's remembered width when split on the right.
-pub fn load_ai_width() -> Option<f64> {
-    load("ai_width").and_then(|w| w.trim().parse::<f64>().ok()).filter(|w| w.is_finite() && *w >= 220.0)
-}
-
-/// Remember the AI dock panel's width when closed from a right horizontal split.
-pub fn save_ai_width(width: f64) {
-    if width.is_finite() && width >= 220.0 {
-        save("ai_width", &format!("{width:.0}"));
-    }
-}
-
 /// Normal shows the printed surface (the layer lines).
 pub fn load_surface() -> bool {
     load("surface").as_deref() == Some("1")
@@ -237,6 +228,19 @@ fn parse_part_side_w(value: &str) -> Option<f64> {
 
 pub fn save_part_side_w(width: f64) {
     save("part_side_w", &format!("{width:.0}"));
+}
+
+/// The AI chat's size and place as the person dragged it: width, height, and how far right and
+/// down of its own place; a `-` for a size left alone.
+fn parse_ai_card(value: &str) -> AiCard {
+    let mut at = value.split_whitespace().map(|n| n.parse::<f64>().ok().filter(|n| n.is_finite()));
+    let mut next = || at.next().flatten();
+    AiCard { width: next(), height: next(), shift: makepad_math::dvec2(next().unwrap_or(0.0), next().unwrap_or(0.0)) }
+}
+
+pub fn save_ai_card(card: AiCard) {
+    let size = |n: Option<f64>| n.map_or("-".to_string(), |n| format!("{n:.0}"));
+    save("ai_card", &format!("{} {} {:.0} {:.0}", size(card.width), size(card.height), card.shift.x, card.shift.y));
 }
 
 /// The wheel zooms the other way (Settings › Invert zoom wheel).
@@ -511,6 +515,8 @@ mod tests {
         save_nav(NavScheme::Blender);
         save_invert_wheel(true);
         save_part_side_w(420.0);
+        let ai_card = AiCard { width: Some(520.0), height: None, shift: makepad_math::dvec2(-40.0, -120.0) };
+        save_ai_card(ai_card);
         save_code(false, Some(520.0));
         save_look(PartLook::Mesh);
         save_ortho(true);
@@ -542,6 +548,7 @@ mod tests {
         assert_eq!(state.ui.modelling, Modelling::Exact, "startup restores the saved Exact preference");
         assert!(state.ui.invert_wheel);
         assert_eq!(state.ui.part_side_w, 420.0);
+        assert_eq!(state.ui.ai_card, ai_card);
         assert!(!state.ui.code_shown(), "Design restores without Code split");
         assert_eq!(load_code(), (false, Some(520.0)), "saved code toggle width still loads");
         assert_eq!(state.view.look, PartLook::Mesh);

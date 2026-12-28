@@ -44,11 +44,8 @@ pub enum Origin {
 const TRANSPORT_START_H: f64 = 77.0;
 /// The Program's width beside the plate in a new Design, before the person sizes it.
 pub const CODE_START_W: f64 = 440.0;
-/// The AI assistant's starting dock width when opened on the right edge of a workspace.
-pub const AI_START_W: f64 = 380.0;
-/// The Project browser's starting dock width on the right edge of the startup view (matches
-/// `AI_START_W` so replacing the Project browser with AI chat preserves exact dock geometry).
-pub const PLATES_START_W: f64 = AI_START_W;
+/// The Project browser's starting dock width on the right edge of the startup view.
+pub const PLATES_START_W: f64 = 380.0;
 
 /// Layout for a new Print project: 3D view on the left, docked Slicer + Printers tabs on the right
 /// (Printers active in front) at `PLATES_START_W`.

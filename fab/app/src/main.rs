@@ -190,7 +190,7 @@ script_mod! {
                     spacing: 0
                     margin: 0
                     padding: 0
-                    // The AI assistant is a first-class dock editor (`Editor::Ai`) inside FabShell.
+                    // The AI chat floats over the 3D view inside FabShell (`FabAiFloat`).
                     shell := FabShell{}
                     // what comes and goes: notices, hints, the slice, the jobs, the plate's counts
                     status_bar := mod.widgets.FabStatusBar{}
@@ -10682,7 +10682,7 @@ impl AppMain for App {
                 self.printing.sync_calibration(&mut self.state.print);
                 self.ghosts = Some(ghost::GhostWorker::start(cx, self.printing.machine().expect("Fab defaults have a valid machine").clone(), modelling_of(self.state.ui.modelling)));
                 live_slice::set_print_setup(self.printing.check_setup(&self.state.print));
-                // Detach Window's external F10 AI overlay: Fab owns the assistant inside its Dock.
+                // Detach Window's external F10 AI overlay: Fab's chat floats over its 3D view.
                 {
                     let req = cx.global::<makepad_widgets::ai_slot::AiSlotRequests>();
                     req.docked = true;
@@ -11814,6 +11814,17 @@ impl ChatHost for App {
         // the line took what the person changed: the next one tells what comes after
         self.since.mark(&self.status.steps, true);
         self.chat.refresh();
+    }
+
+    fn chat_waits(&mut self, cx: &mut Cx, waits: bool) {
+        if std::mem::replace(&mut self.state.ui.ai_waiting, waits) == waits {
+            return;
+        }
+        // a question must be seen, but takes no keys from what the person is at
+        if waits && self.state.apply_core(&ShellAction::ShowAi(true)) {
+            self.ui.redraw(cx);
+        }
+        fab::ui::redraw(cx, &[ids!(ai_float)]);
     }
 
     fn chat_call(&mut self, cx: &mut Cx, tool: &str, args: Value) -> u64 {

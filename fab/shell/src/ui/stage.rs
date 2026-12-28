@@ -1016,8 +1016,6 @@ script_mod! {
                     part_card := Float{
                         width: #(PART_SIDE_W) height: Fit{max: FitBound.Rel{base: Base.Full factor: 1.0}} flow: Overlay
                         padding: Inset{left: 3 right: 3 top: 3 bottom: 3}
-                        // on the panels' ground, so its sections sit on their own colour
-                        draw_bg +: { color: fab.color_editor }
                         side_body := View{
                             width: Fill height: Fit{max: FitBound.Rel{base: Base.Full factor: 1.0}} flow: Down
                             side_bar := mod.widgets.FabCardBar{
@@ -1094,7 +1092,6 @@ script_mod! {
                 analysis_card := Float{
                     width: 340 height: Fit{max: FitBound.Rel{base: Base.Full factor: 1.0}} flow: Down
                     padding: Inset{left: 3 right: 3 top: 3 bottom: 3}
-                    draw_bg +: { color: fab.color_editor }
                     analysis_panel := mod.widgets.FabAnalysisSide{}
                 }
             }
@@ -2310,6 +2307,11 @@ script_mod! {
                 // Leftmost item: 3D mode switch (Design / Print [sub-modes] / Product [sub-modes]),
                 // separated from the mode's controls by a vertical rule.
                 mode_group := mod.widgets.FabViewportModeGroup{}
+                // Print's own action, beside its modes: a narrow view's bar clips its right end
+                prepare_print_tip := FabTip{ text: "Prepare print: check the sliced plate and choose how it prints (nothing is sent until Start print)"
+                    visible: false
+                    prepare_print := mod.widgets.FabPreparePrint{}
+                }
                 mode_rule := mod.widgets.FabVRule{}
                 // What changes parts: Modify (the selected part's features and shape edits, handled
                 // for the app in `main`) and Drop to plate.
@@ -3092,8 +3094,8 @@ struct StageDrawKeys {
     chrome: Option<ChromeKey>,
     /// The mode button group (Design / Print / Product + sub-modes) and Test prints' toolbar
     /// group and sidebar (plate mode, test_mode, show_tests_ui, tests_shown, has_part, print rev,
-    /// modeling, device kit, device step, analysis lens, hide_markers).
-    tests: Option<(Option<PlateMode>, bool, bool, bool, bool, u64, bool, bool, Option<usize>, AnalysisLens, bool)>,
+    /// modeling, device kit, device step, analysis lens, hide_markers, a held job).
+    tests: Option<(Option<PlateMode>, bool, bool, bool, bool, u64, bool, bool, Option<usize>, AnalysisLens, bool, bool)>,
     /// Design's unified right sidebar card: Parts offered, Part offered, part selected, active tab, expanded, over a slice.
     part_side: Option<(bool, bool, bool, PartSideTab, bool, bool)>,
     /// Analysis mode's floating Printability sidebar state: (shown, expanded, errors, warnings, infos, can_repair, lens, picked_issue).
@@ -3917,13 +3919,14 @@ fn bound_panes(own: PaneId) -> impl Iterator<Item = (PaneId, &'static [LiveId])>
     std::iter::once((own, OWN_VIEWPORT))
 }
 
-/// Sync a `FabViewportModeGroup` (main Design/Print/Analysis/Product group + sibling sub-mode group) to `state`.
+/// Sync a `FabViewportModeGroup` (main Design/Analysis/Print/Monitor/Product group + sibling sub-mode group) to `state`.
 pub(crate) fn sync_viewport_mode_group(cx: &mut Cx, group: &ViewRef, state: &AppState) {
     let plate_mode = state.ui.mode();
     let modeling = state.modeling();
     let analysis = plate_mode == Some(PlateMode::Analysis);
     let product = plate_mode == Some(PlateMode::Product);
-    let in_print = plate_mode.is_some() && !modeling && !analysis && !product;
+    let monitor = plate_mode == Some(PlateMode::Monitor);
+    let in_print = plate_mode.is_some() && !modeling && !analysis && !product && !monitor;
     let tests_mode = plate_mode == Some(PlateMode::Design) && state.print.test_mode;
     let kit = state.device.kit;
     let step = state.device.step;
@@ -3932,6 +3935,7 @@ pub(crate) fn sync_viewport_mode_group(cx: &mut Cx, group: &ViewRef, state: &App
     for (id, on) in [
         (ids!(m_design), modeling),
         (ids!(m_print), in_print),
+        (ids!(m_monitor), monitor),
         (ids!(m_analysis), analysis),
         (ids!(m_product), product),
     ] {
@@ -3948,7 +3952,6 @@ pub(crate) fn sync_viewport_mode_group(cx: &mut Cx, group: &ViewRef, state: &App
     for (id, on) in [
         (ids!(pm_plate), in_print && plate_mode == Some(PlateMode::Design) && !tests_mode),
         (ids!(pm_tests), in_print && tests_mode),
-        (ids!(pm_monitor), in_print && plate_mode == Some(PlateMode::Monitor)),
         (ids!(pm_mechanics), in_print && plate_mode == Some(PlateMode::Mechanics)),
     ] {
         let b = print_sub.radio_button(cx, id);
@@ -4008,6 +4011,9 @@ fn handle_viewport_mode_group(cx: &mut Cx, group: &ViewRef, actions: &Actions, s
             cx.action(ShowPanel(Editor::Slicer));
         }
     }
+    if main.radio_button(cx, ids!(m_monitor)).clicked(actions) && !state.ui.in_mode(PlateMode::Monitor) {
+        switch_print(cx, PlateMode::Monitor, false);
+    }
     if main.radio_button(cx, ids!(m_analysis)).clicked(actions) && !state.ui.in_mode(PlateMode::Analysis) {
         cx.action(ShellAction::SetPlateMode(PlateMode::Analysis));
     }
@@ -4020,9 +4026,6 @@ fn handle_viewport_mode_group(cx: &mut Cx, group: &ViewRef, actions: &Actions, s
     }
     if print_sub.radio_button(cx, ids!(pm_tests)).clicked(actions) {
         switch_print(cx, PlateMode::Design, true);
-    }
-    if print_sub.radio_button(cx, ids!(pm_monitor)).clicked(actions) {
-        switch_print(cx, PlateMode::Monitor, false);
     }
     if print_sub.radio_button(cx, ids!(pm_mechanics)).clicked(actions) {
         let on = !state.ui.in_mode(PlateMode::Mechanics);
@@ -4041,6 +4044,19 @@ fn handle_viewport_mode_group(cx: &mut Cx, group: &ViewRef, actions: &Actions, s
         }
         cx.action(ShellAction::SetDeviceKit(true));
     }
+}
+
+/// Prepare print (Print's toolbar): the sliced plate, and the Printers editor with its question.
+/// Mechanics goes back to the plate; Test prints stays, for its tests are what prints.
+fn prepare_print(cx: &mut Cx, state: &AppState) {
+    cx.action(ShowPanel(Editor::Printer));
+    if !state.ui.in_mode(PlateMode::Design) {
+        cx.action(ShellAction::SetPlateMode(PlateMode::Design));
+    }
+    if state.render_mode() != RenderMode::Slice {
+        cx.action(ShellAction::SetRenderMode(RenderMode::Slice));
+    }
+    cx.action(PrintAction::AskPrint(true));
 }
 
 impl FabStage {
@@ -7336,6 +7352,9 @@ impl Widget for FabStage {
         // mirrored on Mechanics' own bar so switching modes works identically from every mode.
         handle_viewport_mode_group(cx, &v.view(cx, ids!(render_row.modes_row.mode_group)), actions, state);
         handle_viewport_mode_group(cx, &v.view(cx, ids!(mechanics_ui.actions.mode_group)), actions, state);
+        if v.button(cx, ids!(render_row.modes_row.prepare_print)).clicked(actions) || v.button(cx, ids!(mechanics_ui.actions.prepare_print)).clicked(actions) {
+            prepare_print(cx, state);
+        }
         if state.analysis_mode() {
             let af = v.view(cx, ids!(render_row.modes_row.analysis_filters));
             for (id, lens) in [
@@ -7733,7 +7752,7 @@ impl Widget for FabStage {
             let tests_shown = show_tests_ui && state.ui.tests_sidebar && lead;
             let has_part = show_tests_ui && state.steps.shown.is_none() && crate::ui::test_prints::target_part(state, None).is_some();
             let modeling = state.modeling();
-            let tests_key = (plate_mode, tests_mode, show_tests_ui, tests_shown, has_part, p.revision, modeling, state.device.kit, state.device.step, state.ui.analysis_lens, p.hide_markers);
+            let tests_key = (plate_mode, tests_mode, show_tests_ui, tests_shown, has_part, p.revision, modeling, state.device.kit, state.device.step, state.ui.analysis_lens, p.hide_markers, held);
             if self.draw_keys.tests != Some(tests_key) {
                 self.draw_keys.tests = Some(tests_key);
                 let mg = v.view(cx, ids!(render_row.modes_row.mode_group));
@@ -7758,6 +7777,8 @@ impl Widget for FabStage {
                 if pins_btn.active(cx) != pins_on {
                     pins_btn.set_active(cx, pins_on, Animate::No);
                 }
+                // (a held job is on the printer already; Mechanics' own bar has its copy)
+                v.widget(cx, ids!(render_row.modes_row.prepare_print_tip)).set_visible(cx, design && !modeling && !held);
                 v.widget(cx, ids!(render_row.tests_rule)).set_visible(cx, show_tests_ui);
                 v.widget(cx, ids!(render_row.tests_group)).set_visible(cx, show_tests_ui);
                 v.radio_button(cx, ids!(render_row.tests_toggle)).set_active(cx, tests_shown, Animate::No);
@@ -14172,7 +14193,7 @@ mod tests {
         let print_mg_rect = test.root.view(&test.cx, ids!(render_row.modes_row.mode_group)).area().rect(&test.cx);
 
         // Switch into Mechanics mode: the Mechanics strip keeps the shared leftmost mode button
-        // group with Print's sub-group (Plate / Test prints / Monitor / Mechanics) expanded at the
+        // group with Print's sub-group (Plate / Test prints / Mechanics) expanded at the
         // exact same origin, and its Mechanics button also centers its icon and text vertically.
         test.state.borrow_mut().apply_core(&ShellAction::SetPlateMode(PlateMode::Mechanics));
         test.draw_sized(size);
@@ -14284,16 +14305,18 @@ mod tests {
         let design_x = main_group.radio_button(&test.cx, ids!(m_design)).area().rect(&test.cx).pos.x;
         let analysis_x = main_group.radio_button(&test.cx, ids!(m_analysis)).area().rect(&test.cx).pos.x;
         let print_x = main_group.radio_button(&test.cx, ids!(m_print)).area().rect(&test.cx).pos.x;
+        let monitor_x = main_group.radio_button(&test.cx, ids!(m_monitor)).area().rect(&test.cx).pos.x;
         let product_x = main_group.radio_button(&test.cx, ids!(m_product)).area().rect(&test.cx).pos.x;
         assert!(
-            design_x < analysis_x && analysis_x < print_x && print_x < product_x,
-            "3D mode tabs sit in workflow order Design < Analysis < Print < Product: {design_x} < {analysis_x} < {print_x} < {product_x}"
+            design_x < analysis_x && analysis_x < print_x && print_x < monitor_x && monitor_x < product_x,
+            "3D mode tabs sit in workflow order Design < Analysis < Print < Monitor < Product: {design_x} {analysis_x} {print_x} {monitor_x} {product_x}"
         );
         assert!(main_group.radio_button(&test.cx, ids!(m_design)).active(&test.cx), "Design active");
         assert!(!mg.view(&test.cx, ids!(sub_print)).visible(), "Print sub-group hidden in Design");
         assert!(!mg.view(&test.cx, ids!(sub_product)).visible(), "Product sub-group hidden in Design");
         assert!(!test.root.view(&test.cx, ids!(render_row.modes_row.product_bar)).visible(), "product_bar hidden in Design");
         assert!(!test.root.view(&test.cx, ids!(product_ui)).visible(), "product_ui hidden in Design");
+        assert!(!test.root.widget(&test.cx, ids!(render_row.modes_row.prepare_print_tip)).visible(), "Prepare print hidden in Design");
 
         // 2. Clicking Print switches to Print and reveals Print's separate sub-group right of main.
         let print_rect = main_group.radio_button(&test.cx, ids!(m_print)).area().rect(&test.cx);
@@ -14309,6 +14332,26 @@ mod tests {
             "Print sub-group sits as a separate group right of main: main={main_rect:?} sub={psub_rect:?}");
         assert!(print_sub.radio_button(&test.cx, ids!(pm_plate)).active(&test.cx), "Plate active by default in Print");
         assert!(!mg.view(&test.cx, ids!(sub_product)).visible(), "Product sub-group remains hidden in Print");
+
+        // Print mode alone offers Prepare print, which asks about the print in the Printers panel.
+        let prepare = test.root.widget(&test.cx, ids!(render_row.modes_row.prepare_print_tip));
+        assert!(prepare.visible(), "Prepare print shows in Print mode");
+        let button = test.root.button(&test.cx, ids!(render_row.modes_row.prepare_print_tip.prepare_print));
+        assert_eq!(button.text(), "Prepare print");
+        let prepare_rect = button.area().rect(&test.cx);
+        let acts = click_rect(&mut test, prepare_rect, 1.2);
+        assert!(acts.iter().any(|a| matches!(a.downcast_ref::<crate::print::PrintAction>(), Some(crate::print::PrintAction::AskPrint(true)))), "Prepare print asks to print");
+        assert!(acts.iter().any(|a| matches!(a.downcast_ref::<crate::ui::shell::ShowPanel>(), Some(crate::ui::shell::ShowPanel(Editor::Printer)))), "in the Printers panel");
+
+        // Monitor is a mode of its own beside Print, with neither Print's sub-group nor its button.
+        let monitor_rect = main_group.radio_button(&test.cx, ids!(m_monitor)).area().rect(&test.cx);
+        let acts = click_rect(&mut test, monitor_rect, 1.5);
+        apply_shell(&mut test, &acts);
+        test.draw_sized(size);
+        assert!(test.state.borrow().ui.in_mode(PlateMode::Monitor), "Monitor click enters the monitor");
+        assert!(main_group.radio_button(&test.cx, ids!(m_monitor)).active(&test.cx) && !main_group.radio_button(&test.cx, ids!(m_print)).active(&test.cx));
+        assert!(!mg.view(&test.cx, ids!(sub_print)).visible(), "Print sub-group hidden in Monitor");
+        assert!(!prepare.visible(), "Prepare print hidden in Monitor");
 
         // 3. Clicking Product switches to PlateMode::Product, hides Print's sub-group,
         //    reveals Product's separate sub-group (Assembled / Kit), shows Case & Product shot, and sets DEVICE poses.

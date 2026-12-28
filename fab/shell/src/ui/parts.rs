@@ -512,14 +512,13 @@ script_mod! {
                 draw_bg +: {
                     selected: instance(0.0)
                     hover: instance(0.0)
-                    // selection as the feature rows show it: a rounded box inset in the row (hover
-                    // lights the name instead, `text.title.name`'s `hot`)
+                    // selection as the feature rows show it: a rounded wash inset in the row, on
+                    // whatever ground the list is on (hover lights the name instead,
+                    // `text.title.name`'s `hot`)
                     pixel: fn() {
                         let sdf = Sdf2d.viewport(self.pos * self.rect_size)
-                        sdf.rect(0.0, 0.0, self.rect_size.x, self.rect_size.y)
-                        sdf.fill(fab.color_editor)
                         sdf.box(4.0, 1.0, self.rect_size.x - 8.0, self.rect_size.y - 2.0, 3.0)
-                        sdf.fill(vec4(fab.color_selection_bg.xyz, 0.0).mix(fab.color_selection_bg, self.selected))
+                        sdf.fill(vec4(fab.color_section.xyz, fab.color_section.w * self.selected))
                         return sdf.result
                     }
                 }

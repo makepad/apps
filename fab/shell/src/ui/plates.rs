@@ -1,10 +1,10 @@
 //! The Plates (Project browser) panel, docked on the right at startup: new-project options
 //! (Design, Print, Electronics) and search in the toolbar, a top AI project-prompt input
-//! (submitting replaces the Project browser in-place with the AI chat), then every plate as a
+//! (submitting unfolds the floating AI chat), then every plate as a
 //! card in a grid (as many columns as the panel's width holds), the most recently edited first,
 //! each with its picture, its name (a `*` while its edits are not in its file), its printer,
 //! when it was last edited and where it came from; then the demos. Selecting a project opens it
-//! on the bed and smoothly closes the Project browser dock; a demo opens as it ships and its
+//! on the bed and leaves the browser where it is; a demo opens as it ships and its
 //! first edit makes the person's own plate. A plate's menu
 //! (right-click or its ⋯) duplicates it, renames it, takes it off the list with its files kept,
 //! or, after a confirm in a dialog at the window's centre (`FabTrashAsk`), moves its files to the
@@ -258,7 +258,7 @@ script_mod! {
         info := mod.widgets.FabLabelSmall{ width: Fill text: "" max_lines: 1 text_overflow: TextOverflow.Ellipsis }
     }
 
-    // Momentary outlined dialog buttons matching the application header's Print button:
+    // Momentary outlined dialog buttons matching the 3D view's Prepare print button:
     // transparent fill at rest with a crisp 1px border (accent for the primary action, neutral
     // border for secondary actions) rather than a solid blue active-state fill.
     let DialogBtn = mod.widgets.FabButton{
@@ -460,7 +460,7 @@ script_mod! {
                 row +: { input +: { empty_text: "Search projects" a11y: {label: "Search projects"} } }
             }
         }
-        // Top AI project prompt: submitting replaces the Project browser with the AI chat.
+        // Top AI project prompt: submitting unfolds the floating AI chat.
         ai_bar := View{
             width: Fill
             height: Fit
@@ -687,7 +687,6 @@ impl FabPlatesPanel {
         if !on_bed {
             cx.action(open_action(card));
         }
-        cx.action(ShellAction::ClosePlates);
     }
 
     fn open_menu_for(&mut self, cx: &mut Cx, card: &PlateCard, anchor: Rect) {
@@ -791,7 +790,6 @@ impl FabPlatesPanel {
         let Some(plate) = self.menu_for.take() else { return };
         if id == live_id!(plate_open) {
             cx.action(ShellAction::OpenPlate(plate));
-            cx.action(ShellAction::ClosePlates);
         } else if id == live_id!(plate_duplicate) {
             cx.action(ShellAction::DuplicatePlate(plate));
         } else if id == live_id!(plate_rename) {

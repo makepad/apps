@@ -1,7 +1,11 @@
-//! Fab's docked AI assistant editor (`Editor::Ai`): wraps `AiChatPanel`'s engine, transcript and
-//! composer inside Fab's native dock chrome (`FabEditorBar` tab toolbar + `FabAreaNotches` spark
-//! nub + `fab.color_editor` surface), replacing the standalone app-shell splitter & header bar
-//! used in other Makepad apps.
+//! Fab's AI chat, floating over the 3D view ([`FabAiFloat`]): folded it is a pill at the view's
+//! bottom centre that says what the chat is at; with the focus it unfolds smoothly into a card
+//! with the conversation ([`FabAiPanel`]: `AiChatPanel`'s transcript and composer under Fab's own
+//! toolbar), and a press anywhere else folds it back. The panel stays resident while folded, so
+//! the conversation and a running turn go on. Its edges and corners drag it larger or smaller and
+//! its bar moves it; a double click on the bar puts it back ([`AiCard`]).
+//!
+//! [`crate::api::UiState::ai_open`] is the one truth of whether it is unfolded.
 
 use crate::api::{AppState, ShellAction};
 use crate::ui::popover::{dropdown_clicked, menu_picked, open_menu, MenuItem, MenuPlace};
@@ -34,11 +38,15 @@ script_mod! {
         width: Fill
         height: Fill
         flow: Down
-        show_bg: true
-        draw_bg +: { color: fab.color_editor }
-        a11y: {role: "group" label: "AI assistant"}
+        a11y: {role: "group" label: "AI chat"}
 
-        editor_bar := mod.widgets.FabEditorBar{
+        editor_bar := View{
+            width: Fill
+            height: 36
+            flow: Right
+            align: Align{y: 0.5}
+            spacing: 6
+            padding: Inset{left: 14 right: 8 top: 4}
             status_dot := StatusDot{
                 width: 9
                 height: 9
@@ -77,17 +85,80 @@ script_mod! {
                     }
                 }
             }
+            FabTip{ text: "Fold the chat (Esc, or a press outside it)"
+                fold := mod.widgets.FabActionButton{
+                    icon_walk: Walk{ width: 13 height: 13 }
+                    a11y: {label: "Fold the AI chat"}
+                    draw_icon +: {
+                        svg: crate_resource("self://resources/icons/chevron_down.svg")
+                    }
+                }
+            }
         }
 
         // Embed only the transcript + composer body of AiChatPanel; its own non-Fab header and
-        // rule stay hidden because FabEditorBar owns the toolbar chrome in Fab's Dock.
+        // rule stay hidden because the bar above has their controls. The card is the ground.
         chat := AiChatPanel{
             width: Fill
             height: Fill
-            draw_bg +: { color: fab.color_editor }
+            draw_bg +: { color: vec4(0.0, 0.0, 0.0, 0.0) }
             header +: { visible: false }
             header_rule +: { visible: false }
+            // (the list under it takes no room before the first line)
+            empty_state +: { height: Fill{weight: 1000.0} padding: Inset{left: 12 right: 12 top: 8} }
+            // on the card itself, a rule between it and the conversation
             composer +: {
+                margin: 0
+                padding: Inset{left: 10 right: 8 top: 9 bottom: 8}
+                draw_bg +: {
+                    pixel: fn() {
+                        let line = 1.0 - step(1.0, self.pos.y * self.rect_size.y)
+                        return vec4(fab.color_border.xyz * fab.color_border.w, fab.color_border.w) * line
+                    }
+                }
+                // The glyphs' cells touch, so the same room stands between any two of them and
+                // before the words after them.
+                composer_bar +: {
+                    spacing: 0
+                    margin: Inset{left: -3}
+                    target_row +: {
+                        spacing: 4
+                        padding: Inset{left: 7 right: 7}
+                        target_kind +: { padding: 0 }
+                        target_label +: { padding: 0 }
+                    }
+                    send_tip +: { send_button +: { draw_bg +: {
+                        // a paper plane, drawn as the other glyphs are
+                        pixel: fn() {
+                            let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                            sdf.box(1., 1., self.rect_size.x - 2., self.rect_size.y - 2., self.border_radius)
+                            sdf.fill(vec4(self.face_hover.xyz, self.face_hover.w * max(self.hover, self.down) * (1.0 - self.disabled)))
+                            let mid = self.rect_size * 0.5
+                            let ink = mix(mix(self.accent, mix(self.accent, #xFFFFFFFF, 0.2), self.hover), self.ink, self.disabled)
+                            sdf.move_to(mid.x - 5.5, mid.y - 5.5)
+                            sdf.line_to(mid.x + 6.5, mid.y)
+                            sdf.line_to(mid.x - 5.5, mid.y + 5.5)
+                            sdf.line_to(mid.x - 3.5, mid.y)
+                            sdf.close_path()
+                            sdf.stroke(ink, 1.2)
+                            sdf.move_to(mid.x - 3.5, mid.y)
+                            sdf.line_to(mid.x + 1.0, mid.y)
+                            sdf.stroke(ink, 1.2)
+                            return sdf.result
+                        }
+                    } } }
+                    stop_tip +: { stop_button +: { draw_bg +: {
+                        pixel: fn() {
+                            let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                            sdf.box(1., 1., self.rect_size.x - 2., self.rect_size.y - 2., self.border_radius)
+                            sdf.fill(vec4(self.face_hover.xyz, self.face_hover.w * max(self.hover, self.down)))
+                            let mid = self.rect_size * 0.5
+                            sdf.box(mid.x - 4.5, mid.y - 4.5, 9., 9., 2.)
+                            sdf.fill(mix(self.ink, self.ink_hover, self.hover))
+                            return sdf.result
+                        }
+                    } } }
+                }
                 input +: {
                     draw_text +: {
                         color_empty: fab.color_text_input_placeholder
@@ -97,6 +168,80 @@ script_mod! {
                 }
             }
         }
+    }
+
+    mod.widgets.FabAiFloatBase = #(FabAiFloat::register_widget(vm))
+    mod.widgets.FabAiFloat = set_type_default() do mod.widgets.FabAiFloatBase{
+        width: Fill
+        height: Fill
+        draw_card: mod.draw.FabFloatBg{}
+        // over the conversation while the card unfolds: it fades in rather than pops
+        draw_cover: mod.draw.DrawQuad{
+            fade: instance(1.0)
+            radius: uniform(fab.radius_lg)
+            pixel: fn() {
+                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                sdf.box(1.0, 1.0, self.rect_size.x - 2.0, self.rect_size.y - 2.0, self.radius)
+                sdf.fill(vec4(fab.color_float.xyz, fab.color_float.w * self.fade))
+                return sdf.result
+            }
+        }
+        // over the unfolded card and GRIP_OUT past it: its bar's grip, and the edges under the
+        // pointer (left, top, right, bottom) lit
+        draw_grip: mod.draw.DrawQuad{
+            lit: instance(vec4(0.0, 0.0, 0.0, 0.0))
+            hold: instance(0.0)
+            show: instance(1.0)
+            out: uniform(#(GRIP_OUT))
+            radius: uniform(fab.radius_lg)
+            pixel: fn() {
+                let p = self.pos * self.rect_size
+                let near = self.out + self.radius + 2.0
+                let edge = max(
+                    max(self.lit.x * step(p.x, near), self.lit.z * step(self.rect_size.x - near, p.x)),
+                    max(self.lit.y * step(p.y, near), self.lit.w * step(self.rect_size.y - near, p.y))
+                )
+                let sdf = Sdf2d.viewport(p)
+                sdf.box(self.out + 0.5, self.out + 0.5, self.rect_size.x - 2.0 * self.out - 1.0, self.rect_size.y - 2.0 * self.out - 1.0, self.radius)
+                sdf.stroke(vec4(fab.color_accent.xyz, edge), 1.0)
+                sdf.box(self.rect_size.x * 0.5 - 14.0, self.out + 5.0, 28.0, 3.0, 1.5)
+                sdf.fill(vec4(fab.color_text_dim.xyz, fab.color_text_dim.w * mix(0.5, 1.0, self.hold)))
+                return sdf.result * self.show
+            }
+        }
+        // Folded: what the chat is at, or the invitation to write.
+        pill := View{
+            width: Fill
+            height: Fill
+            flow: Overlay
+            ask := mod.widgets.FabFlatButton{
+                width: Fill
+                height: Fill
+                text: ""
+                a11y: {label: "Ask the AI"}
+                draw_bg +: { border_radius: fab.radius_lg }
+            }
+            row := View{
+                width: Fill
+                height: Fill
+                flow: Right
+                align: Align{y: 0.5}
+                spacing: 8
+                padding: Inset{left: 12 right: 12}
+                FabIconSmall{
+                    icon_walk: Walk{width: 14 height: 14}
+                    draw_icon +: { color: fab.color_accent svg: crate_resource("self://resources/icons/spark.svg") }
+                }
+                line := mod.widgets.FabLabelDim{ width: Fill text: "" max_lines: 1 text_overflow: TextOverflow.Ellipsis }
+                dot := StatusDot{
+                    visible: false
+                    width: 9
+                    height: 9
+                    status: StatusKind.InProgress
+                }
+            }
+        }
+        panel := mod.widgets.FabAiPanel{}
     }
 }
 
@@ -113,17 +258,9 @@ pub struct FabAiPanel {
 }
 
 impl FabAiPanel {
-    /// The underlying `AiChatPanel` widget hosted inside this dock panel.
+    /// The underlying `AiChatPanel` widget.
     pub fn chat(&self, cx: &Cx) -> WidgetRef {
         self.view.widget(cx, ids!(chat))
-    }
-
-    /// Give keyboard focus to the chat composer input field.
-    pub fn focus_input(&self, cx: &mut Cx) {
-        let chat = self.chat(cx);
-        if let Some(panel) = chat.borrow::<AiChatPanel>() {
-            panel.focus_input(cx);
-        };
     }
 
     fn sync_toolbar(&mut self, cx: &mut Cx, follow_ai: bool) {
@@ -198,6 +335,9 @@ impl Widget for FabAiPanel {
                     panel.new_chat(cx);
                 };
             }
+            if self.view.button(cx, ids!(editor_bar.fold)).clicked(actions) {
+                cx.action(ShellAction::ShowAi(false));
+            }
         }
     }
 
@@ -205,5 +345,711 @@ impl Widget for FabAiPanel {
         let follow = scope.data.get::<AppState>().is_some_and(|s| s.ui.follow_ai);
         self.sync_toolbar(cx.cx, follow);
         self.view.draw_walk(cx, scope, walk)
+    }
+}
+
+/// The folded pill, and the unfolded card at its largest.
+const PILL: DVec2 = DVec2 { x: 320.0, y: 36.0 };
+const CARD: DVec2 = DVec2 { x: 440.0, y: 420.0 };
+/// The card keeps to this part of the view's height: the part it works on stays in sight.
+const CARD_SHARE: f64 = 0.5;
+const CARD_MIN_H: f64 = 220.0;
+/// The unfolded card's height before the first line.
+const CARD_EMPTY_H: f64 = 250.0;
+/// Its gap from the view's bottom, where the person has not moved it.
+const FOOT: f64 = 32.0;
+/// Its gap from what sits at the view's sides, and the least from the view's top and bottom.
+const GAP: f64 = 12.0;
+/// The smallest card its edges drag it to.
+const CARD_LEAST: DVec2 = DVec2 { x: 320.0, y: 200.0 };
+/// The bar at the card's top, which moves it.
+const BAR_H: f64 = 36.0;
+/// An edge is taken this far outside the card and this far inside it.
+const GRIP_OUT: f64 = 4.0;
+const GRIP_IN: f64 = 4.0;
+/// A corner takes both its edges within this of it.
+const GRIP_CORNER: f64 = 14.0;
+/// The navigation gizmo's column at the view's left.
+const NAV_W: f64 = 104.0;
+/// Below this much unfolding the pill's own row shows; above, the conversation.
+const PILL_UNTIL: f64 = 0.10;
+
+/// An underdamped spring (~0.4% overshoot, settled in ~0.35 s), frame-rate independent by exact
+/// closed-form steps. It turns round mid-flight without a jump.
+#[derive(Default)]
+struct FoldSpring {
+    pos: f64,
+    vel: f64,
+    target: f64,
+    active: bool,
+    last_time: Option<f64>,
+}
+
+impl FoldSpring {
+    const OMEGA: f64 = 21.0;
+    const ZETA: f64 = 0.87;
+    const POS_EPS: f64 = 1e-3;
+    const VEL_EPS: f64 = 5e-3;
+
+    fn set_target(&mut self, target: f64) {
+        if self.target == target {
+            return;
+        }
+        self.target = target;
+        self.last_time = None;
+        self.active = true;
+    }
+
+    /// Advances by the time since the last step (at most 50 ms); true while it moves.
+    fn step(&mut self, time: f64) -> bool {
+        if !self.active {
+            return false;
+        }
+        let dt = self.last_time.map_or(1.0 / 60.0, |t| (time - t).clamp(0.0, 0.05));
+        self.last_time = Some(time);
+        if dt <= 0.0 {
+            return true;
+        }
+        let damp = Self::ZETA * Self::OMEGA;
+        let wd = Self::OMEGA * (1.0 - Self::ZETA * Self::ZETA).sqrt();
+        let a = self.pos - self.target;
+        let b = (self.vel + damp * a) / wd;
+        let decay = (-damp * dt).exp();
+        let (s, c) = (wd * dt).sin_cos();
+        let x = decay * (a * c + b * s);
+        self.vel = decay * ((b * wd - a * damp) * c - (a * wd + b * damp) * s);
+        self.pos = self.target + x;
+        if x.abs() <= Self::POS_EPS && self.vel.abs() <= Self::VEL_EPS {
+            *self = FoldSpring { pos: self.target, target: self.target, ..Default::default() };
+        }
+        self.active
+    }
+}
+
+/// How the person sized and moved the chat: what they left alone follows the view.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AiCard {
+    pub width: Option<f64>,
+    pub height: Option<f64>,
+    /// From its own place at the view's bottom centre.
+    pub shift: DVec2,
+}
+
+/// The card's edges a drag holds; none of them: the bar, which moves it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Edges {
+    left: bool,
+    top: bool,
+    right: bool,
+    bottom: bool,
+}
+
+impl Edges {
+    /// The edges at `abs` on or just round `card`.
+    fn at(abs: DVec2, card: Rect) -> Option<Edges> {
+        let (lo, hi) = (card.pos, card.pos + card.size);
+        if abs.x < lo.x - GRIP_OUT || abs.x > hi.x + GRIP_OUT || abs.y < lo.y - GRIP_OUT || abs.y > hi.y + GRIP_OUT {
+            return None;
+        }
+        let on = |reach: f64| Edges {
+            left: abs.x < lo.x + reach,
+            top: abs.y < lo.y + reach,
+            right: abs.x > hi.x - reach,
+            bottom: abs.y > hi.y - reach,
+        };
+        let edge = on(GRIP_IN);
+        (edge != Edges::default()).then(|| {
+            let corner = on(GRIP_CORNER);
+            if (corner.left || corner.right) && (corner.top || corner.bottom) { corner } else { edge }
+        })
+    }
+
+    fn cursor(self) -> MouseCursor {
+        match (self.left || self.right, self.top || self.bottom) {
+            (true, true) if (self.left && self.top) || (self.right && self.bottom) => MouseCursor::NwseResize,
+            (true, true) => MouseCursor::NeswResize,
+            (true, false) => MouseCursor::EwResize,
+            (false, true) => MouseCursor::NsResize,
+            (false, false) => MouseCursor::Grabbing,
+        }
+    }
+
+    /// `card` dragged by `by` at these edges, inside `room` and no smaller than [`CARD_LEAST`].
+    fn drag(self, card: Rect, by: DVec2, room: Rect) -> Rect {
+        let (mut lo, mut hi) = (card.pos, card.pos + card.size);
+        let end = room.pos + room.size;
+        if self == Edges::default() {
+            let to = lo + by;
+            return Rect {
+                pos: dvec2(to.x.min(end.x - card.size.x).max(room.pos.x), to.y.min(end.y - card.size.y).max(room.pos.y)),
+                size: card.size,
+            };
+        }
+        if self.left { lo.x = (lo.x + by.x).max(room.pos.x).min(hi.x - CARD_LEAST.x); }
+        if self.right { hi.x = (hi.x + by.x).min(end.x).max(lo.x + CARD_LEAST.x); }
+        if self.top { lo.y = (lo.y + by.y).max(room.pos.y).min(hi.y - CARD_LEAST.y); }
+        if self.bottom { hi.y = (hi.y + by.y).min(end.y).max(lo.y + CARD_LEAST.y); }
+        Rect { pos: lo, size: hi - lo }
+    }
+}
+
+/// A drag under way: what it holds, where it began, and the card then.
+#[derive(Clone, Copy, Debug)]
+struct CardDrag {
+    edges: Edges,
+    from: DVec2,
+    card: Rect,
+}
+
+/// What the folded pill says, and its dot (none at rest).
+#[derive(Clone, Debug, PartialEq)]
+struct PillLine {
+    text: String,
+    dot: Option<StatusKind>,
+}
+
+impl PillLine {
+    /// From what the chat is at: a question to the person first, then a running turn, a reply
+    /// they have not seen, their draft, and what the next line would be about.
+    fn of(waiting: bool, busy: bool, unseen: bool, draft: &str, about: &[String]) -> PillLine {
+        let draft = draft.split_whitespace().collect::<Vec<_>>().join(" ");
+        let (text, dot) = if waiting {
+            ("The AI needs your answer".to_string(), Some(StatusKind::Pending))
+        } else if busy {
+            ("Working…".to_string(), Some(StatusKind::InProgress))
+        } else if unseen {
+            ("The AI has answered".to_string(), Some(StatusKind::Success))
+        } else if !draft.is_empty() {
+            (draft, None)
+        } else {
+            (match about {
+                [] => "Ask the AI for a change…".to_string(),
+                [one] => format!("Ask about {one}…"),
+                [one, rest @ ..] => format!("Ask about {one} and {} more…", rest.len()),
+            }, None)
+        };
+        PillLine { text, dot }
+    }
+}
+
+/// The AI chat over the 3D view: a pill that unfolds into a card.
+#[derive(Script, ScriptHook, Widget)]
+pub struct FabAiFloat {
+    #[deref]
+    view: View,
+    #[live]
+    draw_card: DrawQuad,
+    #[live]
+    draw_cover: DrawQuad,
+    #[live]
+    draw_grip: DrawQuad,
+    /// Its own list: what it draws stays in its order, over the dock.
+    #[rust]
+    list: Option<DrawList2d>,
+    /// The whole room it may show in (the shell's), drawn or not.
+    #[rust]
+    room: Area,
+    /// The dock, and the tab of the 3D view it sits over (none on screen: it shows unfolded
+    /// alone, over the dock).
+    #[rust]
+    dock: Option<crate::ui::DockRef>,
+    #[rust]
+    over: Option<LiveId>,
+    #[rust]
+    spring: FoldSpring,
+    /// 1 while there is a conversation to show, 0 before the first line: the card's height.
+    #[rust]
+    tall: FoldSpring,
+    #[rust]
+    next_frame: NextFrame,
+    /// The card as last drawn, and whether the conversation was drawn in it.
+    #[rust]
+    card: Option<Rect>,
+    #[rust]
+    panel_drawn: bool,
+    /// The 3D view and its clear sides (left, right) as the card was last laid out in them.
+    #[rust]
+    laid: Option<(Rect, f64, f64)>,
+    #[rust]
+    drag: Option<CardDrag>,
+    /// The edges under the pointer, and whether it is on the bar.
+    #[rust]
+    lit: Edges,
+    #[rust]
+    on_bar: bool,
+    /// The composer takes the keyboard once it is drawn.
+    #[rust]
+    want_focus: bool,
+    #[rust]
+    pill_shown: Option<PillLine>,
+    /// Transcript entries when it was last unfolded.
+    #[rust]
+    seen: usize,
+}
+
+impl FabAiFloat {
+    /// The `AiChatPanel` inside, resident whether it shows or not.
+    pub fn chat(&self, cx: &Cx) -> WidgetRef {
+        self.view.widget(cx, ids!(panel.chat))
+    }
+
+    /// The composer takes the keyboard, now or with the first draw that shows it.
+    pub fn focus_input(&mut self, cx: &mut Cx) {
+        self.want_focus = true;
+        self.room.redraw(cx);
+    }
+
+    /// The dock, and the 3D view's tab on screen it sits over.
+    pub(crate) fn set_over(&mut self, cx: &mut Cx, dock: crate::ui::DockRef, over: Option<LiveId>) {
+        self.dock = Some(dock);
+        if self.over != over {
+            self.over = over;
+            self.room.redraw(cx);
+        }
+    }
+
+    /// The card as last drawn (the pill while folded).
+    #[cfg(test)]
+    pub(crate) fn card_rect(&self) -> Option<Rect> {
+        self.card
+    }
+
+    /// The 3D view's rect on screen.
+    fn over_rect(&self, cx: &Cx) -> Option<Rect> {
+        let body = self.dock.as_ref()?.item(self.over?);
+        let rect = body.area().rect(cx);
+        (rect.size.x >= 1.0 && rect.size.y >= 1.0).then_some(rect)
+    }
+
+    /// The right edge of the slice playback card at the 3D view's lower left, while it shows.
+    fn slice_card_right(&self, cx: &Cx) -> Option<f64> {
+        let body = self.dock.as_ref()?.item(self.over?);
+        if !body.view(cx, ids!(slice_ui)).visible() {
+            return None;
+        }
+        let rect = body.view(cx, ids!(slice_ui.bottom.bar_row.bar)).area().rect(cx);
+        (rect.size.x >= 1.0).then_some(rect.pos.x + rect.size.x)
+    }
+
+    fn sync_open(&mut self, cx: &mut Cx, open: bool) {
+        let target = if open { 1.0 } else { 0.0 };
+        if self.spring.target == target {
+            return;
+        }
+        self.spring.set_target(target);
+        self.next_frame = cx.new_next_frame();
+        if !open {
+            self.want_focus = false;
+            // the keys go back to the view: a folded chat takes none
+            if cx.has_key_focus(self.view.widget(cx, ids!(panel.chat.input)).area()) {
+                cx.set_key_focus(Area::Empty);
+            }
+        }
+        self.room.redraw(cx);
+    }
+
+    /// The card grows for the conversation's first line, and shrinks for a new one.
+    fn sync_tall(&mut self, cx: &mut Cx) {
+        let talked = self.chat(cx).borrow::<AiChatPanel>().is_some_and(|chat| chat.state().is_some_and(|s| !s.entries.is_empty()));
+        let target = if talked { 1.0 } else { 0.0 };
+        if self.tall.target == target {
+            return;
+        }
+        if self.spring.pos > 0.0 {
+            self.tall.set_target(target);
+            self.next_frame = cx.new_next_frame();
+        } else {
+            self.tall = FoldSpring { pos: target, target, ..Default::default() };
+        }
+        self.room.redraw(cx);
+    }
+
+    fn pill_line(&mut self, cx: &Cx, waiting: bool) -> PillLine {
+        let chat = self.chat(cx);
+        let Some(chat) = chat.borrow::<AiChatPanel>() else { return PillLine::of(waiting, false, false, "", &[]) };
+        let draft = self.view.widget(cx, ids!(panel.chat.input)).text();
+        let Some(state) = chat.state() else { return PillLine::of(waiting, false, false, &draft, &[]) };
+        // (a transcript cleared or restored since is not news)
+        let entries = state.entries.len();
+        if self.spring.target > 0.5 || entries < self.seen || self.pill_shown.is_none() {
+            self.seen = entries;
+        }
+        let about: Vec<String> = state.target.iter().flat_map(|t| &t.attachments).map(|a| a.label.clone()).collect();
+        PillLine::of(waiting, state.status.is_busy(), entries > self.seen, &draft, &about)
+    }
+
+    fn sync_pill(&mut self, cx: &mut Cx, waiting: bool) {
+        let line = self.pill_line(cx, waiting);
+        if self.pill_shown.as_ref() == Some(&line) {
+            return;
+        }
+        self.view.label(cx, ids!(pill.row.line)).set_text(cx, &line.text);
+        let dot = self.view.widget(cx, ids!(pill.row.dot));
+        dot.set_visible(cx, line.dot.is_some());
+        if let Some(kind) = line.dot {
+            dot.set_text(cx, kind.name());
+        }
+        self.pill_shown = Some(line);
+        self.room.redraw(cx);
+    }
+
+    fn light(&mut self, cx: &mut Cx, lit: Edges, on_bar: bool) {
+        if (self.lit, self.on_bar) != (lit, on_bar) {
+            (self.lit, self.on_bar) = (lit, on_bar);
+            self.room.redraw(cx);
+        }
+    }
+
+    /// A press, drag or hover at the unfolded card's edges or on its bar.
+    fn drag_hit(&mut self, cx: &mut Cx, hit: Hit, state: &mut AppState) {
+        let Some(card) = self.card else { return };
+        let on_bar = |abs: DVec2| card.contains(abs) && abs.y < card.pos.y + BAR_H;
+        match hit {
+            Hit::FingerHoverIn(e) | Hit::FingerHoverOver(e) if self.drag.is_none() => {
+                let edges = Edges::at(e.abs, card);
+                let bar = edges.is_none() && on_bar(e.abs);
+                cx.set_cursor(match edges {
+                    Some(edges) => edges.cursor(),
+                    None if bar => MouseCursor::Grab,
+                    None => MouseCursor::Default,
+                });
+                self.light(cx, edges.unwrap_or_default(), bar);
+            }
+            Hit::FingerHoverOut(_) if self.drag.is_none() => self.light(cx, Edges::default(), false),
+            Hit::FingerDown(e) if e.device.is_primary_hit() => {
+                let edges = Edges::at(e.abs, card);
+                if edges.is_none() && !on_bar(e.abs) {
+                    return;
+                }
+                let edges = edges.unwrap_or_default();
+                if e.tap_count == 2 && edges == Edges::default() {
+                    state.ui.ai_card = AiCard::default();
+                    crate::view_prefs::save_ai_card(state.ui.ai_card);
+                    self.room.redraw(cx);
+                    return;
+                }
+                cx.set_cursor(edges.cursor());
+                self.drag = Some(CardDrag { edges, from: e.abs, card });
+                self.light(cx, edges, edges == Edges::default());
+            }
+            Hit::FingerMove(e) => {
+                let (Some(drag), Some((view, left, right))) = (self.drag, self.laid) else { return };
+                cx.set_cursor(drag.edges.cursor());
+                if e.abs != drag.from {
+                    state.ui.ai_card = Self::dragged(state.ui.ai_card, drag, e.abs - drag.from, view, left, right);
+                    self.room.redraw(cx);
+                }
+            }
+            Hit::FingerUp(_) => {
+                if self.drag.take().is_some() {
+                    crate::view_prefs::save_ai_card(state.ui.ai_card);
+                }
+                self.light(cx, Edges::default(), false);
+            }
+            _ => {}
+        }
+    }
+
+    /// `was` with the card where `drag` by `by` puts it.
+    fn dragged(was: AiCard, drag: CardDrag, by: DVec2, view: Rect, left: f64, right: f64) -> AiCard {
+        let room = Rect {
+            pos: view.pos + dvec2(left, GAP),
+            size: dvec2((view.size.x - left - right).max(0.0), (view.size.y - 2.0 * GAP).max(0.0)),
+        };
+        let Edges { left: l, right: r, top: t, bottom: b } = drag.edges;
+        let to = drag.edges.drag(drag.card, by, room);
+        AiCard {
+            width: if l || r { Some(to.size.x) } else { was.width },
+            height: if t || b { Some(to.size.y) } else { was.height },
+            shift: dvec2(
+                to.pos.x + to.size.x * 0.5 - (view.pos.x + view.size.x * 0.5),
+                to.pos.y + to.size.y - (view.pos.y + view.size.y - FOOT),
+            ),
+        }
+    }
+
+    /// The card at `pos` of its unfolding, at the bottom centre of `view` or where the person put
+    /// it, clear of what sits at the view's sides where it has the room.
+    fn card_at(pos: f64, tall: f64, view: Rect, left: f64, right: f64, own: AiCard) -> Rect {
+        let lo = view.pos.x + left;
+        let hi = view.pos.x + view.size.x - right;
+        let room = (hi - lo).max(0.0);
+        let full = Self::full_size(tall, view, room, own);
+        let pill = dvec2(PILL.x.min(full.x), PILL.y);
+        let size = pill + (full - pill) * pos.max(0.0);
+        // (short of room, what stands at the left keeps clear: a side bar ends above the card's foot)
+        let last = view.pos.x + view.size.x - size.x - 4.0;
+        let x = (view.pos.x + (view.size.x - size.x) * 0.5 + own.shift.x).min(hi - size.x).max(lo).min(last).max(view.pos.x + 4.0);
+        // (one foot folded and unfolded: where the whole card has its room)
+        let end = view.pos.y + view.size.y;
+        let foot = (end - FOOT + own.shift.y).max(view.pos.y + GAP + full.y).min(end - GAP);
+        Rect { pos: dvec2(x, foot - size.y), size }
+    }
+
+    /// The unfolded card's size in `view`: the person's, or `tall` (0 to 1) of the way to a
+    /// conversation's.
+    fn full_size(tall: f64, view: Rect, room: f64, own: AiCard) -> DVec2 {
+        let widest = (view.size.x - 8.0).max(1.0);
+        let most = CARD.y.min((view.size.y * CARD_SHARE).max(CARD_MIN_H));
+        let least = CARD_EMPTY_H.min(most);
+        dvec2(
+            own.width.unwrap_or(CARD.x).max(CARD_LEAST.x).min(room.max(PILL.x)).min(widest),
+            own.height.map_or(least + (most - least) * tall.max(0.0), |h| h.max(CARD_LEAST.y)).min((view.size.y - 2.0 * GAP).max(PILL.y)),
+        )
+    }
+}
+
+impl Widget for FabAiFloat {
+    fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        let (open, marking, waiting) = scope.data.get::<AppState>().map_or((false, false, false), |s| (s.ui.ai_open, s.ui.marker, s.ui.ai_waiting));
+        self.sync_open(cx, open);
+        if let Event::NextFrame(ne) = event {
+            if ne.set.contains(&self.next_frame) {
+                self.next_frame = NextFrame::default();
+                let folding = self.spring.step(ne.time);
+                if self.tall.step(ne.time) || folding {
+                    self.next_frame = cx.new_next_frame();
+                }
+                self.room.redraw(cx);
+            }
+        }
+        // A press on the work around it folds it: not one another layer took (a menu, a dialog),
+        // not the window's caption, and not the marker's strokes on the view, which are for the chat.
+        if open && !marking {
+            let press = match event {
+                Event::MouseDown(e) if e.handled.get().is_empty() => Some(e.abs),
+                Event::TouchUpdate(e) => e.touches.iter()
+                    .find(|t| t.state == makepad_widgets_core::event::TouchState::Start && t.handled.get().is_empty())
+                    .map(|t| t.abs),
+                _ => None,
+            };
+            if press.is_some_and(|abs| self.room.rect(cx).contains(abs)
+                && !self.card.is_some_and(|c| c.contains(abs) || Edges::at(abs, c).is_some())) {
+                cx.action(ShellAction::ShowAi(false));
+            }
+        }
+        // Its edges come before what it holds: a scroll bar ends right at one.
+        let grips = open && self.panel_drawn;
+        if grips || self.drag.is_some() {
+            if let (Some(card), Some(state)) = (self.card, scope.data.get_mut::<AppState>()) {
+                let hit = event.hits_with_test(cx, self.draw_grip.area(), |abs, _, _| Edges::at(abs, card).is_some());
+                self.drag_hit(cx, hit, state);
+            }
+        }
+        // Folded, the conversation is off screen: its engine still runs on the background events.
+        if self.panel_drawn || matches!(event, Event::Signal | Event::NextFrame(_) | Event::Timer(_) | Event::Actions(_)) {
+            self.view.widget(cx, ids!(panel)).handle_event(cx, event, scope);
+        }
+        if self.card.is_some() && !self.panel_drawn {
+            self.view.widget(cx, ids!(pill)).handle_event(cx, event, scope);
+        }
+        if let Event::Actions(actions) = event {
+            if self.view.button(cx, ids!(pill.ask)).clicked(actions) {
+                cx.action(ShellAction::ShowAi(true));
+            }
+        }
+        if matches!(event, Event::Signal | Event::NextFrame(_) | Event::Actions(_)) {
+            self.sync_pill(cx, waiting);
+            self.sync_tall(cx);
+        }
+        // What is left on the card is the card's: never the view's under it.
+        if self.card.is_some() {
+            let hit = event.hits(cx, self.draw_card.area());
+            if grips || self.drag.is_some() {
+                if let Some(state) = scope.data.get_mut::<AppState>() {
+                    self.drag_hit(cx, hit, state);
+                }
+            } else if let Hit::FingerHoverIn(_) | Hit::FingerHoverOver(_) = hit {
+                cx.set_cursor(MouseCursor::Default);
+            }
+        }
+    }
+
+    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        let Some(state) = scope.data.get::<AppState>() else { return DrawStep::done() };
+        let (open, waiting, own) = (state.ui.ai_open, state.ui.ai_waiting, state.ui.ai_card);
+        let side = if state.ui.part_side_shown || state.ui.parts_side_shown { state.ui.part_side_w.max(240.0) + GAP } else { 0.0 };
+        self.sync_open(cx, open);
+        self.sync_pill(cx, waiting);
+        self.sync_tall(cx);
+        self.card = None;
+        self.panel_drawn = false;
+        let mut list = self.list.take().unwrap_or_else(|| DrawList2d::new(cx));
+        list.begin_always(cx);
+        cx.begin_turtle(walk, Layout::flow_overlay());
+        let room = cx.turtle().rect();
+        let over = self.over_rect(cx);
+        let pos = self.spring.pos;
+        // with no 3D view on screen only the unfolded chat shows, over the dock
+        if over.is_some() || pos > 0.0 {
+            let (view, left, right) = match over {
+                Some(view) => (view, self.slice_card_right(cx).map_or(NAV_W, |x| x - view.pos.x) + GAP, side + GAP),
+                None => (room, GAP, GAP),
+            };
+            let card = Self::card_at(pos, self.tall.pos, view, left, right, own);
+            self.laid = Some((view, left, right));
+            self.draw_card.draw_abs(cx, card);
+            if pos > PILL_UNTIL {
+                // the conversation at its full size, its foot on the card's: nothing in it is
+                // laid out again as the card grows round it
+                let full = Self::full_size(self.tall.pos, view, view.size.x - left - right, own);
+                let at = dvec2(card.pos.x + (card.size.x - full.x) * 0.5, card.pos.y + card.size.y - full.y);
+                cx.begin_turtle(Walk::abs_rect(card), Layout::flow_overlay());
+                let panel = self.view.widget(cx, ids!(panel));
+                panel.draw_walk_all(cx, scope, Walk::abs_rect(Rect { pos: at, size: full }));
+                cx.end_turtle();
+                self.panel_drawn = true;
+                let fade = (1.0 - (pos - PILL_UNTIL) / 0.6).clamp(0.0, 1.0) as f32;
+                if fade > 0.0 {
+                    self.draw_cover.new_draw_call(cx);
+                    self.draw_cover.set_dyn_instance(cx, live_id!(fade), &[fade]);
+                    self.draw_cover.draw_abs(cx, card);
+                }
+                let on = |edge: bool| if edge { 1.0 } else { 0.0 };
+                let Edges { left, top, right, bottom } = self.lit;
+                self.draw_grip.new_draw_call(cx);
+                self.draw_grip.set_dyn_instance(cx, live_id!(lit), &[on(left), on(top), on(right), on(bottom)]);
+                self.draw_grip.set_dyn_instance(cx, live_id!(hold), &[on(self.on_bar)]);
+                self.draw_grip.set_dyn_instance(cx, live_id!(show), &[1.0 - fade]);
+                let out = dvec2(GRIP_OUT, GRIP_OUT);
+                self.draw_grip.draw_abs(cx, Rect { pos: card.pos - out, size: card.size + out * 2.0 });
+            } else {
+                let pill = self.view.widget(cx, ids!(pill));
+                pill.draw_walk_all(cx, scope, Walk::abs_rect(card));
+            }
+            self.card = Some(card);
+        }
+        cx.end_turtle_with_area(&mut self.room);
+        list.end(cx);
+        self.list = Some(list);
+        if self.want_focus && self.panel_drawn {
+            self.want_focus = false;
+            let chat = self.chat(cx);
+            if let Some(chat) = chat.borrow::<AiChatPanel>() {
+                chat.focus_input(cx);
+            };
+        }
+        DrawStep::done()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_card_unfolds_and_folds_smoothly_and_turns_round_without_a_jump() {
+        let mut s = FoldSpring::default();
+        let mut t = 1.0;
+        let mut run = |s: &mut FoldSpring, frames: usize| {
+            let mut at = Vec::new();
+            for _ in 0..frames {
+                let moving = s.step(t);
+                at.push(s.pos);
+                t += 1.0 / 60.0;
+                if !moving { break; }
+            }
+            at
+        };
+        s.set_target(1.0);
+        let up = run(&mut s, 60);
+        assert!(!s.active && s.pos == 1.0, "settled: {up:?}");
+        assert!(up.len() >= 12, "over many frames: {up:?}");
+        assert!(up.iter().all(|p| (0.0..1.02).contains(p)), "no bounce to speak of: {up:?}");
+        assert!(up.windows(2).all(|w| (w[1] - w[0]).abs() < 0.25), "no jump: {up:?}");
+        s.set_target(0.0);
+        run(&mut s, 5);
+        let (pos, vel) = (s.pos, s.vel);
+        assert!(pos > 0.1 && pos < 0.95);
+        s.set_target(1.0);
+        assert_eq!((s.pos, s.vel), (pos, vel));
+        run(&mut s, 60);
+        assert_eq!(s.pos, 1.0);
+    }
+
+    #[test]
+    fn the_card_keeps_to_the_view_and_clear_of_its_sides() {
+        let view = Rect { pos: dvec2(100.0, 60.0), size: dvec2(1200.0, 800.0) };
+        for pos in [0.0, 0.4, 1.0] {
+            let card = FabAiFloat::card_at(pos, 1.0, view, NAV_W, 300.0, AiCard::default());
+            assert!((card.pos.y + card.size.y - (860.0 - FOOT)).abs() < 1e-6, "stands off the view's foot: {card:?}");
+            assert!((card.pos.x + card.size.x * 0.5 - 700.0).abs() < 1e-6, "centred: {card:?}");
+        }
+        let pill = FabAiFloat::card_at(0.0, 1.0, view, NAV_W, 0.0, AiCard::default());
+        assert_eq!(pill.size, PILL);
+        let tall = Rect { size: dvec2(1200.0, 900.0), ..view };
+        assert_eq!(FabAiFloat::card_at(1.0, 1.0, tall, NAV_W, 0.0, AiCard::default()).size, CARD);
+        assert_eq!(FabAiFloat::card_at(1.0, 0.0, tall, NAV_W, 0.0, AiCard::default()).size, dvec2(CARD.x, CARD_EMPTY_H), "low before the first line");
+        // the slice's card at the left and a side bar at the right push it, not under them
+        let narrow = Rect { pos: dvec2(0.0, 0.0), size: dvec2(1000.0, 500.0) };
+        let card = FabAiFloat::card_at(1.0, 1.0, narrow, 320.0, 240.0, AiCard::default());
+        assert!(card.pos.x >= 320.0 - 1e-6 && card.pos.x + card.size.x <= 760.0 + 1e-6, "{card:?}");
+        assert!(card.size.y <= 500.0 * CARD_SHARE + 1e-6);
+        // a view with no such room still holds it whole
+        let small = Rect { pos: dvec2(0.0, 0.0), size: dvec2(300.0, 200.0) };
+        for pos in [0.0, 1.0] {
+            let card = FabAiFloat::card_at(pos, 1.0, small, NAV_W, 240.0, AiCard::default());
+            assert!(card.pos.x >= 0.0 && card.pos.x + card.size.x <= 300.0 && card.pos.y >= 0.0, "{card:?}");
+        }
+    }
+
+    #[test]
+    fn a_drag_sizes_and_moves_the_card_and_it_stays_where_it_was_put() {
+        let view = Rect { pos: dvec2(100.0, 60.0), size: dvec2(1200.0, 800.0) };
+        let (left, right) = (NAV_W, GAP);
+        let at = |own| FabAiFloat::card_at(1.0, 1.0, view, left, right, own);
+        let drag = |own: AiCard, edges: Edges, by: DVec2| {
+            FabAiFloat::dragged(own, CardDrag { edges, from: dvec2(0.0, 0.0), card: at(own) }, by, view, left, right)
+        };
+        let near = |a: Rect, b: Rect| (a.pos - b.pos).length() < 1e-6 && (a.size - b.size).length() < 1e-6;
+        let start = at(AiCard::default());
+
+        // the bar moves it, whole
+        let moved = drag(AiCard::default(), Edges::default(), dvec2(-150.0, -200.0));
+        assert!(near(at(moved), Rect { pos: start.pos - dvec2(150.0, 200.0), size: start.size }), "{moved:?}");
+        // an edge moves alone
+        let wide = drag(moved, Edges { left: true, ..Default::default() }, dvec2(-60.0, 40.0));
+        assert!(near(at(wide), Rect { pos: at(moved).pos - dvec2(60.0, 0.0), size: start.size + dvec2(60.0, 0.0) }), "{wide:?}");
+        assert_eq!(wide.height, None, "its height still follows the conversation");
+        let corner = drag(moved, Edges { right: true, bottom: true, ..Default::default() }, dvec2(30.0, 50.0));
+        assert!(near(at(corner), Rect { pos: at(moved).pos, size: start.size + dvec2(30.0, 50.0) }), "{corner:?}");
+        // never out of the view nor smaller than it can be
+        for by in [dvec2(5000.0, 5000.0), dvec2(-5000.0, -5000.0)] {
+            for edges in [Edges::default(), Edges { left: true, top: true, ..Default::default() }, Edges { right: true, bottom: true, ..Default::default() }] {
+                let card = at(drag(moved, edges, by));
+                assert!(card.pos.x >= view.pos.x + left - 1e-6 && card.pos.x + card.size.x <= view.pos.x + view.size.x - right + 1e-6, "{card:?}");
+                assert!(card.pos.y >= view.pos.y + GAP - 1e-6 && card.pos.y + card.size.y <= view.pos.y + view.size.y - GAP + 1e-6, "{card:?}");
+                assert!(card.size.x >= CARD_LEAST.x - 1e-6 && card.size.y >= CARD_LEAST.y - 1e-6, "{card:?}");
+            }
+        }
+        // folded, the pill stands on the same foot
+        let pill = FabAiFloat::card_at(0.0, 1.0, view, left, right, moved);
+        assert!((pill.pos.y + pill.size.y - (at(moved).pos.y + at(moved).size.y)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_edges_and_corners_are_taken_and_the_inside_is_not() {
+        let card = Rect { pos: dvec2(100.0, 100.0), size: dvec2(440.0, 400.0) };
+        let at = |x, y| Edges::at(dvec2(x, y), card).map(|e| (e.left, e.top, e.right, e.bottom));
+        assert_eq!(at(98.0, 300.0), Some((true, false, false, false)));
+        assert_eq!(at(320.0, 102.0), Some((false, true, false, false)));
+        assert_eq!(at(539.0, 490.0), Some((false, false, true, true)), "near a corner both");
+        assert_eq!(at(300.0, 300.0), None);
+        assert_eq!(at(110.0, 110.0), None, "a corner is taken at its edges alone");
+        assert_eq!(at(90.0, 300.0), None);
+    }
+
+    #[test]
+    fn the_pill_says_what_the_chat_is_at() {
+        let say = |waiting, busy, unseen, draft: &str, about: &[&str]| {
+            PillLine::of(waiting, busy, unseen, draft, &about.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        };
+        assert_eq!(say(false, false, false, "", &[]).text, "Ask the AI for a change…");
+        assert_eq!(say(false, false, false, "", &["Box 1"]).text, "Ask about Box 1…");
+        assert_eq!(say(false, false, false, "", &["Box 1", "Lid"]).text, "Ask about Box 1 and 1 more…");
+        assert_eq!(say(false, false, false, " two\n lines ", &["Box 1"]), PillLine { text: "two lines".into(), dot: None });
+        assert_eq!(say(false, true, false, "draft", &[]).dot, Some(StatusKind::InProgress));
+        assert_eq!(say(true, true, false, "", &[]).dot, Some(StatusKind::Pending));
+        assert_eq!(say(false, false, true, "", &[]).text, "The AI has answered");
     }
 }

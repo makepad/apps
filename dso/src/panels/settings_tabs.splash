@@ -24,6 +24,7 @@ let InputTab = Choice{
     height: Fill padding: 0
     // The tile around the tab shows which one is open; its name keeps the signal's colour.
     draw_text +: {text_style: theme.font_bold{font_size: 14} get_color: fn() {return self.color}}
+    draw_icon +: {get_color: fn() {return vec4(self.color.rgb, 1.0) * self.eval_gradient().a}}
     draw_bg +: {
         pixel: fn(){
             let size = self.rect_size
@@ -35,7 +36,9 @@ let InputTab = Choice{
         }
     }
 }
-let PageTab = Choice{height: Fill draw_text.text_style: theme.font_bold{font_size: 13}}
+let PageTab = Choice{height: Fill flow: Down spacing: 4 icon_walk: Walk{width: 18 height: 18}
+    draw_text.text_style: theme.font_bold{font_size: 12}
+}
 let CloseKey = Choice{
     width: 54 height: Fill text: "Close settings"
     draw_text +: {color: #x00000000 color_hover: #x00000000 color_down: #x00000000 color_focus: #x00000000}
@@ -56,7 +59,7 @@ let CloseKey = Choice{
 
 // One row on a wide screen. A narrow one has the inputs in a strip of their own under the pages.
 mod.dso.panels.settings_tabs = View{width: Fill height: Fit flow: Right spacing: 6
-    views_page := View{width: 74 height: 56 views_tab := PageTab{text: "Views"}}
+    views_page := View{width: 74 height: 56 views_tab := PageTab{text: "Views" draw_icon.svg: crate_resource("self:resources/icons/views.svg")}}
     input_strip := ScrollXView{width: Fill height: 56 flow: Right spacing: 6
         scroll_bars +: {scroll_bar_x +: {bar_size: 0.0}}
         input_pair1 := TabPair{
@@ -85,14 +88,14 @@ mod.dso.panels.settings_tabs = View{width: Fill height: Fit flow: Right spacing:
                 enable_logic := InputSwitch{text: "Logic analyzer input switch"}
             }
             usb_tile := ChannelUnit{width: Fill{weight: 108} draw_bg.signal: #xc4a5ff
-                tab_usb := InputTab{text: "USB" a11y_name: "Edit USB device" draw_text.color: #xc4a5ff}
+                tab_usb := InputTab{flow: Down spacing: 3 icon_walk: Walk{width: 16 height: 16} draw_icon.color: #xc4a5ff draw_text.text_style.font_size: 12 text: "USB" a11y_name: "Edit USB device" draw_text.color: #xc4a5ff draw_icon.svg: crate_resource("self:resources/icons/usb.svg")}
                 enable_usb := InputSwitch{text: "USB device switch" draw_bg.signal: #xc4a5ff}
             }
         }
     }
     global_actions := View{width: 220 height: 56 flow: Right spacing: 6
-        trigger_tab := PageTab{text: "Trigger"}
-        system_tab := PageTab{text: "System"}
+        trigger_tab := PageTab{text: "Trigger" draw_icon.svg: crate_resource("self:resources/icons/edge.svg")}
+        system_tab := PageTab{text: "System" draw_icon.svg: crate_resource("self:resources/icons/controls.svg")}
         settings_close := CloseKey{}
     }
 }

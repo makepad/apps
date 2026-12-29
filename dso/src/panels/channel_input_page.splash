@@ -3,6 +3,8 @@ use mod.widgets.*
 use mod.dso.instrument_styles.*
 use mod.dso.panel_styles.*
 
+let InputLink = SettingsLink{height: Fill padding: Inset{left: 10 right: 24} spacing: 6 draw_text.text_style.font_size: 12}
+
 // The probe picker takes the place of the rows above and below the probe's own.
 mod.dso.panels.channel_input_page = Card{
     CardTitle{input_title := SectionTitle{width: Fill text: "Analog input"}
@@ -12,12 +14,12 @@ mod.dso.panels.channel_input_page = Card{
     input_offset_row := Line{LineName{text: "Offset"} offset := Value{width: Fill padding: 0 text: "—"}
         zero_offset := Key{width: 60 height: Fill padding: 0 text: "Zero" a11y_name: "Zero vertical offset"}
         o_less := Step{text: "−" a11y_name: "Decrease vertical offset"} o_more := Step{text: "+" a11y_name: "Increase vertical offset"}}
-    input_coupling_row := Line{LineName{text: "Coupling"} coupling_dc := Opt{text: "DC"} coupling_ac := Opt{text: "AC"} coupling_gnd := Opt{text: "GND" a11y_name: "Ground"}}
+    input_coupling_row := Line{LineName{text: "Coupling"} coupling_dc := Opt{text: "DC" draw_icon.svg: crate_resource("self:resources/icons/dc.svg")} coupling_ac := Opt{text: "AC" draw_icon.svg: crate_resource("self:resources/icons/ac.svg")} coupling_gnd := Opt{text: "GND" a11y_name: "Ground" draw_icon.svg: crate_resource("self:resources/icons/ground.svg")}}
     input_probe_row := Line{LineName{text: "Probe"} probe_1 := Opt{text: "1×"} probe_10 := Opt{text: "10×"} probe_more := Opt{text: "More ›" a11y_name: "More probe types"}}
     input_bandwidth_row := Line{bandwidth_label := LineName{text: "Bandwidth"} bw_auto := Opt{text: "Auto"} bw_20 := Opt{text: "20 MHz"} bw_full := Opt{text: "Full"}}
     input_links_row := Line{
-        View{width: Fill{weight: 190} height: Fill timing_open := SettingsLink{height: Fill text: "Measurements"}}
-        View{width: Fill{weight: 110} height: Fill raw_open := SettingsLink{height: Fill text: "Inspect RAW"}}
+        View{width: Fill{weight: 176} height: Fill timing_open := InputLink{text: "Measurements" draw_icon.svg: crate_resource("self:resources/icons/measure.svg")}}
+        View{width: Fill{weight: 124} height: Fill raw_open := InputLink{text: "Inspect RAW" draw_icon.svg: crate_resource("self:resources/icons/inspect.svg")}}
     }
     probe_low_row := Line{visible: false LineName{text: "Voltage"} probe_v01 := Opt{text: "0.1×"} probe_v1 := Opt{text: "1×"} probe_v10 := Opt{text: "10×"}}
     probe_high_row := Line{visible: false LineName{text: ""} probe_v50 := Opt{text: "50×"} probe_v100 := Opt{text: "100×"} probe_v1000 := Opt{text: "1000×"}}

@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 use super::*;
 use crate::pane_overlays::PaneOverlay;
 
@@ -385,15 +386,18 @@ impl App {
                     body.layout.flow = if w < min_width { Flow::Down } else { Flow::right() };
                 }
             }
-            for (id, min_width) in [(ids!(settings_columns), 690.), (ids!(view_tools), 820.), (ids!(logic_pods), 540.), (ids!(trigger_main), 700.),
-                (ids!(system_setup), 710.), (ids!(acquisition_settings), 600.), (ids!(screen_controls), 640.), (ids!(wave_controls), 640.),
-                (ids!(usb_cards), 540.), (ids!(remote_cards), 820.), (ids!(wifi_panel), 690.)] {
+            for (id, min_width) in [(ids!(settings_columns), 900.), (ids!(view_tools), 820.), (ids!(logic_pods), 540.), (ids!(trigger_main), 900.),
+                (ids!(system_setup), 928.), (ids!(acquisition_settings), 820.), (ids!(screen_controls), 820.), (ids!(wave_controls), 900.),
+                (ids!(usb_cards), 780.), (ids!(remote_cards), 820.), (ids!(wifi_panel), 690.)] {
                 stack_cards(&self.panel.view(cx, id), w < min_width);
             }
             self.lay_out_wifi(cx, w < 690.);
             stack_tiles(&self.panel.view(cx, ids!(gallery)), w < 560.);
-            for (id, min_width) in FOLDING_ROWS { fold_row(cx, &self.panel.view(cx, &[id]), w < min_width); }
-            fold_themes(&self.panel.view(cx, ids!(theme_controls)), w < 500.);
+            // The desktop sheet has 452 points inside its margins.
+            let narrow = w < 450.;
+            for id in FOLDING_ROWS { fold_row(cx, &self.panel.view(cx, &[id]), narrow); }
+            fold_row(cx, &self.panel.view(cx, ids!(logic_header)), w < 780.);
+            fold_themes(&self.panel.view(cx, ids!(theme_controls)), narrow);
             self.panel.ui(cx).show(id!(link_name), w >= 500.).show(id!(pane_strip_name), w >= 690.);
             if self.has_channel_tabs { self.lay_out_tabs(cx, w); }
             contents.redraw(cx);
@@ -784,8 +788,8 @@ impl App {
                 .show(id!(logic_inputs), !self.settings_bus)
                 .show(id!(bus_panel), self.settings_bus)
                 .show(id!(logic_settings), logic_page && !confirming)
-                .active(id!(wave_zoom), zoomed)
-                .active(id!(views_ascii), ascii).active(id!(ascii_toggle), ascii).active(id!(bus_ascii), ascii)
+                .key_active(id!(wave_zoom), zoomed)
+                .active(id!(views_ascii), ascii).key_active(id!(ascii_toggle), ascii).active(id!(bus_ascii), ascii)
                 .text(id!(touch_lock_toggle), if touch_locked { "Unlock touch" } else { "Lock touch" })
                 .show(id!(render_settings), !meter)
                 .show(id!(depth_controls), waterfall && !edit_meter)
@@ -795,13 +799,13 @@ impl App {
             ui.show(id!(settings_subpage_bar), below.is_some() && !confirming)
                 .show(id!(settings_views), views_page && !confirming)
                 .show(id!(usb_settings), usb_page && !confirming)
-                .active(id!(views_tab), views_page)
+                .key_active(id!(views_tab), views_page)
                 .active(id!(quick_run), running.is_some_and(|(on, single)| on && !single))
                 .active(id!(quick_stop), running.is_some_and(|(on, _)| !on))
                 .active(id!(quick_single), running.is_some_and(|(on, single)| on && single))
-                .active(id!(acq_run), running.is_some_and(|(on, single)| on && !single))
-                .active(id!(acq_stop), running.is_some_and(|(on, _)| !on))
-                .active(id!(acq_single), running.is_some_and(|(on, single)| on && single));
+                .key_active(id!(acq_run), running.is_some_and(|(on, single)| on && !single))
+                .key_active(id!(acq_stop), running.is_some_and(|(on, _)| !on))
+                .key_active(id!(acq_single), running.is_some_and(|(on, single)| on && single));
             if let Some((back, title)) = below {
                 ui.text(id!(settings_back), format_args!("← {back}")).text(id!(settings_page_title), title);
             }
@@ -890,10 +894,10 @@ impl App {
                 .text(id!(depth_label), format_args!("3D depth   {:.0}%", depth * 100.0))
                 .show(id!(preview_example_note), confirmed_enabled.is_some_and(|mask| !mask[ch.index()]))
                 .text(id!(editor_title), format_args!("CH{} views", ch.number()))
-                .active(id!(system_tab), system_page)
+                .key_active(id!(system_tab), system_page)
                 .active(id!(scope_tab), !active_meter)
                 .active(id!(meter_tab), active_meter)
-                .active(id!(trigger_tab), menu)
+                .key_active(id!(trigger_tab), menu)
                 .show(id!(drawer_settings), channel_page)
                 .show(id!(settings_body_row), !confirming)
                 .show(id!(settings_columns), self.channel_page == ChannelPage::Main)
@@ -922,7 +926,7 @@ impl App {
                     Control::TriggerSlope(v) => v == t.slope,
                     _ => false,
                 });
-                ui.active(id, selected);
+                ui.key_active(id, selected);
             }
         }
         // Repeated reads of one acquisition add nothing to either history.
@@ -1092,7 +1096,7 @@ impl App {
         if self.has_channel_tabs && channel_page && shown(cx, ids!(channel_input_page)) && (dirty || self.shown_coupling != Some((ch, coupling))) {
             sync_label(cx, panel, ids!(coupling_label), |_| if coupling == Some(Coupling::DC50) { "DC · 50 Ω" } else { "" });
             self.shown_coupling = Some((ch, coupling));
-            panel.ui(cx).choose(&COUPLING_KEYS, coupling);
+            panel.ui(cx).choose_key(&COUPLING_KEYS, coupling);
         }
         if views_open {
             sync_label(cx, panel, ids!(timing_open), |_| measurement_summary(f));
@@ -1137,12 +1141,10 @@ fn stack_cards(cards: &ViewRef, stacked: bool) {
     }
 }
 
-/// Rows of two parts, or of a name and its keys, and the width of the page below which the parts
-/// stand under each other.
-const FOLDING_ROWS: [(LiveId, f64); 12] = [
-    (id!(fps_row), 500.), (id!(sync_row), 500.), (id!(tools_row1), 500.), (id!(tools_row2), 500.), (id!(tools_row3), 500.),
-    (id!(tools_row4), 500.), (id!(tools_row5), 500.), (id!(path_couplings), 500.), (id!(trig_sweep_row), 500.),
-    (id!(trig_base_level), 500.), (id!(path_holdoff_row), 500.), (id!(input_links_row), 500.),
+/// Rows whose two halves stand under each other on small screens.
+const FOLDING_ROWS: [LiveId; 12] = [
+    id!(fps_row), id!(sync_row), id!(tools_row1), id!(tools_row2), id!(tools_row3), id!(tools_row4), id!(tools_row5),
+    id!(path_couplings), id!(trig_sweep_row), id!(trig_base_level), id!(path_holdoff_row), id!(input_links_row),
 ];
 
 fn fold_row(cx: &mut Cx, row: &ViewRef, folded: bool) {

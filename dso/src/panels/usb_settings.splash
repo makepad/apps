@@ -3,22 +3,41 @@ use mod.widgets.*
 use mod.dso.instrument_styles.*
 use mod.dso.panel_styles.*
 
+let Device = Opt{flow: Down spacing: 9 icon_walk: Walk{width: 32 height: 32}}
+let DeviceRow = Line{height: Fill{min: 84} spacing: 8}
+let ActionRow = Line{height: Fill{min: 50}}
+let Action = Opt{align: Align{y: 0.5} padding: Inset{left: 20} spacing: 14 icon_walk: Walk{width: 22 height: 22}}
+
 mod.dso.panels.usb_settings = ScrollYView{visible: false width: Fill height: Fill flow: Down
     usb_cards := Cards{
-        Card{
+        Card{width: Fill{weight: 145}
             CardTitle{SectionTitle{width: Fill text: "Device on the USB port"}}
-            Line{usb_as_piano := Opt{text: "MIDI piano"} usb_as_keyboard := Opt{text: "Keyboard"}}
-            Line{usb_as_touchpad := Opt{text: "Touchpad"} usb_as_gamepad := Opt{text: "Gamepad"}}
-            Line{usb_as_serial := Opt{text: "Serial"} usb_as_media := Opt{text: "Media keys"}}
-            Line{usb_as_composite := Opt{text: "Composite"} usb_as_audio := Opt{text: "Audio"} usb_as_passthrough := Opt{text: "Passthrough"}}
+            DeviceRow{
+                usb_as_piano := Device{text: "MIDI piano" draw_icon.svg: crate_resource("self:resources/icons/piano.svg")}
+                usb_as_keyboard := Device{text: "Keyboard" draw_icon.svg: crate_resource("self:resources/icons/keyboard.svg")}
+                usb_as_touchpad := Device{text: "Touchpad" draw_icon.svg: crate_resource("self:resources/icons/touchpad.svg")}
+            }
+            DeviceRow{
+                usb_as_gamepad := Device{text: "Gamepad" draw_icon.svg: crate_resource("self:resources/icons/gamepad.svg")}
+                usb_as_serial := Device{text: "Serial" draw_icon.svg: crate_resource("self:resources/icons/terminal.svg")}
+                usb_as_media := Device{text: "Media keys" draw_icon.svg: crate_resource("self:resources/icons/media.svg")}
+            }
+            DeviceRow{
+                usb_as_composite := Device{text: "Composite" draw_icon.svg: crate_resource("self:resources/icons/composite.svg")}
+                usb_as_audio := Device{text: "Audio" draw_icon.svg: crate_resource("self:resources/icons/audio.svg")}
+                usb_as_passthrough := Device{text: "Passthrough" draw_icon.svg: crate_resource("self:resources/icons/passthrough.svg")}
+            }
         }
         Card{
             CardTitle{SectionTitle{width: Fill text: "Connection"}}
-            usb_link := Ink{width: Fill padding: 0 text: "Off"}
-            usb_link_note := Note{width: Fill draw_text.wrap: Words text: ""}
-            Line{usb_link_toggle := Opt{text: "Connect"}}
-            Line{usb_link_debug := Opt{text: "Bus debug"}}
-            Line{usb_link_show := Opt{text: "Show device on the scope"}}
+            Section{spacing: 6 padding: Inset{left: 8 right: 8 top: 8 bottom: 8}
+                usb_link := Ink{width: Fill padding: 0 draw_text.text_style: theme.font_bold{font_size: 14} draw_text.wrap: Words text: "Off"}
+                usb_link_note := Note{width: Fill draw_text.wrap: Words text: ""}
+            }
+            Rule{}
+            ActionRow{usb_link_toggle := Action{text: "Connect" draw_icon.svg: crate_resource("self:resources/icons/link.svg")}}
+            ActionRow{usb_link_debug := Action{text: "Bus debug" draw_icon.svg: crate_resource("self:resources/icons/bus-debug.svg")}}
+            ActionRow{usb_link_show := Action{text: "Show device on the scope" draw_icon.svg: crate_resource("self:resources/icons/display.svg")}}
         }
     }
 }

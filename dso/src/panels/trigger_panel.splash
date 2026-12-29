@@ -3,7 +3,9 @@ use mod.widgets.*
 use mod.dso.instrument_styles.*
 use mod.dso.panel_styles.*
 
-let Name = LineName{width: 92}
+let Name = LineName{width: 78}
+let Family = Opt{icon_walk: Walk{width: 24 height: 24}}
+let Mode = Opt{flow: Down spacing: 4 icon_walk: Walk{width: 18 height: 18}}
 // The keys of a row whose name stands above them in a narrow window.
 let Keys = Row{height: Fill spacing: 6}
 let Stepper = Line{height: 52}
@@ -11,30 +13,30 @@ let SignalOpt = SignalChoice{height: Fill}
 
 mod.dso.panels.trigger_panel = ScrollYView{visible: false width: Fill height: Fill flow: Down
     trigger_main := Cards{
-        Card{width: Fill{weight: 108}
+        Card{width: Fill{weight: 108} spacing: 6
             CardTitle{SectionTitle{width: Fill text: "Trigger type"} trig_state := Note{text: "NO READBACK"}}
             usb_trigger_row := Line{visible: false usb_trigger_state := LineName{width: Fill text: "USB packets"} usb_trigger_off := Opt{width: 110 text: "Turn off"}}
-            Line{family_edge := Opt{text: "Edge"} family_pulse := Opt{text: "Pulse width"} family_runt := Opt{text: "Runt"}}
-            Line{family_timeout := Opt{text: "Timeout"} family_slope := Opt{text: "Slope"} family_window := Opt{text: "Window"}}
-            Line{family_video := Opt{text: "Video"} family_nth := Opt{text: "Nth edge"} family_pattern := Opt{text: "Pattern"}}
-            Line{family_duration := Opt{text: "Duration"} family_delay := Opt{text: "Delay"} family_setup_hold := Opt{text: "Setup/hold"}}
+            Line{family_edge := Family{text: "Edge" draw_icon.svg: crate_resource("self:resources/icons/edge.svg")} family_pulse := Family{text: "Pulse width" draw_icon.svg: crate_resource("self:resources/icons/pulse.svg")} family_runt := Family{text: "Runt" draw_icon.svg: crate_resource("self:resources/icons/runt.svg")}}
+            Line{family_timeout := Family{text: "Timeout" draw_icon.svg: crate_resource("self:resources/icons/timeout.svg")} family_slope := Family{text: "Slope" draw_icon.svg: crate_resource("self:resources/icons/slope.svg")} family_window := Family{text: "Window" draw_icon.svg: crate_resource("self:resources/icons/window.svg")}}
+            Line{family_video := Family{text: "Video" draw_icon.svg: crate_resource("self:resources/icons/video.svg")} family_nth := Family{text: "Nth edge" draw_icon.svg: crate_resource("self:resources/icons/nth.svg")} family_pattern := Family{text: "Pattern" draw_icon.svg: crate_resource("self:resources/icons/pattern.svg")}}
+            Line{family_duration := Family{text: "Duration" draw_icon.svg: crate_resource("self:resources/icons/duration.svg")} family_delay := Family{text: "Delay" draw_icon.svg: crate_resource("self:resources/icons/delay.svg")} family_setup_hold := Family{text: "Setup/hold" draw_icon.svg: crate_resource("self:resources/icons/setup-hold.svg")}}
             path_couplings := Line{LineName{width: 76 text: "Coupling"}
-                Keys{path_dc := Opt{text: "DC"} path_ac := Opt{text: "AC"} path_lfr := Opt{text: "LF reject"} path_hfr := Opt{text: "HF reject"}}}
+                Keys{path_dc := Mode{text: "DC" draw_icon.svg: crate_resource("self:resources/icons/dc.svg")} path_ac := Mode{text: "AC" draw_icon.svg: crate_resource("self:resources/icons/ac.svg")} path_lfr := Mode{text: "LF reject" draw_icon.svg: crate_resource("self:resources/icons/high-pass.svg")} path_hfr := Mode{text: "HF reject" draw_icon.svg: crate_resource("self:resources/icons/low-pass.svg")}}}
             qualifiers_open := SettingsLink{visible: false height: Fill{min: 50 max: 120} text: "Conditions"}
             Line{LineName{width: 128 text: "Noise rejection"} noise_on := Opt{text: "On"} noise_off := Opt{text: "Off"}}
         }
-        Card{
+        Card{spacing: 6
             CardTitle{SectionTitle{width: Fill text: "Source & level"}}
             trig_source_choices := Line{trig_source_label := Name{text: "Source"}
                 trig_ch1 := SignalOpt{text: "CH1" draw_text.color: #xe4eb7d draw_bg.signal: #xe4eb7d} trig_ch2 := SignalOpt{text: "CH2" draw_text.color: #x65dcff draw_bg.signal: #x65dcff}
                 trig_ch3 := SignalOpt{text: "CH3" draw_text.color: #xff83bd draw_bg.signal: #xff83bd} trig_ch4 := SignalOpt{text: "CH4" draw_text.color: #x83bbff draw_bg.signal: #x83bbff}
             }
             trig_slope_choices := Line{Name{text: "Slope"}
-                trig_rise := Opt{text: "Rising"} trig_fall := Opt{text: "Falling"} trig_either := Opt{text: "Either"}
+                trig_rise := Opt{text: "Rising" draw_icon.svg: crate_resource("self:resources/icons/rise.svg")} trig_fall := Opt{text: "Falling" draw_icon.svg: crate_resource("self:resources/icons/fall.svg")} trig_either := Opt{text: "Either" draw_icon.svg: crate_resource("self:resources/icons/either.svg")}
             }
             trig_sweep_row := Line{Name{text: "Sweep"} Keys{
-                trig_free := Opt{text: "Free run"} trig_auto := Opt{text: "Auto"}
-                trig_normal := Opt{text: "Normal"} trig_single := Opt{text: "Single"}
+                trig_free := Mode{text: "Free run" draw_icon.svg: crate_resource("self:resources/icons/free.svg")} trig_auto := Mode{text: "Auto" draw_icon.svg: crate_resource("self:resources/icons/auto.svg")}
+                trig_normal := Mode{text: "Normal" draw_icon.svg: crate_resource("self:resources/icons/normal.svg")} trig_single := Mode{text: "Single" draw_icon.svg: crate_resource("self:resources/icons/single.svg")}
             }}
             trig_base_level := Line{trig_level_caption := Name{text: "Level"} Keys{trig_level := Value{width: Fill padding: 0 text: "— V"}
                 trig_lower := Step{width: 64 text: "−" a11y_name: "Lower trigger level"} trigger_mid := Key{width: 64 height: Fill padding: 0 text: "50%" a11y_name: "Trigger level to the middle"}
@@ -42,7 +44,7 @@ mod.dso.panels.trigger_panel = ScrollYView{visible: false width: Fill height: Fi
             path_holdoff_row := Line{Name{text: "Holdoff"} Keys{path_holdoff := Value{width: Fill padding: 0 text: "—"}
                 path_less := Step{width: 64 text: "−" a11y_name: "Decrease holdoff"} path_off := Key{width: 64 height: Fill padding: 0 text: "Off" a11y_name: "Turn holdoff off"}
                 path_more := Step{width: 64 text: "+" a11y_name: "Increase holdoff"}}}
-            Line{trig_arm := Opt{text: "Arm single"} trig_force := Opt{text: "Force trigger"}}
+            Line{trig_arm := Opt{text: "Arm single" draw_icon.svg: crate_resource("self:resources/icons/single.svg")} trig_force := Opt{text: "Force trigger" draw_icon.svg: crate_resource("self:resources/icons/force.svg")}}
         }
     }
     trigger_conditions := Card{visible: false height: Fit
@@ -68,7 +70,7 @@ mod.dso.panels.trigger_panel = ScrollYView{visible: false width: Fill height: Fi
             Choices{height: 52 video_standard := Opt{text: "Standard"} video_sync := Opt{text: "Sync"}}
             video_line_row := Stepper{StatName{text: "Line"} video_line := Value{text: "—"} video_less := Step{text: "−"} video_more := Step{text: "+"}}
         }
-        family_condition_row := Choices{visible: false height: 52 family_polarity := Opt{text: "Positive pulse"} family_condition := Opt{text: "Shorter than"}}
+        family_condition_row := Choices{visible: false height: 52 family_polarity := Family{text: "Positive pulse"} family_condition := Family{text: "Shorter than"}}
         family_time_row := Stepper{visible: false StatName{text: "Time"} family_time := Value{text: "—"}
             family_time_less := Step{text: "−"} family_time_more := Step{text: "+"}}
         family_upper_row := Stepper{visible: false StatName{text: "Upper time"} family_upper := Value{text: "—"}

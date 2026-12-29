@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 use crate::{
     trigger_family::{Condition, Family, Setting, Settings},
     trigger_path::Coupling,
@@ -39,10 +40,10 @@ impl App {
         let ui = &mut self.panel.ui(cx);
         ui.show(id!(trigger_main), page == TriggerPage::Main)
             .show(id!(trigger_conditions), page == TriggerPage::Conditions)
-            .choose(&FAMILIES, family)
+            .choose_key(&FAMILIES, family)
             // Only the Edge trigger has its own coupling. The other types have conditions there.
             .show(id!(path_couplings), !conditions)
-            .choose(&COUPLINGS, path.coupling)
+            .choose_key(&COUPLINGS, path.coupling)
             .show(id!(qualifiers_open), conditions)
             .text(id!(qualifiers_open), format_args!("{} conditions", OrDash(family.map(Family::name))))
             .choose(&NOISE, path.noise)

@@ -42,7 +42,7 @@ let Key = Key{height: 50
     }}
 }
 let Tab = Key{
-    draw_text.color: #xb4c3c6
+    draw_text.color: #xb4c3c6 draw_icon.color: #xb4c3c6
     draw_bg +: {pixel: fn(){
         return key_face(self.pos, self.rect_size, self.draw_pass.dpi_factor, 6.0, 1.0, self.active, self.hover, self.down, self.disabled, self.theme_glass, self.theme_accent)
     }}
@@ -50,14 +50,14 @@ let Tab = Key{
 let Choice = Tab{width: Fill height: 50 padding: 0}
 // A choice whose face, when it is the active one, has a signal's own colour.
 let SignalChoice = Choice{
-    draw_text +: {signal_ink: 1.0}
+    draw_text +: {signal_ink: 1.0} draw_icon.signal_ink: 1.0
     draw_bg +: {signal: instance(#x98ddcc) pixel: fn(){
         return key_face(self.pos, self.rect_size, self.draw_pass.dpi_factor, 6.0, 1.0, self.active, self.hover, self.down, self.disabled, self.theme_glass, self.signal)
     }}
 }
 let SettingsLink = Choice{
     width: Fill height: 52 align: Align{x: 0.0 y: 0.5}
-    padding: Inset{left: 14 right: 28}
+    padding: Inset{left: 14 right: 28} draw_icon.color: #xeaf1ed
     draw_text +: {color: #xeaf1ed text_style: theme.font_regular{font_size: 14}}
     draw_bg +: {pixel: fn(){
         let size = self.rect_size

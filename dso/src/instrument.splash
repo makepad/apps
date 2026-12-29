@@ -49,25 +49,49 @@ let glass_lens = fn(uv: vec2, size: vec2, radius: float, active: float, hover: f
     let color = tint * f16(alpha)
     return vec4(f32(color.x), f32(color.y), f32(color.z), alpha + shadow)
 }
+// The SVG and label use the same straight-alpha ink. Only the SVG needs
+// premultiplication here, after the path coverage has been applied.
+let control_ink = fn() {
+    let chosen = mix(vec4(0.035, 0.055, 0.075, 1.0), vec4(1.0), self.light_ink * (1.0 - self.signal_ink))
+    let ink = self.color
+        .mix(self.color_focus, self.focus)
+        .mix(self.color_hover, self.hover)
+        .mix(self.color_down, self.down)
+        .mix(chosen, self.active)
+        .mix(self.color_disabled, self.disabled)
+    return vec4(ink.rgb, ink.a * (1.0 - self.loading))
+}
 let Key = ButtonFlat{
     width: Fit height: 44 margin: 0 padding: Inset{left: 14 right: 14}
+    spacing: 8 icon_walk: Walk{width: 20 height: 20}
     draw_text +: {
-        color: #xeaf1ed color_hover: #xffffff color_down: #xf1fff8
+        color: #xeaf1ed color_hover: #xffffff color_down: #xf1fff8 color_disabled: #x819096
         text_style: theme.font_bold{font_size: 12}
-        // The ink on a selected key's solid face. The theme says whether its accent takes light
-        // ink; a key in a signal's own colour always takes dark.
         light_ink: instance(0.0) signal_ink: instance(0.0)
+        get_color: control_ink
+    }
+    draw_icon +: {
+        color: #xeaf1ed color_hover: instance(#xffffff) color_down: instance(#xf1fff8)
+        color_focus: instance(theme.color_label_inner_focus) color_disabled: instance(#x819096)
+        light_ink: instance(0.0) signal_ink: instance(0.0) active: instance(0.0)
+        focus: instance(0.0) hover: instance(0.0) down: instance(0.0)
+        disabled: instance(0.0) loading: instance(0.0)
+        ink: control_ink
         get_color: fn() {
-            let chosen = mix(vec4(0.035, 0.055, 0.075, 1.0), vec4(1.0), self.light_ink * (1.0 - self.signal_ink))
-            let ink = self.color
-                .mix(self.color_focus, self.focus)
-                .mix(self.color_hover, self.hover)
-                .mix(self.color_down, self.down)
-                .mix(chosen, self.active)
-                .mix(self.color_disabled, self.disabled)
-            return vec4(ink.rgb, ink.a * (1.0 - self.loading))
+            let ink = self.ink()
+            let alpha = ink.a * self.eval_gradient().a
+            return vec4(ink.rgb * alpha, alpha)
         }
     }
+    animator.hover.off.apply.draw_icon: {down: 0.0 hover: 0.0}
+    animator.hover.on.apply.draw_icon: {down: 0.0 hover: snap(1.0)}
+    animator.hover.down.apply.draw_icon: {down: snap(1.0) hover: 1.0}
+    animator.focus.off.apply.draw_icon: {focus: 0.0}
+    animator.focus.on.apply.draw_icon: {focus: 1.0}
+    animator.disabled.off.apply.draw_icon: {disabled: 0.0}
+    animator.disabled.on.apply.draw_icon: {disabled: 1.0}
+    animator.loading.off.apply.draw_icon: {loading: 0.0}
+    animator.loading.on.apply.draw_icon: {loading: 1.0}
     draw_bg +: {
         theme_glass: instance(#x3e2d51) theme_accent: instance(#xe383e8ff)
         pixel: fn(){

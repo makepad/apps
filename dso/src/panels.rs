@@ -1,5 +1,6 @@
 //! The stock layout has slots for overlays whose order matters. Settings pages
 //! share a vertical stack. Their roots are hidden until selected.
+#![forbid(unsafe_code)]
 use super::*;
 
 #[derive(Clone, Copy)]
@@ -90,7 +91,8 @@ impl Panel {
             let widgets = vm.module(id!(widgets));
             if !vm.value(widgets, id!(DsoQrView)).is_object() { qr_widget::script_mod(vm); }
         }
-        vm.eval(ScriptMod::new(env!("CARGO_MANIFEST_DIR"), "dso_panels", self.file, 0, 0, self.source, &[]));
+        // Packaged self: resources use the crate name from the module path.
+        vm.eval(ScriptMod::new(env!("CARGO_MANIFEST_DIR"), module_path!(), self.file, 0, 0, self.source, &[]));
         for error in vm.take_errors() { error!("DSO {}: {}", self.file, error); }
         vm.value(panels, self.name)
     }
@@ -419,8 +421,9 @@ impl App {
             }
         } else if let Some(mut button) = widget.borrow_mut::<Button>() {
             button.draw_bg.draw_vars.ensure_compiled(cx);
-            // A key that is off dims its icon, also when it has none.
+            // The disabled animator also addresses the stock trailing icon.
             button.draw_icon.draw_vars.ensure_compiled(cx);
+            button.draw_icon_end.draw_vars.ensure_compiled(cx);
         } else if let Some(mut input) = widget.borrow_mut::<TextInput>() {
             input.draw_bg.draw_vars.ensure_compiled(cx);
         } else if let Some(mut image) = widget.borrow_mut::<Image>() {
@@ -596,6 +599,46 @@ pub(super) fn test_frame_sized(cx: &mut Cx, size: Vec2d) -> impl FnMut(&mut Cx, 
         cx.end_pass_sized_turtle();
         list.end(&mut cx);
         cx.end_pass(&pass);
+    }
+}
+
+#[test]
+fn settings_icons_load_and_follow_the_label_on_every_accent() {
+    let (mut cx, mut app) = panel_app();
+    app.tick(&mut cx, true);
+    app.prewarm_boot_settings(&mut cx);
+    let mut keys = Vec::new();
+    fn collect(widget: &WidgetRef, keys: &mut Vec<WidgetRef>) {
+        if widget.borrow::<Button>().is_some_and(|b| b.draw_icon.svg.is_some()) {
+            keys.push(widget.clone());
+        }
+        widget.children(&mut |_, child| collect(&child, keys));
+    }
+    collect(&app.panel.widget(&cx, ids!(settings_modal)), &mut keys);
+    for (id, _) in trigger_panel::FAMILIES {
+        let family = app.panel.widget(&cx, &[id]);
+        assert!(keys.iter().any(|key| key.widget_uid() == family.widget_uid()), "{id}");
+    }
+    for widget in keys {
+        let mut key = widget.borrow_mut::<Button>().unwrap();
+        let size = key.draw_icon.measure(&mut cx, Walk::fit()).unwrap();
+        assert!(size.x > 0. && size.y > 0., "{}", key.text());
+    }
+    let key = app.panel.widget(&cx, ids!(usb_as_piano));
+    for theme in display_appearance::Theme::ALL {
+        inst(&mut cx).theme = theme;
+        App::apply_theme(&mut cx, &key);
+        for on in [true, false] {
+            app.panel.ui(&mut cx).active(id!(usb_as_piano), on);
+            let button = key.borrow::<Button>().unwrap();
+            for vars in [&button.draw_icon.draw_vars, &button.draw_text.draw_vars] {
+                for (field, expected) in [(id!(active), on), (id!(light_ink), theme.light_ink())] {
+                    let mut value = [-1.];
+                    vars.get_instance(&mut cx, field, &mut value);
+                    assert_eq!(value, [f32::from(expected)], "{theme:?} {field}");
+                }
+            }
+        }
     }
 }
 

@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 use crate::{
     trigger_family::{Condition, Family, Setting, Settings},
     trigger_path::Coupling,

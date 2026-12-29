@@ -348,6 +348,9 @@ fn theme_controls(cx: &mut Cx, widget: &WidgetRef, surface: &[f32; 4], accent: &
     if let Some(mut button) = widget.borrow_mut::<Button>() {
         apply(&mut button.draw_bg.draw_vars);
         button.draw_text.draw_vars.set_dyn_instance(cx, id!(light_ink), light_ink);
+        if button.draw_icon.svg.is_some() {
+            button.draw_icon.draw_vars.set_dyn_instance(cx, id!(light_ink), light_ink);
+        }
     } else if let Some(mut view) = widget.borrow_mut::<View>() {
         apply(&mut view.draw_bg.draw_vars);
     }

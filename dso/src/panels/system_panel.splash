@@ -4,60 +4,62 @@ use mod.dso.instrument_styles.*
 use mod.dso.panel_styles.*
 
 // A key with the tool's name over a word on its state. The labels take no input.
+let ToolRow = Line{height: Fill{min: 50}}
 let Tool = View{width: Fill height: Fill flow: Overlay}
-let ToolKey = SettingsLink{height: Fill text: ""}
-let ToolText = View{width: Fill height: Fill flow: Down spacing: 4 align: Align{y: 0.5} padding: Inset{left: 14 right: 28}}
-let ToolName = Ink{padding: 0 draw_text.text_style: theme.font_bold{font_size: 12}}
+let ToolKey = SettingsLink{height: Fill padding: Inset{left: 9 right: 22} text: "" icon_walk: Walk{width: 20 height: 20}}
+let ToolText = View{width: Fill height: Fill flow: Down spacing: 4 align: Align{y: 0.5} padding: Inset{left: 37 right: 21}}
+let ToolName = Ink{width: Fill padding: 0 draw_text.text_style: theme.font_bold{font_size: 11}}
+let Output = Opt{flow: Down spacing: 4 icon_walk: Walk{width: 18 height: 18}}
 let Name = LineName{width: 112}
 let SliderLine = PlotPercent{height: Fill{min: 50 max: 120}}
 
 mod.dso.panels.system_panel = ScrollYView{visible: false width: Fill height: Fill flow: Down
     system_setup := Cards{
-        system_appearance := Card{width: Fill{weight: 118}
+        system_appearance := Card{width: Fill{weight: 98}
             CardTitle{SectionTitle{width: Fill text: "Appearance & theme"} theme_name := Note{text: ""}}
             theme_mount := View{visible: false}
-            Line{LineName{width: 60 text: "Grid"} graticule_full := Opt{text: "Full"} graticule_half := Opt{text: "Half"} graticule_none := Opt{text: "None"}}
-            Line{LineName{width: 60 text: "UI mode"} ui_mode_auto := Opt{text: "Auto" a11y_name: "UI mode Auto"} ui_mode_desktop := Opt{text: "Desktop" a11y_name: "UI mode Desktop"} ui_mode_touch := Opt{text: "Touch" a11y_name: "UI mode Touch"}}
+            Line{LineName{width: 70 text: "Grid"} graticule_full := Opt{text: "Full" draw_icon.svg: crate_resource("self:resources/icons/grid-full.svg")} graticule_half := Opt{text: "Half" draw_icon.svg: crate_resource("self:resources/icons/grid-half.svg")} graticule_none := Opt{text: "None" draw_icon.svg: crate_resource("self:resources/icons/grid-none.svg")}}
+            Line{LineName{width: 70 text: "UI mode"} ui_mode_auto := Opt{text: "Auto" a11y_name: "UI mode Auto" draw_icon.svg: crate_resource("self:resources/icons/auto-layout.svg")} ui_mode_desktop := Opt{text: "Desktop" a11y_name: "UI mode Desktop" draw_icon.svg: crate_resource("self:resources/icons/desktop.svg")} ui_mode_touch := Opt{text: "Touch" a11y_name: "UI mode Touch" draw_icon.svg: crate_resource("self:resources/icons/touch.svg")}}
             fps_row := Line{spacing: 14
-                Row{height: Fill spacing: 6 LineName{width: 60 text: "FPS"} fps_on := Opt{text: "On" a11y_name: "Show display FPS"} fps_off := Opt{text: "Off" a11y_name: "Hide display FPS"}}
+                Row{height: Fill spacing: 6 LineName{width: 70 text: "FPS"} fps_on := Opt{text: "On" a11y_name: "Show display FPS"} fps_off := Opt{text: "Off" a11y_name: "Hide display FPS"}}
                 Row{height: Fill spacing: 6 LineName{width: 74 text: "Numbers"} numbers_on := Opt{text: "On" a11y_name: "Show numbers"} numbers_off := Opt{text: "Off" a11y_name: "Hide numbers"}}
             }
             sync_row := Line{
-                Row{width: Fill{weight: 236} height: Fill spacing: 6 LineName{width: 100 text: "Screen sync"} screen_sync_on := Opt{text: "On" a11y_name: "Screen sync on"} screen_sync_off := Opt{text: "Off" a11y_name: "Screen sync off"}}
+                Row{width: Fill{weight: 206} height: Fill spacing: 6 LineName{width: 100 text: "Screen sync"} screen_sync_on := Opt{text: "On" a11y_name: "Screen sync on"} screen_sync_off := Opt{text: "Off" a11y_name: "Screen sync off"}}
                 screen_sync_state := Note{width: Fill{weight: 100} draw_text.wrap: Words text: ""}}
         }
         Card{
             CardTitle{SectionTitle{width: Fill text: "Instrument & tools"}}
-            tools_row1 := Line{
-                Tool{network_open := ToolKey{a11y_name: "Remote"} ToolText{ToolName{text: "Remote"} tool_remote := Note{text: "QR codes & pairing"}}}
-                Tool{screen_open := ToolKey{a11y_name: "Displays & HDMI"} ToolText{ToolName{text: "Displays & HDMI"} tool_screen := Note{text: "Screen & touch"}}}
+            tools_row1 := ToolRow{
+                Tool{network_open := ToolKey{a11y_name: "Remote" draw_icon.svg: crate_resource("self:resources/icons/remote.svg")} ToolText{ToolName{text: "Remote"} tool_remote := Note{text: "QR codes & pairing"}}}
+                Tool{screen_open := ToolKey{a11y_name: "Displays & HDMI" draw_icon.svg: crate_resource("self:resources/icons/display.svg")} ToolText{ToolName{text: "Displays & HDMI"} tool_screen := Note{text: "Screen & touch"}}}
             }
-            tools_row2 := Line{
-                Tool{wave_open := ToolKey{a11y_name: "Waveform & phosphor"} ToolText{ToolName{text: "Waveform & phosphor"} Note{text: "Trace, glow, grid"}}}
-                Tool{acquisition_settings_open := ToolKey{a11y_name: "Acquisition"} ToolText{ToolName{text: "Acquisition"} tool_acquisition := Note{text: "Run, autoset, record"}}}
+            tools_row2 := ToolRow{
+                Tool{wave_open := ToolKey{a11y_name: "Waveform & phosphor" draw_icon.svg: crate_resource("self:resources/icons/waveform.svg")} ToolText{ToolName{text: "Waveform & phosphor"} Note{text: "Trace, glow, grid"}}}
+                Tool{acquisition_settings_open := ToolKey{a11y_name: "Acquisition" draw_icon.svg: crate_resource("self:resources/icons/capture.svg")} ToolText{ToolName{text: "Acquisition"} tool_acquisition := Note{text: "Run, autoset, record"}}}
             }
-            tools_row3 := Line{
-                Tool{history_settings_open := ToolKey{a11y_name: "History & cursors"} ToolText{ToolName{text: "History & cursors"} Note{text: "Time and voltage"}}}
-                Tool{generator_open := ToolKey{a11y_name: "Generator"} ToolText{ToolName{text: "Generator"} tool_generator := Note{text: "Signal output"}}}
+            tools_row3 := ToolRow{
+                Tool{history_settings_open := ToolKey{a11y_name: "History & cursors" draw_icon.svg: crate_resource("self:resources/icons/history.svg")} ToolText{ToolName{text: "History & cursors"} Note{text: "Time and voltage"}}}
+                Tool{generator_open := ToolKey{a11y_name: "Generator" draw_icon.svg: crate_resource("self:resources/icons/generator.svg")} ToolText{ToolName{text: "Generator"} tool_generator := Note{text: "Signal output"}}}
             }
-            tools_row4 := Line{
-                Tool{fra_open := ToolKey{a11y_name: "Frequency response"} ToolText{ToolName{text: "Frequency response"} Note{text: "Gain and phase"}}}
-                Tool{replay_open := ToolKey{a11y_name: "Waveform replay"} ToolText{ToolName{text: "Waveform replay"} Note{text: "Capture to generator"}}}
+            tools_row4 := ToolRow{
+                Tool{fra_open := ToolKey{a11y_name: "Frequency response" draw_icon.svg: crate_resource("self:resources/icons/response.svg")} ToolText{ToolName{text: "Frequency response"} Note{text: "Gain and phase"}}}
+                Tool{replay_open := ToolKey{a11y_name: "Waveform replay" draw_icon.svg: crate_resource("self:resources/icons/replay.svg")} ToolText{ToolName{text: "Waveform replay"} Note{text: "Capture to generator"}}}
             }
-            tools_row5 := Line{
-                Tool{audio_open := ToolKey{a11y_name: "Stereo audio"} ToolText{ToolName{text: "Stereo audio"} Note{text: "Loudness and RTA"}}}
-                wifi_tile := Tool{visible: false wifi_open := ToolKey{a11y_name: "Wi-Fi"} ToolText{ToolName{text: "Wi-Fi"} tool_wifi := Note{width: Fill max_lines: 1 text_overflow: Ellipsis text: ""}}}
-                data_log_tile := Tool{visible: false data_log_open := ToolKey{a11y_name: "Data log"} ToolText{ToolName{text: "Data log"} Note{text: "Readings to a file"}}}
+            tools_row5 := ToolRow{
+                Tool{audio_open := ToolKey{a11y_name: "Stereo audio" draw_icon.svg: crate_resource("self:resources/icons/stereo.svg")} ToolText{ToolName{text: "Stereo audio"} Note{text: "Loudness and RTA"}}}
+                wifi_tile := Tool{visible: false wifi_open := ToolKey{a11y_name: "Wi-Fi" draw_icon.svg: crate_resource("self:resources/icons/wifi.svg")} ToolText{ToolName{text: "Wi-Fi"} tool_wifi := Note{width: Fill max_lines: 1 text_overflow: Ellipsis text: ""}}}
+                data_log_tile := Tool{visible: false data_log_open := ToolKey{a11y_name: "Data log" draw_icon.svg: crate_resource("self:resources/icons/log.svg")} ToolText{ToolName{text: "Data log"} Note{text: "Readings to a file"}}}
             }
         }
     }
     acquisition_settings := Cards{visible: false
         Card{
             CardTitle{SectionTitle{text: "Capture"}}
-            Line{acq_run := Opt{text: "Run"} acq_stop := Opt{text: "Stop"} acq_single := Opt{text: "Arm single"}}
-            Line{acq_autoset := Opt{text: "Autoset"} acq_capture := Opt{text: "Screenshot"}}
-            Line{wave_zoom := Opt{text: "4× zoom"}}
-            Line{restore_setup := Opt{text: "Restore default setup…"}}
+            Line{acq_run := Opt{text: "Run" draw_icon.svg: crate_resource("self:resources/icons/play.svg")} acq_stop := Opt{text: "Stop" draw_icon.svg: crate_resource("self:resources/icons/stop.svg")} acq_single := Opt{text: "Arm single" draw_icon.svg: crate_resource("self:resources/icons/single.svg")}}
+            Line{acq_autoset := Opt{text: "Autoset" draw_icon.svg: crate_resource("self:resources/icons/fit.svg")} acq_capture := Opt{text: "Screenshot" draw_icon.svg: crate_resource("self:resources/icons/camera.svg")}}
+            Line{wave_zoom := Opt{text: "4× zoom" draw_icon.svg: crate_resource("self:resources/icons/zoom.svg")}}
+            Line{restore_setup := Opt{text: "Restore default setup…" draw_icon.svg: crate_resource("self:resources/icons/restore.svg")}}
         }
         Card{
             CardTitle{SectionTitle{width: Fill text: "Record"} run_state := Note{text: "CONNECTING"}}
@@ -71,7 +73,7 @@ mod.dso.panels.system_panel = ScrollYView{visible: false width: Fill height: Fil
         Card{width: Fill{weight: 116}
             CardTitle{SectionTitle{width: Fill text: "HDMI & built-in screen"}}
             Note{text: "HDMI output"}
-            Line{hdmi_off := Opt{width: Fill{weight: 60} text: "Off" a11y_name: "HDMI output off"} hdmi_scope := Opt{text: "Scope 1080p"} hdmi_desktop := Opt{width: Fill{weight: 150} text: "MakepadOS Desktop"}}
+            Line{height: Fill{min: 60 max: 120} hdmi_off := Output{width: Fill{weight: 62} text: "Off" a11y_name: "HDMI output off" draw_icon.svg: crate_resource("self:resources/icons/power.svg")} hdmi_scope := Output{text: "Scope 1080p" draw_icon.svg: crate_resource("self:resources/icons/display.svg")} hdmi_desktop := Output{width: Fill{weight: 152} text: "MakepadOS Desktop" draw_icon.svg: crate_resource("self:resources/icons/desktop.svg")}}
             Note{text: "Built-in 7\" screen"}
             Line{panel_on := Opt{text: "On" a11y_name: "Built-in screen on"} panel_off := Opt{width: Fill{weight: 160} text: "Off (Max HDMI FPS)" a11y_name: "Built-in screen off"}}
             Note{width: Fill draw_text.wrap: Words text: "Always turns back on automatically when HDMI disconnects."}
@@ -82,7 +84,7 @@ mod.dso.panels.system_panel = ScrollYView{visible: false width: Fill height: Fil
             Line{Name{text: "Scale labels"} scale_on := Opt{text: "Show"} scale_off := Opt{text: "Hide"}}
             cursor_brightness := SliderLine{text: "Cursor brightness" min: 0. default: 80.}
             window_transparency := SliderLine{text: "Window transparency" min: 0. default: 0.}
-            Line{touch_lock_toggle := Opt{text: "Lock touch"}}
+            Line{touch_lock_toggle := Opt{text: "Lock touch" draw_icon.svg: crate_resource("self:resources/icons/lock.svg")}}
             desktop_navigation_hint := Section{visible: false spacing: 5
                 Note{text: "Drag sideways to switch views."}
                 Note{text: "Wheel zooms time. Shift-wheel zooms volts."}
@@ -96,7 +98,7 @@ mod.dso.panels.system_panel = ScrollYView{visible: false width: Fill height: Fil
             Line{weight_fine := Opt{text: "Fine"} weight_normal := Opt{text: "Normal"} weight_bold := Opt{text: "Bold"} weight_max := Opt{text: "Heavy"}}
             trace_intensity := SliderLine{text: "Trace intensity" min: 1.}
             grid_brightness := SliderLine{text: "Grid brightness" min: 0.}
-            Line{Name{text: "Trace style"} style_vector := Opt{text: "Vector"} style_dots := Opt{text: "Sample dots"}}
+            Line{Name{text: "Trace style"} style_vector := Opt{text: "Vector" draw_icon.svg: crate_resource("self:resources/icons/vector.svg")} style_dots := Opt{text: "Sample dots" draw_icon.svg: crate_resource("self:resources/icons/samples.svg")}}
             Line{Name{text: "Color grade"} grade_off := Opt{text: "Off"} grade_on := Opt{text: "On"} grade_clear := Opt{text: "Clear" a11y_name: "Clear exposure"}}
         }
         Card{
@@ -104,8 +106,8 @@ mod.dso.panels.system_panel = ScrollYView{visible: false width: Fill height: Fil
             Line{persist_auto := Opt{text: "Auto"} persist_min := Opt{text: "Minimum"} persist_infinite := Opt{text: "Infinite"}}
             Line{persist_100 := Opt{text: "100 ms"} persist_200 := Opt{text: "200 ms"} persist_500 := Opt{text: "500 ms"}}
             Line{persist_1s := Opt{text: "1 s"} persist_2s := Opt{text: "2 s"} persist_5s := Opt{text: "5 s"} persist_10s := Opt{text: "10 s"}}
-            Line{Name{text: "When stopped"} persist_freeze := Opt{text: "Hold trace"} persist_last := Opt{text: "Last capture"}}
-            Line{persist_clear := Opt{text: "Clear phosphor"}}
+            Line{Name{text: "When stopped"} persist_freeze := Opt{text: "Hold trace" draw_icon.svg: crate_resource("self:resources/icons/hold.svg")} persist_last := Opt{text: "Last capture" draw_icon.svg: crate_resource("self:resources/icons/last.svg")}}
+            Line{persist_clear := Opt{text: "Clear phosphor" draw_icon.svg: crate_resource("self:resources/icons/erase.svg")}}
         }
     }
 }

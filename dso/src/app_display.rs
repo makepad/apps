@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 use super::*;
 use crate::pane_overlays::PaneOverlay;
 
@@ -385,15 +386,18 @@ impl App {
                     body.layout.flow = if w < min_width { Flow::Down } else { Flow::right() };
                 }
             }
-            for (id, min_width) in [(ids!(settings_columns), 690.), (ids!(view_tools), 820.), (ids!(logic_pods), 540.), (ids!(trigger_main), 700.),
-                (ids!(system_setup), 710.), (ids!(acquisition_settings), 600.), (ids!(screen_controls), 640.), (ids!(wave_controls), 640.),
-                (ids!(usb_cards), 540.), (ids!(remote_cards), 820.), (ids!(wifi_panel), 690.)] {
+            for (id, min_width) in [(ids!(settings_columns), 900.), (ids!(view_tools), 820.), (ids!(logic_pods), 540.), (ids!(trigger_main), 900.),
+                (ids!(system_setup), 928.), (ids!(acquisition_settings), 820.), (ids!(screen_controls), 820.), (ids!(wave_controls), 900.),
+                (ids!(usb_cards), 780.), (ids!(remote_cards), 820.), (ids!(wifi_panel), 690.)] {
                 stack_cards(&self.panel.view(cx, id), w < min_width);
             }
             self.lay_out_wifi(cx, w < 690.);
             stack_tiles(&self.panel.view(cx, ids!(gallery)), w < 560.);
-            for (id, min_width) in FOLDING_ROWS { fold_row(cx, &self.panel.view(cx, &[id]), w < min_width); }
-            fold_themes(&self.panel.view(cx, ids!(theme_controls)), w < 500.);
+            // The desktop sheet has 452 points inside its margins.
+            let narrow = w < 450.;
+            for id in FOLDING_ROWS { fold_row(cx, &self.panel.view(cx, &[id]), narrow, finger_height()); }
+            fold_row(cx, &self.panel.view(cx, ids!(logic_header)), w < 780., Size::Fixed(52.));
+            fold_themes(&self.panel.view(cx, ids!(theme_controls)), narrow);
             self.panel.ui(cx).show(id!(link_name), w >= 500.).show(id!(pane_strip_name), w >= 690.);
             if self.has_channel_tabs { self.lay_out_tabs(cx, w); }
             contents.redraw(cx);
@@ -1137,20 +1141,18 @@ fn stack_cards(cards: &ViewRef, stacked: bool) {
     }
 }
 
-/// Rows of two parts, or of a name and its keys, and the width of the page below which the parts
-/// stand under each other.
-const FOLDING_ROWS: [(LiveId, f64); 12] = [
-    (id!(fps_row), 500.), (id!(sync_row), 500.), (id!(tools_row1), 500.), (id!(tools_row2), 500.), (id!(tools_row3), 500.),
-    (id!(tools_row4), 500.), (id!(tools_row5), 500.), (id!(path_couplings), 500.), (id!(trig_sweep_row), 500.),
-    (id!(trig_base_level), 500.), (id!(path_holdoff_row), 500.), (id!(input_links_row), 500.),
+/// Rows whose two halves stand under each other on small screens.
+const FOLDING_ROWS: [LiveId; 12] = [
+    id!(fps_row), id!(sync_row), id!(tools_row1), id!(tools_row2), id!(tools_row3), id!(tools_row4), id!(tools_row5),
+    id!(path_couplings), id!(trig_sweep_row), id!(trig_base_level), id!(path_holdoff_row), id!(input_links_row),
 ];
 
-fn fold_row(cx: &mut Cx, row: &ViewRef, folded: bool) {
+fn fold_row(cx: &mut Cx, row: &ViewRef, folded: bool, unfolded_height: Size) {
     let Some(mut row) = row.borrow_mut() else { return; };
     let flow = if folded { Flow::Down } else { Flow::right() };
     if row.layout.flow == flow { return; }
     row.layout.flow = flow;
-    row.walk.height = if folded { Size::fit() } else { finger_height() };
+    row.walk.height = if folded { Size::fit() } else { unfolded_height };
     let height = if folded { Size::Fixed(50.) } else { Size::fill() };
     for (_, part) in &row.children {
         if let Some(mut part) = part.borrow_mut::<View>() { part.walk.height = height; }

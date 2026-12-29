@@ -260,7 +260,7 @@ fn sample_pixels(cal: &PlotCalibration, samples: &[f32], mut visit: impl FnMut(u
 
 impl DsoPlot {
     pub(super) fn beam_core(&self, ink: Vec4f) -> Vec4f {
-        let (target, strength) = if self.applied_theme == Some(crate::display_appearance::Theme::Paper) {
+        let (target, strength) = if self.applied_theme.is_some_and(|theme| theme.is_light()) {
             (vec4f(0.07, 0.08, 0.11, ink.w), 0.28)
         } else {
             (vec4f(1.0, 1.0, 1.0, ink.w), 0.54)
@@ -341,7 +341,7 @@ impl DsoPlot {
             let pad = (GLOW_RADIUS as usize + 1) * height.div_ceil(glow_size(&history.calibration).1);
             rows.start = rows.start.saturating_sub(pad);
             rows.end = (rows.end + pad).min(height);
-            if self.applied_theme == Some(crate::display_appearance::Theme::Paper) { 0.095 } else { 0.52 }
+            if self.applied_theme.is_some_and(|theme| theme.is_light()) { 0.095 } else { 0.52 }
         };
 
         self.draw_rect.end_many_instances(cx);

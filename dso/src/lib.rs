@@ -491,6 +491,8 @@ pub struct App {
     #[rust] shared_public_after: Option<u64>,
     #[rust] screen: screen_sync::Sync,
     #[rust] shown_theme: Option<display_appearance::Theme>,
+    /// The open tab of the theme picker.
+    #[rust] theme_category: display_appearance::ThemeCategory,
     #[rust] appearance_page: display_appearance::Page,
     #[rust] shown_usb: Option<usb_gadget_panel::Shown>,
     #[rust] shown_strip: Option<usb_gadget_panel::StripStamp>,

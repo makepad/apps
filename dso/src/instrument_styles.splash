@@ -2,6 +2,7 @@
 // so a reload defines them again and leaves the layout on screen alone.
 use mod.prelude.widgets.*
 use mod.widgets.*
+use mod.dso.scifi_shaders.*
 
 let Ink = Label{draw_text.color: #xf1f6f1 draw_text.text_style: theme.font_regular{font_size: 14}}
 let Caption = Ink{draw_text.color: #xb5c9c6 draw_text.text_style: theme.font_code{font_size: 10}}
@@ -94,7 +95,9 @@ let Key = ButtonFlat{
     animator.loading.on.apply.draw_icon: {loading: 1.0}
     draw_bg +: {
         theme_glass: instance(#x3e2d51) theme_accent: instance(#xe383e8ff)
+        theme_style: instance(0.0) theme_aux: instance(#x7aa8ff)
         pixel: fn(){
+            if self.theme_style > 0.5 { return scifi_key_face(self.pos, self.rect_size, self.draw_pass.dpi_factor, self.theme_style, 13.0, 0.0, 0.0, self.hover, self.down, self.disabled, self.theme_glass, self.theme_accent, self.theme_aux, 0.0) }
             return glass_lens(self.pos, self.rect_size, 13.0, 0.0, self.hover, self.down, 0.0, self.theme_glass, self.theme_accent)
         }
     }

@@ -8,60 +8,188 @@ pub(crate) enum Theme {
     #[default]
     Unicorn,
     Graphite, Amber, Glacier, Cobalt, Ember, Lagoon, Orchid, Paper,
+    Enterprise, Tactical, Holodeck, Klingon,
+    Oblivion, Rocinante, Tron, Stark,
+    Nostromo, Spinner, Nixie, Vault,
+    Magi, Akira, Cyberbrain, Gundam,
+    Aperture, Ornithopter, Sonar, Quantum,
 }
+
+/// The tabs of the theme picker. The themes of all but the first have shaders of their own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ThemeCategory {
+    #[default]
+    Classic,
+    Bridge, Hud, Retro, Mecha, Exotic,
+}
+
+impl ThemeCategory {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Classic => "Classic",
+            Self::Bridge => "Bridge",
+            Self::Hud => "HUD",
+            Self::Retro => "Retro",
+            Self::Mecha => "Mecha",
+            Self::Exotic => "Exotic",
+        }
+    }
+}
+
+/// Each category's tab and the themes it shows.
+const THEME_CATEGORIES: [(LiveId, ThemeCategory); 6] = [
+    (id!(theme_cat_classic), ThemeCategory::Classic), (id!(theme_cat_bridge), ThemeCategory::Bridge),
+    (id!(theme_cat_hud), ThemeCategory::Hud), (id!(theme_cat_retro), ThemeCategory::Retro),
+    (id!(theme_cat_mecha), ThemeCategory::Mecha), (id!(theme_cat_exotic), ThemeCategory::Exotic),
+];
+const THEME_GROUPS: [(LiveId, ThemeCategory); 6] = [
+    (id!(theme_group_classic), ThemeCategory::Classic), (id!(theme_group_bridge), ThemeCategory::Bridge),
+    (id!(theme_group_hud), ThemeCategory::Hud), (id!(theme_group_retro), ThemeCategory::Retro),
+    (id!(theme_group_mecha), ThemeCategory::Mecha), (id!(theme_group_exotic), ThemeCategory::Exotic),
+];
 
 // The first two wire IDs are the original v1 boolean. Append new IDs to keep
 // saved names and screen-sync packets compatible with earlier releases.
 struct ThemeEntry {
     name: &'static str,
+    label: &'static str,
     button: LiveId,
     // Surface, grid, axis, label, readout, CH1 peak, phosphor tail.
     colors: [u32; 7],
-    // Four ascending dBV stops above the plot surface. Paper grades toward ink.
+    // Four ascending dBV stops above the plot surface. The light themes grade toward ink.
     spectrum: [u32; 4],
     // The face of the selected choices.
     selected: u32,
+    // The second colour of the panels and keys of a sci-fi theme.
+    aux: u32,
 }
 
-const THEMES: [ThemeEntry; 10] = [
-    ThemeEntry { name: "matrix", button: id!(theme_matrix),
+const THEMES: [ThemeEntry; 30] = [
+    ThemeEntry { name: "matrix", label: "Matrix", button: id!(theme_matrix),
         colors: [0x06120dff, 0x1e3929ff, 0x426d52ff, 0x9bbda6ff, 0xe3f7e8ff, 0xdaf97aff, 0x38e583ff],
-        spectrum: [0x114432ff, 0x239c64ff, 0xa8e876ff, 0xf3ffe4ff], selected: 0x86f29aff },
-    ThemeEntry { name: "unicorn", button: id!(theme_unicorn),
+        spectrum: [0x114432ff, 0x239c64ff, 0xa8e876ff, 0xf3ffe4ff], selected: 0x86f29aff, aux: 0x38e583ff },
+    ThemeEntry { name: "unicorn", label: "Unicorn", button: id!(theme_unicorn),
         colors: [0x191127ff, 0x3e2d51ff, 0x745987ff, 0xc4acd9ff, 0xf4e9ffff, 0xffda85ff, 0xe383e8ff],
-        spectrum: [0x47357aff, 0xc250afff, 0xffab75ff, 0xfff6d2ff], selected: 0xf7a1eaff },
-    ThemeEntry { name: "graphite", button: id!(theme_graphite),
+        spectrum: [0x47357aff, 0xc250afff, 0xffab75ff, 0xfff6d2ff], selected: 0xf7a1eaff, aux: 0xe383e8ff },
+    ThemeEntry { name: "graphite", label: "Graphite", button: id!(theme_graphite),
         colors: [0x141619ff, 0x303438ff, 0x596168ff, 0xb0b8beff, 0xf0f2f4ff, 0xf4f6f8ff, 0x93a5b0ff],
-        spectrum: [0x183e62ff, 0x21b3abff, 0xffc653ff, 0xfffdf6ff], selected: 0x76e1d3ff },
-    ThemeEntry { name: "amber", button: id!(theme_amber),
+        spectrum: [0x183e62ff, 0x21b3abff, 0xffc653ff, 0xfffdf6ff], selected: 0x76e1d3ff, aux: 0x93a5b0ff },
+    ThemeEntry { name: "amber", label: "Amber", button: id!(theme_amber),
         colors: [0x150f05ff, 0x382a15ff, 0x725631ff, 0xcaad7fff, 0xfff1ccff, 0xffc54aff, 0xe47f1eff],
-        spectrum: [0x542915ff, 0xac591cff, 0xffb339ff, 0xfff8cdff], selected: 0xffc766ff },
-    ThemeEntry { name: "glacier", button: id!(theme_glacier),
+        spectrum: [0x542915ff, 0xac591cff, 0xffb339ff, 0xfff8cdff], selected: 0xffc766ff, aux: 0xe47f1eff },
+    ThemeEntry { name: "glacier", label: "Glacier", button: id!(theme_glacier),
         colors: [0x0c1d29ff, 0x243d4cff, 0x436c81ff, 0xabc9d9ff, 0xecf9ffff, 0xb6f8ffff, 0x57abc9ff],
-        spectrum: [0x17436cff, 0x2e91b6ff, 0x6ee3dbff, 0xf2fffcff], selected: 0xa2e9ffff },
-    ThemeEntry { name: "cobalt", button: id!(theme_cobalt),
+        spectrum: [0x17436cff, 0x2e91b6ff, 0x6ee3dbff, 0xf2fffcff], selected: 0xa2e9ffff, aux: 0x57abc9ff },
+    ThemeEntry { name: "cobalt", label: "Cobalt", button: id!(theme_cobalt),
         colors: [0x09132cff, 0x1c3057ff, 0x425a8cff, 0xaabde4ff, 0xebf1ffff, 0xf6d566ff, 0x758fffff],
-        spectrum: [0x213880ff, 0x536dddff, 0x64d1faff, 0xeffaffff], selected: 0x93b6ffff },
-    ThemeEntry { name: "ember", button: id!(theme_ember),
+        spectrum: [0x213880ff, 0x536dddff, 0x64d1faff, 0xeffaffff], selected: 0x93b6ffff, aux: 0x758fffff },
+    ThemeEntry { name: "ember", label: "Ember", button: id!(theme_ember),
         colors: [0x221210ff, 0x462823ff, 0x815248ff, 0xd2afa2ff, 0xffeee2ff, 0xff9665ff, 0xe45648ff],
-        spectrum: [0x622044ff, 0xc74244ff, 0xff9d41ff, 0xfff4bbff], selected: 0xffa27cff },
-    ThemeEntry { name: "lagoon", button: id!(theme_lagoon),
+        spectrum: [0x622044ff, 0xc74244ff, 0xff9d41ff, 0xfff4bbff], selected: 0xffa27cff, aux: 0xe45648ff },
+    ThemeEntry { name: "lagoon", label: "Lagoon", button: id!(theme_lagoon),
         colors: [0x071d1eff, 0x183d40ff, 0x356f70ff, 0x9fc9c3ff, 0xe3fff6ff, 0x87f7c2ff, 0x27b6b7ff],
-        spectrum: [0x123f58ff, 0x068d98ff, 0x66dfa7ff, 0xf5ffc2ff], selected: 0x6fe6dcff },
-    ThemeEntry { name: "orchid", button: id!(theme_orchid),
+        spectrum: [0x123f58ff, 0x068d98ff, 0x66dfa7ff, 0xf5ffc2ff], selected: 0x6fe6dcff, aux: 0x27b6b7ff },
+    ThemeEntry { name: "orchid", label: "Orchid", button: id!(theme_orchid),
         colors: [0x221321ff, 0x43273fff, 0x795071ff, 0xd0adcaff, 0xffedfdff, 0xf9abd9ff, 0xae6cddff],
-        spectrum: [0x512f76ff, 0xa257baff, 0xff9fbfff, 0xfff2edff], selected: 0xf5a8e0ff },
-    ThemeEntry { name: "paper", button: id!(theme_paper),
+        spectrum: [0x512f76ff, 0xa257baff, 0xff9fbfff, 0xfff2edff], selected: 0xf5a8e0ff, aux: 0xae6cddff },
+    ThemeEntry { name: "paper", label: "Paper", button: id!(theme_paper),
         colors: [0xfbf8eeff, 0xd5cebcff, 0xa99e87ff, 0x534d40ff, 0x29251dff, 0x815000ff, 0xb46c40ff],
-        spectrum: [0xabd2c8ff, 0x0f8183ff, 0x2b4978ff, 0x291843ff], selected: 0x0a7a70ff },
+        spectrum: [0xabd2c8ff, 0x0f8183ff, 0x2b4978ff, 0x291843ff], selected: 0x0a7a70ff, aux: 0xb46c40ff },
+    ThemeEntry { name: "enterprise", label: "Enterprise", button: id!(theme_enterprise),
+        colors: [0x080a16ff, 0x2c3664ff, 0x5a70b4ff, 0xafbfe8ff, 0xf0f3ffff, 0xffc98aff, 0x7aa8ffff],
+        spectrum: [0x2a2f78ff, 0xb0508fff, 0xff9f43ff, 0xffe9c4ff], selected: 0xffa64fff, aux: 0x7aa8ffff },
+    ThemeEntry { name: "tactical", label: "Tactical", button: id!(theme_tactical),
+        colors: [0x10060bff, 0x4a1f2bff, 0x8c3a48ff, 0xdfa9abff, 0xffecebff, 0xffc76aff, 0xff3d5aff],
+        spectrum: [0x5a1430ff, 0xc22c48ff, 0xff8a5aff, 0xffeccbff], selected: 0xff8c7dff, aux: 0xff3d5aff },
+    ThemeEntry { name: "holodeck", label: "Holodeck", button: id!(theme_holodeck),
+        colors: [0x070709ff, 0x3d341cff, 0x7d6c38ff, 0xd3c193ff, 0xfff6dcff, 0xffe08aff, 0x56e4ffff],
+        spectrum: [0x1c3c5cff, 0x2f93a8ff, 0xffd054ff, 0xfff6d8ff], selected: 0xffd054ff, aux: 0x56e4ffff },
+    ThemeEntry { name: "klingon", label: "Klingon", button: id!(theme_klingon),
+        colors: [0x0c0d10ff, 0x3a2a26ff, 0x7c4636ff, 0xd0b2a2ff, 0xffeee4ff, 0x7df7aeff, 0xe8452aff],
+        spectrum: [0x4a1a1cff, 0xa8381fff, 0xff9a52ff, 0xffeec4ff], selected: 0xff9a70ff, aux: 0xff3a24ff },
+    ThemeEntry { name: "oblivion", label: "Oblivion", button: id!(theme_oblivion),
+        colors: [0x070c14ff, 0x22384aff, 0x4f7d94ff, 0xa9c7d6ff, 0xf2faffff, 0xfff2c4ff, 0x4fe8ffff],
+        spectrum: [0x143c5cff, 0x2a8cb0ff, 0x8fe6f6ff, 0xf4fdffff], selected: 0xa8f2ffff, aux: 0xf2faffff },
+    ThemeEntry { name: "rocinante", label: "Rocinante", button: id!(theme_rocinante),
+        colors: [0x0b0e12ff, 0x2f3a42ff, 0x5f7480ff, 0xb0c2ccff, 0xf0f6faff, 0xffb27aff, 0x38d6c4ff],
+        spectrum: [0x1c3f4cff, 0x2c8f8aff, 0xffa05cff, 0xfff0d8ff], selected: 0xffa05cff, aux: 0xff6a1cff },
+    ThemeEntry { name: "tron", label: "Tron", button: id!(theme_tron),
+        colors: [0x03050aff, 0x0d3644ff, 0x1a8296ff, 0x93d3deff, 0xe6fcffff, 0xffb25cff, 0x00ecffff],
+        spectrum: [0x0a3a5cff, 0x087fa8ff, 0x35e4f5ff, 0xeafeffff], selected: 0x2ceeffff, aux: 0xff7b1cff },
+    ThemeEntry { name: "stark", label: "Stark", button: id!(theme_stark),
+        colors: [0x060a16ff, 0x1d3558ff, 0x3f72a0ff, 0xa6c8e4ff, 0xeaf7ffff, 0xffd778ff, 0x52d8ffff],
+        spectrum: [0x143a70ff, 0x2d7cc0ff, 0xffc957ff, 0xfff3ccff], selected: 0x6fdcffff, aux: 0xffc957ff },
+    ThemeEntry { name: "nostromo", label: "Nostromo", button: id!(theme_nostromo),
+        colors: [0x040a05ff, 0x17402aff, 0x2f7a4aff, 0x8fcfa4ff, 0xdcffe8ff, 0xa6ffbeff, 0x55ff8cff],
+        spectrum: [0x0f4424ff, 0x1f8a48ff, 0x8af08cff, 0xf2ffe0ff], selected: 0x66ff98ff, aux: 0xffda76ff },
+    ThemeEntry { name: "spinner", label: "Spinner", button: id!(theme_spinner),
+        colors: [0x0b0b16ff, 0x36305aff, 0x6c5c94ff, 0xbfb8dcff, 0xfbeeffff, 0xffb27aff, 0xff528fff],
+        spectrum: [0x3a2470ff, 0xb03a80ff, 0xff9f52ff, 0xffeecaff], selected: 0xffa358ff, aux: 0xff528fff },
+    ThemeEntry { name: "nixie", label: "Nixie", button: id!(theme_nixie),
+        colors: [0x120a06ff, 0x4a2c1aff, 0x8c5630ff, 0xdcb08aff, 0xffeeddff, 0xffb070ff, 0xff6d1fff],
+        spectrum: [0x5a2410ff, 0xb04a18ff, 0xff9a4aff, 0xffefccff], selected: 0xffa866ff, aux: 0xff6d1fff },
+    ThemeEntry { name: "vault", label: "Vault", button: id!(theme_vault),
+        colors: [0x130c03ff, 0x4a3412ff, 0x8a6424ff, 0xd8b878ff, 0xfff0ccff, 0xffd070ff, 0xffb830ff],
+        spectrum: [0x54300cff, 0xa8680fff, 0xffc040ff, 0xfff6ccff], selected: 0xffc753ff, aux: 0xff8858ff },
+    ThemeEntry { name: "magi", label: "MAGI", button: id!(theme_magi),
+        colors: [0x0a0708ff, 0x462a18ff, 0x8a4a20ff, 0xe0b08cff, 0xffefe2ff, 0x8dff98ff, 0xff7a1aff],
+        spectrum: [0x4a1a2aff, 0xb03a1cff, 0xff9d4dff, 0xfff0c8ff], selected: 0xff9d4dff, aux: 0xff2a44ff },
+    ThemeEntry { name: "akira", label: "Akira", button: id!(theme_akira),
+        colors: [0x08090fff, 0x332c3eff, 0x74505fff, 0xc9b8c4ff, 0xfbf0f4ff, 0xffd24cff, 0xff385cff],
+        spectrum: [0x4a1450ff, 0xc02450ff, 0xff8f8fff, 0xfff0e0ff], selected: 0xff9292ff, aux: 0xff1f44ff },
+    ThemeEntry { name: "cyberbrain", label: "Cyberbrain", button: id!(theme_cyberbrain),
+        colors: [0x040d0cff, 0x14403aff, 0x2a8070ff, 0x94cfc0ff, 0xe2fff6ff, 0xa4ffe4ff, 0x38f0c0ff],
+        spectrum: [0x0c3f4aff, 0x148a84ff, 0x58ecb0ff, 0xf0fff0ff], selected: 0x54f2c8ff, aux: 0x93edffff },
+    ThemeEntry { name: "gundam", label: "Gundam", button: id!(theme_gundam),
+        colors: [0x060b13ff, 0x22395cff, 0x4a74a8ff, 0xaac6e4ff, 0xeef6ffff, 0xffd98aff, 0x4be4ffff],
+        spectrum: [0x1a3a78ff, 0x3474ccff, 0x5ee0ffff, 0xf2fcffff], selected: 0x66e6ffff, aux: 0xffca68ff },
+    ThemeEntry { name: "aperture", label: "Aperture", button: id!(theme_aperture),
+        colors: [0xf4f7fbff, 0xcdd8e4ff, 0x8fa4b8ff, 0x394f64ff, 0x141b26ff, 0x865400ff, 0x5a94c8ff],
+        spectrum: [0xb5d4eaff, 0x2a86c0ff, 0x1f4a80ff, 0x14203cff], selected: 0x0068b8ff, aux: 0xff7614ff },
+    ThemeEntry { name: "ornithopter", label: "Ornithopter", button: id!(theme_ornithopter),
+        colors: [0x140f0aff, 0x46351fff, 0x8a6a3aff, 0xdcc294ff, 0xfff0d4ff, 0xffd27cff, 0xd8a657ff],
+        spectrum: [0x1c3c58ff, 0x2c80a8ff, 0xf0b860ff, 0xfff4d4ff], selected: 0x8cd6ffff, aux: 0xd8a657ff },
+    ThemeEntry { name: "sonar", label: "Sonar", button: id!(theme_sonar),
+        colors: [0x030b12ff, 0x123c48ff, 0x2a7480ff, 0x95c4ccff, 0xe2faf7ff, 0xb0ffe6ff, 0x44f2c8ff],
+        spectrum: [0x0c3a50ff, 0x14808cff, 0x5ce8b8ff, 0xf4ffe4ff], selected: 0x44f2c8ff, aux: 0xffae38ff },
+    ThemeEntry { name: "quantum", label: "Quantum", button: id!(theme_quantum),
+        colors: [0x0a0716ff, 0x34265cff, 0x6a52a4ff, 0xc2b4e6ff, 0xf6f0ffff, 0xffe08cff, 0xff7ebcff],
+        spectrum: [0x3a2a84ff, 0x9a48c0ff, 0xff8cc4ff, 0xfff0faff], selected: 0xc6b2ffff, aux: 0xff7ebcff },
 ];
 
 impl Theme {
-    pub const ALL: [Self; 10] = [Self::Matrix, Self::Unicorn, Self::Graphite, Self::Amber,
-        Self::Glacier, Self::Cobalt, Self::Ember, Self::Lagoon, Self::Orchid, Self::Paper];
+    pub const ALL: [Self; 30] = [Self::Matrix, Self::Unicorn, Self::Graphite, Self::Amber,
+        Self::Glacier, Self::Cobalt, Self::Ember, Self::Lagoon, Self::Orchid, Self::Paper,
+        Self::Enterprise, Self::Tactical, Self::Holodeck, Self::Klingon,
+        Self::Oblivion, Self::Rocinante, Self::Tron, Self::Stark,
+        Self::Nostromo, Self::Spinner, Self::Nixie, Self::Vault,
+        Self::Magi, Self::Akira, Self::Cyberbrain, Self::Gundam,
+        Self::Aperture, Self::Ornithopter, Self::Sonar, Self::Quantum];
 
     fn entry(self) -> &'static ThemeEntry { &THEMES[self as usize] }
     pub fn name(self) -> &'static str { self.entry().name }
+    pub(crate) fn display_name(self) -> &'static str { self.entry().label }
+    /// Whether the signals lie on a light ground, in dark ink.
+    pub(crate) const fn is_light(self) -> bool { matches!(self, Self::Paper | Self::Aperture) }
+    /// The theme's branch of the sci-fi shaders, from 1; 0 for the classic look.
+    pub(crate) fn shader_style(self) -> u8 { (self as u8).saturating_sub(Self::Paper as u8) }
+    pub(crate) fn category(self) -> ThemeCategory {
+        match self.shader_style() {
+            0 => ThemeCategory::Classic,
+            1..=4 => ThemeCategory::Bridge,
+            5..=8 => ThemeCategory::Hud,
+            9..=12 => ThemeCategory::Retro,
+            13..=16 => ThemeCategory::Mecha,
+            _ => ThemeCategory::Exotic,
+        }
+    }
+    pub(crate) fn aux_rgba(self) -> u32 { self.entry().aux }
+    pub(crate) fn aux_color(self) -> Vec4f { Vec4f::from_u32(self.aux_rgba()) }
+    /// What the bench derives the colours of its parts from: surface, axis, label and selected face.
+    pub(crate) const fn desk_seeds(self) -> [u32; 4] {
+        let ThemeEntry { colors, selected, .. } = &THEMES[self as usize];
+        [colors[0], colors[2], colors[3], *selected]
+    }
     pub fn parse(s: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|theme| theme.name().eq_ignore_ascii_case(s.trim()))
     }
@@ -76,7 +204,9 @@ impl Theme {
     pub fn spectrum_comparison(self) -> Vec4f {
         Vec4f::from_u32(match self {
             Self::Paper => 0x006f69ff,
-            Self::Matrix | Self::Glacier | Self::Cobalt | Self::Lagoon => 0xffad81ff,
+            Self::Aperture => 0xa84300ff,
+            Self::Matrix | Self::Glacier | Self::Cobalt | Self::Lagoon | Self::Oblivion | Self::Tron
+                | Self::Nostromo | Self::Cyberbrain | Self::Gundam | Self::Sonar => 0xffad81ff,
             _ => 0x5be4dcff,
         })
     }
@@ -317,14 +447,18 @@ impl Theme {
     /// The glass of the controls and the face of the selected ones. The latter's alpha marks the
     /// rainbow theme.
     pub(crate) fn control_colors(self) -> (Vec4f, Vec4f) {
-        // Glass stays dark enough for white control labels, including on Paper.
-        let glass = if self == Theme::Paper { Vec4f::from_u32(0x473e30ff) } else { self.palette().grid };
+        // Glass stays dark enough for white control labels, including on the light themes.
+        let glass = match self {
+            Self::Paper => Vec4f::from_u32(0x473e30ff),
+            Self::Aperture => Vec4f::from_u32(0x2d3b4aff),
+            _ => self.palette().grid,
+        };
         let accent = Vec4f::from_u32(self.entry().selected);
         (vec4(glass.x, glass.y, glass.z, 1.), vec4(accent.x, accent.y, accent.z, f32::from(self == Theme::Unicorn)))
     }
 
-    /// Whether text on a selected control is white. Paper's accent is deep, the others are bright.
-    pub(crate) fn light_ink(self) -> bool { self == Theme::Paper }
+    /// Whether text on a selected control is white. The light themes' accents are deep, the others are bright.
+    pub(crate) fn light_ink(self) -> bool { self.is_light() }
 }
 
 impl Instrument {
@@ -338,12 +472,35 @@ impl Instrument {
     }
 }
 
+/// What a theme gives each control's shader.
+struct ControlSkin {
+    surface: [f32; 4],
+    accent: [f32; 4],
+    glass: [f32; 4],
+    aux: [f32; 4],
+    style: [f32; 1],
+    light_ink: [f32; 1],
+}
+
+impl ControlSkin {
+    fn new(theme: Theme) -> Self {
+        let (glass, accent) = theme.control_colors();
+        Self { surface: opaque(theme.palette().surface), accent: [accent.x, accent.y, accent.z, accent.w], glass: opaque(glass),
+            aux: opaque(theme.aux_color()), style: [f32::from(theme.shader_style())], light_ink: [f32::from(theme.light_ink())] }
+    }
+}
+
+fn opaque(v: Vec4f) -> [f32; 4] { [v.x, v.y, v.z, 1.] }
+
 // Only update instances when the panel or the selected theme changes.
-fn theme_controls(cx: &mut Cx, widget: &WidgetRef, surface: &[f32; 4], accent: &[f32; 4], glass: &[f32; 4], light_ink: &[f32; 1]) {
+fn theme_controls(cx: &mut Cx, widget: &WidgetRef, skin: &ControlSkin) {
+    let ControlSkin { surface, accent, glass, aux, style, light_ink } = skin;
     let apply = |vars: &mut DrawVars| {
         vars.set_dyn_instance(cx, id!(theme_surface), surface);
         vars.set_dyn_instance(cx, id!(theme_accent), accent);
         vars.set_dyn_instance(cx, id!(theme_glass), glass);
+        vars.set_dyn_instance(cx, id!(theme_aux), aux);
+        vars.set_dyn_instance(cx, id!(theme_style), style);
     };
     if let Some(mut button) = widget.borrow_mut::<Button>() {
         apply(&mut button.draw_bg.draw_vars);
@@ -354,7 +511,7 @@ fn theme_controls(cx: &mut Cx, widget: &WidgetRef, surface: &[f32; 4], accent: &
     } else if let Some(mut view) = widget.borrow_mut::<View>() {
         apply(&mut view.draw_bg.draw_vars);
     }
-    widget.children(&mut |_, child| theme_controls(cx, &child, surface, accent, glass, light_ink));
+    widget.children(&mut |_, child| theme_controls(cx, &child, skin));
 }
 
 impl App {
@@ -362,23 +519,30 @@ impl App {
         let theme = inst(cx).theme;
         if self.shown_theme == Some(theme) { return; }
         self.shown_theme = Some(theme);
+        self.theme_category = theme.category();
         Self::apply_theme(cx, &self.panel);
         self.panel.redraw(cx);
     }
 
     pub(super) fn apply_theme(cx: &mut Cx, root: &WidgetRef) {
         let theme = inst(cx).theme;
-        let (glass, accent) = theme.control_colors();
-        let opaque = |v: Vec4f| [v.x, v.y, v.z, 1.];
-        let accent = [accent.x, accent.y, accent.z, accent.w];
-        theme_controls(cx, root, &opaque(theme.palette().surface), &accent, &opaque(glass), &[f32::from(theme.light_ink())]);
+        theme_controls(cx, root, &ControlSkin::new(theme));
         if root.widget(cx, &[theme.entry().button]).is_empty() { return; }
         for choice in Theme::ALL {
-            let swatch = choice.palette();
+            // A sci-fi theme's tile shows its panel and a lit key, a classic one its signals. A light
+            // theme's panel is the white of its display, not the dark glass of its controls.
+            let (swatch, scifi) = (choice.palette(), choice.shader_style() > 0);
+            let [base, tail] = if scifi {
+                let (glass, accent) = choice.control_colors();
+                let dark = |c: f32| c * 0.52 + 0.01;
+                [if choice.is_light() { swatch.surface } else { vec4(dark(glass.x), dark(glass.y), dark(glass.z), 1.) }, accent]
+            } else { [swatch.surface, swatch.tail] };
             if let Some(mut button) = root.widget(cx, &[choice.entry().button]).borrow_mut::<Button>() {
                 let vars = &mut button.draw_bg.draw_vars;
-                vars.set_dyn_instance(cx, id!(swatch_base), &opaque(swatch.surface));
-                vars.set_dyn_instance(cx, id!(swatch_tail), &opaque(swatch.tail));
+                vars.set_dyn_instance(cx, id!(swatch_base), &opaque(base));
+                vars.set_dyn_instance(cx, id!(swatch_tail), &opaque(tail));
+                vars.set_dyn_instance(cx, id!(swatch_aux), &opaque(choice.aux_color()));
+                vars.set_dyn_instance(cx, id!(swatch_style), &[f32::from(choice.shader_style())]);
                 vars.set_dyn_instance(cx, id!(swatch_peak), &opaque(swatch.ch1));
             }
         }
@@ -563,12 +727,15 @@ impl App {
         match self.appearance_page {
             Page::System => {
                 ui.show(id!(theme_controls), true)
+                    .choose(&THEME_CATEGORIES, Some(self.theme_category))
+                    .text(id!(theme_name), format_args!("{} · {}", theme.display_name(), theme.category().label()))
                     .choose(&GRIDS, Some(a.grid))
                     .choose(&UI_MODE_BUTTONS, Some(ui_mode))
                     .choose(&FPS_BUTTONS, Some(show_fps))
                     .choose(&NUMBER_BUTTONS, Some(numbers))
                     .choose(&SYNC_BUTTONS, Some(sync))
                     .text(id!(screen_sync_state), sync_note(sync, screen_link::connected()));
+                for (group, category) in THEME_GROUPS { ui.show(group, category == self.theme_category); }
                 for choice in Theme::ALL { ui.active(choice.entry().button, theme == choice); }
                 ui.text(id!(tool_remote), if link { "QR codes · Link active" } else { "QR codes & pairing" })
                     .text(id!(tool_screen), match display {
@@ -659,7 +826,11 @@ impl App {
             }
             (Page::Wifi, _) => return self.wifi_click(cx, id),
             (Page::System, _) => {
-                let result = if let Some(theme) = Theme::ALL.into_iter().find(|theme| theme.entry().button == id) {
+                let result = if let Some(category) = choice_of(&THEME_CATEGORIES, id) {
+                    self.theme_category = category;
+                    s.dirty = true;
+                    Ok(())
+                } else if let Some(theme) = Theme::ALL.into_iter().find(|theme| theme.entry().button == id) {
                     s.set_theme(theme).map_err(|err| format!("Saving theme: {err}"))
                 } else if let Some(on) = choice_of(&NUMBER_BUTTONS, id) {
                     s.set_overlays_visible(on).map_err(|err| format!("Saving numbers setting: {err}"))
@@ -714,7 +885,7 @@ mod theme_tests {
         };
         for theme in Theme::ALL {
             let levels = theme.spectrum_ramp().map(luminance);
-            assert!(levels.windows(2).all(|w| if theme == Theme::Paper { w[0] > w[1] } else { w[0] < w[1] }), "{theme:?}");
+            assert!(levels.windows(2).all(|w| if theme.is_light() { w[0] > w[1] } else { w[0] < w[1] }), "{theme:?}");
             // The two highest stops also carry the live line and marker labels.
             for ink in [levels[3], levels[4], luminance(theme.spectrum_comparison())] {
                 let contrast = (levels[0].max(ink) + 0.05) / (levels[0].min(ink) + 0.05);

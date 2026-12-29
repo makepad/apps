@@ -484,6 +484,7 @@ fn install_bench(vm: &mut ScriptVm, module: ScriptObject) {
 pub fn install(vm: &mut ScriptVm) {
     let module = vm.new_module(id_lut!(dso));
     install_bench(vm, module);
+    crate::panels::install_shaders(vm);
     crate::bus_api::install(vm,module);
     crate::fra_api::install(vm,module);
     crate::replay_api::install(vm,module);
@@ -1019,7 +1020,7 @@ mod tests {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         cx.init_cx_os();
         cx.set_global(Instrument::default());
-        cx.with_vm(install);
+        cx.with_vm(|vm| { makepad_widgets::script_mod(vm); install(vm); });
         let mut eval = |code: &str| cx.with_vm(|vm| {
             vm.capture_errors();
             let value = vm.eval_transient(ScriptMod::new("", "", "test", 0, 0, code, &[]));

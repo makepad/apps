@@ -2,13 +2,22 @@ use mod.prelude.widgets.*
 use mod.widgets.*
 use mod.dso.instrument_styles.*
 use mod.dso.panel_styles.*
+use mod.dso.scifi_shaders.*
 
 // The outlined tile identifies the open page independently of its input switch.
 let ChannelUnit = SolidView{width: Fill height: Fill flow: Right padding: Inset{right: 4}
     draw_bg +: {
         signal: instance(#x98ddcc) selected: instance(0.0) theme_glass: instance(#x3e2d51)
+        theme_style: instance(0.0) theme_aux: instance(#x7aa8ff)
         pixel: fn(){
             let size = self.rect_size
+            if self.theme_style > 0.5 {
+                // The open tile wears its signal's colour in the face, the outline and the marks. The
+                // name starts close to the edge, so the tile takes the slim trim.
+                let glass = mix(self.theme_glass.rgb * 0.46, self.theme_glass.rgb * 0.30 + self.signal.rgb * 0.30, self.selected)
+                return scifi_panel_bg(self.pos, size, self.draw_pass.dpi_factor, self.theme_style, vec4(glass, 1.0),
+                    vec4(self.signal.rgb * (0.62 + 0.38 * self.selected), 1.0), mix(self.theme_aux, self.signal, self.selected), 1.0)
+            }
             let sdf = Sdf2d.viewport_px(self.pos * size, self.draw_pass.dpi_factor)
             let body = mix(self.theme_glass.rgb * 0.46, self.theme_glass.rgb * 0.30 + self.signal.rgb * 0.30, self.selected)
             let rim = mix(self.theme_glass.rgb * 0.92 + vec3(0.04), self.signal.rgb, self.selected)
@@ -44,7 +53,7 @@ let CloseKey = Choice{
     draw_text +: {color: #x00000000 color_hover: #x00000000 color_down: #x00000000 color_focus: #x00000000}
     draw_bg +: {pixel: fn(){
         let size = self.rect_size
-        let face = key_face(self.pos, size, self.draw_pass.dpi_factor, 6.0, 0.0, 0.0, self.hover, self.down, 0.0, self.theme_glass, self.theme_accent)
+        let face = key_face(self.pos, size, self.draw_pass.dpi_factor, 6.0, 0.0, 0.0, self.hover, self.down, 0.0, self.theme_glass, self.theme_accent, self.theme_style, self.theme_aux)
         let sdf = Sdf2d.viewport_px(self.pos * size, self.draw_pass.dpi_factor)
         let mid = size * 0.5
         sdf.move_to(mid.x - 7.5, mid.y - 7.5)

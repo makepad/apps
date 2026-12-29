@@ -397,7 +397,8 @@ impl App {
             let narrow = w < 450.;
             for id in FOLDING_ROWS { fold_row(cx, &self.panel.view(cx, &[id]), narrow, finger_height()); }
             fold_row(cx, &self.panel.view(cx, ids!(logic_header)), w < 780., Size::Fixed(52.));
-            fold_themes(&self.panel.view(cx, ids!(theme_controls)), narrow);
+            // Six tabs in one row are too tight in that sheet.
+            fold_themes(&self.panel.view(cx, ids!(theme_controls)), w < 470.);
             self.panel.ui(cx).show(id!(link_name), w >= 500.).show(id!(pane_strip_name), w >= 690.);
             if self.has_channel_tabs { self.lay_out_tabs(cx, w); }
             contents.redraw(cx);
@@ -1169,16 +1170,35 @@ fn finger_height() -> Size {
 
 fn fold_themes(themes: &ViewRef, folded: bool) {
     let Some(mut themes) = themes.borrow_mut() else { return; };
-    let flow = if folded { Flow::Down } else { Flow::right() };
-    if themes.layout.flow == flow { return; }
-    themes.layout.flow = flow;
-    let mut height = if folded { Size::fit() } else { Size::fill() };
-    if let Size::Fill { weight, min, .. } = &mut height { (*weight, *min) = (200., Some(122.)); }
-    themes.walk.height = height;
-    for (_, pair) in &themes.children {
-        let Some(mut pair) = pair.borrow_mut::<View>() else { continue };
-        pair.layout.flow = if folded { Flow::right() } else { Flow::Down };
-        pair.walk.height = if folded { Size::Fixed(58.) } else { Size::fill() };
+    if folded == (themes.walk.height == Size::fit()) { return; }
+    let height = |weight_of: Option<f64>, least: f64| {
+        let mut height = if folded { Size::fit() } else { Size::fill() };
+        if let Size::Fill { weight, min, .. } = &mut height {
+            if let Some(of) = weight_of { *weight = of; }
+            *min = Some(least);
+        }
+        height
+    };
+    themes.walk.height = height(Some(220.), 170.);
+    for (id, part) in &themes.children {
+        let Some(mut part) = part.borrow_mut::<View>() else { continue };
+        if *id == id!(theme_cats) {
+            part.layout.flow = if folded { Flow::Down } else { Flow::right() };
+            continue;
+        }
+        part.walk.height = height(None, 122.);
+        for (id, group) in &part.children {
+            let Some(mut group) = group.borrow_mut::<View>() else { continue };
+            // The five pairs of the classic themes turn into rows; two columns of two fit as they are.
+            let turned = folded && *id == id!(theme_group_classic);
+            group.layout.flow = if turned { Flow::Down } else { Flow::right() };
+            group.walk.height = if folded { Size::fit() } else { Size::fill() };
+            for (_, pair) in &group.children {
+                let Some(mut pair) = pair.borrow_mut::<View>() else { continue };
+                pair.layout.flow = if turned { Flow::right() } else { Flow::Down };
+                pair.walk.height = if turned { Size::Fixed(58.) } else if folded { Size::Fixed(122.) } else { Size::fill() };
+            }
+        }
     }
 }
 

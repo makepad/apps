@@ -161,7 +161,7 @@ impl DsoPlot {
         let mut ink = self.waveform_colors(vertical).0;
         ink.w = if preview { 0.95 } else { 0.82 };
         let core = self.beam_core(ink);
-        let paper = self.applied_theme == Some(crate::display_appearance::Theme::Paper);
+        let paper = self.applied_theme.is_some_and(|theme| theme.is_light());
         let halo = if paper || preview { 0.42 } else { 1.8 };
         let weight = self.line_weight();
         let capacity = segments.next_power_of_two();

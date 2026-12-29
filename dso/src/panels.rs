@@ -97,6 +97,11 @@ fn styles(vm: &mut ScriptVm) -> ScriptObject {
     vm.value(dso, id!(panels)).as_object().expect("DSO panel styles")
 }
 
+/// The shaders of the sci-fi themes, which the touch layout and the bench share.
+pub(super) fn install_shaders(vm: &mut ScriptVm) {
+    evaluate(vm, "dso_shaders", "src/scifi_shaders.splash", include_str!("scifi_shaders.splash"));
+}
+
 impl Panel {
     fn register(self, vm: &mut ScriptVm) -> ScriptValue {
         let panels = styles(vm);
@@ -379,7 +384,11 @@ impl App {
                 if let Some(widget) = widget { Self::apply_theme(cx, &widget); }
                 if i + 1 == SHELL.len() { Bind } else { Evaluate(i + 1) }
             }
-            Bind => { self.bind_panels(cx); Shader(0) }
+            Bind => {
+                self.bind_panels(cx);
+                if let Some(mut plot) = self.panel.widget(cx, ids!(plot)).borrow_mut::<plot::DsoPlot>() { plot.prewarm_theme(cx); }
+                Shader(0)
+            }
             step @ (Shader(i) | PageShader(i)) => {
                 let pages = matches!(step, PageShader(_));
                 let path = if pages { PAGE_SHADERS[i] } else { SHADERS[i] };
@@ -531,7 +540,7 @@ const SHADERS: &[&[LiveId]] = &[
 // BusTimeline, ReplayPlot and the QR view share the preview's DrawColor
 // and DrawText. These page controls add their own shader prototypes.
 const PAGE_SHADERS: &[&[LiveId]] = &[
-    ids!(theme_graphite), ids!(plot_trace_width), ids!(gen_wave_sine), ids!(pair_request),
+    ids!(theme_graphite), ids!(theme_enterprise), ids!(plot_trace_width), ids!(gen_wave_sine), ids!(pair_request),
     ids!(pair_countdown), ids!(pair_allow), ids!(bus_query), ids!(bus_screen),
 ];
 // What the bench shows only once a card opens.
@@ -977,6 +986,12 @@ fn panels_register_without_errors_after_a_live_edit() {
         let styles = vm.value(dso, id!(instrument_styles)).as_object().expect("instrument styles");
         for name in [id!(Ink), id!(Caption), id!(Key), id!(Row), id!(glass_lens)] {
             assert!(vm.value(styles, name).is_object(), "{name}");
+        }
+        let shaders = vm.value(dso, id!(scifi_shaders)).as_object().expect("sci-fi shaders");
+        for name in [id!(scifi_panel_bg), id!(scifi_key_face)] { assert!(vm.value(shaders, name).is_object(), "{name}"); }
+        // The bench is built anew in the theme in use, plain or with those shaders.
+        for theme in [display_appearance::Theme::Unicorn, display_appearance::Theme::Enterprise] {
+            assert_eq!(desktop_theme::define(vm, theme, &desktop_theme::FILES), [""; 0], "{theme:?}");
         }
         // Backwards, as a panel's next use after the edit need not follow the boot's order.
         // `evaluate` fails the test on a Splash error.

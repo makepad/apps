@@ -1,5 +1,5 @@
 use super::*;
-use crate::{app_actions::render_mode_tests::tap, bus_decode::Protocol, desktop_actions::MATH_VIEW, event::{TouchPoint, TouchUpdateEvent}, panels::{panel_app, test_frame, test_frame_sized}};
+use crate::{app_actions::render_mode_tests::tap, bus_decode::Protocol, desktop_actions::MATH_VIEW, display_appearance::Theme, event::{TouchPoint, TouchUpdateEvent}, panels::{panel_app, test_frame, test_frame_sized}};
 use makepad_widgets::makepad_script::script_eval;
 
 /// The bench as a window 1440 × 900 shows it.
@@ -69,7 +69,7 @@ fn switching_keeps_the_instrument_and_mounts_one_bench_only_while_it_shows() {
     assert!(!inst(&mut cx).desk.on && mounted(&mut cx, &app) == 0 && app.bench.shell.is_empty(), "the touch layout never builds the bench");
 
     let s = inst(&mut cx);
-    s.theme = display_appearance::Theme::Paper;
+    s.theme = Theme::Paper;
     s.channel_layout = ChannelLayout::Columns;
     s.channel_modes = [RenderMode::Phosphor; 4];
     s.set_prefilter(Channel::Ch2, conditioning::Filter::LowPass.config(1e6));
@@ -314,8 +314,14 @@ fn the_sheet_stands_beside_the_signals_and_its_keys_work_once() {
 }
 
 #[test]
-fn no_page_card_or_view_of_the_bench_waits_for_a_shader() {
+fn no_page_card_or_view_of_the_bench_waits_for_a_shader() { bench_has_its_shaders(Theme::Unicorn); }
+
+#[test]
+fn no_page_card_or_view_of_a_sci_fi_bench_waits_for_a_shader() { bench_has_its_shaders(Theme::Enterprise); }
+
+fn bench_has_its_shaders(theme: Theme) {
     let (mut cx, mut app) = panel_app();
+    inst(&mut cx).apply_peer_theme(theme);
     let mut frame = test_frame_sized(&mut cx, dvec2(1440., 900.));
     inst(&mut cx).set_ui_mode(UiMode::Desktop).unwrap();
     app.prewarm_boot_settings(&mut cx);

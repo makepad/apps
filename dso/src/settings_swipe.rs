@@ -129,6 +129,7 @@ impl App {
 
     pub(super) fn open_system_page(&mut self, cx: &mut Cx, page: display_appearance::Page) {
         self.appearance_page = page;
+        self.theme_category = inst(cx).theme.category();
         self.panel.view(cx, ids!(system_panel)).set_scroll_pos(cx, dvec2(0., 0.));
         edit(cx);
     }

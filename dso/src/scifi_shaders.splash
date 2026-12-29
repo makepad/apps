@@ -1,0 +1,461 @@
+// The panels and keys of the sci-fi themes: styles 1 to 20 of `Theme::shader_style`.
+// Every mark is worked out from the distance to the nearest edges, in points, and the density of
+// the pass. Nothing here moves, so a scope at rest draws nothing new.
+// Trim keeps to the outer 10 points of a panel. A key's icon can start 7 points in,
+// so the marks at its left end keep to the first 6. The compact form, for the
+// desktop bench, halves both. Text and icons always lie on the plain face.
+use mod.prelude.widgets.*
+use mod.widgets.*
+
+// Coverage of a shape by its signed distance, negative inside.
+let cover = fn(d: float, dpi: float) -> float { return clamp(0.5 - d * dpi, 0.0, 1.0) }
+// Even stripes, one pair each `period` points.
+let hatch = fn(at: float, period: float, dpi: float) -> float {
+    return clamp((0.25 - abs(fract(at / period) - 0.5)) * period * dpi + 0.5, 0.0, 1.0)
+}
+// A rounded corner, by the distances to the two nearest edges.
+let rounded = fn(q: vec2, r: float) -> float {
+    let v = vec2(r) - q
+    return length(max(v, vec2(0.0))) + min(max(v.x, v.y), 0.0) - r
+}
+// The walls of a honeycomb whose cells are `pitch` points wide.
+let comb = fn(p: vec2, pitch: float) -> float {
+    let span = vec2(1.0, 1.732051)
+    let at = p / pitch
+    let a = abs(fract(at / span) - vec2(0.5)) * span
+    let b = abs(fract(at / span + vec2(0.5)) - vec2(0.5)) * span
+    let q = if dot(a, a) < dot(b, b) { a } else { b }
+    return smoothstep(0.42, 0.5, max(q.x, dot(q, vec2(0.5, 0.8660254))))
+}
+let prism = fn(t: float) -> vec3 {
+    let cool = mix(vec3(0.20, 0.94, 1.0), vec3(0.62, 0.39, 1.0), clamp(t * 2.0, 0.0, 1.0))
+    return mix(cool, vec3(1.0, 0.39, 0.72), clamp(t * 2.0 - 1.0, 0.0, 1.0))
+}
+
+let scifi_panel_bg = fn(uv: vec2, size: vec2, dpi: float, style: float, glass: vec4, accent: vec4, aux: vec4, compact: float) -> vec4 {
+    let p = uv * size
+    let r = size - p
+    // Folded into one corner: the distances to the nearest side and to the nearest of top and bottom.
+    let q = min(p, r)
+    let e = min(q.x, q.y)
+    let k = 1.0 - 0.5 * compact
+    let mid = abs(p - size * 0.5)
+    let a = accent.rgb
+    let b = aux.rgb
+    let body = mix(glass.rgb * 0.40 + vec3(0.008), glass.rgb, compact)
+    let quiet = mix(glass.rgb * 0.92 + vec3(0.03), mix(glass.rgb, a, 0.30), compact)
+    // Outline, face, rim and rim width. Each theme changes what it needs.
+    var d = -e
+    var face = body
+    var line = mix(quiet, a, 0.34)
+    var w = 1.0
+    if style < 0.5 {
+        d = rounded(q, 8.0 * k)
+        line = quiet
+    } else if style < 10.5 {
+        if style < 5.5 {
+            if style < 2.5 {
+                if style < 1.5 {
+                    // Enterprise: one swept rail down the left, thin arms over the top and the bottom.
+                    d = rounded(q, 13.0 * k)
+                    let inner = rounded(vec2(p.x - 6.0 * k, q.y - 3.0 * k), 9.0 * k)
+                    let hue = if uv.y < 0.40 { a } else if uv.y < 0.74 { b } else { vec3(0.91, 0.53, 0.83) }
+                    let arm = if p.x < size.x * 0.62 { hue } else if p.x < size.x * 0.86 { b } else { vec3(0.30, 0.89, 0.69) }
+                    let rail = if p.x < 14.0 * k { hue } else { arm }
+                    let cuts = min(min(abs(uv.y - 0.40), abs(uv.y - 0.74)) * size.y + 40.0 * step(14.0 * k, p.x),
+                        min(abs(uv.x - 0.62), abs(uv.x - 0.86)) * size.x)
+                    face = mix(body, rail, (1.0 - cover(inner, dpi)) * (1.0 - cover(cuts - 1.2 * k, dpi)))
+                    line = face
+                } else {
+                    // Tactical: two cut corners, red brackets in the others and a caution strip.
+                    let cut = 12.0 * k - min(r.x + p.y, p.x + r.y)
+                    d = max(-e, cut * 0.7071)
+                    let near = if p.x + p.y < r.x + r.y { p } else { r }
+                    let bracket = cover(max(max(near.x, near.y) - 17.0 * k, min(near.x, near.y) - 3.0 * k), dpi)
+                    let strip = cover(max(abs(r.x - 48.0 * k) - 26.0 * k, p.y - 4.0 * k), dpi) * hatch(p.x + p.y, 9.0 * k, dpi)
+                    face = mix(mix(body, b, bracket), vec3(1.0, 0.72, 0.22), strip)
+                    line = mix(quiet, b, 0.70)
+                }
+            } else if style < 3.5 {
+                // Holodeck: a photon grid that fades from the rim, with an emitter in each corner.
+                d = rounded(q, 6.0 * k)
+                let net = abs(fract(p / (12.0 * k) + vec2(0.5)) - vec2(0.5)) * 12.0 * k
+                let wire = cover(min(net.x, net.y) - 0.4, dpi) * (1.0 - smoothstep(0.0, 10.0 * k, e))
+                let ring = abs(length(q - vec2(7.0 * k)) - 2.6 * k)
+                face = mix(body + a * 0.42 * wire, b, max(cover(ring - 0.6, dpi), 0.22 / (1.0 + ring * ring)) * step(max(q.x, q.y), 14.0 * k))
+                line = mix(quiet, a, 0.62)
+            } else if style < 4.5 {
+                // Klingon: corners cut at sixty degrees and interlocking armour down the left side.
+                d = max(-e, 9.0 * k - 0.8660254 * q.x - 0.5 * q.y)
+                let slope = p.y - abs(p.x - 3.5 * k) * 1.732051
+                let slat = cover(p.x - 7.0 * k, dpi)
+                let plate = mix(vec3(0.15, 0.14, 0.15), b * 0.80, hatch(slope, 26.0 * k, dpi))
+                let seam = hatch(slope, 13.0 * k, dpi)
+                face = mix(body, plate * (0.45 + 0.55 * seam), slat)
+                line = mix(quiet, b, 0.55)
+            } else {
+                // Oblivion: an octagonal pane with survey fiducials and a split scale along the top.
+                d = max(-e, (10.0 * k - q.x - q.y) * 0.7071)
+                let m = abs(q - vec2(8.5 * k))
+                let cross = cover(max(min(m.x, m.y) - 0.35, max(m.x, m.y) - 3.6 * k), dpi)
+                let scale = cover(max(abs(q.x - 52.0 * k) - 32.0 * k, p.y - 3.0 * k), dpi) * hatch(q.x, 5.0 * k, dpi)
+                face = mix(mix(body + a * 0.02, b, cross * 0.90), a, scale * 0.75)
+                line = mix(quiet, a, 0.52)
+            }
+        } else if style < 7.5 {
+            if style < 6.5 {
+                // Rocinante: a steel rim with bolted lugs in its corners and a hazard tab.
+                d = max(-e, (6.0 * k - q.x - q.y) * 0.7071)
+                let lug = cover((q.x + q.y - 21.0 * k) * 0.7071, dpi) * cover(e - 9.0 * k, dpi)
+                let bolt = length(q - vec2(6.5 * k))
+                let slot = step(abs(q.x - q.y), 0.6 * k)
+                let steel = mix(vec3(0.28, 0.32, 0.36), vec3(0.20, 0.23, 0.26), uv.y)
+                let tab = cover(max(abs(q.x - 48.0 * k) - 20.0 * k, p.y - 4.0 * k), dpi) * hatch(p.x + p.y, 9.0 * k, dpi)
+                face = mix(body, steel, lug)
+                face = mix(face, vec3(0.04, 0.05, 0.06), cover(bolt - 3.2 * k, dpi))
+                face = mix(face, vec3(0.58, 0.65, 0.70), cover(bolt - 2.1 * k, dpi) * (1.0 - slot))
+                face = mix(face, b, tab)
+                line = vec3(0.42, 0.47, 0.52)
+            } else {
+                // Tron: twin filaments that step down at the corners, between pairs of solder pads.
+                let step_in = clamp(30.0 * k - q.x, 0.0, 4.0 * k)
+                d = max(-q.x, step_in - q.y)
+                let depth = -d
+                let hue = if q.x < 27.0 * k { b } else { a }
+                let glow = 0.20 / (1.0 + depth * depth * 0.30 / k)
+                let pad = length(q - vec2(30.0 * k, 5.0 * k))
+                face = mix(body + hue * glow, hue, cover(abs(depth - 4.0 * k) - 0.4, dpi) * 0.62)
+                face = mix(face, b, cover(pad - 2.4 * k, dpi))
+                face = mix(face, body, cover(pad - 1.2 * k, dpi))
+                line = hue
+                w = 1.0 + 0.4 * k
+            }
+        } else if style < 8.5 {
+            // Stark: cut glass scooped at the sides, with orbital arcs and gold keys at the corners.
+            d = max(max(-e, 4.0 * k - length(vec2(q.x, mid.y))), (7.0 * k - q.x - q.y) * 0.7071)
+            let orbit = length(q)
+            let arcs = cover(min(abs(orbit - 14.5 * k), abs(orbit - 11.5 * k)) - 0.4, dpi) * step(3.0 * k, e)
+            let key = cover(max(abs(q.x - 25.0 * k) - 8.0 * k, abs(q.y - 3.0 * k) - 0.8 * k), dpi)
+            let light = 0.05 * max(0.0, 1.0 - p.y / 40.0)
+            face = mix(mix(body + a * light, a, arcs * 0.55), b, key)
+            line = mix(quiet, a, 0.40 + 0.40 * step(q.x, 34.0 * k))
+        } else if style < 9.5 {
+            // Nostromo: a welded chassis round phosphor glass, with register bars at the middle.
+            let weld = step(max(q.x, q.y), 9.0 * k)
+            let bars = cover(max(mid.x - 21.0 * k, q.y - 4.0 * k), dpi) * hatch(mid.x, 5.0 * k, dpi)
+            let tube = length(uv * 2.0 - vec2(1.0))
+            face = body * (1.08 - 0.13 * tube * tube) * (1.0 - 0.13 * hatch(p.y, 3.0, dpi) * (1.0 - compact))
+            face = mix(face, a, max(bars * 0.85, cover(abs(e - 5.0 * k) - 0.4, dpi) * 0.24))
+            line = mix(quiet, a, 0.42 + 0.58 * weld)
+            w = 1.0 + 1.2 * k * weld
+        } else {
+            // Spinner: two clipped corners, cyan slats above and magenta slats below.
+            let cut = 14.0 * k - min(r.x + p.y, p.x + r.y)
+            d = max(-e, cut * 0.7071)
+            let slats = hatch(p.x + 0.48 * p.y, 7.0 * k, dpi)
+            let top = cover(max(abs(p.x - 46.0 * k) - 26.0 * k, p.y - 4.0 * k), dpi)
+            let low = cover(max(abs(r.x - 46.0 * k) - 26.0 * k, r.y - 4.0 * k), dpi)
+            face = mix(mix(body, vec3(0.39, 0.92, 1.0), top * slats), b, low * slats)
+            line = mix(a, b, uv.y) * 0.82
+            w = 1.0 + 0.5 * k
+        }
+    } else if style < 15.5 {
+        if style < 12.5 {
+            let bow = uv * 2.0 - vec2(1.0)
+            if style < 11.5 {
+                // Nixie: a brushed copper bezel round glass with a cathode mesh behind its rim.
+                d = rounded(q, 12.0 * k)
+                let grain = fract(p.y * 0.73 + fract(p.y * 0.34) * 4.7)
+                let mesh = comb(p, 6.0) * (1.0 - smoothstep(2.0 * k, 13.0 * k, e))
+                let sheen = 0.20 + 0.42 * (1.0 - uv.y) + 0.26 * (1.0 - abs(bow.x)) + 0.06 * grain
+                face = mix(body + a * 0.10 * mesh, vec3(0.05, 0.02, 0.01), cover(-d - 4.4 * k, dpi) * 0.85)
+                line = mix(vec3(0.24, 0.13, 0.08), vec3(0.91, 0.60, 0.38), sheen)
+                w = 3.2 * k
+            } else {
+                // Vault: a bowed tube set into an opposed double bevel.
+                d = rounded(q + 1.6 * k * vec2(bow.y * bow.y, bow.x * bow.x) - vec2(1.6 * k), 11.0 * k)
+                let lit = clamp(0.5 - 0.34 * bow.y - 0.14 * bow.x, 0.0, 1.0)
+                let scan = 1.0 - 0.10 * hatch(p.y, 4.0, dpi) * (1.0 - compact)
+                face = mix(body * scan * (1.08 - 0.10 * dot(bow, bow)), a, cover(abs(d + 6.0 * k) - 0.5, dpi) * 0.40)
+                face = mix(face, vec3(0.07, 0.045, 0.015), cover(abs(d + 4.4 * k) - 0.9 * k, dpi))
+                line = mix(vec3(0.17, 0.11, 0.04), vec3(0.76, 0.55, 0.31), lit)
+                w = 3.6 * k
+            }
+        } else if style < 13.5 {
+            // MAGI: hexagonal ends, honeycomb seals at the rim and a two-colour safety band.
+            d = max(-e, 9.0 * k - 0.8660254 * q.x - 0.5 * q.y)
+            let seal = comb(p, 11.0 * k) * (1.0 - smoothstep(3.0 * k, 13.0 * k, e))
+            let hue = if uv.x < 0.68 { a } else { b }
+            let band = cover(max(p.y - 4.5 * k, 16.0 * k - q.x), dpi)
+            let lamp = cover(max(abs(p.x - 32.0 * k) - 14.0 * k, r.y - 2.6 * k), dpi)
+            face = mix(body + a * 0.20 * seal, mix(vec3(0.03), hue, hatch(p.x + p.y, 14.0 * k, dpi)), band)
+            face = mix(face, vec3(0.34, 1.0, 0.42), lamp)
+            line = mix(quiet, a, 0.66)
+        } else if style < 14.5 {
+            // Akira: a speed rail over the top, vernier teeth along the bottom, both raked sixteen degrees.
+            let lean = min(p.x + 0.286745 * p.y, r.x + 0.286745 * r.y)
+            d = max(-e, (7.0 * k - lean) * 0.96)
+            let u = (p.x + 0.286745 * p.y) / size.x
+            let dash = hatch(p.x + 0.286745 * p.y, 8.0 * k, dpi)
+            let rail = if u < 0.23 { vec4(b, 1.0) } else if u < 0.36 { vec4(1.0, 0.82, 0.30, dash) } else { vec4(b, step(p.y, 1.6 * k)) }
+            let tooth = 2.0 + 3.0 * step(0.80, fract(p.x / (30.0 * k)))
+            face = mix(body, rail.rgb, rail.a * cover(p.y - 4.0 * k, dpi))
+            face = mix(face, vec3(0.20, 0.91, 1.0), cover(r.y - tooth * k, dpi) * step(0.70, fract(p.x / (6.0 * k))) * 0.85)
+            line = mix(quiet, b, 0.52)
+        } else {
+            // Cyberbrain: twin optical buses that route between mirrored couplers.
+            d = max(-e, min(6.0 * k - q.x, 4.0 * k - q.y))
+            let bus = min(max(abs(q.y - 5.0 * k), 14.0 * k - q.x), max(abs(q.x - 5.0 * k), 14.0 * k - q.y))
+            let hop = max(abs(q.x + q.y - 19.0 * k) * 0.7071, 5.0 * k - e)
+            let node = length(q - vec2(20.0 * k, 5.0 * k))
+            face = mix(body, a, max(cover(min(bus, hop) - 0.4, dpi) * 0.52, 0.45 / (1.0 + node * node * 0.35 / k)))
+            face = mix(face, b, cover(node - 1.8 * k, dpi))
+            line = mix(quiet, a, 0.52)
+        }
+    } else if style < 17.5 {
+        if style < 16.5 {
+            // Gundam: sight brackets in every corner and a scale at the middle of each long edge.
+            d = max(-e, (9.0 * k - q.x - q.y) * 0.7071)
+            let near = 1.0 - step(21.0 * k, max(q.x, q.y))
+            let bracket = cover(abs(abs(d + 4.0 * k) - 1.7 * k) - 0.6 * k, dpi) * near
+            let notch = cover(max(mid.x - 26.0 * k, q.y - 3.2 * k), dpi) * hatch(mid.x, 8.0 * k, dpi)
+            face = mix(mix(body, a, bracket * 0.90), b, notch)
+            line = mix(quiet, a, 0.45)
+        } else {
+            // Aperture: a glazed tile in a white ceramic rim, a blue port at the left and an orange one at the right.
+            d = max(rounded(q, 5.0 * k), (8.0 * k - q.x - q.y) * 0.7071)
+            let hue = if uv.x < 0.5 { vec3(0.0, 0.60, 1.0) } else { b }
+            let port = abs(length(vec2(q.x, mid.y)) - 7.5 * k)
+            let flank = cover(max(q.x - 3.0 * k, mid.y - 20.0 * k), dpi)
+            face = mix(body, hue, max(max(cover(port - 1.1 * k, dpi), flank), 0.18 / (1.0 + port * port) * step(q.x, 10.0 * k)))
+            line = mix(vec3(0.90, 0.93, 0.96), vec3(0.62, 0.70, 0.78), compact)
+            w = 1.0 + k * (1.0 - compact)
+        }
+    } else if style < 18.5 {
+        // Ornithopter: stepped mouldings in leaf gold, with a diamond rivet in each corner.
+        d = -min(e, min(max(q.x - 4.0 * k, q.y - 4.0 * k), max(q.x - 9.0 * k, q.y - 2.0 * k)))
+        let leaf = mix(vec3(0.53, 0.36, 0.17), vec3(1.0, 0.84, 0.52), 0.22 + 0.72 * abs(uv.x * 2.0 - 1.0))
+        let stone = abs(q.x - 9.0 * k) + abs(q.y - 9.0 * k)
+        let band = cover(abs(d + 4.0 * k) - 0.4, dpi) * 0.62
+        face = mix(body * (1.06 - 0.14 * uv.y), leaf, max(band, cover((stone - 3.0 * k) * 0.7071, dpi)))
+        line = leaf
+        w = 1.0 + 0.5 * k
+    } else if style < 19.5 {
+        // Sonar: a pressure hull with a second wall and brass bearing marks down its sides.
+        d = rounded(q, 14.0 * k)
+        let marks = cover(max(abs(q.x - 6.5 * k) - 2.0 * k, 14.0 * k - q.y), dpi) * hatch(mid.y + 2.0 * k, 8.0 * k, dpi)
+        let wave = abs(fract(length(p - vec2(size.x * 0.85, 0.0)) / 28.0 + 0.5) - 0.5) * 28.0
+        face = body + a * 0.035 * cover(wave - 0.5, dpi) * (1.0 - compact)
+        face = mix(mix(face, a, cover(abs(d + 3.6 * k) - 0.4, dpi) * 0.40), b, marks * 0.85)
+        line = mix(quiet, a, 0.50)
+        w = 1.0 + 0.5 * k
+    } else {
+        // Quantum: an iridescent rim over a hexagonal lattice, with a node near each corner.
+        d = max(-e, (11.0 * k - q.x - q.y) * 0.7071)
+        let tint = prism(uv.x * 0.75 + uv.y * 0.25)
+        let node = length(q - vec2(17.0 * k, 3.4 * k))
+        let mesh = comb(p, 14.0 * k) * (1.0 - smoothstep(1.0 * k, 14.0 * k, e))
+        face = mix(body + tint * (0.16 * mesh + 0.14 / (1.0 + 0.25 * d * d / k)), tint, cover(node - 2.0 * k, dpi))
+        line = tint
+        w = 1.0 + 0.5 * k
+    }
+    let rim = cover(-d - w, dpi)
+    let alpha = cover(d, dpi) * mix(glass.a, 1.0, rim)
+    return vec4(mix(face, line, rim) * alpha, alpha)
+}
+
+// `well` is 1 for a choice that lies in the panel and 0 for a key that stands out of it. In the
+// compact form `glass` is the resting face itself, with the pointer already mixed in.
+// A lit key is filled with `accent`, so that its text keeps the contrast it was given.
+let scifi_key_face = fn(uv: vec2, size: vec2, dpi: float, style: float, radius: float, well: float, active: float, hover: float, down: float, disabled: float, glass: vec4, accent: vec4, aux: vec4, compact: float) -> vec4 {
+    let p = uv * size
+    let r = size - p
+    let q = min(p, r)
+    let e = min(q.x, q.y)
+    let k = 1.0 - 0.5 * compact
+    let mid = p - size * 0.5
+    let touch = 1.0 - compact
+    let a = accent.rgb
+    let raised = mix(glass.rgb * 0.60 + vec3(0.022), glass.rgb * 0.24 + vec3(0.006), well)
+    let rest = mix(raised, glass.rgb, compact) * (1.0 + touch * ((0.20 + 0.50 * well) * hover - 0.28 * down))
+    let lit = a * (1.0 - 0.18 * down) + vec3(0.05 * hover)
+    let face = mix(rest, lit, active)
+    let quiet = mix(glass.rgb * (1.02 - 0.24 * well) + vec3(0.075 - 0.035 * well), mix(glass.rgb, a, 0.22), compact)
+    // The small marks: the second colour at rest, dark on a lit face.
+    let mark = mix(aux.rgb * (0.80 + 0.20 * hover), a * 0.22, active)
+    var d = -e
+    var c = face
+    var line = mix(mix(quiet, a, 0.26 + 0.40 * hover), mix(a, vec3(1.0), 0.30), active)
+    var w = 1.0 + 0.5 * active
+    if style < 0.5 {
+        d = rounded(q, radius)
+        line = mix(quiet, mix(a, vec3(1.0), 0.30), active)
+    } else if style < 10.5 {
+        if style < 5.5 {
+            if style < 2.5 {
+                if style < 1.5 {
+                    // Enterprise: a pill whose right end is a separate cap.
+                    d = rounded(q, min(size.y * 0.5, 16.0 * k))
+                    let cap = 6.0 * k
+                    c = mix(mix(face, vec3(0.03, 0.03, 0.06), cover(r.x - cap - 1.6 * k, dpi)), mix(aux.rgb, a, active), cover(r.x - cap, dpi))
+                    line = c
+                } else {
+                    // Tactical: clipped corners, with pips in the square ones.
+                    d = max(-e, (8.0 * k - min(r.x + p.y, p.x + r.y)) * 0.7071)
+                    let near = if p.x + p.y < r.x + r.y { p } else { r }
+                    c = mix(face, mark, cover(max(max(near.x, near.y) - 10.0 * k, min(near.x, near.y) - 2.4 * k), dpi))
+                }
+            } else if style < 3.5 {
+                // Holodeck: a field between bright photon rims, held by an emitter in each corner.
+                d = rounded(q, 6.0 * k)
+                let glow = 0.20 / (1.0 + 0.30 * d * d / k)
+                c = mix(face + a * glow * (1.0 - active), mark, cover(length(q - vec2(5.0 * k)) - 1.3 * k, dpi))
+                line = mix(a * (0.72 + 0.28 * hover), mix(a, vec3(1.0), 0.45), active)
+            } else if style < 4.5 {
+                // Klingon: a blade with two long corners at sixty degrees, and three slashes.
+                let slant = min(0.8660254 * p.x + 0.5 * p.y, 0.8660254 * r.x + 0.5 * r.y)
+                d = max(-e, 8.0 * k - slant)
+                let slash = hatch(p.x + p.y * 0.57735, 4.0 * k, dpi) * cover(max(abs(r.x - 13.0 * k) - 7.0 * k, p.y - 3.4 * k), dpi)
+                let spine = cover(max(p.x - 3.0 * k, abs(mid.y) - size.y * 0.22), dpi)
+                c = mix(face, mark, max(slash, spine))
+            } else {
+                // Oblivion: an octagon with one hairline and a sighting ring.
+                d = max(-e, (7.0 * k - q.x - q.y) * 0.7071)
+                let ring = abs(length(vec2(p.x - 3.8 * k, mid.y)) - 1.5 * k)
+                c = mix(face, mark, cover(ring - 0.45, dpi))
+                line = mix(mix(quiet, a, 0.45 + 0.45 * hover), mix(a, vec3(1.0), 0.55), active)
+                w = 0.8 + 0.4 * active
+            }
+        } else if style < 7.5 {
+            if style < 6.5 {
+                // Rocinante: a cut plate with hazard teeth at the left and a worn ledge below.
+                d = max(-e, (8.0 * k - min(p.x + p.y, r.x + r.y)) * 0.7071)
+                let teeth = cover(p.x - 4.0 * k, dpi) * hatch(p.x + p.y, 8.0 * k, dpi)
+                let ledge = cover(r.y - 3.0 * k, dpi) * 0.36
+                c = mix(mix(face, mix(vec3(0.36, 0.41, 0.45), a * 0.70, active), ledge), mark, teeth)
+                line = mix(mix(vec3(0.36, 0.41, 0.45), a, 0.55 * hover), mix(a, vec3(1.0), 0.35), active)
+            } else {
+                // Tron: two filaments that brighten under the pointer, and a spark when lit.
+                d = max(-e, (6.0 * k - q.x - q.y) * 0.7071)
+                let inner = abs(d + 3.4 * k)
+                let glow = (0.10 + 0.16 * hover) / (1.0 + inner * inner * 0.6 / k) * (1.0 - active)
+                let spark = cover(max(abs(mid.x) - size.x * 0.20, q.y - 2.6 * k), dpi)
+                c = mix(face + a * glow, mix(a, a * 0.30, active), cover(inner - 0.4, dpi) * (0.34 + 0.40 * hover + 0.20 * active))
+                c = mix(c, aux.rgb, spark * max(active, 0.55 * hover))
+                line = mix(a * (0.62 + 0.38 * hover), mix(a, vec3(1.0), 0.55), active)
+            }
+        } else if style < 8.5 {
+            // Stark: glass nicked at the corners, with a gold keystone below.
+            d = max(-e, 4.2 * k - length(q))
+            let stone = (abs(mid.x) + abs(r.y - 3.4 * k) - 2.4 * k) * 0.7071
+            let ridge = cover(max(abs(q.x - 13.0 * k) - 5.0 * k, abs(p.y - 2.6 * k) - 0.6 * k), dpi)
+            c = mix(mix(face + a * 0.05 * (1.0 - uv.y) * (1.0 - active), mix(a, a * 0.30, active), ridge * 0.60), mark, cover(stone, dpi))
+            line = mix(mix(quiet, a, 0.42 + 0.45 * hover), mix(a, vec3(1.0), 0.45), active)
+        } else if style < 9.5 {
+            // Nostromo: a square terminal field with a block cursor.
+            let cursor = cover(max(abs(p.x - 3.4 * k) - 1.1 * k, abs(mid.y) - size.y * 0.20), dpi)
+            c = face * (1.0 - 0.06 * hatch(p.y, 3.0, dpi) * touch)
+            c = mix(c, mix(a, a * 0.20, active), cursor * 0.85)
+            line = mix(a * (0.44 + 0.40 * hover), mix(a, vec3(1.0), 0.30), active)
+        } else {
+            // Spinner: two clipped corners, cyan slats and a rail of light below.
+            d = max(-e, (9.0 * k - min(p.x + p.y, r.x + r.y)) * 0.7071)
+            let slats = hatch(p.x + p.y * 0.5, 5.0 * k, dpi) * cover(max(abs(r.x - 13.0 * k) - 9.0 * k, p.y - 3.6 * k), dpi)
+            let rail = cover(max(p.x - size.x * 0.57, abs(r.y - 2.6 * k) - 0.8 * k), dpi)
+            c = mix(mix(face, mark, rail * 0.90), mix(vec3(0.39, 0.92, 1.0) * 0.85, a * 0.22, active), slats)
+            line = mix(mix(quiet, mix(a, aux.rgb, uv.x), 0.55 + 0.45 * hover), mix(a, vec3(1.0), 0.30), active)
+        }
+    } else if style < 15.5 {
+        if style < 12.5 {
+            if style < 11.5 {
+                // Nixie: a glass envelope in a copper collar, with the filament along its foot.
+                d = rounded(q, min(size.y * 0.5, 13.0 * k))
+                let x = uv.x * 2.0 - 1.0
+                let glint = cover(abs(p.y - 4.5 * k - 3.0 * k * x * x) - 0.6 * k, dpi) * (1.0 - x * x)
+                let filament = cover(max(abs(mid.x) - size.x * 0.16, abs(r.y - 4.4 * k) - 0.9 * k), dpi)
+                c = face + a * 0.07 * comb(p, 6.0) * (1.0 - smoothstep(1.0 * k, 9.0 * k, e)) * (1.0 - active)
+                c = mix(mix(c, vec3(1.0, 0.88, 0.70), glint * 0.16), mark, filament * (0.50 + 0.50 * max(active, hover)))
+                line = mix(mix(vec3(0.34, 0.19, 0.12), vec3(0.88, 0.58, 0.38), 0.74 - 0.44 * uv.y - 0.24 * abs(x)), mix(a, vec3(1.0), 0.30), active * 0.80)
+                w = 1.0 + 0.9 * k
+            } else {
+                // Vault: a rocker that tips with its state, over a row of lamp slots.
+                d = rounded(q, 5.0 * k)
+                let tip = mix(1.0 - uv.y, uv.y, active)
+                let slots = hatch(mid.x, 6.0 * k, dpi) * cover(max(abs(mid.x) - size.x * 0.5 + 9.0 * k, abs(r.y - 4.6 * k) - 1.2 * k), dpi)
+                c = mix(face * (0.90 + 0.16 * tip), mark, slots * (0.42 + 0.58 * max(active, hover)))
+                c = mix(c, vec3(0.05, 0.03, 0.01), cover(abs(d + 2.4 * k) - 0.5, dpi) * 0.60 * (1.0 - active))
+                line = mix(mix(vec3(0.42, 0.30, 0.14), a, 0.18 + 0.50 * hover), mix(a, vec3(1.0), 0.30), active)
+            }
+        } else if style < 13.5 {
+            // MAGI: a hexagonal cell with a status lamp at its left end.
+            d = max(-e, 8.0 * k - 0.8660254 * q.x - 0.5 * q.y)
+            let lamp = cover(max(abs(p.x - 3.5 * k) - 1.1 * k, abs(mid.y) - size.y * 0.16), dpi)
+            c = mix(face, mix(vec3(0.34, 1.0, 0.42) * 0.85, a * 0.22, active), lamp)
+            line = mix(mix(quiet, a, 0.58 + 0.42 * hover), mix(a, vec3(1.0), 0.25), active)
+            w = 1.4 + 0.4 * active
+        } else if style < 14.5 {
+            // Akira: raked, by sixteen degrees where the key is low, with a bar at the leading edge.
+            let run = min(0.286745 * size.y, 6.0 * k)
+            let left = p.x - run * (1.0 - uv.y)
+            let right = r.x - run * uv.y
+            d = max(-q.y, -min(left, right) * 0.96)
+            let bar = cover(max(abs(left - 2.4 * k) - 0.9 * k, 4.0 * k - q.y), dpi)
+            let dash = cover(max(abs(r.y - 3.0 * k) - 0.7 * k, max(10.0 * k - left, right - size.x * 0.40)), dpi)
+            c = mix(face, mark, max(bar, dash * 0.80))
+            line = mix(mix(quiet, aux.rgb, 0.45 + 0.40 * hover), mix(a, vec3(1.0), 0.30), active)
+        } else {
+            // Cyberbrain: a stepped chip with one lead to a node.
+            d = max(-e, min(5.0 * k - q.x, 4.0 * k - q.y))
+            let wire = max(abs(r.y - 4.0 * k) - 0.4, p.x - 20.0 * k)
+            let node = length(vec2(p.x - 20.0 * k, r.y - 4.0 * k)) - 1.7 * k
+            c = mix(face, mark, cover(min(wire, node), dpi) * 0.85)
+            line = mix(mix(quiet, a, 0.46 + 0.45 * hover), mix(a, vec3(1.0), 0.35), active)
+        }
+    } else if style < 17.5 {
+        if style < 16.5 {
+            // Gundam: armour plate with a lug at each side and a lamp row below.
+            d = max(-e, (7.0 * k - q.x - q.y) * 0.7071)
+            let lamps = cover(max(abs(mid.x) - min(18.0 * k, size.x * 0.20), abs(r.y - 3.8 * k) - 1.1 * k), dpi) * hatch(mid.x, 7.0 * k, dpi)
+            let lug = cover(max(q.x - 3.0 * k, abs(mid.y) - size.y * 0.15), dpi)
+            c = mix(face + a * 0.045 * (1.0 - uv.y) * (1.0 - active), mark, max(lamps, lug * 0.90))
+            line = mix(mix(quiet, a, 0.36 + 0.45 * hover), mix(a, vec3(1.0), 0.35), active)
+        } else {
+            // Aperture: a ceramic key with half of each portal at its ends.
+            d = max(rounded(q, 6.0 * k), (7.0 * k - q.x - q.y) * 0.7071)
+            let hue = if uv.x < 0.5 { vec3(0.0, 0.60, 1.0) } else { aux.rgb }
+            let port = abs(length(vec2(q.x, mid.y)) - 4.6 * k) - 0.9 * k
+            c = mix(face, mix(hue, vec3(1.0), active * step(uv.x, 0.5)), cover(port, dpi) * (0.72 + 0.28 * max(hover, active)))
+            line = mix(mix(vec3(0.74, 0.79, 0.85), vec3(0.56, 0.65, 0.74), compact), mix(a, vec3(1.0), 0.45), active)
+            line = mix(line, hue, 0.60 * hover * (1.0 - active))
+            w = 1.0 + 0.6 * k
+        }
+    } else if style < 18.5 {
+        // Ornithopter: a stepped plate edged in brass, with a cut stone at its left.
+        d = -min(e, min(max(q.x - 3.0 * k, q.y - 3.0 * k), max(q.x - 7.0 * k, q.y - 1.6 * k)))
+        let stone = (abs(p.x - 3.6 * k) + abs(mid.y) - 2.3 * k) * 0.7071
+        let inlay = cover(max(abs(r.y - 4.2 * k) - 0.6 * k, 12.0 * k - q.x), dpi)
+        c = mix(face * (1.05 - 0.12 * uv.y), mark, max(cover(stone, dpi), inlay * (0.45 + 0.55 * max(active, hover))))
+        line = mix(aux.rgb * (0.95 - 0.42 * uv.y + 0.20 * hover), mix(a, vec3(1.0), 0.40), active)
+        w = 1.0 + 0.5 * k
+    } else if style < 19.5 {
+        // Sonar: a capsule with a bearing scale along its foot.
+        d = rounded(q, min(size.y * 0.5, 15.0 * k))
+        let scale = hatch(mid.x + 2.0 * k, 8.0 * k, dpi) * cover(max(abs(r.y - 4.0 * k) - 1.1 * k, 15.0 * k - q.x), dpi)
+        c = mix(face, mark, scale * (0.46 + 0.54 * max(active, hover)))
+        line = mix(mix(quiet, a, 0.36 + 0.48 * hover), mix(a, vec3(1.0), 0.35), active)
+        w = 1.0 + 0.5 * k
+    } else {
+        // Quantum: a capsule in a prismatic rim, with a node at its left end.
+        d = max(rounded(q, min(size.y * 0.5, 11.0 * k)), (9.0 * k - q.x - q.y) * 0.7071)
+        let tint = prism(uv.x * 0.76 + uv.y * 0.24)
+        let node = length(vec2(p.x - 4.0 * k, mid.y)) - 1.6 * k
+        c = mix(face + tint * (0.10 + 0.16 * hover) / (1.0 + 0.25 * d * d / k) * (1.0 - active), mix(tint, a * 0.22, active), cover(node, dpi))
+        line = mix(tint * (0.72 + 0.28 * hover), mix(tint, vec3(1.0), 0.55), active)
+        w = 1.0 + 0.5 * k
+    }
+    let whole = mix(c, line, cover(-d - w, dpi))
+    let alpha = cover(d, dpi)
+    return vec4(mix(whole, mix(glass.rgb * 0.36, glass.rgb, compact), disabled * (0.82 - 0.22 * compact)) * alpha, alpha)
+}
+
+mod.dso.scifi_shaders = {scifi_panel_bg: scifi_panel_bg scifi_key_face: scifi_key_face}

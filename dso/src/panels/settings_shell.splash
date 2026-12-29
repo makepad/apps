@@ -2,10 +2,12 @@ use mod.prelude.widgets.*
 use mod.widgets.*
 use mod.dso.instrument_styles.*
 use mod.dso.panel_styles.*
+use mod.dso.scifi_shaders.*
 
 mod.dso.panels.settings_modal = View{visible: false width: Fill height: Fill flow: Overlay align: Center
     settings_flat_backdrop := SolidView{width: Fill height: Fill
         draw_bg +: {theme_glass: instance(#x3e2d51) theme_accent: instance(#xe383e8ff)
+            theme_style: instance(0.0) theme_aux: instance(#x7aa8ff)
             phase: uniform(0.0) opaque: uniform(1.0)
             // Where the live scope shows through: its corner and size. No size keeps the sheet whole.
             stage: uniform(vec4(0.0))
@@ -13,7 +15,13 @@ mod.dso.panels.settings_modal = View{visible: false width: Fill height: Fill flo
                 let p = self.pos * self.rect_size - self.stage.xy
                 if p.x > 0.0 && p.y > 0.0 && p.x < self.stage.z && p.y < self.stage.w {return vec4(0.0)}
                 let face = self.opaque * self.phase
-                return vec4((self.theme_glass.rgb * 0.21 + vec3(0.012)) * face, face)
+                let ground = self.theme_glass.rgb * 0.21 + vec3(0.012)
+                if self.theme_style > 0.5 {
+                    // The theme's trim runs round the sheet, in the margin of its contents.
+                    let frame = scifi_panel_bg(self.pos, self.rect_size, self.draw_pass.dpi_factor, self.theme_style, vec4(self.theme_glass.rgb * 0.5, 1.0), self.theme_accent, self.theme_aux, 0.0)
+                    return vec4((frame.rgb + ground * (1.0 - frame.a)) * face, face)
+                }
+                return vec4(ground * face, face)
             }
         }
     }

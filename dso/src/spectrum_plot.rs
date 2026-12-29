@@ -847,6 +847,7 @@ impl DsoPlot {
         };
         // Keep each layout's native-resolution samples while switching between
         // FFT views. Only the visible view consumes and uploads new records.
+        self.paint_surface(cx, chart);
         let history = if horizontal { &mut self.scroll_history[i] } else { &mut self.spectrum_history[i] };
         if history.as_ref().is_none_or(|h| h.axes != axes || h.hardware_id.is_some_and(|id| id > spectrum.hardware_frames)) {
             *history = Some(SpectrumHistory::new(cx, axes, frame, horizontal, desktop, preview.then_some(flyout),flyout));
@@ -901,10 +902,6 @@ impl DsoPlot {
         }
         let mut history_count = 0;
         if let Some(texture) = &cache.trace {
-            if !self.on_surface {
-                self.draw_rect.color = self.surface_color;
-                self.draw_rect.draw_abs(cx, chart);
-            }
             self.draw_rect.begin_many_instances(cx);
             self.draw_rect.color = self.grid_color;
             for &f in &ticks {

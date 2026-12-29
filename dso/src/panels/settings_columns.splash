@@ -6,8 +6,9 @@ use mod.dso.panel_styles.*
 // Live preview, name and the key that adds the view to the swipe set, on one plate.
 let Tile = SolidView{width: Fill height: Fill flow: Right show_bg: true
     draw_bg +: {theme_glass: instance(#x3e2d51) theme_accent: instance(#xe383e8ff) selected: instance(0.0)
+        theme_style: instance(0.0) theme_aux: instance(#x7aa8ff)
         pixel: fn(){
-            return key_face(self.pos, self.rect_size, self.draw_pass.dpi_factor, 6.0, 0.0, self.selected, 0.0, 0.0, 0.0, self.theme_glass, self.theme_accent)
+            return key_face(self.pos, self.rect_size, self.draw_pass.dpi_factor, 6.0, 0.0, self.selected, 0.0, 0.0, 0.0, self.theme_glass, self.theme_accent, self.theme_style, self.theme_aux)
         }
     }
 }

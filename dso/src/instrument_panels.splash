@@ -1,11 +1,13 @@
 use mod.prelude.widgets.*
 use mod.widgets.*
 use mod.dso.instrument_styles.*
+use mod.dso.scifi_shaders.*
 
 // A flat key in the theme's glass. Its rim and edge width use the density of the pass.
 // A key that does something stands proud (well 0). A choice lies in a well (well 1) until it is
-// the active one, which is solid in the accent.
-let key_face = fn(uv: vec2, size: vec2, dpi: float, radius: float, well: float, active: float, hover: float, down: float, disabled: float, glass: vec4, accent: vec4) -> vec4 {
+// the active one, which is solid in the accent. A sci-fi theme (style 1 and up) has a key of its own.
+let key_face = fn(uv: vec2, size: vec2, dpi: float, radius: float, well: float, active: float, hover: float, down: float, disabled: float, glass: vec4, accent: vec4, style: float, aux: vec4) -> vec4 {
+    if style > 0.5 { return scifi_key_face(uv, size, dpi, style, radius, well, active, hover, down, disabled, glass, accent, aux, 0.0) }
     let sdf = Sdf2d.viewport_px(uv * size, dpi)
     let rest = mix(glass.rgb * 0.60 + vec3(0.022), glass.rgb * 0.24 + vec3(0.006), well) * (1.0 + (0.20 + 0.50 * well) * hover - 0.28 * down)
     let lit = accent.rgb * (1.0 - 0.18 * down) + vec3(0.05 * hover)
@@ -27,8 +29,9 @@ let Face = SolidView{width: Fill height: Fit show_bg: true
     draw_bg +: {theme_glass: instance(#x3e2d51) pixel: fn(){return vec4(self.theme_glass.rgb * 0.68, 1.0)}}
 }
 let Card = SolidView{width: Fill height: Fill flow: Down spacing: 8 padding: 12 show_bg: true
-    draw_bg +: {theme_glass: instance(#x3e2d51) pixel: fn(){
+    draw_bg +: {theme_glass: instance(#x3e2d51) theme_accent: instance(#xe383e8ff) theme_style: instance(0.0) theme_aux: instance(#x7aa8ff) pixel: fn(){
         let size = self.rect_size
+        if self.theme_style > 0.5 { return scifi_panel_bg(self.pos, size, self.draw_pass.dpi_factor, self.theme_style, self.theme_glass, self.theme_accent, self.theme_aux, 0.0) }
         let sdf = Sdf2d.viewport_px(self.pos * size, self.draw_pass.dpi_factor)
         sdf.box(0.7, 0.7, size.x - 1.4, size.y - 1.4, 8.0)
         sdf.fill_keep(vec4(self.theme_glass.rgb * 0.40 + vec3(0.008), 1.0))
@@ -38,13 +41,13 @@ let Card = SolidView{width: Fill height: Fill flow: Down spacing: 8 padding: 12 
 }
 let Key = Key{height: 50
     draw_bg +: {pixel: fn(){
-        return key_face(self.pos, self.rect_size, self.draw_pass.dpi_factor, 6.0, 0.0, 0.0, self.hover, self.down, self.disabled, self.theme_glass, self.theme_accent)
+        return key_face(self.pos, self.rect_size, self.draw_pass.dpi_factor, 6.0, 0.0, 0.0, self.hover, self.down, self.disabled, self.theme_glass, self.theme_accent, self.theme_style, self.theme_aux)
     }}
 }
 let Tab = Key{
     draw_text.color: #xb4c3c6 draw_icon.color: #xb4c3c6
     draw_bg +: {pixel: fn(){
-        return key_face(self.pos, self.rect_size, self.draw_pass.dpi_factor, 6.0, 1.0, self.active, self.hover, self.down, self.disabled, self.theme_glass, self.theme_accent)
+        return key_face(self.pos, self.rect_size, self.draw_pass.dpi_factor, 6.0, 1.0, self.active, self.hover, self.down, self.disabled, self.theme_glass, self.theme_accent, self.theme_style, self.theme_aux)
     }}
 }
 let Choice = Tab{width: Fill height: 50 padding: 0}
@@ -52,7 +55,7 @@ let Choice = Tab{width: Fill height: 50 padding: 0}
 let SignalChoice = Choice{
     draw_text +: {signal_ink: 1.0} draw_icon.signal_ink: 1.0
     draw_bg +: {signal: instance(#x98ddcc) pixel: fn(){
-        return key_face(self.pos, self.rect_size, self.draw_pass.dpi_factor, 6.0, 1.0, self.active, self.hover, self.down, self.disabled, self.theme_glass, self.signal)
+        return key_face(self.pos, self.rect_size, self.draw_pass.dpi_factor, 6.0, 1.0, self.active, self.hover, self.down, self.disabled, self.theme_glass, self.signal, self.theme_style, self.theme_aux)
     }}
 }
 let SettingsLink = Choice{
@@ -61,7 +64,7 @@ let SettingsLink = Choice{
     draw_text +: {color: #xeaf1ed text_style: theme.font_regular{font_size: 14}}
     draw_bg +: {pixel: fn(){
         let size = self.rect_size
-        let face = key_face(self.pos, size, self.draw_pass.dpi_factor, 6.0, 0.0, self.active, self.hover, self.down, self.disabled, self.theme_glass, self.theme_accent)
+        let face = key_face(self.pos, size, self.draw_pass.dpi_factor, 6.0, 0.0, self.active, self.hover, self.down, self.disabled, self.theme_glass, self.theme_accent, self.theme_style, self.theme_aux)
         let sdf = Sdf2d.viewport_px(self.pos * size, self.draw_pass.dpi_factor)
         let x = size.x - 16.0
         let y = size.y * 0.5

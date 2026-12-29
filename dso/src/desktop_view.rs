@@ -48,11 +48,6 @@ fn color_text(ui: &mut Ui, path: &[LiveId], ink: Ink, theme: Theme) {
     ui.at(path).as_label().set_text_color(ui.cx, ink.color(theme));
 }
 
-fn title_case(name: &str) -> String {
-    let mut chars = name.chars();
-    chars.next().map_or_else(String::new, |c| c.to_uppercase().chain(chars).collect())
-}
-
 fn state_word(status: Option<TriggerStatus>) -> (&'static str, Ink) {
     match status {
         Some(TriggerStatus::Triggered) => ("TRIG'D", Ink::Good),
@@ -143,7 +138,7 @@ impl App {
         let steps = scale.is_some();
         ui.text(&[id!(dk_time), id!(dk_value)], OrDash(scale)).enable(&[id!(dk_time), id!(dk_less)], steps).enable(&[id!(dk_time), id!(dk_more)], steps)
             .text(id!(dk_run), if running == Some(false) { "Run" } else { "Stop" }).active(id!(dk_run), running == Some(true)).enable(id!(dk_run), running.is_some())
-            .text(id!(dk_theme), title_case(theme.name())).active(id!(dk_settings), sheet);
+            .text(id!(dk_theme), theme.display_name()).active(id!(dk_settings), sheet);
     }
 
     fn show_foot(&self, cx: &mut Cx) {

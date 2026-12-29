@@ -102,7 +102,7 @@ impl State {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Uplink { Ethernet, Wifi, None }
+pub(crate) enum Uplink { Both, Ethernet, Wifi, None }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Security {
@@ -199,7 +199,7 @@ impl Status {
         Some(Self {
             state, vid: wire.vid, pid: wire.pid, chip_cut: wire.chip_cut, rfe_type: wire.rfe_type, fw_path: wire.fw_path,
             phy_path: wire.phy_path, ssid: wire.ssid, channel: wire.channel, rssi_dbm: wire.rssi_dbm, ipv4: wire.ipv4,
-            uplink: match wire.active_uplink.as_str() { "ethernet" => Uplink::Ethernet, "wifi" => Uplink::Wifi, _ => Uplink::None },
+            uplink: match wire.active_uplink.as_str() { "both" => Uplink::Both, "ethernet" => Uplink::Ethernet, "wifi" => Uplink::Wifi, _ => Uplink::None },
             error: wire.error, networks,
         })
     }
@@ -371,6 +371,9 @@ mod tests {
         assert_eq!((s.state, s.uplink, s.rfe_type, s.channel, s.rssi_dbm), (State::Connected, Uplink::Wifi, Some(2), Some(36), Some(-51)));
         assert_eq!((s.vid.as_str(), s.pid.as_str(), s.chip_cut.as_str(), s.ipv4.as_str()), ("2357", "012d", "D", "192.0.2.7"));
         assert_eq!((s.networks[0].security, s.networks[0].band, s.networks[0].saved), (Security::Wpa2, "5G", true));
+        for (name, uplink) in [("both", Uplink::Both), ("ethernet", Uplink::Ethernet), ("none", Uplink::None)] {
+            assert_eq!(Status::parse(&CONNECTED.replace(r#""wifi""#, &format!("\"{name}\""))).unwrap().uplink, uplink);
+        }
         for (name, state) in State::ALL {
             let text = CONNECTED.replace(r#""state":"connected""#, &format!(r#""state":"{name}""#));
             assert_eq!(Status::parse(&text).unwrap().state, state);

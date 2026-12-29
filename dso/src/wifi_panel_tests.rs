@@ -43,12 +43,19 @@ fn every_state_has_a_subtitle_and_says_what_to_do() {
     for (scene, subtitle, headline) in [("no_adapter", "No USB adapter", "No Wi-Fi adapter"), ("unsupported", "Unsupported adapter", "Adapter not supported"),
         ("missing_firmware", "Missing firmware", "Missing firmware"), ("missing_phy", "Missing PHY profile", "Missing PHY profile"),
         ("ready", "Ready", "Ready"), ("ethernet", "Ethernet active", "Ready"), ("connected", "Connected · Workshop", "Connected to Workshop"),
+        ("both", "Connected · Workshop", "Connected to Workshop"),
         ("error", "Adapter fault", "Adapter fault")] {
         let (p, _) = panel(scene);
         let (title, detail) = describe(p.status.as_ref().unwrap());
         assert_eq!((p.subtitle().as_str(), title.as_str()), (subtitle, headline));
         assert!(!detail.is_empty());
     }
+    let shown = |scene: &str| {
+        let s = panel(scene).0.status.unwrap();
+        (s.uplink, s.ipv4.clone(), describe(&s).1)
+    };
+    assert_eq!(shown("both"), (Uplink::Both, "192.0.2.7".into(), "Ethernet and Wi-Fi both carry the scope's traffic.".into()));
+    assert_eq!(shown("connected"), (Uplink::Wifi, "192.0.2.7".into(), "Wi-Fi carries the scope's traffic.".into()));
     assert!(Mock::scene("asleep").is_none());
     assert_eq!(Panel::default().subtitle(), "USB adapter");
 }

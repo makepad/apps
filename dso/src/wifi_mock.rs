@@ -35,7 +35,7 @@ impl Mock {
     /// The names `MAKEPAD_DSO_WIFI_MOCK` takes.
     pub(crate) fn scene(name: &str) -> Option<Self> {
         let state = match name {
-            "connected" => "connected",
+            "connected" | "both" => "connected",
             "ready" | "ethernet" => "ready",
             "no_adapter" => "no_adapter",
             "unsupported" => "unsupported_hw",
@@ -49,7 +49,7 @@ impl Mock {
             state: Cell::new(state), ssid: RefCell::new(if on { "Workshop".into() } else { String::new() }),
             saved: RefCell::new(vec!["Workshop".into(), "Upstairs".into(), "Field van".into()]), asked: RefCell::new(None),
             error: Cell::new(if state == "error" { "The adapter stopped answering. Trying again." } else { "" }),
-            reads: Cell::new(0), done: Cell::new(0), ethernet: name == "ethernet",
+            reads: Cell::new(0), done: Cell::new(0), ethernet: matches!(name, "ethernet" | "both"),
         })
     }
 
@@ -86,10 +86,10 @@ impl Mock {
         let cut = if matches!(state, "no_adapter" | "unsupported_hw") { "" } else { "D" };
         let rfe = if self.radio() || state == "missing_phy_profile" { "2" } else { "null" };
         let number = |v: Option<i32>| v.map_or("null".to_owned(), |v| v.to_string());
-        let uplink = if self.ethernet { "ethernet" } else if on { "wifi" } else { "none" };
+        let uplink = match (self.ethernet, on) { (true, true) => "both", (true, false) => "ethernet", (false, true) => "wifi", _ => "none" };
         let mut o = format!(
             r#"{{"state":"{state}","vid":"{vid}","pid":"{pid}","chip_cut":"{cut}","rfe_type":{rfe},"fw_path":"/firmware/rtw88/rtw8822b_fw.bin","phy_path":"/firmware/rtw88/rtw8822b_phy.bin","ssid":"{ssid}","bssid":"","channel":{},"rssi_dbm":{},"ipv4":"{}","active_uplink":"{uplink}","error":"{}","saved_ssids":["#,
-            number(own.map(|n| n.channel)), number(own.map(|n| n.rssi)), if on && !self.ethernet { "192.0.2.7" } else { "" }, self.error.get());
+            number(own.map(|n| n.channel)), number(own.map(|n| n.rssi)), if on { "192.0.2.7" } else { "" }, self.error.get());
         let names: Vec<_> = saved.iter().map(|s| format!("\"{s}\"")).collect();
         let _ = write!(o, "{}],\"networks\":[", names.join(","));
         if self.radio() {

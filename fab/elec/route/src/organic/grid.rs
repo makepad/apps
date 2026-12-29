@@ -4,7 +4,7 @@
 //! Spatial hash and dense CSR grids, in the reference's `f32` mm.
 
 use super::geom::{std_max, Box2, Vec2};
-use std::collections::HashMap;
+use crate::world::IdMap;
 
 #[derive(Clone, Debug)]
 pub struct GridNodeRef {
@@ -33,8 +33,8 @@ impl Default for GridNodeRef {
 pub struct SpatialHashGrid {
     /// Cell size in mm.
     pub cell_size: f32,
-    // The HashMap is only looked up, never iterated, so its order cannot affect queries.
-    cells: HashMap<u64, Vec<GridNodeRef>>,
+    // The map is only looked up, never iterated, so its order cannot affect queries.
+    cells: IdMap<u64, Vec<GridNodeRef>>,
 }
 
 impl Default for SpatialHashGrid {
@@ -45,7 +45,7 @@ impl Default for SpatialHashGrid {
 
 impl SpatialHashGrid {
     pub fn new(cs: f32) -> Self {
-        Self { cell_size: cs, cells: HashMap::new() }
+        Self { cell_size: cs, cells: IdMap::default() }
     }
 
     pub fn clear(&mut self) {

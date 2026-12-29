@@ -397,7 +397,8 @@ impl App {
             let narrow = w < 450.;
             for id in FOLDING_ROWS { fold_row(cx, &self.panel.view(cx, &[id]), narrow, finger_height()); }
             fold_row(cx, &self.panel.view(cx, ids!(logic_header)), w < 780., Size::Fixed(52.));
-            fold_themes(&self.panel.view(cx, ids!(theme_controls)), narrow);
+            // Six tabs in one row are too tight in that sheet.
+            fold_themes(&self.panel.view(cx, ids!(theme_controls)), w < 470.);
             self.panel.ui(cx).show(id!(link_name), w >= 500.).show(id!(pane_strip_name), w >= 690.);
             if self.has_channel_tabs { self.lay_out_tabs(cx, w); }
             contents.redraw(cx);

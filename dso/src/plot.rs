@@ -494,9 +494,12 @@ script_mod! {
     // ten by eight divisions, whose lines fall on the same pixels as the classic one's.
     set_type_default() do #(DrawPlotTheme::script_shader(vm)){
         ..mod.draw.DrawQuad
-        // One physical pixel at the signed distance 0 from a line.
-        rule: fn(d: vec2) -> vec2 {
-            return vec2(1.0) - step(vec2(0.5), abs(d * self.draw_pass.dpi_factor - vec2(0.25)))
+        // Whether the physical pixel `k` of `span` is the one of the nearest line of `count`
+        // divisions. Lines round to whole pixels and the last stays inside, as the classic ones do.
+        rule: fn(k: vec2, span: vec2, count: vec2) -> vec2 {
+            let i = floor(k * count / span + vec2(0.5))
+            let line = min(floor(span * i / count + vec2(0.5)), ceil(span - vec2(1.51)))
+            return vec2(1.0) - step(vec2(0.5), abs(k - line))
         }
         // A smooth hairline, for curves and slopes.
         hair: fn(d: float) -> float { return clamp(1.15 - abs(d) * self.draw_pass.dpi_factor, 0.0, 1.0) }
@@ -516,13 +519,13 @@ script_mod! {
             let q = min(p, size - p)
             let e = min(q.x, q.y)
             let cell = size / vec2(10.0, 8.0)
-            // Distances to the nearest line of the divisions, and of their fifths.
-            let major = (fract(v / cell + vec2(0.5)) - vec2(0.5)) * cell
-            let minor = (fract(v / cell * 5.0 + vec2(0.5)) - vec2(0.5)) * cell * 0.2
-            let g = abs(major)
-            let lines = self.rule(major)
-            let fifths = self.rule(minor)
-            let centre = self.rule(v)
+            // Distances to the nearest lines of the divisions.
+            let g = abs(fract(v / cell + vec2(0.5)) - vec2(0.5)) * cell
+            let span = size * self.draw_pass.dpi_factor
+            let k = floor(p * self.draw_pass.dpi_factor)
+            let lines = self.rule(k, span, vec2(10.0, 8.0))
+            let fifths = self.rule(k, span, vec2(50.0, 40.0))
+            let centre = vec2(1.0) - step(vec2(0.5), abs(k - floor(span * 0.5 + vec2(0.5))))
             let grid = max(lines.x, lines.y)
             let node = max(g.x, g.y)
             // Fine marks would run together in the small previews.
@@ -532,7 +535,11 @@ script_mod! {
             let dots = fifths.x * fifths.y * fine
             let bright = 2.0 * self.grid_strength
             let full = step(1.5, self.grid_mode) * bright
-            let axes = step(0.5, self.grid_mode) * bright
+            // Up to the middle setting the lines fade in; past it their ink moves on from the surface.
+            let shown = min(bright, 1.0)
+            let ground = self.surface.rgb
+            let grid_ink = clamp(ground + (self.grid.rgb - ground) * max(bright, 1.0), vec3(0.0), vec3(1.0))
+            let axis_ink = clamp(ground + (self.axis.rgb - ground) * max(bright, 1.0), vec3(0.0), vec3(1.0))
             let ticks = max(fifths.x * step(m.y, 3.0), fifths.y * step(m.x, 3.0)) * fine
             let a = self.accent.rgb
             let b = self.aux.rgb
@@ -614,7 +621,7 @@ script_mod! {
                     let bands = max(self.hair(turn - unit * 0.32), self.hair(turn - unit * 0.415))
                     let arc = self.hair(max(abs(turn - unit * 0.34) - 0.8, 0.0)) * step(unit * 0.20, m.x)
                     c = c + a * 0.055 * max(0.0, 1.0 - turn / (unit * 0.62))
-                    c = mix(c, b, arc * split * 0.50 * axes * 0.5)
+                    c = mix(c, b, min(arc * split * 0.25 * full, 1.0) * room)
                     marks = max(bands * split * 0.36, dots * 0.28)
                     weight = 0.80
                 } else if self.style < 9.5 {
@@ -677,7 +684,7 @@ script_mod! {
                     let turn = length(v)
                     let arcs = max(self.hair(turn - unit), self.hair(turn - unit * 0.76)) * max(step(m.x, unit * 0.36), step(m.y, unit * 0.36))
                     let chevron = self.hair(max(abs(m.x - unit - 14.0 + m.y * 0.72) - 0.8, 0.0)) * step(m.y, 13.0)
-                    let rung = self.rule(vec2((fract(v.y / cell.y * 2.0 + 0.5) - 0.5) * cell.y * 0.5, 9.0)).x
+                    let rung = self.rule(k, span, vec2(10.0, 16.0)).y
                     let ladder = rung * step(abs(m.x - unit * 0.94), mix(8.0, 17.0, step(g.y, 1.0))) * step(m.y, cell.y * 2.2)
                     c = c + a * 0.030 * (1.0 - self.pos.y)
                     spark = mix(a, b, step(0.01, max(chevron, ladder)))
@@ -718,9 +725,9 @@ script_mod! {
                 c = c + vec3(0.075, 0.045, 0.14) * (1.0 - abs(self.pos.y * 2.0 - 1.0))
                 marks = max(self.comb(v, 38.0) * 0.17 * fine, (1.0 - smoothstep(0.8, 2.4, length(g))) * 0.85)
             }
-            c = c + (self.grid.rgb - c) * grid * weight * full
+            c = mix(c, grid_ink, grid * weight * step(1.5, self.grid_mode) * shown)
             c = mix(c, spark, clamp(marks * full * room, 0.0, 1.0))
-            c = c + (self.axis.rgb - c) * max(max(centre.x, centre.y), ticks) * axes
+            c = mix(c, axis_ink, max(max(centre.x, centre.y), ticks) * step(0.5, self.grid_mode) * shown)
             return vec4(clamp(c, vec3(0.0), vec3(1.0)), 1.0)
         }
     }

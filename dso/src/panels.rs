@@ -99,10 +99,7 @@ fn styles(vm: &mut ScriptVm) -> ScriptObject {
 
 /// The shaders of the sci-fi themes, which the touch layout and the bench share.
 pub(super) fn install_shaders(vm: &mut ScriptVm) {
-    vm.capture_errors();
-    vm.eval(ScriptMod::new(env!("CARGO_MANIFEST_DIR"), "dso_shaders", "src/scifi_shaders.splash",
-        0, 0, include_str!("scifi_shaders.splash"), &[]));
-    for error in vm.take_errors() { error!("DSO shaders: {}", error); }
+    evaluate(vm, "dso_shaders", "src/scifi_shaders.splash", include_str!("scifi_shaders.splash"));
 }
 
 impl Panel {
@@ -989,6 +986,12 @@ fn panels_register_without_errors_after_a_live_edit() {
         let styles = vm.value(dso, id!(instrument_styles)).as_object().expect("instrument styles");
         for name in [id!(Ink), id!(Caption), id!(Key), id!(Row), id!(glass_lens)] {
             assert!(vm.value(styles, name).is_object(), "{name}");
+        }
+        let shaders = vm.value(dso, id!(scifi_shaders)).as_object().expect("sci-fi shaders");
+        for name in [id!(scifi_panel_bg), id!(scifi_key_face)] { assert!(vm.value(shaders, name).is_object(), "{name}"); }
+        // The bench is built anew in the theme in use, plain or with those shaders.
+        for theme in [display_appearance::Theme::Unicorn, display_appearance::Theme::Enterprise] {
+            assert_eq!(desktop_theme::define(vm, theme, &desktop_theme::FILES), [""; 0], "{theme:?}");
         }
         // Backwards, as a panel's next use after the edit need not follow the boot's order.
         // `evaluate` fails the test on a Splash error.

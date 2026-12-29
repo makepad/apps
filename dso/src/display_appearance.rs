@@ -529,9 +529,14 @@ impl App {
         theme_controls(cx, root, &ControlSkin::new(theme));
         if root.widget(cx, &[theme.entry().button]).is_empty() { return; }
         for choice in Theme::ALL {
-            // A sci-fi theme's tile shows its panel and a lit key, a classic one its signals.
+            // A sci-fi theme's tile shows its panel and a lit key, a classic one its signals. A light
+            // theme's panel is the white of its display, not the dark glass of its controls.
             let (swatch, scifi) = (choice.palette(), choice.shader_style() > 0);
-            let [base, tail] = if scifi { let (glass, accent) = choice.control_colors(); [glass, accent] } else { [swatch.surface, swatch.tail] };
+            let [base, tail] = if scifi {
+                let (glass, accent) = choice.control_colors();
+                let dark = |c: f32| c * 0.52 + 0.01;
+                [if choice.is_light() { swatch.surface } else { vec4(dark(glass.x), dark(glass.y), dark(glass.z), 1.) }, accent]
+            } else { [swatch.surface, swatch.tail] };
             if let Some(mut button) = root.widget(cx, &[choice.entry().button]).borrow_mut::<Button>() {
                 let vars = &mut button.draw_bg.draw_vars;
                 vars.set_dyn_instance(cx, id!(swatch_base), &opaque(base));

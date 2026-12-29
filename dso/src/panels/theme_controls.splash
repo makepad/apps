@@ -32,15 +32,15 @@ let ThemeKey = Choice{height: Fill{min: 58 max: 120} align: Align{x: 0.5 y: 1.0}
 let SciFiKey = Choice{height: Fill{min: 58 max: 120} align: Align{x: 0.5 y: 1.0} padding: Inset{bottom: 7}
     draw_text.text_style: theme.font_bold{font_size: 11}
     draw_bg +: {
-        swatch_style: instance(1.0) swatch_base: instance(#x2c3664) swatch_tail: instance(#xffa64f) swatch_aux: instance(#x7aa8ff)
+        swatch_style: instance(1.0) swatch_base: instance(#x191f37) swatch_tail: instance(#xffa64f) swatch_aux: instance(#x7aa8ff)
         pixel: fn(){
             let size = self.rect_size
             let dpi = self.draw_pass.dpi_factor
             let face = key_face(self.pos, size, dpi, 6.0, 1.0, self.active, self.hover, self.down, self.disabled, self.theme_glass, self.theme_accent, self.theme_style, self.theme_aux)
             let plate = vec2(min(132.0, size.x - 28.0), clamp(size.y - 32.0, 26.0, 46.0))
             let p = self.pos * size - vec2((size.x - plate.x) * 0.5, 6.0)
-            if p.x < 0.0 || p.y < 0.0 || p.x > plate.x || p.y > plate.y { return face }
-            let glass = vec4(self.swatch_base.rgb * 0.52 + vec3(0.01), 1.0)
+            if plate.x <= 1.0 || p.x < 0.0 || p.y < 0.0 || p.x > plate.x || p.y > plate.y { return face }
+            let glass = vec4(self.swatch_base.rgb, 1.0)
             let panel = scifi_panel_bg(p / plate, plate, dpi, self.swatch_style, glass, self.swatch_tail, self.swatch_aux, 1.0)
             let ground = panel + face * (1.0 - panel.a)
             let key = vec2(44.0, plate.y - 12.0)
@@ -52,7 +52,7 @@ let SciFiKey = Choice{height: Fill{min: 58 max: 120} align: Align{x: 0.5 y: 1.0}
             // One period of a signal.
             let run = plate.x - key.x - 32.0
             let x = p.x - 12.0
-            if x < 0.0 || x > run { return ground }
+            if run <= 1.0 || x < 0.0 || x > run { return ground }
             let turn = x / run * 6.2832
             let rise = plate.y * 0.20
             let slope = rise * 6.2832 / run * cos(turn)

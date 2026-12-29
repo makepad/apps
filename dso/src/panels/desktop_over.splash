@@ -14,7 +14,7 @@ let Reading = Row{height: 22 spacing: 0 padding: Inset{left: 12 right: 12}
     dk_hz := Code{width: Fill text: ""} dk_pp := Code{width: Fill text: ""} dk_rms := Code{width: Fill{weight: 80} text: ""}
 }
 let Heading = Small{width: Fill draw_text +: {color: c.dim text_style.font_size: 7.75}}
-let Pin = Plate{width: Fill height: 24 flow: Right align: Center spacing: 7 padding: Inset{left: 10 right: 10}
+let Pin = PinPlate{width: Fill height: 24 flow: Right align: Center spacing: 7 padding: Inset{left: 10 right: 10}
     cursor: MouseCursor.Hand grab_key_focus: false
     draw_bg +: {color: c.tile border_size: 1.0 border_radius: 3.0}
     dk_dot := Dot{} dk_label := Bold{text: "" draw_text.text_style.font_size: 8.5}

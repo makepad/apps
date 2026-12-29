@@ -33,6 +33,21 @@ let SciFiPlate = RoundedView{
 }
 let Plate = if c.style > 0.5 { SciFiPlate } else { RoundedView }
 let Bar = if c.style > 0.5 { SciFiPlate } else { SolidView }
+// A key drawn as a plate. A border that differs from the face, as under the pointer, follows the
+// theme's own outline; the plain shape has its border already.
+let PinPlate = if c.style > 0.5 { SciFiPlate{
+    draw_bg +: {
+        pixel: fn(){
+            let size = self.rect_size
+            let dpi = self.draw_pass.dpi_factor
+            let plate = scifi_panel_bg(self.pos, size, dpi, self.style, self.color, self.accent, self.aux, 1.0)
+            if distance(self.border_color.rgb, self.color.rgb) < 0.004 { return plate }
+            let inner = size - vec2(2.5)
+            let within = scifi_panel_bg((self.pos * size - vec2(1.25)) / inner, inner, dpi, self.style, self.color, self.accent, self.aux, 1.0).a
+            return mix(plate, vec4(self.border_color.rgb, 1.0) * plate.a, 1.0 - within)
+        }
+    }
+} } else { Plate }
 let Tray = Plate{width: Fill height: 24 flow: Right align: Align{y: 0.5} padding: 2 spacing: 1
     draw_bg +: {color: c.well border_color: c.bezel border_size: 1.0 border_radius: 2.25}}
 
@@ -132,14 +147,22 @@ let Chip = Push{align: Align{x: 0.0 y: 0.5} padding: Inset{left: 19}
             let size = self.rect_size
             let sdf = Sdf2d.viewport_px(self.pos * size, self.draw_pass.dpi_factor)
             if self.style > 0.5 {
+                let dpi = self.draw_pass.dpi_factor
                 let rest = self.face.mix(self.over, self.hover).mix(self.press, self.down)
                 // Its text stays light: the face of a lit chip is the key's, never the signal's.
-                let face = scifi_key_face(self.pos, size, self.draw_pass.dpi_factor, self.style, 4.0, 0.0, 0.0, self.hover, self.down, 0.0, rest, self.accent, self.aux, 1.0)
+                var face = scifi_key_face(self.pos, size, dpi, self.style, 4.0, 0.0, 0.0, self.hover, self.down, 0.0, rest, self.accent, self.aux, 1.0)
+                if self.chosen > 0.5 {
+                    // The rim lies between the theme's own outline and the same one drawn smaller.
+                    let inner = size - vec2(2.5)
+                    let within = scifi_key_face((self.pos * size - vec2(1.25)) / inner, inner, dpi, self.style, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0, rest, self.accent, self.aux, 1.0).a
+                    face = mix(face, vec4(self.accent.rgb, 1.0) * face.a, 1.0 - within)
+                }
                 sdf.clear(face * max(self.active, max(self.hover, self.down)))
+            } else {
+                sdf.box(0.5, 0.5, size.x - 1.0, size.y - 1.0, 4.0)
+                sdf.fill_keep(vec4(self.face.rgb, 0.0).mix(self.face, self.active).mix(self.over, self.hover).mix(self.press, self.down))
+                sdf.stroke(vec4(self.accent.rgb, 0.0).mix(self.accent, self.chosen), 1.0)
             }
-            sdf.box(0.5, 0.5, size.x - 1.0, size.y - 1.0, 4.0)
-            if self.style < 0.5 { sdf.fill_keep(vec4(self.face.rgb, 0.0).mix(self.face, self.active).mix(self.over, self.hover).mix(self.press, self.down)) }
-            sdf.stroke(vec4(self.accent.rgb, 0.0).mix(self.accent, self.chosen), 1.0)
             let ink = self.accent.mix(self.rim, 0.7 * self.disabled)
             sdf.circle(10.5, size.y * 0.5, 3.0)
             sdf.fill_keep(vec4(ink.rgb, 0.0).mix(ink, self.active))
@@ -170,7 +193,7 @@ let Corner = View{width: 18 height: 18 cursor: MouseCursor.NwseResize grab_key_f
 }
 
 mod.dso.desktop = {
-    c: c Text: Text Small: Small Bold: Bold Code: Code Row: Row Gap: Gap Dot: Dot Plate: Plate Bar: Bar Tray: Tray Push: Push Pick: Pick Stepper: Stepper
+    c: c Text: Text Small: Small Bold: Bold Code: Code Row: Row Gap: Gap Dot: Dot Plate: Plate PinPlate: PinPlate Bar: Bar Tray: Tray Push: Push Pick: Pick Stepper: Stepper
     Mark: Mark Toggle: Toggle Chip: Chip Screen: Screen
     Card: Card CardHead: CardHead Grip: Grip Corner: Corner
 }

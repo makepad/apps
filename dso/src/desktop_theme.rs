@@ -130,13 +130,13 @@ impl Ink {
 
 macro_rules! splash { ($name:literal) => { (concat!("src/panels/", $name), include_str!(concat!("panels/", $name))) }; }
 /// Each file uses the parts of those before it.
-const FILES: [(&str, &str); 4] = [splash!("desktop_styles.splash"), splash!("serial_ascii.splash"), splash!("desktop_shell.splash"), splash!("desktop_over.splash")];
+pub(super) const FILES: [(&str, &str); 4] = [splash!("desktop_styles.splash"), splash!("serial_ascii.splash"), splash!("desktop_shell.splash"), splash!("desktop_over.splash")];
 
 /// Those of the text card of the touch layout, which shows without a bench.
 const ASCII_FILES: usize = 2;
 
 /// Defines the parts of `files` in a theme's colours and gives what is wrong with their source.
-fn define(vm: &mut ScriptVm, theme: Theme, files: &[(&str, &str)]) -> Vec<String> {
+pub(super) fn define(vm: &mut ScriptVm, theme: Theme, files: &[(&str, &str)]) -> Vec<String> {
     let widgets = vm.module(id!(widgets));
     if !vm.value(widgets, id!(DsoDeskTable)).is_object() { desktop_widgets::script_mod(vm); serial_ascii_widget::script_mod(vm); }
     let colors = vm.new_object();

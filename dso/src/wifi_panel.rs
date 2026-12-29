@@ -446,13 +446,7 @@ impl App {
         if have < networks.len() {
             let mut rows = Vec::new();
             for i in have..networks.len() {
-                let row = cx.with_vm(|vm| {
-                    let dso = vm.module(id!(dso));
-                    let panels = vm.value(dso, id!(panels)).as_object()?;
-                    let row = vm.value(panels, id!(wifi_row));
-                    Some(WidgetRef::script_from_value(vm, row))
-                });
-                let Some(row) = row else { return; };
+                let row = cx.with_vm(panels::wifi_row);
                 Self::apply_theme(cx, &row);
                 rows.push((live_id_num!(wifi_row, i as u64), row));
             }
@@ -463,7 +457,7 @@ impl App {
         }
         let rows: Vec<_> = list.borrow().map_or_else(Vec::new, |v| v.children.iter().map(|(_, row)| row.clone()).collect());
         let joining = p.status.as_ref().filter(|s| s.state == State::Connecting).map(|s| s.ssid.as_str());
-        // The ink of a key's own text on the accent (`Key` in instrument.splash).
+        // The ink of a key's own text on the accent (`Key` in instrument_styles.splash).
         let on_accent = if inst(cx).theme.light_ink() { vec4(1., 1., 1., 1.) } else { vec4(0.035, 0.055, 0.075, 1.) };
         for (i, row) in rows.iter().enumerate() {
             row.set_visible(cx, i < networks.len());

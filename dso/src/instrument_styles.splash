@@ -1,0 +1,107 @@
+// The parts the stock layout and its panels share. The app's `script_mod` evaluates this file,
+// so a reload defines them again and leaves the layout on screen alone.
+use mod.prelude.widgets.*
+use mod.widgets.*
+use mod.dso.scifi_shaders.*
+
+let Ink = Label{draw_text.color: #xf1f6f1 draw_text.text_style: theme.font_regular{font_size: 14}}
+let Caption = Ink{draw_text.color: #xb5c9c6 draw_text.text_style: theme.font_code{font_size: 10}}
+// A convex edge catches the light from the upper left and concentrates it
+// just inside the opposite rim. The center transmits the live frosted sheet.
+let glass_lens = fn(uv: vec2, size: vec2, radius: float, active: float, hover: float, down: float, clear_center: float, glass: vec4, accent: vec4) -> vec4 {
+    let half = max(size * 0.5 - vec2(1.3), vec2(1.0))
+    let p = (uv - vec2(0.5)) * size - vec2(0.0, down * 0.7)
+    let r = min(radius, min(half.x, half.y))
+    let q = abs(p) - half + vec2(r)
+    let corner = max(q, vec2(0.0))
+    let corner_len = length(corner)
+    let sd = corner_len + min(max(q.x, q.y), 0.0) - r
+    let inside = max(0.0, -sd)
+    let signal = vec3h(f16(accent.x), f16(accent.y), f16(accent.z))
+    let lens = vec3h(f16(glass.x), f16(glass.y), f16(glass.z))
+    let base = mix(lens * 0.64h, lens * 0.65h + signal * 0.29h, f16(active))
+    let rainbow = mix(mix(vec3h(0.53h, 0.89h, 0.98h), vec3h(0.80h, 0.65h, 1.0h), f16(smoothstep(0.0, 0.54, uv.x))),
+        vec3h(1.0h, 0.65h, 0.78h), f16(smoothstep(0.45, 1.0, uv.x)))
+    let violet = mix(vec3h(0.165h, 0.106h, 0.23h), rainbow * 0.52h, f16(0.12 + 0.63 * active))
+    let body = mix(base, violet, f16(accent.a)) * f16(1.0 + 0.16 * hover - 0.32 * down)
+    let highlight = mix(mix(signal, vec3h(1.0h), 0.58h), rainbow, f16(accent.a))
+    let across = 2.0h * f16(uv.x) - 1.0h
+    let sky = 1.0h - smoothstep(0.03h, 0.43h, f16(uv.y) + 0.19h * across * across)
+    let center = mix(0.78h + 0.09h * f16(active), 0.055h + 0.53h * smoothstep(0.60h, 0.84h, f16(uv.y)), f16(clear_center))
+    let gloss = 1.0h - 0.58h * f16(down)
+    if inside > 7.0 {
+        let color = mix(body, highlight, sky * 0.17h * gloss) * center
+        return vec4(f32(color.x), f32(color.y), f32(color.z), f32(center))
+    }
+    let n = sign(p) * corner / max(corner_len, 0.001)
+    let normal = vec2h(f16(n.x), f16(n.y))
+    let bevel = 1.0h - smoothstep(0.0h, mix(6.8h, 4.2h, f16(down)), f16(inside))
+    let lit = max(0.0h, dot(normal, vec2h(-0.46h, -0.88h)))
+    let far = max(0.0h, dot(normal, vec2h(0.33h, 0.94h)))
+    let rim = 1.0h - smoothstep(0.12h, 1.55h, f16(inside))
+    let caustic = far * (1.0h - smoothstep(0.25h, 2.25h, abs(f16(inside) - 2.7h)))
+    let crown = (sky * 0.17h + bevel * lit * 0.20h) * gloss
+    let edge = rim * (0.16h + 0.61h * lit + 0.20h * f16(active))
+    let shine = mix(mix(body, highlight, crown), mix(highlight, vec3h(1.0h), 0.45h), edge)
+    let tint = mix(shine, mix(signal, highlight, f16(0.30 + 0.45 * active)),
+        caustic * (0.28h + 0.47h * f16(active)) * (1.0h - 0.35h * f16(down)))
+    let alpha = f32(mix(center, 0.96h, max(bevel * 0.87h, rim))) * (1.0 - smoothstep(-0.48, 0.48, sd))
+    let shadow = 0.34 * f32(far) * (1.0 - smoothstep(0.0, 1.5, sd)) * (1.0 - alpha)
+    let color = tint * f16(alpha)
+    return vec4(f32(color.x), f32(color.y), f32(color.z), alpha + shadow)
+}
+// The SVG and label use the same straight-alpha ink. Only the SVG needs
+// premultiplication here, after the path coverage has been applied.
+let control_ink = fn() {
+    let chosen = mix(vec4(0.035, 0.055, 0.075, 1.0), vec4(1.0), self.light_ink * (1.0 - self.signal_ink))
+    let ink = self.color
+        .mix(self.color_focus, self.focus)
+        .mix(self.color_hover, self.hover)
+        .mix(self.color_down, self.down)
+        .mix(chosen, self.active)
+        .mix(self.color_disabled, self.disabled)
+    return vec4(ink.rgb, ink.a * (1.0 - self.loading))
+}
+let Key = ButtonFlat{
+    width: Fit height: 44 margin: 0 padding: Inset{left: 14 right: 14}
+    spacing: 8 icon_walk: Walk{width: 20 height: 20}
+    draw_text +: {
+        color: #xeaf1ed color_hover: #xffffff color_down: #xf1fff8 color_disabled: #x819096
+        text_style: theme.font_bold{font_size: 12}
+        light_ink: instance(0.0) signal_ink: instance(0.0)
+        get_color: control_ink
+    }
+    draw_icon +: {
+        color: #xeaf1ed color_hover: instance(#xffffff) color_down: instance(#xf1fff8)
+        color_focus: instance(theme.color_label_inner_focus) color_disabled: instance(#x819096)
+        light_ink: instance(0.0) signal_ink: instance(0.0) active: instance(0.0)
+        focus: instance(0.0) hover: instance(0.0) down: instance(0.0)
+        disabled: instance(0.0) loading: instance(0.0)
+        ink: control_ink
+        get_color: fn() {
+            let ink = self.ink()
+            let alpha = ink.a * self.eval_gradient().a
+            return vec4(ink.rgb * alpha, alpha)
+        }
+    }
+    animator.hover.off.apply.draw_icon: {down: 0.0 hover: 0.0}
+    animator.hover.on.apply.draw_icon: {down: 0.0 hover: snap(1.0)}
+    animator.hover.down.apply.draw_icon: {down: snap(1.0) hover: 1.0}
+    animator.focus.off.apply.draw_icon: {focus: 0.0}
+    animator.focus.on.apply.draw_icon: {focus: 1.0}
+    animator.disabled.off.apply.draw_icon: {disabled: 0.0}
+    animator.disabled.on.apply.draw_icon: {disabled: 1.0}
+    animator.loading.off.apply.draw_icon: {loading: 0.0}
+    animator.loading.on.apply.draw_icon: {loading: 1.0}
+    draw_bg +: {
+        theme_glass: instance(#x3e2d51) theme_accent: instance(#xe383e8ff)
+        theme_style: instance(0.0) theme_aux: instance(#x7aa8ff)
+        pixel: fn(){
+            if self.theme_style > 0.5 { return scifi_key_face(self.pos, self.rect_size, self.draw_pass.dpi_factor, self.theme_style, 13.0, 0.0, 0.0, self.hover, self.down, self.disabled, self.theme_glass, self.theme_accent, self.theme_aux, 0.0) }
+            return glass_lens(self.pos, self.rect_size, 13.0, 0.0, self.hover, self.down, 0.0, self.theme_glass, self.theme_accent)
+        }
+    }
+}
+let Row = View{width: Fill height: Fit flow: Right align: Align{y: 0.5}}
+
+mod.dso.instrument_styles = {Ink: Ink Caption: Caption Key: Key Row: Row glass_lens: glass_lens}

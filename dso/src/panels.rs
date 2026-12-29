@@ -27,12 +27,13 @@ macro_rules! panel {
     };
 }
 
+const COLUMNS: Panel = panel!(settings_columns, drawer_settings);
 const SHELL: &[Panel] = &[
     panel!(settings_modal, ids!(instrument_workspace), Some(id!(settings_mount)), "panels/settings_shell.splash"),
     panel!(settings_tabs, ids!(settings_contents), Some(id!(tabs_mount)), "panels/settings_tabs.splash"),
     panel!(settings_views, ids!(settings_page_content), Some(id!(views_mount)), "panels/settings_views.splash"),
     panel!(settings_quickbar, ids!(settings_views), Some(id!(quickbar_mount)), "panels/settings_quickbar.splash"),
-    panel!(settings_columns, drawer_settings),
+    COLUMNS,
     panel!(channel_input_page, ids!(settings_columns), Some(id!(input_mount)), "panels/channel_input_page.splash"),
     panel!(gallery_traces, gallery),
     panel!(gallery_spectra, gallery),
@@ -66,13 +67,33 @@ const WORKSPACES: [Panel; 6] = [LOGIC, METER, RAW, FIXTURE, USB, AUDIO];
 const PAGES: [Panel; 16] = [TOOLS, TIMING, STATS, DIGITAL, BUS, SYSTEM, THEME, HISTORY, WIFI, USB_SETTINGS,
     TRIGGER, GENERATOR, FRA, NETWORK, PAIR, REPLAY];
 
+/// Evaluates one of the DSO's own Splash files. `module` is the crate its `self:` resources use.
+fn evaluate(vm: &mut ScriptVm, module: &str, file: &str, source: &str) {
+    vm.capture_errors();
+    vm.eval(ScriptMod::new(env!("CARGO_MANIFEST_DIR"), module, file, 0, 0, source, &[]));
+    let errors = vm.take_errors();
+    if cfg!(test) { assert!(errors.is_empty(), "{file}: {errors:#?}"); }
+    for error in errors { error!("DSO {file}: {error}"); }
+}
+
+/// The parts the layout and every panel are made of. They belong to the app's `script_mod`, which
+/// starts `mod.dso` afresh on a reload; the panels' own registrations follow at their next use.
+pub(super) fn instrument_styles(vm: &mut ScriptVm) {
+    evaluate(vm, "dso_panel", "src/instrument_styles.splash", include_str!("instrument_styles.splash"));
+}
+
+/// A row of the Wi-Fi list, which can grow long after its page was made.
+pub(super) fn wifi_row(vm: &mut ScriptVm) -> WidgetRef {
+    WIFI.register(vm);
+    let panels = styles(vm);
+    let row = vm.value(panels, id!(wifi_row));
+    WidgetRef::script_from_value(vm, row)
+}
+
 fn styles(vm: &mut ScriptVm) -> ScriptObject {
     let dso = vm.module(id!(dso));
     if let Some(panels) = vm.value(dso, id!(panels)).as_object() { return panels; }
-    vm.capture_errors();
-    vm.eval(ScriptMod::new(env!("CARGO_MANIFEST_DIR"), "dso_panels", "src/instrument_panels.splash",
-        0, 0, include_str!("instrument_panels.splash"), &[]));
-    for error in vm.take_errors() { error!("DSO panels: {}", error); }
+    evaluate(vm, "dso_panels", "src/instrument_panels.splash", include_str!("instrument_panels.splash"));
     vm.value(dso, id!(panels)).as_object().expect("DSO panel styles")
 }
 
@@ -89,7 +110,8 @@ impl Panel {
         let panels = styles(vm);
         let value = vm.value(panels, self.name);
         if value.is_object() { return value; }
-        vm.capture_errors();
+        // The gallery's rows use the tiles of the columns' file, also when a reload came between.
+        if self.parent == ids!(gallery) { COLUMNS.register(vm); }
         if self.name == LOGIC.name { logic_plot::script_mod(vm); }
         if self.name == BUS.name { bus_timeline::script_mod(vm); }
         if self.name == AUDIO.name { audio_plot::script_mod(vm); }
@@ -100,8 +122,7 @@ impl Panel {
             if !vm.value(widgets, id!(DsoQrView)).is_object() { qr_widget::script_mod(vm); }
         }
         // Packaged self: resources use the crate name from the module path.
-        vm.eval(ScriptMod::new(env!("CARGO_MANIFEST_DIR"), module_path!(), self.file, 0, 0, self.source, &[]));
-        for error in vm.take_errors() { error!("DSO {}: {}", self.file, error); }
+        evaluate(vm, module_path!(), self.file, self.source);
         vm.value(panels, self.name)
     }
 }
@@ -580,6 +601,7 @@ pub(super) fn panel_app() -> (Cx, App) {
         makepad_widgets::script_mod(vm);
         plot::script_mod(vm);
         splash_api::install(vm);
+        instrument_styles(vm);
         let mut app = App::script_new(vm);
         let root = script_eval!(vm, {
             use mod.widgets.*
@@ -948,4 +970,36 @@ fn deferred_panels_follow_the_current_layout() {
     assert_eq!(app.panel.widget(&cx, ids!(settings_modal)).widget_uid(), partial.widget_uid());
     assert_ne!(partial.widget_uid(), modal.widget_uid());
     absent(&cx, &app, AUDIO);
+}
+
+#[test]
+fn panels_register_without_errors_after_a_live_edit() {
+    use makepad_platform::script::reload::ScriptVmReload;
+    let (mut cx, mut app) = panel_app();
+    app.mount(&mut cx, SYSTEM);
+    app.mount(&mut cx, WIFI);
+    let panel = app.panel.widget_uid();
+    let reload = |vm: &mut ScriptVm| vm.with_reload(|vm| {
+        <App as AppMain>::script_mod(vm);
+        vm.run_kept_for_reload();
+    });
+    cx.with_vm(|vm| {
+        reload(vm);
+        let dso = vm.module(id!(dso));
+        let styles = vm.value(dso, id!(instrument_styles)).as_object().expect("instrument styles");
+        for name in [id!(Ink), id!(Caption), id!(Key), id!(Row), id!(glass_lens)] {
+            assert!(vm.value(styles, name).is_object(), "{name}");
+        }
+        // Backwards, as a panel's next use after the edit need not follow the boot's order.
+        // `evaluate` fails the test on a Splash error.
+        for panel in SHELL.iter().chain(&WORKSPACES).chain(&PAGES).rev() {
+            assert!(panel.register(vm).is_object(), "{:?}", panel.name);
+        }
+        reload(vm);
+    });
+    // The mounted Wi-Fi page still grows its list, and the layout on screen stays.
+    assert!(!cx.with_vm(wifi_row).widget(&cx, ids!(wifi_name)).is_empty());
+    assert!(inst(&mut cx).pending_layout.is_none());
+    app.swap_layout(&mut cx);
+    assert_eq!(app.panel.widget_uid(), panel);
 }

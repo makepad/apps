@@ -10,6 +10,7 @@ use makepad_csg_sdf::clay::{
 };
 use makepad_csg_sdf::clay_regen::{execute_tier3_partial_replay, LocalBaseField, Tier3ReplayPlan, TriMesh};
 use makepad_csg_sdf::strokes::{StrokeOp, Strokes};
+use makepad_csg_math::fast_hash::{FastMap, FastSet};
 use makepad_csg_sdf::{distance, SdfNode, SdfShape};
 use makepad_widgets_core::makepad_platform::thread::ThreadOptions;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -360,11 +361,19 @@ struct ClayChunkDelta {
     tier3_sig: Option<(u64, u64)>,
 }
 
+/// `coords` in coordinate order, each once.
+fn sorted(coords: impl IntoIterator<Item = Coord>) -> Vec<Coord> {
+    let mut v: Vec<Coord> = coords.into_iter().collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
 /// Occupied bricks, in eight x bits per row. Matches island.bricks membership,
 /// including solid and exterior entries. The eroded mask for a new upload can
 /// then read its complete halo without a thousand independent HAMT traversals.
 #[derive(Default)]
-struct BrickOccupancy(HashMap<Coord, [u8; 64]>);
+struct BrickOccupancy(FastMap<Coord, [u8; 64]>);
 
 impl BrickOccupancy {
     fn set(&mut self, b: Coord, occupied: bool) {
@@ -423,7 +432,7 @@ impl BrickOccupancy {
     /// changes. Cost: the part bricks of the moved box, eight lookups each.
     fn transformed_part_masks(&self, from_canonical: &Frame, to_canonical: &Frame, pitch: f32) -> BTreeMap<Coord, Mask> {
         let edge = 8. * f64::from(pitch);
-        let mut eroded: HashMap<Coord, Mask> = HashMap::new();
+        let mut eroded: FastMap<Coord, Mask> = FastMap::default();
         let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
         for (&chunk, rows) in &self.0 {
             if rows.iter().all(|&r| r == 0) {
@@ -534,10 +543,10 @@ impl CachedBrickMesh {
 
 struct Working {
     occupancy: BrickOccupancy,
-    brick_cache: HashMap<Coord, CachedBrickMesh>,
-    chunk_bricks: HashMap<Coord, BTreeSet<Coord>>,
+    brick_cache: FastMap<Coord, CachedBrickMesh>,
+    chunk_bricks: FastMap<Coord, BTreeSet<Coord>>,
     // The first update to a resident clay chunk must include its committed surface.
-    seeded_chunks: Option<BTreeSet<Coord>>,
+    seeded_chunks: Option<FastSet<Coord>>,
     base: Base,
     island: ClayIsland,
     warm: ClayIsland,
@@ -547,9 +556,9 @@ struct Working {
     // The island as the open surface follow gesture found it: every dab of the gesture lifts
     // that surface, as the cold replay's does.
     stroke_start: Option<ClayIsland>,
-    dirty: BTreeSet<Coord>,
+    dirty: FastSet<Coord>,
     // The bricks the open gesture has recoloured: rolled back with the provisional sphere.
-    color_dirty: BTreeSet<Coord>,
+    color_dirty: FastSet<Coord>,
     // Surface extractions so far: a colour-only dab adds none.
     extractions: usize,
     active: Option<u64>,
@@ -595,9 +604,9 @@ impl Working {
         }
         Self {
             occupancy,
-            brick_cache: HashMap::new(),
-            chunk_bricks: HashMap::new(),
-            seeded_chunks: matches!(base.shape.sculpt_root(), SdfNode::Clay { .. }).then(BTreeSet::new),
+            brick_cache: FastMap::default(),
+            chunk_bricks: FastMap::default(),
+            seeded_chunks: matches!(base.shape.sculpt_root(), SdfNode::Clay { .. }).then(FastSet::default),
             warm: ClayIsland::new(island.pitch),
             replay_legacy: matches!(base.shape.sculpt_root(), SdfNode::Sculpt { .. }),
             preplayed_legacy: None,
@@ -606,8 +615,8 @@ impl Working {
             island,
             singleton: None,
             stroke_start: None,
-            dirty: BTreeSet::new(),
-            color_dirty: BTreeSet::new(),
+            dirty: FastSet::default(),
+            color_dirty: FastSet::default(),
             extractions: 0,
             active: None,
             revision: 0,
@@ -696,7 +705,7 @@ impl Working {
     }
 
     /// `touched`: the bricks whose field changed; `recolored`: those whose colour did.
-    fn apply(&mut self, draft: u64, dabs: &[ClayDab], finish: bool, touched: &mut BTreeSet<Coord>, recolored: &mut BTreeSet<Coord>) {
+    fn apply(&mut self, draft: u64, dabs: &[ClayDab], finish: bool, touched: &mut impl Extend<Coord>, recolored: &mut impl Extend<Coord>) {
         let node = underlying(&self.base.shape);
         // Dabs come in the part's frame; a transported island takes them, and reads the base,
         // in its canonical one.
@@ -743,9 +752,8 @@ impl Working {
                 self.points.begin(op, dab.radius, dab.strength);
             } else if let Some(before) = self.singleton.take() {
                 self.island = before;
-                touched.extend(self.dirty.iter().copied());
-                self.dirty.clear();
-                recolored.extend(std::mem::take(&mut self.color_dirty));
+                touched.extend(self.dirty.drain());
+                recolored.extend(self.color_dirty.drain());
             }
             let n = self.points.stroke_points(0).len();
             self.points.extend(&[dab.b]);
@@ -767,7 +775,7 @@ impl Working {
             }
         }
         if finish && self.active == Some(draft) {
-            let dirty: Vec<_> = std::mem::take(&mut self.dirty).into_iter().collect();
+            let dirty = sorted(std::mem::take(&mut self.dirty));
             self.island.redistance_bricks(&dirty, &sample);
             // Redistance updates all data bricks in the 26-neighbour halo.
             for b in dirty {
@@ -776,7 +784,7 @@ impl Working {
                         for x in -1..=1 {
                             let c = [b[0] + x, b[1] + y, b[2] + z];
                             if self.island.bricks.get(c).is_some() {
-                                touched.insert(c);
+                                touched.extend([c]);
                             }
                         }
                     }
@@ -812,20 +820,19 @@ impl Working {
 
     /// Remesh the bricks round `touched`; of those round `recolored` that keep their mesh, only
     /// bake the colours anew. Each chunk that changed is packed again.
-    fn publish(&mut self, touched: BTreeSet<Coord>, recolored: BTreeSet<Coord>, started: Instant) -> ClayChunkDelta {
+    fn publish(&mut self, touched: impl IntoIterator<Item = Coord>, recolored: impl IntoIterator<Item = Coord>, started: Instant) -> ClayChunkDelta {
         let before_mesh = Instant::now();
-        let touched: Vec<_> = touched.into_iter().collect();
+        let touched = sorted(touched);
         for &b in &touched {
             self.occupancy.set(b, self.island.bricks.get(b).is_some());
         }
-        let mut chunks: BTreeSet<_> = dirty_chunks(&touched).into_iter().collect();
+        let mut chunks = dirty_chunks(&touched);
         let mut affected = affected_mesh_bricks(&touched);
         // A vertex reads the colour of its brick and the next one up each axis.
-        let repaint = affected_mesh_bricks(&recolored.into_iter().collect::<Vec<_>>());
+        let repaint = affected_mesh_bricks(&sorted(recolored));
         if let Some(seeded) = &mut self.seeded_chunks {
             // A recoloured chunk of the committed surface is extracted once, like an edited one.
-            let resident: BTreeSet<_> = chunks.iter().copied().chain(repaint.iter().map(|&b| chunk_of_brick(b))).collect();
-            for &chunk in &resident {
+            for chunk in chunks.iter().copied().chain(repaint.iter().map(|&b| chunk_of_brick(b))) {
                 if seeded.insert(chunk) {
                     let origin = chunk.map(|v| v * 8);
                     for i in 0..512 {
@@ -850,12 +857,12 @@ impl Working {
                     if bricks.is_empty() {
                         self.chunk_bricks.remove(&chunk);
                     }
-                    chunks.insert(chunk);
+                    chunks.push(chunk);
                 }
             } else {
                 self.brick_cache.insert(brick, CachedBrickMesh::new(mesh, self.base.albedo));
                 self.chunk_bricks.entry(chunk).or_default().insert(brick);
-                chunks.insert(chunk);
+                chunks.push(chunk);
             }
         }
         for brick in repaint {
@@ -864,10 +871,10 @@ impl Working {
                 continue;
             }
             if self.brick_cache.get_mut(&brick).is_some_and(|cached| cached.recolor(&self.island, self.base.albedo)) {
-                chunks.insert(chunk_of_brick(brick));
+                chunks.push(chunk_of_brick(brick));
             }
         }
-        let updated_chunks = chunks.into_iter().map(|c| self.chunk(c)).collect();
+        let updated_chunks = sorted(chunks).into_iter().map(|c| self.chunk(c)).collect();
         let part_masks = moved.then(|| self.occupancy.transformed_part_masks(&from, &self.island.to_canonical, self.island.pitch));
         let mesh_ms = before_mesh.elapsed().as_secs_f64() * 1000.;
         self.revision += 1;
@@ -985,7 +992,7 @@ impl ClayWorker {
                 // This wake's commands, taken one at a time: those still waiting stay in the
                 // inbox, where a running replay sees what supersedes it.
                 let batch = inbox.lock().unwrap().len();
-                let mut edits = BTreeMap::<String, (Instant, BTreeSet<Coord>, BTreeSet<Coord>)>::new();
+                let mut edits = BTreeMap::<String, (Instant, FastSet<Coord>, FastSet<Coord>)>::new();
                 for _ in 0..batch {
                     if stopped.load(std::sync::atomic::Ordering::Acquire) {
                         return;
@@ -1004,7 +1011,7 @@ impl ClayWorker {
                             let object = base.object.clone();
                             if parts.get_mut(&object).is_some_and(|p| p.transport(base.clone())) {
                                 // One delta with no chunk: the live field and the masks at the new pose.
-                                edits.entry(object).or_insert_with(|| (Instant::now(), BTreeSet::new(), BTreeSet::new()));
+                                edits.entry(object).or_insert_with(|| (Instant::now(), FastSet::default(), FastSet::default()));
                             } else {
                                 edits.remove(&object);
                                 parts.insert(object, Working::synced(base, &mut replays));
@@ -1015,7 +1022,7 @@ impl ClayWorker {
                             if let Some(p) = parts.get_mut(&object).filter(|p| p.base.epoch == epoch && p.base.key == tier2_key && p.active.is_none()) {
                                 let cancelled = || stopped.load(std::sync::atomic::Ordering::Acquire) || has_newer_epoch(&inbox, &object, epoch);
                                 if let Some((sdf, color)) = p.regen_tier3(&mesh, &strokes, &plan, &cancelled) {
-                                    let (_, touched, recolored) = edits.entry(object).or_insert_with(|| (Instant::now(), BTreeSet::new(), BTreeSet::new()));
+                                    let (_, touched, recolored) = edits.entry(object).or_insert_with(|| (Instant::now(), FastSet::default(), FastSet::default()));
                                     touched.extend(sdf);
                                     recolored.extend(color);
                                 }
@@ -1064,7 +1071,7 @@ impl ClayWorker {
                             finish,
                         } => {
                             if let Some(p) = parts.get_mut(&object).filter(|p| p.base.epoch == epoch) {
-                                let (_, touched, recolored) = edits.entry(object).or_insert_with(|| (Instant::now(), BTreeSet::new(), BTreeSet::new()));
+                                let (_, touched, recolored) = edits.entry(object).or_insert_with(|| (Instant::now(), FastSet::default(), FastSet::default()));
                                 p.apply(draft, &dabs, finish, touched, recolored);
                             }
                         }
@@ -1133,7 +1140,7 @@ struct PartClayChunks {
     sent: Vec<(u64, usize, bool)>,
     hover: Option<([f64; 3], f64)>,
     revision: u64,
-    chunks: HashMap<Coord, Geometry>,
+    chunks: FastMap<Coord, Geometry>,
     masks: BTreeMap<Coord, Mask>,
     pending: BTreeMap<Coord, ChunkUpdate>,
     live: Option<LiveSdf>,
@@ -1181,7 +1188,7 @@ impl Default for PartClayChunks {
             sent: Vec::new(),
             hover: None,
             revision: 0,
-            chunks: HashMap::new(),
+            chunks: FastMap::default(),
             masks: BTreeMap::new(),
             pending: BTreeMap::new(),
             live: None,
@@ -1342,7 +1349,7 @@ impl PartClayChunks {
         self.part_masks.as_ref().unwrap_or(&self.masks)
     }
 
-    fn install<G>(chunks: &mut HashMap<Coord, G>, coord: Coord, empty: bool, allocate: impl FnOnce() -> G) -> Option<&G> {
+    fn install<G, S: std::hash::BuildHasher>(chunks: &mut HashMap<Coord, G, S>, coord: Coord, empty: bool, allocate: impl FnOnce() -> G) -> Option<&G> {
         if empty {
             chunks.remove(&coord);
             None

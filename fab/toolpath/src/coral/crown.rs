@@ -5,6 +5,7 @@
 //! stay in the footprint and out of what keeps them off, and never cross. A line standing apart
 //! and too thin to stand as tall as the surfaces over it is a scrap, and goes.
 
+use super::cells::{cell_of, cells_of, groups, Cell, Grid};
 use super::line::{apart, dist, len, lerp, pt, radius, unhook, Body, Keep, Line, Near, BEND};
 use super::material::{Role, SupportPath};
 use super::plan::{glide, Coral, Plan, P2};
@@ -13,7 +14,6 @@ use crate::par::{Cancelled, Ctl};
 use crate::support_rules::{closer, Legal, BEAD_OVERLAP_TOL as TOUCH, R_MIN};
 use makepad_fab_slicer::geom::*;
 use makepad_fab_slicer::grid::SegGrid;
-use std::collections::HashMap;
 use std::f64::consts::PI;
 
 /// Steps a layer; each moves a point at most a share of the reach.
@@ -116,7 +116,7 @@ struct Footprint {
     cr: f64,
     tgt: Vec<f32>,
     cc: f64,
-    cells: HashMap<(i64, i64), Vec<u32>>,
+    cells: Grid<u32>,
 }
 
 impl Footprint {
@@ -157,10 +157,7 @@ impl Footprint {
             }
         }
         let cc = rmax.max(1.0);
-        let mut cells: HashMap<(i64, i64), Vec<u32>> = HashMap::new();
-        for (k, c) in discs.iter().enumerate() {
-            cells.entry(((c.at.0 / cc).floor() as i64, (c.at.1 / cc).floor() as i64)).or_default().push(k as u32);
-        }
+        let cells = Grid::new(discs.iter().enumerate().map(|(k, c)| (cell_of(c.at, cc), k as u32)).collect());
         Footprint { discs, i0, j0, nx, ny, cr, tgt, cc, cells }
     }
 
@@ -181,18 +178,14 @@ impl Footprint {
     /// How far `p` lies outside the nearest disc (mm), and that disc's centre.
     fn to(&self, p: P2) -> (f64, P2) {
         let mut best = (f64::INFINITY, p);
-        let (ci, cj) = ((p.0 / self.cc).floor() as i64, (p.1 / self.cc).floor() as i64);
+        let at = cell_of(p, self.cc);
         let mut r = 0;
         while r <= 6 && best.0 == f64::INFINITY {
-            for a in -1 - r..=1 + r {
-                for b in -1 - r..=1 + r {
-                    for &k in self.cells.get(&(ci + a, cj + b)).map_or(&[][..], |v| &v[..]) {
-                        let c = &self.discs[k as usize];
-                        let d = dist(p, c.at) - c.rho;
-                        if d < best.0 {
-                            best = (d, c.at);
-                        }
-                    }
+            for k in self.cells.around(at, 1 + r) {
+                let c = &self.discs[k as usize];
+                let d = dist(p, c.at) - c.rho;
+                if d < best.0 {
+                    best = (d, c.at);
                 }
             }
             r += 2;
@@ -234,7 +227,8 @@ struct Grower<'a> {
     rho_top: f64,
     rho0: f64,
     z: Vec<f64>,
-    extra: HashMap<usize, Vec<Disc>>,
+    /// Per layer, the discs round leaf stems' tops.
+    extra: Vec<Vec<Disc>>,
 }
 
 impl Grower<'_> {
@@ -271,18 +265,14 @@ impl Grower<'_> {
             let rho = (self.rb(f.count) + (self.rho_top - self.rb(f.count)) * s).max(self.stiff(self.plan.stiffness.need(z, c.z_top), p0));
             out.push(Disc { at: f.at(z), rho, pitch: p0, top: Some(c.z_top) });
         }
-        out.extend(self.extra.get(&k).into_iter().flatten().copied());
+        out.extend(self.extra[k].iter().copied());
         out
     }
 
     /// The discs of layer `k` in connected pieces, as indices.
     fn pieces(discs: &[Disc]) -> Vec<Vec<usize>> {
         let cell = 2.0 * discs.iter().map(|d| d.rho).fold(0.0, f64::max) + JOIN;
-        let key = |p: P2| ((p.0 / cell).floor() as i64, (p.1 / cell).floor() as i64);
-        let mut cells: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
-        for (i, d) in discs.iter().enumerate() {
-            cells.entry(key(d.at)).or_default().push(i);
-        }
+        let cells = Grid::new(discs.iter().enumerate().map(|(i, d)| (cell_of(d.at, cell), i)).collect());
         let mut id: Vec<usize> = (0..discs.len()).collect();
         fn find(id: &mut [usize], i: usize) -> usize {
             let mut r = i;
@@ -293,28 +283,16 @@ impl Grower<'_> {
             r
         }
         for (i, d) in discs.iter().enumerate() {
-            let (ci, cj) = key(d.at);
-            for a in -1..=1 {
-                for b in -1..=1 {
-                    for &j in cells.get(&(ci + a, cj + b)).map_or(&[][..], |v| &v[..]) {
-                        if j > i && dist(d.at, discs[j].at) < d.rho + discs[j].rho + JOIN {
-                            let (ri, rj) = (find(&mut id, i), find(&mut id, j));
-                            if ri != rj {
-                                id[ri.max(rj)] = ri.min(rj);
-                            }
-                        }
+            for j in cells.around(cell_of(d.at, cell), 1) {
+                if j > i && dist(d.at, discs[j].at) < d.rho + discs[j].rho + JOIN {
+                    let (ri, rj) = (find(&mut id, i), find(&mut id, j));
+                    if ri != rj {
+                        id[ri.max(rj)] = ri.min(rj);
                     }
                 }
             }
         }
-        let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
-        for i in 0..discs.len() {
-            let r = find(&mut id, i);
-            groups.entry(r).or_default().push(i);
-        }
-        let mut out: Vec<Vec<usize>> = groups.into_values().collect();
-        out.sort_by_key(|g| g[0]);
-        out
+        groups(discs.len(), |i| find(&mut id, i))
     }
 
     /// One step of a piece's lines over footprint `f` on layer `l`, each point moving at most
@@ -340,35 +318,26 @@ impl Grower<'_> {
         let mut force = vec![(0.0, 0.0); n];
         // Folds push each other apart, a stretch of one line not its own near neighbours.
         let rmax = pitch.iter().copied().fold(0.0, f64::max) * REPEL_R;
-        let key = |p: P2| ((p.0 / rmax).floor() as i64, (p.1 / rmax).floor() as i64);
-        let mut near: HashMap<(i64, i64), Vec<u32>> = HashMap::new();
-        for (q, &p) in pos.iter().enumerate() {
-            near.entry(key(p)).or_default().push(q as u32);
-        }
+        let near = Grid::new(pos.iter().enumerate().map(|(q, &p)| (cell_of(p, rmax), q as u32)).collect());
         for q in 0..n {
-            let (ci, cj) = key(pos[q]);
             let rr = REPEL_R * pitch[q];
-            for a in -1..=1 {
-                for b in -1..=1 {
-                    for &o in near.get(&(ci + a, cj + b)).map_or(&[][..], |v| &v[..]) {
-                        let o = o as usize;
-                        let along = if owner[o] == owner[q] { (arc[o] - arc[q]).abs() } else { f64::INFINITY };
-                        if o == q {
-                            continue;
-                        }
-                        let (dx, dy) = (pos[q].0 - pos[o].0, pos[q].1 - pos[o].1);
-                        let d = dx.hypot(dy);
-                        if d < 1e-9 {
-                            continue;
-                        }
-                        if d >= rr || along < 2.0 * rr {
-                            continue;
-                        }
-                        let k = (rr - d) / rr;
-                        force[q].0 += REPEL * k * k * dx / d;
-                        force[q].1 += REPEL * k * k * dy / d;
-                    }
+            for o in near.around(cell_of(pos[q], rmax), 1) {
+                let o = o as usize;
+                let along = if owner[o] == owner[q] { (arc[o] - arc[q]).abs() } else { f64::INFINITY };
+                if o == q {
+                    continue;
                 }
+                let (dx, dy) = (pos[q].0 - pos[o].0, pos[q].1 - pos[o].1);
+                let d = dx.hypot(dy);
+                if d < 1e-9 {
+                    continue;
+                }
+                if d >= rr || along < 2.0 * rr {
+                    continue;
+                }
+                let k = (rr - d) / rr;
+                force[q].0 += REPEL * k * k * dx / d;
+                force[q].1 += REPEL * k * k * dy / d;
             }
         }
         // Bends round: smoothed everywhere, pulled hard where tighter than the least radius.
@@ -724,20 +693,15 @@ fn coarsen(pts: &[P2], tol: f64, e0: f64) -> Vec<P2> {
 /// The pairs of segments of `lines` that cross, each as (line, segment, line, segment).
 fn crossings(lines: &[Crown]) -> Vec<(usize, usize, usize, usize)> {
     const CELL: f64 = 1.0;
-    let mut cells: HashMap<(i64, i64), Vec<(u32, u32)>> = HashMap::new();
+    let mut put: Vec<(Cell, (u32, u32))> = Vec::new();
     for (li, l) in lines.iter().enumerate() {
         for s in 0..l.pts.len().saturating_sub(1) {
-            let (a, b) = (l.pts[s], l.pts[s + 1]);
-            for j in (a.1.min(b.1) / CELL).floor() as i64..=(a.1.max(b.1) / CELL).floor() as i64 {
-                for i in (a.0.min(b.0) / CELL).floor() as i64..=(a.0.max(b.0) / CELL).floor() as i64 {
-                    cells.entry((i, j)).or_default().push((li as u32, s as u32));
-                }
-            }
+            put.extend(cells_of(l.pts[s], l.pts[s + 1], CELL).map(|c| (c, (li as u32, s as u32))));
         }
     }
     let orient = |a: P2, b: P2, c: P2| (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
     let mut out = Vec::new();
-    for v in cells.values() {
+    for v in Grid::new(put).lists() {
         for (x, &(la, sa)) in v.iter().enumerate() {
             for &(lb, sb) in &v[x + 1..] {
                 let ((la, sa), (lb, sb)) = if (la, sa) < (lb, sb) { ((la, sa), (lb, sb)) } else { ((lb, sb), (la, sa)) };
@@ -807,14 +771,14 @@ pub fn crown(ctl: Ctl, legal: &Legal, keep: &Keep, plan: &Plan, body: &Body, cor
     let n = legal.layers();
     let w = legal.params().line_width;
     let pt0 = AIM * SPAN + w;
-    let mut extra: HashMap<usize, Vec<Disc>> = HashMap::new();
+    let mut extra: Vec<Vec<Disc>> = vec![Vec::new(); n];
     for s in &body.seeds {
         let (mut rr, mut k) = (s.r + SEED_GROW, s.layer);
         for _ in 0..SEED_LAYERS {
             if rr <= 0.0 || k >= n {
                 break;
             }
-            extra.entry(k).or_default().push(Disc { at: s.at, rho: rr, pitch: pt0, top: None });
+            extra[k].push(Disc { at: s.at, rho: rr, pitch: pt0, top: None });
             k += 1;
             rr -= SEED_SHRINK * legal.lean(k.min(n - 1));
         }
@@ -833,9 +797,9 @@ pub fn crown(ctl: Ctl, legal: &Legal, keep: &Keep, plan: &Plan, body: &Body, cor
         z: legal.heights()[..n].iter().map(|h| h.0).collect(),
         extra,
     };
-    let mut seeds: HashMap<usize, Vec<Crown>> = HashMap::new();
-    for s in &body.seeds {
-        seeds.entry(s.layer).or_default().extend(s.lines.iter().map(|l| Crown { pts: l.clone(), support: s.support, frond: s.stem, hold: true }));
+    let mut seeds: Vec<Vec<Crown>> = vec![Vec::new(); n];
+    for s in body.seeds.iter().filter(|s| s.layer < n) {
+        seeds[s.layer].extend(s.lines.iter().map(|l| Crown { pts: l.clone(), support: s.support, frond: s.stem, hold: true }));
     }
     let mut out = vec![Vec::new(); n];
     let mut lines: Vec<Crown> = Vec::new();
@@ -846,8 +810,8 @@ pub fn crown(ctl: Ctl, legal: &Legal, keep: &Keep, plan: &Plan, body: &Body, cor
         }
         let tol = SLACK * legal.lean(k) * (1.0 - 1e-6);
         // What this layer stands on: the crown under it, and the tops of the stems it grows from.
-        let below: Vec<Vec<P2>> = lines.iter().map(|l| l.pts.clone()).chain(seeds.get(&k).into_iter().flatten().map(|l| l.pts.clone())).collect();
-        lines.extend(seeds.remove(&k).unwrap_or_default().into_iter().map(|l| l.with(coarsen(&l.pts, tol, g.e0))));
+        let below: Vec<Vec<P2>> = lines.iter().map(|l| l.pts.clone()).chain(seeds[k].iter().map(|l| l.pts.clone())).collect();
+        lines.extend(std::mem::take(&mut seeds[k]).into_iter().map(|l| l.with(coarsen(&l.pts, tol, g.e0))));
         let discs = g.discs(k);
         if discs.is_empty() {
             lines.clear();
@@ -863,22 +827,13 @@ pub fn crown(ctl: Ctl, legal: &Legal, keep: &Keep, plan: &Plan, body: &Body, cor
             }
         }
         let cell = 2.0 * discs.iter().map(|d| d.rho).fold(0.0, f64::max) + JOIN;
-        let key = |p: P2| ((p.0 / cell).floor() as i64, (p.1 / cell).floor() as i64);
-        let mut cells: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
-        for (i, d) in discs.iter().enumerate() {
-            cells.entry(key(d.at)).or_default().push(i);
-        }
+        let cells = Grid::new(discs.iter().enumerate().map(|(i, d)| (cell_of(d.at, cell), i)).collect());
         let piece_of = |p: P2| {
-            let (ci, cj) = key(p);
             let mut best = (f64::INFINITY, usize::MAX);
-            for a in -1..=1 {
-                for b in -1..=1 {
-                    for &i in cells.get(&(ci + a, cj + b)).map_or(&[][..], |v| &v[..]) {
-                        let d = dist(p, discs[i].at) - discs[i].rho;
-                        if d < best.0 {
-                            best = (d, of[i]);
-                        }
-                    }
+            for i in cells.around(cell_of(p, cell), 1) {
+                let d = dist(p, discs[i].at) - discs[i].rho;
+                if d < best.0 {
+                    best = (d, of[i]);
                 }
             }
             best.1
@@ -946,19 +901,10 @@ pub fn crown(ctl: Ctl, legal: &Legal, keep: &Keep, plan: &Plan, body: &Body, cor
         let z = g.z[k];
         let fans: Vec<&Disc> = discs.iter().filter(|d| d.top.is_some()).collect();
         let top_all = fans.iter().filter_map(|d| d.top).fold(z, f64::max);
-        let mut pts_near: HashMap<(i64, i64), Vec<(usize, P2)>> = HashMap::new();
-        let hk = |p: P2| ((p.0 / (2.0 * APART)).floor() as i64, (p.1 / (2.0 * APART)).floor() as i64);
-        for (li, l) in all.iter().enumerate() {
-            for &p in &l.pts {
-                pts_near.entry(hk(p)).or_default().push((li, p));
-            }
-        }
-        for p in &body.layers[k] {
-            for q in &p.pts {
-                let q = (q.x_mm(), q.y_mm());
-                pts_near.entry(hk(q)).or_default().push((usize::MAX, q));
-            }
-        }
+        let hk = |p: P2| cell_of(p, 2.0 * APART);
+        let crown_pts = all.iter().enumerate().flat_map(|(li, l)| l.pts.iter().map(move |&p| (li, p)));
+        let body_pts = body.layers[k].iter().flat_map(|p| p.pts.iter().map(|q| (usize::MAX, (q.x_mm(), q.y_mm()))));
+        let pts_near = Grid::new(crown_pts.chain(body_pts).map(|(li, p)| (hk(p), (li, p))).collect());
         let mut id: Vec<usize> = (0..all.len()).collect();
         fn find(id: &mut [usize], i: usize) -> usize {
             let mut r = i;
@@ -971,35 +917,27 @@ pub fn crown(ctl: Ctl, legal: &Legal, keep: &Keep, plan: &Plan, body: &Body, cor
         let mut near_other = vec![false; all.len()];
         for (li, a) in all.iter().enumerate() {
             for &p in &a.pts {
-                let (ci, cj) = hk(p);
-                for (i, j) in (-1..=1).flat_map(|i| (-1..=1).map(move |j| (i, j))) {
-                    for &(o, q) in pts_near.get(&(ci + i, cj + j)).map_or(&[][..], |v| &v[..]) {
-                        if o == li {
-                            continue;
-                        }
-                        let d = dist(p, q);
-                        near_other[li] |= d < APART;
-                        if o != usize::MAX && d < 2.0 * APART {
-                            let (ra, rb) = (find(&mut id, li), find(&mut id, o));
-                            if ra != rb {
-                                id[ra.max(rb)] = ra.min(rb);
-                            }
+                for (o, q) in pts_near.around(hk(p), 1) {
+                    if o == li {
+                        continue;
+                    }
+                    let d = dist(p, q);
+                    near_other[li] |= d < APART;
+                    if o != usize::MAX && d < 2.0 * APART {
+                        let (ra, rb) = (find(&mut id, li), find(&mut id, o));
+                        if ra != rb {
+                            id[ra.max(rb)] = ra.min(rb);
                         }
                     }
                 }
             }
         }
-        let mut columns: HashMap<usize, Vec<usize>> = HashMap::new();
-        for li in 0..all.len() {
-            let r = find(&mut id, li);
-            columns.entry(r).or_default().push(li);
-        }
         let mut stands = vec![false; all.len()];
-        for members in columns.values() {
+        for members in groups(all.len(), |li| find(&mut id, li)) {
             let top = fans.iter().filter(|c| members.iter().any(|&m| all[m].pts.iter().any(|&p| dist(p, c.at) <= c.rho))).filter_map(|c| c.top).fold(f64::NEG_INFINITY, f64::max);
             let top = if top.is_finite() { top } else { top_all };
             let ok = imin(members.iter().map(|&m| &all[m].pts[..]), w) >= SCRAP_STIFF * plan.stiffness.need(z, top);
-            for &m in members {
+            for m in members {
                 stands[m] = ok;
             }
         }

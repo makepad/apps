@@ -30,7 +30,8 @@ use fab_elec_board::{Board, BoardDelta, ConnItem, Copper, ItemKind, Obstacle, Or
 use fab_elec_core::{BBox, Index, ItemId, LayerId, LayerSet, NetId, Nm, PadIx, Seg, Shape, P};
 use fab_elec_parts::Forbid;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
@@ -149,25 +150,101 @@ fn pad_margin(board: &Board, it: &RItem) -> Option<(BBox, Nm)> {
     Some((it.bbox, margin))
 }
 
+/// Hashes one small integer key (an item, net or trace id, a packed cell) by a multiply. The ids
+/// are the board's own.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct IdHasher(u64);
+
+impl Hasher for IdHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 32)
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+    #[inline]
+    fn write_i32(&mut self, v: i32) {
+        self.write_u64(u64::from(v as u32));
+    }
+    #[inline]
+    fn write_u32(&mut self, v: u32) {
+        self.write_u64(u64::from(v));
+    }
+    #[inline]
+    fn write_usize(&mut self, v: usize) {
+        self.write_u64(v as u64);
+    }
+    #[inline]
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (self.0 ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+/// A map by id, for lookups: its order means nothing, so nothing that decides a route walks it.
+pub(crate) type IdMap<K, V> = HashMap<K, V, BuildHasherDefault<IdHasher>>;
+
+/// A list per board item, by its id: a table over the ids the board has issued. A track's end may
+/// name an item the board never had (`far`), whatever its id.
+#[derive(Clone, PartialEq, Debug)]
+struct ByItem<T> {
+    near: Vec<Vec<T>>,
+    far: BTreeMap<ItemId, Vec<T>>,
+}
+
+impl<T> ByItem<T> {
+    fn new() -> ByItem<T> {
+        ByItem { near: Vec::new(), far: BTreeMap::new() }
+    }
+    /// Room for the items of a board whose next id is `next_item`.
+    fn grow(&mut self, next_item: u32) {
+        if self.near.len() < next_item as usize {
+            self.near.resize_with(next_item as usize, Vec::new);
+            let far = self.far.split_off(&ItemId(next_item));
+            for (id, list) in std::mem::replace(&mut self.far, far) {
+                self.near[id.0 as usize] = list;
+            }
+        }
+    }
+    fn get(&self, id: ItemId) -> &[T] {
+        self.near.get(id.0 as usize).or_else(|| self.far.get(&id)).map_or(&[], Vec::as_slice)
+    }
+    fn list(&mut self, id: ItemId) -> &mut Vec<T> {
+        match self.near.get_mut(id.0 as usize) {
+            Some(list) => list,
+            None => self.far.entry(id).or_default(),
+        }
+    }
+    fn take(&mut self, id: ItemId) -> Vec<T> {
+        match self.near.get_mut(id.0 as usize) {
+            Some(list) => std::mem::take(list),
+            None => self.far.remove(&id).unwrap_or_default(),
+        }
+    }
+}
+
 /// The routing world of one board.
 #[derive(Clone)]
 pub struct RBase {
     slots: Vec<Option<RItem>>,
     free: Vec<u32>,
-    by_item: BTreeMap<ItemId, Vec<RId>>,
+    by_item: ByItem<RId>,
     /// The pieces of each part's pad (its copper and its drill), by part and pad.
     by_pad: BTreeMap<(ItemId, PadIx), Vec<RId>>,
     outline: Vec<RId>,
     layers: Vec<LayerId>,
     index: Vec<Index<RId>>,
     /// The tracks with an end on each item (the item an end's anchor names), by id.
-    on: BTreeMap<ItemId, Vec<ItemId>>,
+    on: ByItem<ItemId>,
     /// The items each track's ends are on, to take the track out of `on` when it changes.
-    ends: BTreeMap<ItemId, Vec<ItemId>>,
-    /// Per placed item, the copper boxes of its pads that set a mask margin of their own, with
-    /// that margin: how far a via drill near one can be from it and still be too close
-    /// (`verify::reach_of`).
-    margins: BTreeMap<ItemId, Vec<(BBox, Nm)>>,
+    ends: ByItem<ItemId>,
+    /// The copper boxes of the pads that set a mask margin of their own, with that margin, by
+    /// placed item: how far a via drill near one can be from it and still be too close
+    /// (`verify::reach_of`, which asks for them all). Few parts have one.
+    margins: Vec<(ItemId, BBox, Nm)>,
     /// Per item and the outline, whether its pieces fault no other base piece (`verify`'s fault
     /// rule asks it before looking for a fault the base had).
     clean: CleanBits,
@@ -204,10 +281,11 @@ impl RBase {
     pub fn build(board: &Board) -> RBase {
         let layers = board.stackup.copper();
         let mut base = RBase {
-            slots: Vec::new(), free: Vec::new(), by_item: BTreeMap::new(), by_pad: BTreeMap::new(), outline: Vec::new(), layers, index: Vec::new(),
-            on: BTreeMap::new(), ends: BTreeMap::new(), margins: BTreeMap::new(), clean: CleanBits::new(board.next_item),
+            slots: Vec::new(), free: Vec::new(), by_item: ByItem::new(), by_pad: BTreeMap::new(), outline: Vec::new(), layers, index: Vec::new(),
+            on: ByItem::new(), ends: ByItem::new(), margins: Vec::new(), clean: CleanBits::new(board.next_item),
             generation: board.generation,
         };
+        base.grow(board.next_item);
         for track in &board.tracks {
             base.anchor(track);
         }
@@ -224,11 +302,11 @@ impl RBase {
                     entries[li].push((it.bbox, rid));
                 }
             }
-            if let (Some(item), Some(margin)) = (it.item, pad_margin(board, &it)) {
-                base.margins.entry(item).or_default().push(margin);
+            if let (Some(item), Some((pad, margin))) = (it.item, pad_margin(board, &it)) {
+                base.margins.push((item, pad, margin));
             }
             match it.item {
-                Some(item) => base.by_item.entry(item).or_default().push(rid),
+                Some(item) => base.by_item.list(item).push(rid),
                 None if k < n_outline => base.outline.push(rid),
                 None => {}
             }
@@ -237,8 +315,17 @@ impl RBase {
             }
             base.slots.push(Some(it));
         }
+        // Stable: a part's pads keep their order.
+        base.margins.sort_by_key(|&(item, ..)| item);
         base.index = entries.into_iter().map(Index::build).collect();
         base
+    }
+
+    /// Room in the tables by item for the ids below `next_item`.
+    fn grow(&mut self, next_item: u32) {
+        self.by_item.grow(next_item);
+        self.on.grow(next_item);
+        self.ends.grow(next_item);
     }
 
     /// Bring the world to `board`, which `delta` led to from the board this world shows.
@@ -247,21 +334,21 @@ impl RBase {
             *self = RBase::build(board);
             return;
         }
+        self.grow(board.next_item);
         let mut fresh = Vec::new();
         for id in delta.ids() {
-            for item in self.ends.remove(&id).unwrap_or_default() {
-                if let Some(tracks) = self.on.get_mut(&item) {
-                    tracks.retain(|t| *t != id);
-                    if tracks.is_empty() {
-                        self.on.remove(&item);
-                    }
+            for item in self.ends.take(id) {
+                let mut tracks = self.on.take(item);
+                tracks.retain(|t| *t != id);
+                if !tracks.is_empty() {
+                    *self.on.list(item) = tracks;
                 }
             }
             if let Some((ItemKind::Track, i)) = board.locate(id) {
                 self.anchor(&board.tracks[i]);
             }
-            self.margins.remove(&id);
-            for rid in self.by_item.remove(&id).unwrap_or_default() {
+            self.margins.retain(|&(item, ..)| item != id);
+            for rid in self.by_item.take(id) {
                 self.remove_slot(rid);
             }
             let pads: Vec<(ItemId, PadIx)> = self.by_pad.range((id, PadIx(0))..=(id, PadIx(u16::MAX))).map(|(&k, _)| k).collect();
@@ -271,12 +358,13 @@ impl RBase {
             fresh.clear();
             pieces_of(board, id, &mut fresh);
             for it in fresh.drain(..) {
-                if let Some(margin) = pad_margin(board, &it) {
-                    self.margins.entry(id).or_default().push(margin);
+                if let Some((pad, margin)) = pad_margin(board, &it) {
+                    let at = self.margins.partition_point(|&(item, ..)| item <= id);
+                    self.margins.insert(at, (id, pad, margin));
                 }
                 let pad = pad_of(&it);
                 let rid = self.insert_slot(it);
-                self.by_item.entry(id).or_default().push(rid);
+                self.by_item.list(id).push(rid);
                 if let Some(pad) = pad {
                     self.by_pad.entry(pad).or_default().push(rid);
                 }
@@ -286,25 +374,25 @@ impl RBase {
         self.generation = board.generation;
     }
 
-    /// `track` in `on`, under each item its ends are on. O(log n).
+    /// `track` in `on`, under each item its ends are on. O(tracks on them).
     fn anchor(&mut self, track: &Track) {
         let mut items: Vec<ItemId> = track.ends.iter().filter_map(|end| end.item()).collect();
         items.sort_unstable();
         items.dedup();
         for &item in &items {
-            let tracks = self.on.entry(item).or_default();
+            let tracks = self.on.list(item);
             if let Err(k) = tracks.binary_search(&track.id) {
                 tracks.insert(k, track.id);
             }
         }
         if !items.is_empty() {
-            self.ends.insert(track.id, items);
+            *self.ends.list(track.id) = items;
         }
     }
 
-    /// The tracks with an end on `item` (a part's pad, a via, a hole or a track), by id. O(log n).
+    /// The tracks with an end on `item` (a part's pad, a via, a hole or a track), by id. O(1).
     pub fn tracks_on(&self, item: ItemId) -> &[ItemId] {
-        self.on.get(&item).map_or(&[], Vec::as_slice)
+        self.on.get(item)
     }
 
     fn insert_slot(&mut self, it: RItem) -> RId {
@@ -340,7 +428,7 @@ impl RBase {
     }
     /// The copper box of every pad that sets a mask margin of its own, with that margin.
     pub fn pad_margins(&self) -> impl Iterator<Item = (BBox, Nm)> + '_ {
-        self.margins.values().flatten().copied()
+        self.margins.iter().map(|&(_, pad, margin)| (pad, margin))
     }
     /// The board's copper layers, in stack order.
     pub fn layers(&self) -> &[LayerId] {
@@ -360,7 +448,7 @@ impl RBase {
     }
     /// The pieces of board item `id`.
     pub fn pieces(&self, id: ItemId) -> &[RId] {
-        self.by_item.get(&id).map_or(&[], |v| v.as_slice())
+        self.by_item.get(id)
     }
     /// The outline's pieces.
     pub fn outline(&self) -> &[RId] {
@@ -821,6 +909,26 @@ mod tests {
         design.units[0].board.as_deref().expect("the fixture has a board").clone()
     }
 
+    /// A list by an id the board never issued costs no table, and joins the table once it covers it.
+    #[test]
+    fn lists_by_item_take_any_id() {
+        let (inside, near, wild) = (ItemId(1), ItemId(5), ItemId(u32::MAX));
+        let mut by = ByItem::new();
+        by.grow(3);
+        for id in [inside, near, wild] {
+            by.list(id).push(id.0);
+        }
+        assert_eq!((by.near.len(), by.far.len()), (3, 2));
+        by.grow(6);
+        assert_eq!((by.near.len(), by.far.len()), (6, 1));
+        for id in [inside, near, wild] {
+            assert_eq!(by.get(id), [id.0]);
+            assert_eq!(by.take(id), [id.0]);
+            assert!(by.get(id).is_empty() && by.take(id).is_empty());
+        }
+        assert!(by.far.is_empty(), "nothing is kept for an id with no list");
+    }
+
     #[test]
     fn update_equals_build_and_overlays_branch() {
         let mut board = fixture();
@@ -859,7 +967,7 @@ mod tests {
             base.update(&board, &applied.delta);
             let built = RBase::build(&board);
             assert_eq!(base.sorted(), built.sorted(), "update equals build after {op:?}");
-            assert_eq!((&base.on, &base.ends), (&built.on, &built.ends), "the tracks by anchor follow the board after {op:?}");
+            assert_eq!((&base.on, &base.ends, &base.margins), (&built.on, &built.ends, &built.margins), "the tracks by anchor follow the board after {op:?}");
         }
         assert_eq!(base.generation(), board.generation, "the world follows the board's generation");
         // the moved part's pads are at their new place in the index

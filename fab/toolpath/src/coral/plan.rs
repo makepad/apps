@@ -9,13 +9,14 @@
 //! printed section of its turn: as stiff as a column from the plate to its highest contact has to
 //! be, with no credit for its fork and no safety factor.
 
+use super::cells::{cell_of, groups, Cell, Grid, KeyMap};
 use super::reach::{nearest_off, Reach};
 use super::stem::{Sizes, Stiffness, Turn};
 use crate::par::{Cancelled, Ctl};
 use crate::support_rules::Legal;
 use makepad_fab_slicer::geom::*;
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::BinaryHeap;
 use std::f64::consts::PI;
 
 /// A point in the plan's frame (mm).
@@ -521,10 +522,9 @@ impl<'a> Planner<'a> {
     /// point within half the spacing, or is lost, with its cause.
     fn contacts(&self, demand: &[Vec<ExPolygon>]) -> (Vec<Contact>, Vec<Lost>) {
         let c = self.s.contact_spacing;
-        let key = |p: P2| ((p.0 / c).floor() as i64, (p.1 / c).floor() as i64);
         let mut kept: Vec<Contact> = Vec::new();
         let mut lost: Vec<Lost> = Vec::new();
-        let mut seen: HashMap<(i64, i64), Vec<(P2, f64)>> = HashMap::new();
+        let mut seen: KeyMap<Cell, Vec<(P2, f64)>> = KeyMap::default();
         for (d, layer) in demand.iter().enumerate().take(self.legal.layers()) {
             if layer.is_empty() {
                 continue;
@@ -558,7 +558,7 @@ impl<'a> Planner<'a> {
                     }
                 }
                 for q in found {
-                    let k = key(q);
+                    let k = cell_of(q, c);
                     let near = (-1..=1).any(|a| (-1..=1).any(|b| seen.get(&(k.0 + a, k.1 + b)).is_some_and(|v| v.iter().any(|&(p, z)| dist(p, q) < SAME * c && (zd - z).abs() < c))));
                     if near {
                         continue;
@@ -633,33 +633,18 @@ impl<'a> Planner<'a> {
             }
             r
         }
-        let mut cells: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+        let cells = Grid::new(contacts.iter().enumerate().map(|(i, q)| (cell_of(q.at, c), i)).collect());
         for (i, q) in contacts.iter().enumerate() {
-            cells.entry(((q.at.0 / c).floor() as i64, (q.at.1 / c).floor() as i64)).or_default().push(i);
-        }
-        for (i, q) in contacts.iter().enumerate() {
-            let k = ((q.at.0 / c).floor() as i64, (q.at.1 / c).floor() as i64);
-            for a in -1..=1 {
-                for b in -1..=1 {
-                    for &j in cells.get(&(k.0 + a, k.1 + b)).map_or(&[][..], Vec::as_slice) {
-                        if j > i && dist(q.at, contacts[j].at) <= c && (q.z_top - contacts[j].z_top).abs() <= c {
-                            let (ri, rj) = (find(&mut id, i), find(&mut id, j));
-                            if ri != rj {
-                                id[ri.max(rj)] = ri.min(rj);
-                            }
-                        }
+            for j in cells.around(cell_of(q.at, c), 1) {
+                if j > i && dist(q.at, contacts[j].at) <= c && (q.z_top - contacts[j].z_top).abs() <= c {
+                    let (ri, rj) = (find(&mut id, i), find(&mut id, j));
+                    if ri != rj {
+                        id[ri.max(rj)] = ri.min(rj);
                     }
                 }
             }
         }
-        let mut faces: HashMap<usize, Vec<usize>> = HashMap::new();
-        for i in 0..contacts.len() {
-            let r = find(&mut id, i);
-            faces.entry(r).or_default().push(i);
-        }
-        let mut out: Vec<Vec<usize>> = faces.into_values().collect();
-        out.sort_by_key(|f| f[0]);
-        out
+        groups(contacts.len(), |i| find(&mut id, i))
     }
 
     /// A face's groups, the fewest such that every contact is within the fan reach of its group's
@@ -845,7 +830,7 @@ impl<'a> Planner<'a> {
     /// to its root.
     fn meetings(&mut self, mut nodes: Vec<Node>, roots: &[P2]) -> Result<Vec<Node>, Cancelled> {
         let mut alive: Vec<bool> = vec![true; nodes.len()];
-        let mut tried: HashMap<(usize, usize), Option<Meet>> = HashMap::new();
+        let mut tried: KeyMap<(usize, usize), Option<Meet>> = KeyMap::default();
         loop {
             if self.ctl.cancelled() {
                 return Err(Cancelled);

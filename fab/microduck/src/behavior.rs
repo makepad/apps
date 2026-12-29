@@ -57,6 +57,7 @@ pub enum StopCause {
     Requested,
     Fell,
     ServoLost,
+    ServoFault,
     ImuLost,
     PolicyFailed,
 }
@@ -67,6 +68,7 @@ impl StopCause {
             StopCause::Requested => "requested",
             StopCause::Fell => "fell",
             StopCause::ServoLost => "servo_lost",
+            StopCause::ServoFault => "servo_fault",
             StopCause::ImuLost => "imu_lost",
             StopCause::PolicyFailed => "policy_failed",
         }
@@ -164,6 +166,8 @@ pub struct Senses {
     pub fallen: bool,
     /// Ticks in a row that some joint did not answer.
     pub silent_ticks: u32,
+    /// Any joint reported the Protocol 2.0 hardware-error alert bit (`0x80`).
+    pub servo_alert: bool,
     /// How far the joint furthest from the resting pose is from it.
     pub pose_error_rad: f32,
 }
@@ -237,7 +241,9 @@ impl DuckBrain {
         }
         let mode = self.applied.mode;
         let imu_age = senses.now_us.saturating_sub(senses.imu.timestamp_us);
-        let fault = if mode.has_torque() && senses.silent_ticks >= LOST_AFTER_TICKS {
+        let fault = if mode.has_torque() && senses.servo_alert {
+            Some(StopCause::ServoFault)
+        } else if mode.has_torque() && senses.silent_ticks >= LOST_AFTER_TICKS {
             Some(StopCause::ServoLost)
         } else if !mode.is_balancing() {
             None
@@ -254,7 +260,10 @@ impl DuckBrain {
         if stale && wanted.mode == DuckMode::Walk {
             wanted.mode = DuckMode::Stand;
         }
-        let upright = tilt(senses.imu.quat_wxyz) < 0.3 && imu_age <= self.imu_timeout_us;
+        let upright = crate::imu::normalized(senses.imu.quat_wxyz).is_some_and(|q| tilt(q) < 0.3)
+            && senses.imu.gyro_rad_s.iter().all(|v| v.is_finite())
+            && !senses.fallen
+            && imu_age <= self.imu_timeout_us;
         let still = [self.applied.vx, self.applied.vy, self.applied.yaw_rate].iter().all(|v| v.abs() < 1e-3);
         let next = match (mode, wanted.mode) {
             (_, DuckMode::Limp) => DuckMode::Limp,
@@ -320,7 +329,14 @@ mod tests {
     const TICK: f32 = 0.02;
 
     fn senses(now_us: u64) -> Senses {
-        Senses { now_us, imu: ImuSample { timestamp_us: now_us, ..Default::default() }, fallen: false, silent_ticks: 0, pose_error_rad: 0. }
+        Senses {
+            now_us,
+            imu: ImuSample { timestamp_us: now_us, ..Default::default() },
+            fallen: false,
+            silent_ticks: 0,
+            servo_alert: false,
+            pose_error_rad: 0.,
+        }
     }
 
     /// Runs `ticks` with the same command and returns the modes passed through.
@@ -366,6 +382,12 @@ mod tests {
         let leaning = ImuSample { quat_wxyz: [0.9, 0.436, 0., 0.], ..Default::default() };
         brain.tick(&Senses { imu: leaning, ..senses(0) }, TICK);
         assert_eq!(brain.mode(), DuckMode::Idle);
+        let zero_quat = ImuSample { quat_wxyz: [0., 0., 0., 0.], timestamp_us: 0, ..Default::default() };
+        brain.tick(&Senses { imu: zero_quat, ..senses(0) }, TICK);
+        assert_eq!(brain.mode(), DuckMode::Idle, "zero quaternion must not look upright");
+        let nan_gyro = ImuSample { gyro_rad_s: [f32::NAN, 0., 0.], timestamp_us: 0, ..Default::default() };
+        brain.tick(&Senses { imu: nan_gyro, ..senses(0) }, TICK);
+        assert_eq!(brain.mode(), DuckMode::Idle, "non-finite gyro must not enter Stand");
         brain.tick(&senses(0), TICK);
         assert_eq!(brain.mode(), DuckMode::Stand);
     }
@@ -381,6 +403,7 @@ mod tests {
         for (cause, change) in [
             (StopCause::Fell, (|s| s.fallen = true) as fn(&mut Senses)),
             (StopCause::ServoLost, |s| s.silent_ticks = 5),
+            (StopCause::ServoFault, |s| s.servo_alert = true),
             (StopCause::ImuLost, |s| s.imu.timestamp_us = 0),
         ] {
             let (mut brain, now) = walking();

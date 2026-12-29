@@ -224,7 +224,7 @@ impl JointServo {
     }
 
     pub fn ticks(&self, rad: f32) -> i32 {
-        self.zero_ticks + (self.sign() * rad * TICKS_PER_TURN as f32 / TAU).round() as i32
+        self.zero_ticks.saturating_add((self.sign() * rad * TICKS_PER_TURN as f32 / TAU).round() as i32)
     }
 
     pub fn radians(&self, ticks: i32) -> f32 {
@@ -383,28 +383,44 @@ impl<T: ServoTransport> ServoBus<T> {
         self.send(BROADCAST, instruction::SYNC_WRITE, head.chain(body))
     }
 
+    /// Writes an EEPROM register only when its stored value differs, avoiding flash wear.
+    fn write_if_changed<const N: usize>(&mut self, id: u8, address: u16, value: [u8; N]) -> Result<(), DxlError> {
+        if self.read::<N>(id, address)? != value {
+            self.write(id, address, value)?;
+        }
+        Ok(())
+    }
+
+    /// Clears any tripped watchdog (`-1`) and arms the 100 ms bus watchdog before torque is enabled.
+    pub fn arm_watchdog(&mut self) -> Result<(), DxlError> {
+        for joint in self.joints {
+            self.write(joint.id, register::BUS_WATCHDOG, [0])?;
+            // 100 ms without a packet stops the servo once torque is on.
+            self.write(joint.id, register::BUS_WATCHDOG, [5])?;
+        }
+        Ok(())
+    }
+
     /// Sets every servo up and holds the pose it finds: limits, gain and watchdog first, with the
     /// torque off, then the present position as the goal, and the torque last.
     pub fn enable(&mut self, position_p_gain: u16) -> Result<(), DxlError> {
         for joint in self.joints {
             let (id, (min, max)) = (joint.id, joint.tick_limits());
             self.write(id, register::TORQUE_ENABLE, [0])?;
-            // Zero also clears a watchdog that has tripped, which refuses goals.
+            // Zero clears a watchdog that has tripped, which refuses goals.
             self.write(id, register::BUS_WATCHDOG, [0])?;
-            self.write(id, register::RETURN_DELAY_TIME, [0])?;
-            self.write(id, register::OPERATING_MODE, [xl330::CURRENT_BASED_POSITION_MODE])?;
-            self.write(id, register::MIN_POSITION_LIMIT, min.to_le_bytes())?;
-            self.write(id, register::MAX_POSITION_LIMIT, max.to_le_bytes())?;
+            self.write_if_changed(id, register::RETURN_DELAY_TIME, [0])?;
+            self.write_if_changed(id, register::OPERATING_MODE, [xl330::CURRENT_BASED_POSITION_MODE])?;
+            self.write_if_changed(id, register::MIN_POSITION_LIMIT, min.to_le_bytes())?;
+            self.write_if_changed(id, register::MAX_POSITION_LIMIT, max.to_le_bytes())?;
             self.write(id, register::POSITION_P_GAIN, position_p_gain.to_le_bytes())?;
             self.write(id, register::GOAL_CURRENT, joint.current_limit_ma().to_le_bytes())?;
             let present = i32::from_le_bytes(self.read(id, register::PRESENT_POSITION)?);
             self.write(id, register::GOAL_POSITION, present.clamp(min, max).to_le_bytes())?;
+            // Arm the watchdog before energising torque so a crash mid-enable cannot leave a servo pushing.
+            self.write(id, register::BUS_WATCHDOG, [5])?;
         }
         self.enable_torque()?;
-        for joint in self.joints {
-            // 100 ms without a packet stops the servo: a crashed host must not leave it pushing.
-            self.write(joint.id, register::BUS_WATCHDOG, [5])?;
-        }
         Ok(())
     }
 
@@ -771,6 +787,7 @@ mod tests {
             assert!((joint.radians(joint.ticks(rad)) - rad).abs() <= TAU / 4096. / 2. + 1e-6);
         }
         assert_eq!(joint.ticks(std::f32::consts::FRAC_PI_2), 2049 - 1024);
+        assert_eq!(joint.ticks(-1e12), i32::MAX);
         assert!(joint.ticks(0.5) < joint.ticks(-0.5));
         assert_eq!(joint.limit_goal(5., 0.85, 0.02), Some(0.9));
         assert_eq!(joint.limit_goal(-1., 0., 0.02), Some(-0.16));

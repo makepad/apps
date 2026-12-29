@@ -222,6 +222,8 @@ impl<C: Controller> DuckControl<C> {
         if !self.started {
             // The first goals start from where the joints are, so nothing moves before all are known.
             if silent > 0 {
+                let senses = Senses { now_us, imu: *imu, fallen: false, silent_ticks: self.silent_ticks, servo_alert: false, pose_error_rad: 0. };
+                self.telemetry = DuckTelemetry::new(&self.brain, &senses, &self.joints, silent);
                 return None;
             }
             self.goals = std::array::from_fn(|i| readings[i].map_or(DEFAULT_POSE[i], |reading| reading.position_rad));
@@ -231,8 +233,9 @@ impl<C: Controller> DuckControl<C> {
         for (joint, reading) in self.joints.iter_mut().zip(readings) {
             *joint = reading.unwrap_or(*joint);
         }
+        let servo_alert = self.joints.iter().any(|joint| joint.alert);
         let pose_error_rad = self.joints.iter().zip(DEFAULT_POSE).fold(0f32, |most, (joint, rest)| most.max((joint.position_rad - rest).abs()));
-        let senses = Senses { now_us, imu: *imu, fallen: self.fall.update(imu), silent_ticks: self.silent_ticks, pose_error_rad };
+        let senses = Senses { now_us, imu: *imu, fallen: self.fall.update(imu), silent_ticks: self.silent_ticks, servo_alert, pose_error_rad };
         let before = self.brain.mode();
         self.brain.tick(&senses, CONTROL_PERIOD);
         let mode = self.brain.mode();
@@ -255,9 +258,13 @@ impl<C: Controller> DuckControl<C> {
             for (joint, angle) in [(Joint::HeadPitch, command.head_pitch), (Joint::HeadYaw, command.head_yaw), (Joint::HeadRoll, command.head_roll)] {
                 head[joint as usize] = angle;
             }
+            // Gentle homing speed while settling into DEFAULT_POSE so boot never kicks folded legs.
+            const IDLE_MAX_RAD_S: f32 = 1.2;
+            let gentle = self.brain.mode() == DuckMode::Idle;
             for (i, servo) in self.servos.iter().enumerate() {
                 let goal = DEFAULT_POSE[i] + ACTION_SCALE * action[i] + head[i];
-                match servo.limit_goal(goal, self.goals[i], CONTROL_PERIOD) {
+                let capped = if gentle { JointServo { max_rad_s: servo.max_rad_s.min(IDLE_MAX_RAD_S), ..*servo } } else { *servo };
+                match capped.limit_goal(goal, self.goals[i], CONTROL_PERIOD) {
                     Some(goal) => self.goals[i] = goal,
                     None => self.brain.stop(StopCause::PolicyFailed),
                 }
@@ -293,11 +300,14 @@ impl<T: ServoTransport, C: Controller> Robot<T, C> {
         let readings = self.bus.read_joints()?;
         match self.control.tick(now_us, imu, &readings) {
             Some(goals) => {
-                self.bus.write_goals(goals)?;
                 if !self.torque {
-                    // Goals first, so the servos start from where they are.
+                    // Clear any tripped watchdog and arm it, write current goals, then energise.
+                    self.bus.arm_watchdog()?;
+                    self.bus.write_goals(goals)?;
                     self.bus.enable_torque()?;
                     self.torque = true;
+                } else {
+                    self.bus.write_goals(goals)?;
                 }
             }
             None => {

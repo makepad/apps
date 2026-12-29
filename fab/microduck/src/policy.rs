@@ -591,6 +591,9 @@ impl Compiler {
             "Identity" => node.arity(1, 1)?,
             "Clip" => {
                 node.arity(1, 3)?;
+                if node.inputs[0] != chain {
+                    return node.unsupported("the value to clip is not its first input");
+                }
                 // Opset 6 has the bounds as attributes, opset 11 as optional inputs.
                 let bound = |index: usize, name: &str, default: f32| match node.inputs.get(index).filter(|n| !n.is_empty()) {
                     Some(input) => match graph.constant(input)?.values.as_slice() {
@@ -708,22 +711,32 @@ impl MlpPolicy {
                 Layer::Scale { mul, add } => values.iter_mut().for_each(|v| *v = *v * mul + add),
                 Layer::AddVector { at } => values.iter_mut().zip(&self.weights[at..]).for_each(|(v, w)| *v += w),
                 Layer::MulVector { at } => values.iter_mut().zip(&self.weights[at..]).for_each(|(v, w)| *v *= w),
-                Layer::Relu => values.iter_mut().for_each(|v| *v = v.max(0.)),
+                Layer::Relu => values.iter_mut().for_each(|v| {
+                    if *v < 0. {
+                        *v = 0.;
+                    }
+                }),
                 Layer::Elu { alpha } => values.iter_mut().for_each(|v| {
                     if *v < 0. {
                         *v = alpha * v.exp_m1();
                     }
                 }),
                 Layer::Tanh => values.iter_mut().for_each(|v| *v = v.tanh()),
-                Layer::Clip { low, high } => values.iter_mut().for_each(|v| *v = v.clamp(low, high)),
+                Layer::Clip { low, high } => values.iter_mut().for_each(|v| {
+                    if *v < low {
+                        *v = low;
+                    } else if *v > high {
+                        *v = high;
+                    }
+                }),
             }
         }
-        out.copy_from_slice(&current[..width]);
-        // `max` and `clamp` can hide a NaN's cause, never an infinite action: check what leaves.
-        match out.iter().position(|v| !v.is_finite()) {
-            Some(index) => Err(PolicyError::NonFiniteValue { output: true, index }),
-            None => Ok(()),
+        let result = &current[..width];
+        if let Some(index) = result.iter().position(|v| !v.is_finite()) {
+            return Err(PolicyError::NonFiniteValue { output: true, index });
         }
+        out.copy_from_slice(result);
+        Ok(())
     }
 }
 

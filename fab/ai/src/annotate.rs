@@ -448,6 +448,14 @@ impl Session {
         Some(m.number)
     }
 
+    /// The person took mark `number` off the view: gone, or only readable if it went with a line.
+    pub fn annotate_remove(&mut self, number: u32) {
+        self.marks.marks.retain(|m| !(m.active && m.number == number && m.sent.is_empty()));
+        for m in self.marks.marks.iter_mut().filter(|m| m.number == number) {
+            m.active = false;
+        }
+    }
+
     /// The marks left the view: those never sent are gone, the sent stay readable.
     pub fn annotate_clear(&mut self) {
         self.marks.marks.retain(|m| !m.active || !m.sent.is_empty());
@@ -500,6 +508,11 @@ impl Session {
                 }
             }
             Some("pop") => ok(jo(vec![("removed", self.annotate_pop().map_or(J::Null, |n| J::Int(n as i64)))])),
+            Some("remove") => {
+                let Some(mark) = args.get("number").and_then(number) else { return Reply::err("missing 'number': the mark's") };
+                self.annotate_remove(mark as u32);
+                ok(jo(vec![]))
+            }
             Some("clear") => {
                 self.annotate_clear();
                 ok(jo(vec![]))
@@ -509,7 +522,7 @@ impl Session {
                 self.annotate_sent(line as u32);
                 ok(jo(vec![]))
             }
-            _ => Reply::err("'action' is add, pop, clear or sent"),
+            _ => Reply::err("'action' is add, pop, remove, clear or sent"),
         }
     }
 

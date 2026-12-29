@@ -5,6 +5,7 @@
 //! the file browser, the keymap help, the command palette).
 
 pub mod about;
+pub mod ai_mentions;
 pub mod ai_panel;
 pub mod analysis_panel;
 pub mod analysis_side;

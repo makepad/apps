@@ -37,6 +37,8 @@ pub enum MarkAction {
     Add { id: u64, camera: Camera, rect: [f64; 2], line: Vec<[f64; 2]> },
     /// The last stroke was taken back.
     Pop,
+    /// The mark with this number went: its mention left the line.
+    Remove(u32),
     /// All marks went.
     Clear,
     /// Esc: the marker is off, the marks stay.
@@ -405,6 +407,24 @@ fn digits(rgba: &mut [u8], w: usize, h: usize, at: DVec2, number: u32, k: f64, c
 /// Take back the last stroke (marker mode's Cmd/Ctrl+Z). False when there is none.
 pub fn pop() -> bool {
     session::with(|s| s.marker.marks.pop().is_some())
+}
+
+/// Take the mark `id` off the view.
+pub fn remove(id: u64) {
+    session::with(|s| s.marker.marks.retain(|m| m.id != id));
+}
+
+/// The marks the next line can say, by id and number: answered, and not gone with a line yet.
+pub fn sayable() -> Vec<(u64, u32)> {
+    session::with(|s| {
+        let of = |m: &Mark| if let MarkState::Ready(r) = &m.state { Some((m.id, r.number)) } else { None };
+        if s.marker.sent { Vec::new() } else { s.marker.marks.iter().filter_map(of).collect() }
+    })
+}
+
+/// How many marks go with the next line: none once they went with one.
+pub fn unsent() -> usize {
+    session::with(|s| if s.marker.sent { 0 } else { s.marker.marks.len() })
 }
 
 pub fn clear() {

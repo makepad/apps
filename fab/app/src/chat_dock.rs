@@ -580,6 +580,10 @@ pub fn pump<H: ChatHost>(host: &mut H, cx: &mut Cx) {
     let says = host.chat_voice_says(cx);
     if let Some(mut chat) = panel.borrow_mut::<AiChatPanel>() {
         chat.set_voice(cx, voice);
+        // Folded, the chat does not draw: its pill shows the microphone from here.
+        let bar = chat.widget(cx, ids!(composer.composer_bar));
+        bar.widget(cx, ids!(mic_tip)).set_visible(cx, matches!(voice, VoiceUi::Idle | VoiceUi::Busy));
+        bar.widget(cx, ids!(mic_live_tip)).set_visible(cx, voice == VoiceUi::Listening);
         for say in says {
             match say {
                 VoiceSays::Text(text) => chat.dictate(cx, &text),
@@ -609,6 +613,8 @@ pub fn pump<H: ChatHost>(host: &mut H, cx: &mut Cx) {
         cx.global::<AiSlotRequests>().is_open = shown;
         host.chat_shown(cx);
     }
+    // (the marker's button is on the pill too, before the chat was ever unfolded)
+    pump_marks(host, cx, &panel);
     // Folded, the chat still says on its pill what the next line would be about; one never yet
     // unfolded has no engine to tell.
     if !shown && panel.borrow::<AiChatPanel>().is_none_or(|chat| chat.state().is_none()) {
@@ -629,7 +635,6 @@ pub fn pump<H: ChatHost>(host: &mut H, cx: &mut Cx) {
             }
         }
     }
-    pump_marks(host, cx, &panel);
     let dock = host.chat_dock();
     if shown && (dock.look.grab.is_some() || now - dock.looked >= LOOK_EVERY) {
         dock.looked = now;
@@ -641,6 +646,8 @@ fn pump_marks<H: ChatHost>(host: &mut H, cx: &mut Cx, panel: &WidgetRef) {
     if let Some(ui) = host.chat_marks(cx) {
         if let Some(mut chat) = panel.borrow_mut::<AiChatPanel>() {
             chat.set_marks(cx, ui);
+            // the line itself says the marks (`fab::ui::ai_mentions`)
+            chat.widget(cx, ids!(marks_row)).set_visible(cx, false);
         }
     }
     match std::mem::take(&mut host.chat_dock().marks) {

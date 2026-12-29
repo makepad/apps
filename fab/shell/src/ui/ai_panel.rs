@@ -1,13 +1,14 @@
 //! Fab's AI chat, floating over the 3D view ([`FabAiFloat`]): folded it is a pill at the view's
-//! bottom centre that says what the chat is at; with the focus it unfolds smoothly into a card
+//! bottom centre with the composer's own buttons round what the chat is at; with the focus it unfolds smoothly into a card
 //! with the conversation ([`FabAiPanel`]: `AiChatPanel`'s transcript and composer under Fab's own
 //! toolbar), and a press anywhere else folds it back. The panel stays resident while folded, so
 //! the conversation and a running turn go on. Its edges and corners drag it larger or smaller and
-//! its bar moves it; a double click on the bar puts it back ([`AiCard`]).
+//! its bar moves it anywhere in the window; a double click on the bar puts it back ([`AiCard`]).
 //!
 //! [`crate::api::UiState::ai_open`] is the one truth of whether it is unfolded.
 
 use crate::api::{AppState, ShellAction};
+use crate::ui::ai_mentions::Mentions;
 use crate::ui::popover::{dropdown_clicked, menu_picked, open_menu, MenuItem, MenuPlace};
 use makepad_app_aichat::AiChatPanel;
 use makepad_widgets_core::*;
@@ -106,13 +107,19 @@ script_mod! {
             header_rule +: { visible: false }
             // (the list under it takes no room before the first line)
             empty_state +: { height: Fill{weight: 1000.0} padding: Inset{left: 12 right: 12 top: 8} }
-            // on the card itself, a rule between it and the conversation
+            // (an answer is quieter than the person's own lines)
+            transcript +: { AssistantRow +: { assistant_md +: {
+                font_color: fab.color_text_dim
+                draw_text +: { color: fab.color_text_dim }
+            } } }
+            // on the card itself, a rule between it and the conversation, in line with the words
             composer +: {
                 margin: 0
                 padding: Inset{left: 10 right: 8 top: 9 bottom: 8}
                 draw_bg +: {
                     pixel: fn() {
-                        let line = 1.0 - step(1.0, self.pos.y * self.rect_size.y)
+                        let x = self.pos.x * self.rect_size.x
+                        let line = (1.0 - step(1.0, self.pos.y * self.rect_size.y)) * step(14.0, x) * step(x, self.rect_size.x - 14.0)
                         return vec4(fab.color_border.xyz * fab.color_border.w, fab.color_border.w) * line
                     }
                 }
@@ -127,6 +134,10 @@ script_mod! {
                         target_kind +: { padding: 0 }
                         target_label +: { padding: 0 }
                     }
+                    annotate_on_tip +: { annotate_on_button +: { draw_bg +: {
+                        accent: #(crate::tools::annotate::COLOR)
+                        ink_on: #x000000
+                    } } }
                     send_tip +: { send_button +: { draw_bg +: {
                         // a paper plane, drawn as the other glyphs are
                         pixel: fn() {
@@ -153,13 +164,29 @@ script_mod! {
                             sdf.box(1., 1., self.rect_size.x - 2., self.rect_size.y - 2., self.border_radius)
                             sdf.fill(vec4(self.face_hover.xyz, self.face_hover.w * max(self.hover, self.down)))
                             let mid = self.rect_size * 0.5
-                            sdf.box(mid.x - 4.5, mid.y - 4.5, 9., 9., 2.)
+                            sdf.box(mid.x - 4.5, mid.y - 4.5, 9., 9., 1.)
                             sdf.fill(mix(self.ink, self.ink_hover, self.hover))
                             return sdf.result
                         }
                     } } }
                 }
                 input +: {
+                    // a mark's mention (`ai_mentions`): a pill in the marker's own colour
+                    draw_match +: {
+                        color: #(crate::tools::annotate::COLOR)
+                        wash: 1.0
+                        // (a little wider than its words)
+                        vertex: fn() {
+                            return self.clip_and_transform_vertex(self.rect_pos - vec2(1.5, 0.0), self.rect_size + vec2(3.0, 0.0))
+                        }
+                        pixel: fn() {
+                            let size = self.rect_size + vec2(3.0, 0.0)
+                            let sdf = Sdf2d.viewport(self.pos * size)
+                            sdf.box(0.0, 0.5, size.x, size.y - 1.0, 4.0)
+                            sdf.fill(vec4(self.color.xyz, self.color.w * self.wash))
+                            return sdf.result
+                        }
+                    }
                     draw_text +: {
                         color_empty: fab.color_text_input_placeholder
                         color_empty_hover: fab.color_text_input_placeholder
@@ -209,7 +236,8 @@ script_mod! {
                 return sdf.result * self.show
             }
         }
-        // Folded: what the chat is at, or the invitation to write.
+        // Folded: what the chat is at, or the invitation to write. The composer's own buttons
+        // are drawn at its ends (`FabAiFloat::draw_pill`).
         pill := View{
             width: Fill
             height: Fill
@@ -227,11 +255,6 @@ script_mod! {
                 flow: Right
                 align: Align{y: 0.5}
                 spacing: 8
-                padding: Inset{left: 12 right: 12}
-                FabIconSmall{
-                    icon_walk: Walk{width: 14 height: 14}
-                    draw_icon +: { color: fab.color_accent svg: crate_resource("self://resources/icons/spark.svg") }
-                }
                 line := mod.widgets.FabLabelDim{ width: Fill text: "" max_lines: 1 text_overflow: TextOverflow.Ellipsis }
                 dot := StatusDot{
                     visible: false
@@ -360,6 +383,8 @@ const CARD_EMPTY_H: f64 = 250.0;
 const FOOT: f64 = 32.0;
 /// Its gap from what sits at the view's sides, and the least from the view's top and bottom.
 const GAP: f64 = 12.0;
+/// The least gap from the window's edges, where the person put it.
+const RIM: f64 = 4.0;
 /// The smallest card its edges drag it to.
 const CARD_LEAST: DVec2 = DVec2 { x: 320.0, y: 200.0 };
 /// The bar at the card's top, which moves it.
@@ -371,6 +396,9 @@ const GRIP_IN: f64 = 4.0;
 const GRIP_CORNER: f64 = 14.0;
 /// The navigation gizmo's column at the view's left.
 const NAV_W: f64 = 104.0;
+/// The composer's glyph cells, and their gap from the pill's ends and its words.
+const TOOL: f64 = 26.0;
+const TOOL_GAP: f64 = 7.0;
 /// Below this much unfolding the pill's own row shows; above, the conversation.
 const PILL_UNTIL: f64 = 0.10;
 
@@ -431,8 +459,33 @@ impl FoldSpring {
 pub struct AiCard {
     pub width: Option<f64>,
     pub height: Option<f64>,
-    /// From its own place at the view's bottom centre.
-    pub shift: DVec2,
+    /// How far from the view's bottom centre the person put it: anywhere in the window.
+    pub shift: Option<DVec2>,
+}
+
+/// Where the chat may stand.
+#[derive(Clone, Copy, Debug)]
+struct Laid {
+    /// The 3D view it sits over (the window where none shows).
+    view: Rect,
+    /// What stands at the view's sides: the chat keeps clear of it until the person moves it.
+    left: f64,
+    right: f64,
+    /// The window under its caption, all of which a moved chat may use.
+    window: Rect,
+}
+
+impl Laid {
+    /// The room of a chat the person moved.
+    fn free(&self) -> Rect {
+        let size = self.window.size - dvec2(2.0 * RIM, 2.0 * RIM);
+        Rect { pos: self.window.pos + dvec2(RIM, RIM), size: dvec2(size.x.max(1.0), size.y.max(1.0)) }
+    }
+
+    /// The bottom centre of the view, which a moved chat's place counts from.
+    fn home(&self) -> DVec2 {
+        self.view.pos + dvec2(self.view.size.x * 0.5, self.view.size.y - FOOT)
+    }
 }
 
 /// The card's edges a drag holds; none of them: the bar, which moves it.
@@ -510,7 +563,8 @@ struct PillLine {
 
 impl PillLine {
     /// From what the chat is at: a question to the person first, then a running turn, a reply
-    /// they have not seen, their draft, and what the next line would be about.
+    /// they have not seen, their draft, and what the next line would be about (what they
+    /// picked).
     fn of(waiting: bool, busy: bool, unseen: bool, draft: &str, about: &[String]) -> PillLine {
         let draft = draft.split_whitespace().collect::<Vec<_>>().join(" ");
         let (text, dot) = if waiting {
@@ -567,9 +621,9 @@ pub struct FabAiFloat {
     card: Option<Rect>,
     #[rust]
     panel_drawn: bool,
-    /// The 3D view and its clear sides (left, right) as the card was last laid out in them.
+    /// The room the card was last laid out in.
     #[rust]
-    laid: Option<(Rect, f64, f64)>,
+    laid: Option<Laid>,
     #[rust]
     drag: Option<CardDrag>,
     /// The edges under the pointer, and whether it is on the bar.
@@ -577,11 +631,20 @@ pub struct FabAiFloat {
     lit: Edges,
     #[rust]
     on_bar: bool,
+    /// The marks on the view, as the line being written says them.
+    #[rust]
+    mentions: Mentions,
     /// The composer takes the keyboard once it is drawn.
     #[rust]
     want_focus: bool,
     #[rust]
     pill_shown: Option<PillLine>,
+    /// The composer's buttons as the pill last drew them (none while the card shows them).
+    #[rust]
+    tools: Vec<WidgetRef>,
+    /// Whether the pill's buttons show a running turn, and a line that can go.
+    #[rust]
+    tools_say: Option<(bool, bool)>,
     /// Transcript entries when it was last unfolded.
     #[rust]
     seen: usize,
@@ -664,6 +727,63 @@ impl FabAiFloat {
         self.room.redraw(cx);
     }
 
+    /// The composer's buttons that show now: those before its words, and those after them.
+    fn composer_tools(&self, cx: &Cx) -> [Vec<WidgetRef>; 2] {
+        let (mut sides, mut after) = ([Vec::new(), Vec::new()], 0);
+        self.view.widget(cx, ids!(panel.chat.composer.composer_bar)).children(&mut |id, child| {
+            if id == live_id!(target_row) || id == live_id!(bar_gap) {
+                after = 1;
+            } else if child.visible() {
+                sides[after].push(child);
+            }
+        });
+        sides
+    }
+
+    /// Folded, the chat does not draw: Send and Stop follow the turn and the draft from here.
+    fn sync_tools(&mut self, cx: &mut Cx) {
+        if self.spring.pos > PILL_UNTIL {
+            self.tools_say = None;
+            return;
+        }
+        let busy = self.chat(cx).borrow::<AiChatPanel>().is_some_and(|chat| chat.state().is_some_and(|s| s.status.is_busy()));
+        let some = self.view.view(cx, ids!(panel.chat.composer.attach_row)).visible()
+            || !self.view.widget(cx, ids!(panel.chat.input)).text().trim().is_empty();
+        if self.tools_say != Some((busy, some)) {
+            self.tools_say = Some((busy, some));
+            let send = self.view.widget(cx, ids!(panel.chat.send_button));
+            send.set_visible(cx, !busy);
+            send.set_disabled(cx, !some);
+            self.view.widget(cx, ids!(panel.chat.stop_button)).set_visible(cx, busy);
+            self.room.redraw(cx);
+        }
+        let shown = self.composer_tools(cx);
+        if !shown.iter().flatten().map(|w| w.widget_uid()).eq(self.tools.iter().map(|w| w.widget_uid())) {
+            self.room.redraw(cx);
+        }
+    }
+
+    /// The pill in `card`: its words between the composer's buttons, which stand as in the card.
+    fn draw_pill(&mut self, cx: &mut Cx2d, scope: &mut Scope, card: Rect) {
+        let [before, after] = self.composer_tools(cx);
+        let room = |tools: &[WidgetRef]| TOOL_GAP * 2.0 + TOOL * tools.len() as f64;
+        if let Some(mut row) = self.view.view(cx, ids!(pill.row)).borrow_mut() {
+            row.layout.padding.left = room(&before) as _;
+            row.layout.padding.right = room(&after) as _;
+        }
+        let pill = self.view.widget(cx, ids!(pill));
+        pill.draw_walk_all(cx, scope, Walk::abs_rect(card));
+        let y = card.pos.y + (card.size.y - TOOL) * 0.5;
+        let ends = [card.pos.x + TOOL_GAP, card.pos.x + card.size.x - TOOL_GAP - TOOL * after.len() as f64];
+        for (tools, x) in [&before, &after].into_iter().zip(ends) {
+            for (i, tool) in tools.iter().enumerate() {
+                let at = Rect { pos: dvec2(x + TOOL * i as f64, y), size: dvec2(TOOL, TOOL) };
+                tool.draw_walk_all(cx, scope, Walk::abs_rect(at));
+            }
+        }
+        self.tools = before.into_iter().chain(after).collect();
+    }
+
     fn pill_line(&mut self, cx: &Cx, waiting: bool) -> PillLine {
         let chat = self.chat(cx);
         let Some(chat) = chat.borrow::<AiChatPanel>() else { return PillLine::of(waiting, false, false, "", &[]) };
@@ -733,10 +853,10 @@ impl FabAiFloat {
                 self.light(cx, edges, edges == Edges::default());
             }
             Hit::FingerMove(e) => {
-                let (Some(drag), Some((view, left, right))) = (self.drag, self.laid) else { return };
+                let (Some(drag), Some(laid)) = (self.drag, self.laid) else { return };
                 cx.set_cursor(drag.edges.cursor());
                 if e.abs != drag.from {
-                    state.ui.ai_card = Self::dragged(state.ui.ai_card, drag, e.abs - drag.from, view, left, right);
+                    state.ui.ai_card = Self::dragged(state.ui.ai_card, drag, e.abs - drag.from, laid);
                     self.room.redraw(cx);
                 }
             }
@@ -751,50 +871,53 @@ impl FabAiFloat {
     }
 
     /// `was` with the card where `drag` by `by` puts it.
-    fn dragged(was: AiCard, drag: CardDrag, by: DVec2, view: Rect, left: f64, right: f64) -> AiCard {
-        let room = Rect {
-            pos: view.pos + dvec2(left, GAP),
-            size: dvec2((view.size.x - left - right).max(0.0), (view.size.y - 2.0 * GAP).max(0.0)),
-        };
+    fn dragged(was: AiCard, drag: CardDrag, by: DVec2, laid: Laid) -> AiCard {
         let Edges { left: l, right: r, top: t, bottom: b } = drag.edges;
-        let to = drag.edges.drag(drag.card, by, room);
+        let to = drag.edges.drag(drag.card, by, laid.free());
         AiCard {
             width: if l || r { Some(to.size.x) } else { was.width },
             height: if t || b { Some(to.size.y) } else { was.height },
-            shift: dvec2(
-                to.pos.x + to.size.x * 0.5 - (view.pos.x + view.size.x * 0.5),
-                to.pos.y + to.size.y - (view.pos.y + view.size.y - FOOT),
-            ),
+            shift: Some(to.pos + dvec2(to.size.x * 0.5, to.size.y) - laid.home()),
         }
     }
 
-    /// The card at `pos` of its unfolding, at the bottom centre of `view` or where the person put
-    /// it, clear of what sits at the view's sides where it has the room.
-    fn card_at(pos: f64, tall: f64, view: Rect, left: f64, right: f64, own: AiCard) -> Rect {
-        let lo = view.pos.x + left;
-        let hi = view.pos.x + view.size.x - right;
-        let room = (hi - lo).max(0.0);
-        let full = Self::full_size(tall, view, room, own);
+    /// The card at `pos` of its unfolding: where the person put it, or at the bottom centre of the
+    /// view, clear of what sits at the view's sides where it has the room.
+    fn card_at(pos: f64, tall: f64, laid: Laid, own: AiCard) -> Rect {
+        let Laid { view, left, right, .. } = laid;
+        let full = Self::full_size(tall, laid, own);
         let pill = dvec2(PILL.x.min(full.x), PILL.y);
         let size = pill + (full - pill) * pos.max(0.0);
+        // (one foot folded and unfolded: where the whole card has its room)
+        if let Some(shift) = own.shift {
+            let free = laid.free();
+            let (lo, hi) = (free.pos + dvec2(full.x * 0.5, full.y), free.pos + free.size - dvec2(full.x * 0.5, 0.0));
+            let foot = laid.home() + shift;
+            let foot = dvec2(foot.x.min(hi.x).max(lo.x), foot.y.min(hi.y).max(lo.y));
+            return Rect { pos: foot - dvec2(size.x * 0.5, size.y), size };
+        }
+        let (lo, hi) = (view.pos.x + left, view.pos.x + view.size.x - right);
         // (short of room, what stands at the left keeps clear: a side bar ends above the card's foot)
         let last = view.pos.x + view.size.x - size.x - 4.0;
-        let x = (view.pos.x + (view.size.x - size.x) * 0.5 + own.shift.x).min(hi - size.x).max(lo).min(last).max(view.pos.x + 4.0);
-        // (one foot folded and unfolded: where the whole card has its room)
+        let x = (view.pos.x + (view.size.x - size.x) * 0.5).min(hi - size.x).max(lo).min(last).max(view.pos.x + 4.0);
         let end = view.pos.y + view.size.y;
-        let foot = (end - FOOT + own.shift.y).max(view.pos.y + GAP + full.y).min(end - GAP);
+        let foot = (end - FOOT).max(view.pos.y + GAP + full.y).min(end - GAP);
         Rect { pos: dvec2(x, foot - size.y), size }
     }
 
-    /// The unfolded card's size in `view`: the person's, or `tall` (0 to 1) of the way to a
-    /// conversation's.
-    fn full_size(tall: f64, view: Rect, room: f64, own: AiCard) -> DVec2 {
-        let widest = (view.size.x - 8.0).max(1.0);
+    /// The unfolded card's size: the person's, or `tall` (0 to 1) of the way to a conversation's.
+    fn full_size(tall: f64, laid: Laid, own: AiCard) -> DVec2 {
+        let Laid { view, left, right, .. } = laid;
         let most = CARD.y.min((view.size.y * CARD_SHARE).max(CARD_MIN_H));
         let least = CARD_EMPTY_H.min(most);
+        let room = if own.shift.is_some() {
+            laid.free().size
+        } else {
+            dvec2((view.size.x - left - right).max(PILL.x).min((view.size.x - 8.0).max(1.0)), (view.size.y - 2.0 * GAP).max(PILL.y))
+        };
         dvec2(
-            own.width.unwrap_or(CARD.x).max(CARD_LEAST.x).min(room.max(PILL.x)).min(widest),
-            own.height.map_or(least + (most - least) * tall.max(0.0), |h| h.max(CARD_LEAST.y)).min((view.size.y - 2.0 * GAP).max(PILL.y)),
+            own.width.unwrap_or(CARD.x).max(CARD_LEAST.x).min(room.x),
+            own.height.map_or(least + (most - least) * tall.max(0.0), |h| h.max(CARD_LEAST.y)).min(room.y),
         )
     }
 }
@@ -841,16 +964,47 @@ impl Widget for FabAiFloat {
             self.view.widget(cx, ids!(panel)).handle_event(cx, event, scope);
         }
         if self.card.is_some() && !self.panel_drawn {
+            // (the background events came to its buttons with the panel just now)
+            if !matches!(event, Event::Signal | Event::NextFrame(_) | Event::Timer(_) | Event::Actions(_)) {
+                for tool in self.tools.clone() {
+                    tool.handle_event(cx, event, scope);
+                }
+            }
             self.view.widget(cx, ids!(pill)).handle_event(cx, event, scope);
         }
         if let Event::Actions(actions) = event {
             if self.view.button(cx, ids!(pill.ask)).clicked(actions) {
                 cx.action(ShellAction::ShowAi(true));
             }
+            // the pictures picked show in the card
+            if !open && self.view.button(cx, ids!(panel.chat.attach_button)).clicked(actions) {
+                cx.action(ShellAction::ShowAi(true));
+            }
+            // (Send hands the keys to the composer: folded it takes none)
+            let input = self.view.widget(cx, ids!(panel.chat.input)).area();
+            if !open && !self.want_focus && !input.is_empty() && cx.has_key_focus(input) {
+                cx.set_key_focus(Area::Empty);
+            }
+        }
+        let input = self.view.text_input(cx, ids!(panel.chat.input));
+        let sent = |actions: &Actions| input.returned(actions).is_some() || self.view.button(cx, ids!(panel.chat.send_button)).clicked(actions);
+        let edited = matches!(event, Event::Actions(actions) if input.changed(actions).is_some() && !sent(actions));
+        if self.mentions.handle_event(cx, event, &input, edited) && open {
+            // a mark just drawn: the person goes on with the line
+            self.want_focus = true;
+            self.room.redraw(cx);
         }
         if matches!(event, Event::Signal | Event::NextFrame(_) | Event::Actions(_)) {
             self.sync_pill(cx, waiting);
+            self.sync_tools(cx);
             self.sync_tall(cx);
+        }
+        // Over the card the wheel is the chat's: never what it covers scrolls or zooms.
+        if let Event::Scroll(e) = event {
+            if self.card.is_some_and(|card| card.contains(e.abs)) {
+                e.handled_x.set(true);
+                e.handled_y.set(true);
+            }
         }
         // What is left on the card is the card's: never the view's under it.
         if self.card.is_some() {
@@ -871,9 +1025,13 @@ impl Widget for FabAiFloat {
         let side = if state.ui.part_side_shown || state.ui.parts_side_shown { state.ui.part_side_w.max(240.0) + GAP } else { 0.0 };
         self.sync_open(cx, open);
         self.sync_pill(cx, waiting);
+        self.sync_tools(cx);
         self.sync_tall(cx);
+        let input = self.view.text_input(cx, ids!(panel.chat.input));
+        self.mentions.light(cx, &input);
         self.card = None;
         self.panel_drawn = false;
+        self.tools.clear();
         let mut list = self.list.take().unwrap_or_else(|| DrawList2d::new(cx));
         list.begin_always(cx);
         cx.begin_turtle(walk, Layout::flow_overlay());
@@ -886,13 +1044,14 @@ impl Widget for FabAiFloat {
                 Some(view) => (view, self.slice_card_right(cx).map_or(NAV_W, |x| x - view.pos.x) + GAP, side + GAP),
                 None => (room, GAP, GAP),
             };
-            let card = Self::card_at(pos, self.tall.pos, view, left, right, own);
-            self.laid = Some((view, left, right));
+            let laid = Laid { view, left, right, window: room };
+            let card = Self::card_at(pos, self.tall.pos, laid, own);
+            self.laid = Some(laid);
             self.draw_card.draw_abs(cx, card);
             if pos > PILL_UNTIL {
                 // the conversation at its full size, its foot on the card's: nothing in it is
                 // laid out again as the card grows round it
-                let full = Self::full_size(self.tall.pos, view, view.size.x - left - right, own);
+                let full = Self::full_size(self.tall.pos, laid, own);
                 let at = dvec2(card.pos.x + (card.size.x - full.x) * 0.5, card.pos.y + card.size.y - full.y);
                 cx.begin_turtle(Walk::abs_rect(card), Layout::flow_overlay());
                 let panel = self.view.widget(cx, ids!(panel));
@@ -914,8 +1073,7 @@ impl Widget for FabAiFloat {
                 let out = dvec2(GRIP_OUT, GRIP_OUT);
                 self.draw_grip.draw_abs(cx, Rect { pos: card.pos - out, size: card.size + out * 2.0 });
             } else {
-                let pill = self.view.widget(cx, ids!(pill));
-                pill.draw_walk_all(cx, scope, Walk::abs_rect(card));
+                self.draw_pill(cx, scope, card);
             }
             self.card = Some(card);
         }
@@ -967,64 +1125,83 @@ mod tests {
         assert_eq!(s.pos, 1.0);
     }
 
+    /// A view alone in its window.
+    fn laid(view: Rect, left: f64, right: f64) -> Laid {
+        Laid { view, left, right, window: view }
+    }
+
     #[test]
     fn the_card_keeps_to_the_view_and_clear_of_its_sides() {
+        let own = AiCard::default();
         let view = Rect { pos: dvec2(100.0, 60.0), size: dvec2(1200.0, 800.0) };
         for pos in [0.0, 0.4, 1.0] {
-            let card = FabAiFloat::card_at(pos, 1.0, view, NAV_W, 300.0, AiCard::default());
+            let card = FabAiFloat::card_at(pos, 1.0, laid(view, NAV_W, 300.0), own);
             assert!((card.pos.y + card.size.y - (860.0 - FOOT)).abs() < 1e-6, "stands off the view's foot: {card:?}");
             assert!((card.pos.x + card.size.x * 0.5 - 700.0).abs() < 1e-6, "centred: {card:?}");
         }
-        let pill = FabAiFloat::card_at(0.0, 1.0, view, NAV_W, 0.0, AiCard::default());
-        assert_eq!(pill.size, PILL);
-        let tall = Rect { size: dvec2(1200.0, 900.0), ..view };
-        assert_eq!(FabAiFloat::card_at(1.0, 1.0, tall, NAV_W, 0.0, AiCard::default()).size, CARD);
-        assert_eq!(FabAiFloat::card_at(1.0, 0.0, tall, NAV_W, 0.0, AiCard::default()).size, dvec2(CARD.x, CARD_EMPTY_H), "low before the first line");
+        assert_eq!(FabAiFloat::card_at(0.0, 1.0, laid(view, NAV_W, 0.0), own).size, PILL);
+        let tall = laid(Rect { size: dvec2(1200.0, 900.0), ..view }, NAV_W, 0.0);
+        assert_eq!(FabAiFloat::card_at(1.0, 1.0, tall, own).size, CARD);
+        assert_eq!(FabAiFloat::card_at(1.0, 0.0, tall, own).size, dvec2(CARD.x, CARD_EMPTY_H), "low before the first line");
         // the slice's card at the left and a side bar at the right push it, not under them
         let narrow = Rect { pos: dvec2(0.0, 0.0), size: dvec2(1000.0, 500.0) };
-        let card = FabAiFloat::card_at(1.0, 1.0, narrow, 320.0, 240.0, AiCard::default());
+        let card = FabAiFloat::card_at(1.0, 1.0, laid(narrow, 320.0, 240.0), own);
         assert!(card.pos.x >= 320.0 - 1e-6 && card.pos.x + card.size.x <= 760.0 + 1e-6, "{card:?}");
         assert!(card.size.y <= 500.0 * CARD_SHARE + 1e-6);
         // a view with no such room still holds it whole
         let small = Rect { pos: dvec2(0.0, 0.0), size: dvec2(300.0, 200.0) };
         for pos in [0.0, 1.0] {
-            let card = FabAiFloat::card_at(pos, 1.0, small, NAV_W, 240.0, AiCard::default());
+            let card = FabAiFloat::card_at(pos, 1.0, laid(small, NAV_W, 240.0), own);
             assert!(card.pos.x >= 0.0 && card.pos.x + card.size.x <= 300.0 && card.pos.y >= 0.0, "{card:?}");
         }
     }
 
     #[test]
-    fn a_drag_sizes_and_moves_the_card_and_it_stays_where_it_was_put() {
-        let view = Rect { pos: dvec2(100.0, 60.0), size: dvec2(1200.0, 800.0) };
-        let (left, right) = (NAV_W, GAP);
-        let at = |own| FabAiFloat::card_at(1.0, 1.0, view, left, right, own);
+    fn a_drag_sizes_and_moves_the_card_anywhere_in_the_window_and_it_stays_where_it_was_put() {
+        // a view with a slice card and a side bar over it, and other editors round it
+        let window = Rect { pos: dvec2(0.0, 40.0), size: dvec2(1600.0, 960.0) };
+        let laid = Laid { view: Rect { pos: dvec2(300.0, 60.0), size: dvec2(1100.0, 800.0) }, left: 320.0, right: 312.0, window };
+        let at = |own| FabAiFloat::card_at(1.0, 1.0, laid, own);
         let drag = |own: AiCard, edges: Edges, by: DVec2| {
-            FabAiFloat::dragged(own, CardDrag { edges, from: dvec2(0.0, 0.0), card: at(own) }, by, view, left, right)
+            FabAiFloat::dragged(own, CardDrag { edges, from: dvec2(0.0, 0.0), card: at(own) }, by, laid)
         };
         let near = |a: Rect, b: Rect| (a.pos - b.pos).length() < 1e-6 && (a.size - b.size).length() < 1e-6;
         let start = at(AiCard::default());
 
-        // the bar moves it, whole
+        // the bar moves it, whole and at once: over the side bar, the slice card, and past the view
+        for by in [dvec2(-150.0, -200.0), dvec2(300.0, -100.0), dvec2(-560.0, 60.0), dvec2(1.0, 0.0)] {
+            let moved = drag(AiCard::default(), Edges::default(), by);
+            assert!(near(at(moved), Rect { pos: start.pos + by, size: start.size }), "{by:?}: {moved:?}");
+        }
         let moved = drag(AiCard::default(), Edges::default(), dvec2(-150.0, -200.0));
-        assert!(near(at(moved), Rect { pos: start.pos - dvec2(150.0, 200.0), size: start.size }), "{moved:?}");
+        let from = at(moved);
         // an edge moves alone
         let wide = drag(moved, Edges { left: true, ..Default::default() }, dvec2(-60.0, 40.0));
-        assert!(near(at(wide), Rect { pos: at(moved).pos - dvec2(60.0, 0.0), size: start.size + dvec2(60.0, 0.0) }), "{wide:?}");
+        assert!(near(at(wide), Rect { pos: from.pos - dvec2(60.0, 0.0), size: from.size + dvec2(60.0, 0.0) }), "{wide:?}");
         assert_eq!(wide.height, None, "its height still follows the conversation");
         let corner = drag(moved, Edges { right: true, bottom: true, ..Default::default() }, dvec2(30.0, 50.0));
-        assert!(near(at(corner), Rect { pos: at(moved).pos, size: start.size + dvec2(30.0, 50.0) }), "{corner:?}");
-        // never out of the view nor smaller than it can be
-        for by in [dvec2(5000.0, 5000.0), dvec2(-5000.0, -5000.0)] {
-            for edges in [Edges::default(), Edges { left: true, top: true, ..Default::default() }, Edges { right: true, bottom: true, ..Default::default() }] {
-                let card = at(drag(moved, edges, by));
-                assert!(card.pos.x >= view.pos.x + left - 1e-6 && card.pos.x + card.size.x <= view.pos.x + view.size.x - right + 1e-6, "{card:?}");
-                assert!(card.pos.y >= view.pos.y + GAP - 1e-6 && card.pos.y + card.size.y <= view.pos.y + view.size.y - GAP + 1e-6, "{card:?}");
+        assert!(near(at(corner), Rect { pos: from.pos, size: from.size + dvec2(30.0, 50.0) }), "{corner:?}");
+        // it reaches every corner of the window, never past it, nor smaller than it can be
+        let (lo, hi) = (window.pos + dvec2(RIM, RIM), window.pos + window.size - dvec2(RIM, RIM));
+        for (x, y) in [(5000.0, 5000.0), (-5000.0, -5000.0), (5000.0, -5000.0), (-5000.0, 5000.0)] {
+            let card = at(drag(moved, Edges::default(), dvec2(x, y)));
+            let want = dvec2(if x < 0.0 { lo.x } else { hi.x - from.size.x }, if y < 0.0 { lo.y } else { hi.y - from.size.y });
+            assert!(near(card, Rect { pos: want, size: from.size }), "{card:?}");
+            for edges in [Edges { left: true, top: true, ..Default::default() }, Edges { right: true, bottom: true, ..Default::default() }] {
+                let card = at(drag(moved, edges, dvec2(x, y)));
+                assert!(card.pos.x >= lo.x - 1e-6 && card.pos.x + card.size.x <= hi.x + 1e-6, "{card:?}");
+                assert!(card.pos.y >= lo.y - 1e-6 && card.pos.y + card.size.y <= hi.y + 1e-6, "{card:?}");
                 assert!(card.size.x >= CARD_LEAST.x - 1e-6 && card.size.y >= CARD_LEAST.y - 1e-6, "{card:?}");
             }
         }
-        // folded, the pill stands on the same foot
-        let pill = FabAiFloat::card_at(0.0, 1.0, view, left, right, moved);
-        assert!((pill.pos.y + pill.size.y - (at(moved).pos.y + at(moved).size.y)).abs() < 1e-6);
+        // folded, the pill stands on the same foot, centred on the card
+        let pill = FabAiFloat::card_at(0.0, 1.0, laid, moved);
+        assert!((pill.pos.y + pill.size.y - (from.pos.y + from.size.y)).abs() < 1e-6);
+        assert!((pill.center().x - from.center().x).abs() < 1e-6);
+        // a smaller window keeps it whole
+        let small = Laid { view: Rect { pos: dvec2(0.0, 0.0), size: dvec2(300.0, 180.0) }, left: 0.0, right: 0.0, window: Rect { pos: dvec2(0.0, 0.0), size: dvec2(300.0, 180.0) } };
+        let card = FabAiFloat::card_at(1.0, 1.0, small, moved);
+        assert!(card.pos.x >= 0.0 && card.pos.y >= 0.0 && card.pos.x + card.size.x <= 300.0 && card.pos.y + card.size.y <= 180.0, "{card:?}");
     }
 
     #[test]

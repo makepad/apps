@@ -231,16 +231,19 @@ pub fn save_part_side_w(width: f64) {
 }
 
 /// The AI chat's size and place as the person dragged it: width, height, and how far right and
-/// down of its own place; a `-` for a size left alone.
+/// down of the 3D view's bottom centre; a `-` for what they left alone.
 fn parse_ai_card(value: &str) -> AiCard {
     let mut at = value.split_whitespace().map(|n| n.parse::<f64>().ok().filter(|n| n.is_finite()));
     let mut next = || at.next().flatten();
-    AiCard { width: next(), height: next(), shift: makepad_math::dvec2(next().unwrap_or(0.0), next().unwrap_or(0.0)) }
+    let (width, height) = (next(), next());
+    // (no shift at all: a chat never moved, as it was once written)
+    let shift = next().zip(next()).filter(|at| *at != (0.0, 0.0)).map(|(x, y)| makepad_math::dvec2(x, y));
+    AiCard { width, height, shift }
 }
 
 pub fn save_ai_card(card: AiCard) {
-    let size = |n: Option<f64>| n.map_or("-".to_string(), |n| format!("{n:.0}"));
-    save("ai_card", &format!("{} {} {:.0} {:.0}", size(card.width), size(card.height), card.shift.x, card.shift.y));
+    let own = |n: Option<f64>| n.map_or("-".to_string(), |n| format!("{n:.0}"));
+    save("ai_card", &format!("{} {} {} {}", own(card.width), own(card.height), own(card.shift.map(|s| s.x)), own(card.shift.map(|s| s.y))));
 }
 
 /// The wheel zooms the other way (Settings › Invert zoom wheel).
@@ -515,7 +518,7 @@ mod tests {
         save_nav(NavScheme::Blender);
         save_invert_wheel(true);
         save_part_side_w(420.0);
-        let ai_card = AiCard { width: Some(520.0), height: None, shift: makepad_math::dvec2(-40.0, -120.0) };
+        let ai_card = AiCard { width: Some(520.0), height: None, shift: Some(makepad_math::dvec2(-40.0, -120.0)) };
         save_ai_card(ai_card);
         save_code(false, Some(520.0));
         save_look(PartLook::Mesh);

@@ -1180,6 +1180,10 @@ the line's context, what each covers. `fab.annotations` gives the marks now and 
 line (`{line: 3}` in full), with the camera of the picture, so the pixels of `outline_px` mean
 something to `fab.pick`.
 
+The line says each mark where it is meant: in "make @mark1 round and leave @mark2 as it is", `@mark1`
+is mark 1 and `@mark2` mark 2. Read each mention in its place in the sentence: the words round it say
+what to do with what that mark covers.
+
 A mark is pointing, not an instruction. When a circle covers several solids, the first (largest share, also `most_likely`) is what the person most likely meant; the others are neighbours caught in the ring. Say which you took. A circle means everything visible inside it (the covered
 solids and nodes come with their share of the circle's hits); an open stroke what is under the line; a
 dot that point. A mark that covers nothing says so: ask what they meant. Before a change you cannot

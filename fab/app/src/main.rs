@@ -3656,6 +3656,8 @@ impl App {
         if let Some(at) = self.mark_calls.iter().position(|c| c.0 == done.id) {
             let (_, mark) = self.mark_calls.remove(at);
             fab::tools::annotate::resolved(mark, marks::resolved(&self.state, done.ok, &done.text));
+            // (the chat puts it in the line)
+            cx.new_next_frame();
             fab::ui::redraw(cx, &[ids!(tool_overlay)]);
         }
         // A colour picture put on the plate is framed on its face (further down), not as a plate
@@ -11985,6 +11987,7 @@ impl ChatHost for App {
         if let (Some(text), true) = (&self.mark_text, fab::tools::annotate::count() > 0) {
             target.context.push_str("\n");
             target.context.push_str(text);
+            target.context.push_str("\nIn the person's line @mark1 stands for mark 1, and so on: the words round it say what they mean there.");
         }
         for (i, notice) in self.state.ui.notices.iter().enumerate() {
             target.context.push_str(if i == 0 { "\nThe views say now: " } else { "; " });
@@ -12018,7 +12021,7 @@ impl ChatHost for App {
     }
 
     fn chat_marks(&mut self, _cx: &mut Cx) -> Option<makepad_app_aichat::MarksUi> {
-        Some(makepad_app_aichat::MarksUi { offered: true, on: self.state.ui.marker, count: fab::tools::annotate::count(), resolving: fab::tools::annotate::resolving() })
+        Some(makepad_app_aichat::MarksUi { offered: true, on: self.state.ui.marker, count: fab::tools::annotate::unsent(), resolving: fab::tools::annotate::resolving() })
     }
 
     fn chat_marker(&mut self, cx: &mut Cx, on: bool) {

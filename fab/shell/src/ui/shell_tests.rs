@@ -1718,6 +1718,18 @@
         assert!(foot <= vp.pos.y + vp.size.y && foot > vp.pos.y + vp.size.y - 60.0, "{pill:?} in {vp:?}");
         let chat_uid = test.root.borrow::<FabShell>().unwrap().ai_panel(&mut test.cx).expect("resident while folded").widget_uid();
 
+        // The composer's attach and send buttons stand on it, at its ends.
+        {
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            let chat = shell.ai_panel(&mut test.cx).unwrap();
+            let at = |id| chat.widget(&test.cx, id).area().rect(&test.cx);
+            let (attach, send) = (at(ids!(attach_button)), at(ids!(send_button)));
+            for tool in [attach, send] {
+                assert!(tool.size.x > 0.0 && pill.contains(tool.pos) && pill.contains(tool.pos + tool.size), "{tool:?} in {pill:?}");
+            }
+            assert!(attach.center().x < pill.pos.x + 40.0 && send.center().x > pill.pos.x + pill.size.x - 40.0, "{attach:?} {send:?}");
+        }
+
         // A press on it unfolds it, smoothly and off its foot.
         let mut got = send(&mut test, down(pill.center(), 1.0));
         got.extend(send(&mut test, up(pill.center(), 1.05)));
@@ -1754,7 +1766,7 @@
         assert_eq!(test.state.borrow().ui.ai_card, Default::default(), "a press alone moves nothing");
         // Dragged, it stands where the person put it, and folds to there.
         let shift = dvec2(-30.0, -60.0);
-        test.state.borrow_mut().ui.ai_card = crate::ui::ai_panel::AiCard { width: Some(500.0), height: None, shift };
+        test.state.borrow_mut().ui.ai_card = crate::ui::ai_panel::AiCard { width: Some(500.0), height: None, shift: Some(shift) };
         test.root.redraw(&mut test.cx);
         test.draw_incremental(size);
         let put = card(&test);
@@ -1765,6 +1777,23 @@
         test.draw_incremental(size);
         assert_eq!(card(&test), open);
 
+        // The wheel over it is the chat's, not what it covers.
+        let ev = Event::Scroll(makepad_widgets_core::event::ScrollEvent {
+            window_id: WindowId(1, 1),
+            scroll: dvec2(0.0, 40.0),
+            abs: open.center(),
+            modifiers: Default::default(),
+            handled_x: Default::default(),
+            handled_y: Default::default(),
+            is_mouse: true,
+            time: 3.8,
+            phase: makepad_widgets_core::studio::ScrollPhase::None,
+        });
+        {
+            let mut s = test.state.borrow_mut();
+            test.root.handle_event(&mut test.cx, &ev, &mut Scope::with_data(&mut *s));
+        }
+        assert!(matches!(&ev, Event::Scroll(e) if e.handled_x.get() && e.handled_y.get()));
         // A press on the card is the chat's; one on the 3D view folds it.
         let got = send(&mut test, down(dvec2(open.center().x, open.pos.y + 90.0), 4.0));
         assert!(got.is_empty(), "{got:?}");

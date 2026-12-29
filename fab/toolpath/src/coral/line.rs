@@ -10,6 +10,7 @@
 //! of its own lobe. A short piece the part cuts off, apart from its stem's main line, is dropped.
 //! The crowns grow from the leaf stems' last layers, given as seeds.
 
+use super::cells::{cell_of, cells_of, Cell, KeyMap};
 use super::material::{Role, SupportPath};
 use super::plan::{Plan, P2, FOLLOW};
 use super::stem::N;
@@ -397,28 +398,21 @@ impl Near {
 /// The lines printed so far on a layer, in cells, to keep the next ones a bead off them.
 #[derive(Default)]
 pub struct Beside {
-    cells: std::collections::HashMap<(i64, i64), Vec<(P2, P2)>>,
+    cells: KeyMap<Cell, Vec<(P2, P2)>>,
 }
 
 impl Beside {
-    fn cell(p: P2) -> (i64, i64) {
-        ((p.0 / NEAR_CELL).floor() as i64, (p.1 / NEAR_CELL).floor() as i64)
-    }
-
     pub fn add(&mut self, pts: &[P2]) {
         for s in pts.windows(2) {
-            let (a, b) = (Self::cell(s[0]), Self::cell(s[1]));
-            for j in a.1.min(b.1)..=a.1.max(b.1) {
-                for i in a.0.min(b.0)..=a.0.max(b.0) {
-                    self.cells.entry((i, j)).or_default().push((s[0], s[1]));
-                }
+            for c in cells_of(s[0], s[1], NEAR_CELL) {
+                self.cells.entry(c).or_default().push((s[0], s[1]));
             }
         }
     }
 
     /// Whether some line lies within `d` (mm, at most a cell) of `p`.
     pub fn within(&self, p: P2, d: f64) -> bool {
-        let (ci, cj) = Self::cell(p);
+        let (ci, cj) = cell_of(p, NEAR_CELL);
         (cj - 1..=cj + 1).any(|j| (ci - 1..=ci + 1).any(|i| self.cells.get(&(i, j)).is_some_and(|v| v.iter().any(|&(a, b)| dist(foot(a, b, p), p) < d))))
     }
 }

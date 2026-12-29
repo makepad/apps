@@ -2,8 +2,8 @@
 //! prototype's measures): its filament, its print time on a simple printer, and the worst wobble
 //! the nozzle's side push gives any layer of it while that layer prints.
 
+use super::cells::{cell_of, cells_of, groups, Grid};
 use super::material::SupportPath;
-use std::collections::HashMap;
 
 /// The filament's density (g/mm3).
 const DENSITY: f64 = 1.24e-3;
@@ -118,41 +118,29 @@ pub fn section(paths: &[(&[(f64, f64)], f64)]) -> f64 {
 /// A layer's paths in cells, to find which come near a point.
 struct Cells {
     cell: f64,
-    map: HashMap<(i64, i64), Vec<(usize, (f64, f64), (f64, f64))>>,
+    grid: Grid<(usize, (f64, f64), (f64, f64))>,
 }
 
 impl Cells {
     fn new(paths: &[Vec<(f64, f64)>], cell: f64) -> Cells {
-        let mut map: HashMap<(i64, i64), Vec<_>> = HashMap::new();
+        let mut put = Vec::new();
         for (i, v) in paths.iter().enumerate() {
             for s in v.windows(2) {
-                let (a, b) = (s[0], s[1]);
-                let (i0, i1) = ((a.0.min(b.0) / cell).floor() as i64, (a.0.max(b.0) / cell).floor() as i64);
-                let (j0, j1) = ((a.1.min(b.1) / cell).floor() as i64, (a.1.max(b.1) / cell).floor() as i64);
-                for ci in i0..=i1 {
-                    for cj in j0..=j1 {
-                        map.entry((ci, cj)).or_default().push((i, a, b));
-                    }
-                }
+                put.extend(cells_of(s[0], s[1], cell).map(|c| (c, (i, s[0], s[1]))));
             }
         }
-        Cells { cell, map }
+        Cells { cell, grid: Grid::new(put) }
     }
 
     /// The paths with a segment within `d` (mm) of `p`.
     fn near(&self, p: (f64, f64), d: f64, out: &mut Vec<usize>) {
         let r = (d / self.cell).ceil() as i64;
-        let (i0, j0) = ((p.0 / self.cell).floor() as i64, (p.1 / self.cell).floor() as i64);
-        for ci in i0 - r..=i0 + r {
-            for cj in j0 - r..=j0 + r {
-                for &(i, a, b) in self.map.get(&(ci, cj)).map_or(&[][..], |v| &v[..]) {
-                    let (vx, vy, wx, wy) = (b.0 - a.0, b.1 - a.1, p.0 - a.0, p.1 - a.1);
-                    let l2 = vx * vx + vy * vy;
-                    let t = if l2 > 1e-18 { ((wx * vx + wy * vy) / l2).clamp(0.0, 1.0) } else { 0.0 };
-                    if (wx - vx * t).hypot(wy - vy * t) <= d && !out.contains(&i) {
-                        out.push(i);
-                    }
-                }
+        for (i, a, b) in self.grid.around(cell_of(p, self.cell), r) {
+            let (vx, vy, wx, wy) = (b.0 - a.0, b.1 - a.1, p.0 - a.0, p.1 - a.1);
+            let l2 = vx * vx + vy * vy;
+            let t = if l2 > 1e-18 { ((wx * vx + wy * vy) / l2).clamp(0.0, 1.0) } else { 0.0 };
+            if (wx - vx * t).hypot(wy - vy * t) <= d && !out.contains(&i) {
+                out.push(i);
             }
         }
     }
@@ -224,14 +212,14 @@ fn columns(layers: &[Vec<SupportPath>], z: &[f64], h: &[f64], reach: f64) -> Col
                 }
             }
         }
-        let roots: Vec<usize> = (0..v.len()).map(|i| find(&mut id, i)).collect();
-        let mut index: HashMap<usize, usize> = HashMap::new();
-        let col: Vec<usize> = roots.iter().map(|&r| { let n = index.len(); *index.entry(r).or_insert(n) }).collect();
-        let mut members: Vec<Vec<(&[(f64, f64)], f64)>> = vec![Vec::new(); index.len()];
-        for (i, &c) in col.iter().enumerate() {
-            members[c].push((&v[i][..], l[i].width));
+        let members = groups(v.len(), |i| find(&mut id, i));
+        let mut col = vec![0; v.len()];
+        for (c, m) in members.iter().enumerate() {
+            for &i in m {
+                col[i] = c;
+            }
         }
-        let inertia: Vec<f64> = members.iter().map(|m| section(m)).collect();
+        let inertia: Vec<f64> = members.iter().map(|m| section(&m.iter().map(|&i| (&v[i][..], l[i].width)).collect::<Vec<_>>())).collect();
         cols.push((col, inertia));
         pts.push(v);
         cells.push(c);
@@ -244,7 +232,8 @@ fn columns(layers: &[Vec<SupportPath>], z: &[f64], h: &[f64], reach: f64) -> Col
             down.push(vec![None; n]);
             continue;
         }
-        let mut hits: Vec<HashMap<usize, usize>> = vec![HashMap::new(); n];
+        // Each path of a column that comes near a path of one under it, as those two columns.
+        let mut hits: Vec<(usize, usize)> = Vec::new();
         let mut near = Vec::new();
         for (i, p) in pts[k].iter().enumerate() {
             let mut below: Vec<usize> = Vec::new();
@@ -258,10 +247,19 @@ fn columns(layers: &[Vec<SupportPath>], z: &[f64], h: &[f64], reach: f64) -> Col
                 }
             }
             for j in below {
-                *hits[cols[k].0[i]].entry(cols[k - 1].0[j]).or_default() += 1;
+                hits.push((cols[k].0[i], cols[k - 1].0[j]));
             }
         }
-        down.push(hits.iter().map(|m| m.iter().max_by_key(|&(c, n)| (*n, std::cmp::Reverse(*c))).map(|(&c, _)| c)).collect());
+        // The one it comes near most often, the first of equals.
+        hits.sort_unstable();
+        let mut most: Vec<(usize, Option<usize>)> = vec![(0, None); n];
+        for run in hits.chunk_by(|a, b| a == b) {
+            let (c, under) = run[0];
+            if run.len() > most[c].0 {
+                most[c] = (run.len(), Some(under));
+            }
+        }
+        down.push(most.into_iter().map(|m| m.1).collect());
     }
     let wob: Vec<Vec<f64>> = (0..layers.len()).map(|k| {
         (0..cols[k].1.len()).map(|c| {

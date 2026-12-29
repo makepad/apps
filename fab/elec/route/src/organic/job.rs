@@ -142,7 +142,7 @@ use crate::progress::{JobPhase, Progress};
 use crate::solution::{RouteMetrics, RouteSolution};
 use crate::solvers;
 use crate::verify::{new_pieces, verify};
-use crate::world::World;
+use crate::world::{IdMap, World};
 use fab_elec_board::{Anchor, Board, BoardOp, Flash, IndexChange, Item, ItemKind, Origin, RuleMatrix, Tent, Track, Via, ViaKind};
 use fab_elec_circuit::ViaSize;
 use fab_elec_core::{BBox, ItemId, LayerId, NetId, Nm, OnTrack, Path, Seg, P};
@@ -729,8 +729,8 @@ pub(super) type NetCopper = (Vec<usize>, Vec<usize>);
 /// derives them from trace ids and via tags; the judge allocates or keeps its accepted ids.
 #[derive(Default)]
 pub(super) struct Fresh {
-    pub traces: BTreeMap<i32, ItemId>,
-    pub vias: BTreeMap<usize, ItemId>,
+    pub traces: IdMap<i32, ItemId>,
+    pub vias: IdMap<usize, ItemId>,
 }
 
 /// What a lift reads besides the relaxer's board, built once per job (and once more by the
@@ -744,10 +744,10 @@ pub(super) struct Lift<'a> {
     board: &'a Board,
     /// The Fab item of each port trace id (the adapter's traces, then the traces a rebase
     /// takes from the accepted state), and the net (port index) that trace was on.
-    traces: BTreeMap<i32, ItemId>,
-    trace_net: BTreeMap<i32, i32>,
-    /// The port trace id of each Fab track in `traces`.
-    trace_ix: BTreeMap<ItemId, i32>,
+    traces: IdMap<i32, ItemId>,
+    trace_net: IdMap<i32, i32>,
+    /// The port trace id of each Fab track in `traces` (the largest of several).
+    trace_ix: IdMap<ItemId, i32>,
     /// Fab via ids by tag: adapter vias, then pass-added vias carried by the rebase.
     vias: Vec<ItemId>,
     /// The net of each via table entry still present on the applied board, for the tag walk.
@@ -756,7 +756,7 @@ pub(super) struct Lift<'a> {
     pads: Vec<PadSrc>,
     pub(super) layers: Vec<LayerId>,
     /// `grid.add` index of each grid item.
-    grid_ix: BTreeMap<ItemId, usize>,
+    grid_ix: IdMap<ItemId, usize>,
     /// The nets with grid copper (the port's net index), each with its pad-group count before
     /// the relaxing.
     nets: BTreeMap<i32, i32>,
@@ -764,18 +764,18 @@ pub(super) struct Lift<'a> {
     /// lift, so every partial and the result keep their grid copper.
     poured: BTreeSet<i32>,
     /// Each grid track's own two ends.
-    own: BTreeMap<ItemId, [End; 2]>,
+    own: IdMap<ItemId, [End; 2]>,
     /// Each net's grid track ends, by x then y (ties in grid order).
-    ends: BTreeMap<i32, Vec<End>>,
+    ends: IdMap<i32, Vec<End>>,
     /// Each net's grid track widths: the port's width bits and the width.
-    widths: BTreeMap<i32, Vec<(u32, Nm)>>,
+    widths: IdMap<i32, Vec<(u32, Nm)>>,
     /// Each net's missing connections (ratsnest lines) with the grid solution applied, made by the
     /// first connectivity check.
     lines: OnceCell<BTreeMap<NetId, usize>>,
     /// The base of derived ids: even offsets for traces, odd offsets for fresh-tagged vias.
     fresh: u32,
     /// Each problem net's via size (port net index), for the vias a pass adds.
-    net_via: BTreeMap<i32, ViaSize>,
+    net_via: IdMap<i32, ViaSize>,
 }
 
 impl<'a> Lift<'a> {
@@ -825,9 +825,9 @@ impl<'a> Lift<'a> {
         fresh: u32,
     ) -> Lift<'a> {
         let mut nets = BTreeMap::new();
-        let mut own = BTreeMap::new();
-        let mut ends: BTreeMap<i32, Vec<End>> = BTreeMap::new();
-        let mut widths: BTreeMap<i32, Vec<(u32, Nm)>> = BTreeMap::new();
+        let mut own = IdMap::default();
+        let mut ends: IdMap<i32, Vec<End>> = IdMap::default();
+        let mut widths: IdMap<i32, Vec<(u32, Nm)>> = IdMap::default();
         for it in &grid.add {
             match it {
                 Item::Track(t) => {
@@ -851,14 +851,19 @@ impl<'a> Lift<'a> {
             *groups = net_pad_groups(ob, *n, None, GROUP_TOL_MM);
         }
         let Ids { traces, trace_net, vias, pads, layers } = ids;
-        let via_nets: BTreeMap<ItemId, i32> = board.vias.iter().map(|v| (v.id, v.net.0 as i32)).collect();
+        let via_nets: IdMap<ItemId, i32> = board.vias.iter().map(|v| (v.id, v.net.0 as i32)).collect();
         let via_net = vias.iter().map(|id| via_nets.get(id).copied()).collect();
+        // A Fab track under several port ids answers with the largest.
+        let mut trace_ix: IdMap<ItemId, i32> = IdMap::default();
+        for (&port, &id) in &traces {
+            trace_ix.entry(id).and_modify(|p| *p = port.max(*p)).or_insert(port);
+        }
         Lift {
             problem,
             basis,
             grid,
             board,
-            trace_ix: traces.iter().map(|(port, id)| (*id, *port)).collect(),
+            trace_ix,
             traces,
             trace_net,
             vias,
@@ -1179,7 +1184,7 @@ impl<'a> Lift<'a> {
 
     /// Each trace of `c` (net copper in `ob`) with the Fab id its lift gives it: kept, or from
     /// `fresh`; port id, Fab id and net.
-    pub(super) fn ports(&self, ob: &OBoard, c: &NetCopper, fresh: &BTreeMap<i32, ItemId>) -> Vec<(i32, ItemId, i32)> {
+    pub(super) fn ports(&self, ob: &OBoard, c: &NetCopper, fresh: &IdMap<i32, ItemId>) -> Vec<(i32, ItemId, i32)> {
         c.1.iter()
             .filter_map(|&ti| {
                 let tr = &ob.traces[ti];
@@ -1403,8 +1408,8 @@ impl<'a> Lift<'a> {
 
 /// The id tables of a lift (see `Lift`).
 struct Ids {
-    traces: BTreeMap<i32, ItemId>,
-    trace_net: BTreeMap<i32, i32>,
+    traces: IdMap<i32, ItemId>,
+    trace_net: IdMap<i32, i32>,
     vias: Vec<ItemId>,
     pads: Vec<PadSrc>,
     layers: Vec<LayerId>,

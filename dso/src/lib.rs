@@ -840,6 +840,7 @@ impl AppMain for App {
         log_window::script_mod(vm);
         safe_mode::script_mod(vm);
         splash_api::install(vm);
+        panels::instrument_styles(vm);
         self::script_mod(vm)
     }
 

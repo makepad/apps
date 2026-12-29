@@ -7,7 +7,7 @@ use mod.dso.panel_styles.*
 let PaneChip = SignalChoice{height: 42 draw_text.text_style: theme.font_bold{font_size: 12}
     draw_bg +: {main: instance(0.0) pixel: fn(){
         let size = self.rect_size
-        let face = key_face(self.pos, size, self.draw_pass.dpi_factor, 6.0, 1.0, self.active, self.hover, self.down, self.disabled, self.theme_glass, self.signal)
+        let face = key_face(self.pos, size, self.draw_pass.dpi_factor, 6.0, 1.0, self.active, self.hover, self.down, self.disabled, self.theme_glass, self.signal, self.theme_style, self.theme_aux)
         let sdf = Sdf2d.viewport_px(self.pos * size, self.draw_pass.dpi_factor)
         sdf.box(size.x * 0.5 - 17.0, size.y - 8.0, 34.0, 3.0, 1.5)
         sdf.fill(vec4(#x0b1016.rgb, self.main))

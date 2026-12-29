@@ -299,9 +299,8 @@ impl DsoPlot {
             faces[6] = Some(rectangle(pane.pos.x + pane.size.x - compact_action_w, pane.pos.y,
                 compact_action_w, pane.size.y));
         }
-        let paper = self.applied_theme == Some(crate::display_appearance::Theme::Paper);
         let prism = self.applied_theme == Some(crate::display_appearance::Theme::Unicorn);
-        let glass = if paper { Vec4f::from_u32(0x473e30ff) } else { self.grid_color };
+        let glass = self.applied_theme.filter(|theme| theme.is_light()).map_or(self.grid_color, |theme| theme.control_colors().0);
         self.draw_meter_key.begin_many_instances(cx);
         for (i, face) in faces.iter().enumerate() {
             let Some(face) = *face else { continue };

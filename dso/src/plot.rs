@@ -490,6 +490,241 @@ script_mod! {
             pixel: fn() { return self.image.sample(self.pos) * self.color.a }
         }
     }
+    // The displays of the sci-fi themes. Each has its own glass under one calibrated graticule of
+    // ten by eight divisions, whose lines fall on the same pixels as the classic one's.
+    set_type_default() do #(DrawPlotTheme::script_shader(vm)){
+        ..mod.draw.DrawQuad
+        // One physical pixel at the signed distance 0 from a line.
+        rule: fn(d: vec2) -> vec2 {
+            return vec2(1.0) - step(vec2(0.5), abs(d * self.draw_pass.dpi_factor - vec2(0.25)))
+        }
+        // A smooth hairline, for curves and slopes.
+        hair: fn(d: float) -> float { return clamp(1.15 - abs(d) * self.draw_pass.dpi_factor, 0.0, 1.0) }
+        comb: fn(p: vec2, pitch: float) -> float {
+            let span = vec2(1.0, 1.732051)
+            let at = p / pitch
+            let a = abs(fract(at / span) - vec2(0.5)) * span
+            let b = abs(fract(at / span + vec2(0.5)) - vec2(0.5)) * span
+            let q = if dot(a, a) < dot(b, b) { a } else { b }
+            return smoothstep(0.445, 0.5, max(q.x, dot(q, vec2(0.5, 0.8660254))))
+        }
+        pixel: fn() {
+            let size = self.rect_size
+            let p = self.pos * size
+            let v = p - size * 0.5
+            let m = abs(v)
+            let q = min(p, size - p)
+            let e = min(q.x, q.y)
+            let cell = size / vec2(10.0, 8.0)
+            // Distances to the nearest line of the divisions, and of their fifths.
+            let major = (fract(v / cell + vec2(0.5)) - vec2(0.5)) * cell
+            let minor = (fract(v / cell * 5.0 + vec2(0.5)) - vec2(0.5)) * cell * 0.2
+            let g = abs(major)
+            let lines = self.rule(major)
+            let fifths = self.rule(minor)
+            let centre = self.rule(v)
+            let grid = max(lines.x, lines.y)
+            let node = max(g.x, g.y)
+            // Fine marks would run together in the small previews.
+            let fine = smoothstep(110.0, 260.0, size.y)
+            // A thumbnail keeps the glass and the divisions alone, so that its label can be read.
+            let room = smoothstep(60.0, 110.0, size.y)
+            let dots = fifths.x * fifths.y * fine
+            let bright = 2.0 * self.grid_strength
+            let full = step(1.5, self.grid_mode) * bright
+            let axes = step(0.5, self.grid_mode) * bright
+            let ticks = max(fifths.x * step(m.y, 3.0), fifths.y * step(m.x, 3.0)) * fine
+            let a = self.accent.rgb
+            let b = self.aux.rgb
+            // The glass, the weight of the divisions, and the theme's own marks on them.
+            var c = self.surface.rgb
+            var weight = 1.0
+            var spark = a
+            var marks = 0.0
+            if self.style < 10.5 {
+                if self.style < 5.5 {
+                    if self.style < 2.5 {
+                        if self.style < 1.5 {
+                            // Enterprise: periwinkle glass, stippled fifths and a segmented rail at the left.
+                            c = c + b * 0.040 * (1.0 - self.pos.y)
+                            let hue = if self.pos.y < 0.34 { a } else if self.pos.y < 0.66 { b } else { vec3(0.91, 0.53, 0.83) }
+                            let gap = min(abs(self.pos.y - 0.34), abs(self.pos.y - 0.66)) * size.y
+                            c = mix(c, hue, step(p.x, 2.5) * step(1.5, gap) * 0.80 * room)
+                            spark = b
+                            marks = max(dots * 0.42, step(node, 1.5) * 0.75)
+                        } else {
+                            // Tactical: range rings with aiming notches over scanned glass.
+                            let turn = length(v)
+                            let ring = self.hair(min(abs(turn - cell.y), abs(turn - 2.0 * cell.y)))
+                            c = c + b * (0.018 * step(0.75, fract(p.y * 0.25)) + 0.05 * smoothstep(0.55, 1.0, length(v / size) * 1.41))
+                            spark = b
+                            marks = max(max(ring * (0.30 + 0.45 * step(min(m.x, m.y), 9.0)), step(node, 4.5) * grid * 0.85), dots * 0.26)
+                        }
+                    } else if self.style < 3.5 {
+                        // Holodeck: a photon lattice with bright crossings and a faint net behind it.
+                        let turn = v / cell
+                        let net = self.hair((fract(turn.x + turn.y + 0.5) - 0.5) * cell.y * 0.7071)
+                        let near = min(g.x, g.y)
+                        c = c + a * 0.02 * (1.0 - self.pos.y)
+                        marks = 0.46 / (1.0 + node * node * 0.40) + 0.075 / (1.0 + near * near * 0.14) + net * 0.10 * fine
+                    } else if self.style < 4.5 {
+                        // Klingon: a mesh of disruptor chevrons, clawed at the crossings.
+                        let tooth = (fract((v.x - m.y * 0.57735) / cell.x + 0.5) - 0.5) * cell.x * 0.8660254
+                        let claw = step(node, 7.0) * self.hair((g.x - g.y * 0.57735) * 0.8660254)
+                        c = c + b * 0.055 * smoothstep(0.30, 0.0, q.y / size.y)
+                        spark = vec3(0.27, 0.94, 0.55)
+                        marks = max(self.hair(tooth) * 0.12, claw * 0.60 * fine)
+                        weight = 0.85
+                    } else {
+                        // Oblivion: survey crosses round a punctured sight.
+                        let sight = min(34.0, size.y * 0.17)
+                        let ring = self.hair(length(v) - sight) * step(6.0, min(m.x, m.y))
+                        c = c + a * 0.035 * (1.0 - self.pos.y)
+                        spark = b
+                        marks = max(max(grid * step(node, 5.0) * 0.62, dots * 0.24), ring * 0.42)
+                        weight = 0.72
+                    }
+                } else if self.style < 7.5 {
+                    if self.style < 6.5 {
+                        // Rocinante: polar ranges and bearings over the divisions.
+                        let turn = length(v)
+                        let ring = self.hair((fract(turn / cell.y + 0.5) - 0.5) * cell.y)
+                        let low = min(m.x, m.y)
+                        let high = max(m.x, m.y)
+                        let spoke = self.hair(min(0.7071 * (high - low), abs(0.92388 * low - 0.38268 * high)))
+                        c = c + vec3(0.22, 0.84, 0.77) * 0.022
+                        c = mix(c, b, step(q.x, 4.0) * step(g.y, 3.0) * 0.70 * room)
+                        spark = vec3(0.22, 0.84, 0.77)
+                        marks = max(ring * 0.24, spoke * (0.09 + 0.22 * step(0.5, ring)))
+                    } else {
+                        // Tron: a mirrored horizon in perspective, with glowing crossings.
+                        let depth = max(0.12, m.y / size.y * 2.0)
+                        let floor_at = vec2(v.x / cell.x, 4.0) / depth
+                        let far = abs(fract(floor_at + vec2(0.5)) - vec2(0.5)) * cell.x * depth
+                        let plane = self.hair(min(far.x, far.y * depth))
+                        c = c + b * plane * depth * depth * 0.14 * fine
+                        let near = min(g.x, g.y)
+                        marks = max(0.62 / (1.0 + node * node * 0.30), 0.16 / (1.0 + near * near))
+                    }
+                } else if self.style < 8.5 {
+                    // Stark: split annuli round the origin and a gold tracking arc.
+                    let turn = length(v)
+                    let unit = min(size.x, size.y)
+                    let split = step(6.0, min(min(m.x, m.y), abs(m.x - m.y) * 0.7071))
+                    let bands = max(self.hair(turn - unit * 0.32), self.hair(turn - unit * 0.415))
+                    let arc = self.hair(max(abs(turn - unit * 0.34) - 0.8, 0.0)) * step(unit * 0.20, m.x)
+                    c = c + a * 0.055 * max(0.0, 1.0 - turn / (unit * 0.62))
+                    c = mix(c, b, arc * split * 0.50 * axes * 0.5)
+                    marks = max(bands * split * 0.36, dots * 0.28)
+                    weight = 0.80
+                } else if self.style < 9.5 {
+                    // Nostromo: green phosphor behind scan lines.
+                    c = (c + a * 0.055) * (1.0 - 0.85 * dot(v / size, v / size)) * (0.86 + 0.14 * step(0.33, fract(p.y / 3.0)))
+                    marks = max(dots * 0.42, grid * 0.06)
+                } else {
+                    // Spinner: broken magenta lines and cyan crossings on a violet dusk.
+                    let dash = step(0.48, fract((p.x + p.y) * 0.14))
+                    c = (c + vec3(0.27, 0.22, 0.37) * (0.20 - 0.17 * self.pos.y)) * (0.92 + 0.08 * step(0.5, fract(p.y * 0.5)))
+                    let cross = grid * step(node, 5.0)
+                    spark = mix(b, vec3(0.39, 0.92, 1.0), step(0.5, cross))
+                    marks = max(grid * dash * 0.24, cross * 0.70)
+                }
+            } else if self.style < 15.5 {
+                if self.style < 12.5 {
+                    let shade = 1.0 - 0.80 * dot(v / size, v / size)
+                    if self.style < 11.5 {
+                        // Nixie: the cathode mesh behind the glass, with ringed rivets at the crossings.
+                        let glint = 1.0 - smoothstep(0.0, 0.05, abs(self.pos.y - 0.02 - v.x * v.x / (size.x * size.x) * 0.34))
+                        let ring = self.hair(length(g) - 4.5)
+                        c = (c + b * 0.050 * self.comb(p, 6.0) * fine + a * 0.045 * glint) * shade
+                        marks = max(step(length(g), 1.8) * 0.80, ring * 0.36 * fine)
+                    } else {
+                        // Vault: amber phosphor that blooms along the divisions.
+                        let bloom = 1.0 - smoothstep(0.0, 4.5, min(g.x, g.y))
+                        c = (c + a * 0.050) * shade * (0.84 + 0.16 * step(0.25, fract(p.y * 0.25)))
+                        marks = max(bloom * 0.13, dots * 0.22)
+                    }
+                } else if self.style < 13.5 {
+                    // MAGI: honeycomb that closes in from the rim, and a diamond at the origin.
+                    let fade = 1.0 - smoothstep(0.0, 0.30, min(q.x / size.x, q.y / size.y))
+                    c = c + a * (0.012 + fade * (0.020 + 0.16 * self.comb(p, 26.0) * fine))
+                    let band = step(q.y, 3.0) * step(q.x, size.x * 0.17) * step(0.5, fract((p.x + p.y) / 14.0))
+                    c = mix(c, a, band * 0.62 * room)
+                    spark = vec3(0.34, 1.0, 0.42)
+                    marks = max(self.hair((m.x + m.y - 7.0) * 0.7071) * 0.80, step(node, 1.5) * 0.45)
+                } else if self.style < 14.5 {
+                    // Akira: raked speed lines at the edges and a vernier along the top and bottom.
+                    let lean = p.x + 0.286745 * p.y
+                    let speed = step(0.90, fract(lean / 17.0)) * (1.0 - smoothstep(0.0, 44.0, q.y))
+                    let tooth = 3.0 + 4.0 * step(4.5, fract(p.x / 30.0) * 5.0 + 0.5)
+                    c = c + b * speed * 0.26 * fine
+                    c = mix(c, vec3(1.0, 0.82, 0.30), step(q.y, tooth) * step(0.80, fract(p.x / 6.0)) * 0.55 * fine)
+                    spark = vec3(0.20, 0.91, 1.0)
+                    marks = max(dots * 0.40, step(node, 1.5) * 0.60)
+                } else {
+                    // Cyberbrain: an optical circuit whose crossings carry light.
+                    let run = min(max(abs(q.y - 9.0), q.x - 62.0), max(abs(q.x - 62.0), abs(q.y - 16.0) - 7.0))
+                    let wire = min(run, max(abs(q.y - 23.0), abs(q.x - 90.0) - 28.0))
+                    let pin = length(q - vec2(118.0, 23.0))
+                    c = c + a * (0.018 + (0.30 * self.hair(wire) + 0.45 / (1.0 + 0.20 * pin * pin)) * fine)
+                    spark = mix(a, b, step(node, 3.0))
+                    marks = max(max(fifths.x, fifths.y) * 0.075 * fine, (1.0 - smoothstep(0.75, 2.2, length(g))) * 0.75)
+                }
+            } else if self.style < 17.5 {
+                if self.style < 16.5 {
+                    // Gundam: a pitch ladder, range rings and a pair of target chevrons.
+                    let unit = min(size.x, size.y) * 0.21
+                    let turn = length(v)
+                    let arcs = max(self.hair(turn - unit), self.hair(turn - unit * 0.76)) * max(step(m.x, unit * 0.36), step(m.y, unit * 0.36))
+                    let chevron = self.hair(max(abs(m.x - unit - 14.0 + m.y * 0.72) - 0.8, 0.0)) * step(m.y, 13.0)
+                    let rung = self.rule(vec2((fract(v.y / cell.y * 2.0 + 0.5) - 0.5) * cell.y * 0.5, 9.0)).x
+                    let ladder = rung * step(abs(m.x - unit * 0.94), mix(8.0, 17.0, step(g.y, 1.0))) * step(m.y, cell.y * 2.2)
+                    c = c + a * 0.030 * (1.0 - self.pos.y)
+                    spark = mix(a, b, step(0.01, max(chevron, ladder)))
+                    marks = max(max(arcs * 0.52, chevron * 0.85), max(ladder * 0.46, dots * 0.16))
+                    weight = 0.85
+                } else {
+                    // Aperture: a clinical white chamber, blue at its left wall and orange at its right.
+                    let wall = if self.pos.x < 0.5 { vec3(0.0, 0.60, 1.0) } else { b }
+                    c = mix(c, wall, step(e, 2.5) * step(0.45, fract((p.x + p.y) * 0.09)) * 0.80 * room)
+                    spark = self.axis.rgb
+                    marks = max(dots * 0.60, grid * step(node, 4.0) * 0.80)
+                }
+            } else if self.style < 18.5 {
+                // Ornithopter: faceted crossings over a bronze ground, fluted at the corners.
+                let facet = self.hair((g.x + g.y - 5.0) * 0.7071)
+                let flute = step(q.x + q.y, 44.0) * self.hair((fract((q.x + q.y) / 6.0) - 0.5) * 4.24)
+                c = mix(c, vec3(0.19, 0.14, 0.08), 0.42 * self.pos.y)
+                c = mix(c, b, flute * 0.42 * fine)
+                spark = b
+                marks = max(facet * 0.62, dots * 0.22)
+            } else if self.style < 19.5 {
+                // Sonar: range rings, bearings and one still sweep over deep water.
+                let turn = length(v)
+                let ring = self.hair((fract(turn / cell.y + 0.5) - 0.5) * cell.y)
+                let spoke = self.hair(min(abs(m.x * 0.5 - m.y * 0.8660254), abs(m.y * 0.5 - m.x * 0.8660254)))
+                let across = v.x * 0.6 + v.y * 0.8
+                let ahead = step(0.0, v.x * 0.8 - v.y * 0.6) * (1.0 - smoothstep(3.6 * cell.y, 4.0 * cell.y, turn))
+                let sweep = ahead * step(across, 0.0) * (1.0 - smoothstep(0.0, 0.55 * turn + 1.0, -across))
+                c = mix(c, vec3(0.055, 0.20, 0.24), 0.62 / (1.0 + dot(v, v) / (size.y * size.y * 0.17)))
+                c = c + a * 0.045 * sweep
+                marks = max(max(ring * 0.24, spoke * 0.11 * step(turn, 4.0 * cell.y)), ahead * self.hair(across) * 0.30)
+                weight = 0.80
+            } else {
+                // Quantum: a hexagonal lattice through which the colours of a prism run.
+                let at = self.pos.x * 0.8 + self.pos.y * 0.2
+                let cool = mix(vec3(0.20, 0.94, 1.0), vec3(0.62, 0.39, 1.0), min(at * 2.0, 1.0))
+                spark = mix(cool, vec3(1.0, 0.39, 0.72), max(at * 2.0 - 1.0, 0.0))
+                c = c + vec3(0.075, 0.045, 0.14) * (1.0 - abs(self.pos.y * 2.0 - 1.0))
+                marks = max(self.comb(v, 38.0) * 0.17 * fine, (1.0 - smoothstep(0.8, 2.4, length(g))) * 0.85)
+            }
+            c = c + (self.grid.rgb - c) * grid * weight * full
+            c = mix(c, spark, clamp(marks * full * room, 0.0, 1.0))
+            c = c + (self.axis.rgb - c) * max(max(centre.x, centre.y), ticks) * axes
+            return vec4(clamp(c, vec3(0.0), vec3(1.0)), 1.0)
+        }
+    }
+
     // A single batch of rules, rings and badges. Dash lengths are in logical pixels.
     set_type_default() do #(DrawGizmo::script_shader(vm)){
         ..mod.draw.DrawQuad
@@ -668,11 +903,29 @@ struct DrawGizmo {
     #[live] dash: Vec2f,
 }
 
+/// A sci-fi theme's display: its glass and the calibrated 10 × 8 graticule in one quad.
+#[derive(Script, ScriptHook, Debug)]
+#[repr(C)]
+struct DrawPlotTheme {
+    #[deref] draw_super: DrawQuad,
+    // `Theme::shader_style`, from 1.
+    #[live] style: f32,
+    // 2 is the full graticule, 1 its centre lines, 0 none.
+    #[live] grid_mode: f32,
+    #[live] grid_strength: f32,
+    #[live] surface: Vec4f,
+    #[live] grid: Vec4f,
+    #[live] axis: Vec4f,
+    #[live] accent: Vec4f,
+    #[live] aux: Vec4f,
+}
+
 #[derive(Script, ScriptHook, Widget)]
 pub struct DsoPlot {
     #[uid] uid: WidgetUid,
     #[walk] walk: Walk,
     #[redraw] #[live] draw_rect: DrawColor,
+    #[live] draw_plot_theme: DrawPlotTheme,
     #[live] draw_text: DrawText,
     #[live] draw_readout: DrawText,
     #[live] draw_gizmo: DrawGizmo,
@@ -1344,6 +1597,7 @@ impl DsoPlot {
         let colors = match theme {
             crate::display_appearance::Theme::Paper => [0x007983ff, 0x45478aff, 0xb43e18ff].map(Vec4f::from_u32),
             crate::display_appearance::Theme::Graphite => [0x28d9d4ff, 0xa183ffff, 0xffc054ff].map(Vec4f::from_u32),
+            crate::display_appearance::Theme::Aperture => [0x0a7cc0ff, 0x4a5a9aff, 0xc4560cff].map(Vec4f::from_u32),
             _ => [stops[2], theme.palette().tail, stops[3]],
         };
         for draw in [&mut self.draw_waterfall, &mut self.draw_panel_surface, &mut self.draw_fft_flyout, &mut self.draw_fft_panel] {
@@ -1360,7 +1614,7 @@ impl DsoPlot {
     }
 
     fn channel_colors(&self, channel: Channel) -> (Vec4f, Vec4f) {
-        let paper = self.applied_theme == Some(crate::display_appearance::Theme::Paper);
+        let paper = self.applied_theme.is_some_and(|theme| theme.is_light());
         let ink = self.trace_overrides[usize::from(channel.number() - 1)].unwrap_or(match channel {
             Channel::Ch1 => self.trace_color,
             Channel::Ch2 if paper => Vec4f::from_u32(0x006978ff),
@@ -1381,15 +1635,43 @@ impl DsoPlot {
 
     /// The plain ground of a pane; nothing to do where the panel already shows that colour.
     fn paint_surface(&mut self, cx: &mut Cx2d, rect: Rect) {
-        if self.on_surface { return; }
+        if self.paint_theme(cx, rect, crate::display_appearance::Grid::None) || self.on_surface { return; }
         self.draw_rect.color = self.surface_color;
         self.draw_rect.draw_abs(cx, rect);
     }
 
     fn grid(&mut self, cx: &mut Cx2d, plot: Rect, pixel: f64) {
+        if self.paint_theme(cx, plot, self.appearance.grid) {
+            // The callers go on in the batch of the lines.
+            self.draw_rect.begin_many_instances(cx);
+            return;
+        }
         self.paint_surface(cx, plot);
         self.graticule(cx, plot, pixel);
     }
+
+    /// A sci-fi theme's own display and graticule; false in a classic theme, which has none.
+    fn paint_theme(&mut self, cx: &mut Cx2d, rect: Rect, grid: crate::display_appearance::Grid) -> bool {
+        let Some(theme) = self.applied_theme.filter(|theme| theme.shader_style() > 0) else { return false };
+        let draw = &mut self.draw_plot_theme;
+        draw.style = f32::from(theme.shader_style());
+        draw.grid_mode = match grid {
+            crate::display_appearance::Grid::Full => 2.,
+            crate::display_appearance::Grid::Half => 1.,
+            crate::display_appearance::Grid::None => 0.,
+        };
+        draw.grid_strength = f32::from(self.appearance.grid_brightness) / 100.;
+        draw.surface = self.surface_color;
+        draw.grid = self.grid_color;
+        draw.axis = self.axis_color;
+        draw.accent = theme.control_colors().1;
+        draw.aux = theme.aux_color();
+        draw.draw_abs(cx, rect);
+        true
+    }
+
+    /// Makes the themes' shader before one of them is chosen.
+    pub(crate) fn prewarm_theme(&mut self, cx: &mut Cx) { self.draw_plot_theme.draw_vars.ensure_compiled(cx); }
 
     fn graticule(&mut self, cx: &mut Cx2d, plot: Rect, pixel: f64) {
         self.draw_rect.begin_many_instances(cx);
@@ -1859,8 +2141,10 @@ impl DsoPlot {
         let Preset::Wave(mode) = preset else { unreachable!() };
         let projection = spatial_wave(group, primary, preset, &data.presets).then(|| self.camera.project(plot, data.depth));
         let plane = projection.map_or(plot, |p| p.front);
-        self.paint_surface(cx, plot);
-        self.graticule(cx, plane, pixel);
+        if projection.is_some() {
+            self.paint_surface(cx, plot);
+            self.graticule(cx, plane, pixel);
+        } else { self.grid(cx, plot, pixel); }
         self.waves(cx, plot, plane, pixel, group, primary, mode, data);
         self.draw_rect.end_many_instances(cx);
         let gizmo = projection.and_then(|_| self.rotate_gizmo(cx, plot, Self::readout_line(plot, at_origin).0.y + 31., pixel));
@@ -2050,7 +2334,8 @@ impl Widget for DsoPlot {
             else { self.empty_notice(cx, rect, bench.is_none(), if data.status.is_empty() { "Waiting for waveform" } else { &data.status }); }
             return DrawStep::done();
         }
-        if count > 1 { self.paint_surface(cx, rect); }
+        // A sci-fi theme's panes each have a display of their own.
+        if count > 1 && self.applied_theme.is_none_or(|theme| theme.shader_style() == 0) { self.paint_surface(cx, rect); }
         for (k, (plot, group, primary)) in panes.into_iter().flatten().enumerate() {
             if count > 1 { cx.begin_turtle(Walk::abs_rect(plot), Layout { clip_x: true, clip_y: true, ..Layout::default() }); }
             let at_origin = plot.pos == rect.pos && bench.is_none();
@@ -2420,6 +2705,7 @@ mod pane_tests {
             super::script_mod(vm);
             for backend in ["metal", "hlsl", "glsl", "wgsl"] {
                 for (name, value) in [
+                    ("theme", script_eval!(vm, {mod.shader.test_compile_draw_source(mod.widgets.DsoPlot.draw_plot_theme, #(backend.to_string()), false)})),
                     ("gizmos", script_eval!(vm, {mod.shader.test_compile_draw_source(mod.widgets.DsoPlot.draw_gizmo, #(backend.to_string()), false)})),
                     ("history", script_eval!(vm, {mod.shader.test_compile_draw_source(mod.widgets.DsoPlot.draw_waterfall, #(backend.to_string()), false)})),
                     ("fft history", script_eval!(vm, {mod.shader.test_compile_draw_source(mod.widgets.DsoPlot.draw_fft_flyout, #(backend.to_string()), false)})),

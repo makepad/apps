@@ -11,7 +11,7 @@ let Bar = Row{width: Fit height: 52 spacing: 5}
 let LayoutKey = Choice{height: 52 align: Align{x: 0.5 y: 1.0} padding: Inset{bottom: 6} draw_text.text_style: theme.font_bold{font_size: 11}
     draw_bg +: {rows: instance(1.0) columns: instance(1.0) waves: instance(0.0) pixel: fn(){
         let size = self.rect_size
-        let face = key_face(self.pos, size, self.draw_pass.dpi_factor, 6.0, 1.0, self.active, self.hover, self.down, self.disabled, self.theme_glass, self.theme_accent)
+        let face = key_face(self.pos, size, self.draw_pass.dpi_factor, 6.0, 1.0, self.active, self.hover, self.down, self.disabled, self.theme_glass, self.theme_accent, self.theme_style, self.theme_aux)
         let sdf = Sdf2d.viewport_px(self.pos * size, self.draw_pass.dpi_factor)
         let x = floor(size.x * 0.5) - 11.0
         let y = 8.0

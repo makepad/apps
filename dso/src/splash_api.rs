@@ -484,6 +484,7 @@ fn install_bench(vm: &mut ScriptVm, module: ScriptObject) {
 pub fn install(vm: &mut ScriptVm) {
     let module = vm.new_module(id_lut!(dso));
     install_bench(vm, module);
+    crate::panels::install_shaders(vm);
     crate::bus_api::install(vm,module);
     crate::fra_api::install(vm,module);
     crate::replay_api::install(vm,module);

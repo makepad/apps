@@ -2,6 +2,7 @@ use mod.prelude.widgets.*
 use mod.widgets.*
 use mod.dso.instrument_styles.*
 use mod.dso.panel_styles.*
+use mod.dso.scifi_shaders.*
 
 // The theme's own surface, phosphor and signal colours above its name.
 let ThemeKey = Choice{height: Fill{min: 58 max: 120} align: Align{x: 0.5 y: 1.0} padding: Inset{bottom: 7}
@@ -12,7 +13,7 @@ let ThemeKey = Choice{height: Fill{min: 58 max: 120} align: Align{x: 0.5 y: 1.0}
         swatch_peak: instance(#xdaf97a)
         pixel: fn(){
             let size = self.rect_size
-            let face = key_face(self.pos, size, self.draw_pass.dpi_factor, 6.0, 1.0, self.active, self.hover, self.down, self.disabled, self.theme_glass, self.theme_accent)
+            let face = key_face(self.pos, size, self.draw_pass.dpi_factor, 6.0, 1.0, self.active, self.hover, self.down, self.disabled, self.theme_glass, self.theme_accent, self.theme_style, self.theme_aux)
             let sdf = Sdf2d.viewport_px(self.pos * size, self.draw_pass.dpi_factor)
             let mid = size.x * 0.5
             let y = size.y * 0.5 - 10.0
@@ -27,13 +28,78 @@ let ThemeKey = Choice{height: Fill{min: 58 max: 120} align: Align{x: 0.5 y: 1.0}
         }
     }
 }
-// Five columns of two. A narrow window turns them into rows.
+// The panel, a lit key and a signal of a sci-fi theme, drawn by its own shaders.
+let SciFiKey = Choice{height: Fill{min: 58 max: 120} align: Align{x: 0.5 y: 1.0} padding: Inset{bottom: 7}
+    draw_text.text_style: theme.font_bold{font_size: 11}
+    draw_bg +: {
+        swatch_style: instance(1.0) swatch_base: instance(#x2c3664) swatch_tail: instance(#xffa64f) swatch_aux: instance(#x7aa8ff)
+        pixel: fn(){
+            let size = self.rect_size
+            let dpi = self.draw_pass.dpi_factor
+            let face = key_face(self.pos, size, dpi, 6.0, 1.0, self.active, self.hover, self.down, self.disabled, self.theme_glass, self.theme_accent, self.theme_style, self.theme_aux)
+            let plate = vec2(min(132.0, size.x - 28.0), clamp(size.y - 32.0, 26.0, 46.0))
+            let p = self.pos * size - vec2((size.x - plate.x) * 0.5, 6.0)
+            if p.x < 0.0 || p.y < 0.0 || p.x > plate.x || p.y > plate.y { return face }
+            let glass = vec4(self.swatch_base.rgb * 0.52 + vec3(0.01), 1.0)
+            let panel = scifi_panel_bg(p / plate, plate, dpi, self.swatch_style, glass, self.swatch_tail, self.swatch_aux, 1.0)
+            let ground = panel + face * (1.0 - panel.a)
+            let key = vec2(44.0, plate.y - 12.0)
+            let at = p - vec2(plate.x - key.x - 10.0, 6.0)
+            if at.x > 0.0 && at.y > 0.0 && at.x < key.x && at.y < key.y {
+                let lit = scifi_key_face(at / key, key, dpi, self.swatch_style, 3.0, 0.0, 1.0, 0.0, 0.0, 0.0, glass, self.swatch_tail, self.swatch_aux, 1.0)
+                return lit + ground * (1.0 - lit.a)
+            }
+            // One period of a signal.
+            let run = plate.x - key.x - 32.0
+            let x = p.x - 12.0
+            if x < 0.0 || x > run { return ground }
+            let turn = x / run * 6.2832
+            let rise = plate.y * 0.20
+            let slope = rise * 6.2832 / run * cos(turn)
+            let gap = abs(p.y - plate.y * 0.5 + rise * sin(turn)) / sqrt(1.0 + slope * slope)
+            return mix(ground, vec4(self.swatch_tail.rgb, 1.0), 1.0 - smoothstep(0.5, 1.4, gap))
+        }
+    }
+}
+// A tab stands over the themes of its kind. A narrow window has the tabs in two rows.
+let ThemeTab = Choice{height: 36 draw_text.text_style: theme.font_bold{font_size: 11}}
+let ThemeTabs = View{width: Fill height: 36 flow: Right spacing: 6}
+// Classic has five columns of two, which a narrow window turns into rows; the others have two of two.
 let ThemePair = View{width: Fill height: Fill flow: Down spacing: 6}
+let ThemeGroup = View{visible: false width: Fill height: Fill flow: Right spacing: 6}
 
-mod.dso.panels.theme_controls = View{visible: false width: Fill height: Fill{weight: 200 min: 122} flow: Right spacing: 6
-    ThemePair{theme_graphite := ThemeKey{text: "Graphite"} theme_cobalt := ThemeKey{text: "Cobalt"}}
-    ThemePair{theme_matrix := ThemeKey{text: "Matrix"} theme_ember := ThemeKey{text: "Ember"}}
-    ThemePair{theme_unicorn := ThemeKey{text: "Unicorn"} theme_lagoon := ThemeKey{text: "Lagoon"}}
-    ThemePair{theme_amber := ThemeKey{text: "Amber"} theme_orchid := ThemeKey{text: "Orchid"}}
-    ThemePair{theme_glacier := ThemeKey{text: "Glacier"} theme_paper := ThemeKey{text: "Paper"}}
+mod.dso.panels.theme_controls = View{visible: false width: Fill height: Fill{weight: 220 min: 170} flow: Down spacing: 6
+    theme_cats := View{width: Fill height: Fit flow: Right spacing: 6
+        ThemeTabs{theme_cat_classic := ThemeTab{text: "Classic"} theme_cat_bridge := ThemeTab{text: "Bridge"} theme_cat_hud := ThemeTab{text: "HUD"}}
+        ThemeTabs{theme_cat_retro := ThemeTab{text: "Retro"} theme_cat_mecha := ThemeTab{text: "Mecha"} theme_cat_exotic := ThemeTab{text: "Exotic"}}
+    }
+    theme_pages := View{width: Fill height: Fill{min: 122} flow: Down
+        theme_group_classic := ThemeGroup{visible: true
+            ThemePair{theme_graphite := ThemeKey{text: "Graphite"} theme_cobalt := ThemeKey{text: "Cobalt"}}
+            ThemePair{theme_matrix := ThemeKey{text: "Matrix"} theme_ember := ThemeKey{text: "Ember"}}
+            ThemePair{theme_unicorn := ThemeKey{text: "Unicorn"} theme_lagoon := ThemeKey{text: "Lagoon"}}
+            ThemePair{theme_amber := ThemeKey{text: "Amber"} theme_orchid := ThemeKey{text: "Orchid"}}
+            ThemePair{theme_glacier := ThemeKey{text: "Glacier"} theme_paper := ThemeKey{text: "Paper"}}
+        }
+        theme_group_bridge := ThemeGroup{
+            ThemePair{theme_enterprise := SciFiKey{text: "Enterprise"} theme_holodeck := SciFiKey{text: "Holodeck"}}
+            ThemePair{theme_tactical := SciFiKey{text: "Tactical"} theme_klingon := SciFiKey{text: "Klingon"}}
+        }
+        theme_group_hud := ThemeGroup{
+            ThemePair{theme_oblivion := SciFiKey{text: "Oblivion"} theme_tron := SciFiKey{text: "Tron"}}
+            ThemePair{theme_rocinante := SciFiKey{text: "Rocinante"} theme_stark := SciFiKey{text: "Stark"}}
+        }
+        theme_group_retro := ThemeGroup{
+            ThemePair{theme_nostromo := SciFiKey{text: "Nostromo"} theme_nixie := SciFiKey{text: "Nixie"}}
+            ThemePair{theme_spinner := SciFiKey{text: "Spinner"} theme_vault := SciFiKey{text: "Vault"}}
+        }
+        theme_group_mecha := ThemeGroup{
+            ThemePair{theme_magi := SciFiKey{text: "MAGI"} theme_cyberbrain := SciFiKey{text: "Cyberbrain"}}
+            ThemePair{theme_akira := SciFiKey{text: "Akira"} theme_gundam := SciFiKey{text: "Gundam"}}
+        }
+        theme_group_exotic := ThemeGroup{
+            ThemePair{theme_aperture := SciFiKey{text: "Aperture"} theme_sonar := SciFiKey{text: "Sonar"}}
+            ThemePair{theme_ornithopter := SciFiKey{text: "Ornithopter"} theme_quantum := SciFiKey{text: "Quantum"}}
+        }
+    }
 }

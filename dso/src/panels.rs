@@ -76,6 +76,14 @@ fn styles(vm: &mut ScriptVm) -> ScriptObject {
     vm.value(dso, id!(panels)).as_object().expect("DSO panel styles")
 }
 
+/// The shaders of the sci-fi themes, which the touch layout and the bench share.
+pub(super) fn install_shaders(vm: &mut ScriptVm) {
+    vm.capture_errors();
+    vm.eval(ScriptMod::new(env!("CARGO_MANIFEST_DIR"), "dso_shaders", "src/scifi_shaders.splash",
+        0, 0, include_str!("scifi_shaders.splash"), &[]));
+    for error in vm.take_errors() { error!("DSO shaders: {}", error); }
+}
+
 impl Panel {
     fn register(self, vm: &mut ScriptVm) -> ScriptValue {
         let panels = styles(vm);
@@ -358,7 +366,11 @@ impl App {
                 if let Some(widget) = widget { Self::apply_theme(cx, &widget); }
                 if i + 1 == SHELL.len() { Bind } else { Evaluate(i + 1) }
             }
-            Bind => { self.bind_panels(cx); Shader(0) }
+            Bind => {
+                self.bind_panels(cx);
+                if let Some(mut plot) = self.panel.widget(cx, ids!(plot)).borrow_mut::<plot::DsoPlot>() { plot.prewarm_theme(cx); }
+                Shader(0)
+            }
             step @ (Shader(i) | PageShader(i)) => {
                 let pages = matches!(step, PageShader(_));
                 let path = if pages { PAGE_SHADERS[i] } else { SHADERS[i] };
@@ -510,7 +522,7 @@ const SHADERS: &[&[LiveId]] = &[
 // BusTimeline, ReplayPlot and the QR view share the preview's DrawColor
 // and DrawText. These page controls add their own shader prototypes.
 const PAGE_SHADERS: &[&[LiveId]] = &[
-    ids!(theme_graphite), ids!(plot_trace_width), ids!(gen_wave_sine), ids!(pair_request),
+    ids!(theme_graphite), ids!(theme_enterprise), ids!(plot_trace_width), ids!(gen_wave_sine), ids!(pair_request),
     ids!(pair_countdown), ids!(pair_allow), ids!(bus_query), ids!(bus_screen),
 ];
 // What the bench shows only once a card opens.

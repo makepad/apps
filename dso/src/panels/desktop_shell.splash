@@ -4,7 +4,7 @@ use mod.widgets.*
 use mod.dso.desktop.*
 
 mod.dso.desktop.shell = SolidView{width: Fill height: Fill flow: Down draw_bg +: {color: c.canvas}
-    dk_bar := SolidView{new_batch: true width: Fill height: 42 flow: Right align: Align{y: 0.5} spacing: 10 padding: Inset{left: 14 right: 10} draw_bg +: {color: c.panel}
+    dk_bar := Bar{new_batch: true width: Fill height: 42 flow: Right align: Align{y: 0.5} spacing: 10 padding: Inset{left: 14 right: 10} draw_bg +: {color: c.panel}
         dk_window_keys := View{visible: false width: 62 height: 1}
         Bold{text: "DSO" draw_text.text_style.font_size: 10.5}
         dk_chips := Row{width: 400 height: 24 spacing: 3
@@ -20,7 +20,7 @@ mod.dso.desktop.shell = SolidView{width: Fill height: Fill flow: Down draw_bg +:
         dk_settings := Push{width: 72 text: "Settings"}
     }
     Gap{height: Fill}
-    dk_foot := SolidView{new_batch: true width: Fill height: 26 flow: Right align: Align{y: 0.5} spacing: 8 padding: Inset{left: 14 right: 10} draw_bg +: {color: c.panel}
+    dk_foot := Bar{new_batch: true width: Fill height: 26 flow: Right align: Align{y: 0.5} spacing: 8 padding: Inset{left: 14 right: 10} draw_bg +: {color: c.panel}
         dk_state_dot := Dot{}
         dk_state := Bold{text: "" draw_text.text_style.font_size: 8.5}
         dk_trigger := Code{text: "" draw_text +: {color: c.muted text_style.font_size: 8.25}}

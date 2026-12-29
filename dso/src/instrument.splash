@@ -2,6 +2,7 @@
 // Custom layouts can use these same widget ids to receive live readouts.
 use mod.prelude.widgets.*
 use mod.widgets.*
+use mod.dso.scifi_shaders.*
 
 let Ink = Label{draw_text.color: #xf1f6f1 draw_text.text_style: theme.font_regular{font_size: 14}}
 let Caption = Ink{draw_text.color: #xb5c9c6 draw_text.text_style: theme.font_code{font_size: 10}}
@@ -94,7 +95,9 @@ let Key = ButtonFlat{
     animator.loading.on.apply.draw_icon: {loading: 1.0}
     draw_bg +: {
         theme_glass: instance(#x3e2d51) theme_accent: instance(#xe383e8ff)
+        theme_style: instance(0.0) theme_aux: instance(#x7aa8ff)
         pixel: fn(){
+            if self.theme_style > 0.5 { return scifi_key_face(self.pos, self.rect_size, self.draw_pass.dpi_factor, self.theme_style, 13.0, 0.0, 0.0, self.hover, self.down, self.disabled, self.theme_glass, self.theme_accent, self.theme_aux, 0.0) }
             return glass_lens(self.pos, self.rect_size, 13.0, 0.0, self.hover, self.down, 0.0, self.theme_glass, self.theme_accent)
         }
     }
@@ -104,6 +107,7 @@ let ControlsKey = Key{width: 96 height: 44 padding: 0
     draw_text.text_style: theme.font_regular{font_size: 12}
     draw_bg +: {
         pixel: fn(){
+            if self.theme_style > 0.5 { return scifi_key_face(self.pos, self.rect_size, self.draw_pass.dpi_factor, self.theme_style, 21.0, 0.0, 0.0, self.hover, self.down, self.disabled, self.theme_glass, self.theme_accent, self.theme_aux, 0.0) }
             return glass_lens(self.pos, self.rect_size, 21.0, 0.0, self.hover, self.down, 0.0, self.theme_glass, self.theme_accent)
         }
     }
@@ -137,8 +141,9 @@ mod.dso.layout(SolidView{
         focus_spacer := View{width: Fill height: 1}
         fps_badge := SolidView{visible: false width: 65 height: 24 margin: Inset{right: 5 top: 8}
             align: Align{x: 0.5 y: 0.5}
-            draw_bg +: {theme_glass: instance(#x3e2d51) pixel: fn(){
+            draw_bg +: {theme_glass: instance(#x3e2d51) theme_accent: instance(#xe383e8ff) theme_style: instance(0.0) theme_aux: instance(#x7aa8ff) pixel: fn(){
                 let size = self.rect_size
+                if self.theme_style > 0.5 { return scifi_panel_bg(self.pos, size, self.draw_pass.dpi_factor, self.theme_style, vec4(self.theme_glass.rgb * 0.60, 0.94), self.theme_accent, self.theme_aux, 1.0) }
                 let sdf = Sdf2d.viewport_px(self.pos * size, self.draw_pass.dpi_factor)
                 sdf.box(0.0, 0.0, size.x, size.y, 6.0)
                 sdf.fill(vec4(self.theme_glass.rgb * 0.60, 0.94))

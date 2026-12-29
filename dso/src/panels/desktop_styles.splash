@@ -1,6 +1,7 @@
 // The parts of the desktop bench. Every row centres its contents. `mod.dso.desk_colors` holds the colours of the theme in use.
 use mod.prelude.widgets.*
 use mod.widgets.*
+use mod.dso.scifi_shaders.*
 let c = mod.dso.desk_colors
 
 let Text = Label{padding: 0 margin: 0 draw_text +: {color: c.ink text_style: theme.font_regular{font_size: 8.75}}}
@@ -20,7 +21,19 @@ let Dot = View{width: 8 height: 8 show_bg: true
         }
     }
 }
-let Tray = RoundedView{width: Fill height: 24 flow: Right align: Align{y: 0.5} padding: 2 spacing: 1
+// The ground of the bars, trays and cards. A sci-fi theme draws them with its own shaders, in the
+// same places and at the same sizes.
+let SciFiPlate = RoundedView{
+    draw_bg +: {
+        accent: instance(c.accent) aux: uniform(c.aux) style: uniform(c.style)
+        pixel: fn(){
+            return scifi_panel_bg(self.pos, self.rect_size, self.draw_pass.dpi_factor, self.style, self.color, self.accent, self.aux, 1.0)
+        }
+    }
+}
+let Plate = if c.style > 0.5 { SciFiPlate } else { RoundedView }
+let Bar = if c.style > 0.5 { SciFiPlate } else { SolidView }
+let Tray = Plate{width: Fill height: 24 flow: Right align: Align{y: 0.5} padding: 2 spacing: 1
     draw_bg +: {color: c.well border_color: c.bezel border_size: 1.0 border_radius: 2.25}}
 
 // Keys. The face of a lit key is the solid accent with contrasting text.
@@ -31,11 +44,16 @@ let Push = ButtonFlat{grab_key_focus: false width: Fill height: 24 margin: 0 pad
     draw_bg +: {
         accent: instance(c.accent)
         face: uniform(c.key) over: uniform(c.hover) press: uniform(c.down) rim: uniform(c.rim)
+        aux: uniform(c.aux) style: uniform(c.style)
+        scifi: fn(rest: vec4, lit: vec4) -> vec4 {
+            return scifi_key_face(self.pos, self.rect_size, self.draw_pass.dpi_factor, self.style, 2.25, 0.0, self.active, self.hover, self.down, self.disabled, rest, lit, self.aux, 1.0)
+        }
         pixel: fn(){
             let size = self.rect_size
+            let rest = self.face.mix(self.over, self.hover).mix(self.press, self.down)
+            if self.style > 0.5 { return self.scifi(rest, self.accent) }
             let sdf = Sdf2d.viewport_px(self.pos * size, self.draw_pass.dpi_factor)
             sdf.box(0.5, 0.5, size.x - 1.0, size.y - 1.0, 2.25)
-            let rest = self.face.mix(self.over, self.hover).mix(self.press, self.down)
             sdf.fill_keep(rest.mix(self.accent, self.active).mix(self.face, 0.6 * self.disabled))
             sdf.stroke(self.rim.mix(self.accent, self.active), 1.0)
             return sdf.result
@@ -48,6 +66,10 @@ let Pick = Push{height: Fill
     draw_bg +: {
         pixel: fn(){
             let size = self.rect_size
+            if self.style > 0.5 {
+                let shown = max(self.active, max(self.hover * (1.0 - self.disabled), self.down))
+                return self.scifi(self.face.mix(self.press, self.down), self.accent) * shown
+            }
             let sdf = Sdf2d.viewport_px(self.pos * size, self.draw_pass.dpi_factor)
             sdf.box(0.0, 0.0, size.x, size.y, 1.75)
             let rest = vec4(self.face.rgb, 0.0).mix(self.face, self.hover * (1.0 - self.disabled)).mix(self.press, self.down)
@@ -91,6 +113,9 @@ let Toggle = Pick{width: Fit height: 20 padding: Inset{left: 8 right: 8}
         chip: uniform(c.chip)
         pixel: fn(){
             let size = self.rect_size
+            if self.style > 0.5 {
+                return self.scifi(self.over.mix(self.press, self.down), self.chip) * max(self.active, max(0.7 * self.hover, self.down))
+            }
             let sdf = Sdf2d.viewport_px(self.pos * size, self.draw_pass.dpi_factor)
             sdf.box(0.0, 0.0, size.x, size.y, 3.0)
             sdf.fill(vec4(self.face.rgb, 0.0).mix(self.chip, self.active).mix(self.over, 0.7 * self.hover).mix(self.press, self.down))
@@ -106,8 +131,14 @@ let Chip = Push{align: Align{x: 0.0 y: 0.5} padding: Inset{left: 19}
         pixel: fn(){
             let size = self.rect_size
             let sdf = Sdf2d.viewport_px(self.pos * size, self.draw_pass.dpi_factor)
+            if self.style > 0.5 {
+                let rest = self.face.mix(self.over, self.hover).mix(self.press, self.down)
+                // Its text stays light: the face of a lit chip is the key's, never the signal's.
+                let face = scifi_key_face(self.pos, size, self.draw_pass.dpi_factor, self.style, 4.0, 0.0, 0.0, self.hover, self.down, 0.0, rest, self.accent, self.aux, 1.0)
+                sdf.clear(face * max(self.active, max(self.hover, self.down)))
+            }
             sdf.box(0.5, 0.5, size.x - 1.0, size.y - 1.0, 4.0)
-            sdf.fill_keep(vec4(self.face.rgb, 0.0).mix(self.face, self.active).mix(self.over, self.hover).mix(self.press, self.down))
+            if self.style < 0.5 { sdf.fill_keep(vec4(self.face.rgb, 0.0).mix(self.face, self.active).mix(self.over, self.hover).mix(self.press, self.down)) }
             sdf.stroke(vec4(self.accent.rgb, 0.0).mix(self.accent, self.chosen), 1.0)
             let ink = self.accent.mix(self.rim, 0.7 * self.disabled)
             sdf.circle(10.5, size.y * 0.5, 3.0)
@@ -117,9 +148,9 @@ let Chip = Push{align: Align{x: 0.0 y: 0.5} padding: Inset{left: 19}
         }
     }
 }
-let Screen = RoundedView{width: Fill height: Fit draw_bg +: {color: c.well border_color: c.bezel border_size: 1.0 border_radius: 2.25}}
+let Screen = Plate{width: Fill height: Fit draw_bg +: {color: c.well border_color: c.bezel border_size: 1.0 border_radius: 2.25}}
 // The cards over the signals: the title moves one, and the lower right corner changes its size.
-let Card = RoundedView{visible: false width: 100 height: 100 flow: Down new_batch: true cursor: MouseCursor.Default grab_key_focus: false padding: Inset{left: 1 right: 1 bottom: 1}
+let Card = Plate{visible: false width: 100 height: 100 flow: Down new_batch: true cursor: MouseCursor.Default grab_key_focus: false padding: Inset{left: 1 right: 1 bottom: 1}
     draw_bg +: {color: c.glass border_color: c.rim border_size: 1.0 border_radius: 5.0}}
 let CardHead = Row{new_batch: true height: 28 spacing: 6 padding: Inset{right: 6}}
 let Grip = View{width: Fill height: Fill flow: Right align: Align{y: 0.5} spacing: 8 padding: Inset{left: 12} cursor: MouseCursor.Grab grab_key_focus: false}
@@ -139,7 +170,7 @@ let Corner = View{width: 18 height: 18 cursor: MouseCursor.NwseResize grab_key_f
 }
 
 mod.dso.desktop = {
-    c: c Text: Text Small: Small Bold: Bold Code: Code Row: Row Gap: Gap Dot: Dot Tray: Tray Push: Push Pick: Pick Stepper: Stepper
+    c: c Text: Text Small: Small Bold: Bold Code: Code Row: Row Gap: Gap Dot: Dot Plate: Plate Bar: Bar Tray: Tray Push: Push Pick: Pick Stepper: Stepper
     Mark: Mark Toggle: Toggle Chip: Chip Screen: Screen
     Card: Card CardHead: CardHead Grip: Grip Corner: Corner
 }

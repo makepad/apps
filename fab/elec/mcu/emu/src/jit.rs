@@ -144,9 +144,7 @@ impl UnitBuilder {
 
     /// Appends an instruction with source position zero to the current block.
     pub fn emit(&mut self, i: Inst) {
-        let block = &mut self.f.blocks[self.current as usize];
-        block.insts.push(i);
-        block.pos.push(0);
+        self.f.blocks.at_mut(self.current as usize).push(i, 0);
     }
 
     /// A new integer or float register, for values that several blocks write.

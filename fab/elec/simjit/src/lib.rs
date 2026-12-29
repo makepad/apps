@@ -194,9 +194,7 @@ struct Builder {
 
 impl Builder {
     fn emit(&mut self, inst: Inst) {
-        let block = &mut self.f.blocks[self.cur as usize];
-        block.insts.push(inst);
-        block.pos.push(0);
+        self.f.blocks.at_mut(self.cur as usize).push(inst, 0);
     }
 
     fn value(&mut self, class: Cls, inst: impl FnOnce(VReg) -> Inst) -> VReg {

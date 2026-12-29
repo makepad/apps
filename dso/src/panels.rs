@@ -3,33 +3,6 @@
 #![forbid(unsafe_code)]
 use super::*;
 
-// Button latches its face and text. Send that same transition to a key's SVG.
-// Custom instrument layouts may use other controls for the same ids.
-pub(super) trait PanelKeys {
-    fn key_active(&mut self, id: LiveId, on: bool) -> &mut Self;
-    fn choose_key<T: PartialEq>(&mut self, choices: &[(LiveId, T)], value: Option<T>) -> &mut Self {
-        for (id, choice) in choices { self.key_active(*id, value.as_ref() == Some(choice)); }
-        self
-    }
-}
-
-impl PanelKeys for Ui<'_> {
-    fn key_active(&mut self, id: LiveId, on: bool) -> &mut Self {
-        let widget = self.at(id);
-        if let Some(mut key) = widget.borrow_mut::<Button>() {
-            if key.active() != on {
-                key.set_active(self.cx, on);
-                if key.draw_icon.svg.is_some() {
-                    key.draw_icon.draw_vars.set_dyn_instance(self.cx, id!(active), &[f32::from(on)]);
-                }
-            }
-        } else {
-            self.active(id, on);
-        }
-        self
-    }
-}
-
 #[derive(Clone, Copy)]
 pub(super) struct Panel {
     parent: &'static [LiveId],
@@ -656,7 +629,7 @@ fn settings_icons_load_and_follow_the_label_on_every_accent() {
         inst(&mut cx).theme = theme;
         App::apply_theme(&mut cx, &key);
         for on in [true, false] {
-            app.panel.ui(&mut cx).key_active(id!(usb_as_piano), on);
+            app.panel.ui(&mut cx).active(id!(usb_as_piano), on);
             let button = key.borrow::<Button>().unwrap();
             for vars in [&button.draw_icon.draw_vars, &button.draw_text.draw_vars] {
                 for (field, expected) in [(id!(active), on), (id!(light_ink), theme.light_ink())] {

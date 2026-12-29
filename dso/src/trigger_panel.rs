@@ -40,10 +40,10 @@ impl App {
         let ui = &mut self.panel.ui(cx);
         ui.show(id!(trigger_main), page == TriggerPage::Main)
             .show(id!(trigger_conditions), page == TriggerPage::Conditions)
-            .choose_key(&FAMILIES, family)
+            .choose(&FAMILIES, family)
             // Only the Edge trigger has its own coupling. The other types have conditions there.
             .show(id!(path_couplings), !conditions)
-            .choose_key(&COUPLINGS, path.coupling)
+            .choose(&COUPLINGS, path.coupling)
             .show(id!(qualifiers_open), conditions)
             .text(id!(qualifiers_open), format_args!("{} conditions", OrDash(family.map(Family::name))))
             .choose(&NOISE, path.noise)

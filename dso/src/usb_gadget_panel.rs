@@ -1103,12 +1103,12 @@ impl App {
         let forwarding = p.passthrough.forwarding().is_some();
         let badge = if open { p.badge() } else { "Off".into() };
         let ui = &mut self.panel.ui(cx);
-        ui.choose_key(&SETTINGS_MODES, Some(mode))
+        ui.choose(&SETTINGS_MODES, Some(mode))
             .text(id!(usb_link), badge)
             .text(id!(usb_link_note), if open { note } else { "Tap the USB tab again to switch the device on." })
             .text(id!(usb_link_toggle), if forward { "Stop forwarding" } else if detached { "Connect" } else { "Disconnect" })
             .enable(id!(usb_link_toggle), open && (!forward || forwarding))
-            .key_active(id!(usb_link_debug), debug)
+            .active(id!(usb_link_debug), debug)
             .enable(id!(usb_link_debug), open && !forward);
     }
 }

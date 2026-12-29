@@ -70,7 +70,7 @@ mod.dso.panels.trigger_panel = ScrollYView{visible: false width: Fill height: Fi
             Choices{height: 52 video_standard := Opt{text: "Standard"} video_sync := Opt{text: "Sync"}}
             video_line_row := Stepper{StatName{text: "Line"} video_line := Value{text: "—"} video_less := Step{text: "−"} video_more := Step{text: "+"}}
         }
-        family_condition_row := Choices{visible: false height: 52 family_polarity := Family{text: "Positive pulse"} family_condition := Family{text: "Shorter than"}}
+        family_condition_row := Choices{visible: false height: 52 family_polarity := Opt{text: "Positive pulse"} family_condition := Opt{text: "Shorter than"}}
         family_time_row := Stepper{visible: false StatName{text: "Time"} family_time := Value{text: "—"}
             family_time_less := Step{text: "−"} family_time_more := Step{text: "+"}}
         family_upper_row := Stepper{visible: false StatName{text: "Upper time"} family_upper := Value{text: "—"}

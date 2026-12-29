@@ -395,8 +395,8 @@ impl App {
             stack_tiles(&self.panel.view(cx, ids!(gallery)), w < 560.);
             // The desktop sheet has 452 points inside its margins.
             let narrow = w < 450.;
-            for id in FOLDING_ROWS { fold_row(cx, &self.panel.view(cx, &[id]), narrow); }
-            fold_row(cx, &self.panel.view(cx, ids!(logic_header)), w < 780.);
+            for id in FOLDING_ROWS { fold_row(cx, &self.panel.view(cx, &[id]), narrow, finger_height()); }
+            fold_row(cx, &self.panel.view(cx, ids!(logic_header)), w < 780., Size::Fixed(52.));
             fold_themes(&self.panel.view(cx, ids!(theme_controls)), narrow);
             self.panel.ui(cx).show(id!(link_name), w >= 500.).show(id!(pane_strip_name), w >= 690.);
             if self.has_channel_tabs { self.lay_out_tabs(cx, w); }
@@ -788,8 +788,8 @@ impl App {
                 .show(id!(logic_inputs), !self.settings_bus)
                 .show(id!(bus_panel), self.settings_bus)
                 .show(id!(logic_settings), logic_page && !confirming)
-                .key_active(id!(wave_zoom), zoomed)
-                .active(id!(views_ascii), ascii).key_active(id!(ascii_toggle), ascii).active(id!(bus_ascii), ascii)
+                .active(id!(wave_zoom), zoomed)
+                .active(id!(views_ascii), ascii).active(id!(ascii_toggle), ascii).active(id!(bus_ascii), ascii)
                 .text(id!(touch_lock_toggle), if touch_locked { "Unlock touch" } else { "Lock touch" })
                 .show(id!(render_settings), !meter)
                 .show(id!(depth_controls), waterfall && !edit_meter)
@@ -799,13 +799,13 @@ impl App {
             ui.show(id!(settings_subpage_bar), below.is_some() && !confirming)
                 .show(id!(settings_views), views_page && !confirming)
                 .show(id!(usb_settings), usb_page && !confirming)
-                .key_active(id!(views_tab), views_page)
+                .active(id!(views_tab), views_page)
                 .active(id!(quick_run), running.is_some_and(|(on, single)| on && !single))
                 .active(id!(quick_stop), running.is_some_and(|(on, _)| !on))
                 .active(id!(quick_single), running.is_some_and(|(on, single)| on && single))
-                .key_active(id!(acq_run), running.is_some_and(|(on, single)| on && !single))
-                .key_active(id!(acq_stop), running.is_some_and(|(on, _)| !on))
-                .key_active(id!(acq_single), running.is_some_and(|(on, single)| on && single));
+                .active(id!(acq_run), running.is_some_and(|(on, single)| on && !single))
+                .active(id!(acq_stop), running.is_some_and(|(on, _)| !on))
+                .active(id!(acq_single), running.is_some_and(|(on, single)| on && single));
             if let Some((back, title)) = below {
                 ui.text(id!(settings_back), format_args!("← {back}")).text(id!(settings_page_title), title);
             }
@@ -894,10 +894,10 @@ impl App {
                 .text(id!(depth_label), format_args!("3D depth   {:.0}%", depth * 100.0))
                 .show(id!(preview_example_note), confirmed_enabled.is_some_and(|mask| !mask[ch.index()]))
                 .text(id!(editor_title), format_args!("CH{} views", ch.number()))
-                .key_active(id!(system_tab), system_page)
+                .active(id!(system_tab), system_page)
                 .active(id!(scope_tab), !active_meter)
                 .active(id!(meter_tab), active_meter)
-                .key_active(id!(trigger_tab), menu)
+                .active(id!(trigger_tab), menu)
                 .show(id!(drawer_settings), channel_page)
                 .show(id!(settings_body_row), !confirming)
                 .show(id!(settings_columns), self.channel_page == ChannelPage::Main)
@@ -926,7 +926,7 @@ impl App {
                     Control::TriggerSlope(v) => v == t.slope,
                     _ => false,
                 });
-                ui.key_active(id, selected);
+                ui.active(id, selected);
             }
         }
         // Repeated reads of one acquisition add nothing to either history.
@@ -1096,7 +1096,7 @@ impl App {
         if self.has_channel_tabs && channel_page && shown(cx, ids!(channel_input_page)) && (dirty || self.shown_coupling != Some((ch, coupling))) {
             sync_label(cx, panel, ids!(coupling_label), |_| if coupling == Some(Coupling::DC50) { "DC · 50 Ω" } else { "" });
             self.shown_coupling = Some((ch, coupling));
-            panel.ui(cx).choose_key(&COUPLING_KEYS, coupling);
+            panel.ui(cx).choose(&COUPLING_KEYS, coupling);
         }
         if views_open {
             sync_label(cx, panel, ids!(timing_open), |_| measurement_summary(f));
@@ -1147,12 +1147,12 @@ const FOLDING_ROWS: [LiveId; 12] = [
     id!(path_couplings), id!(trig_sweep_row), id!(trig_base_level), id!(path_holdoff_row), id!(input_links_row),
 ];
 
-fn fold_row(cx: &mut Cx, row: &ViewRef, folded: bool) {
+fn fold_row(cx: &mut Cx, row: &ViewRef, folded: bool, unfolded_height: Size) {
     let Some(mut row) = row.borrow_mut() else { return; };
     let flow = if folded { Flow::Down } else { Flow::right() };
     if row.layout.flow == flow { return; }
     row.layout.flow = flow;
-    row.walk.height = if folded { Size::fit() } else { finger_height() };
+    row.walk.height = if folded { Size::fit() } else { unfolded_height };
     let height = if folded { Size::Fixed(50.) } else { Size::fill() };
     for (_, part) in &row.children {
         if let Some(mut part) = part.borrow_mut::<View>() { part.walk.height = height; }

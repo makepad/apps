@@ -563,8 +563,8 @@ impl App {
         match self.appearance_page {
             Page::System => {
                 ui.show(id!(theme_controls), true)
-                    .choose_key(&GRIDS, Some(a.grid))
-                    .choose_key(&UI_MODE_BUTTONS, Some(ui_mode))
+                    .choose(&GRIDS, Some(a.grid))
+                    .choose(&UI_MODE_BUTTONS, Some(ui_mode))
                     .choose(&FPS_BUTTONS, Some(show_fps))
                     .choose(&NUMBER_BUTTONS, Some(numbers))
                     .choose(&SYNC_BUTTONS, Some(sync))
@@ -591,17 +591,17 @@ impl App {
                         Some(false) => "Output off",
                     });
             }
-            Page::Waveform => _ = ui.key_active(id!(style_vector), !a.sample_dots)
-                .key_active(id!(style_dots), a.sample_dots)
+            Page::Waveform => _ = ui.active(id!(style_vector), !a.sample_dots)
+                .active(id!(style_dots), a.sample_dots)
                 .active(id!(grade_on), a.color_grade)
                 .active(id!(grade_off), !a.color_grade)
                 .choose(&PERSISTENCE, Some(a.persistence))
-                .key_active(id!(persist_freeze), a.hold_history)
-                .key_active(id!(persist_last), !a.hold_history),
+                .active(id!(persist_freeze), a.hold_history)
+                .active(id!(persist_last), !a.hold_history),
             Page::Screen => {
                 ui.active(id!(scale_on), a.show_scale)
                     .active(id!(scale_off), !a.show_scale)
-                    .choose_key(&HDMI_MODE_BUTTONS, display.map(|d| d.output))
+                    .choose(&HDMI_MODE_BUTTONS, display.map(|d| d.output))
                     .choose(&PANEL_BUTTONS, display.map(|d| d.panel))
                     .text(id!(panel_note), display.map_or("This computer has no scope display to switch.", panel_note));
                 for (id, _) in HDMI_MODE_BUTTONS { ui.enable(id, display.is_some()); }

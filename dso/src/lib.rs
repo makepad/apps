@@ -13,7 +13,6 @@
 pub use makepad_widgets;
 use makepad_widgets::*;
 use makepad_widgets::event::TouchState;
-use panels::PanelKeys;
 
 #[cfg(target_os = "macos")]
 mod data_log;

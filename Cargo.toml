@@ -115,6 +115,7 @@ makepad-solidsync-libm = { path = "fab/brep/sync/shims/libm" }
 makepad-solidcraft-profile-shim = { path = "fab/brep/sync/shims/solidcraft-profile" }
 makepad-solidsync = { path = "fab/brep/sync/tool" }
 fab-optimise          = { path = "fab/optimise" }
+fab-microduck         = { path = "fab/microduck" }
 makepad-fab-package   = { path = "fab/package" }
 fab-paint-field       = { path = "fab/paint_field" }
 fab-plate             = { path = "fab/plate" }

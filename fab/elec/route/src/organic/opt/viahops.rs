@@ -4,7 +4,7 @@
 //! Remove short via dips, with local clearance, pair coupling and dependency-aware Guard rollback.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::collections::{BTreeSet, BinaryHeap};
 
 use super::super::diffpairs;
 use super::super::geom::{std_max, std_min, Box2, Vec2};
@@ -14,6 +14,7 @@ use super::drcgeom as drc;
 use super::hops::count_hops;
 use super::pairguard::PairGuard;
 use super::{fanout_via_mask, Guard};
+use crate::world::IdMap;
 
 // ADAPTED ViaHops.cpp:24-30,174,178,209,334-335,349,402,473,2118,2132-2151,2705-2706:
 // clocks, work units, budgets and the testSlowdown hook are omitted. Finite candidate sweeps
@@ -455,13 +456,13 @@ struct State<'a> {
     fanout_via: Vec<bool>,
     via_ends: Vec<Vec<(usize, i32)>>,
     via_interior: Vec<i32>,
-    id_to_idx: BTreeMap<i32, usize>,
-    branch_refs: BTreeMap<i32, Vec<(usize, usize)>>,
-    plane_of_net: BTreeMap<i32, i32>,
+    id_to_idx: IdMap<i32, usize>,
+    branch_refs: IdMap<i32, Vec<(usize, usize)>>,
+    plane_of_net: IdMap<i32, i32>,
     edits: Vec<Edit>,
     edge_clr: f32,
     pg: PairGuard,
-    net_vias: BTreeMap<i32, Vec<usize>>,
+    net_vias: IdMap<i32, Vec<usize>>,
 }
 impl<'a> State<'a> {
     fn new(b: &'a mut OBoard, o: &'a ViaHopOptions, s: &'a mut ViaHopStats) -> Self {
@@ -479,19 +480,19 @@ impl<'a> State<'a> {
             fanout_via,
             via_ends: Vec::new(),
             via_interior: Vec::new(),
-            id_to_idx: BTreeMap::new(),
-            branch_refs: BTreeMap::new(),
-            plane_of_net: BTreeMap::new(),
+            id_to_idx: IdMap::default(),
+            branch_refs: IdMap::default(),
+            plane_of_net: IdMap::default(),
             edits: Vec::new(),
             edge_clr,
             pg: PairGuard::default(),
-            net_vias: BTreeMap::new(),
+            net_vias: IdMap::default(),
         }
     }
     fn rebuild(&mut self) {
         self.via_ends = vec![Vec::new(); self.b.vias.len()];
         self.via_interior = vec![0; self.b.vias.len()];
-        // ADAPTED cpp:206-208,1644: unordered_map/map -> BTreeMap. id_to_idx,
+        // ADAPTED cpp:206-208,1644: unordered_map/map -> IdMap. id_to_idx,
         // branch_refs, plane_of_net, net_vias are never map-iterated. Branch and
         // net-via vectors are visited in insertion (board) order.
         self.id_to_idx.clear();
@@ -2443,15 +2444,9 @@ pub fn spike_merge_only(board: &mut OBoard, opt: &ViaHopOptions, stats: &mut Via
 // ADAPTED cpp:572,756,2225,2429,2498: strict sorts use sort_unstable_by;
 // equal numeric values remain comparator ties. cpp:2155,2564 retain stable ties below.
 // ViaHops.cpp:2154-2159,2564-2567. ADAPTED cpp:2126: unordered_map ->
-// BTreeMap; order_key is lookup-only. sort_by preserves stable_sort's ties.
-fn restore_order(b: &mut OBoard, order_key: &BTreeMap<i32, usize>) {
-    b.traces.sort_by(|a, b| {
-        order_key
-            .get(&a.id)
-            .copied()
-            .unwrap_or(1 << 30)
-            .cmp(&order_key.get(&b.id).copied().unwrap_or(1 << 30))
-    });
+// IdMap; order_key is lookup-only. sort_by_cached_key preserves stable_sort's ties.
+fn restore_order(b: &mut OBoard, order_key: &IdMap<i32, usize>) {
+    b.traces.sort_by_cached_key(|t| order_key.get(&t.id).copied().unwrap_or(1 << 30));
 }
 
 // ADAPTED ViaHops.cpp:2160-2214: extract run's lambda to give Rust explicit borrows.
@@ -2549,7 +2544,7 @@ fn restore_edit(st: &mut State<'_>, e: &Edit) {
         st.via_dead[v] = true;
     }
 }
-fn revert_with_dependents(st: &mut State<'_>, targets: BTreeSet<usize>, order_key: &BTreeMap<i32, usize>) {
+fn revert_with_dependents(st: &mut State<'_>, targets: BTreeSet<usize>, order_key: &IdMap<i32, usize>) {
     let mut closure = targets.clone();
     let mut ids = BTreeSet::new();
     // ADAPTED cpp:2541-2563: targets/closure/touched are iterated ascending
@@ -2704,7 +2699,7 @@ pub fn run(board: &mut OBoard, opt: &ViaHopOptions, stats: &mut ViaHopStats, gua
     stats.vias_before = board.vias.len() as i32;
     stats.length_before = total_length(board);
     let input = board.clone();
-    let mut order_key = BTreeMap::new();
+    let mut order_key = IdMap::default();
     for (t, tr) in board.traces.iter().enumerate() {
         order_key.insert(tr.id, t);
     }

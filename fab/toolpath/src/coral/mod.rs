@@ -1,6 +1,7 @@
 //! Coral supports: tube stems from a branch plan, grown up from a footing a support reaches,
 //! and over each a crown that folds out to fill the part's underside.
 
+mod cells;
 pub mod crown;
 pub mod line;
 pub mod material;

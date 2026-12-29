@@ -4,11 +4,11 @@
 //! A web closes from both sides by a layer's reach; holes up to 4 mm stay. A kept run is
 //! at least two line widths long, where its line has room. The body stays as it is.
 
+use super::cells::{cell_of, cells_of, Grid};
 use super::plan::P2;
 use crate::par::{Cancelled, Ctl};
 use makepad_fab_slicer::geom::*;
 use makepad_fab_slicer::grid::SegGrid;
-use std::collections::HashMap;
 
 const FILL: f64 = 4.0;
 const STEP: f64 = 0.1;
@@ -82,44 +82,28 @@ impl Segment {
 /// A layer's material, with each segment's place along its line.
 struct Paths {
     segments: Vec<Segment>,
-    cells: HashMap<(i64, i64), Vec<usize>>,
+    cells: Grid<u32>,
 }
 
 impl Paths {
-    fn cell(p: P2) -> (i64, i64) {
-        ((p.0 / CELL).floor() as i64, (p.1 / CELL).floor() as i64)
-    }
-
     fn new<'a>(lines: impl Iterator<Item = &'a Vec<P2>>) -> Self {
-        let mut out = Self { segments: Vec::new(), cells: HashMap::new() };
+        let (mut segments, mut put) = (Vec::new(), Vec::new());
         for (line, pts) in lines.enumerate() {
             let mut start = 0.0;
             for s in pts.windows(2) {
                 let len = distance(s[0], s[1]);
-                let index = out.segments.len();
-                out.segments.push(Segment { a: s[0], b: s[1], line, start, len });
-                let (a, b) = (Self::cell(s[0]), Self::cell(s[1]));
-                for i in a.0.min(b.0)..=a.0.max(b.0) {
-                    for j in a.1.min(b.1)..=a.1.max(b.1) {
-                        out.cells.entry((i, j)).or_default().push(index);
-                    }
-                }
+                let index = segments.len() as u32;
+                segments.push(Segment { a: s[0], b: s[1], line, start, len });
+                put.extend(cells_of(s[0], s[1], CELL).map(|c| (c, index)));
                 start += len;
             }
         }
-        out
+        Self { segments, cells: Grid::new(put) }
     }
 
     fn visit(&self, p: P2, radius: i64, mut f: impl FnMut(&Segment)) {
-        let (ci, cj) = Self::cell(p);
-        for i in ci - radius..=ci + radius {
-            for j in cj - radius..=cj + radius {
-                if let Some(indices) = self.cells.get(&(i, j)) {
-                    for &index in indices {
-                        f(&self.segments[index]);
-                    }
-                }
-            }
+        for index in self.cells.around(cell_of(p, CELL), radius) {
+            f(&self.segments[index as usize]);
         }
     }
 

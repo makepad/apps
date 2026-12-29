@@ -88,8 +88,9 @@ impl Mock {
         let number = |v: Option<i32>| v.map_or("null".to_owned(), |v| v.to_string());
         let uplink = match (self.ethernet, on) { (true, true) => "both", (true, false) => "ethernet", (false, true) => "wifi", _ => "none" };
         let mut o = format!(
-            r#"{{"state":"{state}","vid":"{vid}","pid":"{pid}","chip_cut":"{cut}","rfe_type":{rfe},"fw_path":"/firmware/rtw88/rtw8822b_fw.bin","phy_path":"/firmware/rtw88/rtw8822b_phy.bin","ssid":"{ssid}","bssid":"","channel":{},"rssi_dbm":{},"ipv4":"{}","active_uplink":"{uplink}","error":"{}","saved_ssids":["#,
-            number(own.map(|n| n.channel)), number(own.map(|n| n.rssi)), if on { "192.0.2.7" } else { "" }, self.error.get());
+            r#"{{"state":"{state}","vid":"{vid}","pid":"{pid}","chip_cut":"{cut}","rfe_type":{rfe},"fw_path":"/firmware/rtw88/rtw8822b_fw.bin","phy_path":"/firmware/rtw88/rtw8822b_phy.bin","ssid":"{ssid}","bssid":"","channel":{},"rssi_dbm":{},"ipv4":"{}","eth_ipv4":"{}","active_uplink":"{uplink}","error":"{}","saved_ssids":["#,
+            number(own.map(|n| n.channel)), number(own.map(|n| n.rssi)), if on { "192.0.2.7" } else { "" },
+            if self.ethernet { "198.51.100.7" } else { "" }, self.error.get());
         let names: Vec<_> = saved.iter().map(|s| format!("\"{s}\"")).collect();
         let _ = write!(o, "{}],\"networks\":[", names.join(","));
         if self.radio() {

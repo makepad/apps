@@ -270,8 +270,9 @@ impl Tess<'_> {
         Ok(())
     }
 
-    fn vertex(&mut self, v: Option<VertexId>, at: Point3) -> u32 {
-        let Some(id) = v else { return self.out.add_vertex(p(at)) };
+    fn vertex(&mut self, b: &Body, v: Option<VertexId>, at: Point3) -> Result<u32, BrepError> {
+        let Some(id) = v else { return Ok(self.out.add_vertex(p(at))) };
+        b.vertex(id)?;
         let i = id.index() as usize;
         if i >= self.vertex_of.len() {
             self.vertex_of.resize(i + 1, UNSET);
@@ -279,7 +280,7 @@ impl Tess<'_> {
         if self.vertex_of[i] == UNSET {
             self.vertex_of[i] = self.out.add_vertex(p(at));
         }
-        self.vertex_of[i]
+        Ok(self.vertex_of[i])
     }
 
     /// The samples of an edge in its own direction.
@@ -300,7 +301,7 @@ impl Tess<'_> {
         let collapsed = pts.iter().all(|&q| dist3(q, start) < COLLAPSED);
         if collapsed {
             // A pole: one point in space, a line in the face's parameters.
-            let id = self.vertex(v0.or(v1), start);
+            let id = self.vertex(b, v0.or(v1), start)?;
             params = vec![lo, 0.5 * (lo + hi), hi];
             let vertices = vec![id; 3];
             self.edge_samples.insert(e, (params.clone(), vertices.clone()));
@@ -310,9 +311,9 @@ impl Tess<'_> {
         let last = pts.len() - 1;
         for (i, at) in pts.into_iter().enumerate() {
             let id = if i == 0 {
-                self.vertex(v0, at)
+                self.vertex(b, v0, at)?
             } else if i == last {
-                self.vertex(v1, at)
+                self.vertex(b, v1, at)?
             } else {
                 self.out.add_vertex(p(at))
             };
@@ -345,7 +346,7 @@ impl Tess<'_> {
                     let surface = b.face(face_id)?.surface.as_ref().ok_or_else(|| BrepError::Kernel("a face without a surface".into()))?;
                     surface.evaluate_point(self.k, Point2::new(first.x, first.y))?
                 };
-                let id = self.vertex(vertex, at);
+                let id = self.vertex(b, vertex, at)?;
                 let n = 2;
                 for i in 0..n {
                     let s = if same { i as f64 / n as f64 } else { 1.0 - i as f64 / n as f64 };

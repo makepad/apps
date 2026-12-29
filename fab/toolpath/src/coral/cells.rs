@@ -42,6 +42,9 @@ enum Cells {
 
 impl<T: Copy> Grid<T> {
     pub fn new(mut put: Vec<(Cell, T)>) -> Grid<T> {
+        if put.is_empty() {
+            return Grid { cells: Cells::Filled(Vec::new()), at: vec![0], items: Vec::new() };
+        }
         let (mut lo, mut hi) = ((i64::MAX, i64::MAX), (i64::MIN, i64::MIN));
         for &((i, j), _) in &put {
             lo = (lo.0.min(i), lo.1.min(j));
@@ -84,14 +87,17 @@ impl<T: Copy> Grid<T> {
 
     /// The items of cells `(i, j0)` to `(i, j1)`, cell after cell.
     pub fn column(&self, i: i64, j0: i64, j1: i64) -> &[T] {
+        if j0 > j1 {
+            return &[];
+        }
         let (a, b) = match &self.cells {
             &Cells::Box { i0, j0: first, nx, ny } => {
-                let (j0, j1) = (j0.max(first), j1.min(first + ny - 1));
-                if i < i0 || i >= i0 + nx || j0 > j1 {
+                let (j0, j1) = (j0.max(first), j1.min(first + (ny - 1)));
+                if i < i0 || i > i0 + (nx - 1) || j0 > j1 {
                     return &[];
                 }
-                let c = (i - i0) * ny - first;
-                ((c + j0) as usize, (c + j1) as usize + 1)
+                let base = (i - i0) * ny;
+                ((base + (j0 - first)) as usize, (base + (j1 - first)) as usize + 1)
             }
             Cells::Filled(cells) => (cells.partition_point(|&c| c < (i, j0)), cells.partition_point(|&c| c <= (i, j1))),
         };
@@ -100,7 +106,9 @@ impl<T: Copy> Grid<T> {
 
     /// The items of the cells within `r` cells of `c`, column by column.
     pub fn around(&self, c: Cell, r: i64) -> impl Iterator<Item = T> + '_ {
-        (c.0 - r..=c.0 + r).flat_map(move |i| self.column(i, c.1 - r, c.1 + r).iter().copied())
+        let cols = if r < 0 { 1..=0 } else { c.0.saturating_sub(r)..=c.0.saturating_add(r) };
+        let (j0, j1) = if r < 0 { (1, 0) } else { (c.1.saturating_sub(r), c.1.saturating_add(r)) };
+        cols.flat_map(move |i| self.column(i, j0, j1).iter().copied())
     }
 
     /// Each cell's items.
@@ -130,7 +138,7 @@ impl Hasher for KeyHasher {
         self.write_u64(v as u64);
     }
     fn write_u64(&mut self, v: u64) {
-        let m = u128::from(self.0 ^ v) * 0x9e37_79b9_7f4a_7c15;
+        let m = u128::from(self.0 ^ v.wrapping_add(0xa076_1d64_78bd_642f)) * 0x9e37_79b9_7f4a_7c15;
         self.0 = (m as u64 ^ (m >> 64) as u64).rotate_left(23);
     }
 }
@@ -169,7 +177,9 @@ mod tests {
         };
         let close: Vec<(Cell, usize)> = (0..400).map(|k| ((next(17) - 8, next(23) - 11), k)).collect();
         let far = [&close[..], &[((i64::MAX - 4, i64::MIN + 4), 400), ((1 << 40, 3), 401)]].concat();
-        for (put, dense) in [(Vec::new(), true), (close, true), (far, false)] {
+        let max_cell = vec![((i64::MAX, i64::MAX), 1usize)];
+        let min_cell = vec![((i64::MIN, i64::MIN), 2usize)];
+        for (put, dense) in [(Vec::new(), false), (close, true), (far, false), (max_cell, true), (min_cell, true)] {
             let mut map: KeyMap<Cell, Vec<usize>> = KeyMap::default();
             for &(c, t) in &put {
                 map.entry(c).or_default().push(t);
@@ -178,12 +188,31 @@ mod tests {
             assert_eq!(matches!(grid.cells, Cells::Box { .. }), dense);
             assert!(grid.at.len() as i128 <= DENSE + DENSE_PER_ITEM * put.len() as i128 + 1);
             assert_eq!(grid.lists().map(<[usize]>::len).sum::<usize>(), put.len());
+            assert!(grid.column(0, 5, 2).is_empty());
+            for &(c, _) in &put {
+                assert!(grid.column(c.0, c.1.saturating_add(1), c.1.saturating_sub(1)).is_empty());
+            }
             for c in (-10..=10).flat_map(|i| (-13..=13).map(move |j| (i, j))).chain(put.iter().map(|p| p.0)) {
                 for r in 0..3 {
-                    let want: Vec<usize> = (c.0 - r..=c.0 + r).flat_map(|i| (c.1 - r..=c.1 + r).map(move |j| (i, j))).filter_map(|c| map.get(&c)).flatten().copied().collect();
+                    let want: Vec<usize> = (c.0.saturating_sub(r)..=c.0.saturating_add(r))
+                        .flat_map(|i| (c.1.saturating_sub(r)..=c.1.saturating_add(r)).map(move |j| (i, j)))
+                        .filter_map(|c| map.get(&c))
+                        .flatten()
+                        .copied()
+                        .collect();
                     assert_eq!(grid.around(c, r).collect::<Vec<_>>(), want, "round {c:?} by {r}");
                 }
             }
+        }
+        // Check KeyHasher does not algebraically collide (-1, y) with (0, -y - 1).
+        for y in -16..=16i64 {
+            let hash = |c: Cell| {
+                let mut h = KeyHasher::default();
+                h.write_i64(c.0);
+                h.write_i64(c.1);
+                h.finish()
+            };
+            assert_ne!(hash((-1, y)), hash((0, -y - 1)), "collision at y={y}");
         }
     }
 }

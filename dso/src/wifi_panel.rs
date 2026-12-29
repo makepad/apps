@@ -353,7 +353,10 @@ impl App {
     }
 
     pub(super) fn show_wifi_tile(&self, cx: &mut Cx) {
-        let p = &inst(cx).wifi;
+        let p = &mut inst(cx).wifi;
+        // The page may show before its first tick.
+        p.seek();
+        if p.status.is_none() { p.poll(Instant::now()); }
         let subtitle = p.port.is_some().then(|| p.subtitle());
         self.panel.ui(cx).show(id!(wifi_tile), subtitle.is_some()).text(id!(tool_wifi), subtitle.unwrap_or_default());
     }
@@ -410,7 +413,7 @@ impl App {
         let Some(s) = p.status.as_ref().filter(|_| p.fault.is_none()) else {
             let why = p.fault.map_or("Asking the scope…", Refusal::describe);
             ui.text(id!(wifi_headline), "Wi-Fi").text(id!(wifi_detail), why).text(id!(wifi_uplink), "").show(id!(wifi_error), false);
-            for row in [id!(wifi_ip_row), id!(wifi_signal_row), id!(wifi_adapter_row), id!(wifi_chip_row), id!(wifi_file_row)] { ui.show(row, false); }
+            for row in [id!(wifi_eth_row), id!(wifi_ip_row), id!(wifi_signal_row), id!(wifi_adapter_row), id!(wifi_chip_row), id!(wifi_file_row)] { ui.show(row, false); }
             return;
         };
         let (headline, detail) = describe(s);
@@ -423,6 +426,7 @@ impl App {
             .text(id!(wifi_detail), detail)
             .text_or_hide(id!(wifi_error), (!error.is_empty()).then(|| shown_name(error)))
             .text(id!(wifi_uplink), match s.uplink { Uplink::Both => "Uplink: Ethernet + Wi-Fi", Uplink::Ethernet => "Uplink: Ethernet", Uplink::Wifi => "Uplink: Wi-Fi", Uplink::None => "Uplink: None" })
+            .show(id!(wifi_eth_row), !s.eth_ipv4.is_empty()).text(id!(wifi_eth), &s.eth_ipv4)
             .show(id!(wifi_ip_row), radio).text(id!(wifi_ip), if s.ipv4.is_empty() { "—" } else { &s.ipv4 })
             .show(id!(wifi_signal_row), linked && !signal.is_empty()).text(id!(wifi_signal), signal)
             .show(id!(wifi_adapter_row), !s.vid.is_empty()).text(id!(wifi_adapter), format_args!("{}:{}", s.vid, s.pid))

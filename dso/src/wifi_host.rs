@@ -140,7 +140,7 @@ struct WireNetwork { ssid: String, bssid: String, channel: i32, band: String, rs
 #[derive(Clone, Debug, PartialEq, DeJson)]
 struct WireStatus {
     state: String, vid: String, pid: String, chip_cut: String, rfe_type: Option<i32>, fw_path: String, phy_path: String,
-    ssid: String, bssid: String, channel: Option<i32>, rssi_dbm: Option<i32>, ipv4: String, active_uplink: String,
+    ssid: String, bssid: String, channel: Option<i32>, rssi_dbm: Option<i32>, ipv4: String, eth_ipv4: Option<String>, active_uplink: String,
     error: String, saved_ssids: Vec<String>, networks: Vec<WireNetwork>,
 }
 
@@ -167,7 +167,10 @@ pub(crate) struct Status {
     pub ssid: String,
     pub channel: Option<i32>,
     pub rssi_dbm: Option<i32>,
+    /// The address on Wi-Fi, and the one on Ethernet: empty without a lease, and on a system that
+    /// does not tell.
     pub ipv4: String,
+    pub eth_ipv4: String,
     pub uplink: Uplink,
     pub error: String,
     /// The connected network first and then by signal, one entry for each name and security; last
@@ -198,7 +201,7 @@ impl Status {
         }
         Some(Self {
             state, vid: wire.vid, pid: wire.pid, chip_cut: wire.chip_cut, rfe_type: wire.rfe_type, fw_path: wire.fw_path,
-            phy_path: wire.phy_path, ssid: wire.ssid, channel: wire.channel, rssi_dbm: wire.rssi_dbm, ipv4: wire.ipv4,
+            phy_path: wire.phy_path, ssid: wire.ssid, channel: wire.channel, rssi_dbm: wire.rssi_dbm, ipv4: wire.ipv4, eth_ipv4: wire.eth_ipv4.unwrap_or_default(),
             uplink: match wire.active_uplink.as_str() { "both" => Uplink::Both, "ethernet" => Uplink::Ethernet, "wifi" => Uplink::Wifi, _ => Uplink::None },
             error: wire.error, networks,
         })
@@ -370,6 +373,10 @@ mod tests {
         let s = Status::parse(CONNECTED).unwrap();
         assert_eq!((s.state, s.uplink, s.rfe_type, s.channel, s.rssi_dbm), (State::Connected, Uplink::Wifi, Some(2), Some(36), Some(-51)));
         assert_eq!((s.vid.as_str(), s.pid.as_str(), s.chip_cut.as_str(), s.ipv4.as_str()), ("2357", "012d", "D", "192.0.2.7"));
+        // A system from before `eth_ipv4` reads like one without a wired address.
+        assert_eq!(s.eth_ipv4, "");
+        let wired = CONNECTED.replace(r#""active_uplink""#, r#""eth_ipv4":"198.51.100.7","active_uplink""#);
+        assert_eq!(Status::parse(&wired).unwrap().eth_ipv4, "198.51.100.7");
         assert_eq!((s.networks[0].security, s.networks[0].band, s.networks[0].saved), (Security::Wpa2, "5G", true));
         for (name, uplink) in [("both", Uplink::Both), ("ethernet", Uplink::Ethernet), ("none", Uplink::None)] {
             assert_eq!(Status::parse(&CONNECTED.replace(r#""wifi""#, &format!("\"{name}\""))).unwrap().uplink, uplink);

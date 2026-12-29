@@ -52,10 +52,10 @@ fn every_state_has_a_subtitle_and_says_what_to_do() {
     }
     let shown = |scene: &str| {
         let s = panel(scene).0.status.unwrap();
-        (s.uplink, s.ipv4.clone(), describe(&s).1)
+        (s.uplink, s.ipv4.clone(), s.eth_ipv4.clone(), describe(&s).1)
     };
-    assert_eq!(shown("both"), (Uplink::Both, "192.0.2.7".into(), "Ethernet and Wi-Fi both carry the scope's traffic.".into()));
-    assert_eq!(shown("connected"), (Uplink::Wifi, "192.0.2.7".into(), "Wi-Fi carries the scope's traffic.".into()));
+    assert_eq!(shown("both"), (Uplink::Both, "192.0.2.7".into(), "198.51.100.7".into(), "Ethernet and Wi-Fi both carry the scope's traffic.".into()));
+    assert_eq!(shown("connected"), (Uplink::Wifi, "192.0.2.7".into(), String::new(), "Wi-Fi carries the scope's traffic.".into()));
     assert!(Mock::scene("asleep").is_none());
     assert_eq!(Panel::default().subtitle(), "USB adapter");
 }
@@ -190,6 +190,31 @@ fn the_page_types_from_a_real_keyboard_and_forgets_the_password_when_it_closes()
     assert!(app.wifi_key_event(&mut cx, &typed("password")) && app.wifi_key_event(&mut cx, &key(KeyCode::ReturnKey)));
     assert_eq!(*mock.asked.borrow(), Some(("Bench 2".into(), 8, true)));
     assert!(app.settings_back(&mut cx) && app.appearance_page == SystemPage::System);
+}
+
+#[test]
+fn the_tile_and_both_addresses_show_without_waiting_for_a_tick() {
+    let (mut cx, mut app) = panels::panel_app();
+    inst(&mut cx).set_focus(false);
+    app.select_settings_page(&mut cx, Page::System);
+    app.load_visible_panels(&mut cx);
+    app.show_wifi_tile(&mut cx);
+    assert!(inst(&mut cx).wifi.sought);
+    let mock = Rc::new(Mock::scene("both").unwrap());
+    inst(&mut cx).wifi = Panel { port: Some(Port::new(Box::new(Shared(mock)))), sought: true, ..Default::default() };
+    app.show_wifi_tile(&mut cx);
+    let text = |cx: &Cx, app: &App, id: LiveId| app.panel.widget(cx, &[id]).text();
+    assert!(app.panel.widget(&cx, ids!(wifi_tile)).visible());
+    assert_eq!(text(&cx, &app, id!(tool_wifi)), "Connected · Workshop");
+    app.open_system_page(&mut cx, SystemPage::Wifi);
+    app.tick(&mut cx, true);
+    assert!(app.panel.widget(&cx, ids!(wifi_eth_row)).visible() && app.panel.widget(&cx, ids!(wifi_ip_row)).visible());
+    assert_eq!((text(&cx, &app, id!(wifi_eth)), text(&cx, &app, id!(wifi_ip))), ("198.51.100.7".into(), "192.0.2.7".into()));
+    assert_eq!(text(&cx, &app, id!(wifi_uplink)), "Uplink: Ethernet + Wi-Fi");
+    // Ethernet's address stays when the adapter goes.
+    inst(&mut cx).wifi = panel("ethernet").0;
+    app.tick(&mut cx, true);
+    assert_eq!((text(&cx, &app, id!(wifi_eth)), text(&cx, &app, id!(wifi_ip))), ("198.51.100.7".into(), "—".into()));
 }
 
 #[test]

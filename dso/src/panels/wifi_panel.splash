@@ -6,8 +6,8 @@ use mod.dso.panel_styles.*
 let Words = Note{width: Fill draw_text.wrap: Words draw_text.text_style: theme.font_regular{font_size: 12}}
 let Headline = Ink{width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis draw_text.text_style: theme.font_bold{font_size: 16}}
 let Fact = Row{height: Fit{min: 20} spacing: 8}
-// Wide enough for "Adapter" on one line.
-let FactName = LineName{width: 70}
+// Wide enough for "Ethernet" on one line.
+let FactName = LineName{width: 78}
 let FactValue = Value{width: Fill padding: 0 draw_text.wrap: Words draw_text.text_style.font_size: 11}
 let Strip = RoundedView{width: Fill height: Fill flow: Right spacing: 10 align: Align{y: 0.5} padding: Inset{left: 14 right: 14}
     draw_bg.color: #x00000038 draw_bg.border_radius: 8.0}
@@ -38,7 +38,8 @@ mod.dso.panels.wifi_panel = Cards{visible: false
         wifi_detail := Words{text: ""}
         wifi_error := Words{visible: false draw_text.color: #xe5c893 text: ""}
         View{width: Fill height: Fit flow: Down spacing: 2
-            wifi_ip_row := Fact{FactName{text: "IPv4"} wifi_ip := FactValue{text: ""}}
+            wifi_eth_row := Fact{FactName{text: "Ethernet"} wifi_eth := FactValue{text: ""}}
+            wifi_ip_row := Fact{FactName{text: "Wi-Fi"} wifi_ip := FactValue{text: ""}}
             wifi_signal_row := Fact{FactName{text: "Signal"} wifi_signal := FactValue{text: ""}}
             wifi_adapter_row := Fact{FactName{text: "Adapter"} wifi_adapter := FactValue{text: ""}}
             wifi_chip_row := Fact{FactName{text: "Chip"} wifi_chip := FactValue{text: ""}}

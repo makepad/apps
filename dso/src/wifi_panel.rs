@@ -251,8 +251,8 @@ fn describe(s: &Status) -> (String, String) {
         State::Scanning => ("Scanning…".into(), "Looking for networks in range.".into()),
         State::Connecting => (format!("Connecting to {}", shown_name(&s.ssid)), "Waiting for the network to answer.".into()),
         State::Connected => (format!("Connected to {}", shown_name(&s.ssid)), match s.uplink {
-            Uplink::Ethernet => "Ethernet carries the traffic while its cable is in.",
             _ if s.ipv4.is_empty() => "Waiting for an address.",
+            Uplink::Both => "Ethernet and Wi-Fi both carry the scope's traffic.",
             _ => "Wi-Fi carries the scope's traffic.",
         }.into()),
         State::Error => ("Adapter fault".into(), "The scope tries again every 5 seconds. Unplug the adapter and plug it in again if this stays.".into()),
@@ -422,7 +422,7 @@ impl App {
         ui.text(id!(wifi_headline), headline)
             .text(id!(wifi_detail), detail)
             .text_or_hide(id!(wifi_error), (!error.is_empty()).then(|| shown_name(error)))
-            .text(id!(wifi_uplink), match s.uplink { Uplink::Ethernet => "Uplink: Ethernet", Uplink::Wifi => "Uplink: Wi-Fi", Uplink::None => "Uplink: None" })
+            .text(id!(wifi_uplink), match s.uplink { Uplink::Both => "Uplink: Ethernet + Wi-Fi", Uplink::Ethernet => "Uplink: Ethernet", Uplink::Wifi => "Uplink: Wi-Fi", Uplink::None => "Uplink: None" })
             .show(id!(wifi_ip_row), radio).text(id!(wifi_ip), if s.ipv4.is_empty() { "—" } else { &s.ipv4 })
             .show(id!(wifi_signal_row), linked && !signal.is_empty()).text(id!(wifi_signal), signal)
             .show(id!(wifi_adapter_row), !s.vid.is_empty()).text(id!(wifi_adapter), format_args!("{}:{}", s.vid, s.pid))

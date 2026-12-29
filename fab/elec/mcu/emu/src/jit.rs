@@ -90,7 +90,7 @@ impl UnitBuilder {
         let pc_raw = f.vreg(Cls::I);
         let pc = f.vreg(Cls::I);
         let dispatch = f.block();
-        f.params.extend([ctx, pc_raw].into_iter().map(Into::into));
+        f.params.extend([ctx, pc_raw].into_iter().map(relax_backend::rir::Param::from));
         f.push_ret(Cls::I);
         Self {
             f,

@@ -19,7 +19,7 @@
 //!    Song (its style and what made it) and Writer chat. An AI song that
 //!    starts opens the panel on its lyrics.
 
-use crate::ai_music::{attribution_of, clock, created_secs, created_text, uri_of, AiCommand, AiEvent, Making, Place, ReadySong, Side, SongPrompt, DEFAULT_REQUEST, LANGUAGES, LENGTHS};
+use crate::ai_music::{attribution_of, clock, created_secs, created_text, uri_of, AiCommand, AiEvent, Making, Place, ReadySong, Side, SongPrompt, DEFAULT_REQUEST, FINDING_MODEL, LANGUAGES, LENGTHS};
 use crate::ai_table::{AiTableRow, AiTableWidgetRefExt};
 use crate::layout::HwStageWidgetRefExt;
 use crate::local::LocalCommand;
@@ -59,19 +59,14 @@ impl App {
         if request.trim().is_empty() {
             request = DEFAULT_REQUEST.to_string();
         }
-        if self.ai.models.is_empty() {
-            if let Some(workers) = &self.workers {
-                workers.ai_music(AiCommand::Models);
-            }
-        }
         let epoch = self.ai_epoch();
         let id = self.ai.next_id;
         let Some(workers) = &self.workers else { return };
-        if workers.ai_music(AiCommand::Next { ids: vec![id], request, model: self.ai.model.clone(), minutes: self.ai.minutes, language: self.ai.language.clone(), epoch }) {
+        if workers.ai_music(AiCommand::Next { ids: vec![id], request, preferred: self.ai.preferred.clone(), minutes: self.ai.minutes, language: self.ai.language.clone(), epoch }) {
             self.ai.next_id += 1;
             self.ai.error = None;
             let now = Self::now(cx);
-            self.ai.jobs.push(Making { id, place, started_at: now, stage: "writing".to_string(), permille: 0, at_work: String::new(), song: None });
+            self.ai.jobs.push(Making { id, place, started_at: now, stage: FINDING_MODEL.to_string(), permille: 0, at_work: String::new(), song: None });
             self.ai_animate(cx);
         } else {
             self.ai.error = Some("The AI music worker is busy; try again in a moment".into());
@@ -84,12 +79,7 @@ impl App {
         let epoch = self.ai_epoch();
         match event {
             AiEvent::Models(models) => {
-                self.ai.models = models;
-                if !self.ai.models.iter().any(|m| m.id == self.ai.model) {
-                    if let Some(first) = self.ai.models.first() {
-                        self.ai.model = first.id.clone();
-                    }
-                }
+                self.ai.models = Some(models);
                 self.ai_models_shown = false;
             }
             AiEvent::Restored { request, model, minutes, language } => {
@@ -99,7 +89,7 @@ impl App {
                 if field.text().is_empty() || field.text() == DEFAULT_REQUEST {
                     field.set_text(cx, &request);
                 }
-                self.ai.model = model;
+                self.ai.preferred = model;
                 self.ai_models_shown = false;
             }
             AiEvent::Conversation(text) => self.ai.conversation = text,
@@ -294,8 +284,8 @@ impl App {
             self.model.requests.redraw = true;
         }
         if let Some(at) = self.ui.drop_down(cx, ids!(ai_model)).selected(actions) {
-            if let Some(model) = self.ai.models.get(at) {
-                self.ai.model = model.id.clone();
+            if let Some(model) = self.ai.models.as_ref().and_then(|models| models.get(at)) {
+                self.ai.preferred = model.id.clone();
                 self.model.requests.redraw = true;
             }
         }
@@ -423,13 +413,9 @@ impl App {
         }
         if !self.ai_models_shown {
             self.ai_models_shown = true;
-            let mut labels: Vec<String> = self.ai.models.iter().map(|m| m.label()).collect();
-            if labels.is_empty() {
-                labels.push(crate::ai_music::MusicModel { id: self.ai.model.clone(), restriction: crate::ai_music::restriction_of(&self.ai.model).into() }.label());
-            }
+            let (labels, at) = self.ai.picker();
             let picker = self.ui.drop_down(cx, ids!(ai_model));
             picker.set_labels(cx, labels);
-            let at = self.ai.models.iter().position(|m| m.id == self.ai.model).unwrap_or(0);
             picker.set_selected_item(cx, at);
             let length = self.ui.drop_down(cx, ids!(ai_length));
             let at = LENGTHS.iter().position(|m| *m == self.ai.minutes).unwrap_or(0);
@@ -472,7 +458,7 @@ impl App {
                     let job = self.ai.jobs.iter().find(|j| j.id == id)?;
                     let (title, style, model) = match &job.song {
                         Some((_, song)) => (song.title.clone(), song.prompt.clone(), song.model.clone()),
-                        None => ("New song".to_string(), "being written from your prompt".to_string(), self.ai.model.clone()),
+                        None => ("New song".to_string(), "being written from your prompt".to_string(), self.ai.effective().map_or_else(String::new, |m| m.id.clone())),
                     };
                     Some(AiTableRow {
                         num: (n + 1).to_string(),
@@ -557,7 +543,7 @@ impl App {
             "Not playing (double-click it in the list)".to_string()
         };
         let mut info = vec![state];
-        match (song.lyrics.trim().is_empty(), song.timing.as_deref()) {
+        match (song.instrumental(), song.timing.as_deref()) {
             (true, _) => info.push("instrumental: no lyrics".to_string()),
             (false, Some("score")) => info.push("timed by the song's score".to_string()),
             (false, Some(_)) => info.push("times estimated".to_string()),
@@ -565,8 +551,9 @@ impl App {
             (false, None) => info.push("times estimated (an older song)".to_string()),
         }
         match (&song.translation, &song.language) {
+            _ if song.instrumental() => {}
             (Some(_), Some(language)) => info.push(format!("translated to {language}")),
-            (None, Some(language)) if !song.lyrics.trim().is_empty() => info.push(format!("already in {language}")),
+            (None, Some(language)) => info.push(format!("already in {language}")),
             _ => {}
         }
         self.set_label(cx, id!(ai_lyrics_title), ids!(ai_lyrics_title), &song.title);
@@ -659,7 +646,7 @@ fn inspect_song(song: &SongPrompt) -> (String, String, String) {
     if !song.path.is_empty() {
         meta.push_str(&format!("\nFile: {}", song.path));
     }
-    let lyrics = if song.lyrics.trim().is_empty() { "(instrumental)".to_string() } else { song.lyrics.trim().to_string() };
+    let lyrics = if song.instrumental() { "(instrumental)".to_string() } else { song.lyrics.trim().to_string() };
     (song.title.clone(), meta, lyrics)
 }
 
@@ -672,5 +659,12 @@ mod tests {
         let meta = |model: &str| inspect_song(&SongPrompt { model: model.into(), ..SongPrompt::default() }).1;
         assert!(meta("ace-music-v1-flash").contains("ACE Music (https://acemusic.ai)"));
         assert!(!meta("yue2-3b").contains("ACE Music"));
+    }
+
+    #[test]
+    fn an_instrumental_shows_no_lyrics() {
+        let body = |lyrics: &str| inspect_song(&SongPrompt { lyrics: lyrics.into(), ..SongPrompt::default() }).2;
+        assert_eq!((body("[Instrumental]").as_str(), body("").as_str()), ("(instrumental)", "(instrumental)"));
+        assert_eq!(body("[Verse]\nla"), "[Verse]\nla");
     }
 }

@@ -40,7 +40,7 @@ use crate::lyrics::{self, Timing};
 use crate::worker::{send, Message};
 use makepad_ai_hub::discovery;
 use makepad_ai_hub::job::{self, FixedRouter, FleetRouter, GenRouter, GenerateError, Want};
-use makepad_ai_hub::protocol::{ChatMessageJson, GenerateRequestJson, SongTimingJson, SONG_TIMING_FORMAT};
+use makepad_ai_hub::protocol::{ChatMessageJson, GenerateRequestJson, ModelInfoJson, SongTimingJson, SONG_TIMING_FORMAT};
 use makepad_ai_hub::registry::Domain;
 use makepad_micro_serde::*;
 use makepad_strict_json as json;
@@ -53,9 +53,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// What the prompt field holds the first time.
 pub const DEFAULT_REQUEST: &str = "EDM christmas music";
-/// The music model picked the first time: YuE2-3B (CC BY-NC 4.0, personal
-/// listening only).
-pub const DEFAULT_MODEL: &str = "yue2-3b";
+/// The music model picked the first time: ACE Music V1 Flash (community
+/// licence).
+pub const DEFAULT_MODEL: &str = "ace-music-v1-flash";
+/// The models picked when the person's own is on no hub, best first.
+const PREFERRED_MODELS: [&str; 2] = [DEFAULT_MODEL, "yue2-3b"];
 /// The writer: Claude Code on the hardened claude-cli hub.
 pub const WRITER_MODEL: &str = "claude-cli";
 /// The Claude model the writer runs. The hub runs exactly the model a
@@ -95,7 +97,33 @@ pub struct MusicModel {
 
 /// What a model's weights allow, before the hub has said.
 pub fn restriction_of(model: &str) -> &'static str {
-    if model.starts_with("yue2") { "non-commercial" } else { "" }
+    if model.starts_with("yue2") {
+        "non-commercial"
+    } else if is_flash(model) {
+        "community"
+    } else {
+        ""
+    }
+}
+
+fn is_flash(model: &str) -> bool {
+    model.starts_with("ace-music-v1-flash")
+}
+
+/// The credit a model's licence wants shown with its songs.
+pub fn attribution_of(model: &str) -> Option<&'static str> {
+    is_flash(model).then_some("ACE Music (https://acemusic.ai)")
+}
+
+/// The LICENSE tag of a song `model` made.
+fn licence_tag(model: &str) -> Option<&'static str> {
+    if model.starts_with("yue2") {
+        Some("YuE2-3B (m-a-p), CC BY-NC 4.0: personal, non-commercial listening")
+    } else if is_flash(model) {
+        Some("ACE Music v1 Flash (TimeDomain, Inc.), ACE Music v1 Flash Community License (https://acemusic.ai)")
+    } else {
+        None
+    }
 }
 
 impl MusicModel {
@@ -331,6 +359,7 @@ fn song_from(value: &json::Value, model: &str) -> Result<SongPrompt, String> {
     };
     // YuE2 sings every word it is given: only its section tags and the
     // words to sing go to it (no directions, no lines about the band).
+    // ACE Music Flash reads them: its lyrics stay as written.
     if model.starts_with("yue2") && !song.lyrics.is_empty() {
         song.lyrics = lyrics::clean_for_yue2(&song.lyrics).trim_end().to_string();
     }
@@ -342,15 +371,20 @@ pub const LENGTHS: [u32; 4] = [1, 2, 3, 5];
 
 /// The hub request that renders `song`, `minutes` long. For YuE2 the length
 /// follows the lyrics and `seconds` is a cut-off: a little past the asked
-/// length, so a song sized to it ends on its own.
+/// length, so a song sized to it ends on its own. ACE Music Flash plans a
+/// score unless the song says "off" (it has no melody-only score).
 pub fn music_request(song: &SongPrompt, seed: u64, minutes: u32) -> GenerateRequestJson {
     let minutes = minutes.max(1) as f64;
     let asked = minutes * 60.0;
+    let score_mode = match song.score_mode.as_str() {
+        mode if is_flash(&song.model) && mode != "off" => "full",
+        mode => mode,
+    };
     GenerateRequestJson {
         model: song.model.clone(),
         prompt: Some(song.prompt.clone()),
         lyrics: Some(song.lyrics.clone()).filter(|l| !l.is_empty()),
-        score_mode: Some(song.score_mode.clone()).filter(|m| !m.is_empty()),
+        score_mode: Some(score_mode.to_string()).filter(|m| !m.is_empty()),
         seconds: Some(if song.model.starts_with("yue2") { minutes * 69.0 } else { asked }),
         steps: song.steps,
         seed: Some(seed),
@@ -742,7 +776,8 @@ fn render_song(song: SongPrompt, minutes: u32, job: &Job, cancelled: &dyn Fn() -
         job::process_origin("amp-ai-music"),
         Domain::Music,
         music_request(&song, seed, minutes),
-        // The audio, and for yue2 its score and the score's timeline.
+        // The audio, and from a model that plans one its score and the
+        // score's timeline.
         Want::All,
         cancelled,
         &mut |text, permille| {
@@ -788,22 +823,42 @@ fn render_song(song: SongPrompt, minutes: u32, job: &Job, cancelled: &dyn Fn() -
     Ok(ReadySong { path: song.path.clone(), song })
 }
 
+/// A section's name without its arrangement and number ("Chorus - Full
+/// Band" -> "Chorus", "Verse 2" -> "Verse"), as lyrics and score share it.
+fn section_name(tag: &str) -> &str {
+    let name = tag.split_once(" - ").map_or(tag, |(name, _)| name);
+    name.trim_end_matches(|c: char| c.is_ascii_digit() || c.is_whitespace())
+}
+
+/// Lyrics or their translation with plain section tags.
+fn plain_tags(lyrics: &str) -> String {
+    let line = |raw: &str| match raw.trim().strip_prefix('[').and_then(|t| t.strip_suffix(']')) {
+        Some(tag) => format!("[{}]", section_name(tag)),
+        None => raw.to_string(),
+    };
+    lyrics.lines().map(line).collect::<Vec<_>>().join("\n")
+}
+
 /// Time the lyrics by the song-timing artifact (the model's own score),
 /// else estimate them from the structure and the length.
 fn time_lyrics(song: &mut SongPrompt, artifacts: &[makepad_ai_hub::client::ArtifactBytes], seconds: f64) {
     if song.lyrics.trim().is_empty() {
         return;
     }
-    let score = artifacts
+    let mut score = artifacts
         .iter()
         .filter(|a| a.content_type.starts_with("application/json"))
         .filter_map(|a| SongTimingJson::deserialize_json(std::str::from_utf8(&a.bytes).ok()?).ok())
         .find(|t| t.format == SONG_TIMING_FORMAT);
+    for section in score.iter_mut().flat_map(|t| &mut t.sections) {
+        section.name = section_name(&section.name).to_string();
+    }
+    let sung = plain_tags(&song.lyrics);
     let translation = song.translation.as_deref().unwrap_or("");
     let timed = score
         .as_ref()
-        .and_then(|t| lyrics::time_from_score(&song.lyrics, translation, t, seconds))
-        .unwrap_or_else(|| lyrics::estimate(&song.lyrics, translation, seconds));
+        .and_then(|t| lyrics::time_from_score(&sung, translation, t, seconds))
+        .unwrap_or_else(|| lyrics::estimate(&sung, translation, seconds));
     song.synced = Some(lyrics::to_lrc(&timed));
     song.timing = Some(timed.timing.name().to_string());
 }
@@ -934,17 +989,23 @@ fn writer_missing(pins: &[String], down: &[String], without: &[String]) -> Strin
     }
 }
 
-/// The music models the fleet offers, each once, the default first.
+/// The music models the fleet offers, each once, the preferred ones first.
 fn fleet_models() -> Vec<MusicModel> {
+    let snapshots = job::fleet_snapshots(&[]);
+    offered_models(snapshots.iter().flat_map(|s| &s.models))
+}
+
+/// The models a song can be made with now: on a node's disk (a job never
+/// makes a node download weights) and with a writer's guide.
+fn offered_models<'a>(models: impl Iterator<Item = &'a ModelInfoJson>) -> Vec<MusicModel> {
     let mut out: Vec<MusicModel> = Vec::new();
-    for snapshot in job::fleet_snapshots(&[]) {
-        for model in snapshot.models.iter().filter(|m| m.domain == "music" && m.available) {
-            if !out.iter().any(|m| m.id == model.id) {
-                out.push(MusicModel { id: model.id.clone(), restriction: model.license_restriction.clone().unwrap_or_default() });
-            }
+    for model in models.filter(|m| m.domain == "music" && m.available && matches!(m.state.as_str(), "ready" | "loaded")) {
+        if !out.iter().any(|m| m.id == model.id) && writer_system(&model.id).is_ok() {
+            out.push(MusicModel { id: model.id.clone(), restriction: model.license_restriction.clone().unwrap_or_default() });
         }
     }
-    out.sort_by(|a, b| (a.id != DEFAULT_MODEL, &a.id).cmp(&(b.id != DEFAULT_MODEL, &b.id)));
+    let rank = |id: &str| PREFERRED_MODELS.iter().position(|m| *m == id).unwrap_or(PREFERRED_MODELS.len());
+    out.sort_by(|a, b| (rank(&a.id), &a.id).cmp(&(rank(&b.id), &b.id)));
     out
 }
 
@@ -975,8 +1036,8 @@ fn write_song(folder: &Path, song: &SongPrompt, model: &str, audio: &makepad_aud
         ("SOURCE".to_string(), SOURCE_TAG.to_string()),
         ("MODEL".to_string(), model.to_string()),
     ];
-    if model.starts_with("yue2") {
-        tags.push(("LICENSE".to_string(), "YuE2-3B (m-a-p), CC BY-NC 4.0: personal, non-commercial listening".to_string()));
+    if let Some(licence) = licence_tag(model) {
+        tags.push(("LICENSE".to_string(), licence.to_string()));
     }
     if !song.lyrics.is_empty() {
         tags.push(("LYRICS".to_string(), song.lyrics.clone()));
@@ -1216,6 +1277,7 @@ mod tests {
     }
 
     use super::*;
+    use makepad_ai_hub::protocol::{SongNoteJson, SongSectionJson};
 
     #[test]
     fn a_missing_writer_says_whether_the_ai_hub_runs() {
@@ -1242,7 +1304,7 @@ mod tests {
 
     #[test]
     fn every_listed_model_has_a_guide() {
-        for model in ["yue2-3b", "ace-step-1.5-xl", "minimax-music3", "minimax-music3-q4"] {
+        for model in ["ace-music-v1-flash", "yue2-3b", "ace-step-1.5-xl", "minimax-music3", "minimax-music3-q4"] {
             let system = system_from(WRITERS_EMBEDDED, model).unwrap_or_else(|e| panic!("{e}"));
             assert!(system.contains("exactly one JSON object"), "{model}: common part missing");
             assert!(!system.contains("## "), "{model}: a heading leaked");
@@ -1267,6 +1329,72 @@ mod tests {
         assert_eq!(request.seconds, Some(69.0));
         let ace = SongPrompt { model: "ace-step-1.5-xl".into(), ..song };
         assert_eq!(music_request(&ace, 3, 3).seconds, Some(180.0));
+    }
+
+    /// ACE Music Flash gets the lyrics as the writer wrote them, arrangement
+    /// notes and backing vocals included, and always plans a score.
+    #[test]
+    fn flash_songs_keep_arrangements_and_ad_libs() {
+        let flash = system_from(WRITERS_EMBEDDED, DEFAULT_MODEL).unwrap();
+        let example = flash.lines().find(|l| l.starts_with("{\"title\"")).expect("an example line");
+        let song = parse_song(example, DEFAULT_MODEL).unwrap();
+        assert!(song.lyrics.contains("[Chorus - ") && song.lyrics.contains('('), "{}", song.lyrics);
+        let request = music_request(&song, 3, 2);
+        assert_eq!(request.lyrics.as_deref(), Some(song.lyrics.as_str()));
+        assert_eq!((request.seconds, request.score_mode.as_deref()), (Some(120.0), Some("full")));
+        for (written, asked) in [("", "full"), ("melody", "full"), ("off", "off")] {
+            let song = SongPrompt { score_mode: written.into(), ..song.clone() };
+            assert_eq!(music_request(&song, 3, 1).score_mode.as_deref(), Some(asked));
+        }
+    }
+
+    #[test]
+    fn licences_follow_the_model() {
+        assert_eq!((restriction_of(DEFAULT_MODEL), restriction_of("yue2-3b"), restriction_of("ace-step-1.5-xl")), ("community", "non-commercial", ""));
+        assert!(licence_tag(DEFAULT_MODEL).unwrap().contains("ACE Music v1 Flash Community License"));
+        assert!(attribution_of(DEFAULT_MODEL).unwrap().contains("https://acemusic.ai"));
+        assert_eq!((licence_tag("ace-step-1.5-xl"), attribution_of("yue2-3b")), (None, None));
+    }
+
+    /// The picker holds what can make a song now, so the default gives way
+    /// to YuE2 on a fleet that has not installed it.
+    #[test]
+    fn only_installed_models_with_a_guide_are_offered() {
+        let model = |id: &str, state: &str| {
+            let text = format!(r#"{{"id":"{id}","domain":"music","backend":"b","available":true,"gated":false,"state":"{state}"}}"#);
+            ModelInfoJson::deserialize_json(&text).unwrap()
+        };
+        let ids = |models: &[ModelInfoJson]| offered_models(models.iter()).into_iter().map(|m| m.id).collect::<Vec<_>>();
+        let mut fleet = vec![model("ace-step-1.5-xl", "ready"), model("mrt3-base", "loaded"), model("yue2-3b", "ready"), model(DEFAULT_MODEL, "absent")];
+        assert_eq!(ids(&fleet), ["yue2-3b", "ace-step-1.5-xl"]);
+        fleet.push(model(DEFAULT_MODEL, "ready"));
+        assert_eq!(ids(&fleet), [DEFAULT_MODEL, "yue2-3b", "ace-step-1.5-xl"]);
+    }
+
+    /// Lyrics whose tags carry arrangements are still timed by the score.
+    #[test]
+    fn arranged_sections_are_timed_by_the_score() {
+        let section = |name: &str, start: f64| SongSectionJson {
+            name: name.into(),
+            start,
+            end: start + 8.0,
+            notes: (0..4).map(|n| SongNoteJson { start: start + n as f64, length: 0.9 }).collect(),
+        };
+        let timing = SongTimingJson {
+            format: SONG_TIMING_FORMAT.into(),
+            seconds: 40.0,
+            sections: vec![section("intro", 0.0), section("verse 1", 10.0), section("chorus", 20.0)],
+            ..Default::default()
+        };
+        let artifact = makepad_ai_hub::client::ArtifactBytes { content_type: "application/json".into(), bytes: timing.serialize_json().into_bytes() };
+        let mut song = SongPrompt { lyrics: "[Verse 1 - Sparse Piano]\nHold on to me\n\n[Chorus - Full Band]\nHold on (oh yeah)".into(), ..Default::default() };
+        time_lyrics(&mut song, &[artifact], 40.0);
+        assert_eq!(song.timing.as_deref(), Some("score"));
+        let timed = song.timed_lyrics().unwrap();
+        assert_eq!(timed.sections.iter().map(|s| (s.name.as_str(), s.start)).collect::<Vec<_>>(), [("Verse", 10.0), ("Chorus", 20.0)]);
+        assert_eq!(timed.sections[1].lines[0].text(), "Hold on (oh yeah)");
+        assert!(song.lyrics.contains("[Chorus - Full Band]"), "the song keeps its lyrics as written");
+        assert_eq!(section_name("Pre-Chorus"), "Pre-Chorus");
     }
 
     #[test]

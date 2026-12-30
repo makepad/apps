@@ -19,7 +19,7 @@
 //!    Song (its style and what made it) and Writer chat. An AI song that
 //!    starts opens the panel on its lyrics.
 
-use crate::ai_music::{clock, created_secs, created_text, uri_of, AiCommand, AiEvent, Making, Place, ReadySong, Side, SongPrompt, DEFAULT_REQUEST, LANGUAGES, LENGTHS};
+use crate::ai_music::{attribution_of, clock, created_secs, created_text, uri_of, AiCommand, AiEvent, Making, Place, ReadySong, Side, SongPrompt, DEFAULT_REQUEST, LANGUAGES, LENGTHS};
 use crate::ai_table::{AiTableRow, AiTableWidgetRefExt};
 use crate::layout::HwStageWidgetRefExt;
 use crate::local::LocalCommand;
@@ -608,7 +608,7 @@ impl App {
             (ids!(ai_now_cap), "Generate now (⌘↩): make one song from the prompt on your AI hub's GPUs; it plays next"),
             (ids!(ai_auto), "Auto: when the last song of the list starts playing, one more is made from the prompt and goes at the end"),
             (ids!(ai_cancel_cap), "Stop making the songs being made (made ones stay in the list)"),
-            (ids!(ai_model), "The music model for the next song. YuE2-3B's weights are CC BY-NC 4.0: personal listening only"),
+            (ids!(ai_model), "The music model for the next song. ACE Music V1 Flash: community licence, credit ACE Music. YuE2-3B: CC BY-NC 4.0, personal listening only"),
             (ids!(ai_skip_cap), "Skip to the next song"),
             (ids!(ai_length), "How long the next song is (the writer sizes its lyrics to it)"),
             (ids!(ai_prompt), "What to hear. Edits apply from the next song made; the playing song is never interrupted"),
@@ -653,9 +653,24 @@ fn inspect_song(song: &SongPrompt) -> (String, String, String) {
     } else {
         meta.push_str(&format!("\nModel: {} (being made)", song.model));
     }
+    if let Some(credit) = attribution_of(&song.model) {
+        meta.push_str(&format!("\nMusic by {credit}"));
+    }
     if !song.path.is_empty() {
         meta.push_str(&format!("\nFile: {}", song.path));
     }
     let lyrics = if song.lyrics.trim().is_empty() { "(instrumental)".to_string() } else { song.lyrics.trim().to_string() };
     (song.title.clone(), meta, lyrics)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_song_page_credits_ace_music() {
+        let meta = |model: &str| inspect_song(&SongPrompt { model: model.into(), ..SongPrompt::default() }).1;
+        assert!(meta("ace-music-v1-flash").contains("ACE Music (https://acemusic.ai)"));
+        assert!(!meta("yue2-3b").contains("ACE Music"));
+    }
 }

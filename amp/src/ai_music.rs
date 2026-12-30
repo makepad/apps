@@ -609,13 +609,10 @@ pub fn run(rx: Receiver<AiCommand>, epoch: Arc<AtomicU64>, tx: SyncSender<Messag
                 for job in &jobs {
                     job.stage(FINDING_MODEL, 0);
                 }
-                let written = song_model(&preferred, settle_discovery, fleet_models, |models| {
+                let written = song_model(&preferred, &cancelled, fleet_models, |found| another_round(found, &cancelled), |models| {
                     send(&tx, Message::AiMusic(AiEvent::Models(models)));
                 })
                 .and_then(|model| {
-                    if cancelled() {
-                        return Err(GenerateError::Cancelled);
-                    }
                     write_songs_text(&mut session, &dir, &request, &model, minutes, &language, &jobs, &cancelled)
                 });
                 let written = match written {
@@ -995,21 +992,55 @@ fn discovery_settling() -> bool {
     heard_nodes().is_empty() && discovery::listener_age().is_some_and(|age| age < discovery::BEACON_EXPIRY)
 }
 
+/// How long a song waits for the hub of the person's own model while another model could
+/// sing it: two beacons and some slack.
+const DISCOVERY_ROUND: Duration = Duration::from_secs(5);
+/// The hubs heard are asked again this often meanwhile: one may still be starting.
+const DISCOVERY_RETRY: Duration = Duration::from_secs(1);
+
+/// Whether a hub may still announce itself that has the model waited for, `age` after the
+/// listener started. With `found` another model can sing, so the wait is the short one.
+fn discovery_open(age: Option<Duration>, found: bool) -> bool {
+    age.is_some_and(|age| age < if found { DISCOVERY_ROUND } else { discovery::BEACON_EXPIRY })
+}
+
+/// Waits until the fleet is worth asking again; false once discovery had its time or the
+/// song is cancelled.
+fn another_round(found: bool, cancelled: &dyn Fn() -> bool) -> bool {
+    let (heard, asked) = (heard_nodes(), Instant::now());
+    while !cancelled() && discovery_open(discovery::listener_age(), found) {
+        if asked.elapsed() >= DISCOVERY_RETRY || heard_nodes() != heard {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
 /// The stage of a song whose model is not known yet.
 pub const FINDING_MODEL: &str = "finding a model";
 /// What the page says when no hub offers a model that can sing now.
 pub const NO_MODEL: &str = "No music model available";
 
-/// The model the next songs are written for and made with. The fleet is asked once `settle`
-/// has given its hubs the time to be heard, and the page is told what it `offers`.
+/// The model the next songs are written for and made with: the `preferred` one as soon as the
+/// fleet `offers` it, else the best one offered when no `another_round` of asking is left
+/// (told whether a model was found). The page is told what the fleet offers.
 fn song_model(
     preferred: &str,
-    settle: impl FnOnce(),
-    offers: impl FnOnce() -> Vec<MusicModel>,
+    cancelled: &dyn Fn() -> bool,
+    mut offers: impl FnMut() -> Vec<MusicModel>,
+    mut another_round: impl FnMut(bool) -> bool,
     tell: impl FnOnce(Vec<MusicModel>),
 ) -> Result<String, GenerateError> {
-    settle();
-    let offered = offers();
+    let offered = loop {
+        let offered = offers();
+        if offered.iter().any(|m| m.id == preferred) || !another_round(!offered.is_empty()) {
+            break offered;
+        }
+    };
+    if cancelled() {
+        return Err(GenerateError::Cancelled);
+    }
     let model = effective_model(&offered, preferred).map(|m| m.id.clone());
     tell(offered);
     model.ok_or_else(|| GenerateError::Unavailable(format!("{NO_MODEL}: no AI Hub that takes music jobs has one installed that fits its GPU")))
@@ -1497,20 +1528,39 @@ mod tests {
         assert_eq!(ids(down), ["yue2-3b"], "a node that does not answer");
     }
 
-    /// On a cold start the writer's model is chosen after the hubs had the
-    /// time to be heard, never the default before that.
+    /// Hubs announce themselves one by one on a cold start. `rounds` holds the fleet as each
+    /// ask finds it; the answer comes with the number of asks and what the page was told.
     #[test]
-    fn a_cold_start_finds_a_model_before_the_writer_starts() {
-        let heard = std::cell::Cell::new(false);
-        let mut told = None;
-        let model = song_model(DEFAULT_MODEL, || heard.set(true), || offered(if heard.get() { &["yue2-3b"] } else { &[] }), |m| told = Some(m));
-        assert_eq!(model.ok().as_deref(), Some("yue2-3b"));
-        assert_eq!(told, Some(offered(&["yue2-3b"])), "the page learns what was found");
+    fn a_cold_start_hears_staggered_hubs_out() {
+        let chat = node(1, &[("ace-step-1.5-xl", "absent", 12)]);
+        let yue2 = node(2, &[("yue2-3b", "ready", 14)]);
+        let flash = node(3, &[(DEFAULT_MODEL, "ready", 10)]);
+        let pick = |preferred: &str, rounds: &[&[&BoxSnapshot]]| {
+            let (asks, mut told) = (std::cell::Cell::new(0), None);
+            let model = song_model(preferred, &|| false, || {
+                asks.set(asks.get() + 1);
+                offered_models(&rounds[asks.get() - 1].iter().map(|&n| n.clone()).collect::<Vec<_>>())
+            }, |_| asks.get() < rounds.len(), |m| told = Some(m.len()));
+            (model.map_err(|e| e.to_string()), asks.get(), told)
+        };
+        let (none, both, all): (&[_], &[_], &[_]) = (&[], &[&chat, &yue2], &[&chat, &yue2, &flash]);
+        assert_eq!(pick(DEFAULT_MODEL, &[none, &[&chat], both]), (Ok("yue2-3b".into()), 3, Some(1)), "a hub without music, then one with");
+        assert_eq!(pick(DEFAULT_MODEL, &[both, all, all]), (Ok(DEFAULT_MODEL.into()), 2, Some(2)), "a fallback, then the preferred one: no more waiting");
+        assert_eq!(pick("yue2-3b", &[both, all]), (Ok("yue2-3b".into()), 1, Some(1)), "the preferred one at once");
+        let (Err(why), 2, Some(0)) = pick(DEFAULT_MODEL, &[none, &[&chat]]) else { panic!("no model, no writer") };
+        assert!(why.contains(NO_MODEL), "{why}");
+    }
 
-        let mut told = None;
-        let Err(GenerateError::Unavailable(why)) = song_model(DEFAULT_MODEL, || {}, Vec::new, |m| told = Some(m)) else { panic!("no model, no writer") };
-        assert!(why.starts_with(NO_MODEL), "{why}");
-        assert_eq!(told, Some(Vec::new()));
+    #[test]
+    fn discovery_waits_a_bounded_time_and_stops_on_cancel() {
+        let at = |seconds| Some(Duration::from_secs(seconds));
+        assert!(discovery_open(at(0), true) && !discovery_open(Some(DISCOVERY_ROUND), true), "a fallback is held for one round");
+        assert!(discovery_open(Some(DISCOVERY_ROUND), false) && !discovery_open(Some(discovery::BEACON_EXPIRY), false), "longer with none at all");
+        assert!(!discovery_open(None, false), "nothing to wait for when discovery is off");
+
+        let stopped = std::cell::Cell::new(false);
+        let model = song_model(DEFAULT_MODEL, &|| stopped.get(), || offered(&["yue2-3b"]), |_| { stopped.set(true); false }, |_| panic!("cancelled"));
+        assert!(matches!(model, Err(GenerateError::Cancelled)));
     }
 
     #[test]

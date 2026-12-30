@@ -609,7 +609,7 @@ pub fn run(rx: Receiver<AiCommand>, epoch: Arc<AtomicU64>, tx: SyncSender<Messag
                 for job in &jobs {
                     job.stage(FINDING_MODEL, 0);
                 }
-                let written = song_model(&preferred, &cancelled, fleet_models, |found| another_round(found, &cancelled), |models| {
+                let written = song_model(&preferred, &cancelled, &Lan, |models| {
                     send(&tx, Message::AiMusic(AiEvent::Models(models)));
                 })
                 .and_then(|model| {
@@ -1004,17 +1004,35 @@ fn discovery_open(age: Option<Duration>, found: bool) -> bool {
     age.is_some_and(|age| age < if found { DISCOVERY_ROUND } else { discovery::BEACON_EXPIRY })
 }
 
-/// Waits until the fleet is worth asking again; false once discovery had its time or the
-/// song is cancelled.
-fn another_round(found: bool, cancelled: &dyn Fn() -> bool) -> bool {
-    let (heard, asked) = (heard_nodes(), Instant::now());
-    while !cancelled() && discovery_open(discovery::listener_age(), found) {
-        if asked.elapsed() >= DISCOVERY_RETRY || heard_nodes() != heard {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(100));
+/// The hubs a song looks for its model on, and the clock it waits by.
+trait Hubs {
+    /// The ids of the hubs heard now, sorted.
+    fn heard(&self) -> Vec<u64>;
+    /// How long hubs have been listened for, `None` when nothing listens.
+    fn listened(&self) -> Option<Duration>;
+    /// Asks the hubs which models can sing.
+    fn offers(&self) -> Vec<MusicModel>;
+    fn sleep(&self, time: Duration);
+}
+
+struct Lan;
+
+impl Hubs for Lan {
+    fn heard(&self) -> Vec<u64> {
+        heard_nodes()
     }
-    false
+
+    fn listened(&self) -> Option<Duration> {
+        discovery::listener_age()
+    }
+
+    fn offers(&self) -> Vec<MusicModel> {
+        fleet_models()
+    }
+
+    fn sleep(&self, time: Duration) {
+        std::thread::sleep(time);
+    }
 }
 
 /// The stage of a song whose model is not known yet.
@@ -1023,19 +1041,28 @@ pub const FINDING_MODEL: &str = "finding a model";
 pub const NO_MODEL: &str = "No music model available";
 
 /// The model the next songs are written for and made with: the `preferred` one as soon as the
-/// fleet `offers` it, else the best one offered when no `another_round` of asking is left
-/// (told whether a model was found). The page is told what the fleet offers.
+/// fleet offers it, else the best one offered to an ask begun after discovery had its time, so
+/// a hub heard at the last moment counts. The page is told what the fleet offers.
 fn song_model(
     preferred: &str,
     cancelled: &dyn Fn() -> bool,
-    mut offers: impl FnMut() -> Vec<MusicModel>,
-    mut another_round: impl FnMut(bool) -> bool,
+    hubs: &impl Hubs,
     tell: impl FnOnce(Vec<MusicModel>),
 ) -> Result<String, GenerateError> {
     let offered = loop {
-        let offered = offers();
-        if offered.iter().any(|m| m.id == preferred) || !another_round(!offered.is_empty()) {
+        // Hearing starts the listener, so it comes before its age.
+        let (heard, asked) = (hubs.heard(), hubs.listened());
+        let offered = hubs.offers();
+        let open = |age| discovery_open(age, !offered.is_empty());
+        if offered.iter().any(|m| m.id == preferred) || !open(asked) {
             break offered;
+        }
+        let retry = hubs.listened().map(|age| age + DISCOVERY_RETRY);
+        while !cancelled() && open(hubs.listened()) && hubs.listened() < retry && hubs.heard() == heard {
+            hubs.sleep(Duration::from_millis(100));
+        }
+        if cancelled() {
+            return Err(GenerateError::Cancelled);
         }
     };
     if cancelled() {
@@ -1528,26 +1555,54 @@ mod tests {
         assert_eq!(ids(down), ["yue2-3b"], "a node that does not answer");
     }
 
-    /// Hubs announce themselves one by one on a cold start. `rounds` holds the fleet as each
-    /// ask finds it; the answer comes with the number of asks and what the page was told.
+    /// A LAN whose hubs announce themselves at a time (ms), on a clock only sleeping moves.
+    struct ColdStart<'a> {
+        hubs: &'a [(u64, &'a BoxSnapshot)],
+        now: std::cell::Cell<Duration>,
+    }
+
+    impl ColdStart<'_> {
+        fn announced(&self) -> impl Iterator<Item = &BoxSnapshot> {
+            self.hubs.iter().filter(|(at, _)| Duration::from_millis(*at) <= self.now.get()).map(|(_, hub)| *hub)
+        }
+    }
+
+    impl Hubs for ColdStart<'_> {
+        fn heard(&self) -> Vec<u64> {
+            self.announced().map(|hub| hub.health.as_ref().unwrap().node_id.unwrap()).collect()
+        }
+
+        fn listened(&self) -> Option<Duration> {
+            Some(self.now.get())
+        }
+
+        fn offers(&self) -> Vec<MusicModel> {
+            offered_models(&self.announced().cloned().collect::<Vec<_>>())
+        }
+
+        fn sleep(&self, time: Duration) {
+            self.now.set(self.now.get() + time);
+        }
+    }
+
     #[test]
     fn a_cold_start_hears_staggered_hubs_out() {
         let chat = node(1, &[("ace-step-1.5-xl", "absent", 12)]);
         let yue2 = node(2, &[("yue2-3b", "ready", 14)]);
         let flash = node(3, &[(DEFAULT_MODEL, "ready", 10)]);
-        let pick = |preferred: &str, rounds: &[&[&BoxSnapshot]]| {
-            let (asks, mut told) = (std::cell::Cell::new(0), None);
-            let model = song_model(preferred, &|| false, || {
-                asks.set(asks.get() + 1);
-                offered_models(&rounds[asks.get() - 1].iter().map(|&n| n.clone()).collect::<Vec<_>>())
-            }, |_| asks.get() < rounds.len(), |m| told = Some(m.len()));
-            (model.map_err(|e| e.to_string()), asks.get(), told)
+        // The model, when it was settled (ms) and how many models the page was told of.
+        let pick = |preferred: &str, hubs: &[(u64, &BoxSnapshot)]| {
+            let lan = ColdStart { hubs, now: Default::default() };
+            let mut told = None;
+            let model = song_model(preferred, &|| false, &lan, |m| told = Some(m.len()));
+            (model.map_err(|e| e.to_string()), lan.now.get().as_millis(), told)
         };
-        let (none, both, all): (&[_], &[_], &[_]) = (&[], &[&chat, &yue2], &[&chat, &yue2, &flash]);
-        assert_eq!(pick(DEFAULT_MODEL, &[none, &[&chat], both]), (Ok("yue2-3b".into()), 3, Some(1)), "a hub without music, then one with");
-        assert_eq!(pick(DEFAULT_MODEL, &[both, all, all]), (Ok(DEFAULT_MODEL.into()), 2, Some(2)), "a fallback, then the preferred one: no more waiting");
-        assert_eq!(pick("yue2-3b", &[both, all]), (Ok("yue2-3b".into()), 1, Some(1)), "the preferred one at once");
-        let (Err(why), 2, Some(0)) = pick(DEFAULT_MODEL, &[none, &[&chat]]) else { panic!("no model, no writer") };
+        assert_eq!(pick(DEFAULT_MODEL, &[(1000, &chat), (2000, &yue2)]), (Ok("yue2-3b".into()), 5000, Some(1)), "a hub without music, then one with");
+        assert_eq!(pick(DEFAULT_MODEL, &[(0, &yue2), (2000, &flash)]), (Ok(DEFAULT_MODEL.into()), 2000, Some(2)), "a fallback, then the preferred one: no more waiting");
+        assert_eq!(pick("yue2-3b", &[(0, &yue2), (2000, &flash)]), (Ok("yue2-3b".into()), 0, Some(1)), "the preferred one at once");
+        assert_eq!(pick(DEFAULT_MODEL, &[(0, &yue2), (4950, &flash)]), (Ok(DEFAULT_MODEL.into()), 5000, Some(2)), "the preferred one just before the round ends");
+        assert_eq!(pick(DEFAULT_MODEL, &[(0, &chat), (14950, &yue2)]), (Ok("yue2-3b".into()), 15000, Some(1)), "the only one just before the expiry");
+        let (Err(why), 15000, Some(0)) = pick(DEFAULT_MODEL, &[(1000, &chat)]) else { panic!("no model, no writer") };
         assert!(why.contains(NO_MODEL), "{why}");
     }
 
@@ -1558,8 +1613,10 @@ mod tests {
         assert!(discovery_open(Some(DISCOVERY_ROUND), false) && !discovery_open(Some(discovery::BEACON_EXPIRY), false), "longer with none at all");
         assert!(!discovery_open(None, false), "nothing to wait for when discovery is off");
 
-        let stopped = std::cell::Cell::new(false);
-        let model = song_model(DEFAULT_MODEL, &|| stopped.get(), || offered(&["yue2-3b"]), |_| { stopped.set(true); false }, |_| panic!("cancelled"));
+        let yue2 = node(2, &[("yue2-3b", "ready", 14)]);
+        let lan = ColdStart { hubs: &[(0, &yue2)], now: Default::default() };
+        let model = song_model(DEFAULT_MODEL, &|| lan.now.get() >= Duration::from_secs(2), &lan, |_| panic!("cancelled"));
+        assert_eq!(lan.now.get(), Duration::from_secs(2), "Cancel ends the wait");
         assert!(matches!(model, Err(GenerateError::Cancelled)));
     }
 

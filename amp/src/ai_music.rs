@@ -39,6 +39,7 @@
 use crate::lyrics::{self, Timing};
 use crate::worker::{send, Message};
 use makepad_ai_hub::discovery;
+use makepad_ai_hub::fleet::{self, BoxSnapshot};
 use makepad_ai_hub::job::{self, FixedRouter, FleetRouter, GenRouter, GenerateError, Want};
 use makepad_ai_hub::protocol::{ChatMessageJson, GenerateRequestJson, SongTimingJson, SONG_TIMING_FORMAT};
 use makepad_ai_hub::registry::Domain;
@@ -53,9 +54,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// What the prompt field holds the first time.
 pub const DEFAULT_REQUEST: &str = "EDM christmas music";
-/// The music model picked the first time: YuE2-3B (CC BY-NC 4.0, personal
-/// listening only).
-pub const DEFAULT_MODEL: &str = "yue2-3b";
+/// The music model picked the first time: ACE Music V1 Flash (community
+/// licence).
+pub const DEFAULT_MODEL: &str = "ace-music-v1-flash";
+/// The models picked when the person's own is on no hub, best first.
+const PREFERRED_MODELS: [&str; 2] = [DEFAULT_MODEL, "yue2-3b"];
 /// The writer: Claude Code on the hardened claude-cli hub.
 pub const WRITER_MODEL: &str = "claude-cli";
 /// The Claude model the writer runs. The hub runs exactly the model a
@@ -95,7 +98,39 @@ pub struct MusicModel {
 
 /// What a model's weights allow, before the hub has said.
 pub fn restriction_of(model: &str) -> &'static str {
-    if model.starts_with("yue2") { "non-commercial" } else { "" }
+    if model.starts_with("yue2") {
+        "non-commercial"
+    } else if is_flash(model) {
+        "community"
+    } else {
+        ""
+    }
+}
+
+fn is_flash(model: &str) -> bool {
+    model.starts_with("ace-music-v1-flash")
+}
+
+/// The credit a model's licence wants shown with its songs.
+pub fn attribution_of(model: &str) -> Option<&'static str> {
+    is_flash(model).then_some("ACE Music (https://acemusic.ai)")
+}
+
+/// The LICENSE tag of a song `model` made.
+fn licence_tag(model: &str) -> Option<&'static str> {
+    if model.starts_with("yue2") {
+        Some("YuE2-3B (m-a-p), CC BY-NC 4.0: personal, non-commercial listening")
+    } else if is_flash(model) {
+        Some("ACE Music v1 Flash (TimeDomain, Inc.), ACE Music v1 Flash Community License (https://acemusic.ai)")
+    } else {
+        None
+    }
+}
+
+/// The model a song is made with now: the person's own when it is offered,
+/// else the best of `offered` ([`PREFERRED_MODELS`] order).
+pub fn effective_model<'a>(offered: &'a [MusicModel], preferred: &str) -> Option<&'a MusicModel> {
+    offered.iter().find(|m| m.id == preferred).or(offered.first())
 }
 
 impl MusicModel {
@@ -136,10 +171,15 @@ pub struct SongPrompt {
 }
 
 impl SongPrompt {
+    /// Nothing is sung: no lyrics, or section tags alone ("[Instrumental]").
+    pub fn instrumental(&self) -> bool {
+        self.lyrics.lines().all(|l| l.trim().is_empty() || section_tag(l).is_some())
+    }
+
     /// The lyrics with their times and translation: as made, else (a song
     /// from before timing, or one being made) estimated from its length.
     pub fn timed_lyrics(&self) -> Option<lyrics::TimedLyrics> {
-        if self.lyrics.trim().is_empty() {
+        if self.instrumental() {
             return None;
         }
         let translation = self.translation.as_deref().unwrap_or("");
@@ -162,12 +202,11 @@ pub enum AiCommand {
     /// `epoch` is the shared epoch when the command was sent: a later
     /// Cancel cancels it. Write and render one song per id, written in ONE writer turn and then
     /// rendered in parallel. Each `id` names its song's events; `language`:
-    /// the one to translate the lyrics into ([`LANGUAGES`]).
-    Next { ids: Vec<u64>, request: String, model: String, minutes: u32, language: String, epoch: u64 },
+    /// the one to translate the lyrics into ([`LANGUAGES`]). `preferred`: the
+    /// person's model, which gives way to an offered one ([`effective_model`]).
+    Next { ids: Vec<u64>, request: String, preferred: String, minutes: u32, language: String, epoch: u64 },
     /// Keep the current conversation aside and start a fresh one.
     NewConversation,
-    /// List the fleet's music models.
-    Models,
     /// The AI page is shown (`true`) or not: while shown the worker keeps the model list
     /// current as hubs come and go.
     Watch(bool),
@@ -176,6 +215,7 @@ pub enum AiCommand {
 /// What the worker says. `epoch` is the Next's: the UI drops what belongs
 /// to a Next it cancelled since; `id` is the song being made.
 pub enum AiEvent {
+    /// The models a song can be made with now, best first.
     Models(Vec<MusicModel>),
     /// The prompt field and model of the last run, read at start.
     Restored { request: String, model: String, minutes: u32, language: String },
@@ -331,6 +371,7 @@ fn song_from(value: &json::Value, model: &str) -> Result<SongPrompt, String> {
     };
     // YuE2 sings every word it is given: only its section tags and the
     // words to sing go to it (no directions, no lines about the band).
+    // ACE Music Flash reads them: its lyrics stay as written.
     if model.starts_with("yue2") && !song.lyrics.is_empty() {
         song.lyrics = lyrics::clean_for_yue2(&song.lyrics).trim_end().to_string();
     }
@@ -342,15 +383,20 @@ pub const LENGTHS: [u32; 4] = [1, 2, 3, 5];
 
 /// The hub request that renders `song`, `minutes` long. For YuE2 the length
 /// follows the lyrics and `seconds` is a cut-off: a little past the asked
-/// length, so a song sized to it ends on its own.
+/// length, so a song sized to it ends on its own. ACE Music Flash plans a
+/// score unless the song says "off" (it has no melody-only score).
 pub fn music_request(song: &SongPrompt, seed: u64, minutes: u32) -> GenerateRequestJson {
     let minutes = minutes.max(1) as f64;
     let asked = minutes * 60.0;
+    let score_mode = match song.score_mode.as_str() {
+        mode if is_flash(&song.model) && mode != "off" => "full",
+        mode => mode,
+    };
     GenerateRequestJson {
         model: song.model.clone(),
         prompt: Some(song.prompt.clone()),
         lyrics: Some(song.lyrics.clone()).filter(|l| !l.is_empty()),
-        score_mode: Some(song.score_mode.clone()).filter(|m| !m.is_empty()),
+        score_mode: Some(score_mode.to_string()).filter(|m| !m.is_empty()),
         seconds: Some(if song.model.starts_with("yue2") { minutes * 69.0 } else { asked }),
         steps: song.steps,
         seed: Some(seed),
@@ -463,10 +509,17 @@ impl Session {
     }
 }
 
+/// The first line sung in a chorus, however its tag is numbered or arranged.
 fn first_chorus_line(lyrics: &str) -> String {
-    let mut lines = lyrics.lines().skip_while(|l| !l.trim().eq_ignore_ascii_case("[chorus]"));
-    lines.next();
-    lines.find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string()
+    let mut in_chorus = false;
+    for line in lyrics.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        match section_tag(line) {
+            Some(tag) => in_chorus = section_name(tag).eq_ignore_ascii_case("chorus"),
+            None if in_chorus => return line.to_string(),
+            None => {}
+        }
+    }
+    String::new()
 }
 
 /// The writer's next user turn.
@@ -530,17 +583,14 @@ pub fn run(rx: Receiver<AiCommand>, epoch: Arc<AtomicU64>, tx: SyncSender<Messag
             if should_reask(&watch, &heard) {
                 let models = fleet_models();
                 watch.asked(heard, models.is_empty());
-                send(&tx, Message::AiMusic(AiEvent::Models(models)));
+                // None yet says nothing while the hubs may still be unheard.
+                if !models.is_empty() || !discovery_settling() {
+                    send(&tx, Message::AiMusic(AiEvent::Models(models)));
+                }
             }
         }
         match command {
             None => {}
-            Some(AiCommand::Models) => {
-                let heard = heard_nodes();
-                let models = fleet_models();
-                watch.asked(heard, models.is_empty());
-                send(&tx, Message::AiMusic(AiEvent::Models(models)));
-            }
             Some(AiCommand::Watch(on)) => watch.shown = on,
             Some(AiCommand::NewConversation) => {
                 Session::archive(&dir);
@@ -549,12 +599,23 @@ pub fn run(rx: Receiver<AiCommand>, epoch: Arc<AtomicU64>, tx: SyncSender<Messag
                 send(&tx, Message::AiMusic(AiEvent::Conversation(String::new())));
                 send(&tx, Message::AiMusic(AiEvent::Songs(Vec::new())));
             }
-            Some(AiCommand::Next { ids, request, model, minutes, language, epoch: at }) => {
-                save_settings(&dir, &request, &model, minutes, &language);
+            Some(AiCommand::Next { ids, request, preferred, minutes, language, epoch: at }) => {
+                save_settings(&dir, &request, &preferred, minutes, &language);
                 let shared = epoch.clone();
                 let cancelled = move || shared.load(Ordering::SeqCst) != at;
                 let jobs: Vec<Job> = ids.iter().map(|&id| Job { epoch: at, id, tx: tx.clone() }).collect();
-                let written = match write_songs_text(&mut session, &dir, &request, &model, minutes, &language, &jobs, &cancelled) {
+                // The writer writes for one model, so it starts once the
+                // fleet has said which can sing.
+                for job in &jobs {
+                    job.stage(FINDING_MODEL, 0);
+                }
+                let written = song_model(&preferred, &cancelled, &Lan, |models| {
+                    send(&tx, Message::AiMusic(AiEvent::Models(models)));
+                })
+                .and_then(|model| {
+                    write_songs_text(&mut session, &dir, &request, &model, minutes, &language, &jobs, &cancelled)
+                });
+                let written = match written {
                     Ok(written) => written,
                     Err(error) => {
                         for job in &jobs {
@@ -707,6 +768,9 @@ fn write_songs_text(
         // The language asked for (none: translation off), kept also when the
         // lyrics were in it already.
         song.language = Some(language.to_string()).filter(|l| l != NO_TRANSLATION && !l.is_empty());
+        if song.instrumental() {
+            (song.translation, song.language) = (None, None);
+        }
     }
     session.turns.push(Turn { role: "user".into(), text: turn });
     session.turns.push(Turn { role: "assistant".into(), text: text.trim().to_string() });
@@ -742,7 +806,8 @@ fn render_song(song: SongPrompt, minutes: u32, job: &Job, cancelled: &dyn Fn() -
         job::process_origin("amp-ai-music"),
         Domain::Music,
         music_request(&song, seed, minutes),
-        // The audio, and for yue2 its score and the score's timeline.
+        // The audio, and from a model that plans one its score and the
+        // score's timeline.
         Want::All,
         cancelled,
         &mut |text, permille| {
@@ -788,22 +853,47 @@ fn render_song(song: SongPrompt, minutes: u32, job: &Job, cancelled: &dyn Fn() -
     Ok(ReadySong { path: song.path.clone(), song })
 }
 
+/// The inside of a `[Section]` line.
+fn section_tag(line: &str) -> Option<&str> {
+    line.trim().strip_prefix('[')?.strip_suffix(']')
+}
+
+/// A section's name without its arrangement and number ("Chorus - Full
+/// Band" -> "Chorus", "Verse 2" -> "Verse"), as lyrics and score share it.
+fn section_name(tag: &str) -> &str {
+    let name = tag.split_once(" - ").map_or(tag, |(name, _)| name);
+    name.trim_end_matches(|c: char| c.is_ascii_digit() || c.is_whitespace())
+}
+
+/// Lyrics or their translation with plain section tags.
+fn plain_tags(lyrics: &str) -> String {
+    let line = |raw: &str| match section_tag(raw) {
+        Some(tag) => format!("[{}]", section_name(tag)),
+        None => raw.to_string(),
+    };
+    lyrics.lines().map(line).collect::<Vec<_>>().join("\n")
+}
+
 /// Time the lyrics by the song-timing artifact (the model's own score),
 /// else estimate them from the structure and the length.
 fn time_lyrics(song: &mut SongPrompt, artifacts: &[makepad_ai_hub::client::ArtifactBytes], seconds: f64) {
-    if song.lyrics.trim().is_empty() {
+    if song.instrumental() {
         return;
     }
-    let score = artifacts
+    let mut score = artifacts
         .iter()
         .filter(|a| a.content_type.starts_with("application/json"))
         .filter_map(|a| SongTimingJson::deserialize_json(std::str::from_utf8(&a.bytes).ok()?).ok())
         .find(|t| t.format == SONG_TIMING_FORMAT);
+    for section in score.iter_mut().flat_map(|t| &mut t.sections) {
+        section.name = section_name(&section.name).to_string();
+    }
+    let sung = plain_tags(&song.lyrics);
     let translation = song.translation.as_deref().unwrap_or("");
     let timed = score
         .as_ref()
-        .and_then(|t| lyrics::time_from_score(&song.lyrics, translation, t, seconds))
-        .unwrap_or_else(|| lyrics::estimate(&song.lyrics, translation, seconds));
+        .and_then(|t| lyrics::time_from_score(&sung, translation, t, seconds))
+        .unwrap_or_else(|| lyrics::estimate(&sung, translation, seconds));
     song.synced = Some(lyrics::to_lrc(&timed));
     song.timing = Some(timed.timing.name().to_string());
 }
@@ -892,9 +982,95 @@ fn heard_nodes() -> Vec<u64> {
 /// has heard no hub, waits for the first beacon (or the expiry) so a job at startup does not
 /// fail before the hubs had a round to be heard.
 fn settle_discovery() {
-    while heard_nodes().is_empty() && discovery::listener_age().is_some_and(|age| age < discovery::BEACON_EXPIRY) {
+    while discovery_settling() {
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// No hub is heard, but the listener has not listened for a whole beacon round yet.
+fn discovery_settling() -> bool {
+    heard_nodes().is_empty() && discovery::listener_age().is_some_and(|age| age < discovery::BEACON_EXPIRY)
+}
+
+/// How long a song waits for the hub of the person's own model while another model could
+/// sing it: two beacons and some slack.
+const DISCOVERY_ROUND: Duration = Duration::from_secs(5);
+/// The hubs heard are asked again this often meanwhile: one may still be starting.
+const DISCOVERY_RETRY: Duration = Duration::from_secs(1);
+
+/// Whether a hub may still announce itself that has the model waited for, `age` after the
+/// listener started. With `found` another model can sing, so the wait is the short one.
+fn discovery_open(age: Option<Duration>, found: bool) -> bool {
+    age.is_some_and(|age| age < if found { DISCOVERY_ROUND } else { discovery::BEACON_EXPIRY })
+}
+
+/// The hubs a song looks for its model on, and the clock it waits by.
+trait Hubs {
+    /// The ids of the hubs heard now, sorted.
+    fn heard(&self) -> Vec<u64>;
+    /// How long hubs have been listened for, `None` when nothing listens.
+    fn listened(&self) -> Option<Duration>;
+    /// Asks the hubs which models can sing.
+    fn offers(&self) -> Vec<MusicModel>;
+    fn sleep(&self, time: Duration);
+}
+
+struct Lan;
+
+impl Hubs for Lan {
+    fn heard(&self) -> Vec<u64> {
+        heard_nodes()
+    }
+
+    fn listened(&self) -> Option<Duration> {
+        discovery::listener_age()
+    }
+
+    fn offers(&self) -> Vec<MusicModel> {
+        fleet_models()
+    }
+
+    fn sleep(&self, time: Duration) {
+        std::thread::sleep(time);
+    }
+}
+
+/// The stage of a song whose model is not known yet.
+pub const FINDING_MODEL: &str = "finding a model";
+/// What the page says when no hub offers a model that can sing now.
+pub const NO_MODEL: &str = "No music model available";
+
+/// The model the next songs are written for and made with: the `preferred` one as soon as the
+/// fleet offers it, else the best one offered to an ask begun after discovery had its time, so
+/// a hub heard at the last moment counts. The page is told what the fleet offers.
+fn song_model(
+    preferred: &str,
+    cancelled: &dyn Fn() -> bool,
+    hubs: &impl Hubs,
+    tell: impl FnOnce(Vec<MusicModel>),
+) -> Result<String, GenerateError> {
+    let offered = loop {
+        // Hearing starts the listener, so it comes before its age.
+        let (heard, asked) = (hubs.heard(), hubs.listened());
+        let offered = hubs.offers();
+        let open = |age| discovery_open(age, !offered.is_empty());
+        if offered.iter().any(|m| m.id == preferred) || !open(asked) {
+            break offered;
+        }
+        let retry = hubs.listened().map(|age| age + DISCOVERY_RETRY);
+        while !cancelled() && open(hubs.listened()) && hubs.listened() < retry && hubs.heard() == heard {
+            hubs.sleep(Duration::from_millis(100));
+        }
+        if cancelled() {
+            return Err(GenerateError::Cancelled);
+        }
+    };
+    if cancelled() {
+        return Err(GenerateError::Cancelled);
+    }
+    let model = effective_model(&offered, preferred).map(|m| m.id.clone());
+    tell(offered);
+    model.ok_or_else(|| GenerateError::Unavailable(format!("{NO_MODEL}: no AI Hub that takes music jobs has one installed that fits its GPU")))
 }
 
 /// The claude-cli hub: the first pinned hub (`MAKEPAD_AI_HUB`, the client's `pinned`
@@ -934,18 +1110,33 @@ fn writer_missing(pins: &[String], down: &[String], without: &[String]) -> Strin
     }
 }
 
-/// The music models the fleet offers, each once, the default first.
+/// The music models the fleet offers, each once, the preferred ones first.
 fn fleet_models() -> Vec<MusicModel> {
+    offered_models(&job::fleet_snapshots(&[]))
+}
+
+/// The models a song can be made with now: with a writer's guide and on the
+/// disk of a node (a job never makes one download weights) the fleet router
+/// would send the song to.
+fn offered_models(snapshots: &[BoxSnapshot]) -> Vec<MusicModel> {
     let mut out: Vec<MusicModel> = Vec::new();
-    for snapshot in job::fleet_snapshots(&[]) {
-        for model in snapshot.models.iter().filter(|m| m.domain == "music" && m.available) {
-            if !out.iter().any(|m| m.id == model.id) {
-                out.push(MusicModel { id: model.id.clone(), restriction: model.license_restriction.clone().unwrap_or_default() });
-            }
+    for model in snapshots.iter().flat_map(|s| &s.models).filter(|m| m.domain == "music") {
+        if !out.iter().any(|m| m.id == model.id) && writer_system(&model.id).is_ok() && routable(snapshots, &model.id) {
+            out.push(MusicModel { id: model.id.clone(), restriction: model.license_restriction.clone().unwrap_or_default() });
         }
     }
-    out.sort_by(|a, b| (a.id != DEFAULT_MODEL, &a.id).cmp(&(b.id != DEFAULT_MODEL, &b.id)));
+    let rank = |id: &str| PREFERRED_MODELS.iter().position(|m| *m == id).unwrap_or(PREFERRED_MODELS.len());
+    out.sort_by(|a, b| (rank(&a.id), &a.id).cmp(&(rank(&b.id), &b.id)));
     out
+}
+
+/// Whether [`FleetRouter`] has a node for a song by `model`: one that has it
+/// installed, takes music jobs, holds leases and has the GPU memory.
+fn routable(snapshots: &[BoxSnapshot], model: &str) -> bool {
+    let installed = |s: &BoxSnapshot| s.models.iter().any(|m| m.id == model && m.available && matches!(m.state.as_str(), "ready" | "loaded"));
+    let nodes: Vec<BoxSnapshot> = snapshots.iter().filter(|s| installed(s) && job::supports_lease_protocol(s.health.as_ref())).cloned().collect();
+    let request = GenerateRequestJson { model: model.to_string(), ..GenerateRequestJson::default() };
+    fleet::pick_for_model_eta(&nodes, model, &request).is_some()
 }
 
 /// A file name from the title: letters, digits, spaces and dashes.
@@ -975,10 +1166,10 @@ fn write_song(folder: &Path, song: &SongPrompt, model: &str, audio: &makepad_aud
         ("SOURCE".to_string(), SOURCE_TAG.to_string()),
         ("MODEL".to_string(), model.to_string()),
     ];
-    if model.starts_with("yue2") {
-        tags.push(("LICENSE".to_string(), "YuE2-3B (m-a-p), CC BY-NC 4.0: personal, non-commercial listening".to_string()));
+    if let Some(licence) = licence_tag(model) {
+        tags.push(("LICENSE".to_string(), licence.to_string()));
     }
-    if !song.lyrics.is_empty() {
+    if !song.instrumental() {
         tags.push(("LYRICS".to_string(), song.lyrics.clone()));
     }
     if let (Some(synced), Some(timing)) = (&song.synced, &song.timing) {
@@ -1042,6 +1233,7 @@ impl Making {
     pub fn step_word(&self) -> String {
         match self.stage.as_str() {
             "" | "writing" => "Writing".to_string(),
+            FINDING_MODEL => "Finding a music model".to_string(),
             "queued" => "Waiting for a GPU".to_string(),
             "saving" => "Saving".to_string(),
             stage => {
@@ -1071,8 +1263,11 @@ pub struct AiMode {
     /// Auto: when the last song of the AI list starts playing, one more is
     /// made from the prompt and goes at the end.
     pub auto: bool,
-    pub model: String,
-    pub models: Vec<MusicModel>,
+    /// The model the person picked, kept when no hub offers it now
+    /// ([`AiMode::effective`] is the one used).
+    pub preferred: String,
+    /// The models the fleet offers; none before it has said.
+    pub models: Option<Vec<MusicModel>>,
     /// The song length asked for, in minutes (one of [`LENGTHS`]).
     pub minutes: u32,
     /// The songs being made, oldest first (each on the GPU the fleet gave it).
@@ -1103,8 +1298,8 @@ impl Default for AiMode {
     fn default() -> Self {
         Self {
             auto: false,
-            model: DEFAULT_MODEL.to_string(),
-            models: Vec::new(),
+            preferred: DEFAULT_MODEL.to_string(),
+            models: None,
             minutes: LENGTHS[0],
             jobs: Vec::new(),
             next_id: 1,
@@ -1148,6 +1343,23 @@ pub fn created_text(secs: i64) -> String {
 }
 
 impl AiMode {
+    /// The model the next song is made with, as far as the page knows.
+    pub fn effective(&self) -> Option<&MusicModel> {
+        effective_model(self.models.as_deref()?, &self.preferred)
+    }
+
+    /// The model picker's lines and which one is shown.
+    pub fn picker(&self) -> (Vec<String>, usize) {
+        match self.models.as_deref() {
+            None => (vec![MusicModel { id: self.preferred.clone(), restriction: restriction_of(&self.preferred).into() }.label()], 0),
+            Some([]) => (vec![NO_MODEL.to_string()], 0),
+            Some(models) => {
+                let at = self.effective().and_then(|e| models.iter().position(|m| m.id == e.id)).unwrap_or(0);
+                (models.iter().map(MusicModel::label).collect(), at)
+            }
+        }
+    }
+
     pub fn busy(&self) -> bool {
         !self.jobs.is_empty()
     }
@@ -1216,6 +1428,7 @@ mod tests {
     }
 
     use super::*;
+    use makepad_ai_hub::protocol::{ActivityJson, HealthJson, ModelInfoJson, SongNoteJson, SongSectionJson};
 
     #[test]
     fn a_missing_writer_says_whether_the_ai_hub_runs() {
@@ -1242,7 +1455,7 @@ mod tests {
 
     #[test]
     fn every_listed_model_has_a_guide() {
-        for model in ["yue2-3b", "ace-step-1.5-xl", "minimax-music3", "minimax-music3-q4"] {
+        for model in ["ace-music-v1-flash", "yue2-3b", "ace-step-1.5-xl", "minimax-music3", "minimax-music3-q4"] {
             let system = system_from(WRITERS_EMBEDDED, model).unwrap_or_else(|e| panic!("{e}"));
             assert!(system.contains("exactly one JSON object"), "{model}: common part missing");
             assert!(!system.contains("## "), "{model}: a heading leaked");
@@ -1267,6 +1480,207 @@ mod tests {
         assert_eq!(request.seconds, Some(69.0));
         let ace = SongPrompt { model: "ace-step-1.5-xl".into(), ..song };
         assert_eq!(music_request(&ace, 3, 3).seconds, Some(180.0));
+    }
+
+    /// ACE Music Flash gets the lyrics as the writer wrote them, arrangement
+    /// notes and backing vocals included, and always plans a score.
+    #[test]
+    fn flash_songs_keep_arrangements_and_ad_libs() {
+        let flash = system_from(WRITERS_EMBEDDED, DEFAULT_MODEL).unwrap();
+        let example = flash.lines().find(|l| l.starts_with("{\"title\"")).expect("an example line");
+        let song = parse_song(example, DEFAULT_MODEL).unwrap();
+        assert!(song.lyrics.contains("[Chorus - ") && song.lyrics.contains('('), "{}", song.lyrics);
+        let request = music_request(&song, 3, 2);
+        assert_eq!(request.lyrics.as_deref(), Some(song.lyrics.as_str()));
+        assert_eq!((request.seconds, request.score_mode.as_deref()), (Some(120.0), Some("full")));
+        for (written, asked) in [("", "full"), ("melody", "full"), ("off", "off")] {
+            let song = SongPrompt { score_mode: written.into(), ..song.clone() };
+            assert_eq!(music_request(&song, 3, 1).score_mode.as_deref(), Some(asked));
+        }
+    }
+
+    #[test]
+    fn licences_follow_the_model() {
+        assert_eq!((restriction_of(DEFAULT_MODEL), restriction_of("yue2-3b"), restriction_of("ace-step-1.5-xl")), ("community", "non-commercial", ""));
+        assert!(licence_tag(DEFAULT_MODEL).unwrap().contains("ACE Music v1 Flash Community License"));
+        assert!(attribution_of(DEFAULT_MODEL).unwrap().contains("https://acemusic.ai"));
+        assert_eq!((licence_tag("ace-step-1.5-xl"), attribution_of("yue2-3b")), (None, None));
+    }
+
+    /// A node with `models` (id, state, GB of GPU memory) and 24 GB of its own.
+    fn node(host: u8, models: &[(&str, &str, u32)]) -> BoxSnapshot {
+        let mut node = BoxSnapshot::new(&format!("http://192.0.2.{host}:8765"));
+        let service = makepad_ai_hub::SERVICE_NAME;
+        let health = format!(r#"{{"service":"{service}","version":"0.3.0","models_loaded":[],"node_id":{host},"vram_usable_mb":24576,"vram_reserve_mb":1024}}"#);
+        node.health = Some(HealthJson::deserialize_json(&health).unwrap());
+        node.models = models
+            .iter()
+            .map(|(id, state, gb)| {
+                let text = format!(r#"{{"id":"{id}","domain":"music","backend":"b","available":true,"gated":false,"state":"{state}","vram_gb":{gb}.0}}"#);
+                ModelInfoJson::deserialize_json(&text).unwrap()
+            })
+            .collect();
+        node
+    }
+
+    fn offered(ids: &[&str]) -> Vec<MusicModel> {
+        ids.iter().map(|id| MusicModel { id: id.to_string(), restriction: String::new() }).collect()
+    }
+
+    /// The picker holds what can make a song now, so the default gives way
+    /// to YuE2 on a fleet that has not installed it.
+    #[test]
+    fn only_installed_models_with_a_guide_are_offered() {
+        let ids = |nodes: &[BoxSnapshot]| offered_models(nodes).into_iter().map(|m| m.id).collect::<Vec<_>>();
+        let first = node(1, &[("ace-step-1.5-xl", "ready", 12), ("mrt3-base", "loaded", 4), ("yue2-3b", "ready", 14), (DEFAULT_MODEL, "absent", 10)]);
+        assert_eq!(ids(&[first.clone()]), ["yue2-3b", "ace-step-1.5-xl"]);
+        let second = node(2, &[(DEFAULT_MODEL, "ready", 10)]);
+        assert_eq!(ids(&[first, second]), [DEFAULT_MODEL, "yue2-3b", "ace-step-1.5-xl"]);
+    }
+
+    /// A node the router refuses does not put its model before one that sings.
+    #[test]
+    fn a_model_no_node_takes_songs_for_is_not_offered() {
+        let yue2 = node(1, &[("yue2-3b", "ready", 14)]);
+        let ids = |flash: BoxSnapshot| offered_models(&[flash, yue2.clone()]).into_iter().map(|m| m.id).collect::<Vec<_>>();
+        let ready = node(2, &[(DEFAULT_MODEL, "ready", 10)]);
+        assert_eq!(ids(ready.clone()), [DEFAULT_MODEL, "yue2-3b"]);
+        let mut refusing = ready.clone();
+        refusing.health.as_mut().unwrap().activity = Some(ActivityJson { state: "busy".into(), ..Default::default() });
+        assert!(!refusing.activity_admission_open());
+        assert_eq!(ids(refusing), ["yue2-3b"], "a node that takes no jobs now");
+        assert_eq!(ids(node(2, &[(DEFAULT_MODEL, "ready", 40)])), ["yue2-3b"], "a GPU too small for it");
+        let mut down = ready;
+        down.health = None;
+        assert_eq!(ids(down), ["yue2-3b"], "a node that does not answer");
+    }
+
+    /// A LAN whose hubs announce themselves at a time (ms), on a clock only sleeping moves.
+    struct ColdStart<'a> {
+        hubs: &'a [(u64, &'a BoxSnapshot)],
+        now: std::cell::Cell<Duration>,
+    }
+
+    impl ColdStart<'_> {
+        fn announced(&self) -> impl Iterator<Item = &BoxSnapshot> {
+            self.hubs.iter().filter(|(at, _)| Duration::from_millis(*at) <= self.now.get()).map(|(_, hub)| *hub)
+        }
+    }
+
+    impl Hubs for ColdStart<'_> {
+        fn heard(&self) -> Vec<u64> {
+            self.announced().map(|hub| hub.health.as_ref().unwrap().node_id.unwrap()).collect()
+        }
+
+        fn listened(&self) -> Option<Duration> {
+            Some(self.now.get())
+        }
+
+        fn offers(&self) -> Vec<MusicModel> {
+            offered_models(&self.announced().cloned().collect::<Vec<_>>())
+        }
+
+        fn sleep(&self, time: Duration) {
+            self.now.set(self.now.get() + time);
+        }
+    }
+
+    #[test]
+    fn a_cold_start_hears_staggered_hubs_out() {
+        let chat = node(1, &[("ace-step-1.5-xl", "absent", 12)]);
+        let yue2 = node(2, &[("yue2-3b", "ready", 14)]);
+        let flash = node(3, &[(DEFAULT_MODEL, "ready", 10)]);
+        // The model, when it was settled (ms) and how many models the page was told of.
+        let pick = |preferred: &str, hubs: &[(u64, &BoxSnapshot)]| {
+            let lan = ColdStart { hubs, now: Default::default() };
+            let mut told = None;
+            let model = song_model(preferred, &|| false, &lan, |m| told = Some(m.len()));
+            (model.map_err(|e| e.to_string()), lan.now.get().as_millis(), told)
+        };
+        assert_eq!(pick(DEFAULT_MODEL, &[(1000, &chat), (2000, &yue2)]), (Ok("yue2-3b".into()), 5000, Some(1)), "a hub without music, then one with");
+        assert_eq!(pick(DEFAULT_MODEL, &[(0, &yue2), (2000, &flash)]), (Ok(DEFAULT_MODEL.into()), 2000, Some(2)), "a fallback, then the preferred one: no more waiting");
+        assert_eq!(pick("yue2-3b", &[(0, &yue2), (2000, &flash)]), (Ok("yue2-3b".into()), 0, Some(1)), "the preferred one at once");
+        assert_eq!(pick(DEFAULT_MODEL, &[(0, &yue2), (4950, &flash)]), (Ok(DEFAULT_MODEL.into()), 5000, Some(2)), "the preferred one just before the round ends");
+        assert_eq!(pick(DEFAULT_MODEL, &[(0, &chat), (14950, &yue2)]), (Ok("yue2-3b".into()), 15000, Some(1)), "the only one just before the expiry");
+        let (Err(why), 15000, Some(0)) = pick(DEFAULT_MODEL, &[(1000, &chat)]) else { panic!("no model, no writer") };
+        assert!(why.contains(NO_MODEL), "{why}");
+    }
+
+    #[test]
+    fn discovery_waits_a_bounded_time_and_stops_on_cancel() {
+        let at = |seconds| Some(Duration::from_secs(seconds));
+        assert!(discovery_open(at(0), true) && !discovery_open(Some(DISCOVERY_ROUND), true), "a fallback is held for one round");
+        assert!(discovery_open(Some(DISCOVERY_ROUND), false) && !discovery_open(Some(discovery::BEACON_EXPIRY), false), "longer with none at all");
+        assert!(!discovery_open(None, false), "nothing to wait for when discovery is off");
+
+        let yue2 = node(2, &[("yue2-3b", "ready", 14)]);
+        let lan = ColdStart { hubs: &[(0, &yue2)], now: Default::default() };
+        let model = song_model(DEFAULT_MODEL, &|| lan.now.get() >= Duration::from_secs(2), &lan, |_| panic!("cancelled"));
+        assert_eq!(lan.now.get(), Duration::from_secs(2), "Cancel ends the wait");
+        assert!(matches!(model, Err(GenerateError::Cancelled)));
+    }
+
+    #[test]
+    fn a_hub_that_is_away_never_changes_the_picked_model() {
+        let mut ai = AiMode { preferred: "yue2-3b".into(), ..AiMode::default() };
+        let shown = |ai: &AiMode| { let (labels, at) = ai.picker(); (ai.effective().map(|m| m.id.clone()), labels[at].clone()) };
+        assert_eq!(shown(&ai), (None, "yue2-3b · non-commercial".into()), "before the fleet has said");
+        ai.models = Some(offered(&[DEFAULT_MODEL, "ace-step-1.5-xl"]));
+        assert_eq!(shown(&ai), (Some(DEFAULT_MODEL.into()), DEFAULT_MODEL.into()), "its hub is away: the best offered");
+        ai.models = Some(Vec::new());
+        assert_eq!(shown(&ai), (None, NO_MODEL.into()));
+        ai.models = Some(offered(&[DEFAULT_MODEL, "yue2-3b"]));
+        assert_eq!(shown(&ai), (Some("yue2-3b".into()), "yue2-3b".into()), "back with its hub");
+        assert_eq!(ai.preferred, "yue2-3b");
+    }
+
+    #[test]
+    fn an_instrumental_has_no_lyrics_to_time() {
+        let song = |lyrics: &str| SongPrompt { lyrics: lyrics.into(), length: 60.0, ..SongPrompt::default() };
+        for lyrics in ["", "[Instrumental]", " [instrumental] \n", "[Intro]\n\n[Interlude - Sax]\n\n[Outro]"] {
+            let mut song = song(lyrics);
+            assert!(song.instrumental(), "{lyrics:?}");
+            time_lyrics(&mut song, &[], 60.0);
+            assert_eq!((&song.synced, &song.timing), (&None, &None), "{lyrics:?}");
+            assert!(song.timed_lyrics().is_none(), "{lyrics:?}");
+            assert_eq!(music_request(&song, 1, 1).lyrics.as_deref().unwrap_or(""), lyrics, "the model still gets the tag");
+        }
+        assert!(!song("[Instrumental]\n\n[Verse]\nla").instrumental());
+    }
+
+    #[test]
+    fn a_chorus_is_remembered_however_its_tag_is_written() {
+        for tag in ["[Chorus]", "[chorus]", "[Chorus 2]", "[Chorus - Full Band, Stacked Harmonies]"] {
+            assert_eq!(first_chorus_line(&format!("[Verse 1 - Piano]\nsoft\n\n[Pre-Chorus]\nrise\n\n{tag}\n\nLight it up (oh)\n")), "Light it up (oh)", "{tag}");
+        }
+        assert_eq!(first_chorus_line("[Chorus - Band Only]\n\n[Verse]\nsoft\n\n[Chorus]\nloud"), "loud", "a chorus with no words is passed over");
+        assert_eq!(first_chorus_line("[Verse]\nsoft"), "");
+    }
+
+    /// Lyrics whose tags carry arrangements are still timed by the score.
+    #[test]
+    fn arranged_sections_are_timed_by_the_score() {
+        let section = |name: &str, start: f64| SongSectionJson {
+            name: name.into(),
+            start,
+            end: start + 8.0,
+            notes: (0..4).map(|n| SongNoteJson { start: start + n as f64, length: 0.9 }).collect(),
+        };
+        let timing = SongTimingJson {
+            format: SONG_TIMING_FORMAT.into(),
+            seconds: 40.0,
+            sections: vec![section("intro", 0.0), section("verse 1", 10.0), section("chorus", 20.0)],
+            ..Default::default()
+        };
+        let artifact = makepad_ai_hub::client::ArtifactBytes { content_type: "application/json".into(), bytes: timing.serialize_json().into_bytes() };
+        let mut song = SongPrompt { lyrics: "[Verse 1 - Sparse Piano]\nHold on to me\n\n[Chorus - Full Band]\nHold on (oh yeah)".into(), ..Default::default() };
+        time_lyrics(&mut song, &[artifact], 40.0);
+        assert_eq!(song.timing.as_deref(), Some("score"));
+        let timed = song.timed_lyrics().unwrap();
+        assert_eq!(timed.sections.iter().map(|s| (s.name.as_str(), s.start)).collect::<Vec<_>>(), [("Verse", 10.0), ("Chorus", 20.0)]);
+        assert_eq!(timed.sections[1].lines[0].text(), "Hold on (oh yeah)");
+        assert!(song.lyrics.contains("[Chorus - Full Band]"), "the song keeps its lyrics as written");
+        assert_eq!(section_name("Pre-Chorus"), "Pre-Chorus");
     }
 
     #[test]

@@ -353,13 +353,19 @@ impl DsoPlot {
         if overlays[i][PaneOverlay::Fft as usize].is_some() { spectra[i] = frames[i].as_ref().and_then(|f| state.spectrum_for(f)); }
         let logic = overlays[i][PaneOverlay::Logic as usize].and_then(|_| state.capture.as_ref().map(|c| c.logic()));
         let meter = Preset::Wave(RenderMode::Multimeter);
+        let mut status = std::mem::take(&mut self.status_text);
+        rewrite(&mut status, plot_status_for_frames(&frames, self.history_record, state.status()));
         let data = PlotReadings {
-            meters: std::array::from_fn(|n| (n == i && preset == meter).then(|| state.pane_meter_readout(ch, state.meter_functions[i]))),
+            meters: std::array::from_fn(|n| (n == i && preset == meter).then(|| {
+                let mut text = self.meter_texts[i].take().unwrap_or_default();
+                state.write_pane_meter(ch, state.meter_functions[i], &mut text);
+                text
+            })),
             meter_driver: state.driving_meter_pane(), meter_functions: state.meter_functions, phase_inputs: state.phase_inputs,
             math: CHANNELS.map(|ch| MathConfig { enabled: false, ..state.math(ch) }), filters: CHANNELS.map(|ch| state.prefilter_badge(ch)),
-            trends: std::array::from_fn(|n| if n == i && preset == Preset::Meter { MeterTrend::read(&state.meter_history[i], Instant::now()) } else { None }),
+            trends: std::array::from_fn(|n| if n == i && preset == Preset::Meter { MeterTrend::read(&state.meter_history[i], Instant::now(), &mut self.trend_bins[i]) } else { None }),
             presets: [preset; 4], overlays, logic, horizontal: state.snapshot.as_ref().and_then(|s| s.setup.horizontal),
-            status: plot_status_for_frames(&frames, self.history_record, state.status()), waves: self.dragged(&frames), frames, spectra, active: i, multiple: false,
+            status, waves: self.dragged(&frames), frames, spectra, active: i, multiple: false,
             overlays_visible: state.overlays_visible, cursor: None, depth: state.waterfall_depth, trigger: None,
         };
         // The axes of a history in perspective belong to its front plane.
@@ -375,6 +381,7 @@ impl DsoPlot {
                 plot.draw_trigger_tag(cx, bench, plane, pixel, 1 << i, &data.waves);
             }
         });
+        self.keep_texts(data);
     }
 
     fn clipped(&mut self, cx: &mut Cx2d, rect: Rect, draw: impl FnOnce(&mut Self, &mut Cx2d)) {

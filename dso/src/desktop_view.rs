@@ -180,7 +180,7 @@ impl App {
         let panes: Vec<_> = self.bench.plan.panes.iter().map(|(_, show)| match *show {
             Show::Channel(ch) => (Ink::Lead(ch.index()), format!("CH{}", ch.number()), if numbers { String::new() } else { about(ch) }, None),
             Show::View(mode, _) => (Ink::Lead(ch.index()), format!("CH{}", ch.number()), String::new(), Some(view_name(mode))),
-            Show::Math => (Ink::Lead(MATH), "Math".into(), plot::math_text(&s.math(MATH_VIEW)), None),
+            Show::Math => (Ink::Lead(MATH), "Math".into(), plot::math_text(&s.math(MATH_VIEW)).to_string(), None),
         }).collect();
         let (config, bus) = (s.bus.config, s.desk.space == Space::Mixed);
         let traffic = if s.bus.readings.is_empty() { s.bus.message.clone() } else { bus_measure::summary(&s.bus.readings) };

@@ -4,11 +4,13 @@
 #![forbid(unsafe_code)]
 use crate::{
     display_appearance::Theme,
+    readout::TextLines,
     usb_decode::Kind,
     usb_passthrough::{Mark, Strip},
     usb_sync::signed_time,
 };
 use makepad_widgets::*;
+use std::fmt;
 
 pub const HEIGHT: f64 = 24.;
 /// The room of the voltage labels at the left of a pane.
@@ -80,10 +82,10 @@ struct Capsule {
 }
 /// Capsules from left to right. The selected packet, a STALL or a SETUP leads one, and a tap
 /// on it finds the leader.
-fn capsules(strip: &Strip, width: f64) -> Vec<Capsule> {
+fn capsules(strip: &Strip, width: f64, out: &mut Vec<Capsule>) {
     const APART: f64 = 7.;
     let rank = |m: &Mark| if strip.selected.is_some_and(|s| s.seq == m.seq) { 3 } else { match m.kind { Kind::Stall => 2, Kind::Setup => 1, _ => 0 } };
-    let mut out: Vec<Capsule> = Vec::new();
+    out.clear();
     for mark in &strip.marks {
         let x = strip.window.place(mark.t) * width;
         match out.last_mut() {
@@ -95,18 +97,32 @@ fn capsules(strip: &Strip, width: f64) -> Vec<Capsule> {
             _ => out.push(Capsule { x, end: x, lead: *mark, count: 1 }),
         }
     }
-    out
+}
+
+/// What the strips of a picture leave behind. The storage carries the next picture's.
+#[derive(Default)]
+pub struct Picture {
+    /// The packets, by where a tap finds them.
+    pub targets: Vec<(Rect, u32)>,
+    /// For the marks of the next strip.
+    pub marks: Vec<Mark>,
+    capsules: Vec<Capsule>,
+    /// The place and ink of each of `texts`; one without them is not shown.
+    words: Vec<Option<(Vec2d, Vec4f)>>,
+    texts: TextLines,
 }
 
 /// Draw the strip in `track`, and the cursor through `plot`, whose width is the strip's window.
 /// The readout beside the cursor stays in `pane`.
-pub fn draw(cx: &mut Cx2d, (rect, text): (&mut DrawColor, &mut DrawText), skin: &Skin, strip: &Strip, [pane, plot, track]: [Rect; 3], pixel: f64, targets: &mut Vec<(Rect, u32)>) {
+pub fn draw(cx: &mut Cx2d, (rect, text): (&mut DrawColor, &mut DrawText), skin: &Skin, strip: Strip, [pane, plot, track]: [Rect; 3], pixel: f64, picture: &mut Picture) {
+    let Picture { targets, marks, capsules: all, words, texts } = picture;
+    words.clear();
+    texts.clear();
     let old = (text.color, text.font_scale);
     text.font_scale = 1.;
     let width = |text: &DrawText, cx: &mut Cx2d, s: &str| crate::plot::DsoPlot::text_width(text, cx, s);
     let line = f64::from(text.layout(cx, 0., 0., None, false, Align::default(), "0").size_in_lpxs.height);
     let at = |x: f64, y: f64, w: f64, h: f64| Rect { pos: dvec2(x, y), size: dvec2(w, h) };
-    let mut words: Vec<(Vec2d, Vec4f, String)> = Vec::new();
     rect.begin_many_instances(cx);
     let mut fill = |cx: &mut Cx2d, r: Rect, color: Vec4f| {
         rect.color = color;
@@ -118,16 +134,16 @@ pub fn draw(cx: &mut Cx2d, (rect, text): (&mut DrawColor, &mut DrawText), skin: 
     let (top, high) = (track.pos.y + 4., track.size.y - 8.);
     let base = top + (high - line) * 0.5;
     let right = track.pos.x + track.size.x;
-    let all = capsules(strip, track.size.x);
+    capsules(&strip, track.size.x, all);
     for (i, c) in all.iter().enumerate() {
         let x = track.pos.x + c.x;
         let next = all.get(i + 1).map_or(right, |n| track.pos.x + n.x) - 2.;
-        let name = match (c.count, c.lead.kind) {
-            (1, kind @ (Kind::In | Kind::Out)) if c.lead.endpoint != 0 => format!("{} {:02X}", kind.name(), c.lead.endpoint),
-            (1, kind) => kind.name().into(),
-            (n, _) => format!("{n}×"),
-        };
-        let wide = width(text, cx, &name) + 10.;
+        let name = texts.push(fmt::from_fn(|f| match (c.count, c.lead.kind) {
+            (1, kind @ (Kind::In | Kind::Out)) if c.lead.endpoint != 0 => write!(f, "{} {:02X}", kind.name(), c.lead.endpoint),
+            (1, kind) => f.write_str(kind.name()),
+            (n, _) => write!(f, "{n}×"),
+        }));
+        let wide = width(text, cx, texts.get(name)) + 10.;
         let labelled = next - x >= wide.max(c.end - c.x);
         let w = if labelled { wide } else { 5. }.max(c.end - c.x + 5.).min((next - x).max(3.));
         let chosen = strip.selected.is_some_and(|s| s.seq == c.lead.seq);
@@ -140,7 +156,7 @@ pub fn draw(cx: &mut Cx2d, (rect, text): (&mut DrawColor, &mut DrawText), skin: 
             fill(cx, at(x, top - 3., w, 2.), skin.accent);
             fill(cx, at(x, top + high + 1., w, 2.), skin.accent);
         }
-        if labelled { words.push((dvec2(x + (w - wide) * 0.5 + 5., base), skin.on_ink(), name)); }
+        words.push(labelled.then(|| (dvec2(x + (w - wide) * 0.5 + 5., base), skin.on_ink())));
         targets.push((at(x, track.pos.y, w, track.size.y), c.lead.seq));
     }
     // The name stands where no capsule does, or gives way.
@@ -152,36 +168,41 @@ pub fn draw(cx: &mut Cx2d, (rect, text): (&mut DrawColor, &mut DrawText), skin: 
         _ => "USB",
     };
     let first = all.first().map_or(track.size.x, |c| c.x);
-    if first > width(text, cx, title) + 14. { words.push((dvec2(track.pos.x + 6., base), skin.dim, title.into())); }
+    if first > width(text, cx, title) + 14. {
+        texts.push(title);
+        words.push(Some((dvec2(track.pos.x + 6., base), skin.dim)));
+    }
     if let Some(selected) = strip.selected {
         let place = strip.window.place(selected.t);
         let inside = (0. ..=1.).contains(&place);
-        let mut label = format!("t = {}", signed_time(selected.t));
-        if !inside { label = if place < 0. { format!("◂ {label}") } else { format!("{label} ▸") }; }
-        let skew = strip.skew.map(|s| format!("sync Δ {}", signed_time(s)));
-        let w = width(text, cx, &label) + 12.;
+        let (before, after) = if inside { ("", "") } else if place < 0. { ("◂ ", "") } else { ("", " ▸") };
+        let label = texts.push(format_args!("{before}t = {}{after}", signed_time(selected.t)));
+        let w = width(text, cx, texts.get(label)) + 12.;
         let x = plot.pos.x + place.clamp(0., 1.) * plot.size.x;
         // The readout stands beside the cursor, on the side with room for it, clear of the strip.
         let left = if x + w + 6. > pane.pos.x + pane.size.x { x - w - 4. } else { x + 4. }.max(pane.pos.x + if inside { 0. } else { SCALE });
         let above = track.pos.y > plot.pos.y + plot.size.y * 0.5;
         let step = line + 6.;
-        let rows = 1. + f64::from(u8::from(skew.is_some()));
+        let rows = 1. + f64::from(u8::from(strip.skew.is_some()));
         let y = if above { track.pos.y - 6. - rows * step } else { track.pos.y + track.size.y + 6. };
         if inside { fill(cx, at((x - pixel).max(plot.pos.x), plot.pos.y, 2. * pixel.max(0.5), plot.size.y), skin.accent); }
         fill(cx, at(left, y, w, line + 4.), skin.accent);
-        words.push((dvec2(left + 6., y + 2.), skin.on_ink(), label));
-        if let Some(skew) = skew {
-            let w = width(text, cx, &skew) + 12.;
+        words.push(Some((dvec2(left + 6., y + 2.), skin.on_ink())));
+        if let Some(skew) = strip.skew {
+            let skew = texts.push(format_args!("sync Δ {}", signed_time(skew)));
+            let w = width(text, cx, texts.get(skew)) + 12.;
             let left = left.min(pane.pos.x + pane.size.x - w);
             fill(cx, at(left, y + step, w, line + 4.), skin.card);
-            words.push((dvec2(left + 6., y + step + 2.), skin.text, skew));
+            words.push(Some((dvec2(left + 6., y + step + 2.), skin.text)));
         }
     }
     rect.end_many_instances(cx);
-    for (pos, ink, word) in words {
+    for (i, word) in words.iter().enumerate() {
+        let Some((pos, ink)) = *word else { continue };
         text.color = ink;
-        text.draw_abs(cx, pos, &word);
+        text.draw_abs(cx, pos, texts.get(i));
     }
+    *marks = strip.marks;
     (text.color, text.font_scale) = old;
 }
 
@@ -197,11 +218,13 @@ mod tests {
     #[test]
     fn capsules_stand_at_their_time_and_close_ones_join() {
         let s = strip(&[(-1e-3, Kind::In), (0., Kind::Out), (2e-6, Kind::Setup), (4e-6, Kind::In), (0.5e-3, Kind::Stall)], None);
-        let c = capsules(&s, 1000.);
+        let mut c = Vec::new();
+        capsules(&s, 1000., &mut c);
         assert_eq!(c.iter().map(|c| (c.x.round(), c.count, c.lead.seq)).collect::<Vec<_>>(), [(0., 1, 0), (500., 3, 2), (750., 1, 4)]);
         // The selected packet leads its capsule.
         let s = strip(&[(0., Kind::Out), (2e-6, Kind::Setup)], Some(0));
-        assert_eq!(capsules(&s, 1000.)[0].lead.seq, 0);
+        capsules(&s, 1000., &mut c);
+        assert_eq!((c.len(), c[0].lead.seq), (1, 0));
     }
     #[test]
     fn a_tap_finds_the_nearest_packet() {

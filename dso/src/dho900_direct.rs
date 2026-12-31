@@ -4,11 +4,12 @@
 //! waveforms directly from the resident XDMA + Zynq FPGA hardware driver via C-ABI host
 //! symbols registered by `makepad-jit` (no Linux OOS process or TCP SCPI socket required).
 use super::{
-    Channel, Control, Coupling, Frame, InputSetup, Shared, TriggerSettings, TriggerSlope,
+    Buffers, Channel, Control, Coupling, Frame, InputSetup, Shared, TriggerSettings, TriggerSlope,
     TriggerSource, TriggerStatus, TriggerSweep,
 };
 use crate::generator::{Change, DirectLink, LevelCal, Request, Settings, WAVES};
 use crate::input_options::{self, Bandwidth};
+use crate::readout::rewrite;
 use crate::usb_sync::TriggerClock;
 #[cfg(makepad_os)]
 use makepad_widgets::SignalToUI;
@@ -134,10 +135,12 @@ struct Reading {
 impl Reading {
     /// The front end's offset DAC stays at its 0 V code (its scale is not known), so a code is
     /// the input's voltage whatever offset the channel has: that only moves the picture. The
-    /// trigger's comparator counts the same codes.
-    fn new(raw: &[u16], volts_per_div: f64) -> Self {
+    /// trigger's comparator counts the same codes. The volts take the storage of `samples`.
+    fn new(raw: &[u16], volts_per_div: f64, mut samples: Vec<f32>) -> Self {
         let scale = volts_per_div / COUNTS_PER_DIV;
-        let mut r = Self { samples: Vec::with_capacity(raw.len()), mean: 0.0, rms: 0.0, min: f64::INFINITY, max: f64::NEG_INFINITY, clipped: false };
+        samples.clear();
+        samples.reserve_exact(raw.len());
+        let mut r = Self { samples, mean: 0.0, rms: 0.0, min: f64::INFINITY, max: f64::NEG_INFINITY, clipped: false };
         for &w in raw {
             r.clipped |= w <= 16 || w >= 65519;
             let v = (f64::from(w) - RAW_MID) * scale;
@@ -591,10 +594,10 @@ impl DirectState {
         self.setup_dirty = true;
     }
 
-    fn status(&self) -> String {
+    fn status(&self) -> &str {
         match (&self.fault, self.link) {
-            (Some(fault), FpgaLink::Live) => fault.clone(),
-            _ => self.link.status().into(),
+            (Some(fault), FpgaLink::Live) => fault,
+            _ => self.link.status(),
         }
     }
 
@@ -720,8 +723,7 @@ impl DirectState {
     /// Shows settings that changed without a waveform to carry them.
     fn announce_setup(&mut self, shared: &Shared) {
         if std::mem::take(&mut self.setup_dirty) {
-            let status = self.status();
-            Arc::make_mut(&mut shared.mailbox.lock().unwrap().latest).status = status;
+            rewrite(&mut Arc::make_mut(&mut shared.mailbox.lock().unwrap().latest).status, self.status());
             shared.revise_setup(|setup| *setup = self.input_setup());
         }
     }
@@ -845,7 +847,7 @@ impl DirectState {
             }));
         }
         shared.publish_channels(
-            status.into(),
+            status,
             frames,
             self.active_channel(),
             Some(self.enabled),
@@ -927,7 +929,7 @@ impl DirectState {
         if let Some(now_link) = reported.filter(|&now_link| now_link != self.link) {
             self.link = now_link;
             self.stopped_dirty = false;
-            shared.publish(now_link.status().into(), None, Some(self.enabled), Some(self.trigger), None);
+            shared.publish(now_link.status(), None, Some(self.enabled), Some(self.trigger), None);
         } else {
             self.publish_stopped_if_needed(shared, now);
         }
@@ -963,9 +965,11 @@ type Told = (Option<TriggerSettings>, Option<[bool; 4]>, String, [Option<(f64, f
 #[cfg(any(makepad_os, test))]
 fn tell_ui(shared: &Shared, told: &mut Option<Told>, wake: impl FnOnce()) {
     let latest = shared.mailbox.lock().unwrap().latest.clone();
-    let now = Some((latest.trigger, latest.channel_enabled, latest.status.clone(), latest.setup.vertical, latest.setup.horizontal));
-    if *told != now {
-        *told = now;
+    let now = &*latest;
+    let same = told.as_ref().is_some_and(|(trigger, enabled, status, vertical, horizontal)| *trigger == now.trigger && *enabled == now.channel_enabled
+        && *status == now.status && *vertical == now.setup.vertical && *horizontal == now.setup.horizontal);
+    if !same {
+        *told = Some((now.trigger, now.channel_enabled, now.status.clone(), now.setup.vertical, now.setup.horizontal));
         wake();
     }
 }
@@ -1032,6 +1036,7 @@ pub(super) fn run(mut state: DirectState, shared: Arc<Shared>) {
     let mut fps_frames = 0u64;
     let mut transfer_fps = 0.0f64;
     let mut raw_buf = vec![32768u16; 4 * CAP_PER_CH];
+    let mut buffers = Buffers::default();
     let mut ethernet_ip: Option<Ipv4Addr> = None;
     let mut next_ip_probe = Instant::now();
     let times = bridge::trigger_times();
@@ -1049,6 +1054,7 @@ pub(super) fn run(mut state: DirectState, shared: Arc<Shared>) {
             while let Some(ctrl) = mailbox.controls.pop_front() {
                 state.apply_control(ctrl);
             }
+            mailbox.retired.refill(&mut buffers);
         }
         let retry = state.drive_generator(&mut session);
         if let Some(request) = crate::usb_audio_record::RECORDS.take() {
@@ -1098,7 +1104,7 @@ pub(super) fn run(mut state: DirectState, shared: Arc<Shared>) {
                 transfer_fps = 0.0;
                 if !state.running && !state.force_pending {
                     state.stopped_dirty = false;
-                    shared.publish(SOURCE.into(), None, Some(state.enabled), Some(state.trigger), None);
+                    shared.publish(SOURCE, None, Some(state.enabled), Some(state.trigger), None);
                 }
             }
         }
@@ -1173,7 +1179,7 @@ pub(super) fn run(mut state: DirectState, shared: Arc<Shared>) {
             }
             let raw = &raw_buf[i * CAP_PER_CH..i * CAP_PER_CH + n];
             // V/div is the probe tip's, so this holds the probe's ratio.
-            let Reading { samples, mean, rms, min, max, clipped } = Reading::new(raw, state.volts_per_div[i]);
+            let Reading { samples, mean, rms, min, max, clipped } = Reading::new(raw, state.volts_per_div[i], buffers.samples.pop().unwrap_or_default());
             let dc_volts = if matches!(state.coupling[i], Coupling::DC) && !clipped {
                 mean
             } else {
@@ -1240,8 +1246,40 @@ mod tests {
         state.publish_baseline(&shared, "Initializing FPGA...", now);
         assert_eq!(tell(&shared), 1, "one more waveform wakes nobody");
         state.trigger.status = TriggerStatus::Stopped;
-        shared.publish(SOURCE.into(), None, Some(state.enabled), Some(state.trigger), None);
+        shared.publish(SOURCE, None, Some(state.enabled), Some(state.trigger), None);
         assert_eq!((tell(&shared), tell(&shared)), (2, 2));
+    }
+
+    /// The loop of a scope that captures: what it reads into, publishes and tells the UI of.
+    #[test]
+    fn a_capturing_scope_allocates_nothing() {
+        let shared = test_shared();
+        let mut state = DirectState::starting(&shared, Instant::now());
+        state.apply_control(Control::ChannelEnabled(Channel::Ch3, true));
+        state.link = FpgaLink::Live;
+        let (mut buffers, mut told) = (Buffers::default(), None);
+        let mut raw = [32768u16; 256];
+        let mut capture = |n: u16| {
+            raw.fill(32768 + 750 * n);
+            crate::test_alloc::measured(|| {
+                shared.mailbox.lock().unwrap().retired.refill(&mut buffers);
+                state.seq += 1;
+                let frames = std::array::from_fn(|i| state.enabled[i].then(|| {
+                    let r = Reading::new(&raw, state.volts_per_div[i], buffers.samples.pop().unwrap_or_default());
+                    state.make_frame(FrameValues {
+                        channel: Channel::ALL[i], synthetic_warmup: false, samples: r.samples, dc_volts: r.mean, mean_volts: r.mean,
+                        rms_volts: r.rms, min_volts: r.min, max_volts: r.max, clipped: r.clipped, trigger: state.trigger, rate_hz: 1,
+                        now: Instant::now(), transfer_fps: 0.0, hardware_frames: 1, hardware_fps: 0.0, clock: None,
+                    })
+                }));
+                shared.publish_channels(state.status(), frames, state.active_channel(), Some(state.enabled), Some(state.trigger), None, Some(state.input_setup()));
+                tell_ui(&shared, &mut told, || {});
+            })
+        };
+        assert!((0..4).map(&mut capture).max() > Some(1), "premise: the first captures make the storage");
+        for n in 4..8 { assert_eq!(capture(n), 0); }
+        let shown = shared.mailbox.lock().unwrap().latest.clone();
+        assert_eq!((shown.status.as_str(), shown.frames[2].as_ref().unwrap().samples[255]), (SOURCE, (0.7 * state.volts_per_div[2]) as f32));
     }
 
     #[test]
@@ -1390,19 +1428,19 @@ mod tests {
         // The FPGA's comparator code of a level: 7500 counts a division around the middle.
         let code = |s: &DirectState| { let (_, scale, level) = s.hardware_trigger(); (32768.0 + 7500.0 * level / scale) as u16 };
         let raw = [32768 - 3750, 32768 + 3750, code(&s), code(&s)];
-        let before = Reading::new(&raw, s.volts_per_div[0]);
+        let before = Reading::new(&raw, s.volts_per_div[0], Vec::new());
         assert_eq!(before.samples, [-0.25, 0.25, 0.25, 0.25], "the comparator's code is the sample at the level");
         assert!((before.mean - 0.125).abs() < 1e-9 && !before.clipped);
 
         let publish = |s: &mut DirectState| {
-            let r = Reading::new(&raw, s.volts_per_div[0]);
+            let r = Reading::new(&raw, s.volts_per_div[0], Vec::new());
             s.seq += 1;
             let frame = s.make_frame(FrameValues {
                 channel: Channel::Ch1, synthetic_warmup: false, samples: r.samples, dc_volts: r.mean, mean_volts: r.mean,
                 rms_volts: r.rms, min_volts: r.min, max_volts: r.max, clipped: r.clipped, trigger: s.trigger, rate_hz: 1,
                 now: Instant::now(), transfer_fps: 0.0, hardware_frames: 5, hardware_fps: 0.0, clock: None,
             });
-            shared.publish_channels(String::new(), [Some(frame), None, None, None], Some(Channel::Ch1), Some(s.enabled), Some(s.trigger), None, Some(s.input_setup()));
+            shared.publish_channels("", [Some(frame), None, None, None], Some(Channel::Ch1), Some(s.enabled), Some(s.trigger), None, Some(s.input_setup()));
         };
         let shown = || shared.mailbox.lock().unwrap().latest.frames[0].clone().expect("the record stays");
         for offset in [1.67, -0.8] {

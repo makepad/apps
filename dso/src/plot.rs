@@ -2,12 +2,12 @@
 //! every ADC sample landing in that physical pixel. Sparse records interpolate
 //! their adjacent samples, without extending the trace beyond the acquisition.
 use crate::WaveformRecord;
-use crate::{amount, capture::{Channel, Coupling, Frame, TriggerSource, TriggerStatus, TriggerSweep}, seconds, ChannelLayout, Instrument, Preset, RenderMode, SwipeSet, CHANNELS};
+use crate::{capture::{Channel, Coupling, Frame, TriggerSource, TriggerStatus, TriggerSweep}, seconds, ChannelLayout, Instrument, Preset, RenderMode, SwipeSet, CHANNELS};
 use makepad_widgets::{event::{DigitId, ScrollEvent, ScrollPhase}, *};
 use crate::host::Instant;
 use crate::pane_overlays::{member_preset, PaneOverlay};
 use crate::readout::{fit, rewrite, words, Quantity, TextLines};
-use std::{borrow::Cow, fmt::{self, Display}, sync::Arc};
+use std::{fmt::{self, Display}, sync::Arc};
 #[path = "spectrum_plot.rs"]
 mod spectrum_plot;
 #[path = "raw_plot.rs"]
@@ -30,7 +30,7 @@ use overlay_plot::{Legend, LogicLanes, SharedLogic};
 pub(crate) use math_plot::{math_text, MathViews, MATH_OPS};
 #[path = "meter_plot.rs"]
 mod meter_plot;
-use meter_plot::MeterTrend;
+use meter_plot::{Bins, MeterTrend};
 #[path = "preview_plot.rs"]
 mod preview_plot;
 use preview_plot::Preview;
@@ -985,8 +985,7 @@ pub struct DsoPlot {
     #[rust] area: Area,
     #[rust] panes: [Option<(Rect, u8, usize)>; 4],
     #[rust] channel_targets: [Option<ChannelTarget>; 4],
-    /// The USB packets of the strips, by where a tap finds them.
-    #[rust] usb_targets: Vec<(Rect, u32)>,
+    #[rust] usb: crate::usb_strip::Picture,
     #[rust] swipe: Option<PaneSwipe>,
     #[rust] peer_swipe: Option<crate::screen_sync::Slide>,
     #[rust] cursor_drag: Option<CursorDrag>,
@@ -1002,6 +1001,9 @@ pub struct DsoPlot {
     /// The texts of the last picture: their storage carries the next one's.
     #[rust] picture_text: PictureText,
     #[rust] line_text: String,
+    #[rust] status_text: String,
+    #[rust] meter_texts: [Option<(String, String)>; 4],
+    #[rust] trend_bins: [Bins; 4],
     #[rust] peak_lines: TextLines,
 }
 
@@ -1379,17 +1381,17 @@ fn readout_dc_or_status<'a>(frame: &'a Frame, status: &'a str) -> impl Display +
     })
 }
 
-fn plot_status_for_frames(frames: &[Option<Arc<Frame>>; 4], history_record: Option<u64>, state_status: &str) -> String {
+fn plot_status_for_frames<'a>(frames: &[Option<Arc<Frame>>; 4], history_record: Option<u64>, state_status: &'a str) -> &'a str {
     if frames.iter().all(Option::is_none) {
         if history_record.is_some() {
-            "Shared record unavailable on this display".into()
+            "Shared record unavailable on this display"
         } else {
-            state_status.to_owned()
+            state_status
         }
     } else if history_record.is_none() && frames.iter().flatten().any(|f| f.synthetic_warmup) {
-        crate::capture::WARMUP_STATUS.to_owned()
+        crate::capture::WARMUP_STATUS
     } else {
-        String::new()
+        ""
     }
 }
 
@@ -1824,7 +1826,7 @@ struct PlotReadings {
     meter_functions: [Option<crate::component_meter::Mode>; 4],
     phase_inputs: [[Channel; 2]; 4],
     math: [crate::math_channel::MathConfig; 4],
-    filters: [Option<String>; 4],
+    filters: [Option<crate::conditioning::Badge>; 4],
     frames: [Option<Arc<Frame>>; 4],
     /// The same records where a drag has them (`DsoPlot::dragged`), for what draws a time axis.
     /// The spectra belong to `frames`.
@@ -1846,6 +1848,15 @@ struct PlotReadings {
 }
 
 impl DsoPlot {
+    /// Keeps the storage of the texts and trends that were drawn for the next picture's.
+    fn keep_texts(&mut self, data: PlotReadings) {
+        self.status_text = data.status;
+        for (kept, text) in self.meter_texts.iter_mut().zip(data.meters) { *kept = text; }
+        for (kept, trend) in self.trend_bins.iter_mut().zip(data.trends) {
+            if let Some(trend) = trend { *kept = trend.bins; }
+        }
+    }
+
     pub(crate) fn screen_swipe(&self) -> Option<crate::screen_sync::Slide> {
         self.swipe.and_then(|s| match s.phase {
             SwipePhase::Dragging | SwipePhase::Settle { .. } => Some(crate::screen_sync::Slide::new(s.index, s.fraction, match s.phase {
@@ -1930,7 +1941,7 @@ impl DsoPlot {
                 self.swipe = None;
                 if !tap { return false; }
                 let state = cx.get_global::<Instrument>();
-                if let Some(seq) = crate::usb_strip::hit(&self.usb_targets, gesture.start) {
+                if let Some(seq) = crate::usb_strip::hit(&self.usb.targets, gesture.start) {
                     state.select_usb_packet(seq, true);
                     return true;
                 }
@@ -2187,8 +2198,6 @@ impl DsoPlot {
             }
             return;
         }
-        let label = rewrite(label_text, label(primary));
-        let missing: Cow<str> = if frame.is_none() && data.status.is_empty() { format!("{label} awaiting waveform").into() } else { data.status.as_str().into() };
         if (self.appearance.color_grade || self.appearance.sample_dots) && matches!(mode, RenderMode::Trace | RenderMode::Phosphor) && frame.is_some_and(|f| !f.synthetic_warmup) {
             self.grade_legend(cx, plot, primary);
         }
@@ -2196,7 +2205,12 @@ impl DsoPlot {
         let y = (bottom - 24.).min(plot.pos.y + plot.size.y - 42.);
         let top = (Self::readout_line(plot, at_origin).0.y + 21.).max(if plot.size.y < 260. { y } else { f64::MIN });
         let bottom = self.legend(cx, plot, y, -22., top, names).min(bottom);
-        self.annotations(cx, plot, plane, mode, frame, &missing, label, at_origin, bottom);
+        if frame.is_none() && data.status.is_empty() {
+            rewrite(label_text, format_args!("{} awaiting waveform", label(primary)));
+            self.annotations(cx, plot, plane, mode, None, label_text, "", at_origin, bottom);
+        } else {
+            self.annotations(cx, plot, plane, mode, frame, &data.status, rewrite(label_text, label(primary)), at_origin, bottom);
+        }
     }
 
 
@@ -2218,12 +2232,13 @@ impl Widget for DsoPlot {
                     self.trace_weight = s.trace_weight;
                     self.trace_overrides = s.trace_colors;
                     self.history_record = None;
-                    let trend = MeterTrend::read(&s.meter_history[ch.index()], Instant::now());
+                    let trend = MeterTrend::read(&s.meter_history[ch.index()], Instant::now(), &mut self.trend_bins[ch.index()]);
                     let color = self.channel_colors(ch).0;
                     let pixel = 1. / cx.current_dpi_factor().max(1.);
                     self.draw_rect.color = self.surface_color;
                     self.draw_rect.draw_abs(cx, rect);
                     self.meter_chart(cx, rect, pixel, trend.as_ref(), color);
+                    if let Some(trend) = trend { self.trend_bins[ch.index()] = trend.bins; }
                 }
             }
             return DrawStep::done();
@@ -2289,7 +2304,7 @@ impl Widget for DsoPlot {
             let (current, preview) = visible[i];
             if !enabled[i] || (current != Preset::Meter && preview != Preset::Meter) { return None; }
             let end = if self.history_record.is_some() { frames[i].as_ref()?.received_at } else { now };
-            MeterTrend::read(&state.meter_history[i], end)
+            MeterTrend::read(&state.meter_history[i], end, &mut self.trend_bins[i])
         });
         let mut spectra = [None, None, None, None];
         for i in 0..4 {
@@ -2309,11 +2324,16 @@ impl Widget for DsoPlot {
             }
 
         }
-        let status = plot_status_for_frames(&frames, self.history_record, state.status());
+        let mut status = std::mem::take(&mut self.status_text);
+        rewrite(&mut status, plot_status_for_frames(&frames, self.history_record, state.status()));
         let meters = std::array::from_fn(|i| {
             let meter = Preset::Wave(RenderMode::Multimeter);
             (enabled[i] && (visible[i].0 == meter || visible[i].1 == meter))
-                .then(|| state.pane_meter_readout(CHANNELS[i], state.meter_functions[i]))
+                .then(|| {
+                    let mut text = self.meter_texts[i].take().unwrap_or_default();
+                    state.write_pane_meter(CHANNELS[i], state.meter_functions[i], &mut text);
+                    text
+                })
         });
         let overlays = CHANNELS.map(|ch| PaneOverlay::ALL.map(|kind| state.overlay_carrier(ch, kind)));
         let logic = CHANNELS.iter().any(|&ch| state.shown_overlay(ch, PaneOverlay::Logic)).then(|| state.capture.as_ref().map(|c| c.logic())).flatten();
@@ -2332,13 +2352,14 @@ impl Widget for DsoPlot {
             }
         }
         self.channel_targets = [None; 4];
-        self.usb_targets.clear();
+        self.usb.targets.clear();
         if count == 0 {
             cx.get_global::<Instrument>().graded_acquisitions = [0; 4];
             self.grid(cx, rect, pixel);
             self.draw_rect.end_many_instances(cx);
             if data.overlays_visible { self.annotations(cx, rect, rect, modes[active], None, &data.status, "", bench.is_none(), f64::INFINITY); }
             else { self.empty_notice(cx, rect, bench.is_none(), if data.status.is_empty() { "Waiting for waveform" } else { &data.status }); }
+            self.keep_texts(data);
             return DrawStep::done();
         }
         // A sci-fi theme's panes each have a display of their own.
@@ -2402,6 +2423,7 @@ impl Widget for DsoPlot {
         if let Some(pane) = spectrum_pane {
             self.picture(cx, pane, pixel, 1 << active, active, Preset::Wave(RenderMode::Spectrum), false, &data);
         }
+        self.keep_texts(data);
         for pane in [math_pane, spectrum_pane].into_iter().flatten() {
             self.draw_rect.color = self.axis_color;
             self.draw_rect.draw_abs(cx, rectangle(pane.pos.x, pane.pos.y, pane.size.x, pixel));

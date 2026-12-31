@@ -4,7 +4,7 @@
 use crate::{
     capture::{Frame, LogicTrace},
     host::Instant,
-    usb_decode::{class_name, endpoint, Decoded, Decoder, Kind},
+    usb_decode::{class_name, endpoint, list, Decoded, Decoder, Kind},
     usb_sync::{ns_at, now_ns, Stamps, TriggerClock, Window},
     Instrument,
 };
@@ -15,6 +15,7 @@ use makepad_os_dwc3_gadget::{
 };
 use std::{
     collections::{BTreeSet, VecDeque},
+    fmt::{self, Display},
     sync::Arc,
     time::Duration,
 };
@@ -105,20 +106,23 @@ pub fn protection(p: Protection) -> Option<&'static str> {
     }
 }
 /// `Front P1 · Hub P2`: the port, then the port of each hub on the way.
-pub fn route(d: &FrontDeviceInfo) -> String {
-    (0..u32::from(d.depth.min(5))).fold(format!("Front P{}", d.root_port), |s, i| s + &format!(" · Hub P{}", d.route >> (4 * i) & 15))
+pub fn route(d: &FrontDeviceInfo) -> impl Display + '_ {
+    fmt::from_fn(|f| {
+        write!(f, "Front P{}", d.root_port)?;
+        (0..u32::from(d.depth.min(5))).try_for_each(|i| write!(f, " · Hub P{}", d.route >> (4 * i) & 15))
+    })
 }
 pub fn speed(d: &FrontDeviceInfo) -> &'static str {
     ["?", "FS 12M", "LS 1.5M", "HS 480M", "SS 5G", "SS 10G"].get(usize::from(d.speed)).copied().unwrap_or("?")
 }
 /// What the device is for. The drivers bound to a composite one say more than its class.
-pub fn classes(d: &FrontDeviceInfo) -> String {
+pub fn classes(d: &FrontDeviceInfo) -> impl Display + '_ {
     use makepad_os_core::abi::*;
-    let bound: Vec<_> = [
+    let bound = [
         (USB_BOUND_HID, "HID"), (USB_BOUND_MSC, "Storage"), (USB_BOUND_AUDIO, "Audio"), (USB_BOUND_MIDI, "MIDI"),
         (USB_BOUND_VIDEO, "Video"), (USB_BOUND_SERIAL, "Serial"), (USB_BOUND_NET, "Network"),
-    ].iter().filter(|b| d.bound & b.0 != 0).map(|b| b.1).collect();
-    if bound.is_empty() { class_name(d.class, d.subclass).into() } else { bound.join(", ") }
+    ].into_iter().filter(|b| d.bound & b.0 != 0).map(|b| b.1);
+    list(bound, ", ", class_name(d.class, d.subclass))
 }
 
 /// The device asked for, and how far it got.
@@ -156,6 +160,8 @@ pub struct Passthrough {
     pub filter: Filter,
     pub endpoints: BTreeSet<u8>,
     decoder: Decoder,
+    /// The storage of the events read last.
+    events: Vec<BusEventV2>,
     pub selected: Option<u32>,
     /// The log is to bring the selected packet into view.
     pub reveal: bool,
@@ -183,7 +189,7 @@ impl Default for Passthrough {
         Self {
             active: false, able: true, simulated: false, devices: Vec::new(), listed: None, forward: None, unplugged: false,
             auto: None, note: String::new(), log: VecDeque::new(), seen: None, lost: 0, stalls: 0, paused: false,
-            filter: Filter::default(), endpoints: BTreeSet::new(), decoder: Decoder::default(), selected: None, reveal: false,
+            filter: Filter::default(), endpoints: BTreeSet::new(), decoder: Decoder::default(), events: Vec::new(), selected: None, reveal: false,
             sync: true, trigger: UsbTrigger::Off, custom: Custom::default(), trigger_status: Default::default(),
             stamps: Stamps::default(), newest: 0, matched: None, pinned: None, logic: VecDeque::new(), held_logic: None, revision: 0,
         }
@@ -296,9 +302,11 @@ impl Passthrough {
             }
         }
         if !self.paused && self.seen != Some(status.sequence) {
-            let mut events = Vec::new();
+            let mut events = std::mem::take(&mut self.events);
+            events.clear();
             port.timed_events(self.seen.unwrap_or(0), &mut events);
-            self.record(events);
+            self.record(&events);
+            self.events = events;
         }
         if self.trigger != UsbTrigger::Off {
             if let Some(t) = port.trigger() {
@@ -338,8 +346,8 @@ impl Passthrough {
         let new: Vec<_> = self.devices.iter().filter(|d| known.insert(d.dev_id)).collect();
         new.into_iter().find(|d| d.protected == Protection::None && self.forward.is_none()).map(|d| d.dev_id)
     }
-    fn record(&mut self, events: Vec<BusEventV2>) {
-        for event in events {
+    fn record(&mut self, events: &[BusEventV2]) {
+        for &event in events {
             let missed = self.seen.map_or(0, |seen| event.seq.wrapping_sub(seen).wrapping_sub(1));
             self.seen = Some(event.seq);
             if missed != 0 {
@@ -349,15 +357,16 @@ impl Passthrough {
             if event.flags & FLAG_PASSTHROUGH == 0 {
                 continue;
             }
-            let packet = Packet { decoded: self.decoder.decode(&event), kind: Kind::of(&event), event };
+            // The oldest packet of a full log leaves its storage to this one.
+            let oldest = if self.log.len() == Self::PACKETS { self.log.pop_front() } else { None };
+            let mut decoded = oldest.map_or_else(Decoded::default, |p| p.decoded);
+            self.decoder.decode(&event, &mut decoded);
+            let packet = Packet { decoded, kind: Kind::of(&event), event };
             if packet.kind == Kind::Stall {
                 self.stalls += 1;
             }
             if packet.kind != Kind::Bus {
                 self.endpoints.insert(endpoint(&event));
-            }
-            if self.log.len() == Self::PACKETS {
-                self.log.pop_front();
             }
             self.log.push_back(packet);
             self.revision += 1;
@@ -466,14 +475,16 @@ pub struct Strip {
     pub undated: bool,
 }
 impl Passthrough {
-    pub fn strip(&self, clock: Option<TriggerClock>, window: Window) -> Option<Strip> {
+    /// The marks take the storage of `marks`.
+    pub fn strip(&self, clock: Option<TriggerClock>, window: Window, mut marks: Vec<Mark>) -> Option<Strip> {
         if !self.sync || !self.active && self.log.is_empty() {
             return None;
         }
         let mark = |clock: TriggerClock, p: &Packet| Mark { seq: p.event.seq, t: clock.time_of(p.event.t_ns), kind: p.kind, endpoint: endpoint(&p.event) };
-        let marks: Vec<_> = clock.map_or_else(Vec::new, |c| {
-            self.log.range(window.overlap(c, &self.log, |p| p.event.t_ns)).map(|p| mark(c, p)).collect()
-        });
+        marks.clear();
+        if let Some(c) = clock {
+            marks.extend(self.log.range(window.overlap(c, &self.log, |p| p.event.t_ns)).map(|p| mark(c, p)));
+        }
         let selected = clock.zip(self.selection()).map(|(c, p)| mark(c, p));
         // Out of the mode the strip stays only where the capture still has packets.
         (self.active || !marks.is_empty()).then(|| Strip {
@@ -490,9 +501,9 @@ pub fn window_of(frame: &Frame, zoom: bool) -> Window {
 }
 
 impl Instrument {
-    pub(super) fn usb_strip(&self, frame: Option<&Frame>, window: Window) -> Option<Strip> {
+    pub(super) fn usb_strip(&self, frame: Option<&Frame>, window: Window, marks: Vec<Mark>) -> Option<Strip> {
         let usb = &self.usb_gadget.passthrough;
-        usb.strip(frame.and_then(|f| usb.clock_of(f)), window)
+        usb.strip(frame.and_then(|f| usb.clock_of(f)), window, marks)
     }
     /// The logic capture held for the selected packet, as long as the traces show its record.
     pub(super) fn usb_held_logic(&self) -> Option<&Arc<LogicTrace>> {
@@ -500,12 +511,12 @@ impl Instrument {
         usb.held_logic.as_ref().filter(|_| self.record_history.selected() == usb.pinned)
     }
     /// The logic lanes come from their own record: its trigger, or else the shown frame's.
-    pub(super) fn usb_logic_strip(&self, capture: u64, window: Window) -> Option<Strip> {
+    pub(super) fn usb_logic_strip(&self, capture: u64, window: Window, marks: Vec<Mark>) -> Option<Strip> {
         let usb = &self.usb_gadget.passthrough;
         let frames = self.display_frames();
         let clock = usb.stamps.get(capture).filter(|_| usb.simulated)
             .or_else(|| frames.iter().flatten().next().and_then(|f| usb.clock_of(f)));
-        usb.strip(clock, window)
+        usb.strip(clock, window, marks)
     }
     /// The newest shown frame's packet-to-trigger time.
     pub(super) fn usb_skew(&self) -> Option<f64> {
@@ -684,20 +695,20 @@ mod tests {
         assert!(skew >= 0. && (clock.time_of(last.event.t_ns) + skew).abs() < 1e-9);
         // The strip has it at that time, and the selected packet as its cursor.
         rig.usb.selected = Some(last.event.seq);
-        let strip = rig.usb.strip(Some(clock), Window { from: -10., span: 20. }).unwrap();
+        let strip = rig.usb.strip(Some(clock), Window { from: -10., span: 20. }, Vec::new()).unwrap();
         assert_eq!((strip.marks.len(), strip.skew), (rig.usb.log.len(), Some(skew)));
         assert!((strip.selected.unwrap().t + skew).abs() < 1e-9);
-        let empty = rig.usb.strip(Some(clock), Window { from: 100., span: 1. }).unwrap();
+        let empty = rig.usb.strip(Some(clock), Window { from: 100., span: 1. }, Vec::new()).unwrap();
         assert!(empty.marks.is_empty() && empty.selected.is_some());
         rig.usb.sync = false;
-        assert!(rig.usb.strip(Some(clock), strip.window).is_none());
+        assert!(rig.usb.strip(Some(clock), strip.window, Vec::new()).is_none());
     }
     #[test]
     fn the_log_filters_counts_what_it_missed_and_finds_packets() {
         let mut usb = Passthrough::default();
         usb.enter(true, true, 4);
         let e = |seq, dir, ep, note, data: &[u8]| test_event(seq, u64::from(seq) * 1000, dir, ep, note, data);
-        usb.record(vec![
+        usb.record(&[
             e(5, Direction::Setup, 0, Note::Setup, &[0x80, 6, 0, 1, 0, 0, 18, 0]),
             e(6, Direction::Bus, 0x81, Note::Stall, &[]),
             BusEventV2 { flags: 0, ..e(7, Direction::In, 0x81, Note::Data, &[1]) },
@@ -714,7 +725,9 @@ mod tests {
         assert_eq!(shown(&usb), [6, 8]);
         assert_eq!([None, Some(0), Some(3), Some(0x81)].map(|ep| usb.next_endpoint(ep)), [Some(0), Some(3), Some(0x81), None]);
         for seq in 13..5000 {
-            usb.record(vec![e(seq, Direction::In, 0x81, Note::Data, &[1])]);
+            let events = [e(seq, Direction::In, 0x81, Note::Data, &[1])];
+            let made = crate::test_alloc::measured(|| usb.record(&events));
+            assert!(made == 0 || seq < 4200, "a full log reuses its packets");
         }
         assert_eq!((usb.log.len(), usb.log.back().unwrap().event.seq), (Passthrough::PACKETS, 4999));
         usb.clear();
@@ -723,11 +736,11 @@ mod tests {
     #[test]
     fn a_device_says_where_it_is_and_what_it_does() {
         let mut d = *Rig::new().usb.devices.iter().find(|d| d.dev_id == SIM_DUT).unwrap();
-        assert_eq!((route(&d).as_str(), speed(&d), classes(&d).as_str()), ("Front P1 · Hub P2", "HS 480M", "HID, Serial"));
+        assert_eq!((route(&d).to_string().as_str(), speed(&d), classes(&d).to_string().as_str()), ("Front P1 · Hub P2", "HS 480M", "HID, Serial"));
         (d.depth, d.speed, d.bound, d.class) = (0, 2, 0, 0xff);
-        assert_eq!((route(&d).as_str(), speed(&d), classes(&d).as_str()), ("Front P1", "LS 1.5M", "Vendor"));
+        assert_eq!((route(&d).to_string().as_str(), speed(&d), classes(&d).to_string().as_str()), ("Front P1", "LS 1.5M", "Vendor"));
         (d.depth, d.route) = (2, 0x43);
-        assert_eq!(route(&d), "Front P1 · Hub P3 · Hub P4");
+        assert_eq!(route(&d).to_string(), "Front P1 · Hub P3 · Hub P4");
     }
     #[test]
     fn logic_captures_of_other_records_are_found_by_their_time() {
@@ -764,12 +777,12 @@ mod tests {
         }
         let held = |s: &Instrument| s.usb_held_logic().map(|t| t.hardware_frames);
         let event = |seq, t_ns| test_event(seq, t_ns, Direction::In, 0x81, Note::Data, &[1]);
-        s.usb_gadget.passthrough.record(vec![event(1, 2 * SECOND + 1_000_000), event(2, 9 * SECOND)]);
+        s.usb_gadget.passthrough.record(&[event(1, 2 * SECOND + 1_000_000), event(2, 9 * SECOND)]);
         s.select_usb_packet(1, true);
         assert_eq!(s.record_history.selected(), Some(2), "the second capture has the packet");
         assert_eq!(held(&s), Some(2), "the logic lanes go back with it");
         let frame = s.display_frames()[0].clone().unwrap();
-        let strip = s.usb_strip(Some(&frame), window_of(&frame, false)).unwrap();
+        let strip = s.usb_strip(Some(&frame), window_of(&frame, false), Vec::new()).unwrap();
         assert_eq!((strip.marks.len(), strip.selected.unwrap().seq), (1, 1));
         assert!((strip.selected.unwrap().t - 1e-3).abs() < 1e-12);
         take(&mut s, 4, 4 * SECOND);

@@ -128,14 +128,14 @@ impl App {
         }
         if logic_page && menu_open && !self.settings_bus && (force || self.last_labels.is_none_or(|t| t.elapsed() >= Duration::from_millis(150))) {
             sync_label(cx, &self.panel, ids!(logic_status), |_| &logic.status);
-            sync_label(cx, &self.panel, ids!(logic_record), |_| match (logic.probe, &logic.trace) {
-                (Some(false), _) => "Connect the digital probe to the LA port".into(),
-                (_, Some(r)) => format!("{} samples · {}",r.words.len(),seconds(r.x_increment,3)),
-                (Some(true), None) => "Probe connected".into(),
-                _ => "Probe detection unavailable".into(),
-            });
+            sync_label(cx, &self.panel, ids!(logic_record), |_| fmt::from_fn(|f| match (logic.probe, &logic.trace) {
+                (Some(false), _) => f.write_str("Connect the digital probe to the LA port"),
+                (_, Some(r)) => write!(f, "{} samples · {}",r.words.len(),Quantity::seconds(r.x_increment,3)),
+                (Some(true), None) => f.write_str("Probe connected"),
+                _ => f.write_str("Probe detection unavailable"),
+            }));
             for (pod,id) in [ids!(logic_threshold1),ids!(logic_threshold2)].into_iter().enumerate() {
-                sync_label(cx, &self.panel, id, |_| logic.thresholds.map_or_else(|| "—".into(), |v| volts(v[pod],2)));
+                sync_label(cx, &self.panel, id, |_| OrDash(logic.thresholds.map(|v| Quantity::amount(v[pod],2,MathUnit::Volts))));
             }
         }
     }
@@ -820,16 +820,17 @@ impl App {
                 let group_target = if self.has_channel_tabs { Some(ch).filter(|c| enabled[c.index()]) } else { active_channel };
                 if let Some(ch) = group_target {
                     let group = groups[ch.index()];
-                    let members: Vec<_> = CHANNELS.into_iter().filter(|member| groups[member.index()] == group)
-                        .map(|member| format!("CH{}", member.number())).collect();
-                    let merged = members.len() > 1;
+                    let members = CHANNELS.into_iter().filter(|member| groups[member.index()] == group);
+                    let merged = members.clone().count() > 1;
                     show_group = merged;
                     let others = (0..4).any(|i| enabled[i] && groups[i] != group);
                     ui.text(id!(pane_note), if merged || others { "Channels in one pane share its grid." }
                         else { "Turn on another channel to merge it into this pane." });
                     ui.text(id!(unmerge_channel), format_args!("Separate CH{}", ch.number()))
                         .show(id!(unmerge_channel), show_group)
-                        .text(id!(pane_members), members.join(" + "));
+                        .text(id!(pane_members), fmt::from_fn(|f| members.clone().enumerate().try_for_each(|(i, member)| {
+                            write!(f, "{}CH{}", if i == 0 { "" } else { " + " }, member.number())
+                        })));
                     for (i, id) in MERGE_KEYS.into_iter().enumerate() {
                         let available = enabled[i] && groups[i] != group;
                         ui.show(id, available);
@@ -847,7 +848,7 @@ impl App {
                 ui.choose(&BANDWIDTH_KEYS, options.bandwidth);
                 // Limits set elsewhere have no key here: the row names them.
                 let band = options.bandwidth.filter(|v| BANDWIDTH_KEYS.iter().all(|(_, key)| key != v));
-                ui.text(id!(bandwidth_label), band.map_or_else(|| "Bandwidth".into(), |b| b.label().to_string()));
+                ui.text(id!(bandwidth_label), fmt::from_fn(|f| match &band { Some(b) => write!(f, "{}", b.label()), None => f.write_str("Bandwidth") }));
             }
             let wave = channel_page && !edit_meter;
             let has_width = wave && matches!(mode, RenderMode::Trace | RenderMode::Phosphor);
@@ -984,16 +985,16 @@ impl App {
         let f = f.as_deref();
         let horizontal = inst(cx).snapshot.as_ref().and_then(|s| s.setup.horizontal)
             .or_else(|| f.map(|f| (f.seconds_per_div, f.delay_seconds)));
-        sync_label(cx, panel, ids!(time_div), |_| horizontal.map(|(scale, _)| seconds(scale, 2)).unwrap_or_else(|| "—".into()));
-        sync_label(cx, panel, ids!(delay_value), |_| horizontal.map(|(_, delay)| seconds(delay, 3)).unwrap_or_else(|| "—".into()));
+        sync_label(cx, panel, ids!(time_div), |_| OrDash(horizontal.map(|(scale, _)| Quantity::seconds(scale, 2))));
+        sync_label(cx, panel, ids!(delay_value), |_| OrDash(horizontal.map(|(_, delay)| Quantity::seconds(delay, 3))));
         sync_label(cx, panel, ids!(ethernet_ip), |cx| {
             let state = inst(cx);
-            state.snapshot.as_ref().and_then(|s| s.ethernet_ip).or_else(|| state.network.verified_ipv4())
-                .map_or_else(|| "Unavailable".to_owned(), |ip| ip.to_string())
+            let ip = state.snapshot.as_ref().and_then(|s| s.ethernet_ip).or_else(|| state.network.verified_ipv4());
+            fmt::from_fn(move |f| match ip { Some(ip) => ip.fmt(f), None => f.write_str("Unavailable") })
         });
-        sync_label(cx, panel, ids!(link_state), |cx| {
-            self.last_error.as_ref().filter(|(t, _)| t.elapsed().as_secs() < 4)
-                .map_or_else(|| inst(cx).status().to_owned(), |(_, err)| err.clone())
+        write_label(cx, panel, ids!(link_state), |cx, line| {
+            line.push_str(self.last_error.as_ref().filter(|(t, _)| t.elapsed().as_secs() < 4)
+                .map_or_else(|| inst(cx).status(), |(_, err)| err));
         });
         if views_page && !self.custom_layout { return; }
         let shown = |cx: &Cx, path: &[LiveId]| visible_in_panel(cx, panel, &panel.widget(cx, path));
@@ -1001,7 +1002,7 @@ impl App {
         let dc_labels = |cx: &mut Cx, digits: &[LiveId], note: &[LiveId], frame: Option<&Frame>| {
             if shown(cx, digits) || shown(cx, note) {
                 let (value, detail) = dc_readout(frame);
-                sync_label(cx, panel, digits, |_| value);
+                sync_label(cx, panel, digits, |_| OrDash(value));
                 sync_label(cx, panel, note, |_| detail);
             }
         };
@@ -1018,14 +1019,16 @@ impl App {
         if generator_open && shown(cx, ids!(generator_panel)) { self.show_generator(cx, generator); }
         sync_label(cx, panel, ids!(cursor_label), |cx| {
             let state = inst(cx);
-            format!("CH{} cursors  ·  {}", state.selected_channel().number(), state.cursors.mode_name())
+            let (channel, mode) = (state.selected_channel().number(), state.cursors.mode_name());
+            fmt::from_fn(move |f| write!(f, "CH{channel} cursors  ·  {mode}"))
         });
         sync_label(cx, panel, ids!(history_label), |cx| {
-            inst(cx).history_record().map_or_else(|| "Live".to_owned(), |id| format!("Record {id}"))
+            let record = inst(cx).history_record();
+            fmt::from_fn(move |f| match record { Some(id) => write!(f, "Record {id}"), None => f.write_str("Live") })
         });
-        let channel = || active_channel.map(|ch| format!("CH{}", ch.number())).unwrap_or_else(|| "INPUT".into());
-        sync_label(cx, panel, ids!(channel_tag), |_| channel());
-        sync_label(cx, panel, ids!(meter_channel), |_| format!("{}  /  METER", channel()));
+        let channel = fmt::from_fn(|f| match active_channel { Some(ch) => write!(f, "CH{}", ch.number()), None => f.write_str("INPUT") });
+        sync_label(cx, panel, ids!(channel_tag), |_| &channel);
+        sync_label(cx, panel, ids!(meter_channel), |_| fmt::from_fn(|f| write!(f, "{channel}  /  METER")));
         let trig_status = trigger.map(|t| t.status).or_else(|| f.map(|f| f.trigger_status));
         let free_running = trigger.is_some_and(|t| t.sweep == TriggerSweep::FreeRun && t.status != TriggerStatus::Stopped);
         sync_label(cx, panel, ids!(run_state), |_| match trig_status {
@@ -1047,16 +1050,16 @@ impl App {
                     Some(trigger_family::Family::SetupHold) => "Data",
                     _ => "Source",
                 };
-                match trigger.map(|t| t.source) {
-                    Some(TriggerSource::Digital(n)) => format!("{role} D{n}"),
-                    Some(TriggerSource::Reference(n)) => format!("{role} REF{n}"),
-                    Some(TriggerSource::Channel(_)) => role.to_owned(),
-                    None => format!("{role} —"),
-                }
+                fmt::from_fn(move |f| match trigger.map(|t| t.source) {
+                    Some(TriggerSource::Digital(n)) => write!(f, "{role} D{n}"),
+                    Some(TriggerSource::Reference(n)) => write!(f, "{role} REF{n}"),
+                    Some(TriggerSource::Channel(_)) => f.write_str(role),
+                    None => write!(f, "{role} —"),
+                })
             });
             sync_label(cx, panel, ids!(trig_level), |_| {
                 let level = trigger.map(|t| t.level_volts).or_else(|| f.map(|f| f.trigger_level));
-                volts(level.unwrap_or(f64::NAN), 3)
+                Quantity::amount(level.unwrap_or(f64::NAN), 3, MathUnit::Volts)
             });
         }
         dc_labels(cx, ids!(meter_digits), ids!(meter_note), f);
@@ -1069,21 +1072,23 @@ impl App {
             && !self.show_gizmo_settings(cx, ch, f.is_some()) {
             let result = f.map(Frame::timing).unwrap_or(Err(if enabled[ch.index()] { "Waiting for waveform" } else { "Input off" }));
             let reading = result.ok();
-            sync_label(cx, panel, ids!(timing_frequency), |_| reading.map_or_else(|| "—".into(), |r| quantity(r.frequency_hz, 4, "Hz",
-                &[(1e9, "G"), (1e6, "M"), (1e3, "k"), (1., ""), (0.001, "m")])));
-            sync_label(cx, panel, ids!(timing_period), |_| reading.map_or_else(|| "—".into(), |r| seconds(r.period_seconds, 4)));
-            sync_label(cx, panel, ids!(timing_duty), |_| reading.map_or_else(|| "—".into(), |r| format!("{:.1} %", r.positive_duty_percent)));
-            sync_label(cx, panel, ids!(timing_note), |_| result.map_or_else(str::to_owned, |r| format!("{}  ·  {} aperture  ·  {} complete cycles",
-                if r.source == "timed_raw" { "RAW samples" } else { "Display samples" }, seconds(r.aperture_seconds, 4), r.cycles)));
+            sync_label(cx, panel, ids!(timing_frequency), |_| OrDash(reading.map(|r| signal_frequency(r.frequency_hz, 4))));
+            sync_label(cx, panel, ids!(timing_period), |_| OrDash(reading.map(|r| Quantity::seconds(r.period_seconds, 4))));
+            sync_label(cx, panel, ids!(timing_duty), |_| OrDash(reading.map(|r| fmt::from_fn(move |f| write!(f, "{:.1} %", r.positive_duty_percent)))));
+            sync_label(cx, panel, ids!(timing_note), |_| fmt::from_fn(|f| match result {
+                Ok(r) => write!(f, "{}  ·  {} aperture  ·  {} complete cycles",
+                    if r.source == "timed_raw" { "RAW samples" } else { "Display samples" }, Quantity::seconds(r.aperture_seconds, 4), r.cycles),
+                Err(why) => f.write_str(why),
+            }));
             sync_label(cx, panel, ids!(timing_voltage), |_| {
-                let dc = dc_readout(f).0;
-                let vpp = f.filter(|f| !f.clipped).map_or_else(|| "—".into(), |f| amount(f.max_volts - f.min_volts, 4, f.unit));
-                format!("DC  {dc}     ·     Peak to peak  {vpp}")
+                let dc = OrDash(dc_readout(f).0);
+                let vpp = OrDash(f.filter(|f| !f.clipped).map(|f| Quantity::amount(f.max_volts - f.min_volts, 4, f.unit)));
+                fmt::from_fn(move |f| write!(f, "DC  {dc}     ·     Peak to peak  {vpp}"))
             });
         }
         dc_labels(cx, ids!(dc_digits), ids!(dc_note), f);
         let unit = inst(cx).unit(if self.has_channel_tabs { ch } else { active_channel.unwrap_or(ch) });
-        let stat = |cx: &mut Cx, path: &[LiveId], value: Option<f64>| sync_label(cx, panel, path, |_| amount(value.unwrap_or(f64::NAN), 3, unit));
+        let stat = |cx: &mut Cx, path: &[LiveId], value: Option<f64>| sync_label(cx, panel, path, |_| Quantity::amount(value.unwrap_or(f64::NAN), 3, unit));
         stat(cx, ids!(stat_min), f.map(|f| f.min_volts));
         stat(cx, ids!(stat_max), f.map(|f| f.max_volts));
         stat(cx, ids!(stat_p2p), f.map(|f| f.max_volts - f.min_volts));
@@ -1091,8 +1096,14 @@ impl App {
         let input_setup = if self.has_channel_tabs { inst(cx).channel_setup(ch) } else {
             f.map(|f| (f.volts_per_div, f.offset_volts, f.coupling))
         };
-        sync_label(cx, panel, ids!(volts_div), |_| input_setup.map(|v| format!("{}/div", amount(v.0, 2, unit))).unwrap_or_else(|| "— /div".into()));
-        sync_label(cx, panel, ids!(offset), |_| input_setup.map(|v| amount(v.1, 3, unit)).unwrap_or_else(|| format!("— {}", unit.symbol())));
+        sync_label(cx, panel, ids!(volts_div), |_| fmt::from_fn(|f| match input_setup {
+            Some(v) => write!(f, "{}/div", Quantity::amount(v.0, 2, unit)),
+            None => f.write_str("— /div"),
+        }));
+        sync_label(cx, panel, ids!(offset), |_| fmt::from_fn(|f| match input_setup {
+            Some(v) => write!(f, "{}", Quantity::amount(v.1, 3, unit)),
+            None => write!(f, "— {}", unit.symbol()),
+        }));
         let coupling = input_setup.map(|v| v.2);
         if self.has_channel_tabs && channel_page && shown(cx, ids!(channel_input_page)) && (dirty || self.shown_coupling != Some((ch, coupling))) {
             sync_label(cx, panel, ids!(coupling_label), |_| if coupling == Some(Coupling::DC50) { "DC · 50 Ω" } else { "" });
@@ -1102,26 +1113,37 @@ impl App {
         if views_open {
             sync_label(cx, panel, ids!(timing_open), |_| measurement_summary(f));
         }
-        sync_label(cx, panel, ids!(sampling), |_| f.map(|f| format!("{} POINTS", f.samples.len())).unwrap_or_else(|| "AWAITING DATA".into()));
-        sync_label(cx, panel, ids!(sample_rate), |_| f.map(|f| {
-            format!("ADC  {}", quantity(f.adc_sample_rate_hz, 3, "Sa/s", &[(1e9, "G"), (1e6, "M"), (1e3, "k"), (1., "")]))
-        }).unwrap_or_default());
-        sync_label(cx, panel, ids!(capture_rate), |_| match f {
-            Some(f) => format!("{display_fps:.1} display fps   ·   {:.1} HW frames/s   ·   {:.1} reads/s",
+        sync_label(cx, panel, ids!(sampling), |_| fmt::from_fn(|out| match f {
+            Some(f) => write!(out, "{} POINTS", f.samples.len()),
+            None => out.write_str("AWAITING DATA"),
+        }));
+        sync_label(cx, panel, ids!(sample_rate), |_| fmt::from_fn(|out| match f {
+            Some(f) => write!(out, "ADC  {}", Quantity::new(f.adc_sample_rate_hz, 3, "Sa/s", &[(1e9, "G"), (1e6, "M"), (1e3, "k"), (1., "")])),
+            None => Ok(()),
+        }));
+        sync_label(cx, panel, ids!(capture_rate), |_| fmt::from_fn(|out| match f {
+            Some(f) => write!(out, "{display_fps:.1} display fps   ·   {:.1} HW frames/s   ·   {:.1} reads/s",
                 f.hardware_fps, f.transfer_fps),
-            None => String::new(),
-        });
+            None => Ok(()),
+        }));
     }
 }
 
 /// The Measurements key of a channel names what the open page measures in full.
-fn measurement_summary(frame: Option<&Frame>) -> String {
-    let Some(f) = frame else { return "Measurements".into(); };
-    let vpp = if f.clipped { "clipped".into() } else { format!("{}pp", amount(f.max_volts - f.min_volts, 3, f.unit)) };
-    match f.timing() {
-        Ok(t) => format!("{} · {vpp}", quantity(t.frequency_hz, 3, "Hz", &[(1e9, "G"), (1e6, "M"), (1e3, "k"), (1., ""), (0.001, "m")])),
-        Err(_) => format!("Measure · {vpp}"),
-    }
+fn measurement_summary(frame: Option<&Frame>) -> impl Display + '_ {
+    fmt::from_fn(move |out| {
+        let Some(f) = frame else { return out.write_str("Measurements"); };
+        match f.timing() {
+            Ok(t) => write!(out, "{} · ", signal_frequency(t.frequency_hz, 3))?,
+            Err(_) => out.write_str("Measure · ")?,
+        }
+        if f.clipped { out.write_str("clipped") } else { write!(out, "{}pp", Quantity::amount(f.max_volts - f.min_volts, 3, f.unit)) }
+    })
+}
+
+/// A signal's frequency, which can be far below one hertz.
+fn signal_frequency(hz: f64, digits: usize) -> Quantity<'static> {
+    Quantity::new(hz, digits, "Hz", &[(1e9, "G"), (1e6, "M"), (1e3, "k"), (1., ""), (0.001, "m")])
 }
 
 /// Cards side by side fill the page; in a narrow window each is as high as its rows.
@@ -1272,7 +1294,7 @@ fn show_pane_chips(ui: &mut Ui, ch: Channel, chips: &PaneChips) {
 fn show_gallery(ui: &mut Ui, set: &SwipeSet, view: Preset) {
     for (tile, badge, v) in GALLERY {
         let at = set.position(v);
-        ui.text(badge, at.map_or_else(|| "+".into(), |i| (i + 1).to_string()));
+        ui.text(badge, fmt::from_fn(|f| match at { Some(i) => write!(f, "{}", i + 1), None => f.write_str("+") }));
         set_instance(ui, badge, id!(member), at.is_some());
         set_instance(ui, tile, id!(selected), v == view);
     }
@@ -1302,13 +1324,22 @@ pub(super) fn draws_mac_caption(cx: &Cx) -> bool {
     matches!(cx.os_type(), OsType::Macos) && !under_wm(cx)
 }
 
-fn sync_label<T: AsRef<str>>(cx: &mut Cx, panel: &WidgetRef, path: &[LiveId], text: impl FnOnce(&mut Cx) -> T) -> bool {
+/// Shows a text in a label that the panel shows. The text of a hidden one is never formatted.
+fn sync_label<T: Display>(cx: &mut Cx, panel: &WidgetRef, path: &[LiveId], text: impl FnOnce(&mut Cx) -> T) {
+    write_label(cx, panel, path, |cx, line| { readout::rewrite(line, text(cx)); });
+}
+
+fn write_label(cx: &mut Cx, panel: &WidgetRef, path: &[LiveId], write: impl FnOnce(&mut Cx, &mut String)) {
+    thread_local! {
+        static LINE: std::cell::Cell<String> = const { std::cell::Cell::new(String::new()) };
+    }
     let label = panel.label(cx, path);
-    if !visible_in_panel(cx, panel, &label) { return false; }
-    let text = text(cx);
-    if label.text() == text.as_ref() { return false; }
-    label.set_text(cx, text.as_ref());
-    true
+    if !visible_in_panel(cx, panel, &label) { return; }
+    let mut line = LINE.take();
+    line.clear();
+    write(cx, &mut line);
+    label.set_text(cx, &line);
+    LINE.set(line);
 }
 
 #[test]
@@ -1324,11 +1355,13 @@ fn sync_labels_skip_hidden_and_unchanged_readouts() {
         WidgetRef::script_from_value(vm, root)
     });
     let digits = ids!(digits);
-    assert!(!sync_label(&mut cx, &panel, digits, |_| -> String { panic!("formatted hidden label") }));
+    sync_label(&mut cx, &panel, digits, |_| -> String { panic!("formatted hidden label") });
+    assert_eq!(panel.label(&cx, digits).text(), "—");
     panel.widget(&cx, ids!(page)).set_visible(&mut cx, true);
-    assert!(sync_label(&mut cx, &panel, digits, |_| "5 V"));
-    assert!(!sync_label(&mut cx, &panel, digits, |_| "5 V"));
-    assert_eq!(panel.label(&cx, digits).text(), "5 V");
+    let mut show = |volts: f64| crate::test_alloc::measured(|| sync_label(&mut cx, &panel, digits, |_| Quantity::amount(volts, 3, MathUnit::Volts)));
+    show(1.25);
+    assert_eq!([show(5.), show(5.), show(2.5)], [0; 3], "the readouts reuse one buffer");
+    assert_eq!(panel.label(&cx, digits).text(), "2.50 V");
 }
 
 #[test]
@@ -1384,7 +1417,8 @@ fn settings_reuses_the_first_control_texture_across_plot_and_preview_redraws() {
     cx.new_draw_event = Default::default();
     app.tick_settings_modal(&mut cx, true);
     assert!(!cx.new_draw_event.will_redraw());
-    assert!(sync_label(&mut cx, &app.panel, ids!(link_state), |_| "Connected"));
+    sync_label(&mut cx, &app.panel, ids!(link_state), |_| "Connected");
+    assert_eq!(app.panel.label(&cx, ids!(link_state)).text(), "Connected");
     frame(&mut cx, &app.panel);
     assert_ne!(cx.draw_lists[recorded].redraw_id, first);
     assert!(cx.passes[cache].paint_dirty);

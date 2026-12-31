@@ -1,6 +1,6 @@
 //! `A op B(t - delay)` in the place of the X–Y picture. X is A and Y is B.
 use super::*;
-use crate::{amount, math_channel::{MathConfig, MathOp, MathUnit, MathScratch, MathSource, MathTrace}, record_history::Frames, step_125};
+use crate::{math_channel::{MathConfig, MathOp, MathUnit, MathScratch, MathSource, MathTrace}, record_history::Frames, step_125};
 
 /// The operators that have a key.
 pub(crate) const MATH_OPS: [MathOp; 7] = [MathOp::Sub, MathOp::Add, MathOp::Mul, MathOp::Div, MathOp::AbsDiff,
@@ -48,8 +48,13 @@ impl Instrument {
 }
 
 /// The operation with its channels' names, as in `CH1 − CH2`.
-pub(crate) fn math_text(config: &MathConfig) -> String {
-    config.op.label().replace('A', &format!("CH{}", config.source_a + 1)).replace('B', &format!("CH{}", config.source_b + 1))
+pub(crate) fn math_text(config: &MathConfig) -> impl Display + 'static {
+    let (label, a, b) = (config.op.label(), config.source_a + 1, config.source_b + 1);
+    fmt::from_fn(move |f| label.chars().try_for_each(|c| match c {
+        'A' => write!(f, "CH{a}"),
+        'B' => write!(f, "CH{b}"),
+        c => write!(f, "{c}"),
+    }))
 }
 
 /// The scale per division for a trace of this height. It stays while the trace fills a part of the
@@ -124,28 +129,27 @@ impl DsoPlot {
             self.math_stroke(cx, plot, pixel, a, &record, ink);
             if overlays && !preview { self.math_labels(cx, plot, start, &name, a, time_div, &record, ink); }
         } else {
-            self.draw_text.draw_abs(cx, start, &name);
+            self.draw_text.draw_abs(cx, start, rewrite(&mut self.line_text, name));
             if !preview { self.draw_text.draw_abs(cx, start + dvec2(0., 18.), record.problem.as_deref().unwrap_or("Waiting for A")); }
         }
         self.math_records[pane] = Some(record);
     }
 
-    /// The trace of `view`'s math on the time axis of a pane, and its name.
-    pub(super) fn math_overlay(&mut self, cx: &mut Cx2d, plot: Rect, pixel: f64, view: usize, config: MathConfig, frames: &Frames, ink: Vec4f) -> String {
+    /// The trace of `view`'s math on the time axis of a pane. Adds its name to `names`.
+    pub(super) fn math_overlay(&mut self, cx: &mut Cx2d, plot: Rect, pixel: f64, view: usize, config: MathConfig, frames: &Frames, ink: Vec4f, names: &mut Legend) {
         // The phase view switches its own math trace on and off. Here the overlay's key does.
         let config = MathConfig { enabled: true, ..config };
         let mut record = self.math_records[view].take().unwrap_or_default();
         record.refresh(config, frames);
         let name = math_text(&config);
-        let text = match (frames[usize::from(config.source_a)].as_deref(), &record.problem) {
+        match (frames[usize::from(config.source_a)].as_deref(), &record.problem) {
             (Some(a), None) => {
                 self.math_stroke(cx, plot, pixel, a, &record, ink);
-                format!("{name}  {}/div", amount(record.scale, 2, record.trace.unit))
+                names.push(format_args!("{name}  {}/div", Quantity::amount(record.scale, 2, record.trace.unit)), ink, None);
             }
-            (_, problem) => format!("{name}  {}", problem.as_deref().unwrap_or("waiting")),
-        };
+            (_, problem) => names.push(format_args!("{name}  {}", problem.as_deref().unwrap_or("waiting")), ink, None),
+        }
         self.math_records[view] = Some(record);
-        text
     }
 
     fn math_stroke(&mut self, cx: &mut Cx2d, plot: Rect, pixel: f64, a: &Frame, record: &MathRecord, ink: Vec4f) {
@@ -156,37 +160,47 @@ impl DsoPlot {
             record.scale, 0., weight, ink, pixel, &[], false);
     }
 
-    fn math_labels(&mut self, cx: &mut Cx2d, plot: Rect, start: Vec2d, name: &str, a: &Frame, time_div: f64, record: &MathRecord, ink: Vec4f) {
+    fn math_labels(&mut self, cx: &mut Cx2d, plot: Rect, start: Vec2d, name: &impl Display, a: &Frame, time_div: f64, record: &MathRecord, ink: Vec4f) {
         let trace = &record.trace;
-        let show = |v: f64, digits| amount(v, digits, trace.unit);
-        let mut labels = vec![name.to_owned(), format!("{}/div", show(record.scale, 2)), format!("{}/div", seconds(time_div, 2))];
-        if record.config.op.uses_b() && record.config.delay_b_s != 0. { labels.push(format!("B delay {}", seconds(record.config.delay_b_s, 4))); }
-        labels.push(format!("pp {}", show(f64::from(trace.max) - f64::from(trace.min), 4)));
-        labels.push(format!("mean {}", show(trace.mean.into(), 4)));
-        labels.push(format!("rms {}", show(trace.rms.into(), 4)));
+        let show = |v: f64, digits| Quantity::amount(v, digits, trace.unit);
         let normal = self.draw_readout.color;
+        let mut line = std::mem::take(&mut self.line_text);
         let mut x = start.x;
-        for (i, text) in labels.iter().enumerate() {
-            let width = Self::text_width(&self.draw_readout, cx, text);
+        for i in 0..7 {
+            match i {
+                0 => rewrite(&mut line, name),
+                1 => rewrite(&mut line, format_args!("{}/div", show(record.scale, 2))),
+                2 => rewrite(&mut line, format_args!("{}/div", Quantity::seconds(time_div, 2))),
+                3 if !record.config.op.uses_b() || record.config.delay_b_s == 0. => continue,
+                3 => rewrite(&mut line, format_args!("B delay {}", Quantity::seconds(record.config.delay_b_s, 4))),
+                4 => rewrite(&mut line, format_args!("pp {}", show(f64::from(trace.max) - f64::from(trace.min), 4))),
+                5 => rewrite(&mut line, format_args!("mean {}", show(trace.mean.into(), 4))),
+                _ => rewrite(&mut line, format_args!("rms {}", show(trace.rms.into(), 4))),
+            };
+            let width = Self::text_width(&self.draw_readout, cx, &line);
             if x + width > plot.pos.x + plot.size.x - 80. { break; }
             self.draw_readout.color = if i == 0 { ink } else { normal };
-            self.annotation(cx, dvec2(x, start.y), text, width, true);
+            self.annotation(cx, dvec2(x, start.y), &line, width, true);
             x += width + 15.;
         }
         self.draw_readout.color = normal;
-        if !self.appearance.show_scale || plot.size.y < 125. || plot.size.x < 205. { return; }
+        if !self.appearance.show_scale || plot.size.y < 125. || plot.size.x < 205. {
+            self.line_text = line;
+            return;
+        }
         for div in [-2, 0, 2] {
-            let text = show(f64::from(-div) * record.scale, 3);
-            let width = Self::text_width(&self.draw_text, cx, &text);
+            rewrite(&mut line, show(f64::from(-div) * record.scale, 3));
+            let width = Self::text_width(&self.draw_text, cx, &line);
             let y = plot.pos.y + plot.size.y * (0.5 + f64::from(div) / 8.) - 15.;
-            self.annotation(cx, dvec2(plot.pos.x + 7., y), &text, width, false);
+            self.annotation(cx, dvec2(plot.pos.x + 7., y), &line, width, false);
         }
         for div in [-5, 0, 5] {
-            let text = seconds(a.delay_seconds + f64::from(div) * time_div, 3);
-            let width = Self::text_width(&self.draw_text, cx, &text);
+            rewrite(&mut line, Quantity::seconds(a.delay_seconds + f64::from(div) * time_div, 3));
+            let width = Self::text_width(&self.draw_text, cx, &line);
             let x = (plot.size.x * (0.5 + f64::from(div) / 10.) - width * 0.5).clamp(7., (plot.size.x - width - 7.).max(7.));
-            self.annotation(cx, dvec2(plot.pos.x + x, plot.pos.y + plot.size.y - 18.), &text, width, false);
+            self.annotation(cx, dvec2(plot.pos.x + x, plot.pos.y + plot.size.y - 18.), &line, width, false);
         }
+        self.line_text = line;
     }
 }
 
@@ -219,7 +233,7 @@ mod tests {
         assert_eq!(units, ["V", "V", "V²", "", "V", "V/s", "V·s"]);
         record.refresh(MathConfig { op: MathOp::Mul, ..config }, &frames([MathUnit::Volts, MathUnit::Amps]));
         assert_eq!(record.trace.unit.symbol(), "W");
-        assert_eq!(math_text(&MathConfig { source_a: 2, source_b: 0, op: MathOp::AbsDiff, ..config }), "|CH3 − CH1|");
+        assert_eq!(math_text(&MathConfig { source_a: 2, source_b: 0, op: MathOp::AbsDiff, ..config }).to_string(), "|CH3 − CH1|");
     }
 
     #[test]

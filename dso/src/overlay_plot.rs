@@ -43,8 +43,7 @@ impl DsoPlot {
         let fft = carrier(PaneOverlay::Fft).map(|_| self.fft_overlay(cx, plot, pixel, primary, data));
         if let Some(view) = carrier(PaneOverlay::Math) {
             let ink = self.overlay_inks().0;
-            let text = self.math_overlay(cx, plot, pixel, view, data.math[view], &data.frames, ink);
-            names.push(text, ink, None);
+            self.math_overlay(cx, plot, pixel, view, data.math[view], &data.frames, ink, names);
         }
         if let Some(name) = fft { names.push(name, fft_ink, None); }
         if carrier(PaneOverlay::Logic).is_some() {
@@ -54,13 +53,13 @@ impl DsoPlot {
             bottom = top;
         }
         let frame = data.frames[primary].as_deref();
-        let strip = frame.and_then(|f| cx.get_global_ref::<crate::Instrument>()?.usb_strip(Some(f), crate::usb_passthrough::window_of(f, self.wave_zoom)));
+        let strip = frame.and_then(|f| cx.get_global_ref::<crate::Instrument>()?.usb_strip(Some(f), crate::usb_passthrough::window_of(f, self.wave_zoom), std::mem::take(&mut self.usb.marks)));
         if let Some(strip) = strip {
             let skin = crate::usb_strip::Skin::new(self.applied_theme.unwrap_or_default());
             // Over the time scale, which stands at the end of the pane, or over the digital lanes.
             let below = if carrier(PaneOverlay::Logic).is_some() { 0. } else { pane.pos.y + pane.size.y - plot.pos.y - plot.size.y };
             let track = rectangle(plot.pos.x, bottom + below - crate::usb_strip::HEIGHT, plot.size.x, crate::usb_strip::HEIGHT);
-            crate::usb_strip::draw(cx, (&mut self.draw_rect, &mut self.draw_text), &skin, &strip, [pane, plot, track], pixel, &mut self.usb_targets);
+            crate::usb_strip::draw(cx, (&mut self.draw_rect, &mut self.draw_text), &skin, strip, [pane, plot, track], pixel, &mut self.usb);
             bottom = bottom.min(track.pos.y);
         }
         bottom
@@ -84,14 +83,24 @@ impl DsoPlot {
     }
 
     /// Lanes along the bottom of the pane. Every column shows the same time as the traces above it.
-    fn logic_overlay(&mut self, cx: &mut Cx2d, plot: Rect, pixel: f64, bottom: f64, primary: usize, data: &PlotReadings, ink: Vec4f) -> (String, f64) {
-        let Some(logic) = data.logic.as_deref() else { return ("LA unavailable".into(), bottom); };
+    fn logic_overlay<'a>(&mut self, cx: &mut Cx2d, plot: Rect, pixel: f64, bottom: f64, primary: usize, data: &'a PlotReadings, ink: Vec4f) -> (impl Display + 'a, f64) {
+        // What keeps the lanes away, or which there are.
+        let name = |state: &'a str, lines: u16| fmt::from_fn(move |f| {
+            f.write_str("LA")?;
+            match lines.count_ones() {
+                0 => f.write_str(state),
+                1 => write!(f, "  D{}", lines.trailing_zeros()),
+                count => write!(f, "  {count} lines"),
+            }
+        });
+        let Some(logic) = data.logic.as_deref() else { return (name(" unavailable", 0), bottom); };
         let Some(trace) = logic.trace.as_ref().filter(|t| logic.enabled == Some(true) && logic.probe != Some(false) && !t.words.is_empty()) else {
-            return (if logic.enabled == Some(false) { "LA off".into() } else if logic.status.is_empty() { "LA waiting".into() } else { format!("LA  {}", logic.status) }, bottom);
+            let state = if logic.enabled == Some(false) { " off" } else if logic.status.is_empty() { " waiting" } else { &logic.status };
+            return (name(state, 0), bottom);
         };
         let lines = logic.lines;
         let count = lines.count_ones();
-        if count == 0 { return ("LA: no lines on".into(), bottom); }
+        if count == 0 { return (name(": no lines on", 0), bottom); }
         let lane = (plot.size.y * LANES_SHARE / f64::from(count)).min(LANE);
         let height = lane * f64::from(count) + 6.;
         let plate = rectangle(plot.pos.x, bottom - height, plot.size.x, height);
@@ -102,7 +111,7 @@ impl DsoPlot {
         let key = (trace.hardware_frames, [trace.x_origin, trace.x_increment, center, div].map(f64::to_bits), trace.words.len(), width);
         let mut lanes = std::mem::take(&mut self.logic_lanes[primary]);
         if lanes.key != Some(key) {
-            lanes.columns = project(trace, center - 5. * div, 10. * div, width);
+            project(trace, center - 5. * div, 10. * div, width, &mut lanes.columns);
             lanes.key = Some(key);
         }
         let mut back = self.surface_color;
@@ -132,8 +141,7 @@ impl DsoPlot {
             }
             (self.draw_text.color, self.draw_text.font_scale) = old;
         }
-        let first = lines.trailing_zeros();
-        (if count == 1 { format!("LA  D{first}") } else { format!("LA  {count} lines") }, plate.pos.y)
+        (name("", lines), plate.pos.y)
     }
 
     /// Names in rows from `y` on, `step` apart and none above `top`. Returns the top of the last.

@@ -137,15 +137,14 @@ impl DsoPlot {
         self.grid(cx, plot, pixel);
         self.draw_rect.end_many_instances(cx);
         let [horizontal, vertical] = axes;
-        let x_label = format!("X CH{}", horizontal.number());
-        let y_label = format!("Y CH{}", vertical.number());
+        let (x_ch, y_ch) = (horizontal.number(), vertical.number());
         let inset = if at_origin && cfg!(target_os = "macos") && plot.size.x > 300. { 86. } else { 7. };
         let pair = match synced_pair(axes, frames) {
             Ok(pair) => pair,
             Err(message) => {
-            let label = if preview { format!("CH{} × CH{}", horizontal.number(), vertical.number()) }
-                        else { format!("Stereo X–Y   {x_label}  ·  {y_label}") };
-            self.draw_text.draw_abs(cx, plot.pos + dvec2(if preview { 3. } else { inset }, 6.), &label);
+            let label = if preview { rewrite(&mut self.line_text, format_args!("CH{x_ch} × CH{y_ch}")) }
+                        else { rewrite(&mut self.line_text, format_args!("Stereo X–Y   X CH{x_ch}  ·  Y CH{y_ch}")) };
+            self.draw_text.draw_abs(cx, plot.pos + dvec2(if preview { 3. } else { inset }, 6.), label);
             if !preview { self.draw_text.draw_abs(cx, plot.pos + dvec2(inset, 24.), message); }
                 return;
             }
@@ -190,19 +189,19 @@ impl DsoPlot {
             draw.draw_abs(cx, plot);
         }
         if preview || !overlays { return; }
-        let label = format!("Stereo X–Y   {x_label}  {}/div   {y_label}  {}/div",
-            amount(x.frame.volts_per_div, 2, x.frame.unit), amount(y.frame.volts_per_div, 2, y.frame.unit));
-        self.draw_text.draw_abs(cx, plot.pos + dvec2(inset, 7.), &label);
+        let label = rewrite(&mut self.line_text, format_args!("Stereo X–Y   X CH{x_ch}  {}/div   Y CH{y_ch}  {}/div",
+            Quantity::amount(x.frame.volts_per_div, 2, x.frame.unit), Quantity::amount(y.frame.volts_per_div, 2, y.frame.unit)));
+        self.draw_text.draw_abs(cx, plot.pos + dvec2(inset, 7.), label);
         if plot.size.y < 125. || plot.size.x < 205. { return; }
         for div in [-3, 0, 3] {
-            let text = amount(f64::from(div) * x.frame.volts_per_div - x.frame.offset_volts, 3, x.frame.unit);
+            let text = rewrite(&mut self.line_text, Quantity::amount(f64::from(div) * x.frame.volts_per_div - x.frame.offset_volts, 3, x.frame.unit));
             let px = plot.pos.x + (0.5 + f64::from(div) / 10.) * plot.size.x;
-            self.draw_text.draw_abs(cx, dvec2(px + 3., plot.pos.y + plot.size.y - 17.), &text);
+            self.draw_text.draw_abs(cx, dvec2(px + 3., plot.pos.y + plot.size.y - 17.), text);
         }
         for div in [-2, 0, 2] {
-            let text = amount(f64::from(div) * y.frame.volts_per_div - y.frame.offset_volts, 3, y.frame.unit);
+            let text = rewrite(&mut self.line_text, Quantity::amount(f64::from(div) * y.frame.volts_per_div - y.frame.offset_volts, 3, y.frame.unit));
             let py = plot.pos.y + (0.5 - f64::from(div) / 8.) * plot.size.y;
-            self.draw_text.draw_abs(cx, dvec2(plot.pos.x + 5., py - 14.), &text);
+            self.draw_text.draw_abs(cx, dvec2(plot.pos.x + 5., py - 14.), text);
         }
     }
 }

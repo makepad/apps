@@ -3,7 +3,7 @@
 //! client's socket, with one outstanding read and one replaceable publication.
 
 use std::collections::VecDeque;
-use std::fmt::Write as _;
+use std::fmt::{self, Display, Write as _};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
@@ -35,6 +35,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use crate::host::Instant;
 use crate::math_channel::MathUnit;
+use crate::readout::rewrite;
 use std::time::Duration;
 
 pub(crate) const WARMUP_INTERVAL: Duration = Duration::from_millis(16);
@@ -685,29 +686,38 @@ mod trigger_tests {
         const POINTS: usize = 512;
         let shared = Shared::new(String::new(), false);
         let mut buffers = Buffers::default();
-        let mut acquire = |n: u16| {
-            let mut reply = b"scope hw frames 52;CHAN1;FREE;POS;1;1;0;0;0.001;0;1e9;TD;0.25".to_vec();
+        let mut acquire = |n: u16, raw: bool| {
+            let flags = if raw { " wave_pairs yes wave_raw yes" } else { "" };
+            let mut reply = format!("scope hw frames 52{flags};CHAN1;FREE;POS;1;1;0;0;0.001;0;1e9;TD;0.25").into_bytes();
             for _ in 0..2 {
                 reply.extend_from_slice(format!(";VOLT;1;0;DC;0;1,0,{POINTS},1,0.00001,-0.0005,0,1,0,32768;#4{}", 2 * POINTS).as_bytes());
+                reply.extend((32768 + n).to_le_bytes().repeat(POINTS));
+            }
+            for _ in 0..if raw { 2 } else { 0 } {
+                reply.extend_from_slice(format!(";1,2,{POINTS},1,1e-8,-1e-3,0,1,0,32768;#4{}", 2 * POINTS).as_bytes());
                 reply.extend((32768 + n).to_le_bytes().repeat(POINTS));
             }
             reply.push(b'\n');
             crate::test_alloc::measured(|| {
                 shared.mailbox.lock().unwrap().retired.refill(&mut buffers);
-                let batch = read_acquisition(&mut reply.as_slice(), &mut buffers, [true, true, false, false], u64::from(n), 0).unwrap();
-                shared.publish_channels(String::new(), batch.frames, Some(Channel::Ch1), Some(batch.enabled), Some(batch.trigger), None, Some(batch.setup));
+                let batch = read_acquisition(&mut reply.as_slice(), &mut buffers, [true, true, false, false], u64::from(n), if raw { 3 } else { 0 }).unwrap();
+                shared.publish_channels(format_args!("Waiting for CH{}", n % 4 + 1), batch.frames, Some(Channel::Ch1), Some(batch.enabled), Some(batch.trigger), None, Some(batch.setup));
             })
         };
-        assert!((0..4).map(&mut acquire).max() > Some(4), "premise: the first acquisitions make the storage");
-        for n in 4..8 { assert_eq!(acquire(n), 1, "the snapshot alone is new"); }
+        for raw in [false, true] {
+            assert!((0..4).map(|n| acquire(n, raw)).max() > Some(1), "premise: the first acquisitions make the storage");
+            for n in 4..8 { assert_eq!(acquire(n, raw), 0); }
+        }
 
         let held = shared.mailbox.lock().unwrap().latest.clone();
-        for n in 8..14 { acquire(n); }
-        for frame in held.frames[..2].iter().flatten() {
-            assert!(frame.sequence == 7 && frame.samples == [7.; POINTS], "a frame that is being read never changes");
+        for n in 8..14 { acquire(n, true); }
+        assert_eq!((held.status.as_str(), held.frames.iter().flatten().count()), ("Waiting for CH4", 2), "a snapshot that is being read never changes");
+        for frame in held.frames.iter().flatten() {
+            assert!(frame.sequence == 7 && frame.samples == [7.; POINTS] && frame.phase_raw.as_ref().unwrap().samples == [7.; POINTS]);
         }
         let latest = shared.mailbox.lock().unwrap().latest.clone();
         assert!(latest.frames[1].as_ref().is_some_and(|f| f.sequence == 13 && f.samples == [13.; POINTS]));
+        assert!(Arc::ptr_eq(latest.frame.as_ref().unwrap(), latest.frames[0].as_ref().unwrap()));
     }
 
     #[test]
@@ -844,7 +854,7 @@ impl InputSetup {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     pub setup: InputSetup,
     pub ethernet_ip: Option<std::net::Ipv4Addr>,
@@ -872,31 +882,51 @@ impl Snapshot {
 /// The retired frames kept: two publications of every channel, as readers may still hold the last.
 const RETIRED_FRAMES: usize = 8;
 
-/// Frames that left the mailbox. Their storage carries later ones once no reader holds it.
+const RETIRED_SNAPSHOTS: usize = 3;
+
+/// Frames and snapshots that left the mailbox. Their storage carries later ones once no reader
+/// holds it.
 #[derive(Default)]
-struct Retired(VecDeque<Arc<Frame>>);
+struct Retired { frames: VecDeque<Arc<Frame>>, snapshots: VecDeque<Arc<Snapshot>> }
 
 impl Retired {
-    fn keep(&mut self, snapshot: &Snapshot) {
+    /// Takes a snapshot in, and returns the oldest one when there are too many.
+    fn keep(&mut self, snapshot: Arc<Snapshot>) -> Option<Arc<Snapshot>> {
         for frame in snapshot.frames.iter().flatten() {
-            if self.0.len() == RETIRED_FRAMES { self.0.pop_front(); }
-            self.0.push_back(frame.clone());
+            if self.frames.len() == RETIRED_FRAMES { self.frames.pop_front(); }
+            self.frames.push_back(frame.clone());
+        }
+        self.snapshots.push_back(snapshot);
+        if self.snapshots.len() > RETIRED_SNAPSHOTS { self.snapshots.pop_front() } else { None }
+    }
+
+    /// Snapshots that nobody reads any more let go of their frames.
+    fn release(&mut self) {
+        for snapshot in self.snapshots.iter_mut().filter_map(Arc::get_mut) {
+            snapshot.frame = None;
+            snapshot.frames = Default::default();
         }
     }
 
     /// Gives `buffers` the samples' storage of the frames that nobody reads any more.
     fn refill(&mut self, buffers: &mut Buffers) {
-        for frame in self.0.iter_mut().filter_map(Arc::get_mut) {
+        self.release();
+        for frame in self.frames.iter_mut().filter_map(Arc::get_mut) {
             if frame.samples.capacity() > 0 && buffers.samples.len() < 4 { buffers.samples.push(std::mem::take(&mut frame.samples)); }
-            if buffers.phase.len() < 4 { buffers.phase.extend(frame.phase_raw.take().and_then(Arc::into_inner).map(|raw| raw.samples)); }
+            if buffers.phase.len() < 4 { buffers.phase.extend(frame.phase_raw.take_if(|raw| Arc::get_mut(raw).is_some())); }
         }
+    }
+
+    /// A snapshot that nobody reads any more, or a new one.
+    fn snapshot(&mut self) -> Arc<Snapshot> {
+        self.snapshots.iter_mut().position(|s| Arc::get_mut(s).is_some()).and_then(|i| self.snapshots.remove(i)).unwrap_or_default()
     }
 
     /// `frame` in the place of one that nobody reads any more, and that one: first those whose
     /// samples' storage is already in use again.
     fn share(&mut self, frame: Frame) -> (Arc<Frame>, Option<Frame>) {
-        let mut free = |emptied: bool| self.0.iter_mut().position(|f| Arc::get_mut(f).is_some_and(|f| !emptied || f.samples.capacity() == 0));
-        let Some(mut slot) = free(true).or_else(|| free(false)).and_then(|i| self.0.remove(i)) else { return (Arc::new(frame), None) };
+        let mut free = |emptied: bool| self.frames.iter_mut().position(|f| Arc::get_mut(f).is_some_and(|f| !emptied || f.samples.capacity() == 0));
+        let Some(mut slot) = free(true).or_else(|| free(false)).and_then(|i| self.frames.remove(i)) else { return (Arc::new(frame), None) };
         let old = std::mem::replace(Arc::get_mut(&mut slot).unwrap(), frame);
         (slot, Some(old))
     }
@@ -949,16 +979,7 @@ impl Shared {
             stopping: AtomicBool::new(false),
             publish_stream,
             mailbox: Mutex::new(Mailbox {
-                latest: Arc::new(Snapshot {
-                    setup: InputSetup::default(),
-                    ethernet_ip: None,
-                    trigger: None,
-                    status,
-                    frame: None,
-                    frames: Default::default(),
-                    active_channel: None,
-                    channel_enabled: None,
-                }),
+                latest: Arc::new(Snapshot { status, ..Default::default() }),
                 retired: Retired::default(),
                 online: false,
                 controls: VecDeque::new(),
@@ -1002,7 +1023,7 @@ impl Shared {
 
     fn publish(
         &self,
-        status: String,
+        status: impl Display,
         frame: Option<Frame>,
         channel_enabled: Option<[bool; 4]>,
         trigger: Option<TriggerSettings>,
@@ -1014,11 +1035,12 @@ impl Shared {
         self.publish_channels(status, frames, active, channel_enabled, trigger, ethernet_ip, None);
     }
 
-    fn publish_channels(&self, status: String, frames: [Option<Frame>; 4], active_channel: Option<Channel>,
+    fn publish_channels(&self, status: impl Display, frames: [Option<Frame>; 4], active_channel: Option<Channel>,
         channel_enabled: Option<[bool; 4]>, trigger: Option<TriggerSettings>, ethernet_ip: Option<std::net::Ipv4Addr>, setup: Option<InputSetup>)
     {
         let setup = setup.unwrap_or_else(|| InputSetup::from_frames(&frames));
         let mut mailbox = self.mailbox.lock().unwrap();
+        mailbox.retired.release();
         // What the reused frames held, dropped after the mailbox is free again.
         let mut spent = [const { None::<Frame> }; 4];
         let mut frames = frames.into_iter().zip(&mut spent).map(|(entry, spent)| {
@@ -1029,25 +1051,16 @@ impl Shared {
         let frames: [_; 4] = std::array::from_fn(|_| frames.next().flatten());
         let frame = active_channel.and_then(|ch| frames[ch.index()].clone());
         self.offer_spectra(&frames, self.spectrum_mask.load(Ordering::Relaxed));
-        let status = if frame.is_some() {
-            mailbox.viewer_control_error.clone().unwrap_or(status)
-        } else {
-            status
+        let mut next = mailbox.retired.snapshot();
+        let snapshot = Arc::get_mut(&mut next).unwrap();
+        let mut text = std::mem::take(&mut snapshot.status);
+        match mailbox.viewer_control_error.as_ref().filter(|_| frame.is_some()) {
+            Some(error) => rewrite(&mut text, error),
+            None => rewrite(&mut text, status),
         };
-        let old = std::mem::replace(
-            &mut mailbox.latest,
-            Arc::new(Snapshot {
-                setup,
-                ethernet_ip,
-                trigger,
-                status,
-                frame,
-                frames,
-                active_channel,
-                channel_enabled,
-            }),
-        );
-        mailbox.retired.keep(&old);
+        *snapshot = Snapshot { setup, ethernet_ip, trigger, status: text, frame, frames, active_channel, channel_enabled };
+        let old = std::mem::replace(&mut mailbox.latest, next);
+        let old = mailbox.retired.keep(old);
         let published = mailbox.latest.clone();
         drop(mailbox);
         if self.publish_stream { crate::stream::publish(Some(&published)); }
@@ -1759,7 +1772,18 @@ struct Buffers {
     payload: Vec<u8>,
     /// The samples' storage of retired frames, for the next ones.
     samples: Vec<Vec<f32>>,
-    phase: Vec<Vec<f32>>,
+    /// Raw pages of retired frames, which nothing else holds.
+    phase: Vec<Arc<PhaseSamples>>,
+}
+
+/// A raw page whose samples `fill` writes, in the storage of a spare one.
+fn raw_page(spare: &mut Vec<Arc<PhaseSamples>>, x_origin: f64, x_increment: f64, fill: impl FnOnce(&mut Vec<f32>) -> io::Result<()>) -> io::Result<Arc<PhaseSamples>> {
+    let mut page = spare.pop().unwrap_or_else(|| Arc::new(PhaseSamples { samples: Vec::new(), x_increment, x_origin }));
+    let raw = Arc::get_mut(&mut page).unwrap();
+    (raw.x_origin, raw.x_increment) = (x_origin, x_increment);
+    raw.samples.clear();
+    fill(&mut raw.samples)?;
+    Ok(page)
 }
 
 fn read_acquisition(
@@ -1825,17 +1849,17 @@ fn read_acquisition(
         read_block(reply.input,cal.points,payload,if last { b'\n' } else { b';' })?;
         if phase_raw_available && cal.points > 1 {
             if let Some(frame) = &mut frames[i] {
-                let mut points = buffers.phase.pop().unwrap_or_default();
-                points.clear();
-                points.reserve_exact(cal.points);
-                for word in payload.chunks_exact(2) {
-                    let code = u16::from_le_bytes([word[0], word[1]]);
-                    frame.clipped |= code == 0 || code == u16::MAX;
-                    let volts = ((f64::from(code) - cal.zero_code) * cal.volts_per_code) as f32;
-                    if !volts.is_finite() { return Err(invalid("Invalid RAW voltage")); }
-                    points.push(volts);
-                }
-                frame.phase_raw=Some(Arc::new(PhaseSamples{samples:points,x_origin:cal.first_time,x_increment:cal.time_step}));
+                frame.phase_raw = Some(raw_page(&mut buffers.phase, cal.first_time, cal.time_step, |points| {
+                    points.reserve_exact(cal.points);
+                    for word in payload.chunks_exact(2) {
+                        let code = u16::from_le_bytes([word[0], word[1]]);
+                        frame.clipped |= code == 0 || code == u16::MAX;
+                        let volts = ((f64::from(code) - cal.zero_code) * cal.volts_per_code) as f32;
+                        if !volts.is_finite() { return Err(invalid("Invalid RAW voltage")); }
+                        points.push(volts);
+                    }
+                    Ok(())
+                })?);
             }
         }
     }
@@ -2081,14 +2105,16 @@ fn session(
             }
         }
         let stopped = batch.trigger.status == TriggerStatus::Stopped;
-        let status = command_error.clone().unwrap_or_else(|| match active {
-            _ if observe_autoset => "Autoset in progress".into(),
-            None => "All analog channels are off".into(),
-            Some(_) if matches!(batch.trigger.source, TriggerSource::Reference(_)) => "Stored reference trigger selected".into(),
-            Some(ch) if batch.non_voltage[ch.index()] => format!("CH{} is configured for non-voltage units", ch.number()),
-            Some(_) if stopped => "Stopped".into(),
-            Some(ch) if batch.frames[ch.index()].is_none() => format!("Waiting for CH{} acquisition", ch.number()),
-            Some(_) => "Connected".into(),
+        let waiting = active.is_some_and(|ch| batch.frames[ch.index()].is_none());
+        let status = fmt::from_fn(|f| match (&command_error, active) {
+            (Some(error), _) => f.write_str(error),
+            _ if observe_autoset => f.write_str("Autoset in progress"),
+            (_, None) => f.write_str("All analog channels are off"),
+            _ if matches!(batch.trigger.source, TriggerSource::Reference(_)) => f.write_str("Stored reference trigger selected"),
+            (_, Some(ch)) if batch.non_voltage[ch.index()] => write!(f, "CH{} is configured for non-voltage units", ch.number()),
+            _ if stopped => f.write_str("Stopped"),
+            (_, Some(ch)) if waiting => write!(f, "Waiting for CH{} acquisition", ch.number()),
+            _ => f.write_str("Connected"),
         });
         if cfg!(target_os = "linux") && screen_address != batch.ethernet_ip {
             screen_address = batch.ethernet_ip;
@@ -2114,7 +2140,7 @@ fn run(target: ScopeTarget, shared: Arc<Shared>) {
             Ok(endpoints) if endpoints.is_empty() => shared.publish(target.status(), None, None, None, None),
             Err(err) => {
                 if shared.stopping.load(Ordering::Acquire) { return; }
-                shared.publish(format!("{} · {err}", target.status()), None, None, None, None);
+                shared.publish(format_args!("{} · {err}", target.status()), None, None, None, None);
             }
             Ok(endpoints) => {
                 for endpoint in endpoints {
@@ -2129,7 +2155,7 @@ fn run(target: ScopeTarget, shared: Arc<Shared>) {
                     // A one-shot action cannot safely be replayed on reconnection.
                     mailbox.controls.clear();
                     drop(mailbox);
-                    shared.publish(format!("{endpoint} · {err} · reconnecting"), None, None, None, None);
+                    shared.publish(format_args!("{endpoint} · {err} · reconnecting"), None, None, None, None);
                     // A formerly working address can now belong to another host after DHCP.
                     if had_session { break; }
                 }
@@ -2150,7 +2176,7 @@ mod publication_tests {
             // Panel tests share this process's stream and can publish in between.
             let picture = (1..=100).any(|sequence| {
                 let frame = Arc::into_inner(crate::stream::lan_tests::frame(Channel::Ch1, vec![0.5], 1.0, sequence)).unwrap();
-                shared.publish("Connected".into(), Some(frame), Some([true, false, false, false]), None, None);
+                shared.publish("Connected", Some(frame), Some([true, false, false, false]), None, None);
                 let own = shared.mailbox.lock().unwrap().latest.frame.clone().unwrap();
                 crate::stream::latest_channel(0).is_some_and(|sent| Arc::ptr_eq(&sent, &own))
             });
@@ -2177,7 +2203,7 @@ mod spectrum_demand_tests {
     fn publish(shared: &Shared, sequence: u64) {
         let frames = std::array::from_fn(|i| (i < 2).then(|| Arc::into_inner(crate::stream::lan_tests::frame(
             Channel::ALL[i], (0..256).map(|n| (n as f32 * 0.4).sin()).collect(), 1.0, sequence)).unwrap()));
-        shared.publish_channels(String::new(), frames, Some(Channel::Ch1), Some([true, true, false, false]), None, None, None);
+        shared.publish_channels("", frames, Some(Channel::Ch1), Some([true, true, false, false]), None, None, None);
     }
 
     /// The spectrum of the newest sweep, which its worker makes in its own time.

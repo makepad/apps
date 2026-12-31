@@ -2,6 +2,7 @@ use crate::{
     component_meter::{self, Mode, Reading, Value},
     fixture_drive::{Authority, Drive, Route, TONES},
     host::UnixStream,
+    readout::rewrite,
     *,
 };
 use makepad_widgets::makepad_platform::thread::{Class, FrameJob, TaskHandle, TaskPool};
@@ -818,7 +819,7 @@ fn seconds(v: f64) -> String {
     )
 }
 struct VoltageReading {
-    display: String,
+    display: Option<Quantity<'static>>,
     note: &'static str,
     volts: Option<f64>,
     record: Option<u64>,
@@ -829,7 +830,7 @@ fn voltage_reading(frame: Option<&Frame>, enabled: Option<bool>) -> VoltageReadi
     let frame = frame.filter(|_| enabled != Some(false));
     let (display, note) = dc_readout(frame);
     // dc_readout owns all coupling, clipping and finite-value checks.
-    let confirmed = frame.filter(|_| display != "—");
+    let confirmed = frame.filter(|_| display.is_some());
     VoltageReading {
         display, note: if enabled == Some(false) { "Input off" } else { note },
         volts: confirmed.map(|f| f.dc_volts),
@@ -865,18 +866,29 @@ impl Instrument {
     pub(super) fn grid_meter_inputs_needed(&self) -> bool { self.grid_functions() != 0 }
 
     pub(super) fn pane_meter_readout(&self, ch: Channel, func: Option<Mode>) -> (String, String) {
+        let mut text = Default::default();
+        self.write_pane_meter(ch, func, &mut text);
+        text
+    }
+
+    /// Writes the reading of a pane's meter and its note over what `value` and `note` hold.
+    pub(super) fn write_pane_meter(&self, ch: Channel, func: Option<Mode>, (value, note): &mut (String, String)) {
         let frames = self.display_frames();
         let Some(mode) = func else {
             let reading = voltage_reading(frames[ch.index()].as_deref(), self.display_mask().map(|m| m[ch.index()]));
-            let detail = if self.history_record().is_some() { format!("{} · History", reading.note) }
-                else if reading.held { format!("{} · Held", reading.note) } else { reading.note.into() };
-            return (reading.display, detail);
+            let state = if self.history_record().is_some() { " · History" } else if reading.held { " · Held" } else { "" };
+            rewrite(value, OrDash(reading.display));
+            rewrite(note, format_args!("{}{state}", reading.note));
+            return;
         };
         let inputs = if mode == Mode::Continuity && !(self.driving_meter_pane() == Some(ch)
             && self.fixture.confirmed_active() && self.capture.as_ref().is_some_and(Capture::is_on_scope)) {
             "CH1 source · CH2 sense · silent"
         } else { "CH1 source · CH2 sense" };
-        let unavailable = |why: &str| ("—".into(), format!("{inputs} · {why}"));
+        let mut unavailable = |why: &str| {
+            rewrite(value, "—");
+            rewrite(note, format_args!("{inputs} · {why}"));
+        };
         let session = self.capture.as_ref().and_then(Capture::session_started);
         let current = match grid_record(&frames, session, self.fixture.reference_ohms, self.history_record().is_some()) {
             Ok(record) => record,
@@ -886,9 +898,10 @@ impl Instrument {
         let Some(batch) = self.fixture.grid.last.as_ref().filter(|b| b.readable(current, running, Instant::now()))
             else { return unavailable("Measuring"); };
         match &batch.results[mode_index(mode)] {
-            Some(Ok((value, detail))) => {
+            Some(Ok((reading, detail))) => {
                 let label = if current.history { "History" } else if running { "Record" } else { "Held" };
-                (value.clone(), format!("{inputs} · {label} {} · {detail}", batch.record.hardware))
+                rewrite(value, reading);
+                rewrite(note, format_args!("{inputs} · {label} {} · {detail}", batch.record.hardware));
             }
             Some(Err(why)) => unavailable(why),
             None => unavailable("Measuring"),
@@ -1140,7 +1153,7 @@ impl App {
         if let Some((ch, dc)) = dc {
             ui.choose(&VOLTAGE_KEYS, Some(ch))
                 .text(id!(fixture_state), format_args!("CH{} · DC voltage · Passive", ch.number()))
-                .text_or_hide(id!(fixture_result), Some(dc.display))
+                .text_or_hide(id!(fixture_result), Some(OrDash(dc.display)))
                 .text_or_hide(id!(fixture_detail), Some(if dc.held { format!("{} · Held", dc.note) } else { dc.note.into() }))
                 .text_or_hide(id!(fixture_wiring), Some(if ch == Channel::Ch2 {
                     "Two-lead adapter · open TEST. Red to test point, black to ground.".into()

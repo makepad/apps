@@ -1190,6 +1190,28 @@ mod tests {
     }
 
     #[test]
+    fn what_the_depth_sensor_saw_ends_with_the_session() {
+        let (_worker, mut link, ..) = linked(usize::MAX);
+        let seen = Message::Tof(TofFrame { dist_mm: [300; TOF_ZONES], status: [TOF_VALID; TOF_ZONES] });
+        for is_noticed in [true, false] {
+            tell(&mut link, seen.clone());
+            assert_eq!((link.snapshot.tof_dist_mm[0], link.snapshot.tof_status[0]), (300, TOF_VALID));
+            let session = link.snapshot.session;
+            if is_noticed {
+                link.tell(Notice::LinkLost);
+                assert_eq!(link.snapshot.tof_status, [TOF_NO_TARGET; TOF_ZONES]);
+                // It still measures before it tells its state again.
+                tell(&mut link, seen.clone());
+            } else {
+                link.state_at = link.state_at.map(|at| at - FRESH);
+            }
+            tell(&mut link, Message::State(standing()));
+            let s = &link.snapshot;
+            assert_eq!((s.session, s.tof_dist_mm, s.tof_status), (session + 1, [0; TOF_ZONES], [TOF_NO_TARGET; TOF_ZONES]), "{is_noticed}");
+        }
+    }
+
+    #[test]
     fn a_click_that_found_the_ring_full_does_not_move_the_robot_that_came_back() {
         let (mut worker, mut link, mut going, mut socket) = linked(usize::MAX);
         while worker.waiting.is_empty() {

@@ -1,9 +1,12 @@
-//! The twelve things the model can do with the duck: what it is told about them, how its calls are
+//! What the model can do with the duck: what it is told about them, how its calls are
 //! read, and how they are carried out one after the other.
 //!
 //! Nothing here reaches the duck by itself. The [`Runner`] hands out [`Act`]s, which the app does
 //! as if the operator had asked for them. Moving is refused while the operator's stop holds.
 use crate::audio::Call;
+use crate::companion::host::Trackers;
+use crate::companion::play_modes::Play;
+use crate::companion::Outcome;
 use crate::link::{kind, SkillRequest};
 use crate::types::{tof_is_usable, DuckSnapshot, DuckSource, Emotion, Motion, Notice, OperatorStop, Stick, UiCmd};
 use fab_microduck::behavior::StopCause;
@@ -14,17 +17,22 @@ use std::collections::VecDeque;
 use std::path::Path;
 
 pub const STOPPED: &str = "refused: operator E-STOP is active";
+const NO_PEOPLE: &str = "nothing tells the duck where people are yet; look with look_camera and walk in short steps";
+const NO_BALL: &str = "nothing tells the duck where the ball is yet; look with look_camera and walk in short steps";
+const TOOK_OVER: &str = "the operator took over";
 const AWAY: &str = "the robot was away meanwhile; ask for it anew";
 /// The longest text of one `say`, in characters: half a minute of speech.
 const SAY_CHARS: usize = 400;
 /// The fastest walk: forward, left (m/s), turning left (rad/s), either way. A real robot can fall off a
 /// table, so it is asked for less.
 const WALK_MOST: [f32; 3] = [0.45, 0.25, 1.2];
-const LIVE_WALK_MOST: [f32; 3] = [0.15, 0.08, 0.8];
+pub const LIVE_WALK_MOST: [f32; 3] = [0.15, 0.08, 0.8];
 /// How often a walk is told again, s: well inside the duck's own deadman.
 const DRIVE_EVERY: f64 = 0.05;
 /// How long the duck has to object to a command, s.
 const SETTLE: f64 = 0.3;
+/// How long a game may take to turn out impossible, s: the companion waits for [`SETTLE`] itself.
+const BEGINS: f64 = 2. * SETTLE;
 /// How long a picture may take, s, and how long after one the next is taken.
 const LOOK: f64 = 3.;
 const LOOK_EVERY: f64 = 1.5;
@@ -45,6 +53,8 @@ pub enum ToolCall {
     Sound(Call),
     Say(String),
     EmergencyStop,
+    Play(Play),
+    StopPlaying,
 }
 
 const EMOTIONS: [(&str, Emotion); 6] = [
@@ -58,7 +68,7 @@ const SKILLS: [(&str, SkillRequest); 6] = [
 const CALLS: [(&str, Call); 4] = [("quack", Call::Quack), ("chirp", Call::Chirp), ("trill", Call::Trill), ("squawk", Call::Squawk)];
 
 /// Name, description, and the parameters' JSON schema: its properties and which are required.
-const TOOLS: [(&str, &str, &str, &str); 12] = [
+const TOOLS: [(&str, &str, &str, &str); 17] = [
     ("duck_status", "How the duck is now: mode, the policy model it runs, E-STOP, battery, servo temperatures, tilt, and the nearest obstacle ahead.", "", ""),
     ("look_camera", "Takes a picture with the camera in the duck's head and shows it to you.", "", ""),
     ("walk", "Walks at a steady speed for a while, then stops by itself; answers when it has stopped. Speeds left out are 0. A real robot goes slower: at most 0.15, 0.08 and 0.8; the answer tells the speeds used.",
@@ -74,6 +84,11 @@ const TOOLS: [(&str, &str, &str, &str); 12] = [
     ("sound_call", "Makes a duck's sound.", r#""call":{"type":"string","enum":["quack","chirp","trill","squawk"]}"#, r#""call""#),
     ("say", "Speaks a text aloud now, before your answer is finished. Your answer itself is spoken too: do not repeat it here.", r#""text":{"type":"string","description":"at most 400 characters"}"#, r#""text""#),
     ("emergency_stop", "Cuts the power of all servos at once; the duck falls limp, this conversation's turn ends, and only the operator can undo it. For danger only.", "", ""),
+    ("come_over", "Walks over to the person, around what stands in the way, stops in front of them and looks up at them. Answers when it is there, or why it is not.", "", ""),
+    ("follow_me", "Walks after the person, a little behind them, and waits where they wait. Goes on until stop_playing.", "", ""),
+    ("kick_ball", "Looks for the ball, walks up to it and kicks it. Answers when that is done, or why it is not.", "", ""),
+    ("dance_party", "Dances on the spot for half a minute, to the music if the microphone hears some.", "", ""),
+    ("stop_playing", "Ends following, coming over, the ball game or the dance at once.", "", ""),
 ];
 
 pub fn specs() -> Vec<ToolSpec> {
@@ -161,6 +176,11 @@ impl ToolCall {
                 }
             }
             "emergency_stop" => Self::EmergencyStop,
+            "come_over" => Self::Play(Play::ComeOver),
+            "follow_me" => Self::Play(Play::FollowMe),
+            "kick_ball" => Self::Play(Play::KickBall),
+            "dance_party" => Self::Play(Play::Dance),
+            "stop_playing" => Self::StopPlaying,
             _ => return Err(format!("there is no tool {name:?}")),
         };
         match args.0.first() {
@@ -171,7 +191,7 @@ impl ToolCall {
 
     /// The duck pushes for this one, so an emergency stop forbids it.
     pub fn moves(&self) -> bool {
-        matches!(self, Self::Walk(..) | Self::Head(_) | Self::BodyPose(_) | Self::Skill(_))
+        matches!(self, Self::Walk(..) | Self::Head(_) | Self::BodyPose(_) | Self::Skill(_) | Self::Play(_))
     }
 
     fn name(&self) -> &'static str {
@@ -188,6 +208,11 @@ impl ToolCall {
             Self::Sound(_) => 9,
             Self::Say(_) => 10,
             Self::EmergencyStop => 11,
+            Self::Play(Play::ComeOver) => 12,
+            Self::Play(Play::FollowMe) => 13,
+            Self::Play(Play::KickBall) => 14,
+            Self::Play(Play::Dance) => 15,
+            Self::StopPlaying => 16,
         }].0
     }
 }
@@ -242,7 +267,7 @@ fn numbers(values: &[f32]) -> Value {
     Value::Arr(values.iter().map(|value| number(*value)).collect())
 }
 
-fn status(now: &Now) -> Reply {
+fn status(now: &Now, playing: Option<Play>) -> Reply {
     let duck = now.duck;
     let live = duck.source == DuckSource::LiveLink;
     let mut facts = vec![("source", s(if live { "live" } else { "sim" })), ("e_stop", Value::Bool(now.stopped))];
@@ -271,6 +296,7 @@ fn status(now: &Now) -> Reply {
         ("policy_mode", known(duck.telemetry.policy_mode.as_str())),
         // A robot does not say how it feels.
         ("emotion", if live { Value::Null } else { feeling.map_or(Value::Null, |emotion| s(emotion.name())) }),
+        ("playing", playing.map_or(Value::Null, |play| s(play.name()))),
         ("skill", duck.skill.map_or(Value::Null, |skill| s(crate::skill_name(skill)))),
         ("nearest_obstacle_m", nearest.map_or(Value::Null, |mm| number(f32::from(mm) * 1e-3))),
     ]);
@@ -288,13 +314,13 @@ fn refusal(call: &ToolCall, now: &Now) -> Option<String> {
     let live = duck.source == DuckSource::LiveLink;
     let why = match call {
         _ if call.moves() && is_stopped(now) => STOPPED,
-        ToolCall::Status | ToolCall::Stop | ToolCall::EmergencyStop => return None,
+        ToolCall::Status | ToolCall::Stop | ToolCall::StopPlaying | ToolCall::EmergencyStop => return None,
         ToolCall::Say(_) => return now.mute.map(Into::into),
         ToolCall::Look if !now.sees => "the operator has switched your vision off",
         _ if live && !duck.connected => "no robot is connected",
         _ if call.moves() && now.paused => "the simulator is paused; the operator can start it again",
-        ToolCall::Walk(..) if now.hands => "the operator is driving",
-        ToolCall::Walk(..) if !duck.mode.is_balancing() => "the duck is not standing; the operator must press Init, then Enable",
+        ToolCall::Walk(..) | ToolCall::Play(_) if now.hands => "the operator is driving",
+        ToolCall::Walk(..) | ToolCall::Play(_) if !duck.mode.is_balancing() => "the duck is not standing; the operator must press Init, then Enable",
         ToolCall::Head(_) | ToolCall::BodyPose(_) if !duck.mode.has_torque() => "the servos are off; the operator must press Init, then Enable",
         ToolCall::Emotion(_) if live => "the robot takes no emotions; use look_head or sound_call",
         ToolCall::Sound(call) if live && *call != Call::Quack => "the robot can only quack",
@@ -322,6 +348,9 @@ enum Running {
     Settle { until: f64, facts: Vec<(&'static str, Value)> },
     /// The picture is asked for `at` that time.
     Look { at: f64, asked: bool },
+    /// The companion plays until it says how that ended. One that goes on without the turn counts as
+    /// begun at that time.
+    Play(Play, f64),
 }
 
 /// Carries out the calls of one turn in their order, one at a time, and keeps their answers.
@@ -333,6 +362,16 @@ pub struct Runner {
     replies: Vec<Option<Reply>>,
     /// When the last picture was asked for.
     looked: Option<f64>,
+    /// What there is to see people and the ball with.
+    pub trackers: Trackers,
+    /// The game that the duck plays now, and how the last one ended.
+    pub playing: Option<Play>,
+    pub ended: Option<(Play, Outcome)>,
+    /// A game to begin, or to stop playing.
+    pub asked: Option<Option<Play>>,
+    /// The operator took over in this turn: the model does not get the duck up any more, which would
+    /// give it back its torque.
+    yielded: bool,
 }
 
 impl Runner {
@@ -348,33 +387,53 @@ impl Runner {
             }
             Ok(ToolCall::Stop) => {
                 self.stop_walks("cut short by stop", now.at);
+                self.asked = Some(None);
                 acts.push(stand_still());
+                self.replies[number] = Some(done(name, vec![]));
+            }
+            Ok(ToolCall::StopPlaying) => {
+                self.queue_out(|call| matches!(call, ToolCall::Play(_)), "cut short by stop_playing");
+                self.asked = Some(None);
                 self.replies[number] = Some(done(name, vec![]));
             }
             // At once: the stop may be over by the time its turn comes.
             Ok(call) if call.moves() && is_stopped(now) => self.replies[number] = Some(failed(name, STOPPED)),
+            Ok(ToolCall::Skill(SkillRequest::StandUp)) if self.yielded => self.replies[number] = Some(failed(name, TOOK_OVER)),
             Ok(call) => self.queue.push_back((number, call, now.duck.session)),
         }
     }
 
-    /// Ends the walk under way and forgets those that wait.
-    pub fn stop_walks(&mut self, why: &str, at: f64) {
+    /// Forgets the calls that wait and are such.
+    fn queue_out(&mut self, is_such: impl Fn(&ToolCall) -> bool, why: &str) {
         self.queue.retain(|(number, call, _)| {
-            let walk = matches!(call, ToolCall::Walk(..));
-            if walk {
+            let out = is_such(call);
+            if out {
                 self.replies[*number] = Some(failed(call.name(), why));
             }
-            !walk
+            !out
         });
+    }
+
+    /// Ends the walk under way and forgets those that wait.
+    pub fn stop_walks(&mut self, why: &str, at: f64) {
+        self.queue_out(|call| matches!(call, ToolCall::Walk(..) | ToolCall::Play(_)), why);
         if let Some((number, name, Running::Walk { began, .. })) = self.running.take_if(|(_, _, running)| matches!(running, Running::Walk { .. })) {
             self.replies[number] = Some(failed(name, format!("{why} after {:.1} s", at - began)));
         }
+    }
+
+    /// The operator moves the duck, or cuts its power. What waits must not undo that.
+    pub fn yield_to_operator(&mut self, at: f64) {
+        self.yielded = true;
+        self.queue_out(|call| matches!(call, ToolCall::Skill(_)), TOOK_OVER);
+        self.stop_walks(TOOK_OVER, at);
     }
 
     /// Forgets everything. Returns whether the duck was walking for it.
     pub fn clear(&mut self) -> bool {
         self.queue.clear();
         self.replies.clear();
+        (self.asked, self.yielded) = (None, false);
         matches!(self.running.take(), Some((_, _, Running::Walk { .. })))
     }
 
@@ -395,6 +454,11 @@ impl Runner {
         }
     }
 
+    /// Whether a call of the model walks the duck now.
+    pub fn walks(&self) -> bool {
+        matches!(self.running, Some((_, _, Running::Walk { .. })))
+    }
+
     /// Whether a picture is awaited.
     pub fn looks(&self) -> bool {
         matches!(self.running, Some((_, _, Running::Look { asked: true, .. })))
@@ -413,6 +477,18 @@ impl Runner {
     /// Goes on with the calls. Idle, it costs nothing.
     pub fn tick(&mut self, now: &Now, acts: &mut Vec<Act>) {
         loop {
+            if let Some((number, name, Running::Play(play, begun))) = self.running {
+                self.replies[number] = Some(match self.ended.take_if(|(ended, _)| *ended == play) {
+                    Some((_, how @ Outcome::Done)) => done(name, vec![("outcome", s(how.words()))]),
+                    Some((_, how)) => failed(name, how.words()),
+                    None if now.at < begun => return,
+                    None => {
+                        let until = if play == Play::Dance { "it ends by itself, or with stop_playing" } else { "until stop_playing" };
+                        done(name, vec![("started", s(play.name())), ("goes_on", s(until))])
+                    }
+                });
+                self.running = None;
+            }
             if let Some((number, name, running)) = &mut self.running {
                 let Some(reply) = running.step(name, now, &mut self.looked, acts) else { return };
                 self.replies[*number] = Some(reply);
@@ -420,10 +496,15 @@ impl Runner {
             }
             let Some((number, call, session)) = self.queue.pop_front() else { return };
             let name = call.name();
+            let unseen = match call {
+                ToolCall::Play(Play::ComeOver | Play::FollowMe) if !self.trackers.person => Some(NO_PEOPLE.into()),
+                ToolCall::Play(Play::KickBall) if !self.trackers.ball => Some(NO_BALL.into()),
+                _ => None,
+            };
             let away = (call.moves() && session != now.duck.session).then(|| AWAY.into());
-            match refusal(&call, now).or(away) {
+            match refusal(&call, now).or(away).or(unseen) {
                 Some(why) => self.replies[number] = Some(failed(name, why)),
-                None => match Running::begin(call, now, self.looked, acts) {
+                None => match Running::begin(call, now, self, acts) {
                     Ok(running) => self.running = Some((number, name, running)),
                     Err(reply) => self.replies[number] = Some(reply),
                 },
@@ -439,12 +520,12 @@ pub fn stand_still() -> Act {
 
 impl Running {
     /// Starts a call that is allowed. `Err` holds the answer of one that is done with that.
-    fn begin(call: ToolCall, now: &Now, looked: Option<f64>, acts: &mut Vec<Act>) -> Result<Self, Reply> {
+    fn begin(call: ToolCall, now: &Now, runner: &mut Runner, acts: &mut Vec<Act>) -> Result<Self, Reply> {
         let name = call.name();
         // Another robot, or this one after it was away, does not move for it.
         let scoped = |motion| UiCmd::Scoped(now.duck.session, motion);
         let (command, facts) = match call {
-            ToolCall::Status => return Err(status(now)),
+            ToolCall::Status => return Err(status(now, runner.playing)),
             ToolCall::Walk(speeds, seconds) => {
                 let most = if now.duck.source == DuckSource::LiveLink { LIVE_WALK_MOST } else { WALK_MOST };
                 let speeds = std::array::from_fn(|axis| speeds[axis].clamp(-most[axis], most[axis]));
@@ -452,7 +533,7 @@ impl Running {
                 return Ok(Self::Walk { speeds, began, until, due: began, from: now.duck.link_poses[0].pos, session: now.duck.session, stale: now.duck.notice });
             }
             // Pictures fill the conversation: they come one by one, with time for something to change.
-            ToolCall::Look => return Ok(Self::Look { at: looked.map_or(now.at, |last| now.at.max(last + LOOK_EVERY)), asked: false }),
+            ToolCall::Look => return Ok(Self::Look { at: runner.looked.map_or(now.at, |last| now.at.max(last + LOOK_EVERY)), asked: false }),
             ToolCall::Emotion(emotion) => {
                 acts.push(Act::Send(UiCmd::Express(emotion)));
                 acts.extend(crate::EMOTIONS.iter().find(|(_, of, _)| *of == emotion).and_then(|(_, _, call)| *call).map(Act::Call));
@@ -467,8 +548,12 @@ impl Running {
                 acts.push(Act::Say(text));
                 return Err(done(name, vec![]));
             }
+            ToolCall::Play(play) => {
+                (runner.asked, runner.ended) = (Some(Some(play)), None);
+                return Ok(Self::Play(play, if play.ends_soon() { f64::INFINITY } else { now.at + BEGINS }));
+            }
             // These do not wait, see `Runner::call`.
-            ToolCall::Stop | ToolCall::EmergencyStop => return Err(done(name, vec![])),
+            ToolCall::Stop | ToolCall::StopPlaying | ToolCall::EmergencyStop => return Err(done(name, vec![])),
             ToolCall::Head(head) => (scoped(Motion::Head(head)), vec![("neck_head_pitch_yaw_roll", numbers(&head))]),
             ToolCall::BodyPose(body) => (scoped(Motion::BodyPose(body)), vec![("height_roll_pitch", numbers(&body))]),
             ToolCall::Skill(skill) => (scoped(Motion::Skill(skill)), vec![("started", s(crate::skill_name(skill)))]),
@@ -516,6 +601,8 @@ impl Running {
                 }
                 None
             }
+            // `Runner::tick` looks after it.
+            Self::Play(..) => None,
             Self::Settle { until, .. } if now.at < *until => None,
             Self::Settle { facts, .. } => Some(match objection(now.duck.notice) {
                 Some(why) => failed(name, why),
@@ -598,6 +685,11 @@ mod tests {
             ("sound_call", vec![("call", "trill")], ToolCall::Sound(Call::Trill)),
             ("say", vec![("text", " Hello, \"you\" ")], ToolCall::Say("Hello, \"you\"".into())),
             ("emergency_stop", vec![], ToolCall::EmergencyStop),
+            ("come_over", vec![], ToolCall::Play(Play::ComeOver)),
+            ("follow_me", vec![], ToolCall::Play(Play::FollowMe)),
+            ("kick_ball", vec![], ToolCall::Play(Play::KickBall)),
+            ("dance_party", vec![], ToolCall::Play(Play::Dance)),
+            ("stop_playing", vec![], ToolCall::StopPlaying),
         ];
         let specs = specs();
         assert_eq!(specs.len(), calls.len());
@@ -642,7 +734,7 @@ mod tests {
     #[test]
     fn a_stop_refuses_all_that_moves_and_nothing_else() {
         let walk = [("vx", "0.2"), ("duration_s", "1")];
-        let moves = [("walk", &walk[..]), ("look_head", &[("head_yaw", "0.2")]), ("set_body_pose", &[("roll", "0.1")]), ("run_skill", &[("skill", "stand_up")])];
+        let moves = [("walk", &walk[..]), ("look_head", &[("head_yaw", "0.2")]), ("set_body_pose", &[("roll", "0.1")]), ("run_skill", &[("skill", "stand_up")]), ("come_over", &[]), ("follow_me", &[]), ("kick_ball", &[]), ("dance_party", &[])];
         let duck = leaked(standing(DuckSource::Sim));
         let mut held = *duck;
         held.operator_stop = OperatorStop::Holds;
@@ -655,7 +747,7 @@ mod tests {
                 assert!(is_error && acts.is_empty(), "{name}: {acts:?}");
                 assert_eq!(error(&reply), STOPPED);
             }
-            for name in ["duck_status", "stop", "emergency_stop"] {
+            for name in ["duck_status", "stop", "stop_playing", "emergency_stop"] {
                 let (acts, _, is_error) = run(name, &[], with);
                 assert!(!is_error, "{name}");
                 assert!(acts.iter().all(|act| !matches!(act, Act::Send(command) if command.moves())));
@@ -861,7 +953,7 @@ mod tests {
         (duck.battery_v, duck.body_imu.quat_wxyz) = (7.4, [0., 1., 0., 0.]);
         (duck.tof_dist_mm[5], duck.tof_status[5]) = (420, 5);
         (duck.servo_health[2].online, duck.servo_health[2].temp_c) = (true, 41.);
-        let reply = parse(status(&now(0., &duck)).0.as_bytes()).unwrap();
+        let reply = parse(status(&now(0., &duck), None).0.as_bytes()).unwrap();
         for (name, value) in [("source", s("sim")), ("e_stop", Value::Bool(false)), ("battery_v", Value::F64(7.4)), ("gravity_z", Value::F64(1.)), ("nearest_obstacle_m", Value::F64(0.42)), ("servo_temp_c", Value::Arr(vec![Value::F64(41.); 2]))] {
             assert_eq!(reply.get(name), Some(&value), "{name}");
         }
@@ -871,12 +963,59 @@ mod tests {
         // Of a real robot too.
         for source in [DuckSource::Sim, DuckSource::LiveLink] {
             (duck.source, duck.connected) = (source, true);
-            let reply = parse(status(&now(0., &duck)).0.as_bytes()).unwrap();
+            let reply = parse(status(&now(0., &duck), None).0.as_bytes()).unwrap();
             assert_eq!((reply.get("policy_model"), reply.get("policy_mode")), (Some(&s("velstand.onnx")), Some(&s("held"))), "{source:?}");
         }
         let gone = DuckSnapshot::new(DuckSource::LiveLink);
-        let reply = parse(status(&now(0., &gone)).0.as_bytes()).unwrap();
+        let reply = parse(status(&now(0., &gone), None).0.as_bytes()).unwrap();
         assert_eq!((reply.get("connected"), reply.get("mode")), (Some(&Value::Bool(false)), None));
+    }
+
+    #[test]
+    fn a_game_is_begun_once_and_its_end_is_told_truthfully() {
+        let duck = standing(DuckSource::Sim);
+        let both = Trackers { person: true, ball: true };
+        for (how, is_error) in [(Outcome::Done, false), (Outcome::Edge, true), (Outcome::NotFound, true)] {
+            let (mut runner, mut acts) = (Runner { trackers: both, ..Runner::default() }, vec![]);
+            ["come_over", "kick_ball", "dance_party"].into_iter().for_each(|name| runner.call(name, &[], &now(0., &duck), &mut acts));
+            runner.tick(&now(0., &duck), &mut acts);
+            assert_eq!(runner.asked.take(), Some(Some(Play::ComeOver)));
+            // The end of another game is not its end.
+            runner.ended = Some((Play::Dance, Outcome::Done));
+            runner.tick(&now(1., &duck), &mut acts);
+            assert_eq!(runner.asked, None, "the ball waits its turn");
+            runner.ended = Some((Play::ComeOver, how));
+            runner.tick(&now(2., &duck), &mut acts);
+            assert_eq!(runner.asked.take(), Some(Some(Play::KickBall)));
+            runner.ended = Some((Play::KickBall, how));
+            runner.tick(&now(3., &duck), &mut acts);
+            // The dance goes on without the turn, once it is known to have begun.
+            assert_eq!(runner.asked.take(), Some(Some(Play::Dance)));
+            runner.tick(&now(3.5, &duck), &mut acts);
+            assert!(runner.take_replies().is_none());
+            runner.tick(&now(3.7, &duck), &mut acts);
+            let replies = runner.take_replies().unwrap();
+            assert_eq!(replies.iter().map(|(_, is_error)| *is_error).collect::<Vec<_>>(), [is_error, is_error, false]);
+            assert!(replies[0].0.contains(how.words()) && acts.is_empty(), "{replies:?} {acts:?}");
+            // Nothing that was asked for before a stop begins after it.
+            ["come_over", "follow_me", "stop_playing"].into_iter().for_each(|name| runner.call(name, &[], &now(4., &duck), &mut acts));
+            runner.tick(&now(4., &duck), &mut acts);
+            assert_eq!(runner.asked, Some(None));
+        }
+        // One that cannot begin is not said to have started.
+        for (name, play) in [("follow_me", Play::FollowMe), ("dance_party", Play::Dance)] {
+            let mut runner = Runner { trackers: both, ..Runner::default() };
+            runner.call(name, &[], &now(0., &duck), &mut vec![]);
+            runner.tick(&now(0., &duck), &mut vec![]);
+            runner.ended = Some((play, Outcome::Refused));
+            runner.tick(&now(0.02, &duck), &mut vec![]);
+            assert!(matches!(&runner.take_replies().unwrap()[..], [(json, true)] if json.contains(Outcome::Refused.words())), "{name}");
+        }
+        // Without eyes for it, it says so and does not walk about.
+        let mut runner = Runner::default();
+        ["come_over", "follow_me", "kick_ball"].into_iter().for_each(|name| runner.call(name, &[], &now(0., &duck), &mut vec![]));
+        runner.tick(&now(0., &duck), &mut vec![]);
+        assert!(runner.asked.is_none() && runner.take_replies().unwrap().iter().all(|(json, is_error)| *is_error && json.contains("yet")));
     }
 
     #[test]

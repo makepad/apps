@@ -40,7 +40,7 @@ impl Rig {
     fn new(policies: PolicySet) -> Self {
         let (sim, servos) = (alpha::init_sim(Physics::default()), alpha::body().servos());
         let mut transport = MockServoBus::new(servos.iter().map(|servo| servo.id));
-        servos.iter().zip(policies.map.standing_pose()).for_each(|(servo, position_rad)| transport.set_joint(servo, JointReading { position_rad, ..Default::default() }));
+        servos.iter().zip(policies.map().standing_pose()).for_each(|(servo, position_rad)| transport.set_joint(servo, JointReading { position_rad, ..Default::default() }));
         let mut bus = ServoBus::new(transport, servos);
         bus.fast_sync_read = true;
         bus.enable(200).unwrap();
@@ -56,7 +56,7 @@ impl Rig {
         let imu = self.frozen_imu.unwrap_or_else(|| self.sim.imu());
         let servo_fault = self.bus.poll_health().unwrap().is_some() || self.bus.health[..JOINTS].iter().any(|servo| servo.hw_error != 0);
         let safety = RecoverySafety::new(self.sim.time_us(), &imu, &readings, self.e_stop, servo_fault);
-        let (measured, standing) = (self.joints.map(|joint| joint.position_rad), self.policies.map.standing_pose());
+        let (measured, standing) = (self.joints.map(|joint| joint.position_rad), self.policies.map().standing_pose());
         // Its torque comes back first: the servos are told to hold the pose they are found in.
         if std::mem::take(&mut self.asked_up) && self.fall.stand_up(safety, &measured) && !self.torque {
             self.bus.resume().unwrap();
@@ -168,7 +168,7 @@ fn it_goes_down_limp_tries_again_and_is_put_on_its_feet() {
         });
         assert!(ticks.is_some_and(|ticks| (4 * 180..4 * 183).contains(&ticks)), "{ticks:?}");
         (0..50).for_each(|_| _ = rig.tick(&still));
-        let standing = rig.policies.map.standing_pose();
+        let standing = rig.policies.map().standing_pose();
         assert!(rig.joints.iter().zip(standing).all(|(joint, goal)| (joint.position_rad - goal).abs() < 0.3));
         // Somebody puts it on its feet, and holds it until it holds itself.
         let up = self::rig().sim;

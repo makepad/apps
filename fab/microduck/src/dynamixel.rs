@@ -131,6 +131,8 @@ pub enum DxlError {
     NotFinite { joint: usize },
     /// A time step that is negative, NaN or infinite.
     BadPeriod,
+    /// The line did not fall silent after a request: whatever is sent now may run into an answer.
+    BusBusy,
     /// The port itself failed.
     Transport(&'static str),
 }
@@ -150,6 +152,7 @@ impl fmt::Display for DxlError {
             Self::BadPeriod => write!(f, "the time step is negative or not finite"),
             Self::TooLong => write!(f, "the packet is longer than {MAX_PACKET} bytes"),
             Self::NotFinite { joint } => write!(f, "the goal of joint {joint} is not finite"),
+            Self::BusBusy => write!(f, "the servo line does not fall silent"),
             Self::Transport(why) => write!(f, "servo port: {why}"),
         }
     }
@@ -643,6 +646,7 @@ impl<T: ServoTransport> ServoBus<T> {
     /// as nothing behind a device that is silent or damaged can be told apart. It is sent once.
     ///
     /// It returns when the answer has passed, damaged or not: the line is free for the next request.
+    /// If that takes too long it is [`DxlError::BusBusy`], and nothing may be sent yet.
     pub fn fast_sync_read<const N: usize>(&mut self, address: u16, ids: &[u8], mut take: impl FnMut(u8, u8, &[u8; N])) -> Result<usize, DxlError> {
         // The echo of the request comes into the same buffer.
         if ids.len() * (N + FAST_OVERHEAD + 1) + MAX_PACKET / 4 > self.input.len() {
@@ -667,7 +671,11 @@ impl<T: ServoTransport> ServoBus<T> {
             self.drop_input(found.skip);
             (taken, damaged) = (found.taken, damaged | found.damaged);
             // A line that never falls silent must not hold the control step for ever.
-            let count = if found.complete || heard > 2 * self.input.len() { 0 } else { self.transport.receive(&mut self.input[self.input_len..])? };
+            if !found.complete && heard > 2 * self.input.len() {
+                self.stats.crc_errors += u64::from(damaged);
+                return Err(DxlError::BusBusy);
+            }
+            let count = if found.complete { 0 } else { self.transport.receive(&mut self.input[self.input_len..])? };
             self.input_len += count;
             heard += count;
             if count == 0 {
@@ -1849,6 +1857,29 @@ mod tests {
                 assert_eq!(bus.stats.timeouts - before.timeouts, u64::from(requests == 2 && !damage), "{case}, {size}");
             }
         }
+    }
+
+    /// So much noise in front that the driver gives up before the damaged answer behind it has passed.
+    #[test]
+    fn a_line_that_stays_busy_is_not_sent_into() {
+        let noisy = |answer: &mut Vec<u8>| {
+            assert_eq!(answer.len(), 218);
+            answer[12] ^= 1;
+            answer.splice(0..0, [0xff; 900]);
+        };
+        let line = Pieces { bus: MockServoBus::new(1..=BEAK_SERVO_ID), size: 1, meddle: noisy, sent: Vec::new(), overlaps: 0 };
+        let mut bus = ServoBus::new(line, joints()).with_beak(beak());
+        bus.enable(900).unwrap();
+        bus.fast_sync_read = true;
+        bus.transport.sent.clear();
+        assert_eq!(bus.read_joints(), Err(DxlError::BusBusy));
+        assert!(bus.transport.bus.read < bus.transport.bus.output.len(), "the answer is still arriving");
+        assert_eq!((&bus.transport.sent[..], bus.transport.overlaps), (&[instruction::FAST_SYNC_READ][..], 0));
+        // Once the line is silent the joints are read again.
+        while bus.transport.receive(&mut [0; 64]).unwrap() > 0 {}
+        bus.transport.meddle = |_| ();
+        assert!(bus.read_joints().unwrap().iter().all(Option::is_some));
+        assert_eq!(bus.transport.overlaps, 0);
     }
 
     /// A servo's own refusal comes with a right checksum: it is no reading, and no damage.

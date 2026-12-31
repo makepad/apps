@@ -314,7 +314,7 @@ pub struct PolicyGoals {
 /// The shipped policies and the one that runs.
 #[derive(Clone, Debug)]
 pub struct PolicySet {
-    pub map: JointAxisMap,
+    map: JointAxisMap,
     policies: [Option<Alpha61Policy>; PolicySlot::COUNT],
     scratch: PolicyScratch,
     active: PolicySlot,
@@ -361,6 +361,11 @@ impl PolicySet {
     /// The policy in a slot, to run it otherwise than the shipped set does.
     pub fn policy_mut(&mut self, slot: PolicySlot) -> Option<&mut Alpha61Policy> {
         self.policies[slot as usize].as_mut()
+    }
+
+    /// The map it was made with, which [`Self::new`] has checked.
+    pub fn map(&self) -> &JointAxisMap {
+        &self.map
     }
 
     pub fn active(&self) -> PolicySlot {

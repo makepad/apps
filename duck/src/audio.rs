@@ -129,9 +129,13 @@ impl Synth {
     }
 
     pub fn fill(&mut self, rate: f32, out: &mut AudioBuffer) {
+        // A device that is going away may tell no rate.
+        if !(rate > 0. && rate.is_finite()) {
+            return out.zero();
+        }
         for frame in 0..out.frame_count() {
             let voice = self.voice(rate);
-            let sound = voice + self.microphone(rate);
+            let sound = (voice + self.microphone(rate)).clamp(-1., 1.);
             for channel in 0..out.channel_count() {
                 out.channel_mut(channel)[frame] = sound;
             }
@@ -180,5 +184,21 @@ mod tests {
         (0..9).for_each(|_| synth.fill(RATE, &mut out));
         synth.fill(RATE, &mut out);
         assert_eq!(out.data[479], 0., "0.1 s of it is over after 0.1 s");
+    }
+
+    #[test]
+    fn a_loud_mix_is_clamped_and_no_rate_is_silence() {
+        let (mut voice, mut synth) = Voice::new();
+        let mut out = AudioBuffer::default();
+        out.resize(4800, 1);
+        voice.hear(&[i16::MIN; 1600]);
+        voice.say(Call::Squawk);
+        synth.fill(48_000., &mut out);
+        assert!(out.data.iter().all(|v| (-1. ..=1.).contains(v)) && out.data.contains(&-1.));
+        for rate in [0., -1., f32::NAN, f32::INFINITY] {
+            out.data.fill(0.5);
+            synth.fill(rate, &mut out);
+            assert!(out.data.iter().all(|v| *v == 0.), "{rate}");
+        }
     }
 }

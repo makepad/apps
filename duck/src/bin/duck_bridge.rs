@@ -6,6 +6,10 @@
 //! `Refused`, and nothing is guessed at a walking robot. The depth sensor's stream has no documented
 //! form either and is not sent.
 //!
+//! An emergency stop is `robotctl robot relax`, tried until it succeeds, and holds here until an Init
+//! succeeds, whoever drives by then. What moves the robot runs one command at a time, so that none
+//! ends after a stop that came later.
+//!
 //! It listens on this machine alone unless told otherwise, as anyone who reaches it moves the robot:
 //! `ssh -L 7788:127.0.0.1:7788 <robot>` brings it to a desk.
 //!
@@ -14,18 +18,31 @@
 #[path = "../link.rs"]
 mod link;
 
-use link::{kind, CameraFrame, FrameReader, Message, RobotState, SkillRequest, WireMode, SERVOS};
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use link::{hear, kind, CameraFrame, FrameReader, Heard, Message, Outbox, RobotState, SkillRequest, WireMode, SERVOS};
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Read};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
-use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const PICTURE_WIDTH: usize = 320;
 const HEALTH_EVERY: Duration = Duration::from_secs(5);
+/// How long a thread rests when there is nothing to do.
+const REST: Duration = Duration::from_millis(2);
+/// `robotctl` processes for a driver's commands at one time, and commands that wait for their turn.
+const MOST_CHILDREN: usize = 8;
+/// A stop that takes longer is tried again, as is one that failed, after a moment.
+const STOP_TAKES: Duration = Duration::from_secs(2);
+const STOP_AGAIN: Duration = Duration::from_millis(200);
+/// Tries of a stop whose driver has left.
+const LAST_TRIES: u32 = 3;
+/// What only asks the robot something takes no longer, nor do the lamp and the voice.
+const ANSWER_TAKES: Duration = Duration::from_secs(5);
+/// A driver that takes nothing for this long is gone.
+const STUCK: Duration = Duration::from_secs(2);
 
 const USAGE: &str = "usage: duck_bridge [--listen 127.0.0.1:7788] [--robotctl robotctl]
                    [--robot-socket /run/robotd.sock] [--media-socket /run/mediad/media.sock]";
@@ -33,17 +50,18 @@ const USAGE: &str = "usage: duck_bridge [--listen 127.0.0.1:7788] [--robotctl ro
 #[derive(Clone)]
 struct Options {
     listen: String,
-    robotctl: String,
+    /// The program, and words that come before all others.
+    robotctl: Vec<String>,
     /// Passed on to `robotctl`, which has the usual places by itself.
     sockets: Vec<String>,
 }
 
 fn options(mut words: impl Iterator<Item = String>) -> Option<Options> {
-    let mut out = Options { listen: "127.0.0.1:7788".into(), robotctl: "robotctl".into(), sockets: Vec::new() };
+    let mut out = Options { listen: "127.0.0.1:7788".into(), robotctl: vec!["robotctl".into()], sockets: Vec::new() };
     while let Some(word) = words.next() {
         match word.as_str() {
             "--listen" => out.listen = words.next()?,
-            "--robotctl" => out.robotctl = words.next()?,
+            "--robotctl" => out.robotctl = vec![words.next()?],
             "--robot-socket" | "--media-socket" => out.sockets.extend([word, words.next()?]),
             _ => return None,
         }
@@ -53,10 +71,39 @@ fn options(mut words: impl Iterator<Item = String>) -> Option<Options> {
 
 impl Options {
     fn robotctl(&self, words: &[&str]) -> Command {
-        let mut command = Command::new(&self.robotctl);
-        command.args(words).args(&self.sockets).stdin(Stdio::null());
+        let mut command = Command::new(&self.robotctl[0]);
+        command.args(&self.robotctl[1..]).args(words).args(&self.sockets).stdin(Stdio::null());
         command
     }
+}
+
+/// A child process that is ended and reaped with its owner, whichever way that ends.
+struct Reaped(Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Runs a command whose answer is short, but no longer than it may take or `ended` allows.
+fn ask(mut command: Command, ended: &AtomicBool) -> Option<Output> {
+    let mut child = Reaped(command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?);
+    let since = Instant::now();
+    let status = loop {
+        if let Some(status) = child.0.try_wait().ok()? {
+            break status;
+        }
+        if ended.load(Ordering::Acquire) || since.elapsed() > ANSWER_TAKES {
+            return None;
+        }
+        std::thread::sleep(REST * 5);
+    };
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    child.0.stdout.take()?.read_to_end(&mut stdout).ok()?;
+    child.0.stderr.take()?.read_to_end(&mut stderr).ok()?;
+    Some(Output { status, stdout, stderr })
 }
 
 // ---- The robot's words ----
@@ -202,8 +249,8 @@ fn shrink_uyvy(uyvy: &[u8], (width, height): (usize, usize), to_width: usize) ->
     Some(CameraFrame { width: u16::try_from(to_width).ok()?, height: u16::try_from(to_height).ok()?, rgb })
 }
 
-fn take_picture(options: &Options, file: &Path) -> Option<CameraFrame> {
-    let output = options.robotctl(&["frame", "--output", file.to_str()?]).output().ok().filter(|output| output.status.success())?;
+fn take_picture(options: &Options, file: &Path, ended: &AtomicBool) -> Option<CameraFrame> {
+    let output = ask(options.robotctl(&["frame", "--output", file.to_str()?]), ended).filter(|output| output.status.success())?;
     let uyvy = std::fs::read(file).ok()?;
     let size = picture_size(&String::from_utf8_lossy(&output.stderr), uyvy.len())?;
     shrink_uyvy(&uyvy, size, PICTURE_WIDTH)
@@ -248,30 +295,210 @@ fn words(message: &Message) -> Option<Vec<String>> {
     }
 }
 
-// ---- One connection ----
+/// Whether a command turns the servos on or off, or moves them. These run one at a time.
+fn is_actuator(message: &Message) -> bool {
+    matches!(message, Message::Init | Message::Enable | Message::Relax | Message::EStop | Message::Skill(_))
+}
 
-/// Tells the threads of a connection to end, whichever way it ends.
-struct Ending(Arc<AtomicBool>, Child);
+struct Job {
+    message: Message,
+    child: Reaped,
+    since: Instant,
+}
 
-impl Drop for Ending {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
-        let _ = self.1.kill();
-        let _ = self.1.wait();
+impl Job {
+    /// `None` while it runs.
+    fn result(&mut self) -> Option<bool> {
+        match self.child.0.try_wait() {
+            Ok(None) => None,
+            Ok(Some(status)) => Some(ExitStatus::success(&status)),
+            Err(_) => Some(false),
+        }
     }
 }
 
-fn watch(options: Options, monitor: impl Read, out: SyncSender<Message>, ended: Arc<AtomicBool>) {
-    let (send, healths) = sync_channel(1);
-    let stop = ended.clone();
-    std::thread::spawn(move || {
-        while !stop.load(Ordering::Acquire) {
-            if let Ok(output) = options.robotctl(&["health"]).output() {
-                let _ = send.try_send(read_health(&String::from_utf8_lossy(&output.stdout)));
-            }
-            std::thread::sleep(HEALTH_EVERY);
+/// What the robot is being told. It outlives the drivers, and with it the stop.
+struct Commands {
+    options: Options,
+    /// An emergency stop holds: until an Init succeeds nothing else may move the robot.
+    estopped: bool,
+    /// The robot has not taken the stop yet; it is tried from the given moment on.
+    owes_stop: Option<Instant>,
+    /// The one command to the servos that runs, and those after it.
+    actuator: Option<Job>,
+    waiting: VecDeque<Message>,
+    /// The lamp and the voice.
+    others: Vec<Job>,
+}
+
+impl Commands {
+    fn new(options: Options) -> Self {
+        Self { options, estopped: false, owes_stop: None, actuator: None, waiting: VecDeque::new(), others: Vec::new() }
+    }
+
+    fn start(&self, message: Message) -> Result<Job, Message> {
+        let Some(words) = words(&message) else { return Err(message) };
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        match self.options.robotctl(&words).stdout(Stdio::null()).spawn() {
+            Ok(child) => Ok(Job { message, child: Reaped(child), since: Instant::now() }),
+            Err(_) => Err(message),
         }
-    });
+    }
+
+    fn stop(&mut self, out: &mut Outbox) {
+        self.estopped = true;
+        self.give_way(out);
+        if self.owes_stop.is_none() {
+            self.owes_stop = Some(Instant::now());
+        }
+    }
+
+    /// Ends what moves the robot or is about to, so that it cannot come after what follows. A stop
+    /// that runs goes on.
+    fn give_way(&mut self, out: &mut Outbox) {
+        for message in self.waiting.drain(..) {
+            out.push(&Message::Refused(message.kind()));
+        }
+        if let Some(job) = self.actuator.take_if(|job| job.message != Message::EStop) {
+            out.push(&Message::Refused(job.message.kind()));
+        }
+    }
+
+    /// Takes a driver's command.
+    fn take(&mut self, message: Message, out: &mut Outbox) {
+        let refused = Message::Refused(message.kind());
+        match message {
+            Message::EStop => return self.stop(out),
+            // Nothing drives, so it already stands still.
+            Message::Drive([0., 0., 0.]) => return,
+            Message::Enable | Message::Skill(_) | Message::Drive(_) if self.estopped => return out.push(&refused),
+            // Torque off waits for nothing either.
+            Message::Relax if !self.estopped => self.give_way(out),
+            _ => {}
+        }
+        // The last process is the servos' own, so that no hanging lamp or voice is in their way.
+        let (is_actuator, room) = (is_actuator(&message), MOST_CHILDREN - 1);
+        if words(&message).is_none() || if is_actuator { self.waiting.len() } else { self.others.len() } >= room {
+            out.push(&refused);
+        } else if is_actuator {
+            self.waiting.push_back(message);
+        } else {
+            match self.start(message) {
+                Ok(job) => self.others.push(job),
+                Err(_) => out.push(&refused),
+            }
+        }
+    }
+
+    /// Follows what runs and starts what is next. What `robotctl` could not do is the driver's to
+    /// know, a stop above all.
+    fn turn(&mut self, out: &mut Outbox) {
+        self.others.retain_mut(|job| {
+            let result = job.result().or_else(|| (job.since.elapsed() > ANSWER_TAKES).then_some(false));
+            if result == Some(false) {
+                out.push(&Message::Refused(job.message.kind()));
+            }
+            result.is_none()
+        });
+        if let Some(job) = &mut self.actuator {
+            let is_stop = job.message == Message::EStop;
+            let result = job.result().or_else(|| (is_stop && job.since.elapsed() > STOP_TAKES).then_some(false));
+            let Some(done) = result else { return };
+            if !done {
+                out.push(&Message::Refused(job.message.kind()));
+            }
+            match job.message {
+                Message::EStop if done => self.owes_stop = None,
+                Message::EStop => self.owes_stop = Some(Instant::now() + STOP_AGAIN),
+                Message::Init if done => self.estopped = false,
+                _ => {}
+            }
+            self.actuator = None;
+        }
+        let next = match self.owes_stop {
+            Some(at) if at > Instant::now() => return,
+            Some(_) => Message::EStop,
+            None => match self.waiting.pop_front() {
+                Some(message) => message,
+                None => return,
+            },
+        };
+        match self.start(next) {
+            Ok(job) => self.actuator = Some(job),
+            Err(message) => {
+                out.push(&Message::Refused(message.kind()));
+                if message == Message::EStop {
+                    self.owes_stop = Some(Instant::now() + STOP_AGAIN);
+                }
+            }
+        }
+    }
+
+    /// The mode to show for what the robot tells. It does not know of a stop, only that it is limp.
+    fn mode(&self, told: WireMode) -> WireMode {
+        // One that walks all the same must not read as stopped.
+        if self.estopped && self.owes_stop.is_none() && told != WireMode::Walk { WireMode::EmergencyStop } else { told }
+    }
+
+    /// The driver left. What it asked for ends with it, but for torque off, which is seen through.
+    fn leave(&mut self) {
+        let mut out = Outbox::default();
+        self.others.clear();
+        self.waiting.retain(|message| *message == Message::Relax);
+        self.actuator.take_if(|job| !matches!(job.message, Message::EStop | Message::Relax));
+        let until = Instant::now() + (STOP_TAKES + STOP_AGAIN) * LAST_TRIES;
+        while (self.owes_stop.is_some() || self.actuator.is_some() || !self.waiting.is_empty()) && Instant::now() < until {
+            self.turn(&mut out);
+            std::thread::sleep(REST);
+        }
+        self.waiting.clear();
+        self.actuator = None;
+    }
+}
+
+// ---- One connection ----
+
+/// A folder of its own for the pictures: nobody else can have put a file or a link there. It goes
+/// with the driver.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new(name: &str) -> std::io::Result<Self> {
+        let path = std::env::temp_dir().join(name);
+        std::fs::create_dir(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Raises the flag that ends the threads of a connection, whichever way the connection ends.
+struct Ending<'a>(&'a AtomicBool);
+
+impl Drop for Ending<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+fn check_health(options: &Options, healths: SyncSender<Health>, ended: &AtomicBool) {
+    while !ended.load(Ordering::Acquire) {
+        if let Some(output) = ask(options.robotctl(&["health"]), ended) {
+            let _ = healths.try_send(read_health(&String::from_utf8_lossy(&output.stdout)));
+        }
+        let since = Instant::now();
+        while since.elapsed() < HEALTH_EVERY && !ended.load(Ordering::Acquire) {
+            std::thread::sleep(REST * 10);
+        }
+    }
+}
+
+fn watch(monitor: impl Read, healths: Receiver<Health>, out: SyncSender<Message>, ended: &AtomicBool) {
+    let _ending = Ending(ended);
     let mut health = Health::default();
     for line in BufReader::new(monitor).lines() {
         let Ok(line) = line else { break };
@@ -281,75 +508,77 @@ fn watch(options: Options, monitor: impl Read, out: SyncSender<Message>, ended: 
             let _ = out.try_send(Message::State(state));
         }
     }
-    ended.store(true, Ordering::Release);
 }
 
-fn film(options: Options, file: PathBuf, asked: Receiver<()>, out: SyncSender<Message>) {
+fn film(options: &Options, file: &Path, asked: Receiver<()>, out: SyncSender<Message>, ended: &AtomicBool) {
     while asked.recv().is_ok() {
-        let answer = take_picture(&options, &file).map_or(Message::Refused(kind::REQUEST_CAMERA), Message::Camera);
+        let answer = take_picture(options, file, ended).map_or(Message::Refused(kind::REQUEST_CAMERA), Message::Camera);
         if out.send(answer).is_err() {
             break;
         }
     }
 }
 
-fn serve(options: &Options, file: &Path, mut stream: TcpStream) -> std::io::Result<()> {
+/// Serves one driver. When this returns, its threads, processes and files are gone.
+fn serve(commands: &mut Commands, folder: &str, stream: TcpStream) -> std::io::Result<()> {
     stream.set_nodelay(true)?;
-    stream.set_read_timeout(Some(Duration::from_millis(5)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(1)))?;
-    let mut monitor = options.robotctl(&["monitor", "--json", "--hz", "50"]).stdout(Stdio::piped()).spawn()?;
-    let lines = monitor.stdout.take();
-    let ending = Ending(Arc::default(), monitor);
-    let (send, messages) = sync_channel(8);
-    let (ask, asked) = sync_channel(1);
-    if let Some(lines) = lines {
-        let (options, send, ended) = (options.clone(), send.clone(), ending.0.clone());
-        std::thread::spawn(move || watch(options, lines, send, ended));
-    }
-    {
-        let (options, file) = (options.clone(), file.to_owned());
-        std::thread::spawn(move || film(options, file, asked, send));
-    }
-    let (mut reader, mut input, mut out) = (FrameReader::default(), vec![0; 64 * 1024], Vec::new());
-    let mut running: Vec<(u8, Child)> = Vec::new();
-    while !ending.0.load(Ordering::Acquire) {
-        out.clear();
-        while let Ok(message) = messages.try_recv() {
-            message.encode_into(&mut out);
+    stream.set_nonblocking(true)?;
+    let options = commands.options.clone();
+    let folder = Folder::new(folder)?;
+    let file = folder.0.join("frame.uyvy");
+    let ended = AtomicBool::new(false);
+    let result = std::thread::scope(|scope| {
+        let _ending = Ending(&ended);
+        let mut monitor = Reaped(options.robotctl(&["monitor", "--json", "--hz", "50"]).stdout(Stdio::piped()).spawn()?);
+        let (send, messages) = sync_channel(8);
+        let (ask, asked) = sync_channel(1);
+        let (tell, healths) = sync_channel(1);
+        let (options, file, ended) = (&options, &file, &ended);
+        if let Some(lines) = monitor.0.stdout.take() {
+            let send = send.clone();
+            scope.spawn(move || watch(lines, healths, send, ended));
         }
-        // A command that robotctl could not do is the driver's to know, a stop above all.
-        running.retain_mut(|(kind, child)| match child.try_wait() {
-            Ok(None) => true,
-            Ok(Some(status)) if status.success() => false,
-            _ => {
-                Message::Refused(*kind).encode_into(&mut out);
-                false
-            }
-        });
-        stream.write_all(&out)?;
-        match stream.read(&mut input) {
-            Ok(0) => return Ok(()),
-            Ok(len) => reader.push(&input[..len]),
-            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {}
-            Err(error) => return Err(error),
-        }
-        out.clear();
+        scope.spawn(move || check_health(options, tell, ended));
+        scope.spawn(move || film(options, file, asked, send, ended));
+        // What it took goes before the threads are waited for: that is what ends them.
+        talk(commands, stream, messages, ask, ended)
+    });
+    commands.leave();
+    result
+}
+
+fn talk(commands: &mut Commands, mut stream: TcpStream, messages: Receiver<Message>, ask: SyncSender<()>, ended: &AtomicBool) -> std::io::Result<()> {
+    let (mut reader, mut input, mut out) = (FrameReader::default(), vec![0; 64 * 1024], Outbox::default());
+    let mut taken = Instant::now();
+    while !ended.load(Ordering::Acquire) {
+        let heard = match hear(&mut stream, &mut input, &mut reader)? {
+            Heard::End => return Ok(()),
+            heard => heard == Heard::Bytes,
+        };
         while let Some(message) = reader.next().map_err(|error| std::io::Error::other(error.to_string()))? {
-            match (&message, words(&message)) {
-                (Message::RequestCamera, _) => _ = ask.try_send(()),
-                // Nothing drives, so it already stands still.
-                (Message::Drive([0., 0., 0.]), _) => {}
-                (_, Some(words)) => {
-                    let words: Vec<&str> = words.iter().map(String::as_str).collect();
-                    match options.robotctl(&words).spawn() {
-                        Ok(child) => running.push((message.kind(), child)),
-                        Err(_) => Message::Refused(message.kind()).encode_into(&mut out),
-                    }
-                }
-                (_, None) => Message::Refused(message.kind()).encode_into(&mut out),
+            match message {
+                Message::RequestCamera => _ = ask.try_send(()),
+                message => commands.take(message, &mut out),
             }
         }
-        stream.write_all(&out)?;
+        commands.turn(&mut out);
+        // States wait here only while the driver keeps up; else they are left out where they are made.
+        while out.is_empty() {
+            let Ok(mut message) = messages.try_recv() else { break };
+            if let Message::State(state) = &mut message {
+                state.mode = commands.mode(state.mode);
+            }
+            out.push(&message);
+        }
+        let wrote = out.flush(&mut stream)?;
+        if wrote || out.is_empty() {
+            taken = Instant::now();
+        } else if taken.elapsed() > STUCK {
+            return Err(std::io::Error::other("the driver takes no more"));
+        }
+        if !(heard || wrote) {
+            std::thread::sleep(REST);
+        }
     }
     Err(std::io::Error::other("robotctl monitor ended"))
 }
@@ -359,17 +588,17 @@ fn main() {
         eprintln!("{USAGE}");
         std::process::exit(2);
     };
-    // A directory of its own: nobody else can have put a file or a link there.
-    let folder = std::env::temp_dir().join(format!("duck-bridge-{}", std::process::id()));
-    let listener = std::fs::create_dir(&folder).and_then(|()| TcpListener::bind(&options.listen)).unwrap_or_else(|error| {
+    let listener = TcpListener::bind(&options.listen).unwrap_or_else(|error| {
         eprintln!("duck_bridge: {error}");
         std::process::exit(1);
     });
     eprintln!("duck_bridge: listening on {}", options.listen);
+    let mut commands = Commands::new(options);
+    let folder = format!("duck-bridge-{}", std::process::id());
     // One driver at a time; the next waits until this one leaves.
     for stream in listener.incoming().flatten() {
         eprintln!("duck_bridge: a driver came");
-        if let Err(error) = serve(&options, &folder.join("frame.uyvy"), stream) {
+        if let Err(error) = serve(&mut commands, &folder, stream) {
             eprintln!("duck_bridge: {error}");
         }
         eprintln!("duck_bridge: the driver left");
@@ -440,5 +669,173 @@ mod tests {
         let given = options(["--listen", "[::1]:9", "--media-socket", "/m"].map(String::from).into_iter()).unwrap();
         assert_eq!((given.listen.as_str(), given.sockets.len()), ("[::1]:9", 2));
         assert!(options(["--listen"].map(String::from).into_iter()).is_none());
+    }
+
+    /// A `robotctl` that writes down its number and what it was asked, and a bridge that uses it.
+    #[cfg(unix)]
+    struct Stand {
+        folder: Folder,
+        pictures: String,
+        listener: TcpListener,
+    }
+
+    #[cfg(unix)]
+    impl Stand {
+        fn new(name: &str) -> (Self, Commands) {
+            let name = format!("duck-bridge-test-{}-{name}", std::process::id());
+            let folder = Folder::new(&name).unwrap();
+            let script = folder.0.join("robotctl");
+            // `init` fails while there is a file `broken`, and `relax` the first time it finds `once`.
+            std::fs::write(&script, r#"cd "${0%/*}"
+echo $$ >> pids
+case "$1 $2" in
+"monitor --json") while :; do
+    echo '{"method":"robot.state","params":{"imu":{"gyro":[0,0,0],"quat":[1,0,0,0]},"joints":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"loop":{"hz":50,"missed":0},"policy":"stand","safety":{"limp":false}}}'
+    sleep 0.02
+done;;
+"robot enable") echo enable >> asked; exec sleep 20;;
+"robot relax") echo relax >> asked; if rm once 2>/dev/null; then exit 1; fi;;
+"robot init") echo init >> asked; if [ -e broken ]; then exit 1; fi;;
+"frame --output") printf 'xxxx' > "$3"; echo 2x1 >&2;;
+quack*) exec sleep 20;;
+esac
+"#).unwrap();
+            let mut options = options(std::iter::empty()).unwrap();
+            options.robotctl = vec!["/bin/sh".into(), script.to_str().unwrap().into()];
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            (Self { folder, pictures: format!("{name}-pictures"), listener }, Commands::new(options))
+        }
+
+        fn asked(&self) -> String {
+            std::fs::read_to_string(self.folder.0.join("asked")).unwrap_or_default().replace('\n', " ")
+        }
+
+        fn wait_asked(&self, what: &str) {
+            let since = Instant::now();
+            while !self.asked().ends_with(what) {
+                assert!(since.elapsed() < Duration::from_secs(5), "{} is not {what}", self.asked());
+                std::thread::sleep(REST);
+            }
+        }
+
+        /// Runs `drive` against a served connection, which it then breaks off.
+        fn serve(&self, commands: &mut Commands, drive: impl FnOnce(&mut Driver) + Send) {
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let stream = TcpStream::connect(self.listener.local_addr().unwrap()).unwrap();
+                    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                    drive(&mut Driver { stream, reader: FrameReader::default() });
+                });
+                let (stream, _) = self.listener.accept().unwrap();
+                let _ = serve(commands, &self.pictures, stream);
+            });
+            // Neither running nor waiting to be reaped: a zombie would still have its number.
+            for pid in std::fs::read_to_string(self.folder.0.join("pids")).unwrap().lines() {
+                let found = Command::new("/bin/sh").args(["-c", &format!("kill -0 {pid}")]).stderr(Stdio::null()).status().unwrap();
+                assert!(!found.success(), "process {pid} is left");
+            }
+            assert!(!std::env::temp_dir().join(&self.pictures).exists());
+        }
+    }
+
+    #[cfg(unix)]
+    struct Driver {
+        stream: TcpStream,
+        reader: FrameReader,
+    }
+
+    #[cfg(unix)]
+    impl Driver {
+        fn say(&mut self, message: Message) {
+            let mut out = Vec::new();
+            message.encode_into(&mut out);
+            std::io::Write::write_all(&mut self.stream, &out).unwrap();
+        }
+
+        fn hear(&mut self, wanted: impl Fn(&Message) -> bool) {
+            let mut input = [0; 4096];
+            loop {
+                while let Some(message) = self.reader.next().unwrap() {
+                    if wanted(&message) {
+                        return;
+                    }
+                }
+                assert_eq!(hear(&mut self.stream, &mut input, &mut self.reader).unwrap(), Heard::Bytes);
+            }
+        }
+
+        fn hear_mode(&mut self, mode: WireMode) {
+            self.hear(|message| matches!(message, Message::State(state) if state.mode == mode));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_overtakes_and_holds_until_init_whoever_drives() {
+        let (stand, mut commands) = Stand::new("stop");
+        let write = |name: &str| std::fs::write(stand.folder.0.join(name), "").unwrap();
+        stand.serve(&mut commands, |driver| {
+            driver.hear_mode(WireMode::Stand);
+            driver.say(Message::RequestCamera);
+            driver.hear(|message| matches!(message, Message::Camera(_)));
+            driver.say(Message::Enable);
+            driver.say(Message::Skill(SkillRequest::KickLeft));
+            stand.wait_asked("enable ");
+            // The first try fails, which is told, and is made up for.
+            write("once");
+            driver.say(Message::EStop);
+            for kind in [kind::SKILL, kind::ENABLE, kind::ESTOP] {
+                driver.hear(|message| *message == Message::Refused(kind));
+            }
+            driver.hear_mode(WireMode::EmergencyStop);
+            for message in [Message::Enable, Message::Skill(SkillRequest::StandUp), Message::Drive([0.1, 0., 0.])] {
+                let kind = message.kind();
+                driver.say(message);
+                driver.hear(|message| *message == Message::Refused(kind));
+            }
+        });
+        assert_eq!(stand.asked(), "enable relax relax ");
+        // The next driver finds it stopped, and an Init that fails changes nothing.
+        write("broken");
+        stand.serve(&mut commands, |driver| {
+            driver.hear_mode(WireMode::EmergencyStop);
+            driver.say(Message::Init);
+            driver.hear(|message| *message == Message::Refused(kind::INIT));
+            driver.say(Message::Enable);
+            driver.hear(|message| *message == Message::Refused(kind::ENABLE));
+            std::fs::remove_file(stand.folder.0.join("broken")).unwrap();
+            driver.say(Message::Init);
+            driver.hear_mode(WireMode::Stand);
+            driver.say(Message::Enable);
+            stand.wait_asked("init init enable ");
+        });
+        assert!(!commands.estopped);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_driver_that_breaks_off_leaves_nothing_but_its_stop() {
+        let (stand, mut commands) = Stand::new("leave");
+        stand.serve(&mut commands, |driver| {
+            driver.hear_mode(WireMode::Stand);
+            // More than may run at once.
+            (0..20).for_each(|_| driver.say(Message::Quack));
+            driver.hear(|message| *message == Message::Refused(kind::QUACK));
+            driver.say(Message::Enable);
+            stand.wait_asked("enable ");
+        });
+        assert_eq!(stand.asked(), "enable ");
+        stand.serve(&mut commands, |driver| {
+            (0..20).for_each(|_| driver.say(Message::Quack));
+            driver.say(Message::Enable);
+            // The stop passes a full house, and is seen through though its driver has gone.
+            driver.say(Message::EStop);
+            driver.stream.shutdown(std::net::Shutdown::Write).unwrap();
+            while hear(&mut driver.stream, &mut [0; 4096], &mut driver.reader).is_ok_and(|heard| heard == Heard::Bytes) {}
+        });
+        assert!(stand.asked().ends_with("relax "), "{}", stand.asked());
+        assert!(commands.estopped && commands.owes_stop.is_none());
+        let children = std::fs::read_to_string(stand.folder.0.join("pids")).unwrap().lines().count();
+        assert!(children <= 2 * (MOST_CHILDREN + 4), "{children} processes for two drivers");
     }
 }

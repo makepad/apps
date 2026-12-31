@@ -8,7 +8,7 @@ use super::tof::{self, HEAD_LINK};
 use super::world::SimWorld;
 use super::Ends;
 use crate::link::SkillRequest;
-use crate::types::{DuckSnapshot, DuckSource, FallRecoveryBadge, Notice, SimSpeed, UiCmd, DEADMAN_MS};
+use crate::types::{DuckSnapshot, DuckSource, FallRecoveryBadge, Notice, OperatorStop, SimSpeed, UiCmd, DEADMAN_MS};
 use fab_microduck::behavior::{DuckCommand, DuckMode, StopCause};
 use fab_microduck::cad::{Duck, DuckDimensions, Joint, BEAK_LINK};
 use fab_microduck::control::{Controller, GaitController, Observation, ACTION_SCALE, CONTROL_PERIOD};
@@ -16,7 +16,7 @@ use fab_microduck::dynamixel::DxlError;
 use fab_microduck::imu::{roll_pitch_yaw, tilt};
 use fab_microduck::policy::PolicyError;
 use fab_microduck::sim::{FootContact, Physics, SimulatedDuck, LINK_POSES};
-use fab_microduck::JOINTS;
+use fab_microduck::{JOINTS, SERVOS};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -97,6 +97,9 @@ pub struct SimTransport {
     world: SimWorld,
     blender: Blender,
     power: Power,
+    /// The operator stopped the duck. The brain keeps only its first cause, so a stop after a fall
+    /// would be lost there, and getting up and Reset clear the brain's. Only Init takes this back.
+    operator_estop: bool,
     drive: [f32; 3],
     /// Control steps since the last drive command.
     drive_age: u32,
@@ -130,6 +133,7 @@ impl SimTransport {
             world: SimWorld::default(),
             blender: Blender::default(),
             power: Power::default(),
+            operator_estop: false,
             drive: [0.; 3],
             drive_age: 0,
             head: [0.; 4],
@@ -161,6 +165,7 @@ impl SimTransport {
     }
 
     pub fn emergency_stop(&mut self) {
+        self.operator_estop = true;
         self.duck.robot.control.brain.stop(StopCause::Requested);
         (self.power, self.getting_up, self.skill) = (Power::Limp, None, None);
         self.halt();
@@ -170,15 +175,27 @@ impl SimTransport {
         (self.drive, self.snapshot.waypoint) = ([0.; 3], None);
     }
 
+    /// Only from a fall: another stop has a cause that getting up does not mend.
     fn get_up(&mut self) {
+        let brain = &self.duck.robot.control.brain;
+        if self.operator_estop || brain.mode() == DuckMode::EmergencyStop && brain.stop_cause() != Some(StopCause::Fell) {
+            self.snapshot.notice = Notice::Stopped;
+            return;
+        }
         self.duck.robot.control.brain.reset();
         (self.power, self.getting_up, self.parked, self.sitting) = (Power::Stand, Some(0), false, false);
     }
 
     pub fn command(&mut self, command: UiCmd) {
         self.snapshot.notice = Notice::None;
+        // The head's and the body's pose are only noted: without torque they move nothing.
+        if self.operator_estop && command.moves() && !matches!(command, UiCmd::Head(_) | UiCmd::BodyPose(_) | UiCmd::Beak(_)) {
+            self.snapshot.notice = Notice::Stopped;
+            return;
+        }
         match command {
             UiCmd::Init => {
+                self.operator_estop = false;
                 self.duck.robot.control.brain.reset();
                 (self.power, self.parked, self.sitting, self.getting_up) = (Power::Idle, false, false, None);
                 self.halt();
@@ -188,9 +205,9 @@ impl SimTransport {
                 (self.power, self.getting_up, self.skill) = (Power::Limp, None, None);
                 self.halt();
             }
-            UiCmd::Drive(drive) => {
+            UiCmd::Drive(stick) => {
                 self.halt();
-                (self.drive, self.drive_age) = (drive, 0);
+                (self.drive, self.drive_age) = (stick.speeds, 0);
             }
             UiCmd::Head(head) => self.head = head,
             UiCmd::BodyPose(body) => self.body = body,
@@ -214,10 +231,11 @@ impl SimTransport {
             UiCmd::Reset => self.reset(),
             UiCmd::Speed(speed) => self.speed = speed,
             UiCmd::DropPerMille(chance) => self.duck.robot.bus.transport.drop_per_mille = chance,
-            UiCmd::ToggleServo(id) => {
+            UiCmd::ToggleServo(id) if (1..=SERVOS as u8).contains(&id) => {
                 let bus = &mut self.duck.robot.bus.transport;
                 bus.set_disconnected(bus.disconnected_mask() ^ 1 << (id - 1));
             }
+            UiCmd::ToggleServo(_) => {}
         }
     }
 
@@ -240,7 +258,8 @@ impl SimTransport {
         (sim.velocity, sim.spin) = ([0.; 3], [0.; 3]);
     }
 
-    /// The duck, the ball and the wires as they were at the start. The bus's fault rate stays.
+    /// The duck, its pose, the ball and the wires as they were at the start. The bus's fault rate and
+    /// an operator's stop stay.
     fn reset(&mut self) {
         let drops = self.duck.robot.bus.transport.drop_per_mille;
         match Self::fresh_duck(&self.model) {
@@ -252,8 +271,12 @@ impl SimTransport {
             Err(_) => self.snapshot.notice = Notice::ServoFault,
         }
         (self.world, self.power, self.skill, self.getting_up) = (SimWorld::default(), Power::Stand, None, None);
-        (self.parked, self.sitting, self.crouch) = (false, false, 0.);
+        (self.parked, self.sitting, self.crouch, self.neck) = (false, false, 0., 0.);
+        (self.head, self.body, self.beak) = ([0.; 4], [0.; 3], 0.);
         self.halt();
+        if self.operator_estop {
+            self.emergency_stop();
+        }
     }
 
     /// The speeds in force: the operator's while they hold the stick, else towards the waypoint.
@@ -383,9 +406,7 @@ impl SimTransport {
 
     /// Writes the snapshot from what the duck is and measures now.
     fn observe(&mut self) {
-        let (sim, robot) = (&self.duck.simulator, &self.duck.robot);
-        let poses = sim.link_poses();
-        let imu = sim.imu();
+        let poses = self.duck.simulator.link_poses();
         let out = &mut self.snapshot;
         if self.scan_in == 0 {
             out.set_tof(&tof::scan(&poses[HEAD_LINK], &self.world));
@@ -398,8 +419,17 @@ impl SimTransport {
             self.tag_in = 5;
         }
         (self.scan_in, self.tag_in) = (self.scan_in - 1, self.tag_in - 1);
+        self.refresh();
+        self.snapshot.remember(tilt(self.snapshot.body_imu.quat_wxyz));
+    }
+
+    /// The part of the snapshot that a command can change while the clock stands still.
+    fn refresh(&mut self) {
+        let (sim, robot) = (&self.duck.simulator, &self.duck.robot);
+        let imu = sim.imu();
+        let out = &mut self.snapshot;
         out.step += 1;
-        out.link_poses = poses;
+        out.link_poses = sim.link_poses();
         out.foot_contacts = self.feet;
         out.foot_loads = sim.foot_loads();
         out.com_world = sim.com_world();
@@ -407,7 +437,8 @@ impl SimTransport {
         (out.body_imu, out.head_imu) = (imu, sim.head_imu());
         out.battery_v = sim.voltage_v as f32;
         out.mode = robot.control.brain.mode();
-        out.stop = robot.control.brain.stop_cause();
+        out.stop = if self.operator_estop { Some(StopCause::Requested) } else { robot.control.brain.stop_cause() };
+        out.operator_stop = if self.operator_estop { OperatorStop::Holds } else { OperatorStop::None };
         // On its belly it leans less than a duck about to fall, but lies low.
         let lean = tilt(imu.quat_wxyz);
         out.fallen = lean > 0.8 || lean > 0.3 && sim.position[2] < 0.06;
@@ -416,7 +447,32 @@ impl SimTransport {
         out.beak_open = (sim.beak.angle_rad / self.model.beak.max_rad) as f32;
         out.emotion_weights = self.blender.weights;
         out.ball = self.world.ball.map(|v| v as f32);
-        out.remember(lean);
+    }
+
+    /// Does what the screen asked for since the last time. Returns whether it asked for anything.
+    fn take_commands(&mut self, ends: &mut Ends) -> bool {
+        let mut changed = ends.take_emergency_stop();
+        if changed {
+            self.emergency_stop();
+        }
+        while let Some(command) = ends.commands.pop() {
+            changed = true;
+            self.command(command);
+        }
+        changed
+    }
+
+    /// One turn of the clock. Paused, only what a command changed is shown anew, so that a resting
+    /// duck draws nothing.
+    fn turn(&mut self, changed: bool) {
+        if self.speed != SimSpeed::Paused {
+            self.step();
+        } else if changed {
+            if self.getting_up.is_none() {
+                self.follow_recovery();
+            }
+            self.refresh();
+        }
     }
 
     /// The worker's loop: control steps on the clock, commands before each.
@@ -424,20 +480,10 @@ impl SimTransport {
         let mut due = Instant::now();
         let (mut last, mut took) = (due, CONTROL_PERIOD);
         while !ends.must_quit() {
-            if ends.take_emergency_stop() {
-                self.emergency_stop();
-            }
-            while let Some(command) = ends.commands.pop() {
-                self.command(command);
-            }
+            let changed = self.take_commands(&mut ends);
             let step = Duration::from_secs_f32(CONTROL_PERIOD);
             let period = if self.speed == SimSpeed::Quarter { step * 4 } else { step };
-            if self.speed == SimSpeed::Paused {
-                // Still shown: commands may move the duck or change its lamp.
-                self.observe_paused();
-            } else {
-                self.step();
-            }
+            self.turn(changed);
             let now = Instant::now();
             // The mean of the periods: that of the rates would come out too high when steps jitter.
             took += (now.duration_since(last).as_secs_f32() - took) * 0.05;
@@ -458,10 +504,6 @@ impl SimTransport {
             }
         }
     }
-
-    fn observe_paused(&mut self) {
-        self.snapshot.link_poses = self.duck.simulator.link_poses();
-    }
 }
 
 const _: () = assert!(BEAK_LINK + 1 == LINK_POSES);
@@ -470,10 +512,15 @@ const _: () = assert!(BEAK_LINK + 1 == LINK_POSES);
 mod tests {
     use super::*;
     use crate::test_alloc::measured;
-    use crate::types::Emotion;
+    use crate::daemon::channels;
+    use crate::types::{Emotion, Stick};
 
     fn sim() -> SimTransport {
         SimTransport::new(Arc::default()).unwrap()
+    }
+
+    fn drive(x: f32) -> UiCmd {
+        UiCmd::Drive(Stick::now([x, 0., 0.], 0))
     }
 
     fn run(sim: &mut SimTransport, steps: usize) {
@@ -513,7 +560,7 @@ mod tests {
         run(&mut sim, 20);
         assert_eq!(sim.snapshot.mode, DuckMode::Stand);
         for _ in 0..10 {
-            sim.command(UiCmd::Drive([0.1, 0., 0.]));
+            sim.command(drive(0.1));
             run(&mut sim, 10);
         }
         assert_eq!(sim.snapshot.mode, DuckMode::Walk);
@@ -590,7 +637,7 @@ mod tests {
         run(&mut sim, 25);
         sim.emergency_stop();
         sim.command(UiCmd::Enable);
-        sim.command(UiCmd::Drive([0.1, 0., 0.]));
+        sim.command(drive(0.1));
         run(&mut sim, 10);
         assert_eq!((sim.snapshot.mode, sim.snapshot.stop), (DuckMode::EmergencyStop, Some(StopCause::Requested)));
         assert!((0..15).all(|i| sim.duck.robot.bus.joints.get(i).is_none_or(|servo| sim.duck.robot.bus.transport.goal(servo).is_none())));
@@ -598,6 +645,104 @@ mod tests {
         sim.command(UiCmd::Enable);
         run(&mut sim, 60);
         assert_eq!((sim.snapshot.mode, sim.snapshot.stop), (DuckMode::Stand, None));
+    }
+
+    fn has_torque(sim: &SimTransport) -> bool {
+        let bus = &sim.duck.robot.bus;
+        (0..15).any(|i| bus.joints.get(i).is_some_and(|servo| bus.transport.goal(servo).is_some()))
+    }
+
+    #[test]
+    fn nothing_but_init_takes_an_emergency_stop_back() {
+        // Also one that comes after a fall, whose cause the brain keeps instead.
+        for falls in [false, true] {
+            let mut sim = sim();
+            run(&mut sim, 25);
+            assert!(has_torque(&sim));
+            if falls {
+                sim.command(UiCmd::DropFront);
+                run(&mut sim, 60);
+                assert_eq!((sim.snapshot.stop, sim.snapshot.operator_stop), (Some(StopCause::Fell), OperatorStop::None));
+            }
+            sim.emergency_stop();
+            for command in [UiCmd::Skill(SkillRequest::StandUp), UiCmd::Reset, UiCmd::Skill(SkillRequest::StandUp), UiCmd::Enable, drive(0.1), UiCmd::WalkTo([1., 0.]), UiCmd::Relax] {
+                sim.command(command);
+                let refused = sim.snapshot.notice == Notice::Stopped;
+                assert_eq!(refused, command.moves(), "{command:?}");
+                for _ in 0..40 {
+                    sim.step();
+                    assert!(!has_torque(&sim), "{command:?}");
+                }
+                let s = &sim.snapshot;
+                assert_eq!((s.mode, s.stop, s.operator_stop, s.waypoint), (DuckMode::EmergencyStop, Some(StopCause::Requested), OperatorStop::Holds, None), "{command:?}");
+            }
+            // It lay limp for a while, so it is also put on its feet.
+            sim.command(UiCmd::Init);
+            sim.command(UiCmd::Reset);
+            run(&mut sim, 60);
+            assert_eq!((sim.snapshot.mode, sim.snapshot.stop, sim.snapshot.operator_stop), (DuckMode::Stand, None, OperatorStop::None));
+        }
+    }
+
+    #[test]
+    fn getting_up_mends_no_broken_servo() {
+        let mut sim = sim();
+        run(&mut sim, 25);
+        sim.command(UiCmd::ToggleServo(3));
+        run(&mut sim, 25);
+        let cause = sim.snapshot.stop;
+        assert!(sim.snapshot.mode == DuckMode::EmergencyStop && !matches!(cause, None | Some(StopCause::Fell)), "{cause:?}");
+        sim.command(UiCmd::Skill(SkillRequest::StandUp));
+        assert_eq!(sim.snapshot.notice, Notice::Stopped);
+        run(&mut sim, 5);
+        assert_eq!((sim.snapshot.stop, sim.getting_up), (cause, None));
+        // Servos that do not exist are left alone.
+        let mask = sim.duck.robot.bus.transport.disconnected_mask();
+        [0, 16, 255].into_iter().for_each(|id| sim.command(UiCmd::ToggleServo(id)));
+        assert_eq!(sim.duck.robot.bus.transport.disconnected_mask(), mask);
+    }
+
+    #[test]
+    fn a_paused_duck_shows_commands_at_once_and_rests_otherwise() {
+        let mut sim = sim();
+        run(&mut sim, 25);
+        let (mut worker, mut ends) = channels(DuckSource::Sim);
+        let mut turn = |sim: &mut SimTransport, worker: &mut crate::daemon::Worker, command: Option<UiCmd>| {
+            match command {
+                Some(command) => worker.send(command),
+                None => worker.emergency_stop(),
+            }
+            let step = sim.snapshot.step;
+            let changed = sim.take_commands(&mut ends);
+            sim.turn(changed);
+            assert_eq!(sim.snapshot.step, step + 1, "{command:?}");
+            let changed = sim.take_commands(&mut ends);
+            sim.turn(changed);
+            assert_eq!(sim.snapshot.step, step + 1, "nothing new after {command:?}");
+        };
+        turn(&mut sim, &mut worker, Some(UiCmd::Speed(SimSpeed::Paused)));
+        turn(&mut sim, &mut worker, None);
+        let stopped = |s: &DuckSnapshot| (s.mode, s.stop, s.operator_stop, s.limp) == (DuckMode::EmergencyStop, Some(StopCause::Requested), OperatorStop::Holds, true);
+        assert!(stopped(&sim.snapshot) && sim.snapshot.recovery == FallRecoveryBadge::Limp);
+        for command in [UiCmd::Skill(SkillRequest::StandUp), UiCmd::Reset, UiCmd::Enable, UiCmd::Speed(SimSpeed::Paused)] {
+            turn(&mut sim, &mut worker, Some(command));
+            assert!(stopped(&sim.snapshot), "{command:?}");
+        }
+        turn(&mut sim, &mut worker, Some(UiCmd::DropBack));
+        assert!(sim.snapshot.link_poses[0].pos[2] > 0.2 && sim.snapshot.fallen, "it hangs where it was put");
+        turn(&mut sim, &mut worker, Some(UiCmd::Init));
+        assert_eq!((sim.snapshot.stop, sim.snapshot.operator_stop), (None, OperatorStop::None));
+    }
+
+    #[test]
+    fn reset_centres_the_pose() {
+        let mut sim = sim();
+        for command in [UiCmd::Head([0.3; 4]), UiCmd::BodyPose([-0.02, 0.05, 0.05]), UiCmd::Beak(1.), UiCmd::Reset] {
+            sim.command(command);
+        }
+        assert_eq!((sim.head, sim.body, sim.beak), ([0.; 4], [0.; 3], 0.));
+        run(&mut sim, 30);
+        assert!(sim.snapshot.beak_open < 0.05);
     }
 
     #[test]

@@ -27,7 +27,7 @@ use fab_microduck::sim::{FootContact, LinkPose, LINK_POSES};
 use gauges::{DuckGauges, GaugesAction, Page};
 use link::{kind, SkillRequest};
 use scene::{DuckScene, DuckSceneAction, Picture, View3d};
-use types::{DuckSnapshot, DuckSource, Emotion, Feed, Notice, SimSpeed, UiCmd};
+use types::{DuckSnapshot, DuckSource, Emotion, Feed, Notice, OperatorStop, SimSpeed, Stick, UiCmd};
 
 app_main!(App);
 
@@ -95,10 +95,61 @@ fn drive_of(held: u8) -> [f32; 3] {
     sum
 }
 
+/// The drive keys that are held, each a bit as in [`DRIVE`].
+#[derive(Default)]
+struct Hands {
+    /// On the keyboard, and under a finger.
+    keys: u8,
+    pads: u8,
+    /// The duck was told to drive, and not yet to stand still.
+    drives: bool,
+    due: f64,
+    /// The duck's session that the keys were pressed in.
+    session: u32,
+}
+
+impl Hands {
+    fn held(&self) -> u8 {
+        self.keys | self.pads
+    }
+
+    fn clear(&mut self) {
+        (self.keys, self.pads, self.drives) = (0, 0, false);
+    }
+
+    /// Lets go of everything where the duck cannot be driven, and where it is another one or was away:
+    /// what was held then must be pressed again. A pad that is disabled meanwhile never tells that
+    /// the finger left it. Returns whether it let go.
+    fn follow(&mut self, duck: &DuckSnapshot) -> bool {
+        let ready = (duck.source == DuckSource::Sim || duck.connected) && duck.operator_stop == OperatorStop::None;
+        if ready && duck.session == self.session {
+            return false;
+        }
+        self.session = duck.session;
+        self.clear();
+        true
+    }
+
+    /// What to tell the duck now: the held keys again and again, and to stand still once after them.
+    fn drive(&mut self, now: f64) -> Option<Stick> {
+        let held = self.held();
+        if held == 0 {
+            self.due = 0.;
+            return std::mem::take(&mut self.drives).then(|| Stick::now([0.; 3], self.session));
+        }
+        if now < self.due {
+            return None;
+        }
+        (self.drives, self.due) = (true, now + DRIVE_EVERY);
+        Some(Stick::now(drive_of(held), self.session))
+    }
+}
+
 fn notice_text(notice: Notice, out: &mut String) {
     let _ = match notice {
         Notice::None => Ok(()),
         Notice::NeedsPolicy(skill) => write!(out, "The simulator cannot do the {} yet: it needs a trained policy.", skill_name(skill)),
+        Notice::Stopped => write!(out, "The duck is stopped and does not move. Press Init first."),
         Notice::MustStand => write!(out, "The duck must stand for that. Press Init, then Enable."),
         Notice::CannotGetUp => write!(out, "It could not get up by itself. Press Reset to put it on its feet."),
         Notice::ServoFault => write!(out, "A servo stopped working, see Servos. Press Init to go on."),
@@ -116,6 +167,7 @@ fn notice_text(notice: Notice, out: &mut String) {
         Notice::Connecting => write!(out, "Connecting…"),
         Notice::CannotReach => write!(out, "No answer from the robot. Trying again."),
         Notice::LinkLost => write!(out, "The link was lost. Trying again."),
+        Notice::NoState => write!(out, "The robot is there, but does not tell how it is."),
         Notice::WrongProtocol => write!(out, "What answers there does not speak this version of DuckLink."),
     };
 }
@@ -127,7 +179,11 @@ fn state_word(s: &DuckSnapshot, linked: bool) -> (&'static str, Vec4f) {
     const BUSY: Vec4f = Vec4f { x: 0.99, y: 0.76, z: 0.36, w: 1. };
     const BAD: Vec4f = Vec4f { x: 1., y: 0.50, z: 0.44, w: 1. };
     match s.mode {
+        // Before all else: a stop that the robot may not know of.
+        _ if s.operator_stop == OperatorStop::Unsent => ("Stop unsent", BAD),
+        _ if s.operator_stop == OperatorStop::Unconfirmed => ("Stopping?", BAD),
         _ if s.source == DuckSource::LiveLink && !s.connected => (if linked { "Connecting" } else { "Offline" }, QUIET),
+        _ if s.operator_stop == OperatorStop::Holds => ("E-STOP", BAD),
         // The brain stops for more than the red button: say what for.
         DuckMode::EmergencyStop => (match s.stop {
             Some(StopCause::Fell) => "Fallen",
@@ -164,11 +220,12 @@ pub struct App {
     /// The simulated duck as it stood at first.
     #[rust] standing: Option<([LinkPose; LINK_POSES], [FootContact; 8])>,
     #[rust] voice: Option<Voice>,
-    /// Drive keys held on the keyboard, and under a finger.
-    #[rust] keys: u8,
-    #[rust] pads: u8,
-    #[rust] drives: bool,
-    #[rust] drive_due: f64,
+    #[rust] hands: Hands,
+    #[rust] host: String,
+    /// The robot that was left while an emergency stop was on, and how far that had come.
+    #[rust] left_stopped: Option<(String, OperatorStop)>,
+    /// The app ends as soon as the link has stopped its robot.
+    #[rust] closes: bool,
     #[rust] numbers_due: f64,
     #[rust] page: Page,
     #[rust(2usize)] speed: usize,
@@ -217,28 +274,20 @@ impl App {
 
     /// Stops both ducks: whoever presses it does not look first at which one is shown.
     fn emergency_stop(&mut self) {
-        (self.keys, self.pads, self.drives) = (0, 0, false);
+        self.hands.clear();
         for worker in [&mut self.sim, &mut self.link].into_iter().flatten() {
             worker.emergency_stop();
         }
     }
 
     fn release_keys(&mut self) {
-        (self.keys, self.pads) = (0, 0);
+        (self.hands.keys, self.hands.pads) = (0, 0);
         self.drive(f64::INFINITY);
     }
 
-    /// Repeats the held keys, and stops once when they are let go.
     fn drive(&mut self, now: f64) {
-        let held = self.keys | self.pads;
-        if held == 0 {
-            if std::mem::take(&mut self.drives) {
-                self.drive_due = 0.;
-                self.send(UiCmd::Drive([0.; 3]));
-            }
-        } else if now >= self.drive_due {
-            (self.drives, self.drive_due) = (true, now + DRIVE_EVERY);
-            self.send(UiCmd::Drive(drive_of(held)));
+        if let Some(stick) = self.hands.drive(now) {
+            self.send(UiCmd::Drive(stick));
         }
     }
 
@@ -280,16 +329,36 @@ impl App {
         }
         self.disconnect(cx);
         self.own_notice.clear();
+        self.host.clone_from(&host);
         match Worker::spawn(&cx.thread_spawner(), "duck-link", DuckSource::LiveLink, move |ends| live::run(host, ends)) {
-            Ok(link) => self.link = Some(link),
+            Ok(mut link) => {
+                // Leaving a stopped robot does not take the stop back.
+                if self.left_stopped.take_if(|(host, _)| *host == self.host).is_some() {
+                    link.emergency_stop();
+                }
+                self.link = Some(link);
+            }
             Err(e) => self.own_notice = format!("The link cannot start: {e}"),
         }
     }
 
     fn disconnect(&mut self, cx: &mut Cx) {
         // Its thread stops the robot and ends by itself.
-        self.link = None;
+        if let Some(mut link) = self.link.take() {
+            if link.is_stopped() {
+                self.left_stopped = Some((self.host.clone(), link.latest().operator_stop));
+            }
+        }
         self.scene(cx, |cx, scene| scene.forget_picture(cx));
+    }
+
+    /// Ends the link before the app, and holds the app's end until that is done. Asked a second time,
+    /// the app goes at once.
+    fn holds_quit(&mut self) -> bool {
+        let Some(link) = self.link.as_ref().filter(|link| !self.closes && !link.has_ended()) else { return false };
+        link.quit();
+        self.closes = true;
+        true
     }
 
     fn scene<R>(&self, cx: &mut Cx, with: impl FnOnce(&mut Cx, &mut DuckScene) -> R) -> Option<R> {
@@ -331,10 +400,6 @@ impl App {
 
     fn next_frame(&mut self, cx: &mut Cx, now: f64) {
         self.frame = cx.new_next_frame();
-        self.drive(now);
-        for worker in [&mut self.sim, &mut self.link].into_iter().flatten() {
-            worker.flush();
-        }
         match self.worker().map(|worker| *worker.latest()) {
             // Without a link a standing duck is shown, not what the simulator's last did.
             None => {
@@ -350,11 +415,22 @@ impl App {
                 self.shown = snapshot;
             }
         }
+        // Before the next drive: the duck that was driven may have been away.
+        if self.hands.follow(&self.shown) {
+            if let Some(worker) = self.worker() {
+                worker.forget_drives();
+            }
+        }
+        self.drive(now);
+        for worker in [&mut self.sim, &mut self.link].into_iter().flatten() {
+            worker.flush();
+        }
+        let live = self.link.as_mut().is_some_and(|link| link.latest().connected);
+        let mut picture = None;
         while let Some(feed) = self.link.as_mut().and_then(Worker::take_feed) {
             match feed {
-                Feed::Camera(frame) if frame.is_whole() => {
-                    self.scene(cx, |cx, scene| scene.show_picture(cx, &frame, now));
-                }
+                // Only the newest is worth its upload.
+                Feed::Camera(frame) if live && frame.is_whole() => picture = Some(frame),
                 Feed::Mic(pcm) if self.listens && self.source == DuckSource::LiveLink => {
                     if let Some(voice) = &mut self.voice {
                         voice.hear(&pcm);
@@ -364,7 +440,14 @@ impl App {
             }
         }
         let shown = self.shown;
-        self.scene(cx, |cx, scene| scene.advance(cx, &shown, now));
+        self.scene(cx, |cx, scene| {
+            if let Some(picture) = &picture {
+                scene.show_picture(cx, picture, now);
+            } else if !live {
+                scene.forget_picture(cx);
+            }
+            scene.advance(cx, &shown, now)
+        });
         if now >= self.numbers_due {
             self.numbers_due = now + NUMBERS_EVERY;
             self.show(cx);
@@ -400,7 +483,17 @@ impl App {
         }
         self.ui.label(cx, ids!(vitals)).set_text(cx, &words);
         words.clear();
-        words.push_str(&self.own_notice);
+        // First what may still move, whichever duck is shown.
+        let told = self.link.as_mut().map(|link| link.latest().operator_stop);
+        words.push_str(match (told, &self.left_stopped) {
+            (Some(OperatorStop::Unsent), _) => "The robot does not know of the E-STOP yet: there is no link. It is told first when it answers.",
+            (Some(OperatorStop::Unconfirmed), _) => "The robot has not confirmed the E-STOP. Look at it before you go near.",
+            (None, Some((_, OperatorStop::None | OperatorStop::Unsent | OperatorStop::Unconfirmed))) => "The robot had not confirmed the E-STOP when you disconnected. Look at it, or connect again.",
+            _ => "",
+        });
+        if words.is_empty() {
+            words.push_str(&self.own_notice);
+        }
         if words.is_empty() {
             notice_text(shown.notice, &mut words);
         }
@@ -438,7 +531,7 @@ impl App {
             self.ui.button(cx, id).set_enabled(cx, sim);
         }
         for (i, (id, _, _)) in DRIVE.into_iter().enumerate() {
-            self.ui.button(cx, id).set_active(cx, (self.keys | self.pads) & 1 << i != 0);
+            self.ui.button(cx, id).set_active(cx, self.hands.held() & 1 << i != 0);
         }
         for (id, on) in [(ids!(balance), self.balance), (ids!(rays), self.rays), (ids!(listen), self.listens)] {
             self.ui.button(cx, id).set_active(cx, on);
@@ -463,10 +556,10 @@ impl MatchEvent for App {
         for (i, (id, _, _)) in DRIVE.into_iter().enumerate() {
             let button = self.ui.button(cx, id);
             if button.pressed(actions) {
-                self.pads |= 1 << i;
-                self.drive_due = 0.;
+                self.hands.pads |= 1 << i;
+                self.hands.due = 0.;
             } else if button.clicked(actions) || button.released(actions) {
-                self.pads &= !(1 << i);
+                self.hands.pads &= !(1 << i);
             }
         }
         if let Some(&(_, command)) = POWER.iter().chain(&SIM_COMMANDS).find(|(id, _)| clicked(cx, id)) {
@@ -500,7 +593,7 @@ impl MatchEvent for App {
             self.rays = !self.rays;
         } else if clicked(cx, ids!(listen)) {
             self.listens = !self.listens;
-        } else if clicked(cx, ids!(picture)) {
+        } else if self.saving.is_none() && clicked(cx, ids!(picture)) {
             self.own_notice.clear();
             match self.scene(cx, |cx, scene| scene.capture_eye(cx)) {
                 Some(Ok(Some(picture))) => self.save(cx, picture),
@@ -566,6 +659,9 @@ impl AppMain for App {
             }
             Event::AudioDevices(devices) => cx.use_audio_outputs(&devices.default_output()),
             Event::Signal => {
+                if self.closes && self.link.as_ref().is_none_or(Worker::has_ended) {
+                    cx.quit();
+                }
                 if let Some(Some(done)) = self.scene(cx, |cx, scene| scene.take_capture(cx)) {
                     match done {
                         Ok(picture) => self.save(cx, picture),
@@ -573,27 +669,37 @@ impl AppMain for App {
                     }
                 }
             }
+            // Nothing waits here: the screen goes on until the link's thread signals its end.
+            Event::QuitRequested(quit) => {
+                if self.holds_quit() {
+                    quit.handled.set(true);
+                }
+            }
+            Event::WindowCloseRequested(close) => {
+                if self.holds_quit() {
+                    close.accept_close.set(false);
+                }
+            }
             // Works in the text field too.
             Event::KeyDown(key) if key.key_code == KeyCode::Escape => self.emergency_stop(),
-            Event::KeyDown(key) if !cx.text_input_has_focus() && !(key.modifiers.control || key.modifiers.logo || key.modifiers.alt) => {
+            // A key that only repeats was pressed before, perhaps before a stop or for another duck.
+            Event::KeyDown(key) if !key.is_repeat && !cx.text_input_has_focus() && !(key.modifiers.control || key.modifiers.logo || key.modifiers.alt) => {
                 if let Some(i) = DRIVE.iter().position(|(_, code, _)| *code == key.key_code) {
-                    if self.keys & 1 << i == 0 {
-                        self.drive_due = 0.;
-                    }
-                    self.keys |= 1 << i;
+                    self.hands.due = 0.;
+                    self.hands.keys |= 1 << i;
                 }
             }
             Event::KeyUp(key) => {
                 if let Some(i) = DRIVE.iter().position(|(_, code, _)| *code == key.key_code) {
-                    self.keys &= !(1 << i);
+                    self.hands.keys &= !(1 << i);
                 }
             }
             // The key-up would go to another window.
             Event::WindowLostFocus(_) | Event::Pause | Event::Background => self.release_keys(),
             Event::Shutdown => {
-                for worker in [self.link.take(), self.sim.take()].into_iter().flatten() {
-                    worker.quit();
-                }
+                // Dropped, their threads end by themselves. A robot whose link had no time to stop it
+                // does so by its own deadman.
+                (self.link, self.sim) = (None, None);
             }
             _ => {}
         }
@@ -617,6 +723,48 @@ mod tests {
     }
 
     #[test]
+    fn what_was_held_when_the_robot_left_must_be_pressed_again() {
+        let mut duck = DuckSnapshot::new(DuckSource::LiveLink);
+        let (mut hands, mut now) = (Hands::default(), 0.);
+        // One frame: what goes out in it.
+        let mut frame = |hands: &mut Hands, duck: &DuckSnapshot| {
+            now += 0.1;
+            hands.follow(duck);
+            hands.drive(now).map(|stick| (stick.speeds, stick.session))
+        };
+        let forward = [FORWARD_M_S, 0., 0.];
+        // Pressed before the robot answers.
+        hands.keys = 1;
+        assert_eq!(frame(&mut hands, &duck), None);
+        (duck.connected, duck.session) = (true, 1);
+        assert_eq!(frame(&mut hands, &duck), None);
+        hands.pads = 1;
+        assert_eq!(frame(&mut hands, &duck), Some((forward, 1)));
+        // It leaves, and the pad never tells that it was let go.
+        duck.connected = false;
+        assert_eq!(frame(&mut hands, &duck), None);
+        (duck.connected, duck.session) = (true, 2);
+        (0..5).for_each(|_| assert_eq!(frame(&mut hands, &duck), None));
+        hands.pads = 1;
+        assert_eq!(frame(&mut hands, &duck), Some((forward, 2)));
+        // It was away for less than a frame.
+        duck.session = 3;
+        (0..5).for_each(|_| assert_eq!(frame(&mut hands, &duck), None));
+        // A stop lets go too; only a new press after Init counts.
+        hands.pads = 1;
+        assert_eq!(frame(&mut hands, &duck), Some((forward, 3)));
+        duck.operator_stop = OperatorStop::Holds;
+        assert_eq!(frame(&mut hands, &duck), None);
+        duck.operator_stop = OperatorStop::None;
+        assert_eq!(frame(&mut hands, &duck), None);
+        hands.keys = 1;
+        assert_eq!(frame(&mut hands, &duck), Some((forward, 3)));
+        hands.keys = 0;
+        assert_eq!(frame(&mut hands, &duck), Some(([0.; 3], 3)));
+        assert_eq!(frame(&mut hands, &duck), None);
+    }
+
+    #[test]
     fn a_stop_and_a_fall_are_what_the_badge_says_first() {
         let mut s = DuckSnapshot::new(DuckSource::Sim);
         (s.mode, s.fallen) = (DuckMode::Walk, true);
@@ -627,5 +775,9 @@ mod tests {
         assert_eq!(state_word(&s, false).0, "Fallen");
         s.source = DuckSource::LiveLink;
         assert_eq!((state_word(&s, false).0, state_word(&s, true).0), ("Offline", "Connecting"), "an old state is not shown as the robot's");
+        s.operator_stop = OperatorStop::Unsent;
+        assert_eq!(state_word(&s, true).0, "Stop unsent");
+        (s.connected, s.operator_stop, s.mode) = (true, OperatorStop::Holds, DuckMode::Stand);
+        assert_eq!(state_word(&s, true).0, "E-STOP");
     }
 }

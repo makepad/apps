@@ -4,7 +4,8 @@
 //! snapshot for it. The numbers are written into one string that is used again.
 use crate::daemon::world::PADS;
 use crate::link::TOF_ZONES;
-use crate::types::{tof_is_usable, DuckSnapshot, DuckSource, Emotion, FallRecoveryBadge, HISTORY};
+use crate::types::{tof_is_usable, DuckSnapshot, DuckSource, Emotion, FallRecoveryBadge, OperatorStop, HISTORY};
+use fab_microduck::behavior::{DuckMode, StopCause};
 use fab_microduck::dynamixel::{hardware_error, ServoHealth};
 use fab_microduck::SERVOS;
 use makepad_widgets::*;
@@ -116,6 +117,22 @@ fn lean([w, x, y, z]: [f32; 4]) -> [f32; 2] {
     [(2. * (w * x + y * z)).atan2(1. - 2. * (x * x + y * y)), (2. * (w * y - z * x)).clamp(-1., 1.).asin()]
 }
 
+fn stop_words(s: &DuckSnapshot) -> &'static str {
+    match (s.operator_stop, s.stop) {
+        (OperatorStop::Unsent, _) => "robot not told yet",
+        (OperatorStop::Unconfirmed, _) => "robot has not confirmed",
+        (_, Some(StopCause::Requested)) => "requested",
+        (_, Some(StopCause::Fell)) => "fell",
+        (_, Some(StopCause::ServoLost)) => "servo lost",
+        (_, Some(StopCause::ServoFault)) => "servo fault",
+        (_, Some(StopCause::ImuLost)) => "imu lost",
+        (_, Some(StopCause::PolicyFailed)) => "policy failed",
+        // A robot does not say why.
+        (_, None) if s.mode == DuckMode::EmergencyStop => "yes",
+        (_, None) => "no",
+    }
+}
+
 fn fault(servo: &ServoHealth) -> &'static str {
     match servo.hw_error {
         _ if !servo.online => "No answer",
@@ -184,10 +201,7 @@ impl DuckGauges {
         at = self.fact(cx, at, "Last step late by", format_args!("{:.0} µs", s.jitter_us));
         at = self.fact(cx, at, "Missed steps", format_args!("{}", s.missed_ticks));
         at = self.fact(cx, at, "Legs", format_args!("{}", s.mode.name()));
-        at = match s.stop {
-            Some(cause) => self.fact(cx, at, "Stopped", format_args!("{}", cause.name().replace('_', " "))),
-            None => self.fact(cx, at, "Stopped", format_args!("no")),
-        };
+        at = self.fact(cx, at, "Stopped", format_args!("{}", stop_words(&s)));
         at = match s.recovery {
             FallRecoveryBadge::Armed => self.fact(cx, at, "Fall guard", format_args!("armed")),
             FallRecoveryBadge::Limp => self.fact(cx, at, "Fall guard", format_args!("limp")),
@@ -244,7 +258,11 @@ impl DuckGauges {
                 // Rounded first, so that nothing reads as -0.00.
                 let torque = (servo.torque_nm * 100.).round() / 100. + 0.;
                 self.text(cx, at + dvec2(120., 0.), QUIET, format_args!("{torque:.2} Nm"));
-                self.text(cx, at + dvec2(178., 0.), QUIET, format_args!("{:.0} °C", servo.temp_c));
+                // Zero is a servo that was not measured.
+                match servo.temp_c {
+                    0. => self.text(cx, at + dvec2(178., 0.), QUIET, format_args!("--")),
+                    temp => self.text(cx, at + dvec2(178., 0.), QUIET, format_args!("{temp:.0} °C")),
+                }
                 // A robot that does not tell its servos' voltage sends none.
                 if servo.voltage_v > 0. {
                     self.text(cx, at + dvec2(216., 0.), QUIET, format_args!("{:.1} V", servo.voltage_v));
@@ -407,5 +425,17 @@ mod tests {
             let [r, p] = lean(quat);
             assert!((r - roll).abs() < 1e-5 && (p - pitch).abs() < 1e-5, "{quat:?}: {r} {p}");
         }
+    }
+
+    #[test]
+    fn a_stopped_duck_never_reads_as_not_stopped() {
+        let mut s = DuckSnapshot::new(DuckSource::LiveLink);
+        assert_eq!(stop_words(&s), "no");
+        s.mode = DuckMode::EmergencyStop;
+        assert_eq!(stop_words(&s), "yes");
+        s.stop = Some(StopCause::Requested);
+        assert_eq!(stop_words(&s), "requested");
+        s.operator_stop = OperatorStop::Unsent;
+        assert_eq!(stop_words(&s), "robot not told yet");
     }
 }

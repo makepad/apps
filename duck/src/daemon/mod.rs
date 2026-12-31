@@ -6,18 +6,19 @@ pub mod sim;
 pub mod tof;
 pub mod world;
 
-use crate::types::{DuckSnapshot, DuckSource, Feed, UiCmd};
+use crate::types::{DuckSnapshot, DuckSource, Feed, OperatorStop, UiCmd};
 use makepad_lock_free::{ring, triple_buffer, Consumer, Producer, Reader, Writer};
-use makepad_widgets::makepad_platform::thread::{SpawnError, TaskHandle, ThreadOptions, ThreadSpawner};
+use makepad_widgets::makepad_platform::thread::{SignalToUI, SpawnError, ThreadOptions, ThreadSpawner};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 /// Asked for from the screen, seen by the worker in its next step whatever its ring holds.
 #[derive(Default)]
 pub struct Control {
     pub quit: AtomicBool,
     pub emergency_stop: AtomicBool,
+    /// The worker's answer to `quit`: its thread has nothing left to do.
+    pub ended: AtomicBool,
 }
 
 /// The worker's side.
@@ -49,7 +50,8 @@ impl Ends {
     }
 }
 
-/// The screen's side of a running duck. Dropping it ends the thread.
+/// The screen's side of a running duck. Dropping it tells the thread to end, which it does by itself:
+/// the screen never waits for it.
 pub struct Worker {
     commands: Producer<UiCmd>,
     /// Commands that found the ring full, in their order.
@@ -57,7 +59,6 @@ pub struct Worker {
     snapshots: Reader<DuckSnapshot>,
     feed: Consumer<Feed>,
     control: Arc<Control>,
-    task: Option<TaskHandle<()>>,
 }
 
 pub fn channels(source: DuckSource) -> (Worker, Ends) {
@@ -67,14 +68,28 @@ pub fn channels(source: DuckSource) -> (Worker, Ends) {
     let (feed, fed) = ring(16);
     let control = Arc::new(Control::default());
     let ends = Ends { commands: taken, snapshots: writer, feed, control: control.clone() };
-    (Worker { commands, waiting: Vec::new(), snapshots, feed: fed, control, task: None }, ends)
+    (Worker { commands, waiting: Vec::new(), snapshots, feed: fed, control }, ends)
 }
 
 impl Worker {
     pub fn spawn(spawner: &ThreadSpawner, name: &str, source: DuckSource, run: impl FnOnce(Ends) + Send + 'static) -> Result<Self, SpawnError> {
-        let (mut worker, ends) = channels(source);
+        /// Set however the thread ends.
+        struct Ended(Arc<Control>);
+        impl Drop for Ended {
+            fn drop(&mut self) {
+                self.0.ended.store(true, Ordering::Release);
+                SignalToUI::set_ui_signal();
+            }
+        }
+        let (worker, ends) = channels(source);
         let options = ThreadOptions { name: Some(name.into()), ..Default::default() };
-        worker.task = Some(spawner.spawn_worker(options, move || run(ends))?);
+        let ended = Ended(worker.control.clone());
+        spawner
+            .spawn_worker(options, move || {
+                let _ended = ended;
+                run(ends);
+            })?
+            .detach();
         Ok(worker)
     }
 
@@ -93,6 +108,16 @@ impl Worker {
         self.waiting.drain(..sent);
     }
 
+    /// Drops the drive commands that wait for room; those in the ring are dropped by their session.
+    pub fn forget_drives(&mut self) {
+        self.waiting.retain(|kept| !matches!(kept, UiCmd::Drive(_)));
+    }
+
+    /// The operator stopped this duck and has not taken it back.
+    pub fn is_stopped(&mut self) -> bool {
+        self.control.emergency_stop.load(Ordering::Acquire) || self.latest().operator_stop != OperatorStop::None
+    }
+
     pub fn emergency_stop(&mut self) {
         self.waiting.clear();
         self.control.emergency_stop.store(true, Ordering::Release);
@@ -106,37 +131,40 @@ impl Worker {
         self.feed.pop()
     }
 
-    /// Ends the thread before the app goes, so that a link can still stop its robot. It has a moment
-    /// for that; the robot's own deadman covers one that takes longer.
-    pub fn quit(self) {
+    /// Tells the thread to end. A link first stops its robot; see [`Self::has_ended`].
+    pub fn quit(&self) {
         self.control.quit.store(true, Ordering::Release);
-        let deadline = Instant::now() + Duration::from_millis(150);
-        while self.task.as_ref().is_some_and(|task| !task.is_finished()) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(2));
-        }
+    }
+
+    /// The screen is signalled when this turns true.
+    pub fn has_ended(&self) -> bool {
+        self.control.ended.load(Ordering::Acquire)
     }
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        self.control.quit.store(true, Ordering::Release);
+        self.quit();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::Stick;
 
     #[test]
     fn an_emergency_stop_passes_a_full_ring_and_forgets_what_came_before() {
         let (mut worker, mut ends) = channels(DuckSource::Sim);
-        for i in 0..200 {
-            worker.send(UiCmd::Drive([i as f32, 0., 0.]));
-        }
-        assert_eq!(worker.waiting, [UiCmd::Drive([199., 0., 0.])], "only the newest drive waits");
+        let drives: Vec<_> = (0..200).map(|i| UiCmd::Drive(Stick::now([i as f32, 0., 0.], 0))).collect();
+        drives.iter().for_each(|drive| worker.send(*drive));
+        assert_eq!(worker.waiting, drives[199..], "only the newest drive waits");
+        worker.forget_drives();
+        assert!(worker.waiting.is_empty());
         worker.send(UiCmd::Init);
         assert!(!ends.take_emergency_stop());
         worker.emergency_stop();
+        assert!(worker.is_stopped(), "before its thread has seen it");
         assert!(ends.take_emergency_stop());
         worker.flush();
         assert_eq!(ends.commands.pop(), None);

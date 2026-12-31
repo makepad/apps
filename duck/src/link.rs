@@ -5,6 +5,7 @@
 //! last, in rad. This file uses `std` alone: the bridge on the robot is built from it too.
 
 use std::fmt;
+use std::io::{ErrorKind, Read, Write};
 
 pub const VERSION: u8 = 1;
 /// The most a frame may carry: a 640x480 picture and room to spare.
@@ -88,8 +89,13 @@ pub struct CameraFrame {
 impl CameraFrame {
     /// The picture's bytes fit its size, and it has any.
     pub fn is_whole(&self) -> bool {
-        !self.rgb.is_empty() && self.rgb.len() == usize::from(self.width) * usize::from(self.height) * 3
+        !self.rgb.is_empty() && picture_bytes(self.width, self.height) == Some(self.rgb.len())
     }
+}
+
+/// How many bytes a picture of this size has, where that can be counted at all.
+fn picture_bytes(width: u16, height: u16) -> Option<usize> {
+    usize::from(width).checked_mul(usize::from(height))?.checked_mul(3)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -196,9 +202,19 @@ impl Message {
         }
     }
 
-    /// Adds the message's frame to `out`.
-    pub fn encode_into(&self, out: &mut Vec<u8>) {
+    /// Adds the message's frame to `out`. One that the other side would have to refuse, for its
+    /// length or a value out of range, is left out, and the answer is false.
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> bool {
         let start = out.len();
+        let fits = match self {
+            Self::Camera(frame) => frame.is_whole() && frame.rgb.len() <= MAX_PAYLOAD - 4,
+            Self::Mic16k(pcm) | Self::Speaker24k(pcm) => pcm.len() <= MAX_PAYLOAD / 2,
+            Self::Beak(open) => (0. ..=1.).contains(open),
+            _ => true,
+        };
+        if !fits {
+            return false;
+        }
         out.extend_from_slice(&[b'D', b'K', VERSION, self.kind(), 0, 0, 0, 0]);
         match self {
             Self::State(s) => {
@@ -230,6 +246,7 @@ impl Message {
         }
         let len = (out.len() - start - HEADER) as u32;
         out[start + 4..start + HEADER].copy_from_slice(&len.to_le_bytes());
+        true
     }
 
     fn decode(kind: u8, payload: &[u8]) -> Result<Self, LinkError> {
@@ -255,7 +272,7 @@ impl Message {
             kind::DRIVE => input.floats().map(Self::Drive),
             kind::HEAD => input.floats().map(Self::Head),
             kind::BODY_POSE => input.floats().map(Self::BodyPose),
-            kind::BEAK => input.floats().map(|[open]| Self::Beak(open)),
+            kind::BEAK => input.floats().filter(|[open]| (0. ..=1.).contains(open)).map(|[open]| Self::Beak(open)),
             kind::SKILL => input.byte().and_then(|i| SkillRequest::ALL.get(usize::from(i)).copied()).map(Self::Skill),
             kind::FLASHLIGHT => input.bytes().map(Self::Flashlight),
             kind::QUACK => Some(Self::Quack),
@@ -325,8 +342,11 @@ impl Payload<'_> {
 
     fn camera(&mut self) -> Option<CameraFrame> {
         let (width, height) = (self.u16()?, self.u16()?);
-        let frame = CameraFrame { width, height, rgb: std::mem::take(&mut self.0).to_vec() };
-        frame.is_whole().then_some(frame)
+        // Before the copy: a frame that is not what it says costs nothing.
+        if self.0.is_empty() || picture_bytes(width, height) != Some(self.0.len()) {
+            return None;
+        }
+        Some(CameraFrame { width, height, rgb: std::mem::take(&mut self.0).to_vec() })
     }
 
     fn pcm(&mut self) -> Option<Vec<i16>> {
@@ -373,6 +393,63 @@ impl FrameReader {
         let message = Message::decode(kind, payload)?;
         self.taken += HEADER + len;
         Ok(Some(message))
+    }
+}
+
+/// Frames on their way into a socket that never blocks: what it does not take now waits here.
+#[derive(Default)]
+pub struct Outbox {
+    pub bytes: Vec<u8>,
+    /// Up to here the socket took them.
+    pub sent: usize,
+}
+
+impl Outbox {
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    pub fn push(&mut self, message: &Message) {
+        message.encode_into(&mut self.bytes);
+    }
+
+    /// Writes what the socket takes without waiting. Returns whether it took any.
+    pub fn flush(&mut self, to: &mut impl Write) -> std::io::Result<bool> {
+        let before = self.sent;
+        while self.sent < self.bytes.len() {
+            match to.write(&self.bytes[self.sent..]) {
+                Ok(0) => return Err(ErrorKind::WriteZero.into()),
+                Ok(len) => self.sent += len,
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(self.sent > before),
+                Err(error) => return Err(error),
+            }
+        }
+        let wrote = self.sent > before;
+        self.bytes.clear();
+        self.sent = 0;
+        Ok(wrote)
+    }
+}
+
+/// What a socket that never blocks had to give.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Heard {
+    Nothing,
+    Bytes,
+    End,
+}
+
+/// Reads once into `reader`, by way of `input`.
+pub fn hear(from: &mut impl Read, input: &mut [u8], reader: &mut FrameReader) -> std::io::Result<Heard> {
+    match from.read(input) {
+        Ok(0) => Ok(Heard::End),
+        Ok(len) => {
+            reader.push(&input[..len]);
+            Ok(Heard::Bytes)
+        }
+        Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => Ok(Heard::Nothing),
+        Err(error) => Err(error),
     }
 }
 
@@ -453,12 +530,16 @@ mod tests {
             (kind::SKILL, &[6]),
             (kind::MIC, &[1, 2, 3]),
             (kind::BEAK, &f32::NAN.to_le_bytes()),
+            (kind::BEAK, &1.01f32.to_le_bytes()),
+            (kind::BEAK, &(-0.01f32).to_le_bytes()),
             (kind::DRIVE, &[0; 11]),
             (kind::DRIVE, &[0; 13]),
             // 2 x 1 pixels with a byte too few, one too many, and a picture of nothing.
             (kind::CAMERA, &[2, 0, 1, 0, 9, 9, 9, 9, 9]),
             (kind::CAMERA, &[2, 0, 1, 0, 9, 9, 9, 9, 9, 9, 9]),
             (kind::CAMERA, &[0, 0, 0, 0]),
+            // 65535 x 65535 pixels are more bytes than 32 bits count.
+            (kind::CAMERA, &[255, 255, 255, 255, 9, 9, 9]),
         ] {
             assert_eq!(read(&frame(kind, payload)), Err(LinkError::Malformed(kind)), "{payload:?}");
         }
@@ -473,5 +554,21 @@ mod tests {
                 assert_eq!(read(&short), Err(LinkError::Malformed(message.kind())));
             }
         }
+    }
+
+    #[test]
+    fn what_the_other_side_would_refuse_is_not_sent() {
+        let mut wire = Vec::new();
+        for message in [
+            Message::Beak(1.5),
+            Message::Beak(f32::NAN),
+            Message::Mic16k(vec![0; MAX_PAYLOAD / 2 + 1]),
+            Message::Camera(CameraFrame { width: 2, height: 1, rgb: vec![0; 5] }),
+            Message::Camera(CameraFrame { width: 1000, height: 400, rgb: vec![0; 1_200_000] }),
+        ] {
+            assert!(!message.encode_into(&mut wire) && wire.is_empty(), "{:#x}", message.kind());
+        }
+        assert!(Message::Mic16k(vec![0; MAX_PAYLOAD / 2]).encode_into(&mut wire));
+        assert!(read(&wire).unwrap().is_some());
     }
 }

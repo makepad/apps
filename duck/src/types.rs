@@ -5,6 +5,7 @@ use fab_microduck::dynamixel::{BusStats, ServoHealth};
 use fab_microduck::imu::ImuSample;
 use fab_microduck::sim::{FootContact, LinkPose, LINK_POSES};
 use fab_microduck::{JOINTS, SERVOS};
+use std::time::Instant;
 
 /// A duck that heard no drive command for this long stops walking.
 pub const DEADMAN_MS: u64 = 500;
@@ -63,6 +64,8 @@ pub enum Notice {
     None,
     /// The skill needs a trained policy, which the simulator does not have.
     NeedsPolicy(SkillRequest),
+    /// The operator's stop holds: nothing moves before Init.
+    Stopped,
     /// The duck must stand for this skill.
     MustStand,
     /// It could not get up by itself.
@@ -73,8 +76,22 @@ pub enum Notice {
     Connecting,
     CannotReach,
     LinkLost,
+    /// The link is there, but the robot tells no state.
+    NoState,
     /// What answered does not speak DuckLink, or another version of it.
     WrongProtocol,
+}
+
+/// How far the operator's emergency stop is. Only Init takes it back.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OperatorStop {
+    #[default]
+    None,
+    /// The robot was not told yet: there is no link.
+    Unsent,
+    /// It was told, and has not said that it stopped.
+    Unconfirmed,
+    Holds,
 }
 
 /// The newest state of a duck, whichever it is.
@@ -104,6 +121,7 @@ pub struct DuckSnapshot {
     pub picked_up: bool,
     pub mode: DuckMode,
     pub stop: Option<StopCause>,
+    pub operator_stop: OperatorStop,
     pub recovery: FallRecoveryBadge,
     pub skill: Option<SkillRequest>,
     pub notice: Notice,
@@ -123,6 +141,8 @@ pub struct DuckSnapshot {
     pub waypoint: Option<[f32; 2]>,
     pub ball: [f32; 3],
     pub connected: bool,
+    /// Counts the times a robot began to answer. A stick held since before does not count for it.
+    pub session: u32,
 }
 const _: () = assert!(size_of::<DuckSnapshot>() <= 8192 && !std::mem::needs_drop::<DuckSnapshot>());
 
@@ -149,6 +169,7 @@ impl DuckSnapshot {
             picked_up: false,
             mode: DuckMode::Limp,
             stop: None,
+            operator_stop: OperatorStop::None,
             recovery: FallRecoveryBadge::Armed,
             skill: None,
             notice: Notice::None,
@@ -164,6 +185,7 @@ impl DuckSnapshot {
             waypoint: None,
             ball: [0.; 3],
             connected: false,
+            session: 0,
         }
     }
 
@@ -206,8 +228,7 @@ pub enum UiCmd {
     Init,
     Enable,
     Relax,
-    /// Forward, left (m/s), turning left (rad/s). Repeated while it is meant.
-    Drive([f32; 3]),
+    Drive(Stick),
     /// Neck, pitch, yaw, roll, rad.
     Head([f32; 4]),
     /// Height offset (m), roll, pitch (rad).
@@ -228,6 +249,33 @@ pub enum UiCmd {
     DropPerMille(u16),
     /// Pulls the servo's cable, or plugs it in again.
     ToggleServo(u8),
+}
+
+impl UiCmd {
+    /// The duck pushes or walks for this one, so an emergency stop forbids it.
+    pub fn moves(self) -> bool {
+        match self {
+            Self::Drive(stick) => stick.speeds != [0.; 3],
+            Self::Enable | Self::Head(_) | Self::BodyPose(_) | Self::Beak(_) | Self::Skill(_) | Self::WalkTo(_) => true,
+            _ => false,
+        }
+    }
+}
+
+/// How the drive stick was held at one moment. Repeated while it is meant.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stick {
+    /// Forward, left (m/s), turning left (rad/s).
+    pub speeds: [f32; 3],
+    pub at: Instant,
+    /// The [`DuckSnapshot::session`] that whoever held it saw.
+    pub session: u32,
+}
+
+impl Stick {
+    pub fn now(speeds: [f32; 3], session: u32) -> Self {
+        Self { speeds, at: Instant::now(), session }
+    }
 }
 
 /// What a worker hands over besides snapshots.

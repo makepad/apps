@@ -203,6 +203,12 @@ const EYE_M: [f64; 3] = [0.047, 0., 0.024];
 const EYE_FIELD: f32 = 52.;
 const EYE_SIZE: Vec2d = Vec2d { x: 240., y: 135. };
 
+/// The most of [`EYE_SIZE`] that a picture of this shape can fill.
+fn fit_eye(width: usize, height: usize) -> Vec2d {
+    let size = dvec2(width as f64, height as f64);
+    size * (EYE_SIZE.x / size.x).min(EYE_SIZE.y / size.y)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum View3d {
     /// From behind, turning with nothing but moving with the duck.
@@ -269,9 +275,31 @@ pub struct Picture {
 /// 12, whatever the display's rate.
 struct Glide {
     from: [LinkPose; LINK_POSES],
+    to: [LinkPose; LINK_POSES],
     now: [LinkPose; LINK_POSES],
     since: f64,
+    /// How long one glide lasts: the usual time between two new poses, as the display sees them.
     takes: f64,
+}
+
+impl Glide {
+    fn at(poses: &[LinkPose; LINK_POSES], now: f64) -> Self {
+        Self { from: *poses, to: *poses, now: *poses, since: now, takes: 0.02 }
+    }
+
+    /// Moves on to `now`, and from there towards the new poses, if any came. Going first to where
+    /// the last ones led matters: at 50 frames a second and fewer, every frame brings new ones.
+    /// Returns whether it is still under way.
+    fn advance(&mut self, new: Option<&[LinkPose; LINK_POSES]>, now: f64) -> bool {
+        let part = ((now - self.since) / self.takes).clamp(0., 1.);
+        for (shown, (from, to)) in self.now.iter_mut().zip(self.from.iter().zip(&self.to)) {
+            *shown = between(from, to, part);
+        }
+        let Some(to) = new else { return part < 1. };
+        self.takes += ((now - self.since).clamp(0.01, 0.1) - self.takes) * 0.1;
+        (self.from, self.to, self.since) = (self.now, *to, now);
+        true
+    }
 }
 
 #[derive(Script, Widget)]
@@ -334,22 +362,17 @@ impl ScriptHook for DuckScene {
 impl DuckScene {
     /// Takes the newest state and moves the drawn duck on. Returns whether it still moves.
     pub fn advance(&mut self, cx: &mut Cx, snapshot: &DuckSnapshot, now: f64) -> bool {
-        let glide = self.glide.get_or_insert(Glide { from: snapshot.link_poses, now: snapshot.link_poses, since: now, takes: 0.02 });
+        let glide = self.glide.get_or_insert_with(|| Glide::at(&snapshot.link_poses, now));
         let is_new = snapshot.step != self.snapshot.step || snapshot.source != self.snapshot.source;
         if is_new {
-            glide.takes = (now - glide.since).clamp(0.01, 0.1);
-            (glide.from, glide.since) = (glide.now, now);
             self.snapshot = *snapshot;
         }
-        let part = ((now - glide.since) / glide.takes).clamp(0., 1.);
-        for i in 0..LINK_POSES {
-            glide.now[i] = between(&glide.from[i], &self.snapshot.link_poses[i], part);
-        }
+        let glides = glide.advance(is_new.then_some(&self.snapshot.link_poses), now);
         let duck = narrow(glide.now[0].pos);
         let to = vec3(duck.x, duck.y, 0.) - self.followed;
         // Far away it is a reset or another duck, not a walk.
         self.followed += if to.length() > 0.5 { to } else { to * 0.12 };
-        let moves = is_new || part < 1. || to.length() > 1e-4;
+        let moves = glides || to.length() > 1e-4;
         if moves {
             self.area.redraw(cx);
         }
@@ -381,8 +404,9 @@ impl DuckScene {
 
     /// The robot is gone, and its picture with it.
     pub fn forget_picture(&mut self, cx: &mut Cx) {
-        self.live_size = None;
-        self.area.redraw(cx);
+        if self.live_size.take().is_some() {
+            self.area.redraw(cx);
+        }
     }
 
     /// Asks for what the head camera sees now. A robot's picture is there at once; the simulator's
@@ -393,6 +417,10 @@ impl DuckScene {
             let TextureFormat::VecBGRAu8_32 { data: Some(pixels), .. } = self.live_texture.get_format(cx) else { return Err(ReadbackError::NotRendered) };
             let rgba = pixels.iter().flat_map(|&pixel| { let [a, r, g, b] = pixel.to_be_bytes(); [r, g, b, a] }).collect();
             return Ok(Some(Picture { width, height, rgba }));
+        }
+        // One at a time: a second ticket would leave the first one's picture with the GPU for good.
+        if self.asked.is_some() {
+            return Ok(None);
         }
         self.asked = Some(self.eye_texture.read_back(cx, ReadbackRequest { next_render: false })?);
         Ok(None)
@@ -567,7 +595,7 @@ impl DuckScene {
             }
             Some((width, height)) => {
                 let _ = write!(self.caption, "Head camera  ·  {width}×{height}  ·  {:.0} fps", self.live_fps);
-                Some(dvec2(EYE_SIZE.y * width as f64 / height as f64, EYE_SIZE.y))
+                Some(fit_eye(width, height))
             }
             None => {
                 let _ = write!(self.caption, "Head camera  ·  no picture yet");
@@ -581,11 +609,11 @@ impl DuckScene {
         if scale < 0.4 {
             return;
         }
-        if scale < 0.9 {
+        let shown = size.unwrap_or(EYE_SIZE) * scale;
+        if shown.x < EYE_SIZE.x * 0.9 {
             // Only what it is: the rest would not fit under it.
             self.caption.truncate("Head camera".len());
         }
-        let shown = size.unwrap_or(EYE_SIZE) * scale;
         let frame = Rect { pos: scene.pos + scene.size - shown - dvec2(14. + 2. * EDGE, 14. + EDGE + CAPTION), size: shown + dvec2(2. * EDGE, EDGE + CAPTION) };
         self.draw_frame.draw_abs(cx, frame);
         if size.is_some() {
@@ -708,5 +736,43 @@ mod tests {
         let half = between(&a, &b, 0.5);
         assert!((half.pos[0] - 0.5).abs() < 1e-12 && (half.quat[3] - 0.05f64.sin()).abs() < 1e-9, "{half:?}");
         assert!((turn(between(&a, &b, 1.).quat, [1., 0., 0.])[1] - 0.2f64.sin()).abs() < 1e-9);
+    }
+
+    /// Shows a body that walks at 1 m/s, its poses coming at 50 Hz, on a display of `fps`.
+    #[test]
+    fn a_walking_duck_moves_in_every_frame_at_any_rate() {
+        let poses = |x: f64| [LinkPose { pos: [x, 0., 0.], quat: [1., 0., 0., 0.] }; LINK_POSES];
+        for fps in [12., 16., 30., 50., 60., 120.] {
+            let mut glide = Glide::at(&poses(0.), 0.);
+            let (mut seen, mut last) = (0, 0.);
+            for frame in 1..=(2. * fps) as u32 {
+                let now = f64::from(frame) / fps;
+                let step = (now * 50. + 1e-6) as u32;
+                let new = (step != seen).then(|| poses(f64::from(step) * 0.02));
+                seen = step;
+                assert!(glide.advance(new.as_ref(), now));
+                let x = glide.now[0].pos[0];
+                if now > 0.5 {
+                    // One new pose and one frame behind at most, and never at rest.
+                    let behind = now - x;
+                    assert!((0. ..=0.045 + 1. / fps).contains(&behind), "{fps} fps: {behind} m behind at {now} s");
+                    let moved = (x - last) * fps;
+                    assert!((0.05..3.).contains(&moved), "{fps} fps: {moved} m/s at {now} s");
+                }
+                last = x;
+            }
+            // It arrives, and then rests.
+            let end = f64::from(seen) * 0.02;
+            assert!(!glide.advance(None, 3.) && (glide.now[0].pos[0] - end).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn a_picture_of_any_shape_stays_in_its_corner() {
+        for (width, height) in [(320, 180), (640, 480), (65535, 1), (1, 65535)] {
+            let size = fit_eye(width, height);
+            assert!(size.x <= EYE_SIZE.x + 1e-9 && size.y <= EYE_SIZE.y + 1e-9, "{width}x{height}: {size:?}");
+            assert!((size.x - EYE_SIZE.x).abs() < 1e-9 || (size.y - EYE_SIZE.y).abs() < 1e-9);
+        }
     }
 }

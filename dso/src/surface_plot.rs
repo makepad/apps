@@ -307,13 +307,16 @@ impl DsoPlot {
         }
         draw.end_many_instances(cx);
         for n in [0, (count - 1) / 2, count - 1] {
-            let label = if n == 0 { "Latest".to_owned() } else if n == count - 1 { format!("-{n}") } else { format!("-{n} sweeps") };
-            let width = Self::text_width(&self.draw_text, cx, &label);
+            let label = match n {
+                0 => rewrite(&mut self.line_text, "Latest"),
+                _ => rewrite(&mut self.line_text, format_args!("-{n}{}", if n == count - 1 { "" } else { " sweeps" })),
+            };
+            let width = Self::text_width(&self.draw_text, cx, label);
             let at = point(n);
             let x = if sign > 0. { at.x + 12. } else { at.x - 12. - width };
             let covered = gizmo.is_some_and(|r| r.intersects(rectangle(x - 4., at.y - 10., width + 8., 20.)));
             if !covered && x > pane.pos.x + 2. && x + width < pane.pos.x + pane.size.x - 2. {
-                self.draw_text.draw_abs(cx, dvec2(x, at.y - 7.), &label);
+                self.draw_text.draw_abs(cx, dvec2(x, at.y - 7.), label);
             }
         }
     }

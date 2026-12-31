@@ -3,7 +3,7 @@
 //! hosts a web build carry the identical sequence of records.
 use crate::stream::ChannelFormat;
 use super::{
-    invalid, Channel, Control, Coupling, Frame, Shared, Snapshot, TriggerSettings, TriggerStatus,
+    invalid, raw_page, Buffers, Channel, Control, Coupling, Frame, Shared, Snapshot, TriggerSettings, TriggerStatus,
     RESPONSE_LIMIT,
 };
 #[cfg(not(target_arch = "wasm32"))]
@@ -118,36 +118,43 @@ enum Record {
     Gap(Option<[bool; 4]>, Option<TriggerSettings>),
 }
 
-fn decode(reader: &mut impl Read) -> io::Result<Option<Record>> {
-    let mut h = [0u8; HEADER];
+/// Waits for the next record and reads its tag, or `None` at the end of the stream.
+fn next_tag(reader: &mut impl Read) -> io::Result<Option<[u8; 4]>> {
+    let mut tag = [0u8; 4];
     // EOF between frames is conclusive for stdin. An incomplete frame is an error.
     loop {
-        match reader.read(&mut h[..1]) {
+        match reader.read(&mut tag[..1]) {
             Ok(0) => return Ok(None),
             Ok(_) => break,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         }
     }
-    reader.read_exact(&mut h[1..4])?;
-    if &h[..4] == b"DSOB" {return crate::generator::read(reader).map(|s|Some(Record::Generator(s)));}
-    if &h[..4] == b"DSOA" {return crate::trigger_path::Settings::read(reader).map(|s|Some(Record::TriggerPath(s)));}
-    if &h[..4] == b"DSO8" { return crate::trigger_family::Settings::read(reader).map(|s|Some(Record::TriggerFamily(s))); }
-    if &h[..4] == b"DSO6" {
-        return crate::input_options::read(reader).map(|options| Some(Record::InputOptions(options)));
-    }
-    if &h[..4] == b"DSO4" {
-        return crate::stream::logic_stream::read(reader).map(|s| Some(Record::Logic(s)));
-    }
-    let format = match &h[..4] { b"DSO3" => Some(ChannelFormat::Display), b"DSO5" => Some(ChannelFormat::Phase),
-        b"DSO7" => Some(ChannelFormat::Analysis), _ => None };
-    if let Some(format) = format {
-        return decode_channels(reader, format).map(|channels| Some(Record::Channels(channels)));
-    }
-    decode_single(reader, h).map(Some)
+    reader.read_exact(&mut tag[1..])?;
+    Ok(Some(tag))
 }
 
-fn decode_channels(reader: &mut impl Read, format: ChannelFormat) -> io::Result<Channels> {
+/// Reads the rest of the record that `tag` begins.
+fn decode(reader: &mut impl Read, tag: [u8; 4], buffers: &mut Buffers) -> io::Result<Record> {
+    let format = match &tag {
+        b"DSOB" => return crate::generator::read(reader).map(Record::Generator),
+        b"DSOA" => return crate::trigger_path::Settings::read(reader).map(Record::TriggerPath),
+        b"DSO8" => return crate::trigger_family::Settings::read(reader).map(Record::TriggerFamily),
+        b"DSO6" => return crate::input_options::read(reader).map(Record::InputOptions),
+        b"DSO4" => return crate::stream::logic_stream::read(reader).map(Record::Logic),
+        b"DSO3" => ChannelFormat::Display,
+        b"DSO5" => ChannelFormat::Phase,
+        b"DSO7" => ChannelFormat::Analysis,
+        _ => {
+            let mut h = [0; HEADER];
+            h[..4].copy_from_slice(&tag);
+            return decode_single(reader, h, buffers);
+        }
+    };
+    decode_channels(reader, format, buffers).map(Record::Channels)
+}
+
+fn decode_channels(reader: &mut impl Read, format: ChannelFormat, buffers: &mut Buffers) -> io::Result<Channels> {
     let mut meta = [0u8; 12];
     reader.read_exact(&mut meta)?;
     let bytes = u32::from_le_bytes(meta[..4].try_into().unwrap()) as usize;
@@ -175,9 +182,9 @@ fn decode_channels(reader: &mut impl Read, format: ChannelFormat) -> io::Result<
         let mut h = [0; HEADER];
         body.read_exact(&mut h[..4])?;
         if &h[..4] != b"DSO2" { return Err(invalid("Expected DSO2 input in DSO3 acquisition")); }
-        match decode_single(&mut body, h)? {
+        match decode_single(&mut body, h, buffers)? {
             Record::Frame(mut frame) if count > 0 => {
-                if format != ChannelFormat::Display { read_phase(&mut body, &mut frame, format.max_points())?; }
+                if format != ChannelFormat::Display { read_phase(&mut body, &mut frame, format.max_points(), &mut buffers.phase)?; }
                 let index = frame.channel.index();
                 let id = (frame.sequence, frame.hardware_frames);
                 if result.frames[index].is_some() || capture_id.is_some_and(|prev| prev != id)
@@ -203,7 +210,26 @@ fn decode_channels(reader: &mut impl Read, format: ChannelFormat) -> io::Result<
     Ok(result)
 }
 
-fn read_phase(reader: &mut impl Read, frame: &mut Frame, max_points: usize) -> io::Result<()> {
+/// Reads `count` volts into the storage of `samples`, which grows from received data only: a
+/// truncated stream cannot allocate the entire length advertised by a damaged header.
+fn read_samples(reader: &mut impl Read, count: usize, samples: &mut Vec<f32>, fault: &str) -> io::Result<()> {
+    samples.clear();
+    samples.reserve(count.min(4096));
+    let mut buffer = [0u8; 16 * 1024];
+    while samples.len() < count {
+        let n = (count - samples.len()).min(buffer.len() / 4);
+        let bytes = &mut buffer[..4 * n];
+        reader.read_exact(bytes)?;
+        for word in bytes.chunks_exact(4) {
+            let v = f32::from_le_bytes(word.try_into().unwrap());
+            if !v.is_finite() { return Err(invalid(fault)); }
+            samples.push(v);
+        }
+    }
+    Ok(())
+}
+
+fn read_phase(reader: &mut impl Read, frame: &mut Frame, max_points: usize, spare: &mut Vec<Arc<super::PhaseSamples>>) -> io::Result<()> {
     let mut meta = [0u8; 24];
     reader.read_exact(&mut meta)?;
     if meta[1..4] != [0; 3] { return Err(invalid("Invalid X–Y record flags")); }
@@ -218,15 +244,11 @@ fn read_phase(reader: &mut impl Read, frame: &mut Frame, max_points: usize) -> i
     if !(2..=max_points).contains(&n) || !x_origin.is_finite() || !x_increment.is_finite() || x_increment <= 0.0 {
         return Err(invalid("Invalid X–Y page dimensions"));
     }
-    let mut bytes = vec![0; n * 4];
-    reader.read_exact(&mut bytes)?;
-    let samples: Vec<_> = bytes.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
-    if !samples.iter().all(|v| v.is_finite()) { return Err(invalid("Invalid X–Y voltage")); }
-    frame.phase_raw = Some(Arc::new(super::PhaseSamples { samples, x_origin, x_increment }));
+    frame.phase_raw = Some(raw_page(spare, x_origin, x_increment, |samples| read_samples(reader, n, samples, "Invalid X–Y voltage"))?);
     Ok(())
 }
 
-fn decode_single(reader: &mut impl Read, mut h: [u8; HEADER]) -> io::Result<Record> {
+fn decode_single(reader: &mut impl Read, mut h: [u8; HEADER], buffers: &mut Buffers) -> io::Result<Record> {
     reader.read_exact(&mut h[4..])?;
     let extended = match &h[..4] {
         b"DSO1" => false,
@@ -298,22 +320,8 @@ fn decode_single(reader: &mut impl Read, mut h: [u8; HEADER]) -> io::Result<Reco
         return Err(invalid("Invalid DSO1 waveform calibration or telemetry"));
     }
 
-    // Grow from received data only. A truncated stream cannot allocate the
-    // entire length advertised by a damaged header.
-    let mut samples = Vec::with_capacity(count.min(4096));
-    let mut buffer = [0u8; 16 * 1024];
-    while samples.len() < count {
-        let n = (count - samples.len()).min(buffer.len() / 4);
-        let bytes = &mut buffer[..4 * n];
-        reader.read_exact(bytes)?;
-        for word in bytes.chunks_exact(4) {
-            let v = f32::from_le_bytes(word.try_into().unwrap());
-            if !v.is_finite() {
-                return Err(invalid("Invalid DSO1 voltage"));
-            }
-            samples.push(v);
-        }
-    }
+    let mut samples = buffers.samples.pop().unwrap_or_default();
+    read_samples(reader, count, &mut samples, "Invalid DSO1 voltage")?;
     Ok(Record::Frame(Frame {
         timing_cache: Default::default(), unit: Default::default(), synthetic_warmup: false, phase_raw: None, timed_samples: None,
         sequence: u64_at(8),
@@ -481,7 +489,7 @@ impl Session {
     /// Clears the picture once when complete records stop arriving.
     fn check_stale(&mut self, shared: &Shared) {
         if !self.waiting && self.last_complete.elapsed() >= STALE {
-            shared.publish("Waiting for a complete stream frame".into(), None, None, None, None);
+            shared.publish("Waiting for a complete stream frame", None, None, None, None);
             self.waiting = true;
         }
     }
@@ -518,16 +526,16 @@ impl Session {
                     else if batch.enabled.is_some() { "Waiting for remote waveform" } else { "Remote instrument is disconnected" };
                 let mut setup = super::InputSetup::from_frames(&batch.frames);
                 self.settle(&mut setup);
-                return shared.publish_channels(status.into(), batch.frames, batch.active, batch.enabled, batch.trigger, batch.ethernet_ip, Some(setup));
+                return shared.publish_channels(status, batch.frames, batch.active, batch.enabled, batch.trigger, batch.ethernet_ip, Some(setup));
             }
             Record::Frame(frame) => {
                 let channels = frame.channel_enabled;
                 let trigger = frame.trigger;
-                return shared.publish(live.into(), Some(frame), Some(channels), trigger, None);
+                return shared.publish(live, Some(frame), Some(channels), trigger, None);
             }
             Record::Gap(channels, trigger) => {
                 let status = if channels.is_some() { "Waiting for remote waveform" } else { "Remote instrument is disconnected" };
-                return shared.publish(status.into(), None, channels, trigger, None);
+                return shared.publish(status, None, channels, trigger, None);
             }
         }
         // A setting shows at once: an instrument that is stopped sends no further waveform.
@@ -590,7 +598,11 @@ fn receive<R: Readable, W: Write>(
 ) -> io::Result<()> {
     let session = Session::open(shared, can_control, negotiation.is_some());
     let mut reader = Reader { source, shared, session, last_input: Instant::now(), negotiation };
-    while let Some(record) = decode(&mut reader)? {
+    let mut buffers = Buffers::default();
+    while let Some(tag) = next_tag(&mut reader)? {
+        // The UI let go of pictures during the wait.
+        shared.mailbox.lock().unwrap().retired.refill(&mut buffers);
+        let record = decode(&mut reader, tag, &mut buffers)?;
         reader.session.apply(record, shared);
     }
     Ok(())
@@ -605,6 +617,7 @@ pub(super) struct HostLink {
     session: Option<Session>,
     /// Lines waiting for the page, in order.
     outbox: Vec<u8>,
+    buffers: Buffers,
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -624,10 +637,11 @@ impl HostLink {
     pub(super) fn publication(&mut self, mut bytes: &[u8], shared: &Shared) {
         let Some(session) = &mut self.session else { return };
         loop {
-            match decode(&mut bytes) {
+            shared.mailbox.lock().unwrap().retired.refill(&mut self.buffers);
+            match next_tag(&mut bytes).and_then(|tag| tag.map(|tag| decode(&mut bytes, tag, &mut self.buffers)).transpose()) {
                 Ok(Some(record)) => session.apply(record, shared),
                 Ok(None) => return,
-                Err(e) => return shared.publish(format!("{HOST_PAGE} · {e}"), None, None, None, None),
+                Err(e) => return shared.publish(format_args!("{HOST_PAGE} · {e}"), None, None, None, None),
             }
         }
     }
@@ -665,7 +679,7 @@ pub(super) fn run(input: Input, can_control: bool, shared: Arc<Shared>) {
                 .try_clone_to_owned()
                 .and_then(|fd| receive(File::from(fd), &shared, can_control, None::<UnixStream>));
             let status = match result {
-                Ok(()) => "End of waveform stream".into(),
+                Ok(()) => "End of waveform stream".to_owned(),
                 Err(e) => format!("Waveform stream ended: {e}"),
             };
             shared.logic.reset();
@@ -694,7 +708,7 @@ pub(super) fn run(input: Input, can_control: bool, shared: Arc<Shared>) {
 /// Shows that a connection ended and that its carrier is making the next one.
 fn lost(label: &str, reason: &str, shared: &Shared) {
     shared.logic.reset();
-    shared.publish(format!("{label} · {reason} · reconnecting"), None, None, None, None);
+    shared.publish(format_args!("{label} · {reason} · reconnecting"), None, None, None, None);
 }
 
 /// Runs `session` until the capture stops, reporting each loss and retrying after a pause.
@@ -827,6 +841,10 @@ pub(super) fn controls(mut route: ControlRoute, commands: Receiver<Control>, sha
 mod tests {
     use super::*;
 
+    fn decode(reader: &mut impl Read) -> io::Result<Option<Record>> {
+        next_tag(reader)?.map(|tag| super::decode(reader, tag, &mut Buffers::default())).transpose()
+    }
+
     #[test]
     fn phase_envelope_round_trips_raw_timestamps_and_volts_without_changing_legacy_bytes() {
         let Record::Channels(batch) = decode(&mut two_channel_packet().as_slice()).unwrap().unwrap() else { panic!() };
@@ -899,6 +917,60 @@ mod tests {
         let size = bytes.len() as u32;
         bytes[4..8].copy_from_slice(&size.to_le_bytes());
         bytes
+    }
+
+    /// Pictures with their raw pages, as a viewer takes them one after the other.
+    #[test]
+    fn a_viewer_reuses_the_storage_of_the_pictures_it_showed() {
+        let Record::Channels(batch) = decode(&mut two_channel_packet().as_slice()).unwrap().unwrap() else { panic!() };
+        let mut frames = batch.frames.map(|f| f.map(Arc::new));
+        for frame in frames.iter_mut().flatten() {
+            Arc::get_mut(frame).unwrap().phase_raw = Some(Arc::new(super::super::PhaseSamples { samples: vec![0.25; 5000], x_origin: 0., x_increment: 1. }));
+        }
+        let mut picture = Vec::new();
+        crate::stream::write_channels(&mut picture, &frames, batch.active, batch.enabled, batch.trigger, batch.ethernet_ip, Instant::now(), ChannelFormat::Analysis).unwrap();
+        let shared = Shared::new(String::new(), false);
+        let mut page = HostLink::default();
+        page.connected(true, &shared);
+        let mut show = || crate::test_alloc::measured(|| page.publication(&picture, &shared));
+        assert!((0..4).map(|_| show()).max() > Some(1), "premise: the first pictures make the storage");
+        for _ in 0..4 { assert_eq!(show(), 0); }
+        let shown = shared.mailbox.lock().unwrap().latest.clone();
+        assert_eq!(shown.frames[1].as_ref().unwrap().phase_raw.as_ref().unwrap().samples, [0.25; 5000]);
+    }
+
+    /// A stream whose viewer shows the latest picture, and lets go of the one before, while the
+    /// reader waits for the next record.
+    struct Watched<'a> { bytes: &'a [u8], record: usize, shared: &'a Shared, held: Arc<Snapshot>, shown: Vec<Vec<*const f32>> }
+
+    impl Read for Watched<'_> {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            if self.bytes.len() % self.record == 0 {
+                self.held = self.shared.mailbox.lock().unwrap().latest.clone();
+                let mut storage: Vec<_> = self.held.frames.iter().flatten().map(|f| f.samples.as_ptr()).collect();
+                storage.sort();
+                self.shown.push(storage);
+            }
+            self.bytes.read(out)
+        }
+    }
+
+    impl Readable for &mut Watched<'_> {
+        fn readable(&self) -> io::Result<bool> { Ok(true) }
+    }
+
+    #[test]
+    fn a_picture_let_go_during_the_wait_carries_the_next_one() {
+        let packet = two_channel_packet();
+        let shared = Shared::new(String::new(), false);
+        let bytes = packet.repeat(5);
+        let held = shared.mailbox.lock().unwrap().latest.clone();
+        let mut stream = Watched { bytes: &bytes, record: packet.len(), shared: &shared, held, shown: Vec::new() };
+        receive(&mut stream, &shared, false, None::<Vec<u8>>).unwrap();
+        let shown = &stream.shown;
+        assert_eq!((shown.len(), shown[1].len()), (6, 2));
+        assert_ne!(shown[1], shown[2], "a picture that is shown is never written");
+        assert_eq!((&shown[3], &shown[4], &shown[5]), (&shown[1], &shown[2], &shown[1]));
     }
 
     #[test]

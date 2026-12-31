@@ -24,8 +24,8 @@ impl Scale {
             Axis::Voltage => (pos.y - pane.pos.y) / pane.size.y,
         }
     }
-    fn label(self, value: f64) -> String {
-        match self.axis { Axis::Time => seconds(value, 4), Axis::Voltage => amount(value, 4, self.unit) }
+    fn label(self, value: f64) -> Quantity<'static> {
+        match self.axis { Axis::Time => Quantity::seconds(value, 4), Axis::Voltage => Quantity::amount(value, 4, self.unit) }
     }
 }
 
@@ -199,27 +199,28 @@ impl DsoPlot {
         // The bench has a strip of its own for the numbers.
         if self.bench.is_some() { self.draw_text.color = old; return; }
         let delta = overlay.values[1] - overlay.values[0];
-        let mut labels = Vec::with_capacity(4);
-        for (i, value) in overlay.values.into_iter().enumerate() {
-            let off = if (0.0..=1.0).contains(&overlay.scale.fraction(value)) { "" } else { " (off)" };
-            labels.push(format!("{} {}{off}", if i == 0 { "A" } else { "B" }, overlay.scale.label(value)));
-        }
-        labels.push(format!("{} {}", if horizontal { "ΔV" } else { "Δt" }, overlay.scale.label(delta)));
-        if !horizontal && delta != 0.0 {
-            let frequency = crate::quantity(1.0 / delta.abs(), 4, "Hz", &[(1e9, "G"), (1e6, "M"), (1e3, "k"), (1., "")]);
-            labels.push(format!("1/|Δt| {frequency}"));
-        }
+        let mut text = std::mem::take(&mut self.line_text);
         let mut pos = plot.pos + dvec2(8.0, if plot.size.x < 390.0 || at_origin && cfg!(target_os = "macos") { 68.0 } else { 32.0 });
-        for (i, label) in labels.iter().enumerate() {
-            let w = Self::text_width(&self.draw_text, cx, label);
+        for i in 0..if horizontal || delta == 0.0 { 3 } else { 4 } {
+            match i {
+                0 | 1 => {
+                    let value = overlay.values[i];
+                    let off = if (0.0..=1.0).contains(&overlay.scale.fraction(value)) { "" } else { " (off)" };
+                    rewrite(&mut text, format_args!("{} {}{off}", ["A", "B"][i], overlay.scale.label(value)))
+                }
+                2 => rewrite(&mut text, format_args!("{} {}", if horizontal { "ΔV" } else { "Δt" }, overlay.scale.label(delta))),
+                _ => rewrite(&mut text, format_args!("1/|Δt| {}", Quantity::hertz(1.0 / delta.abs(), 4))),
+            };
+            let w = Self::text_width(&self.draw_text, cx, &text);
             if pos.x > plot.pos.x + 8.0 && pos.x + w > plot.pos.x + plot.size.x - 3.0 {
                 pos.x = plot.pos.x + 8.0;
                 pos.y += 17.0;
             }
             self.draw_text.color = if i == 0 { a } else if i == 1 { b } else { old };
-            self.annotation(cx, pos, label, w, false);
+            self.annotation(cx, pos, &text, w, false);
             pos.x += w + 12.0;
         }
+        self.line_text = text;
         self.draw_text.color = old;
     }
 }

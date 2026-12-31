@@ -1128,4 +1128,26 @@ pub(crate) mod lan_tests {
             thread::sleep(Duration::from_millis(5));
         }
     }
+
+    #[test]
+    fn a_picture_reaches_the_subscribers_without_an_allocation() {
+        let hub = Hub::new();
+        let shown = [1, 2].map(|sequence| Snapshot {
+            active_channel: Some(Channel::Ch1), channel_enabled: Some([true, false, false, false]), trigger: Some(TRIGGER),
+            frames: [Some(frame(Channel::Ch1, vec![0.25; 1_000], 0.5, sequence)), None, None, None], ..Default::default()
+        });
+        let mut viewer = Subscriber::new(0);
+        viewer.request(Requests { version: 3, ..Requests::NONE });
+        let mut out = Vec::with_capacity(1 << 16);
+        for (i, snapshot) in shown.iter().cycle().take(4).enumerate() {
+            out.clear();
+            let count = crate::test_alloc::measured(|| {
+                hub.publish(Some(snapshot));
+                let published = viewer.take(&hub.latest.lock().unwrap());
+                viewer.write(&mut out, published, hub.epoch).unwrap();
+            });
+            assert!(out.len() > 4_000, "the samples are in the record");
+            assert!(i == 0 || count == 0, "picture {i} took {count} allocations");
+        }
+    }
 }

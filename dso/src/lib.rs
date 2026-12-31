@@ -794,14 +794,15 @@ fn volts(value: f64, digits: usize) -> String { amount(value, digits, MathUnit::
 /// A value in the unit of its channel or math trace.
 fn amount(value: f64, digits: usize, unit: MathUnit) -> String { Quantity::amount(value, digits, unit).to_string() }
 
-fn dc_readout(frame: Option<&Frame>) -> (String, &'static str) {
+/// The mean of a frame that can measure one, and what it is or why there is none.
+fn dc_readout(frame: Option<&Frame>) -> (Option<Quantity<'static>>, &'static str) {
     match frame {
-        None => ("—".into(), "Waiting for waveform"),
-        Some(f) if matches!(f.coupling, Coupling::AC) => ("—".into(), "AC coupled"),
-        Some(f) if matches!(f.coupling, Coupling::Ground) => ("—".into(), "Ground coupled"),
-        Some(f) if f.clipped => ("—".into(), "Input clipped"),
-        Some(f) if !f.dc_volts.is_finite() => ("—".into(), "Average unavailable"),
-        Some(f) => (amount(f.dc_volts, 4, f.unit), "DC coupled  ·  mean"),
+        None => (None, "Waiting for waveform"),
+        Some(f) if matches!(f.coupling, Coupling::AC) => (None, "AC coupled"),
+        Some(f) if matches!(f.coupling, Coupling::Ground) => (None, "Ground coupled"),
+        Some(f) if f.clipped => (None, "Input clipped"),
+        Some(f) if !f.dc_volts.is_finite() => (None, "Average unavailable"),
+        Some(f) => (Some(Quantity::amount(f.dc_volts, 4, f.unit)), "DC coupled  ·  mean"),
     }
 }
 

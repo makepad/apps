@@ -3,14 +3,17 @@
 #![forbid(unsafe_code)]
 use crate::{
     app_actions::is_tap,
+    readout::{rewrite, TextLines},
     usb_decode::{endpoint, Kind},
     usb_gadget_panel::Panel,
-    usb_passthrough::{classes, protection, route, speed, Packet},
+    usb_passthrough::{classes, protection, route, speed},
     usb_strip::{mix, Skin},
     usb_sync::{seconds_between, signed_time},
     Instrument,
 };
+use makepad_os_dwc3_gadget::port::FrontDeviceInfo;
 use makepad_widgets::*;
+use std::fmt::{self, Write};
 
 pub const DEVICE_ROW: f64 = 66.;
 
@@ -63,21 +66,24 @@ pub(crate) fn size(cx: &mut Cx2d, draw: &DrawText, text: &str) -> Vec2d {
 }
 /// A line from `x`, centred on `y`, cut where its room ends.
 pub(crate) fn write(cx: &mut Cx2d, draw: &mut DrawText, x: f64, y: f64, room: f64, ink: Vec4f, text: &str) -> f64 {
-    let mut s = size(cx, draw, text);
+    let s = size(cx, draw, text);
     draw.color = ink;
     if s.x <= room {
         draw.draw_abs(cx, dvec2(x, (y - s.y * 0.5).round()), text);
         return s.x;
     }
     // Close from the average advance; a proportional line then loses a letter or two more.
-    let mut keep = (text.chars().count() as f64 * room / s.x) as usize;
+    let mut keep = ((text.chars().count() as f64 * room / s.x) as usize).saturating_sub(1);
+    let dots = size(cx, draw, "…").x;
     loop {
-        let cut: String = text.chars().take(keep.saturating_sub(1)).chain(['…']).collect();
-        s = size(cx, draw, &cut);
-        if s.x <= room || keep <= 1 {
-            if s.x <= room { draw.draw_abs(cx, dvec2(x, (y - s.y * 0.5).round()), &cut); }
-            return s.x;
+        let cut = text.char_indices().nth(keep).map_or(text, |(end, _)| &text[..end]);
+        let wide = if cut.is_empty() { 0. } else { size(cx, draw, cut).x };
+        if wide + dots <= room {
+            let y = (y - s.y * 0.5).round();
+            if !cut.is_empty() { draw.draw_abs(cx, dvec2(x, y), cut); }
+            draw.draw_abs(cx, dvec2(x + wide, y), "…");
         }
+        if wide + dots <= room || keep == 0 { return wide + dots; }
         keep -= 1;
     }
 }
@@ -97,6 +103,8 @@ pub struct UsbFrontList {
     #[live] draw_bold: DrawText,
     #[rust] offset: f64,
     #[rust] drag_from: Option<(f64, f64)>,
+    #[rust] devices: Vec<FrontDeviceInfo>,
+    #[rust] line: String,
     /// The buttons that can be pressed, by device.
     #[rust] buttons: Vec<(Rect, u32)>,
 }
@@ -136,21 +144,23 @@ impl Widget for UsbFrontList {
             cx.end_turtle_with_area(&mut self.area);
             return DrawStep::done();
         };
-        let (mut devices, forwarding, able) = {
+        self.devices.clear();
+        let (forwarding, able) = {
             let usb = &cx.get_global::<Instrument>().usb_gadget.passthrough;
-            (usb.devices.clone(), usb.forwarding(), usb.able)
+            self.devices.extend_from_slice(&usb.devices);
+            (usb.forwarding(), usb.able)
         };
         // The one that goes comes first, also where the list has room for one row, and the ones
         // that never can come last.
-        devices.sort_by_key(|d| (forwarding != Some(d.dev_id), protection(d.protected).is_some()));
-        self.offset = self.offset.clamp(0., (devices.len() as f64 * DEVICE_ROW - area.size.y).max(0.));
-        if devices.is_empty() {
+        self.devices.sort_by_key(|d| (forwarding != Some(d.dev_id), protection(d.protected).is_some()));
+        self.offset = self.offset.clamp(0., (self.devices.len() as f64 * DEVICE_ROW - area.size.y).max(0.));
+        if self.devices.is_empty() {
             let text = if able { "Plug a device into the front USB port" } else { "Front devices need a newer system image" };
             self.draw_plate.put(cx, area.pos.x, area.pos.y, area.size.x, 48f64.min(area.size.y), 8., skin.card, skin.edge);
             write(cx, &mut self.draw_text, area.pos.x + 12., area.pos.y + 24., area.size.x - 24., skin.dim, text);
         }
         let amber = skin.ink(Kind::Setup);
-        for (i, d) in devices.iter().enumerate() {
+        for (i, d) in self.devices.iter().enumerate() {
             let (x, y) = (area.pos.x, area.pos.y + i as f64 * DEVICE_ROW - self.offset);
             if y + DEVICE_ROW < area.pos.y || y > area.pos.y + area.size.y {
                 continue;
@@ -165,16 +175,17 @@ impl Widget for UsbFrontList {
             // Name and numbers, then where it is and how fast.
             let name = if d.name().is_empty() { "USB device" } else { d.name() };
             write(cx, &mut self.draw_bold, x + 12., y + 13., room, skin.text, name);
-            let what = format!("{:04X}:{:04X}  {}", d.vendor, d.product, classes(d));
+            let what = rewrite(&mut self.line, format_args!("{:04X}:{:04X}  {}", d.vendor, d.product, classes(d)));
             self.draw_text.text_style.font_size = 10.;
-            write(cx, &mut self.draw_text, x + 12., y + 30., room, skin.dim, &what);
+            write(cx, &mut self.draw_text, x + 12., y + 30., room, skin.dim, what);
             self.draw_text.text_style.font_size = 9.;
             let mut left = x + 12.;
-            for (badge, ink) in [(route(d), skin.dim), (speed(d).to_string(), skin.ink(if d.speed >= 3 { Kind::In } else { Kind::Bus }))] {
-                let bw = size(cx, &self.draw_text, &badge).x + 10.;
+            for (is_speed, ink) in [(false, skin.dim), (true, skin.ink(if d.speed >= 3 { Kind::In } else { Kind::Bus }))] {
+                let badge = if is_speed { speed(d) } else { rewrite(&mut self.line, route(d)) };
+                let bw = size(cx, &self.draw_text, badge).x + 10.;
                 if left + bw > x + 12. + room { break; }
                 self.draw_plate.put(cx, left, y + 40., bw, 15., 4., mix(skin.card, ink, 0.14), mix(skin.card, ink, 0.5));
-                write(cx, &mut self.draw_text, left + 5., y + 47.5, bw, ink, &badge);
+                write(cx, &mut self.draw_text, left + 5., y + 47.5, bw, ink, badge);
                 left += bw + 5.;
             }
             let r = Rect { pos: dvec2(x + w - button - 8., mid - 21.), size: dvec2(button, 42.) };
@@ -218,7 +229,14 @@ pub struct UsbPacketLog {
     /// Pixels to move at the next draw, up being older.
     #[rust] moved: f64,
     #[rust] rows: Vec<(Rect, u32)>,
+    /// The places in the log of the packets that pass the filter.
+    #[rust] passed: Vec<usize>,
+    #[rust] shown: Vec<Row>,
+    /// The time, the place and the text of each row shown.
+    #[rust] texts: TextLines,
 }
+#[derive(Clone, Copy)]
+struct Row { seq: u32, kind: Kind, selected: bool, triggered: bool }
 impl UsbPacketLog {
     const ROW: f64 = 30.;
 }
@@ -242,15 +260,6 @@ impl Widget for UsbPacketLog {
         self.area.redraw(cx);
     }
     fn draw_walk(&mut self, cx: &mut Cx2d, _: &mut Scope, walk: Walk) -> DrawStep {
-        struct Row {
-            seq: u32,
-            time: String,
-            kind: Kind,
-            place: String,
-            text: String,
-            selected: bool,
-            triggered: bool,
-        }
         cx.begin_turtle(walk, Layout { clip_x: true, clip_y: true, ..Default::default() });
         let area = cx.turtle().rect();
         self.rows.clear();
@@ -261,11 +270,15 @@ impl Widget for UsbPacketLog {
         self.draw_plate.put(cx, area.pos.x, area.pos.y, area.size.x, area.size.y, 6., skin.page, skin.edge);
         let shown = (area.size.y / Self::ROW).max(1.);
         let mut below = 0.;
-        let (rows, empty) = {
+        self.shown.clear();
+        self.texts.clear();
+        let empty = {
             let usb = &mut cx.get_global::<Instrument>().usb_gadget.passthrough;
-            let all: Vec<&Packet> = usb.log.iter().filter(|p| usb.filter.takes(p)).collect();
+            let all = &mut self.passed;
+            all.clear();
+            all.extend(usb.log.iter().enumerate().filter(|(_, p)| usb.filter.takes(p)).map(|(at, _)| at));
             let start = usb.log.front().map_or(0, |p| p.event.seq);
-            let after = |seq: u32| all.partition_point(|p| p.event.seq.wrapping_sub(start) <= seq.wrapping_sub(start));
+            let after = |seq: u32| all.partition_point(|&at| usb.log[at].event.seq.wrapping_sub(start) <= seq.wrapping_sub(start));
             // `end` counts rows from the oldest to the bottom edge.
             let last = all.len() as f64;
             let least = last.min(shown);
@@ -281,28 +294,27 @@ impl Widget for UsbPacketLog {
             }
             end = end.clamp(least, last);
             let whole = end.ceil();
-            self.anchor = (end < last - 0.01).then(|| all.get(whole as usize - 1).map(|p| (p.event.seq, whole - end))).flatten();
+            self.anchor = (end < last - 0.01).then(|| all.get(whole as usize - 1).map(|&at| (usb.log[at].event.seq, whole - end))).flatten();
             let first = (end - shown).floor().max(0.) as usize;
             if last > shown { below = whole - end; }
             let selected = usb.selected;
             let origin = usb.log.front().map_or(0, |p| p.event.t_ns);
-            let rows: Vec<_> = all[first.min(whole as usize)..whole as usize].iter().map(|p| Row {
-                seq: p.event.seq,
-                time: format!("{:.6}", seconds_between(origin, p.event.t_ns)),
-                kind: p.kind,
-                place: if p.kind == Kind::Bus { String::new() } else { format!("EP{:02X}", endpoint(&p.event)) },
-                text: p.decoded.text.clone(),
-                selected: selected == Some(p.event.seq),
-                triggered: p.triggered(),
-            }).collect();
+            for &at in &all[first.min(whole as usize)..whole as usize] {
+                let p = &usb.log[at];
+                self.shown.push(Row { seq: p.event.seq, kind: p.kind, selected: selected == Some(p.event.seq), triggered: p.triggered() });
+                self.texts.push(format_args!("{:.6}", seconds_between(origin, p.event.t_ns)));
+                self.texts.push(fmt::from_fn(|f| if p.kind == Kind::Bus { Ok(()) } else { write!(f, "EP{:02X}", endpoint(&p.event)) }));
+                self.texts.push(&p.decoded.text);
+            }
             let empty = if usb.log.is_empty() {
                 if usb.forwarding().is_some() { "Waiting for the first packet" } else { "Forward a device to log its packets" }
             } else {
                 "No packet passes the filter"
             };
             usb.reveal = false;
-            (rows, empty)
+            empty
         };
+        let (rows, texts) = (&self.shown, &self.texts);
         if rows.is_empty() {
             write(cx, &mut self.draw_text, area.pos.x + 12., area.pos.y + area.size.y * 0.5, area.size.x - 24., skin.dim, empty);
         }
@@ -319,14 +331,14 @@ impl Widget for UsbPacketLog {
             }
             let mut left = x + 10.;
             if !narrow {
-                write(cx, &mut self.draw_text, left, mid, 76., skin.dim, &row.time);
+                write(cx, &mut self.draw_text, left, mid, 76., skin.dim, texts.get(3 * i));
                 left += 80.;
             }
             self.draw_plate.put(cx, left, mid - 9., 46., 18., 5., mix(skin.page, ink, 0.2), mix(skin.page, ink, 0.6));
             let tw = size(cx, &self.draw_text, row.kind.name()).x;
             write(cx, &mut self.draw_text, left + (46. - tw) * 0.5, mid, 46., ink, row.kind.name());
             left += 53.;
-            write(cx, &mut self.draw_text, left, mid, 36., skin.dim, &row.place);
+            write(cx, &mut self.draw_text, left, mid, 36., skin.dim, texts.get(3 * i + 1));
             left += 38.;
             let mut room = area.pos.x + area.size.x - left - 10.;
             if row.triggered {
@@ -334,7 +346,7 @@ impl Widget for UsbPacketLog {
                 self.draw_plate.put(cx, left + room + 4., mid - 8., 44., 16., 4., skin.accent, skin.accent);
                 write(cx, &mut self.draw_text, left + room + 10., mid, 38., skin.on_ink(), "TRIG");
             }
-            write(cx, &mut self.draw_text, left, mid, room, skin.text, &row.text);
+            write(cx, &mut self.draw_text, left, mid, room, skin.text, texts.get(3 * i + 2));
             self.rows.push((Rect { pos: dvec2(x, y), size: dvec2(area.size.x, Self::ROW) }, row.seq));
         }
         cx.end_turtle_with_area(&mut self.area);
@@ -354,14 +366,22 @@ pub struct UsbPacketDetail {
     #[rust] offset: f64,
     #[rust] drag_from: Option<(f64, f64)>,
     #[rust] shown: Option<u32>,
+    #[rust] title: String,
+    #[rust] line: String,
+    #[rust] hex: TextLines,
+    #[rust] facts: TextLines,
 }
 /// Offset, sixteen or eight bytes, and their characters.
-fn hex_rows(bytes: &[u8], columns: usize) -> Vec<String> {
-    bytes.chunks(columns).enumerate().map(|(i, part)| {
-        let hex: String = part.iter().map(|b| format!("{b:02X} ")).collect();
-        let text: String = part.iter().map(|&b| if b.is_ascii_graphic() || b == b' ' { char::from(b) } else { '.' }).collect();
-        format!("{:02X}  {hex:<w$} {text}", i * columns, w = columns * 3)
-    }).collect()
+fn hex_rows(bytes: &[u8], columns: usize, out: &mut TextLines) {
+    out.clear();
+    for (i, part) in bytes.chunks(columns).enumerate() {
+        out.push(fmt::from_fn(|f| {
+            write!(f, "{:02X}  ", i * columns)?;
+            part.iter().try_for_each(|b| write!(f, "{b:02X} "))?;
+            write!(f, "{:w$} ", "", w = (columns - part.len()) * 3)?;
+            part.iter().try_for_each(|&b| f.write_char(if b.is_ascii_graphic() || b == b' ' { b.into() } else { '.' }))
+        }));
+    }
 }
 impl Widget for UsbPacketDetail {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, _: &mut Scope) {
@@ -390,9 +410,14 @@ impl Widget for UsbPacketDetail {
             let frames = s.display_frames();
             let usb = &s.usb_gadget.passthrough;
             let clock = frames.iter().flatten().next().and_then(|f| usb.clock_of(f));
-            usb.selection().map(|p| (p.event, p.kind, p.decoded.clone(), clock.map(|c| c.time_of(p.event.t_ns))))
+            usb.selection().map(|p| {
+                rewrite(&mut self.title, &p.decoded.text);
+                self.facts.clear();
+                for i in 0..p.decoded.facts.len() { self.facts.push(p.decoded.facts.get(i)); }
+                (p.event, p.kind, clock.map(|c| c.time_of(p.event.t_ns)))
+            })
         };
-        let Some((event, kind, decoded, t)) = picked else {
+        let Some((event, kind, t)) = picked else {
             self.shown = None;
             write(cx, &mut self.draw_text, area.pos.x + 12., area.pos.y + area.size.y * 0.5, area.size.x - 24., skin.dim,
                 "Tap a packet for its bytes, its fields and its place on the scope");
@@ -406,34 +431,35 @@ impl Widget for UsbPacketDetail {
         let (advance, line) = (cell.x / 8., cell.y.ceil() + 2.);
         let columns = if area.size.x >= advance * 72. + 24. { 16 } else { 8 };
         let hex_width = advance * (4 * columns + 5) as f64;
-        let mut hex = hex_rows(event.preview(), columns);
+        let (hex, facts) = (&mut self.hex, &self.facts);
+        hex_rows(event.preview(), columns, hex);
         if event.wire_len as usize > event.preview().len() {
-            hex.push(format!("the first {} of {} bytes", event.preview().len(), event.wire_len));
-        } else if hex.is_empty() {
-            hex.push("no data".into());
+            hex.push(format_args!("the first {} of {} bytes", event.preview().len(), event.wire_len));
+        } else if hex.len() == 0 {
+            hex.push("no data");
         }
         let beside = area.size.x >= hex_width + 200.;
         let head = 30.;
-        let lines = if beside { hex.len().max(decoded.facts.len()) } else { hex.len() + decoded.facts.len() };
+        let lines = if beside { hex.len().max(facts.len()) } else { hex.len() + facts.len() };
         self.offset = self.offset.clamp(0., (lines as f64 * line - (area.size.y - head - 8.)).max(0.));
         let (x, body) = (area.pos.x + 12., area.pos.y + head - self.offset);
-        let mut facts = (if beside { x + hex_width + 16. } else { x }, if beside { body } else { body + hex.len() as f64 * line });
+        let mut at = (if beside { x + hex_width + 16. } else { x }, if beside { body } else { body + hex.len() as f64 * line });
         let visible = |y: f64| y >= area.pos.y + head - 1. && y < area.pos.y + area.size.y;
-        for (i, text) in hex.iter().enumerate() {
+        for i in 0..hex.len() {
             let y = body + i as f64 * line;
-            if visible(y) { write(cx, &mut self.draw_text, x, y + line * 0.5, area.size.x - 24., skin.text, text); }
+            if visible(y) { write(cx, &mut self.draw_text, x, y + line * 0.5, area.size.x - 24., skin.text, hex.get(i)); }
         }
-        for text in &decoded.facts {
-            if visible(facts.1) { write(cx, &mut self.draw_text, facts.0, facts.1 + line * 0.5, area.pos.x + area.size.x - facts.0 - 10., skin.dim, text); }
-            facts.1 += line;
+        for i in 0..facts.len() {
+            if visible(at.1) { write(cx, &mut self.draw_text, at.0, at.1 + line * 0.5, area.pos.x + area.size.x - at.0 - 10., skin.dim, facts.get(i)); }
+            at.1 += line;
         }
-        let place = if kind == Kind::Bus { String::new() } else { format!(" EP{:02X}  {} B", endpoint(&event), event.wire_len) };
-        let when = t.map_or_else(String::new, |t| format!("t = {}", signed_time(t)));
+        let place = fmt::from_fn(|f| if kind == Kind::Bus { Ok(()) } else { write!(f, " EP{:02X}  {} B", endpoint(&event), event.wire_len) });
         let mid = area.pos.y + 15.;
-        let w = write(cx, &mut self.draw_text, x, mid, area.size.x, skin.ink(kind), &format!("{}{place}", kind.name())) + 14.;
-        let right = size(cx, &self.draw_text, &when).x;
-        write(cx, &mut self.draw_text, x + w, mid, area.size.x - w - right - 40., skin.text, &decoded.text);
-        write(cx, &mut self.draw_text, area.pos.x + area.size.x - right - 12., mid, right + 1., skin.accent, &when);
+        let w = write(cx, &mut self.draw_text, x, mid, area.size.x, skin.ink(kind), rewrite(&mut self.line, format_args!("{}{place}", kind.name()))) + 14.;
+        let when = rewrite(&mut self.line, fmt::from_fn(|f| t.map_or(Ok(()), |t| write!(f, "t = {}", signed_time(t)))));
+        let right = size(cx, &self.draw_text, when).x;
+        write(cx, &mut self.draw_text, x + w, mid, area.size.x - w - right - 40., skin.text, &self.title);
+        write(cx, &mut self.draw_text, area.pos.x + area.size.x - right - 12., mid, right + 1., skin.accent, when);
         cx.end_turtle_with_area(&mut self.area);
         DrawStep::done()
     }
@@ -442,6 +468,12 @@ impl Widget for UsbPacketDetail {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hex_rows(bytes: &[u8], columns: usize) -> Vec<String> {
+        let mut out = TextLines::default();
+        super::hex_rows(bytes, columns, &mut out);
+        (0..out.len()).map(|i| out.get(i).to_owned()).collect()
+    }
     #[test]
     fn hex_rows_keep_their_columns() {
         let rows = hex_rows(b"hello\r\n makepad!!", 16);

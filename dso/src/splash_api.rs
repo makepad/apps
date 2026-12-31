@@ -750,7 +750,7 @@ pub fn install(vm: &mut ScriptVm) {
             };
             vm.with_cx_mut(|cx| cx.get_global::<Instrument>().set_prefilter(ch, config));
         }
-        let name = vm.with_cx(|cx| cx.get_global_ref::<Instrument>().and_then(|s| s.prefilter_badge(ch))).unwrap_or_else(|| "off".into());
+        let name = vm.with_cx(|cx| cx.get_global_ref::<Instrument>().and_then(|s| s.prefilter_badge(ch))).map_or_else(|| "off".into(), |badge| badge.to_string());
         vm.new_string(&name)
     });
     vm.add_method(module, id_lut!(math), script_args!(view = NIL, op = NIL, delay = 0.0), |vm, args| {

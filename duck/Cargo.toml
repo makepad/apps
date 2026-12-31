@@ -10,8 +10,14 @@ default-run = "makepad-app-duck"
 makepad-widgets = { path = "../../../widgets", default-features = false, features = ["media"] }
 makepad-lock-free = { path = "../../../libs/lock_free" }
 fab-microduck = { path = "../fab/microduck" }
-# Client side only: the chat, speech and vision models run on a hub, never in this process.
-makepad-ai-hub = { path = "../../../libs/ai/hub", default-features = false, features = ["speech"] }
+# Client side only: the chat, speech and vision models run on a hub. But for `stt`: the small model that
+# hears the duck's name runs here, where nothing is quicker.
+makepad-ai-hub = { path = "../../../libs/ai/hub", default-features = false, features = ["speech", "stt"] }
+# Who is who: faces and voices are only ever compared in this process.
+makepad-ai-speech = { path = "../../../libs/ai/models/speech", default-features = false, features = ["voiceprint"] }
+makepad-ai-vision = { path = "../../../libs/ai/models/vision" }
+# The house's lights over Art-Net.
+makepad-show-control = { path = "../../../libs/show_control" }
 makepad-strict-json = { path = "../../../libs/strict_json" }
 # The robot's looks: sculpted as distance fields, meshed once, lit by a studio.
 makepad-csg-sdf = { path = "../../../libs/csg/csg_sdf" }

@@ -3,6 +3,10 @@
 use super::host::{ground, Around, Companion, Trackers};
 use super::play_modes::{BeatTracker, BALL_RADIUS_M, COME_M, FOLLOW_M, NEAR_M};
 use super::*;
+use crate::ai::room::sightings_of;
+use crate::ai::wake::{understand, Heard};
+use crate::world::entities::{EntityKind, WorldEntity};
+use crate::world::WorldSnapshot;
 use crate::ai::tools::{Act, Now};
 use crate::daemon::sim::SimTransport;
 use crate::daemon::tof::{direction, place, sensor_m, turn, HEAD_LINK};
@@ -99,7 +103,7 @@ impl Room {
         const DT: f32 = 1. / 60.;
         self.time += f64::from(DT);
         self.acts.clear();
-        let now = Now { at: self.time, duck: &self.duck, stopped: false, paused: false, hands: false, sees: true, mute: None };
+        let now = Now { at: self.time, duck: &self.duck, stopped: false, paused: false, hands: false, sees: true, mute: None, docked: false };
         self.cues.extend(self.companion.tick(&now, &self.around, &mut self.acts));
         for act in &self.acts {
             if let (Some(notice), Act::Send(command)) = (self.objects, act) {
@@ -149,7 +153,7 @@ fn inputs() -> CompanionInputs {
         e_stop: false, in_hand: false, fallen: false, rising: false, can_rise: true, balancing: true, is_busy: false, is_walking: true, lean_rad: 0., place: [0.; 2], heading: 0.,
         torso: [1., 0., 0., 0.], head_at: [0.02, 0., 0.22], feet: [[0.05, 0.03], [0.05, -0.03]], is_stock_body: false,
         gait: Gait { cruise: 0.1, slow: 0.06, turn: 0.6 }, person: None, ball: None, ground: Ground { floor: true, ..Ground::default() }, listening: false,
-        thinking: false, speech: None, shown: false, beat: None,
+        thinking: false, ponders: false, hint: None, docked: false, dark: false, speech: None, shown: false, beat: None,
     }
 }
 
@@ -328,6 +332,34 @@ fn it_comes_over_around_what_stands_in_the_way_and_looks_up() {
         assert!(room.head[0] + room.head[1] < -0.5, "up at their face: {:?}", room.head);
         assert_eq!((room.walk, &room.cues[..]), ([0.; 3], &[Cue::Coming, Cue::Greets][..]));
     }
+}
+
+/// Nobody sees the person here but the world, whose map lies turned and moved against the duck's own frame.
+#[test]
+fn told_to_come_it_walks_to_the_person_on_the_map_and_stops_before_them() {
+    assert_eq!(understand("Elvis, come here!", false), (Heard::Play(Play::ComeOver), true));
+    let mut room = Room::new();
+    let person = [1.1f32, 0.5, 0.9];
+    let (sin, cos) = 0.7f32.sin_cos();
+    let on_map = |[x, y]: [f32; 2]| [2. + x * cos - y * sin, -1. + x * sin + y * cos];
+    room.companion.begin(Play::ComeOver);
+    let mut ended = None;
+    while ended.is_none() && room.time < 60. {
+        let mut world = WorldSnapshot { at: room.time, source: DuckSource::Sim, ..WorldSnapshot::default() };
+        (world.stance.at, world.stance.yaw) = (on_map(room.at), room.heading + 0.7);
+        let [x, y] = on_map([person[0], person[1]]);
+        let mut somebody = WorldEntity::default();
+        (somebody.kind, somebody.head, somebody.last_seen_s) = (EntityKind::Person, Some([x, y, person[2]]), room.time);
+        world.entities[0] = Some(somebody);
+        let (found, ball, trackers) = sightings_of(&world, &room.duck, room.time);
+        let found_at = found.unwrap().at;
+        assert!((found_at[0] - person[0]).hypot(found_at[1] - person[1]) < 1e-3 && ball.is_none() && trackers.person);
+        room.companion.person = found;
+        room.frame();
+        ended = room.companion.ended.take();
+    }
+    assert_eq!((ended, room.walk), (Some((Play::ComeOver, Outcome::Done)), [0.; 3]));
+    assert!((room.far_from(person) - COME_M).abs() < 0.12, "{} m before them", room.far_from(person));
 }
 
 #[test]
@@ -622,7 +654,7 @@ fn the_simulated_duck_really_hits_the_ball() {
     companion.begin(Play::KickBall);
     let (mut acts, mut ended, was) = (vec![], None, sim.snapshot.ball);
     for step in 0..3000 {
-        let now = Now { at: f64::from(step) * f64::from(STEP_S), duck: &sim.snapshot, stopped: false, paused: false, hands: false, sees: true, mute: None };
+        let now = Now { at: f64::from(step) * f64::from(STEP_S), duck: &sim.snapshot, stopped: false, paused: false, hands: false, sees: true, mute: None, docked: false };
         companion.tick(&now, &Around::default(), &mut acts);
         for act in acts.drain(..) {
             if let Act::Send(command) = act {

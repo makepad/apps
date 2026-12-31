@@ -6,7 +6,6 @@
 //! text engine lays out a text it has not seen lately, and allocates for that.
 //! What is shown is one `Copy` snapshot of at most 8 KB.
 use crate::daemon::tof::HEAD_LINK;
-use crate::daemon::world::PADS;
 use crate::link::{POLICY_SLOTS, TOF_ZONES};
 use crate::types::{tof_is_usable, DuckSnapshot, DuckSource, Emotion, FallRecoveryBadge, OperatorStop, HISTORY, JOINT_NAMES};
 use fab_microduck::behavior::{DuckMode, StopCause};
@@ -323,24 +322,15 @@ fn lamp_words(rgb: [u8; 3], out: &mut String) {
     };
 }
 
-/// Writes what touches the duck: a hand, a finger, a tag. Returns whether it does, and `None` where
-/// nothing could tell.
+/// How many things [`touch`] tells.
+const TOUCHES: usize = 2;
+
+/// Writes what touches the duck: a hand, a finger. Returns whether it does, and `None` where nothing
+/// could tell.
 fn touch(i: usize, s: &DuckSnapshot, out: &mut String) -> Option<bool> {
-    let _ = match (i, s.nfc_tag_id) {
-        (0, _) => out.write_str("In hand"),
-        // The robot has no pad for this, and the simulator none either.
-        (1, _) => out.write_str("Touch  --"),
-        (_, 0) => out.write_str("NFC tag"),
-        (_, id) => match PADS.iter().find(|pad| pad.id == id) {
-            Some(pad) => write!(out, "NFC {}", pad.name),
-            None => write!(out, "NFC tag {id}"),
-        },
-    };
-    match i {
-        0 => Some(s.picked_up),
-        1 => None,
-        _ => Some(s.nfc_tag_id != 0),
-    }
+    // The robot has no sensor for a finger, and the simulator none either.
+    out.push_str(["In hand", "Touch  --"][i]);
+    (i == 0).then_some(s.picked_up)
 }
 
 /// How wide the small letters are, in px, so that a text can be cut without laying it out.
@@ -638,7 +628,7 @@ impl DuckGauges {
         self.small_in(cx, at(3, 2, 0., line), TEXT, 52.);
 
         let wide = rect.size.x - SURFACE_AT[4];
-        for i in 0..3 {
+        for i in 0..TOUCHES {
             self.words.clear();
             let is_on = touch(i, &s, &mut self.words) == Some(true);
             self.pill(cx, at(4, i, 0., step - 1.), dvec2(wide, step - 1.), if is_on { MARK } else { TRACK });
@@ -906,7 +896,7 @@ mod tests {
                     fact(i, &s, &mut out);
                     assert!(!out.is_empty() || i == 6);
                 }
-                for i in 0..3 {
+                for i in 0..TOUCHES {
                     out.clear();
                     touch(i, &s, &mut out);
                     loudness(Some(0.1), &mut out);
@@ -993,11 +983,9 @@ mod tests {
             (out, value)
         }
         let mut s = DuckSnapshot::new(DuckSource::Sim);
-        assert_eq!([0, 1, 2].map(|i| told(|out| touch(i, &s, out)).1), [Some(false), None, Some(false)]);
-        (s.picked_up, s.nfc_tag_id) = (true, 2);
-        assert_eq!([0, 2].map(|i| told(|out| touch(i, &s, out))), [("In hand".into(), Some(true)), ("NFC home dock".into(), Some(true))]);
-        s.nfc_tag_id = 77;
-        assert_eq!(told(|out| touch(2, &s, out)).0, "NFC tag 77");
+        assert_eq!([0, 1].map(|i| told(|out| touch(i, &s, out)).1), [Some(false), None]);
+        s.picked_up = true;
+        assert_eq!(told(|out| touch(0, &s, out)), ("In hand".into(), Some(true)));
 
         assert_eq!([None, Some(0.), Some(1.), Some(0.1)].map(|rms| told(|out| loudness(rms, out)).0), ["off", "silent", "0 dB", "-20 dB"]);
         assert!((told(|out| loudness(Some(0.1), out)).1 - 2. / 3.).abs() < 1e-6);

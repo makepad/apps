@@ -664,6 +664,36 @@ fn the_simulated_duck_walks_up_to_its_ball_and_kicks_it_away() {
     }
 }
 
+/// No hub and no picture: the simulator's own room is known by looking at it.
+#[test]
+fn the_simulated_duck_walks_to_a_point_that_somebody_clicked() {
+    // Before it, and behind its back.
+    for goal in [[0.35, -0.3], [-0.4, 0.15]] {
+        let mut sim = SimTransport::new(Arc::default(), std::path::PathBuf::new()).unwrap();
+        let mut engine = WorldEngine::new(WorldConfig { knows_sim: true, ..WorldConfig::default() });
+        let (mut jobs, mut ended) = (Vec::new(), None);
+        for step in 0..3000 {
+            let now = f64::from(step) * 0.02;
+            engine.sense(&Sensed::of(&sim.snapshot, 0, now));
+            if step == 100 {
+                engine.order(Order::Begin(1, Errand::GoToPoint(goal)));
+            }
+            let steering = engine.tick(now, &mut jobs);
+            sim.command(UiCmd::Drive(Stick::now(steering.drive, 0)));
+            sim.step();
+            assert!(!sim.snapshot.fallen, "after {now:.1} s");
+            if steering.outcome.is_some() {
+                ended = steering.outcome;
+                break;
+            }
+        }
+        let at = engine.map.stance.at;
+        assert_eq!(ended, Some(Outcome::Arrived), "to {goal:?}: {:?} at {at:?}", engine.navigator.last);
+        assert!((at[0] - goal[0]).hypot(at[1] - goal[1]) < 0.1, "{at:?}");
+        assert!(jobs.is_empty(), "no model is asked");
+    }
+}
+
 #[test]
 fn the_ducks_own_poses_put_its_range_finder_on_the_floor() {
     let mut sim = SimTransport::new(Arc::default(), std::path::PathBuf::new()).unwrap();

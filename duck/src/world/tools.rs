@@ -1,32 +1,28 @@
-//! What the model can do with the room: look around, find a thing, walk to it, come over, follow, and kick a
-//! ball. The world's thread does the work; here its steering becomes commands for the duck, and only while
+//! What the model can do with the room: look around, find a thing, and walk to it. To come over, to follow and
+//! to play ball are games of the companion's. The world's thread does the work; here its steering becomes commands for the duck, and only while
 //! nothing forbids that. The operator's stop, their hands on the stick, a duck that was picked up or went
 //! away, and a world that says nothing new all end it at once.
 use super::costmap::{Errand, Outcome, Phase};
 use super::entities::{describe, label_of, to_llm_context, Label, WorldEntity};
 use super::hub_client::Lane;
 use super::{Order, WorldSnapshot};
-use crate::ai::tools::{stand_still, Act, Now, Reply, LIVE_WALK_MOST, STOPPED};
+use crate::ai::tools::{stand_still, Act, Now, Reply, DOCKED, LIVE_WALK_MOST, STOPPED};
 use crate::types::{DuckSource, Motion, OperatorStop, Stick, UiCmd};
 use makepad_ai_hub::local_llm::ToolSpec;
 use makepad_strict_json::{obj, s, Value};
 
 /// Name, description, and the one parameter: its name and what it is.
-const TOOLS: [(&str, &str, Option<(&str, &str)>); 7] = [
+const TOOLS: [(&str, &str, Option<(&str, &str)>); 4] = [
     ("scan_surroundings", "Turns once around on the spot and looks at everything, then tells what is in the room. Takes about 20 s.", None),
     ("find_object", "Looks for a thing until it is seen, and tells where it is.", Some(("query", "what to look for in one to three plain words, such as red ball"))),
     ("walk_to_object", "Walks up to a thing, around what is in the way and never over an edge; answers when it is there.", Some(("object", "its label, such as chair, or its id from world_summary"))),
-    ("come_over", "Walks over to the person, stops before them and looks up at their face. For come here and come over.", None),
-    ("follow_me", "Follows the person at a small distance from now on, until stop or another movement. Answers at once.", None),
-    ("kick_ball", "Finds the ball, lines up behind it with the foot that suits and kicks it; answers after the kick.", Some(("ball", "which one, such as red; leave it empty for any ball"))),
     ("world_summary", "Tells what is known of the room: where you are, things with id, distance and bearing (positive is left), and the nearest edge to fall off.", None),
 ];
 
 pub fn specs() -> Vec<ToolSpec> {
     TOOLS.iter().map(|(name, words, parameter)| {
         let (properties, required) = match parameter {
-            // Any ball will do.
-            Some((key, what)) => (format!(r#""{key}":{{"type":"string","description":"{what}"}}"#), if *key == "ball" { String::new() } else { format!(r#""{key}""#) }),
+            Some((key, what)) => (format!(r#""{key}":{{"type":"string","description":"{what}"}}"#), format!(r#""{key}""#)),
             None => Default::default(),
         };
         ToolSpec::new(*name, *words, format!(r#"{{"type":"object","properties":{{{properties}}},"required":[{required}],"additionalProperties":false}}"#))
@@ -56,11 +52,6 @@ impl WorldCall {
             "scan_surroundings" => Ok(Self::Do(Errand::Scan)),
             "find_object" => named(Errand::Find),
             "walk_to_object" => named(Errand::GoTo),
-            "come_over" => Ok(Self::Do(Errand::ApproachPerson)),
-            "follow_me" => Ok(Self::Do(Errand::FollowPerson)),
-            // The segmenter must know that it is a ball.
-            "kick_ball" if label.as_str().contains("ball") => Ok(Self::Do(Errand::AlignAndKickBall(label))),
-            "kick_ball" => Ok(Self::Do(Errand::AlignAndKickBall(label_of(&format!("{} ball", label.as_str()))))),
             _ => Ok(Self::Summary),
         })
     }
@@ -73,7 +64,7 @@ const HEAD_EVERY: f64 = 0.1;
 const HEAD_OFF: f32 = 0.03;
 /// Without news from the world for this long, s, the duck stands still.
 const QUIET: f64 = 0.4;
-/// No errand but following takes longer, s.
+/// No errand takes longer, s.
 const LONGEST: f64 = 120.;
 
 struct Running {
@@ -83,8 +74,6 @@ struct Running {
     began: f64,
     /// The duck that it is for.
     duck: (DuckSource, u32),
-    /// The call was answered, and it goes on.
-    is_answered: bool,
     driven: f64,
     turned: f64,
     head: [f32; 4],
@@ -118,6 +107,7 @@ fn refusal(now: &Now) -> Option<&'static str> {
     Some(match () {
         _ if now.stopped || duck.operator_stop != OperatorStop::None => STOPPED,
         _ if duck.source == DuckSource::LiveLink && !duck.connected => "no robot is connected",
+        _ if now.docked => DOCKED,
         _ if now.paused => "the simulator is paused; the operator can start it again",
         _ if now.hands => "the operator is driving",
         _ if duck.picked_up => "the duck is held in a hand",
@@ -151,18 +141,22 @@ impl WorldTools {
             }
             Ok(WorldCall::Do(errand)) => errand,
         };
+        self.begin(name, errand, now, world, orders, acts)
+    }
+
+    /// Sets out. The answer, if it cannot; else [`Self::tick`] has it later.
+    pub fn begin(&mut self, name: &'static str, errand: Errand, now: &Now, world: &WorldSnapshot, orders: &mut Vec<Order>, acts: &mut Vec<Act>) -> Option<Reply> {
         if let Some(why) = refusal(now).or_else(|| silence(now, world)) {
             return Some(failed(name, why));
         }
         self.halt(orders, acts);
         self.number = self.number.wrapping_add(1).max(1);
         orders.push(Order::Begin(self.number, errand));
-        let is_answered = errand == Errand::FollowPerson;
         self.running = Some(Running {
-            name, errand, number: self.number, began: now.at, duck: (now.duck.source, now.duck.session), is_answered,
+            name, errand, number: self.number, began: now.at, duck: (now.duck.source, now.duck.session),
             driven: f64::NEG_INFINITY, turned: f64::NEG_INFINITY, head: [f32::INFINITY; 4],
         });
-        is_answered.then(|| done(name, vec![("following", Value::Bool(true)), ("sees_person", Value::Bool(world.entities.iter().flatten().any(|entity| entity.kind == super::entities::EntityKind::Person)))]))
+        None
     }
 
     /// Whether the duck walks for one of these tools.
@@ -181,14 +175,14 @@ impl WorldTools {
     /// Hands the world's steering to the duck. The answer of the call, once it is over.
     pub fn tick(&mut self, now: &Now, world: &WorldSnapshot, orders: &mut Vec<Order>, acts: &mut Vec<Act>) -> Option<Reply> {
         let running = self.running.as_mut()?;
-        let (name, is_answered) = (running.name, running.is_answered);
+        let name = running.name;
         let steering = &world.steering;
         let is_number = steering.drive.iter().chain(steering.head.iter().flatten()).all(|v| v.is_finite());
         let why = refusal(now)
             .or((running.duck != (now.duck.source, now.duck.session)).then_some("the robot was away meanwhile; ask for it anew"))
             .or_else(|| silence(now, world))
             .or((!is_number).then_some("the map of the room gave no way to go"))
-            .or((!is_answered && now.at - running.began > LONGEST).then_some("it took too long"));
+            .or((now.at - running.began > LONGEST).then_some("it took too long"));
         if let Some(why) = why {
             self.running = None;
             orders.push(Order::Halt);
@@ -196,7 +190,7 @@ impl WorldTools {
             if !now.hands {
                 acts.push(stand_still());
             }
-            return (!is_answered).then(|| failed(name, why));
+            return Some(failed(name, why));
         }
         // The world's thread has not begun yet.
         if world.errand != running.number || world.steering.phase == Phase::Idle && world.steering.outcome.is_none() {
@@ -224,7 +218,7 @@ impl WorldTools {
         self.running = None;
         acts.push(stand_still());
         acts.extend(steering.skill.map(|skill| Act::Send(UiCmd::Scoped(session, Motion::Skill(skill)))));
-        (!is_answered).then(|| ended(name, errand, outcome, world))
+        Some(ended(name, errand, outcome, world))
     }
 }
 
@@ -235,7 +229,7 @@ fn ended(name: &str, errand: Errand, outcome: Outcome, world: &WorldSnapshot) ->
     let thing = match errand {
         Errand::ApproachPerson | Errand::FollowPerson => find("person"),
         Errand::AlignAndKickBall(label) | Errand::GoTo(label) | Errand::Find(label) => find(label.as_str()),
-        Errand::Scan => None,
+        Errand::Scan | Errand::GoToPoint(_) => None,
     };
     let why = match outcome {
         Outcome::Arrived => return done(name, vec![("arrived", told(thing))]),
@@ -272,7 +266,7 @@ mod tests {
     }
 
     fn now(at: f64, duck: &DuckSnapshot) -> Now<'_> {
-        Now { at, duck, stopped: false, paused: false, hands: false, sees: true, mute: None }
+        Now { at, duck, stopped: false, paused: false, hands: false, sees: true, mute: None, docked: false }
     }
 
     fn world(at: f64, errand: u32, steering: Steering) -> WorldSnapshot {
@@ -288,16 +282,14 @@ mod tests {
             ("scan_surroundings", vec![], WorldCall::Do(Errand::Scan)),
             ("find_object", vec![("query", "The Red Ball")], WorldCall::Do(Errand::Find(Label::of("red ball")))),
             ("walk_to_object", vec![("object", "#12")], WorldCall::Do(Errand::GoTo(Label::of("12")))),
-            ("come_over", vec![], WorldCall::Do(Errand::ApproachPerson)),
-            ("follow_me", vec![], WorldCall::Do(Errand::FollowPerson)),
-            ("kick_ball", vec![("ball", "red")], WorldCall::Do(Errand::AlignAndKickBall(Label::of("red ball")))),
-            ("kick_ball", vec![], WorldCall::Do(Errand::AlignAndKickBall(Label::of("ball")))),
             ("world_summary", vec![], WorldCall::Summary),
         ] {
             assert_eq!(read(name, &pairs), Ok(call), "{name}");
         }
-        assert!(WorldCall::read("walk", &[]).is_none());
-        for (name, pairs) in [("find_object", &[][..]), ("find_object", &[("query", " ?! ")]), ("come_over", &[("x", "1")]), ("kick_ball", &[("ball", "a"), ("ball", "b")])] {
+        for of_others in ["walk", "come_over", "follow_me", "kick_ball"] {
+            assert!(WorldCall::read(of_others, &[]).is_none(), "{of_others} is the companion's or the model's own");
+        }
+        for (name, pairs) in [("find_object", &[][..]), ("find_object", &[("query", " ?! ")]), ("scan_surroundings", &[("x", "1")]), ("walk_to_object", &[("object", "a"), ("object", "b")])] {
             assert!(read(name, pairs).is_err(), "{name}");
         }
         for spec in specs() {
@@ -310,7 +302,7 @@ mod tests {
     fn an_errand_drives_the_duck_and_tells_how_it_ended() {
         let duck = standing(DuckSource::LiveLink);
         let (mut tools, mut orders, mut acts) = (WorldTools::default(), vec![], vec![]);
-        assert_eq!(tools.call("kick_ball", &[], &now(0., &duck), &world(0., 0, Steering::default()), &mut orders, &mut acts), None);
+        assert_eq!(tools.begin("kick_ball", Errand::AlignAndKickBall(Label::of("ball")), &now(0., &duck), &world(0., 0, Steering::default()), &mut orders, &mut acts), None);
         assert_eq!(orders, [Order::Begin(1, Errand::AlignAndKickBall(Label::of("ball")))]);
         // The steering of an errand before this one is not its own.
         assert_eq!(tools.tick(&now(0.02, &duck), &world(0.02, 0, WALKS), &mut orders, &mut acts), None);
@@ -342,15 +334,16 @@ mod tests {
             with(|duck| duck.source = DuckSource::Sim), with(|duck| duck.fallen = true), with(|duck| duck.link_poses[HEAD_LINK].pos[1] = f64::NAN)];
         let mut cases: Vec<(Now, f64)> = ducks.iter().map(|duck| (now(1., duck), 1.)).collect();
         cases.push((Now { stopped: true, ..now(1., &duck) }, 1.));
+        cases.push((Now { docked: true, ..now(1., &duck) }, 1.));
         cases.push((now(1., &duck), 0.5));
         cases.push((now(1., &duck), f64::NAN));
         for (i, (now_, world_at)) in cases.iter().enumerate() {
-            for name in ["come_over", "follow_me"] {
+            for name in ["scan_surroundings", "walk_to_object"] {
                 let (mut tools, mut orders, mut acts) = (WorldTools::default(), vec![], vec![]);
-                let answer = tools.call(name, &[], &now(0., &duck), &world(0., 0, Steering::default()), &mut orders, &mut acts);
-                assert_eq!(answer.is_some(), name == "follow_me");
+                let answer = tools.call(name, &args(if name == "walk_to_object" { &[("object", "chair")] } else { &[] }), &now(0., &duck), &world(0., 0, Steering::default()), &mut orders, &mut acts);
+                assert!(answer.is_none());
                 let reply = tools.tick(now_, &world(*world_at, 1, WALKS), &mut orders, &mut acts);
-                assert_eq!(reply.is_some_and(|(_, is_error)| is_error), name == "come_over", "case {i}");
+                assert!(reply.is_some_and(|(_, is_error)| is_error), "case {i}");
                 assert!(matches!(acts[..], [Act::Send(UiCmd::Drive(stick))] if stick.speeds == [0.; 3]), "case {i}: {acts:?}");
                 assert_eq!(orders.last(), Some(&Order::Halt));
                 assert_eq!(tools.tick(&now(1., &duck), &world(1., 1, WALKS), &mut orders, &mut acts), None);
@@ -365,10 +358,10 @@ mod tests {
         let [ahead, never] = [1.1, f64::INFINITY].map(|at| world(at, 1, WALKS));
         for told in [before, sim, lost, ahead, never] {
             let (mut tools, mut orders, mut acts) = (WorldTools::default(), vec![], vec![]);
-            assert_eq!(tools.call("come_over", &[], &now(0., &duck), &world(0., 0, Steering::default()), &mut orders, &mut acts), None);
+            assert_eq!(tools.call("scan_surroundings", &[], &now(0., &duck), &world(0., 0, Steering::default()), &mut orders, &mut acts), None);
             assert!(tools.tick(&now(1., &duck), &told, &mut orders, &mut acts).is_some_and(|(_, is_error)| is_error));
             assert!(matches!(acts[..], [Act::Send(UiCmd::Drive(stick))] if stick.speeds == [0.; 3]), "{acts:?}");
-            assert!(told.steering.drive[0].is_nan() || tools.call("come_over", &[], &now(1., &duck), &told, &mut orders, &mut acts).is_some_and(|(_, is_error)| is_error));
+            assert!(told.steering.drive[0].is_nan() || tools.call("scan_surroundings", &[], &now(1., &duck), &told, &mut orders, &mut acts).is_some_and(|(_, is_error)| is_error));
         }
         for at in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             assert!(silence(&now(at, &duck), &world(at, 1, WALKS)).is_some() && silence(&now(at, &duck), &world(1., 1, WALKS)).is_some());
@@ -376,12 +369,12 @@ mod tests {
         assert!(silence(&now(1., &duck), &world(1., 1, WALKS)).is_none() && silence(&now(1.3, &duck), &world(1., 1, WALKS)).is_none());
         // A real one is never asked for more than its most.
         let (mut tools, mut orders, mut acts) = (WorldTools::default(), vec![], vec![]);
-        tools.call("come_over", &[], &now(0., &duck), &world(0., 0, Steering::default()), &mut orders, &mut acts);
+        tools.call("scan_surroundings", &[], &now(0., &duck), &world(0., 0, Steering::default()), &mut orders, &mut acts);
         tools.tick(&now(0.1, &duck), &world(0.1, 1, Steering { drive: [9., -9., 9.], head: None, ..WALKS }), &mut orders, &mut acts);
         assert!(matches!(acts[..], [Act::Send(UiCmd::Drive(stick))] if stick.speeds == [LIVE_WALK_MOST[0], -LIVE_WALK_MOST[1], LIVE_WALK_MOST[2]]), "{acts:?}");
         // And none begins.
         let (mut tools, mut orders, mut acts) = (WorldTools::default(), vec![], vec![]);
-        let (reply, is_error) = tools.call("come_over", &[], &Now { stopped: true, ..now(0., &duck) }, &world(0., 0, WALKS), &mut orders, &mut acts).unwrap();
+        let (reply, is_error) = tools.call("scan_surroundings", &[], &Now { stopped: true, ..now(0., &duck) }, &world(0., 0, WALKS), &mut orders, &mut acts).unwrap();
         assert!(is_error && reply.contains(STOPPED) && orders.is_empty() && acts.is_empty());
     }
 }

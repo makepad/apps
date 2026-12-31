@@ -3,6 +3,7 @@
 //!
 //! Nothing here reaches the duck by itself. The [`Runner`] hands out [`Act`]s, which the app does
 //! as if the operator had asked for them. Moving is refused while the operator's stop holds.
+use super::voice::QuickReply;
 use crate::audio::Call;
 use crate::companion::host::Trackers;
 use crate::companion::play_modes::Play;
@@ -17,6 +18,7 @@ use std::collections::VecDeque;
 use std::path::Path;
 
 pub const STOPPED: &str = "refused: operator E-STOP is active";
+pub const DOCKED: &str = "refused: the duck sits on its charger or on a desk, where only its head may move; the operator can switch the desk mode off";
 const NO_PEOPLE: &str = "nothing tells the duck where people are yet; look with look_camera and walk in short steps";
 const NO_BALL: &str = "nothing tells the duck where the ball is yet; look with look_camera and walk in short steps";
 const TOOK_OVER: &str = "the operator took over";
@@ -189,6 +191,11 @@ impl ToolCall {
         }
     }
 
+    /// More than the head and the beak move for it. A dance is done with the head alone where it must be.
+    pub fn leaves_desk(&self) -> bool {
+        matches!(self, Self::Walk(..) | Self::BodyPose(_) | Self::Skill(_) | Self::Play(Play::ComeOver | Play::FollowMe | Play::KickBall))
+    }
+
     /// The duck pushes for this one, so an emergency stop forbids it.
     pub fn moves(&self) -> bool {
         matches!(self, Self::Walk(..) | Self::Head(_) | Self::BodyPose(_) | Self::Skill(_) | Self::Play(_))
@@ -225,6 +232,8 @@ pub enum Act {
     /// Take a picture and hand it to [`super::Brain::see`].
     Look,
     Say(String),
+    /// What it has ready to say, at once and over everything else.
+    Quick(QuickReply),
     EmergencyStop,
 }
 
@@ -243,18 +252,20 @@ pub struct Now<'a> {
     pub sees: bool,
     /// Why nothing can be spoken, if so. [`super::Brain::tick`] fills it in.
     pub mute: Option<&'a str>,
+    /// It may move nothing but its head and its beak: it is on its charger or on a desk.
+    pub docked: bool,
 }
 
 /// A tool's answer: one JSON object, and whether it tells of a failure. The hub puts it between
 /// `<tool_response>` tags.
 pub type Reply = (String, bool);
 
-fn done(name: &str, facts: Vec<(&str, Value)>) -> Reply {
+pub fn done(name: &str, facts: Vec<(&str, Value)>) -> Reply {
     let head = [("ok", Value::Bool(true)), ("tool", s(name))];
     (obj(head.into_iter().chain(facts).collect()).to_json(), false)
 }
 
-fn failed(name: &str, why: impl Into<String>) -> Reply {
+pub fn failed(name: &str, why: impl Into<String>) -> Reply {
     (obj(vec![("ok", Value::Bool(false)), ("tool", s(name)), ("error", s(why))]).to_json(), true)
 }
 
@@ -318,6 +329,7 @@ fn refusal(call: &ToolCall, now: &Now) -> Option<String> {
         ToolCall::Say(_) => return now.mute.map(Into::into),
         ToolCall::Look if !now.sees => "the operator has switched your vision off",
         _ if live && !duck.connected => "no robot is connected",
+        _ if call.leaves_desk() && now.docked => DOCKED,
         _ if call.moves() && now.paused => "the simulator is paused; the operator can start it again",
         ToolCall::Walk(..) | ToolCall::Play(_) if now.hands => "the operator is driving",
         ToolCall::Walk(..) | ToolCall::Play(_) if !duck.mode.is_balancing() => "the duck is not standing; the operator must press Init, then Enable",
@@ -400,6 +412,18 @@ impl Runner {
             Ok(call) if call.moves() && is_stopped(now) => self.replies[number] = Some(failed(name, STOPPED)),
             Ok(ToolCall::Skill(SkillRequest::StandUp)) if self.yielded => self.replies[number] = Some(failed(name, TOOK_OVER)),
             Ok(call) => self.queue.push_back((number, call, now.duck.session)),
+        }
+    }
+
+    /// A call that is carried out elsewhere: the number of its answer, which [`Self::answer`] brings.
+    pub fn elsewhere(&mut self) -> usize {
+        self.replies.push(None);
+        self.replies.len() - 1
+    }
+
+    pub fn answer(&mut self, number: usize, reply: Reply) {
+        if let Some(place) = self.replies.get_mut(number) {
+            *place = Some(reply);
         }
     }
 
@@ -641,7 +665,7 @@ mod tests {
     }
 
     fn now(at: f64, duck: &DuckSnapshot) -> Now<'_> {
-        Now { at, duck, stopped: false, paused: false, hands: false, sees: true, mute: None }
+        Now { at, duck, stopped: false, paused: false, hands: false, sees: true, mute: None, docked: false }
     }
 
     /// One call, carried out until it is answered; what it did and the answer.
@@ -912,6 +936,9 @@ mod tests {
         assert_eq!(run("look_head", &[], with).0, [Act::Send(UiCmd::Scoped(3, Motion::Head([0.; 4])))]);
         assert_eq!(run("set_body_pose", &[], with).0, [Act::Send(UiCmd::Scoped(3, Motion::BodyPose([0.; 3])))]);
         assert!(run("walk", &[("duration_s", "1")], |at| Now { paused: true, ..with(at) }).2);
+        for (name, args) in [("walk", &[("vx", "0.1"), ("duration_s", "1")][..]), ("run_skill", &[("skill", "sit_toggle")]), ("set_body_pose", &[("height", "0.001")]), ("come_over", &[])] {
+            assert_eq!(error(&run(name, args, |at| Now { docked: true, ..with(at) }).1), DOCKED, "{name}");
+        }
 
         // A robot: what it cannot do, and what it can only do while it is there.
         let robot = leaked(standing(DuckSource::LiveLink));

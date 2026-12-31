@@ -7,7 +7,7 @@
 //! The app's own world is Z up and the renderer's Y up. [`to_render`] and [`UP`] are where they meet;
 //! meshes stay as they are and are turned with their transforms.
 use crate::daemon::tof::{place, turn, HEAD_LINK};
-use crate::daemon::world::{SimWorld, BALL_RADIUS_M, PADS, PAD_RADIUS_M};
+use crate::daemon::world::{SimWorld, BALL_RADIUS_M};
 use crate::duck_model::{self, rgb, Colorway, Mesh, NamedMesh, Placed, Role};
 use crate::mesh_upload::{cad_parts, rounded_box};
 use crate::scene::{lamp_m, model, narrow, LAMP_ALONG};
@@ -203,7 +203,7 @@ struct Looks {
     models: Vec<PreparedStaticPreview>,
     /// The drawn duck, and the stock robot.
     bodies: [Vec<Part>; 2],
-    /// The blocks, the pads and the ball.
+    /// The blocks and the ball.
     things: Vec<Thing>,
     notes: Vec<String>,
 }
@@ -218,8 +218,6 @@ struct Thing {
 #[derive(Clone, Copy, PartialEq)]
 enum ThingKind {
     Block(u32),
-    /// By its tag.
-    Pad(u8),
     Ball,
 }
 
@@ -248,8 +246,6 @@ fn make_room(pool: &TaskPool) -> Result<Looks, String> {
         let (low, high) = (narrow(block.min), narrow(block.max));
         Thing { model: add(Role::Shell, rounded_box((high - low) * 0.5, BEVEL_M)), kind: ThingKind::Block(color), at: (low + high) * 0.5 }
     }).collect();
-    let model = add(Role::Rubber, duck_model::tag_pad(PAD_RADIUS_M * 1e3));
-    things.extend(PADS.iter().map(|pad| Thing { model, kind: ThingKind::Pad(pad.id), at: vec3(pad.at[0] as f32, pad.at[1] as f32, 0.) }));
     things.push(Thing { model: add(Role::Beak, duck_model::play_ball(BALL_RADIUS_M * 1e3)), kind: ThingKind::Ball, at: vec3(0., 0., 0.) });
     Ok(Looks { models: prepare(pool, meshes)?, things, ..Looks::default() })
 }
@@ -498,8 +494,6 @@ fn move_all(list: &mut [ModelInstance], parts: &[Part], things: &[Thing], poses:
     for (drawn, thing) in rest.iter_mut().zip(things) {
         let (at, tint) = match thing.kind {
             ThingKind::Block(color) => (thing.at, rgb(color)),
-            ThingKind::Pad(id) if id == snapshot.nfc_tag_id => (thing.at, rgb(0x4fe0b8)),
-            ThingKind::Pad(_) => (thing.at, rgb(0x2b7f84)),
             ThingKind::Ball => { let [x, y, z] = snapshot.ball; (vec3(x, y, z), rgb(0x8f4fd0)) }
         };
         (drawn.transform, drawn.tint) = (Mat4f::mul(&UP, &Mat4f::translation(at)), tint);
@@ -587,10 +581,10 @@ mod tests {
     #[test]
     fn a_frame_moves_and_colours_every_part_without_the_heap() {
         let parts: Vec<_> = (0..90).map(|i| Part { model: 0, pose: i % LINK_POSES, role: Role::ALL[i % 8], at: Mat4f::translation(vec3(0.01, 0., 0.)) }).collect();
-        let things = [Thing { model: 0, kind: ThingKind::Pad(7), at: vec3(1., 2., 0.) }, Thing { model: 0, kind: ThingKind::Ball, at: vec3(0., 0., 0.) }];
+        let things = [Thing { model: 0, kind: ThingKind::Block(0x5b7f97), at: vec3(1., 2., 0.) }, Thing { model: 0, kind: ThingKind::Ball, at: vec3(0., 0., 0.) }];
         let mut list: Vec<_> = (0..92).map(|_| instance("duck/0")).collect();
         let mut snapshot = DuckSnapshot::new(DuckSource::Sim);
-        (snapshot.nfc_tag_id, snapshot.ball) = (7, [0.3, -0.1, 0.02]);
+        snapshot.ball = [0.3, -0.1, 0.02];
         let poses = [LinkPose { pos: [0., 0.5, 0.1], quat: [1., 0., 0., 0.] }; LINK_POSES];
         let heap = crate::test_alloc::measured(|| {
             for colors in Colorway::ALL {
@@ -600,7 +594,7 @@ mod tests {
         assert_eq!(heap, 0);
         assert_eq!(list[0].tint, Colorway::Sky.color(Role::Shell));
         assert_eq!(list[0].transform.v[12..15], [0.01, 0.1, -0.5]);
-        assert_eq!(list[90].tint, rgb(0x4fe0b8));
+        assert_eq!(list[90].tint, rgb(0x5b7f97));
         assert_eq!(list[91].transform.v[12..15], [0.3, 0.02, 0.1]);
     }
 }

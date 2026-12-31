@@ -18,6 +18,7 @@ pub mod tools;
 pub mod voxel_map;
 
 use crate::daemon::tof::{direction, place, sensor_m, turn, HEAD_LINK};
+use crate::daemon::world::SimWorld;
 use crate::link::TOF_ZONES;
 use crate::types::{tof_is_usable, DuckSnapshot, DuckSource, TOF_NO_TARGET};
 use costmap::{Costmap, Errand, Navigator, Steering};
@@ -216,6 +217,9 @@ pub struct WorldConfig {
     pub window: usize,
     pub segment_every: f64,
     pub body_every: f64,
+    /// In the simulator it knows what is around it without a model that measures pictures: the floor and the
+    /// blocks are asked for themselves. It changes nothing for a robot.
+    pub knows_sim: bool,
 }
 
 impl Default for WorldConfig {
@@ -230,6 +234,7 @@ impl Default for WorldConfig {
             window: 6,
             segment_every: 0.5,
             body_every: 0.7,
+            knows_sim: false,
         }
     }
 }
@@ -404,6 +409,7 @@ pub struct DuckWorldMap {
     ranged: f64,
     beams: Option<Instant>,
     next_keyframe: u32,
+    sim_turn: u32,
 }
 
 impl DuckWorldMap {
@@ -424,6 +430,7 @@ impl DuckWorldMap {
             ranged: f64::NEG_INFINITY,
             beams: None,
             next_keyframe: 1,
+            sim_turn: 0,
         }
     }
 
@@ -452,6 +459,26 @@ impl DuckWorldMap {
             self.voxels.fuse_beams(&self.to_world(&sensed.ranged_from), &sensed.beams, self.anchor());
         }
         self.settle();
+    }
+
+    /// A share of the simulated room as rays from the duck's eye would meet it, all around. Every few calls the
+    /// round is whole.
+    fn look_around_sim(&mut self) {
+        const ROUND: u32 = 24;
+        let (from, room) = (self.world_from_cam.pos, SimWorld { ball: [1e6; 3], ..SimWorld::default() });
+        self.sim_turn = self.sim_turn.wrapping_add(1);
+        let eye = from.map(f64::from);
+        let beams: [Beam; TOF_ZONES] = std::array::from_fn(|i| {
+            // The same few rays would always meet the same few voxels.
+            let part = (self.sim_turn as f32 * 0.618_034).fract();
+            let around = ((self.sim_turn % ROUND) as f32 + (i % 8) as f32 / 8. + part / 8.) / ROUND as f32 * std::f32::consts::TAU;
+            // Evenly over the floor from the feet to where the range finder ends.
+            let out = 0.03 + 1.5 * ((i / 8) as f32 + part) / 8.;
+            let down = from[2].max(0.02).atan2(out);
+            let along = [around.cos() * down.cos(), around.sin() * down.cos(), -down.sin()];
+            Beam { from: [0.; 3], along, far: room.cast(eye, along.map(f64::from)) as f32 }
+        });
+        self.voxels.fuse_beams(&Pose { pos: from, ..Pose::IDENTITY }, &beams, self.anchor());
     }
 
     /// Brings the grid up to date, and then gives back what the voxels need no more.
@@ -672,6 +699,9 @@ impl WorldEngine {
         self.heard = (sensed.at, Instant::now());
         self.navigator.limits = costmap::Gait::of(sensed.source);
         self.map.sense(sensed);
+        if self.map.config.knows_sim && sensed.source == DuckSource::Sim {
+            self.map.look_around_sim();
+        }
     }
 
     fn start_over(&mut self) {
@@ -822,13 +852,21 @@ impl Drop for World {
 fn run(mut engine: WorldEngine, mut inputs: Consumer<Input>, mut workers: HubWorkers, mut snapshots: Writer<WorldSnapshot>, mut overlays: Writer<WorldOverlayMesh>, quit: &AtomicBool) {
     let (mut jobs, mut next, mut step) = (Vec::new(), Instant::now(), 0u32);
     while !quit.load(Ordering::Acquire) {
+        // Of several in a row only the newest tells where the duck is: a slow step must not leave the map behind.
+        let mut newest = None;
         while let Some(input) = inputs.pop() {
+            if let Input::Sensed(sensed) = input {
+                newest = Some(sensed);
+                continue;
+            }
+            newest.take().iter().for_each(|sensed| engine.sense(sensed));
             match input {
-                Input::Sensed(sensed) => engine.sense(&sensed),
                 Input::Shot(shot) => engine.see(shot),
                 Input::Order(order) => engine.order(order),
+                Input::Sensed(_) => {}
             }
         }
+        newest.iter().for_each(|sensed| engine.sense(sensed));
         while let Some(answer) = workers.take() {
             engine.learn(answer);
         }

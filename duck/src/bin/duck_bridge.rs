@@ -2,13 +2,16 @@
 //!
 //! It runs on the robot and asks the robot's own `robotctl` for everything, which talks to the
 //! daemons' sockets: the robot's fall guard, limits and policies stay in charge. What `robotctl` has
-//! no command for (driving, the head, the body's pose, the beak, the speaker) is answered with
+//! no command for (driving, the head, the body's pose, the beak) is answered with
 //! `Refused`, and nothing is guessed at a walking robot. The depth sensor's stream has no documented
 //! form either and is not sent.
 //!
 //! The camera is only had as single raw pictures of 1.8 MB. On the robot they are made into small JPEG
 //! pictures, each with the head's pose at its moment, for a driver that asks for video. One from
 //! before there was video gets the small raw pictures that it asks for.
+//!
+//! The speaker and the microphones are ALSA's own `aplay` and `arecord`, where the robot has them. One of
+//! each runs as long as it is needed: a sentence does not wait for a program to start.
 //!
 //! An emergency stop is `robotctl robot relax`, tried until it succeeds and the robot tells that it is
 //! limp, and holds here until an Init succeeds, whoever drives by then. What moves the robot runs one command at a time, so that none
@@ -25,12 +28,12 @@ mod link;
 use link::{hear, kind, CameraFrame, CameraPose, FrameReader, FrameStamp, Heard, Message, Outbox, PolicySlotInfo, PoseSample, RobotState, ShortStr, SkillRequest, Telemetry, VideoFrame, WireMode, POLICY_SLOTS, SERVOS};
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -56,7 +59,8 @@ const ANSWER_TAKES: Duration = Duration::from_secs(5);
 const STUCK: Duration = Duration::from_secs(2);
 
 const USAGE: &str = "usage: duck_bridge [--listen 127.0.0.1:7788] [--robotctl robotctl]
-                   [--robot-socket /run/robotd.sock] [--media-socket /run/mediad/media.sock]";
+                   [--robot-socket /run/robotd.sock] [--media-socket /run/mediad/media.sock]
+                   [--speaker <ALSA device>] [--microphone <ALSA device>]";
 
 #[derive(Clone)]
 struct Options {
@@ -65,15 +69,20 @@ struct Options {
     robotctl: Vec<String>,
     /// Passed on to `robotctl`, which has the usual places by itself.
     sockets: Vec<String>,
+    /// The programs that play and record, and the words for their devices.
+    aplay: Vec<String>,
+    arecord: Vec<String>,
 }
 
 fn options(mut words: impl Iterator<Item = String>) -> Option<Options> {
-    let mut out = Options { listen: "127.0.0.1:7788".into(), robotctl: vec!["robotctl".into()], sockets: Vec::new() };
+    let mut out = Options { listen: "127.0.0.1:7788".into(), robotctl: vec!["robotctl".into()], sockets: Vec::new(), aplay: vec!["aplay".into()], arecord: vec!["arecord".into()] };
     while let Some(word) = words.next() {
         match word.as_str() {
             "--listen" => out.listen = words.next()?,
             "--robotctl" => out.robotctl = vec![words.next()?],
             "--robot-socket" | "--media-socket" => out.sockets.extend([word, words.next()?]),
+            "--speaker" => out.aplay.extend(["-D".into(), words.next()?]),
+            "--microphone" => out.arecord.extend(["-D".into(), words.next()?]),
             _ => return None,
         }
     }
@@ -86,6 +95,27 @@ impl Options {
         command.args(&self.robotctl[1..]).args(words).args(&self.sockets).stdin(Stdio::null());
         command
     }
+
+    fn aplay(&self) -> Command {
+        sound_command(&self.aplay, "1", "--buffer-time=40000")
+    }
+
+    /// It hands over 20 ms at a time.
+    fn arecord(&self, channels: u8) -> Command {
+        sound_command(&self.arecord, if channels == 2 { "2" } else { "1" }, "--period-time=20000")
+    }
+}
+
+/// Raw samples at 16 kHz on the program's pipe.
+fn sound_command(program: &[String], channels: &str, timing: &str) -> Command {
+    let mut command = Command::new(&program[0]);
+    command.args(&program[1..]).args(["-q", "-r", "16000", "-f", "S16_LE", "-c", channels, "-t", "raw", timing]).stderr(Stdio::null());
+    command
+}
+
+/// Whether this machine has the program.
+fn is_there(program: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|folder| folder.join(program).is_file()))
 }
 
 /// A child process that is ended and reaped with its owner, whichever way that ends.
@@ -410,6 +440,9 @@ fn read_state(line: &str, Slow { health, policies }: &Slow) -> Option<RobotState
         loop_hz: number(field(timing, "hz"))?,
         missed_ticks: field(timing, "missed")?.parse().ok()?,
         streams_video: true,
+        // Whoever sends it knows what else the machine has.
+        offers_mic: false,
+        has_speaker: false,
         telemetry,
     })
 }
@@ -989,6 +1022,252 @@ impl Commands {
     }
 }
 
+// ---- Sound ----
+
+/// Frames that wait for the speaker. A driver sends hardly more than it can play, so there are this many
+/// only while it hangs.
+const SOUND_WAITS: usize = 64;
+/// After this long without speech its end is pushed out of the buffer; and after this long the speaker is
+/// free for others.
+const SPEECH_ENDS: Duration = Duration::from_millis(60);
+const SPEAKER_RESTS: Duration = Duration::from_secs(30);
+/// A program that ends sooner than this did not work, and is tried again later and later.
+const SOUND_LIVES: Duration = Duration::from_secs(1);
+const SOUND_AGAIN: Duration = Duration::from_millis(50);
+const SOUND_TRIES: u32 = 4;
+const SPEAKER_RATE: usize = 16_000;
+/// What a driver sends, and how much of it is one sample for the speaker.
+const SPEECH_RATE: usize = 24_000;
+
+/// A program that a thread of its own feeds or reads, and that another one ends at any moment without
+/// waiting for either.
+#[derive(Default)]
+struct Sound(Mutex<Run>);
+
+#[derive(Default)]
+struct Run {
+    /// Counts the ends. Whatever was meant for the program before the last one is not wanted any more.
+    round: u32,
+    /// The program shall run.
+    is_wanted: bool,
+    child: Option<Reaped>,
+}
+
+impl Sound {
+    fn run(&self) -> std::sync::MutexGuard<'_, Run> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn round(&self) -> u32 {
+        self.run().round
+    }
+
+    /// The round in which the program shall run now.
+    fn wanted(&self) -> Option<u32> {
+        let run = self.run();
+        run.is_wanted.then_some(run.round)
+    }
+
+    fn want(&self) {
+        self.run().is_wanted = true;
+    }
+
+    fn end(&self) {
+        let mut run = self.run();
+        (run.round, run.is_wanted) = (run.round.wrapping_add(1), false);
+        if let Some(child) = &mut run.child {
+            let _ = child.0.kill();
+        }
+    }
+
+    /// Starts the program, unless its round is over.
+    fn start(&self, round: u32, command: &mut Command) -> Option<(Option<ChildStdin>, Option<ChildStdout>)> {
+        let mut run = self.run();
+        if run.round != round {
+            return None;
+        }
+        let mut child = Reaped(command.spawn().ok()?);
+        let pipes = (child.0.stdin.take(), child.0.stdout.take());
+        run.child = Some(child);
+        Some(pipes)
+    }
+
+    fn has_ended(&self) -> bool {
+        self.run().child.as_mut().is_none_or(|child| !matches!(child.0.try_wait(), Ok(None)))
+    }
+
+    /// Ends the program if it still runs, and waits for that without keeping others from [`Self::end`].
+    fn reap(&self) {
+        let child = self.run().child.take();
+        drop(child);
+    }
+}
+
+/// Ends the programs whichever way the connection ends; else their threads would never see that.
+struct Silence<'a>([&'a Sound; 2]);
+
+impl Drop for Silence<'_> {
+    fn drop(&mut self) {
+        self.0.iter().for_each(|sound| sound.end());
+    }
+}
+
+/// Makes two samples out of three. A filter keeps what is too high for 16 kHz from sounding as something
+/// else.
+struct ToSpeaker {
+    /// For a sample that falls on one of the input, and one halfway between two.
+    taps: [[f32; Self::TAPS]; 2],
+    /// The input that the next samples still need.
+    kept: Vec<f32>,
+    is_between: bool,
+}
+
+impl ToSpeaker {
+    /// Samples of the input on each side.
+    const HALF: usize = 16;
+    const TAPS: usize = 2 * Self::HALF;
+
+    fn new() -> Self {
+        // Half the level at 6.9 kHz.
+        let cut = 2. * 6900. / SPEECH_RATE as f32;
+        let taps = [0., 0.5f32].map(|between| {
+            let mut taps: [f32; Self::TAPS] = std::array::from_fn(|i| {
+                let at = (i as f32 - (Self::HALF - 1) as f32 - between) * std::f32::consts::PI;
+                let wave = if at == 0. { cut } else { (at * cut).sin() / at };
+                wave * (0.5 + 0.5 * (at / Self::HALF as f32).cos())
+            });
+            let sum: f32 = taps.iter().sum();
+            taps.iter_mut().for_each(|tap| *tap /= sum);
+            taps
+        });
+        Self { taps, kept: vec![0.; Self::HALF - 1], is_between: false }
+    }
+
+    /// Adds what `pcm` makes to `out`, as bytes for the speaker.
+    fn push(&mut self, pcm: &[i16], out: &mut Vec<u8>) {
+        self.kept.extend(pcm.iter().map(|v| f32::from(*v)));
+        let mut from = 0;
+        while let Some(input) = self.kept.get(from..from + Self::TAPS) {
+            let sample: f32 = input.iter().zip(&self.taps[usize::from(self.is_between)]).map(|(v, tap)| v * tap).sum();
+            out.extend((sample.round() as i16).to_le_bytes());
+            from += if self.is_between { 2 } else { 1 };
+            self.is_between = !self.is_between;
+        }
+        self.kept.drain(..from);
+    }
+}
+
+/// When a program that keeps failing is tried again.
+#[derive(Default)]
+struct Tries {
+    count: u32,
+    again: Option<Instant>,
+}
+
+impl Tries {
+    fn may(&self) -> bool {
+        self.again.is_none_or(|at| Instant::now() >= at)
+    }
+
+    /// It ended by itself after so long. Returns whether there is no point in going on.
+    fn failed(&mut self, lived: Duration) -> bool {
+        self.count = if lived < SOUND_LIVES { self.count + 1 } else { 1 };
+        self.again = Some(Instant::now() + SOUND_AGAIN * (1 << self.count.min(5)));
+        self.count >= SOUND_TRIES
+    }
+}
+
+/// Plays what a driver sends, each with the round of the speaker in which it came.
+fn play(options: &Options, speaker: &Sound, speech: Receiver<(u32, Vec<i16>)>, out: SyncSender<Message>, ended: &AtomicBool) {
+    let (mut pipe, mut round, mut since) = (None::<ChildStdin>, 0, Instant::now());
+    let (mut filter, mut tries, mut bytes) = (ToSpeaker::new(), Tries::default(), Vec::new());
+    // The end of the last speech is still in the filter and in the program's buffer.
+    let (mut owes_end, mut spoke) = (false, Instant::now());
+    while !ended.load(Ordering::Acquire) {
+        bytes.clear();
+        match speech.recv_timeout(SPEECH_ENDS) {
+            Ok((of, _)) if of != speaker.round() => continue,
+            Ok((of, pcm)) => {
+                if of != round {
+                    (pipe, round, filter) = (None, of, ToSpeaker::new());
+                    speaker.reap();
+                }
+                filter.push(&pcm, &mut bytes);
+                (owes_end, spoke) = (true, Instant::now());
+            }
+            Err(RecvTimeoutError::Timeout) if owes_end => {
+                filter.push(&[0; SPEECH_RATE / 16], &mut bytes);
+                owes_end = false;
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if pipe.is_some() && (spoke.elapsed() > SPEAKER_RESTS || speaker.round() != round) {
+                    pipe = None;
+                    speaker.reap();
+                }
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        if pipe.is_some() && speaker.has_ended() {
+            pipe = None;
+            speaker.reap();
+            if speaker.round() == round && tries.failed(since.elapsed()) {
+                let _ = out.send(Message::Refused(kind::SPEAKER));
+                tries = Tries::default();
+            }
+        }
+        if pipe.is_none() && tries.may() {
+            since = Instant::now();
+            match speaker.start(round, options.aplay().stdin(Stdio::piped()).stdout(Stdio::null())) {
+                Some((stdin, _)) => pipe = stdin,
+                None if speaker.round() == round && tries.failed(Duration::ZERO) => _ = out.send(Message::Refused(kind::SPEAKER)),
+                None => {}
+            }
+        }
+        // It waits while the program has enough; its end breaks the pipe, which is seen the next time.
+        if let Some(pipe) = &mut pipe {
+            let _ = pipe.write_all(&bytes);
+        }
+    }
+    drop(pipe);
+    speaker.reap();
+}
+
+/// Tells what the robot hears while a driver wants that.
+fn record(options: &Options, microphone: &Sound, out: SyncSender<Message>, refuse: SyncSender<Message>, ended: &AtomicBool) {
+    // Two for a direction; not every robot has them.
+    let (mut channels, mut tries) = (2, Tries::default());
+    while !ended.load(Ordering::Acquire) {
+        let Some(round) = microphone.wanted().filter(|_| tries.may()) else {
+            std::thread::sleep(REST * 10);
+            continue;
+        };
+        let since = Instant::now();
+        let pipes = microphone.start(round, options.arecord(channels).stdin(Stdio::null()).stdout(Stdio::piped()));
+        let mut heard = false;
+        if let Some((_, Some(mut sound))) = pipes {
+            // 20 ms.
+            let mut bytes = vec![0; SPEAKER_RATE / 50 * 2 * usize::from(channels)];
+            while sound.read_exact(&mut bytes).is_ok() {
+                heard = true;
+                let pcm = bytes.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect();
+                // A driver that is behind misses some.
+                let _ = out.try_send(Message::Mic { channels, pcm });
+            }
+        }
+        microphone.reap();
+        if microphone.wanted() != Some(round) {
+            tries = Tries::default();
+        } else if !heard && channels == 2 {
+            channels = 1;
+        } else if tries.failed(since.elapsed()) {
+            microphone.end();
+            let _ = refuse.send(Message::Refused(kind::LISTEN));
+            (channels, tries) = (2, Tries::default());
+        }
+    }
+}
+
 // ---- One connection ----
 
 /// Where Linux keeps files in memory alone. 55 MB of pictures a second would wear out a robot's flash.
@@ -1203,14 +1482,26 @@ fn serve(commands: &mut Commands, folder: &str, stream: TcpStream) -> std::io::R
     let folder = Folder::new(folder)?;
     let poses = Poses { began: Instant::now(), track: Mutex::default() };
     let ended = AtomicBool::new(false);
+    let (speaker, microphone) = (Sound::default(), Sound::default());
     let result = std::thread::scope(|scope| {
+        let _silence = Silence([&speaker, &microphone]);
         let _ending = Ending(&ended);
         let mut monitor = Reaped(options.robotctl(&["monitor", "--json", "--hz", "50"]).stdout(Stdio::piped()).spawn()?);
         let (send, messages) = sync_channel(8);
         // As many as a driver may ask for at a time.
         let (ask, asked) = sync_channel(2);
         let (tell, news) = sync_channel(1);
-        let (options, folder, poses, ended) = (&options, &folder.0, &poses, &ended);
+        let ((speak, speech), (hear, sounds)) = (sync_channel(SOUND_WAITS), sync_channel(SOUND_WAITS / 2));
+        let (options, folder, poses, ended, speaker, microphone) = (&options, &folder.0, &poses, &ended, &speaker, &microphone);
+        let [plays, records] = [&options.aplay, &options.arecord].map(|program| is_there(&program[0]));
+        if plays {
+            let send = send.clone();
+            scope.spawn(move || play(options, speaker, speech, send, ended));
+        }
+        if records {
+            let send = send.clone();
+            scope.spawn(move || record(options, microphone, hear, send, ended));
+        }
         if let Some(lines) = monitor.0.stdout.take() {
             let send = send.clone();
             scope.spawn(move || watch(lines, news, poses, send, ended));
@@ -1218,7 +1509,7 @@ fn serve(commands: &mut Commands, folder: &str, stream: TcpStream) -> std::io::R
         scope.spawn(move || check_health(options, tell, ended));
         scope.spawn(move || film(options, folder, poses, asked, send, ended));
         // What it took goes before the threads are waited for: that is what ends them.
-        talk(commands, stream, messages, ask, ended)
+        talk(commands, stream, Wires { messages, sounds, ask, speak, speaker, microphone, plays, records }, ended)
     });
     commands.leave();
     result
@@ -1236,7 +1527,20 @@ fn answer(out: &mut Outbox, message: &Message) {
     }
 }
 
-fn talk(commands: &mut Commands, mut stream: TcpStream, messages: Receiver<Message>, ask: SyncSender<Want>, ended: &AtomicBool) -> std::io::Result<()> {
+/// Between a connection and its threads.
+struct Wires<'a> {
+    messages: Receiver<Message>,
+    sounds: Receiver<Message>,
+    ask: SyncSender<Want>,
+    speak: SyncSender<(u32, Vec<i16>)>,
+    speaker: &'a Sound,
+    microphone: &'a Sound,
+    plays: bool,
+    records: bool,
+}
+
+fn talk(commands: &mut Commands, mut stream: TcpStream, wires: Wires, ended: &AtomicBool) -> std::io::Result<()> {
+    let Wires { messages, sounds, ask, speak, speaker, microphone, plays, records } = wires;
     let (mut reader, mut input, mut out) = (FrameReader::default(), vec![0; 64 * 1024], Outbox::default());
     let mut taken = Instant::now();
     while !ended.load(Ordering::Acquire) {
@@ -1248,15 +1552,28 @@ fn talk(commands: &mut Commands, mut stream: TcpStream, messages: Receiver<Messa
             match message {
                 Message::RequestCamera => _ = ask.try_send(Want::Raw),
                 Message::RequestVideo => _ = ask.try_send(Want::Video),
-                message => commands.take(message, &mut out),
+                // What finds no room is dropped: late speech is worth nothing.
+                Message::Speaker24k(pcm) if plays => _ = speak.try_send((speaker.round(), pcm)),
+                Message::HushSpeaker => speaker.end(),
+                Message::Listen(true) if records => microphone.want(),
+                Message::Listen(true) => out.push(&Message::Refused(kind::LISTEN)),
+                Message::Listen(false) => microphone.end(),
+                message => {
+                    let stops = message == Message::EStop;
+                    commands.take(message, &mut out);
+                    if stops {
+                        speaker.end();
+                    }
+                }
             }
         }
         commands.turn(&mut out);
         // States wait here only while the driver keeps up; else they are left out where they are made.
         while out.is_empty() {
-            let Ok(mut message) = messages.try_recv() else { break };
+            let Ok(mut message) = sounds.try_recv().or_else(|_| messages.try_recv()) else { break };
             if let Message::State(state) = &mut message {
                 state.mode = commands.check(state);
+                (state.has_speaker, state.offers_mic) = (plays, records);
             }
             answer(&mut out, &message);
         }
@@ -1618,6 +1935,8 @@ camera    29.9 fps, 1280x720 UYVY, 11 dropped — no viewer
         let given = options(["--listen", "[::1]:9", "--media-socket", "/m"].map(String::from).into_iter()).unwrap();
         assert_eq!((given.listen.as_str(), given.sockets.len()), ("[::1]:9", 2));
         assert!(options(["--listen"].map(String::from).into_iter()).is_none());
+        let sound = options(["--speaker", "plughw:0", "--microphone", "plughw:1"].map(String::from).into_iter()).unwrap();
+        assert_eq!((sound.aplay, sound.arecord), (["aplay", "-D", "plughw:0"].map(String::from).into(), ["arecord", "-D", "plughw:1"].map(String::from).into()));
     }
 
     /// A `robotctl` that writes down its number and what it was asked, and a bridge that uses it.
@@ -1654,6 +1973,18 @@ esac
 "#).unwrap();
             let mut options = options(std::iter::empty()).unwrap();
             options.robotctl = vec!["/bin/sh".into(), script.to_str().unwrap().into()];
+            // They write down their numbers too. The first keeps what it plays, unless there is `dumb`; the other
+            // hears a second of threes, but no pairs of them while there is `mono`.
+            for (program, name, script) in [
+                (&mut options.aplay, "aplay", "cd \"${0%/*}\"; echo $$ >> pids; echo >> plays; [ -e dumb ] && exit 1; exec cat >> played\n"),
+                (&mut options.arecord, "arecord", r#"cd "${0%/*}"; echo $$ >> pids; echo "$*" >> records; case "$*" in *"-c 2"*) [ -e mono ] && exit 1;; esac
+[ -e deaf ] && exit 1; head -c 64000 /dev/zero | tr '\0' '\3'; exec sleep 20
+"#),
+            ] {
+                let path = folder.0.join(name);
+                std::fs::write(&path, script).unwrap();
+                *program = vec!["/bin/sh".into(), path.to_str().unwrap().into()];
+            }
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             (Self { folder, pictures: format!("{name}-pictures"), listener }, Commands::new(options))
         }
@@ -1719,6 +2050,98 @@ esac
         fn hear_mode(&mut self, mode: WireMode) {
             self.hear(|message| matches!(message, Message::State(state) if state.mode == mode));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn speech_is_played_by_one_program_until_a_hush() {
+        let (stand, mut commands) = Stand::new("speech");
+        let len = |name: &str| std::fs::metadata(stand.folder.0.join(name)).map_or(0, |file| file.len());
+        let wait = |what: &dyn Fn() -> bool| {
+            let since = Instant::now();
+            while !what() {
+                assert!(since.elapsed() < Duration::from_secs(5), "{} bytes played by {}", len("played"), len("plays"));
+                std::thread::sleep(REST);
+            }
+        };
+        stand.serve(&mut commands, |driver| {
+            driver.hear(|message| matches!(message, Message::State(state) if state.has_speaker && state.offers_mic));
+            // Two sentences, with a pause that is longer than the program's buffer.
+            for sentence in 1..=2 {
+                (0..10).for_each(|_| driver.say(Message::Speaker24k(vec![1000; 480])));
+                // Two bytes for each of two in three samples, and what pushes the end out.
+                wait(&|| len("played") >= sentence * (4800 * 2 / 3 * 2 + 1900));
+            }
+            assert_eq!(len("plays"), 1);
+            driver.say(Message::HushSpeaker);
+            driver.say(Message::Speaker24k(vec![1000; 480]));
+            wait(&|| len("plays") == 2);
+        });
+        let played = std::fs::read(stand.folder.0.join("played")).unwrap();
+        assert!(played.as_chunks::<2>().0.iter().any(|b| (999..=1001).contains(&i16::from_le_bytes(*b))));
+        // A speaker that never works is given up, and the driver told.
+        std::fs::write(stand.folder.0.join("dumb"), "").unwrap();
+        stand.serve(&mut commands, |driver| {
+            let since = Instant::now();
+            driver.stream.set_nonblocking(false).unwrap();
+            let mut refused = false;
+            while !refused {
+                assert!(since.elapsed() < Duration::from_secs(5));
+                driver.say(Message::Speaker24k(vec![1000; 480]));
+                driver.hear(|message| {
+                    refused |= *message == Message::Refused(kind::SPEAKER);
+                    refused || matches!(message, Message::State(_))
+                });
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_microphones_are_open_while_a_driver_listens() {
+        let (stand, mut commands) = Stand::new("mic");
+        let records = || std::fs::read_to_string(stand.folder.0.join("records")).unwrap_or_default();
+        for (channels, file) in [(2, "both"), (1, "mono")] {
+            std::fs::write(stand.folder.0.join(file), "").unwrap();
+            stand.serve(&mut commands, |driver| {
+                driver.hear_mode(WireMode::Stand);
+                let before = records();
+                driver.say(Message::Listen(true));
+                driver.hear(|message| match message {
+                    Message::Mic { channels: of, pcm } => {
+                        assert_eq!((*of, pcm.len(), pcm[0]), (channels, 320 * usize::from(channels), 0x303));
+                        true
+                    }
+                    _ => false,
+                });
+                assert_eq!(records().lines().count() - before.lines().count(), if channels == 2 { 1 } else { 2 });
+                driver.say(Message::Listen(false));
+            });
+        }
+        assert!(records().starts_with("-q -r 16000 -f S16_LE -c 2 -t raw"));
+        std::fs::write(stand.folder.0.join("deaf"), "").unwrap();
+        stand.serve(&mut commands, |driver| {
+            driver.say(Message::Listen(true));
+            driver.hear(|message| *message == Message::Refused(kind::LISTEN));
+        });
+    }
+
+    #[test]
+    fn speech_keeps_its_pitch_and_what_is_too_high_is_silent() {
+        // However it is cut, a tone keeps its level and its frequency.
+        for (hz, level) in [(300., 1.), (3000., 1.), (5000., 1.), (8800., 0.), (11_000., 0.)] {
+            let input: Vec<i16> = (0..SPEECH_RATE / 2).map(|i| ((i as f64 * hz * std::f64::consts::TAU / SPEECH_RATE as f64).sin() * 10_000.) as i16).collect();
+            let (mut filter, mut out) = (ToSpeaker::new(), Vec::new());
+            input.chunks(481).for_each(|pcm| filter.push(pcm, &mut out));
+            let out: Vec<f64> = out.as_chunks::<2>().0.iter().map(|b| f64::from(i16::from_le_bytes(*b)) / 10_000.).collect();
+            assert!(out.len().abs_diff(SPEAKER_RATE / 2) <= ToSpeaker::TAPS, "{}", out.len());
+            let off = out.iter().enumerate().skip(100).map(|(i, v)| (v - level * (i as f64 * hz * std::f64::consts::TAU / SPEAKER_RATE as f64).sin()).abs()).fold(0., f64::max);
+            assert!(off < 0.03, "{hz} Hz is off by {off}");
+        }
+        // The loudest there is does not turn over.
+        let (mut filter, mut out) = (ToSpeaker::new(), Vec::new());
+        filter.push(&[i16::MAX; 99], &mut out);
+        assert!(out.as_chunks::<2>().0[40..].iter().all(|b| i16::from_le_bytes(*b) > 32_000));
     }
 
     #[cfg(unix)]

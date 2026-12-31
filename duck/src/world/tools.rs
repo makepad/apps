@@ -7,7 +7,8 @@ use super::entities::{describe, label_of, to_llm_context, Label, WorldEntity};
 use super::hub_client::Lane;
 use super::{Order, WorldSnapshot};
 use crate::ai::tools::{stand_still, Act, Now, Reply, DOCKED, LIVE_WALK_MOST, STOPPED};
-use crate::types::{DuckSource, Motion, OperatorStop, Stick, UiCmd};
+use crate::link::kind;
+use crate::types::{DuckSource, Motion, Notice, OperatorStop, Stick, UiCmd};
 use makepad_ai_hub::local_llm::ToolSpec;
 use makepad_strict_json::{obj, s, Value};
 
@@ -62,6 +63,8 @@ const DRIVE_EVERY: f64 = 0.05;
 /// How often the head follows, s, and how far it must be off, rad.
 const HEAD_EVERY: f64 = 0.1;
 const HEAD_OFF: f32 = 0.03;
+/// How long an objection from before may still stand in the duck's state, s.
+const SETTLE: f64 = 0.3;
 /// Without news from the world for this long, s, the duck stands still.
 const QUIET: f64 = 0.4;
 /// No errand takes longer, s.
@@ -77,6 +80,26 @@ struct Running {
     driven: f64,
     turned: f64,
     head: [f32; 4],
+    /// When the duck was first told anything for it, and what it had objected to before that.
+    asked: Option<f64>,
+    stale: Notice,
+}
+
+impl Running {
+    /// What of it the robot says that it cannot do. That it says so may be from before.
+    fn objection(&mut self, now: &Now) -> Option<&'static str> {
+        let notice = now.duck.notice;
+        if notice != self.stale {
+            self.stale = Notice::None;
+        }
+        let why = match notice {
+            Notice::Refused(kind::DRIVE) => "the robot refuses to walk when it is asked from here",
+            Notice::Refused(kind::HEAD) => "the robot refuses to turn its head, and without that it does not see where it goes",
+            _ => return None,
+        };
+        let asked = self.asked?;
+        (notice != self.stale || now.at - asked > SETTLE).then_some(why)
+    }
 }
 
 /// Carries out one errand at a time.
@@ -154,7 +177,7 @@ impl WorldTools {
         orders.push(Order::Begin(self.number, errand));
         self.running = Some(Running {
             name, errand, number: self.number, began: now.at, duck: (now.duck.source, now.duck.session),
-            driven: f64::NEG_INFINITY, turned: f64::NEG_INFINITY, head: [f32::INFINITY; 4],
+            driven: f64::NEG_INFINITY, turned: f64::NEG_INFINITY, head: [f32::INFINITY; 4], asked: None, stale: now.duck.notice,
         });
         None
     }
@@ -178,7 +201,9 @@ impl WorldTools {
         let name = running.name;
         let steering = &world.steering;
         let is_number = steering.drive.iter().chain(steering.head.iter().flatten()).all(|v| v.is_finite());
+        let objection = running.objection(now);
         let why = refusal(now)
+            .or(objection)
             .or((running.duck != (now.duck.source, now.duck.session)).then_some("the robot was away meanwhile; ask for it anew"))
             .or_else(|| silence(now, world))
             .or((!is_number).then_some("the map of the room gave no way to go"))
@@ -201,12 +226,14 @@ impl WorldTools {
             let off = head.iter().zip(running.head).any(|(new, old)| (new - old).abs() > HEAD_OFF);
             if off && (now.at - running.turned >= HEAD_EVERY || steering.outcome.is_some()) {
                 (running.head, running.turned) = (head, now.at);
+                running.asked.get_or_insert(now.at);
                 acts.push(Act::Send(UiCmd::Scoped(session, Motion::Head(head))));
             }
         }
         let Some(outcome) = steering.outcome else {
             if now.at - running.driven >= DRIVE_EVERY {
                 running.driven = now.at;
+                running.asked.get_or_insert(now.at);
                 // A real one can fall off a table, whoever asks it to walk.
                 let most = if running.duck.0 == DuckSource::LiveLink { LIVE_WALK_MOST } else { [f32::INFINITY; 3] };
                 let drive = std::array::from_fn(|axis| steering.drive[axis].clamp(-most[axis], most[axis]));
@@ -320,6 +347,30 @@ mod tests {
         assert!(!is_error && reply.contains("left kick"), "{reply}");
         assert!(matches!(acts[..], [Act::Send(UiCmd::Drive(stick)), Act::Send(UiCmd::Scoped(3, Motion::Skill(SkillRequest::KickLeft)))] if stick.speeds == [0.; 3]), "{acts:?}");
         assert!(!tools.is_busy());
+    }
+
+    #[test]
+    fn a_robot_that_refuses_to_walk_or_to_look_ends_the_errand() {
+        for (notice, before, ends) in [
+            (Notice::Refused(kind::DRIVE), false, true), (Notice::Refused(kind::HEAD), false, true), (Notice::Refused(kind::DRIVE), true, true), (Notice::Refused(kind::SKILL), false, false), (Notice::None, false, false),
+        ] {
+            let mut duck = standing(DuckSource::LiveLink);
+            let (mut tools, mut orders, mut acts) = (WorldTools::default(), vec![], vec![]);
+            if before {
+                duck.notice = notice;
+            }
+            assert_eq!(tools.call("scan_surroundings", &[], &now(0., &duck), &world(0., 0, Steering::default()), &mut orders, &mut acts), None);
+            assert_eq!(tools.tick(&now(0.02, &duck), &world(0.02, 1, WALKS), &mut orders, &mut acts), None, "{notice:?}");
+            duck.notice = notice;
+            // What it objected to before may only not be over yet.
+            assert_eq!(tools.tick(&now(0.1, &duck), &world(0.1, 1, WALKS), &mut orders, &mut acts).is_some(), ends && !before, "{notice:?}");
+            let late = tools.tick(&now(0.5, &duck), &world(0.5, 1, WALKS), &mut orders, &mut acts);
+            assert_eq!((late.is_some(), tools.is_busy()), (before, !ends), "{notice:?}");
+            if ends {
+                assert!(matches!(acts.last(), Some(Act::Send(UiCmd::Drive(stick))) if stick.speeds == [0.; 3]), "{acts:?}");
+                assert_eq!(orders.last(), Some(&Order::Halt));
+            }
+        }
     }
 
     #[test]

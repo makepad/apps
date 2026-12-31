@@ -88,7 +88,7 @@ impl PhilipsHueBackend {
         let at = self.at.ok_or(NO_ADDRESS)?;
         let Key(key) = self.key.as_ref().ok_or(PAIR_FIRST)?;
         let answer = request(at, method, &format!("/api/{key}/{path}"), body)?;
-        match refusal(&answer) {
+        match refusal(&answer, self.key.as_ref()) {
             None => Ok(answer),
             Some((1, _)) => Err(PAIR_FIRST.into()),
             Some((_, why)) => Err(format!("The Hue bridge says: {why}.")),
@@ -137,10 +137,26 @@ fn rgb_of(hue: i64, saturation: i64) -> [u8; 3] {
     })
 }
 
-/// The first error in an answer: its number and what the bridge says about it.
-fn refusal(answer: &Value) -> Option<(i64, String)> {
+/// The first error in an answer: its number and what the bridge says about it. It repeats the path it was
+/// asked for, so the key is taken out, before anything is cut off.
+fn refusal(answer: &Value, key: Option<&Key>) -> Option<(i64, String)> {
     let error = answer.as_arr()?.iter().find_map(|one| one.get("error"))?;
-    Some((error.get("type").and_then(Value::as_i64).unwrap_or(0), clean(error.get("description").and_then(Value::as_str).unwrap_or("no"))))
+    let why = error.get("description").and_then(Value::as_str).unwrap_or("no");
+    let why = key.map_or(why.into(), |Key(key)| why.replace(key.as_str(), "…"));
+    Some((error.get("type").and_then(Value::as_i64).unwrap_or(0), clean(&why)))
+}
+
+/// A light's or a group's number, which becomes part of a path.
+fn is_number(id: &str) -> bool {
+    !id.is_empty() && id.len() < 8 && id.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// As a request names whom it is for.
+fn host(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(ip) => ip.to_string(),
+        IpAddr::V6(ip) => format!("[{ip}]"),
+    }
 }
 
 /// One request to the bridge. Nothing of it is in an error: the path holds the key.
@@ -149,7 +165,7 @@ fn request(at: SocketAddr, method: &str, path: &str, body: &str) -> Result<Value
     let lost = |_| NOT_REACHED.to_string();
     let mut stream = TcpStream::connect_timeout(&at, CONNECT).map_err(lost)?;
     stream.set_write_timeout(Some(ANSWER)).map_err(lost)?;
-    let head = format!("{method} {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", at.ip(), body.len());
+    let head = format!("{method} {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", host(at.ip()), body.len());
     stream.write_all((head + body).as_bytes()).map_err(lost)?;
     let (mut answer, mut part) = (Vec::new(), [0; 16 << 10]);
     loop {
@@ -188,7 +204,31 @@ fn head_of(answer: &[u8]) -> Option<(usize, Option<usize>, bool)> {
 /// `Some` once nothing more is to come.
 fn whole(answer: &[u8]) -> Option<()> {
     let (at, len, chunks) = head_of(answer)?;
-    if chunks { answer.ends_with(b"0\r\n\r\n").then_some(()) } else { (answer.len() - at >= len?).then_some(()) }
+    let is_whole = if chunks { walk(&answer[at..], |_| ()) != Some(false) } else { answer.len() - at >= len? };
+    is_whole.then_some(())
+}
+
+/// Goes from chunk to chunk by their lengths. Whether the last one is there, or `None` if these are no chunks.
+fn walk<'a>(mut rest: &'a [u8], mut each: impl FnMut(&'a [u8])) -> Option<bool> {
+    loop {
+        let Some(end) = rest.windows(2).position(|bytes| bytes == b"\r\n") else { return Some(false) };
+        let size = std::str::from_utf8(&rest[..end]).ok()?.split(';').next()?.trim();
+        let size = usize::from_str_radix(size, 16).ok()?;
+        if size == 0 {
+            // Lines may follow it, up to an empty one.
+            return Some(rest[end..].windows(4).any(|bytes| bytes == b"\r\n\r\n"));
+        }
+        rest = &rest[end + 2..];
+        let next = size.checked_add(2)?;
+        if rest.len() < next {
+            return Some(false);
+        }
+        if &rest[size..next] != b"\r\n" {
+            return None;
+        }
+        each(&rest[..size]);
+        rest = &rest[next..];
+    }
 }
 
 fn body_of(answer: &[u8]) -> Option<Vec<u8>> {
@@ -196,22 +236,12 @@ fn body_of(answer: &[u8]) -> Option<Vec<u8>> {
     if !answer.starts_with(b"HTTP/1.") || answer.get(8..12)? != b" 200" {
         return None;
     }
-    let mut rest = &answer[at..];
+    let rest = &answer[at..];
     if !chunks {
         return rest.get(..len.unwrap_or(rest.len())).map(<[u8]>::to_vec);
     }
     let mut out = Vec::new();
-    loop {
-        let end = rest.windows(2).position(|bytes| bytes == b"\r\n")?;
-        let size = std::str::from_utf8(&rest[..end]).ok()?.split(';').next()?.trim();
-        let size = usize::from_str_radix(size, 16).ok()?;
-        rest = &rest[end + 2..];
-        if size == 0 {
-            return Some(out);
-        }
-        out.extend_from_slice(rest.get(..size)?);
-        rest = rest.get(size.checked_add(2)?..)?;
-    }
+    walk(rest, |chunk| out.extend_from_slice(chunk))?.then_some(out)
 }
 
 impl HomeBackend for PhilipsHueBackend {
@@ -220,7 +250,8 @@ impl HomeBackend for PhilipsHueBackend {
     }
 
     fn load(&mut self, known: Vec<HomeDevice>) -> bool {
-        self.devices = known;
+        // The file is no better than the bridge: its numbers become part of a path, too.
+        self.devices = known.into_iter().filter(|device| device.id.strip_prefix("hue:").is_some_and(is_number)).collect();
         let Ok(Some(kept)) = store::read(&self.dir, FILE) else { return false };
         let text = |key: &str| kept.get(key).and_then(Value::as_str);
         self.at = text("bridge_ip").and_then(|ip| read_address(ip).ok());
@@ -238,8 +269,6 @@ impl HomeBackend for PhilipsHueBackend {
         }
         let (lights, groups) = (self.ask("GET", "lights", "")?, self.ask("GET", "groups", "")?);
         let (Value::Obj(lights), Value::Obj(groups)) = (lights, groups) else { return Err("I do not understand the Hue bridge.".into()) };
-        // A number becomes part of a path.
-        let is_number = |id: &str| !id.is_empty() && id.len() < 8 && id.bytes().all(|b| b.is_ascii_digit());
         let members = |group: &Value| -> Vec<String> {
             let mut of: Vec<_> = group.get("lights").and_then(Value::as_arr).unwrap_or_default().iter().filter_map(Value::as_str).map(|id| format!("hue:{id}")).collect();
             of.sort();
@@ -337,7 +366,7 @@ impl HomeBackend for PhilipsHueBackend {
             Ok(answer) => answer,
             Err(why) => return Pairing::Fails(why),
         };
-        match refusal(&answer) {
+        match refusal(&answer, self.key.as_ref()) {
             Some((PRESS, _)) => return Pairing::Waits,
             Some((_, why)) => return Pairing::Fails(format!("The Hue bridge says: {why}.")),
             None => {}
@@ -454,6 +483,8 @@ mod tests {
         for (answer, says) in [
             (ok(r#"[{"error":{"type":1,"description":"unauthorized user"}}]"#), "does not know me"),
             (ok(r#"[{"error":{"type":7,"description":"/api/a\u0007 no"}}]"#), "/api/a no"),
+            (ok(r#"[{"error":{"type":3,"description":"resource, /api/a-secret-key/lights, not available"}}]"#), "resource, /api/…/lights, not"),
+            (ok(&format!(r#"[{{"error":{{"type":3,"description":"{}a-secret-key"}}}}]"#, "x".repeat(60))), "…"),
             (ok("{"), "understand"), (endless, "understand"), ("HTTP/1.1 500 No\r\n\r\n".into(), "no Hue bridge"), ("hello".into(), "no Hue bridge"), (String::new(), "no Hue bridge"),
             ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n0\r\n\r\n".into(), "no Hue bridge"),
         ] {
@@ -466,7 +497,31 @@ mod tests {
     }
 
     #[test]
+    fn chunks_are_over_with_the_last_one_and_not_where_the_text_looks_like_it() {
+        let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        // The first chunk holds what ends the last one.
+        let all = format!("{head}7\r\n[0\r\n\r\n,\r\n2\r\n1]\r\n0\r\nA: b\r\n\r\n");
+        for end in head.len()..all.len() {
+            assert!(whole(&all.as_bytes()[..end]).is_none(), "{:?}", &all[..end]);
+        }
+        assert!(whole(all.as_bytes()).is_some());
+        assert_eq!(body_of(all.as_bytes()).unwrap(), b"[0\r\n\r\n,1]");
+        // What are no chunks is not waited for.
+        let broken = format!("{head}x\r\n");
+        assert!(whole(broken.as_bytes()).is_some() && body_of(broken.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn a_light_from_the_file_has_a_number_and_nothing_else() {
+        let light = |id: &str| HomeDevice { id: id.into(), name: "Lamp".into(), room: String::new(), kind: DeviceKind::Dimmer, is_on: false, level: 1., color: None, backend: Backend::Hue };
+        let mut hue = PhilipsHueBackend::new(dir("hue-file"));
+        hue.load(["hue:1", "hue:../groups/0", "hue:", "hue:hue:2", "hue:3/x", "hue:12345678"].map(light).into());
+        assert_eq!(hue.devices.iter().map(|device| device.id.as_str()).collect::<Vec<_>>(), ["hue:1"]);
+    }
+
+    #[test]
     fn only_an_address_of_a_home_is_taken() {
+        assert_eq!([host("fd00::1".parse().unwrap()), host("192.0.2.7".parse().unwrap())], ["[fd00::1]", "192.0.2.7"]);
         for near in ["169.254.1.1", "fd00::1", "fe80::1"] {
             assert_eq!(read_address(near).unwrap().port(), 80, "{near}");
         }

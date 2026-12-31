@@ -217,14 +217,16 @@ pub fn run(mut router: FrameRouter, arrivals: Receiver<Arrived>, published: impl
     }
 }
 
-/// Where the stock robot's camera sits in the head link's frame, m. It looks along that frame's -z.
-const CAMERA_M: [f64; 3] = [0., -0.0156, -0.0584];
+/// Where the stock robot's camera sits in its head, m: ahead, left and up, as the head lies in
+/// [`DuckSnapshot::link_poses`]. Measured by the robot, and the one place where this is kept.
+pub const STOCK_EYE_M: [f64; 3] = [0.0584, 0., 0.0156];
 
-/// Where the stock robot's camera is when its head is there.
+/// Where the stock robot's camera is when its head is there. It looks straight ahead.
 pub fn stock_camera(head: &LinkPose) -> CameraPose {
     let [w, x, y, z] = head.quat;
-    // Half a turn about the head's y.
-    CameraPose { position_m: place(head, CAMERA_M).map(|v| v as f32), quat_wxyz: [-y, -z, w, x].map(|v| v as f32) }
+    // The camera's x is the head's right, its y down and its z ahead: a third of a turn about (-1, 1, -1).
+    let quat = [w + x - y + z, x - w - z - y, y + w + x - z, z - w + x + y];
+    CameraPose { position_m: place(head, STOCK_EYE_M).map(|v| v as f32), quat_wxyz: quat.map(|v| (v * 0.5) as f32) }
 }
 
 /// The stamp for a picture that came without one: how the duck was last known to be.
@@ -242,7 +244,9 @@ pub fn stamp_from(duck: &DuckSnapshot, timestamp_ms: u64) -> FrameStamp {
 mod tests {
     use super::*;
     use crate::test_alloc::measured;
+    use crate::daemon::tof::turn;
     use crate::types::DuckSource;
+    use crate::world::{Pose, Sensed};
     use std::sync::mpsc::sync_channel;
 
     fn raw(shade: u8) -> CameraFrame {
@@ -461,17 +465,20 @@ mod tests {
         assert_eq!(router.publish_raw(&CameraFrame { width: 2, height: 2, rgb: vec![0; 11] }, at(0)), Err(FrameError::WrongSize));
     }
 
-    /// The head link and the camera in the torso's frame, as a robot told them.
     #[test]
-    fn the_stock_camera_is_where_the_robot_has_it() {
+    fn a_stamp_tells_where_the_camera_is_and_everybody_takes_it_for_the_same_place() {
         let head = LinkPose { pos: [-0.016313, 0.013052, 0.099342], quat: [0.710273, -0.612783, 0.071558, -0.338952] };
         let camera = stock_camera(&head);
-        let (pos, quat) = ([-0.052652, -0.035252, 0.099735], [-0.071558, 0.338952, 0.710273, -0.612783]);
-        assert!((0..3).all(|i| (camera.position_m[i] - pos[i]).abs() < 1e-4), "{camera:?}");
-        assert!((0..4).all(|i| (camera.quat_wxyz[i] - quat[i]).abs() < 1e-5), "{camera:?}");
-
         let mut duck = DuckSnapshot::new(DuckSource::LiveLink);
         duck.link_poses[HEAD_LINK] = head;
+        // What a picture's stamp says, and what the map takes for the camera without one.
+        let (stamped, sensed) = (Pose::of_camera(&camera).unwrap(), Sensed::of(&duck, 0, 0.).odom_from_cam);
+        let numbers = |pose: &Pose| pose.rot.into_iter().flatten().chain(pose.pos).collect::<Vec<_>>();
+        assert!(numbers(&stamped).iter().zip(numbers(&sensed)).all(|(a, b)| (a - b).abs() < 1e-5), "{stamped:?} {sensed:?}");
+        // It looks where the range finder and the companion take the head to look.
+        let ahead = turn(head.quat, [1., 0., 0.]);
+        assert!((0..3).all(|i| (stamped.rot[i][2] - ahead[i] as f32).abs() < 1e-5), "{stamped:?}");
+
         duck.servo_health[12].angle_rad = 0.4;
         let stamp = stamp_from(&duck, 9);
         assert_eq!((stamp.timestamp_ms, stamp.tof), (9, None), "it told of no depth sensor");

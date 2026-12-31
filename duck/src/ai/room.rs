@@ -3,18 +3,20 @@
 use super::tools::{done, failed, Act, Now, Reply};
 use crate::companion::host::Trackers;
 use crate::companion::Sighting;
+use crate::home::store;
 use crate::types::{DuckSnapshot, DuckSource};
 use crate::world::costmap::Errand;
 use crate::world::entities::{label_of, EntityKind, Label, WorldEntity};
 use crate::world::hub_client::{Lane, Shot};
 use crate::world::tools::{self as world_tools, WorldTools};
-use crate::link::CameraPose;
 use crate::stream::video_router::StampedFrame;
 use crate::world::render_data::WorldOverlayMesh;
 use crate::world::{wrap, Order, Pose, Sensed, World, WorldConfig, WorldSnapshot};
 use makepad_ai_hub::local_llm::ToolSpec;
 use makepad_strict_json::{obj, parse, s, Value};
-use std::path::{Path, PathBuf};
+use makepad_widgets::makepad_platform::thread::{ThreadOptions, ThreadSpawner};
+use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver, Sender};
 
 /// How long the world may be silent before what it saw counts no more, s.
 const QUIET: f64 = 0.5;
@@ -32,19 +34,78 @@ pub struct Place {
     pub is_sure: bool,
 }
 
-/// The operator's named places, kept in one file.
+/// The operator's named places, kept in one file by a thread of its own.
 #[derive(Default)]
 pub struct Places {
-    file: Option<PathBuf>,
     list: Vec<Place>,
+    /// The file is still being read. Until then nothing is named, as that would take the place of what is in it.
+    is_unread: bool,
+    keeper: Option<(Sender<String>, Receiver<Kept>)>,
+    /// What went wrong with the file, until it was told.
+    pub trouble: Option<String>,
 }
 
 const MOST_PLACES: usize = 200;
+const FILE: &str = "places.json";
+
+enum Kept {
+    Read(Vec<Place>),
+    Failed(String),
+}
+
+/// The thread's side of [`Places`].
+struct Keeper {
+    dir: PathBuf,
+    texts: Receiver<String>,
+    tell: Sender<Kept>,
+}
+
+impl Keeper {
+    /// Reads the file, and then writes each new one until nobody can name a place any more.
+    fn run(self) {
+        let read = store::read(&self.dir, FILE);
+        let places = read.as_ref().ok().and_then(Option::as_ref).map(Places::read).unwrap_or_default();
+        let _ = self.tell.send(Kept::Read(places));
+        if let Err(why) = read {
+            let _ = self.tell.send(Kept::Failed(format!("The places are not known any more: {why}")));
+        }
+        while let Ok(text) = self.texts.recv() {
+            // Each is whole, so of several only the last counts.
+            let text = self.texts.try_iter().last().unwrap_or(text);
+            if let Err(why) = store::save(&self.dir, FILE, &text) {
+                let _ = self.tell.send(Kept::Failed(format!("The places are not kept: {why}")));
+            }
+        }
+    }
+}
 
 impl Places {
-    pub fn open(file: PathBuf) -> Self {
-        let list = std::fs::read(&file).ok().filter(|bytes| bytes.len() < 1 << 20).and_then(|bytes| parse(&bytes).ok()).map(|value| Self::read(&value)).unwrap_or_default();
-        Self { file: Some(file), list }
+    fn kept_in(dir: PathBuf) -> (Self, Keeper) {
+        let ((save, texts), (tell, kept)) = (channel(), channel());
+        (Self { is_unread: true, keeper: Some((save, kept)), ..Self::default() }, Keeper { dir, texts, tell })
+    }
+
+    /// Those in the file of that folder, as soon as they are read. Its thread ends with them.
+    pub fn spawn(spawner: &ThreadSpawner, dir: PathBuf) -> Self {
+        let (places, keeper) = Self::kept_in(dir);
+        let options = ThreadOptions { name: Some("duck-places".into()), ..Default::default() };
+        match spawner.spawn_worker(options, move || keeper.run()) {
+            Ok(thread) => {
+                thread.detach();
+                places
+            }
+            Err(e) => Self { trouble: Some(format!("The places are not kept: {e}")), ..Self::default() },
+        }
+    }
+
+    /// Takes what the thread has told. Call it every frame.
+    fn poll(&mut self) {
+        while let Some(kept) = self.keeper.as_ref().and_then(|(_, kept)| kept.try_recv().ok()) {
+            match kept {
+                Kept::Read(list) => (self.list, self.is_unread) = (list, false),
+                Kept::Failed(why) => self.trouble = Some(why),
+            }
+        }
     }
 
     fn read(value: &Value) -> Vec<Place> {
@@ -62,13 +123,18 @@ impl Places {
         places.iter().filter_map(place).take(MOST_PLACES).collect()
     }
 
-    fn save(&self) -> Result<(), String> {
-        let Some(file) = &self.file else { return Ok(()) };
+    fn save(&self) {
+        let Some((save, _)) = &self.keeper else { return };
         let place = |place: &Place| {
             obj(vec![("name", s(place.name.as_str())), ("x", Value::F64(place.at[0].into())), ("y", Value::F64(place.at[1].into())), ("robot", Value::Bool(place.source == DuckSource::LiveLink))])
         };
         let text = obj(vec![("places", Value::Arr(self.list.iter().map(place).collect()))]).to_json();
-        write_whole(file, &text).map_err(|e| format!("the place is not kept: {e}"))
+        // A thread that is gone has told why.
+        let _ = save.send(text);
+    }
+
+    fn check_read(&self) -> Result<(), String> {
+        if self.is_unread { Err("the places are still being read; try again in a moment".into()) } else { Ok(()) }
     }
 
     /// Those of the duck shown.
@@ -83,6 +149,7 @@ impl Places {
 
     /// Names a place, or moves the one of that name.
     pub fn set(&mut self, name: &str, at: [f32; 2], source: DuckSource) -> Result<String, String> {
+        self.check_read()?;
         let name = named(name).ok_or("a place needs a name of letters or digits")?;
         let place = Place { name: name.clone(), at, source, is_sure: true };
         match self.list.iter().position(|known| known.name == name && known.source == source) {
@@ -90,15 +157,18 @@ impl Places {
             None if self.list.len() >= MOST_PLACES => return Err("there are too many places; forget one first".into()),
             None => self.list.push(place),
         }
-        self.save().map(|()| name)
+        self.save();
+        Ok(name)
     }
 
     pub fn forget(&mut self, name: &str, source: DuckSource) -> Result<(), String> {
+        self.check_read()?;
         self.list.retain(|place| place.name != name || place.source != source);
-        self.save()
+        self.save();
+        Ok(())
     }
 
-    /// Another robot, or the same one from somewhere else.
+    /// Another robot, or the same one from somewhere else, or carried there.
     fn doubt(&mut self) {
         self.list.iter_mut().filter(|place| place.source == DuckSource::LiveLink).for_each(|place| place.is_sure = false);
     }
@@ -110,16 +180,6 @@ fn named(name: &str) -> Option<String> {
     let from = words.iter().take_while(|word| matches!(word.as_str(), "the" | "a" | "an" | "my" | "our")).count();
     let name: String = words[from..].join(" ").chars().take(40).collect();
     (!name.is_empty()).then_some(name)
-}
-
-/// Written beside it first: a file is never half there.
-fn write_whole(file: &Path, text: &str) -> std::io::Result<()> {
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let beside = file.with_extension("json.new");
-    std::fs::write(&beside, text)?;
-    std::fs::rename(beside, file)
 }
 
 const SAVE_PLACE: &str = "save_place";
@@ -147,6 +207,8 @@ pub struct Room {
     tools: WorldTools,
     pub places: Places,
     asker: Option<Asker>,
+    /// The answers of walks that another one has replaced: the model still waits for them.
+    displaced: Vec<usize>,
     orders: Vec<Order>,
     /// The newest of it, for this frame.
     now: WorldSnapshot,
@@ -156,6 +218,8 @@ pub struct Room {
     pub goal: Option<[f32; 2]>,
     /// When it was last shown a picture.
     seen: f64,
+    /// The robot is in somebody's hand, and will be put down somewhere else.
+    is_held: bool,
 }
 
 /// What came of a walk.
@@ -185,7 +249,7 @@ impl Shift {
 
 impl Room {
     pub fn new(world: World, places: Places) -> Self {
-        Self { world, tools: WorldTools::default(), places, asker: None, orders: Vec::new(), now: WorldSnapshot::default(), of: (DuckSource::Sim, 0), goal: None, seen: f64::NEG_INFINITY }
+        Self { world, tools: WorldTools::default(), places, asker: None, displaced: Vec::new(), orders: Vec::new(), now: WorldSnapshot::default(), of: (DuckSource::Sim, 0), goal: None, seen: f64::NEG_INFINITY, is_held: false }
     }
 
     pub fn config() -> WorldConfig {
@@ -194,6 +258,7 @@ impl Room {
 
     /// Follows the duck, frame by frame.
     pub fn sense(&mut self, duck: &DuckSnapshot, at: f64) {
+        self.places.poll();
         if duck.step > 0 && (duck.source == DuckSource::Sim || duck.connected) {
             if self.of != (duck.source, duck.session) {
                 if duck.source == DuckSource::LiveLink {
@@ -201,12 +266,20 @@ impl Room {
                 }
                 self.of = (duck.source, duck.session);
             }
-            self.world.sense(Sensed::of(duck, self.world.robot(), at));
+            let is_held = duck.source == DuckSource::LiveLink && duck.picked_up;
+            if is_held && !std::mem::replace(&mut self.is_held, is_held) {
+                // Its steps do not tell where it is carried: from here on neither the map nor a place in it is right.
+                self.change_robot();
+            }
+            self.is_held = is_held;
+            if !is_held {
+                self.world.sense(Sensed::of(duck, self.world.robot(), at));
+            }
         }
         self.now = *self.world.latest();
     }
 
-    /// Another robot is linked.
+    /// Another robot is linked, or this one is carried somewhere: the map begins anew where it then stands.
     pub fn change_robot(&mut self) {
         self.places.doubt();
         self.world.order(Order::StartOver);
@@ -216,13 +289,13 @@ impl Room {
     pub fn see(&mut self, duck: &DuckSnapshot, at: f64, picture: &StampedFrame) {
         // Several come before the world has looked at one.
         let config = Self::config();
-        if at - self.seen < config.depth_every {
+        if self.is_held || at - self.seen < config.depth_every {
             return;
         }
         self.seen = at;
         let mut sensed = Sensed::of(duck, self.world.robot(), at);
         // The head may have turned since the picture was taken: the robot tells how it was held then.
-        let told = picture.stamp.pose.map(|pose| pose.camera).and_then(|CameraPose { position_m, quat_wxyz: [w, x, y, z] }| Pose::from_xyzw([x, y, z, w], position_m));
+        let told = picture.stamp.pose.and_then(|pose| Pose::of_camera(&pose.camera));
         sensed.odom_from_cam = told.unwrap_or(sensed.odom_from_cam);
         if let Some(shot) = Shot::new(sensed, picture.width, picture.height, config.camera_field, picture.rgb.clone()) {
             self.world.see(shot);
@@ -281,7 +354,7 @@ impl Room {
             GO_TO_PLACE => Some(match given() {
                 Ok(place) => match self.go_to_place(place, now, acts) {
                     Some(Ok(())) => {
-                        self.asker = Some(Asker::Model(number));
+                        self.set_asker(Some(Asker::Model(number)));
                         return None;
                     }
                     Some(Err(why)) => failed(GO_TO_PLACE, why),
@@ -292,7 +365,8 @@ impl Room {
             _ => self.tools.call(name, args, now, &self.now, &mut self.orders, acts),
         };
         if reply.is_none() {
-            (self.asker, self.goal) = (Some(Asker::Model(number)), None);
+            self.set_asker(Some(Asker::Model(number)));
+            self.goal = None;
         }
         self.flush();
         reply
@@ -300,7 +374,7 @@ impl Room {
 
     /// Names the place where the duck stands.
     pub fn save_place(&mut self, name: &str, duck: &DuckSnapshot) -> Result<String, String> {
-        if !self.now.at.is_finite() || (self.now.source, self.now.session) != (duck.source, duck.session) {
+        if self.is_held || !self.now.at.is_finite() || (self.now.source, self.now.session) != (duck.source, duck.session) {
             return Err("the duck does not know yet where it is".into());
         }
         self.places.set(name, self.now.stance.at, duck.source)
@@ -349,9 +423,24 @@ impl Room {
 
     fn begin(&mut self, name: &'static str, errand: Errand, now: &Now, acts: &mut Vec<Act>) -> Result<(), String> {
         let refused = self.tools.begin(name, errand, now, &self.now, &mut self.orders, acts);
-        (self.asker, self.goal) = (refused.is_none().then_some(Asker::Person), None);
+        // One that is refused leaves the walk under way as it was.
+        if refused.is_none() {
+            self.set_asker(Some(Asker::Person));
+            self.goal = None;
+        }
         self.flush();
         refused.map_or(Ok(()), |reply| Err(why_of(&reply)))
+    }
+
+    fn set_asker(&mut self, asker: Option<Asker>) {
+        if let Some(Asker::Model(number)) = std::mem::replace(&mut self.asker, asker) {
+            self.displaced.push(number);
+        }
+    }
+
+    /// The numbers of the answers for walks that another one has replaced.
+    pub fn take_displaced(&mut self) -> Vec<usize> {
+        std::mem::take(&mut self.displaced)
     }
 
     pub fn is_busy(&self) -> bool {
@@ -439,27 +528,95 @@ pub fn why_of((json, _): &Reply) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fab_microduck::behavior::DuckMode;
 
     #[test]
     fn a_named_place_outlives_the_app_but_a_robots_is_doubted() {
         let dir = std::env::temp_dir().join(format!("duck-places-{}", std::process::id()));
         let file = dir.join("places.json");
-        let mut places = Places::open(file.clone());
+        // As often as the app is started: the thread has read the file, and has written all when it is over.
+        let open = || {
+            let (mut places, keeper) = Places::kept_in(dir.clone());
+            assert!(places.set("early", [0.; 2], DuckSource::Sim).is_err(), "not over what is in the file");
+            let thread = std::thread::spawn(move || keeper.run());
+            while places.is_unread {
+                places.poll();
+                std::thread::yield_now();
+            }
+            (places, thread)
+        };
+        let close = |(places, thread): (Places, std::thread::JoinHandle<()>)| {
+            drop(places);
+            thread.join().unwrap();
+        };
+        let (mut places, thread) = open();
         assert_eq!(places.set("The Toy-Box!", [0.5, -0.25], DuckSource::Sim), Ok("toy box".into()));
         places.set("desk", [1., 0.], DuckSource::LiveLink).unwrap();
         places.set("desk", [2., 0.], DuckSource::LiveLink).unwrap();
         assert!(places.set(" ?! ", [0.; 2], DuckSource::Sim).is_err());
-        let mut again = Places::open(file.clone());
+        close((places, thread));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let (mut again, thread) = open();
         assert_eq!(again.find("my toy box", DuckSource::Sim).map(|place| (place.at, place.is_sure)), Some(([0.5, -0.25], true)));
         assert_eq!(again.find("Desk", DuckSource::LiveLink).map(|place| (place.at, place.is_sure)), Some(([2., 0.], false)), "it was put down somewhere else since");
         assert!(again.find("desk", DuckSource::Sim).is_none());
         again.forget("toy box", DuckSource::Sim).unwrap();
-        assert_eq!(Places::open(file.clone()).list.len(), 1);
+        close((again, thread));
+        let once_more = open();
+        assert_eq!(once_more.0.list.len(), 1);
+        close(once_more);
         for broken in ["", "{", "[]", r#"{"places":[{"name":"x"},{"name":3,"x":1,"y":1},{"name":"y","x":1e999,"y":0}]}"#] {
             std::fs::write(&file, broken).unwrap();
-            assert!(Places::open(file.clone()).list.is_empty(), "{broken}");
+            let places = open();
+            assert!(places.0.list.is_empty(), "{broken}");
+            close(places);
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn robot() -> DuckSnapshot {
+        let mut duck = DuckSnapshot::new(DuckSource::LiveLink);
+        (duck.step, duck.connected, duck.session, duck.mode) = (1, true, 1, DuckMode::Stand);
+        duck
+    }
+
+    #[test]
+    fn a_robot_that_is_picked_up_knows_no_place_until_it_is_named_anew() {
+        let (world, mut tells, mut orders) = World::detached();
+        let mut room = Room::new(world, Places::default());
+        let mut duck = robot();
+        tells.publish(WorldSnapshot { at: 1., source: DuckSource::LiveLink, session: 1, ..WorldSnapshot::default() });
+        room.sense(&duck, 1.);
+        room.save_place("desk", &duck).unwrap();
+        let is_sure = |room: &Room| room.places.find("desk", DuckSource::LiveLink).unwrap().is_sure;
+        assert!(orders().is_empty() && is_sure(&room));
+        duck.picked_up = true;
+        (0..3).for_each(|_| room.sense(&duck, 1.1));
+        assert_eq!(orders(), [Order::StartOver], "once");
+        assert!(!is_sure(&room) && room.save_place("desk", &duck).is_err());
+        duck.picked_up = false;
+        room.sense(&duck, 1.2);
+        assert!(orders().is_empty() && !is_sure(&room), "it was put down somewhere else");
+        room.save_place("desk", &duck).unwrap();
+        assert!(is_sure(&room));
+    }
+
+    #[test]
+    fn a_walk_that_a_click_replaces_is_still_answered() {
+        let (world, mut tells, _orders) = World::detached();
+        let mut room = Room::new(world, Places::default());
+        let duck = robot();
+        tells.publish(WorldSnapshot { at: 1., source: DuckSource::LiveLink, session: 1, ..WorldSnapshot::default() });
+        room.sense(&duck, 1.);
+        let (now, mut acts) = (Now { at: 1., duck: &duck, stopped: false, paused: false, hands: false, sees: true, mute: None, docked: false }, vec![]);
+        assert_eq!(room.call(3, "scan_surroundings", &[], &now, &mut acts), None);
+        assert!(room.is_for_model() && room.take_displaced().is_empty());
+        room.go_to_floor([0.5, 0.], &now, &mut acts).unwrap();
+        assert_eq!((room.take_displaced(), room.is_busy(), room.is_for_model(), room.halt().1), (vec![3], true, false, None));
     }
 
     #[test]

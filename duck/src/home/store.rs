@@ -1,7 +1,7 @@
 //! The home's files: only the operator may read them, and each is whole at any time.
 use super::{Backend, DeviceKind, HomeDevice};
 use makepad_strict_json::{obj, parse_depth, s, Value};
-use std::fs::{DirBuilder, OpenOptions};
+use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::Path;
 
@@ -53,9 +53,34 @@ impl Stored {
     }
 }
 
+/// Opens a file of ours: never what a link leads to, and for the operator alone from now on.
+fn open(path: &Path) -> std::io::Result<File> {
+    let seen = std::fs::symlink_metadata(path)?;
+    let strange = || Err(std::io::Error::other("it is no plain file"));
+    if !seen.is_file() {
+        return strange();
+    }
+    let file = File::open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let opened = file.metadata()?;
+        // Another one may have taken its place in between.
+        if (opened.dev(), opened.ino()) != (seen.dev(), seen.ino()) {
+            return strange();
+        }
+        let mut rights = opened.permissions();
+        if rights.mode() & 0o777 != 0o600 {
+            rights.set_mode(0o600);
+            file.set_permissions(rights)?;
+        }
+    }
+    Ok(file)
+}
+
 /// `None` where there is no such file.
 pub fn read(dir: &Path, name: &str) -> Result<Option<Value>, String> {
-    let file = match std::fs::File::open(dir.join(name)) {
+    let file = match open(&dir.join(name)) {
         Ok(file) => file,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.to_string()),

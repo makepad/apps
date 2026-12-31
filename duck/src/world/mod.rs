@@ -19,7 +19,8 @@ pub mod voxel_map;
 
 use crate::daemon::tof::{direction, place, sensor_m, turn, HEAD_LINK};
 use crate::daemon::world::SimWorld;
-use crate::link::TOF_ZONES;
+use crate::link::{CameraPose, TOF_ZONES};
+use crate::stream::video_router::{stock_camera, STOCK_EYE_M};
 use crate::types::{tof_is_usable, DuckSnapshot, DuckSource, TOF_NO_TARGET};
 use costmap::{Costmap, Errand, Navigator, Steering};
 use fab_microduck::sim::LinkPose;
@@ -100,6 +101,10 @@ impl Pose {
             [2. * (x * z - w * y), 2. * (y * z + w * x), 1. - 2. * (x * x + y * y)],
         ];
         Some(Self { rot, pos })
+    }
+
+    pub fn of_camera(CameraPose { position_m, quat_wxyz: [w, x, y, z] }: &CameraPose) -> Option<Self> {
+        Self::from_xyzw([*x, *y, *z, *w], *position_m)
     }
 
     /// The rotation as a quaternion, x first.
@@ -290,9 +295,8 @@ pub struct Sensed {
 
 /// The camera's axes in the head's frame, whose x is ahead and whose y is left.
 const HEAD_FROM_CAM: [[f32; 3]; 3] = [[0., 0., 1.], [-1., 0., 0.], [0., -1., 0.]];
-/// The camera's place in the drawn duck's head and in the stock robot's, m.
+/// The camera's place in the drawn duck's head, m. The stock robot's is [`STOCK_EYE_M`].
 const EYE_M: [f64; 3] = [0.047, 0., 0.024];
-const STOCK_EYE_M: [f64; 3] = [0.057, 0., 0.012];
 /// Between these the range finder tells where a surface is. From farther away it only tells that nothing is nearer, m.
 pub const TOF_RANGE: [f32; 2] = [0.05, 2.];
 /// Ranges that are older than this were measured from somewhere else.
@@ -305,6 +309,9 @@ impl Sensed {
         let torso = &duck.link_poses[0];
         let eye_m = if duck.is_stock_body { STOCK_EYE_M } else { EYE_M };
         let camera = |head: &LinkPose| {
+            if let Some(pose) = duck.is_stock_body.then(|| Pose::of_camera(&stock_camera(head))).flatten() {
+                return pose;
+            }
             let axes = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]].map(|axis| narrow(turn(head.quat, axis)));
             let odom_from_head = Pose { rot: std::array::from_fn(|r| std::array::from_fn(|c| axes[c][r])), pos: narrow(place(head, eye_m)) };
             odom_from_head.after(&Pose { rot: HEAD_FROM_CAM, pos: [0.; 3] })
@@ -797,6 +804,14 @@ impl World {
         let options = ThreadOptions { name: Some("duck-world".into()), ..Default::default() };
         spawner.spawn_worker(options, move || run(WorldEngine::new(config), taken, workers, snapshot, overlay, &quit))?.detach();
         Ok(world)
+    }
+
+    /// One without threads: what it tells is written there, and the orders it was given are read.
+    #[cfg(test)]
+    pub(crate) fn detached() -> (Self, Writer<WorldSnapshot>, impl FnMut() -> Vec<Order>) {
+        let ((inputs, mut taken), (snapshot, snapshots)) = (ring(16), triple_buffer(WorldSnapshot::default()));
+        let world = Self { inputs, waiting: Vec::new(), robot: 0, snapshots, overlays: triple_buffer(WorldOverlayMesh::default()).1, quit: Arc::default() };
+        (world, snapshot, move || std::iter::from_fn(|| taken.pop()).filter_map(|input| if let Input::Order(order) = input { Some(order) } else { None }).collect())
     }
 
     /// What does not fit is dropped, as newer ones follow.

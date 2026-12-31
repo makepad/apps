@@ -26,6 +26,6 @@ fn the_room_is_mapped_and_asked_about_from_outside() {
     assert_eq!(ball, Label::of("ball"));
     let now = Now { at: 0., duck: &duck, stopped: true, paused: false, hands: false, sees: true, mute: None, docked: false };
     let (mut orders, mut acts): (Vec<Order>, Vec<Act>) = Default::default();
-    let refused: Option<Reply> = WorldTools::default().call("come_over", &[], &now, &engine.snapshot(), &mut orders, &mut acts);
-    assert!(refused.is_some_and(|(_, is_error)| is_error) && orders.is_empty() && acts.is_empty());
+    let refused: Option<Reply> = WorldTools::default().call("scan_surroundings", &[], &now, &engine.snapshot(), &mut orders, &mut acts);
+    assert!(refused.is_some_and(|(why, is_error)| is_error && why.contains("operator E-STOP is active")) && orders.is_empty() && acts.is_empty());
 }

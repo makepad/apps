@@ -162,8 +162,19 @@ pub fn understand(words: &str) -> Option<HomeOrder> {
     })
 }
 
-/// The devices that a name means, and how to call them; or why there are none.
+/// The devices that a name means, and how to call them; or why there are none. Those of a backend that is
+/// switched off are none.
 pub fn find(view: &HomeView, target: &str) -> Result<(Vec<usize>, String), String> {
+    let (mut of, name) = named(view, target)?;
+    let backend = of.first().map(|i| view.devices[*i].backend);
+    of.retain(|i| view.is_enabled(view.devices[*i].backend));
+    match backend {
+        Some(backend) if of.is_empty() => Err(backend.refusal()),
+        _ => Ok((of, name)),
+    }
+}
+
+fn named(view: &HomeView, target: &str) -> Result<(Vec<usize>, String), String> {
     let name = plain(target);
     let stem = |name: &str| {
         let words: Vec<_> = name.split(' ').collect();

@@ -204,8 +204,10 @@ struct Going {
     /// The stop waits in `out`, or the rest of it.
     estop: bool,
     voice: Voice,
-    /// The robot was told to open its microphone.
+    /// The robot was told to open its microphone, down to the last byte, and has not been told to close it.
     listens: bool,
+    /// What the word for the microphone says that is on its way. A stop can take that back.
+    opens: bool,
 }
 
 /// What the robot is given to say on one connection.
@@ -427,19 +429,19 @@ impl Link {
         }
     }
 
-    /// Opens or closes the robot's microphone when that is wanted.
+    /// Opens or closes the robot's microphone when that is wanted. Call it while nothing waits in the socket.
     fn listen(&mut self, going: &mut Going) {
         let listens = self.snapshot.has_mic && self.ends.control.listens.load(Ordering::Acquire);
-        if listens != going.listens {
-            going.listens = listens;
+        if !self.snapshot.has_mic {
             // One that has none now is not asked to close it.
-            if self.snapshot.has_mic {
-                going.out.push(&Message::Listen(listens));
-            }
-            if !listens {
-                self.snapshot.mic_channels = 0;
-                self.publish();
-            }
+            going.listens = false;
+        } else if listens != going.listens {
+            going.opens = listens;
+            going.out.push(&Message::Listen(listens));
+        }
+        if !listens && self.snapshot.mic_channels != 0 {
+            self.snapshot.mic_channels = 0;
+            self.publish();
         }
     }
 
@@ -522,6 +524,7 @@ impl Link {
         let (mut told, mut inits) = (false, 0);
         let wrote = going.out.flush(to, |of| match of {
             kind::ESTOP => (going.estop, told) = (false, true),
+            kind::LISTEN => going.listens = going.opens,
             kind::INIT if going.inits > 0 => (going.inits, inits) = (going.inits - 1, inits + 1),
             _ => {}
         });
@@ -748,6 +751,7 @@ pub fn run(host: String, ends: Ends, video: SyncSender<Arrived>) {
 mod tests {
     use super::*;
     use crate::daemon::{channels, Worker};
+    use crate::stream::video_router::stock_camera;
     use crate::link::{CameraFrame, FrameStamp, SkillRequest, TofFrame, VideoFrame, HEADER, SERVOS, TOF_ZONES};
     use crate::types::{Motion, TOF_NO_TARGET, TOF_VALID};
     use std::net::TcpListener;
@@ -961,6 +965,12 @@ mod tests {
                 assert!(((pos[axis] - torso[axis]) * 1e3 - at_mm[axis]).abs() < 0.05, "link {link}: {pos:?}");
             }
         }
+        // And its camera, which it told in the same breath: where that is and how it is turned.
+        let (camera, torso) = (stock_camera(&out.link_poses[HEAD_LINK]), out.link_poses[0].pos);
+        let (told, quat) = ([-0.052652, -0.035252, 0.099735], [-0.071558, 0.338952, 0.710273, -0.612783f32]);
+        assert!((0..3).all(|i| (f64::from(camera.position_m[i]) - torso[i] - told[i]).abs() < 2e-4), "{camera:?} {torso:?}");
+        let along: f32 = camera.quat_wxyz.iter().zip(quat).map(|(a, b)| a * b).sum();
+        assert!(along.abs() > 0.99999, "{camera:?}");
     }
 
     #[test]
@@ -1174,17 +1184,17 @@ mod tests {
     fn speech_leaves_in_short_frames_a_little_ahead_and_a_hush_drops_the_rest() {
         let (mut worker, mut link, mut going, mut socket) = linked(usize::MAX);
         link.publish();
-        assert!(!worker.speak(vec![1; 480]), "it has no speaker");
+        assert_eq!(worker.speak(vec![1; 480]), Err(vec![1; 480]), "it has no speaker");
         let speaks = || Message::State(RobotState { has_speaker: true, offers_mic: true, ..standing() });
         tell(&mut link, speaks());
-        assert!(worker.speak(vec![1; 24_000]) && worker.is_speaking());
+        assert!(worker.speak(vec![1; 24_000]).is_ok() && worker.is_speaking());
         link.send(&mut going, &mut socket).unwrap();
         let sent = took(&mut socket);
         let is_short = |message: &Message| matches!(message, Message::Speaker24k(pcm) if pcm.len() == SPOKEN && pcm[0] == 1);
         assert!((6..=8).contains(&sent.len()) && sent.iter().all(is_short), "{} frames", sent.len());
         // What is given after the hush is said, however soon that was.
         worker.hush_speaker();
-        assert!(worker.speak(vec![2; 100]));
+        worker.speak(vec![2; 100]).unwrap();
         link.send(&mut going, &mut socket).unwrap();
         link.send(&mut going, &mut socket).unwrap();
         assert_eq!(took(&mut socket), [Message::HushSpeaker, Message::Speaker24k(vec![2; 100])]);
@@ -1193,7 +1203,7 @@ mod tests {
         assert!(!worker.is_speaking());
 
         // In a full socket speech makes room for a movement; a stop is the next word, and nothing is said after it.
-        worker.speak(vec![3; 24_000]);
+        worker.speak(vec![3; 24_000]).unwrap();
         socket.room = HEADER + 3;
         link.send(&mut going, &mut socket).unwrap();
         let drive = UiCmd::Drive(Stick::now([0.1, 0., 0.], link.snapshot.session));
@@ -1208,7 +1218,13 @@ mod tests {
         // It takes no more of it once it has refused some.
         tell(&mut link, Message::Refused(kind::SPEAKER));
         tell(&mut link, speaks());
-        assert!(!worker.speak(vec![1; 480]) && worker.latest().notice == Notice::None);
+        assert!(worker.speak(vec![1; 480]).is_err() && worker.latest().notice == Notice::None);
+
+        // While much waits the rest is given back whole, to be handed over later.
+        let (mut worker, mut link, ..) = linked(0);
+        tell(&mut link, speaks());
+        let given = (0..1000).find_map(|i| worker.speak(vec![i; 3]).err().map(|pcm| (i, pcm)));
+        assert!(given.is_some_and(|(i, pcm)| i > 0 && pcm == [i; 3]));
     }
 
     #[test]
@@ -1229,6 +1245,29 @@ mod tests {
         link.send(&mut going, &mut socket).unwrap();
         tell(&mut link, pairs());
         assert_eq!((took(&mut socket), worker.latest().mic_channels, worker.take_feed().is_none()), (vec![Message::Listen(false)], 0, true));
+    }
+
+    #[test]
+    fn a_microphone_that_a_stop_kept_open_is_closed_after_it() {
+        for room in [0, 1] {
+            let (mut worker, mut link, mut going, mut socket) = linked(usize::MAX);
+            tell(&mut link, Message::State(RobotState { offers_mic: true, ..standing() }));
+            worker.listen(true);
+            link.send(&mut going, &mut socket).unwrap();
+            assert_eq!(took(&mut socket), [Message::Listen(true)]);
+            // The word to close it waits in a full socket, where the stop comes before it.
+            worker.listen(false);
+            socket.room = room;
+            link.send(&mut going, &mut socket).unwrap();
+            assert!(going.listens, "nothing of it has left whole");
+            worker.emergency_stop();
+            socket.room = usize::MAX;
+            (0..3).for_each(|_| _ = link.send(&mut going, &mut socket).unwrap());
+            let mut sent = took(&mut socket);
+            assert_eq!((sent.len(), going.listens), (2, false), "{sent:?}");
+            sent.retain(|message| *message != Message::EStop);
+            assert_eq!(sent, [Message::Listen(false)], "once, {room} bytes taken");
+        }
     }
 
     #[test]

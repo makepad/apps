@@ -443,6 +443,8 @@ pub struct DuckScene {
     #[rust] last_drag: Vec2d,
     #[rust] pans: bool,
     #[rust] caption: String,
+    /// Where the head camera's picture was last drawn, with its frame.
+    #[rust] eye_rect: Option<Rect>,
     #[rust] asked: Option<ReadbackTicket>,
 }
 
@@ -647,7 +649,8 @@ impl DuckScene {
 
     /// Where a point of the view is on the floor, if it shows floor.
     fn floor_at(&self, rect: Rect, abs: Vec2d) -> Option<[f32; 2]> {
-        if self.view == View3d::Head {
+        // The head camera's picture lies over it.
+        if self.view == View3d::Head || self.eye_rect.is_some_and(|eye| eye.contains(abs)) {
             return None;
         }
         let half = (FIELD_OF_VIEW.to_radians() * 0.5).tan();
@@ -913,6 +916,7 @@ impl DuckScene {
                 None
             }
         };
+        self.eye_rect = None;
         const EDGE: f64 = 5.;
         const CAPTION: f64 = 20.;
         // On a narrow view it gives way to the duck.
@@ -927,6 +931,7 @@ impl DuckScene {
         }
         let frame = Rect { pos: scene.pos + scene.size - shown - dvec2(14. + 2. * EDGE, 14. + EDGE + CAPTION), size: shown + dvec2(2. * EDGE, EDGE + CAPTION) };
         self.draw_frame.draw_abs(cx, frame);
+        self.eye_rect = Some(frame);
         if size.is_some() {
             self.draw_eye.draw_vars.set_texture(0, if live { &self.live_texture } else { &self.eye_texture });
             self.draw_eye.draw_abs(cx, Rect { pos: frame.pos + dvec2(EDGE, EDGE), size: shown });
@@ -1093,6 +1098,10 @@ mod tests {
             }
         }
         assert!(scene.viewer().unwrap()[2] >= 0.3);
+        // The head camera's picture is no floor, and next to it there is some.
+        let at = scene.place_in(rect, vec3(0.1, 0.05, 0.)).unwrap();
+        scene.eye_rect = Some(Rect { pos: at - dvec2(5., 5.), size: dvec2(10., 10.) });
+        assert!(scene.floor_at(rect, at).is_none() && scene.floor_at(rect, at + dvec2(8., 0.)).is_some());
         scene.set_view(&mut cx, View3d::Head);
         assert!(scene.viewer().is_none() && scene.place_in(rect, vec3(0.1, 0., 0.)).is_none());
     }

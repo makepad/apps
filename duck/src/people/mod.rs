@@ -110,6 +110,20 @@ impl People {
         Ok(Self { tasks, waiting: VecDeque::new(), due, glances, told, known: vec![], is_over: false })
     }
 
+    /// One without a thread, and what it was asked to do since the last look.
+    #[cfg(test)]
+    pub(crate) fn detached() -> (Self, impl FnMut() -> Vec<String>) {
+        let ((tasks, taken), told) = (sync_channel(8), channel().1);
+        let people = Self { tasks, waiting: VecDeque::new(), due: Arc::default(), glances: Arc::default(), told, known: vec![], is_over: true };
+        (people, move || taken.try_iter().map(|task| match task {
+            Task::Prepare => "prepare".into(),
+            Task::Meet { id, .. } => format!("meet {id}"),
+            Task::Enroll(name, _) => format!("enroll {name}"),
+            Task::Forget(name) => format!("forget {name}"),
+            Task::Watch(_) => "watch".into(),
+        }).collect())
+    }
+
     fn give(&mut self, task: Task) {
         self.due.fetch_add(1, Ordering::AcqRel);
         self.waiting.push_back(task);

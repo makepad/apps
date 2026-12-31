@@ -3,7 +3,7 @@
 //!
 //! The quickest way through is a call by its name: [`Brain::hear`] puts the reply into the acts of the same
 //! frame, unless a look at who it is may still name them, which it waits [`KNOWS_WITHIN`] for.
-use super::frontier::{self, clean, is_question, Asks, PATIENCE, PROVIDERS};
+use super::frontier::{clean, is_question, Asks, PATIENCE, PROVIDERS};
 use super::room::{why_of, Ended};
 use super::tools::{Act, Now};
 use super::voice::{Clip, Mic, QuickReply};
@@ -72,6 +72,8 @@ pub struct Talk {
     asked_name: Option<f64>,
     lookups: Vec<(u64, Why)>,
     lookup: u64,
+    /// The newest lookup when somebody was last forgotten. What it and those before it bring is of nobody.
+    forgotten: u64,
     /// A name that still wants a face, until then.
     faceless: Option<Faceless>,
     /// Which picture was last looked at for faces, when, and when the duck last turned to one.
@@ -104,17 +106,20 @@ impl Talk {
 
     /// Another duck is shown: nobody has talked to that one.
     pub(super) fn part(&mut self) {
-        *self = Self { at: self.at, lookup: self.lookup, ..Self::default() };
+        *self = Self { at: self.at, lookup: self.lookup, forgotten: self.forgotten, ..Self::default() };
     }
 }
 
 impl Brain {
     /// What a microphone heard. One that is always open hears many things that are not for the duck: those are
     /// neither answered nor written down. Returns whether the duck must be told to stand still.
-    pub(super) fn hear(&mut self, text: &str, voice: &mut Voice) -> bool {
-        let clip = std::mem::take(&mut self.ears.understood);
+    pub(super) fn hear(&mut self, text: &str, clip: Clip, voice: &mut Voice) -> bool {
         let (heard, is_named) = understand(text, self.talk.awaits_name());
-        if clip.is_open {
+        // It may be the duck's own voice. A stop in it is obeyed all the same.
+        if clip.over_speech && heard != Heard::Stop {
+            return false;
+        }
+        if clip.is_open() {
             // A small model writes this for a breath or a door.
             let is_noise = matches!(text.trim().trim_end_matches(['.', '!', '?']).to_ascii_lowercase().as_str(), "you" | "thank you" | "bye" | "");
             let is_meant = is_named || self.talk.is_awake() || self.talk.awaits_name() && !matches!(heard, Heard::Ask(_));
@@ -270,7 +275,8 @@ impl Brain {
 
     /// Whoever talks has told their name.
     fn learn(&mut self, name: String, clip: Clip) {
-        let before = self.talk.stranger.take().map(|stranger| stranger.traits).unwrap_or_default();
+        // Whoever tells a name long after the duck asked may be somebody else than the one it saw then.
+        let before = self.talk.stranger.take().filter(|stranger| self.talk.at < stranger.until).map(|stranger| stranger.traits).unwrap_or_default();
         self.talk.person = Some((name.clone(), self.talk.at));
         self.tell(format!("Nice to meet you, {name}!"));
         let Some(people) = &mut self.people else { return };
@@ -282,6 +288,16 @@ impl Brain {
             self.talk.faceless = Some(Faceless { name: name.clone(), until: self.talk.at + FACE_WITHIN, asked: false });
         }
         self.look_up(Why::Learn(name), clip.pcm);
+    }
+
+    /// Forgets somebody for good: also what is still being looked up, which would bring them back.
+    pub fn forget_person(&mut self, name: &str) {
+        if let Some(people) = &mut self.people {
+            people.forget(name);
+        }
+        self.talk.forgotten = self.talk.lookup;
+        (self.talk.faceless, self.talk.stranger, self.talk.person) = (None, None, None);
+        self.mouth.forget(name);
     }
 
     /// Begins a game that was asked for in so many words.
@@ -299,7 +315,8 @@ impl Brain {
         if let Some(why) = refused {
             return self.tell(why.into());
         }
-        self.halt_room("a game began");
+        let walked = self.halt_room("a game began");
+        self.stand_after(walked);
         self.companion.begin(play);
         self.talk.said_play_until = self.talk.at + 3.;
         self.quick(match play {
@@ -320,8 +337,10 @@ impl Brain {
         let provider = PROVIDERS[self.provider.min(PROVIDERS.len() - 1)];
         // After this the answer is a line of its own.
         self.log.add(Who::Note, format!("Asked {}: {asked}", provider.name));
-        let big = self.big.get_or_insert_with(|| Box::new(frontier::start(provider, self.wake.clone())));
+        // A new session each time: the one before knows what was asked then.
+        let big = (self.start_big)(provider, self.wake.clone());
         big.ask(asked);
+        self.big = Some(big);
         self.turn = Turn::Ponders { question, until: self.talk.at + PATIENCE };
     }
 
@@ -351,16 +370,10 @@ impl Brain {
                         return self.answer_here("it said nothing");
                     }
                     self.phase.clear();
-                    self.turn = Turn::None;
+                    (self.turn, self.big) = (Turn::None, None);
                 }
-                ChatEvent::Failed(why) => {
-                    self.big = None;
-                    return self.answer_here(&why);
-                }
-                ChatEvent::ContextFull => {
-                    self.big = None;
-                    return self.answer_here("that conversation was full");
-                }
+                ChatEvent::Failed(why) => return self.answer_here(&why),
+                ChatEvent::ContextFull => return self.answer_here("the question was too long"),
                 ChatEvent::Loading { phase, .. } | ChatEvent::Working(phase) => self.phase = phase,
                 ChatEvent::Ready { .. } | ChatEvent::ToolCall { .. } => {}
             }
@@ -380,6 +393,7 @@ impl Brain {
 
     /// The big brain has no answer. If it had not begun with one, the local model gives its own.
     fn answer_here(&mut self, why: &str) {
+        self.big = None;
         self.log.add(Who::Note, format!("The big brain does not answer: {why}"));
         let had_begun = self.has_begun();
         self.phase.clear();
@@ -423,8 +437,9 @@ impl Brain {
         if let Some(at) = self.viewer.filter(|_| now.duck.source == DuckSource::Sim && attends) {
             self.companion.person = Some(Sighting { at, age_s: 0. });
         }
-        if let Some(left) = self.is_addressed().then(|| self.ears.take_direction()).flatten() {
-            self.companion.look_toward_voice_azimuth(left);
+        // Whoever talks is looked at, whether it is to the duck or not.
+        if let Some(from) = self.ears.take_direction() {
+            self.companion.hear_voice(from, now);
         }
     }
 
@@ -446,7 +461,8 @@ impl Brain {
             }
         }
         if let Some(words) = self.talk.going.take() {
-            self.companion.stop();
+            let walked = self.companion.stop() | self.halt_room("it was sent elsewhere") | self.runner.stop_walks("it was sent elsewhere", at);
+            self.stand_after(walked);
             let went = self.room.as_mut().map(|room| room.go_to(&words, &Now { docked: self.companion.is_docked(), ..*now }, &mut self.acts));
             match went {
                 Some(Ok(())) => self.tell(format!("Yes! Off to the {words}!")),
@@ -455,7 +471,8 @@ impl Brain {
             }
         }
         if self.runner.walks() && self.room.as_ref().is_some_and(|room| room.is_busy()) {
-            self.halt_room("another walk began");
+            let walked = self.halt_room("another walk began");
+            self.stand_after(walked);
         }
         let docked = self.companion.is_docked();
         match self.room.as_mut().and_then(|room| room.tick(&Now { docked, ..*now }, &mut self.acts)) {
@@ -490,6 +507,13 @@ impl Brain {
             PeopleEvent::Met { id, who, traits } => {
                 let Some(at) = self.talk.lookups.iter().position(|(of, _)| *of == id) else { return };
                 let (_, why) = self.talk.lookups.swap_remove(at);
+                if id <= self.talk.forgotten {
+                    // Whoever waits for a word gets one, but nobody is known or remembered by it.
+                    if !matches!(why, Why::Learn(_)) {
+                        self.know(why, None, Traits::default());
+                    }
+                    return;
+                }
                 self.know(why, who.map(|who| who.name), traits);
             }
             PeopleEvent::Enrolled { result: Err(why), name, .. } => self.log.add(Who::Note, format!("{name} is not remembered: {why}")),
@@ -556,8 +580,9 @@ impl Brain {
 
     /// Walks to where somebody clicked on the floor.
     pub fn go_to_floor(&mut self, at: [f32; 2], now: &Now) -> Result<(), String> {
-        self.companion.stop();
-        self.runner.stop_walks("the operator sent it elsewhere", now.at);
+        const WHY: &str = "the operator sent it elsewhere";
+        let walked = self.companion.stop() | self.halt_room(WHY) | self.runner.stop_walks(WHY, now.at);
+        self.stand_after(walked);
         let docked = self.companion.is_docked();
         self.room.as_mut().ok_or("there is no map of the room")?.go_to_floor(at, &Now { docked, ..*now }, &mut self.acts)
     }
@@ -567,7 +592,8 @@ impl Brain {
         if self.was_stopped || self.duck.0 == DuckSource::LiveLink && !self.duck.1 {
             return;
         }
-        self.halt_room("a game began");
+        let walked = self.halt_room("a game began") | self.runner.stop_walks("a game began", self.talk.at);
+        self.stand_after(walked);
         self.companion.begin(Play::Dance);
         self.talk.said_play_until = self.talk.at + 3.;
     }
@@ -578,15 +604,28 @@ mod tests {
     use super::super::tests::{brain, call, done, now, Script, Told};
     use super::*;
     use crate::ai::frontier::TOOL;
+    use crate::ai::room::{Places, Room};
+    use crate::ai::tools::stands_still;
+    use crate::ai::voice::Source;
     use crate::home::HomeOrder;
     use crate::types::{DuckSnapshot, UiCmd};
+    use crate::people::People;
+    use crate::world::{World, WorldSnapshot};
     use makepad_ai_speech::voiceprint::VOICEPRINT_DIM;
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
     /// One that may speak: what it wants to say is in its acts, and no engine is asked before the app does them.
     fn talker() -> (Brain, Script, DuckSnapshot, Voice) {
         let (mut brain, script, duck, voice) = brain();
         brain.speaks = true;
         (brain, script, duck, voice)
+    }
+
+    /// Every question for the big brain goes to this one.
+    fn asks_only(brain: &mut Brain, big: &Script) {
+        let big = big.clone();
+        brain.start_big = Box::new(move |_, _| Box::new(big.clone()));
     }
 
     fn voice_of_somebody() -> Traits {
@@ -642,9 +681,7 @@ mod tests {
     fn an_open_microphone_answers_only_what_is_meant_for_it() {
         let (mut brain, script, duck, mut voice) = talker();
         let mut hear = |brain: &mut Brain, text: &str| {
-            brain.ears.understood = Clip::default();
-            brain.ears.understood.is_open = true;
-            brain.hear(text, &mut voice)
+            brain.hear(text, Clip { source: Source::Room, ..Clip::default() }, &mut voice)
         };
         for text in ["What is for dinner?", "Thank you.", "Come here", "Stop!"] {
             assert!(!hear(&mut brain, text) && brain.acts.is_empty(), "{text}");
@@ -743,7 +780,7 @@ mod tests {
     fn the_big_brain_hears_the_question_and_nobodys_name_and_never_holds_up_a_stop() {
         let (mut brain, script, duck, mut voice) = talker();
         let big = Script::default();
-        brain.big = Some(Box::new(big.clone()));
+        asks_only(&mut brain, &big);
         brain.know(Why::Speaker, Some("Mia".into()), voice_of_somebody());
         brain.ask("Hey Elvis, ask the big brain why Mia can not see atoms", false, None);
         assert_eq!(quick(&mut brain), [QuickReply::Thinking]);
@@ -773,11 +810,96 @@ mod tests {
     }
 
     #[test]
+    fn each_question_for_the_big_brain_is_the_only_one_it_knows() {
+        let (mut brain, _script, duck, mut voice) = talker();
+        let bigs = Rc::new(RefCell::new(Vec::<Script>::new()));
+        let started = bigs.clone();
+        brain.start_big = Box::new(move |_, _| {
+            started.borrow_mut().push(Script::default());
+            Box::new(started.borrow().last().unwrap().clone())
+        });
+        brain.asks = Asks::Always;
+        for (i, question) in ["Why is the sea salty?", "Why is the sky blue?"].into_iter().enumerate() {
+            brain.ask(question, false, None);
+            let big = bigs.borrow()[i].clone();
+            assert_eq!((bigs.borrow().len(), big.told()), (i + 1, vec![Told::Ask(question.into())]));
+            big.says([ChatEvent::Delta("Because.".into()), done(0)]);
+            brain.tick(&now(1. + i as f64, &duck), &mut voice);
+            assert!(!brain.is_busy() && brain.big.is_none());
+        }
+    }
+
+    #[test]
+    fn whoever_is_forgotten_does_not_come_back_with_what_was_under_way() {
+        let (mut brain, _script, duck, mut voice) = talker();
+        let (people, mut asked) = People::detached();
+        (brain.people, brain.sight) = (Some(people), Some(Default::default()));
+        brain.learn("Max".into(), Clip { pcm: vec![0.1; 16_000], ..Clip::default() });
+        assert_eq!((asked(), brain.talk.faceless.is_some()), (vec!["meet 1".into()], true));
+        brain.forget_person("Max");
+        assert!(brain.talk.faceless.is_none() && brain.talk.person().is_none());
+        brain.hear_people(PeopleEvent::Met { id: 1, who: None, traits: voice_of_somebody() });
+        brain.tick(&now(1., &duck), &mut voice);
+        assert_eq!(asked().iter().filter(|task| *task != "watch").collect::<Vec<_>>(), ["forget Max"], "and nobody is enrolled");
+        // Whoever tells their name afterwards is remembered.
+        brain.sight = None;
+        brain.learn("Mia".into(), Clip { pcm: vec![0.1; 16_000], ..Clip::default() });
+        brain.hear_people(PeopleEvent::Met { id: brain.talk.lookup, who: None, traits: voice_of_somebody() });
+        assert_eq!(asked().last().map(String::as_str), Some("enroll Mia"));
+    }
+
+    #[test]
+    fn a_name_told_too_late_is_not_given_to_whom_it_saw_then() {
+        for (late, enrolls) in [(0., true), (NAME_WITHIN + 0.1, false)] {
+            let (mut brain, ..) = talker();
+            let (people, mut asked) = People::detached();
+            brain.people = Some(people);
+            brain.await_name(voice_of_somebody());
+            brain.talk.at += late;
+            brain.learn("Max".into(), Clip::default());
+            assert_eq!(asked().contains(&"enroll Max".to_string()), enrolls, "{late} s later");
+        }
+    }
+
+    #[test]
+    fn of_what_is_heard_while_it_speaks_only_a_stop_counts() {
+        let (mut brain, script, _, mut voice) = talker();
+        brain.companion.begin(Play::Dance);
+        let clip = || Clip { source: Source::Room, over_speech: true, ..Clip::default() };
+        for text in ["Elvis, follow me!", "Hey Elvis!", "Elvis, why is the sky blue?"] {
+            assert!(!brain.hear(text, clip(), &mut voice) && brain.acts.is_empty(), "{text}");
+        }
+        assert_eq!(brain.companion.engine.playing(), Some(Play::Dance));
+        assert!(brain.hear("Stop!", clip(), &mut voice));
+        assert!(brain.companion.engine.playing().is_none() && script.told().is_empty());
+    }
+
+    #[test]
+    fn between_a_walk_by_the_map_and_a_game_it_stands_still() {
+        let (mut brain, _script, duck, _) = talker();
+        let (world, mut tells, _orders) = World::detached();
+        tells.publish(WorldSnapshot { at: 1., source: DuckSource::Sim, ..WorldSnapshot::default() });
+        brain.room = Some(Room::new(world, Places::default()));
+        brain.viewer = Some([1., 0., 1.]);
+        let begins: [fn(&mut Brain); 2] = [Brain::begin_dance, |brain| _ = brain.ask("Follow me", false, None)];
+        for begin in begins {
+            brain.look_at_room(&now(1., &duck));
+            brain.go_to_floor([0.5, 0.], &now(1., &duck)).unwrap();
+            assert!(brain.is_busy());
+            brain.acts.clear();
+            begin(&mut brain);
+            assert!(brain.acts.first().is_some_and(stands_still), "{:?}", brain.acts);
+            assert!(!brain.room.as_ref().unwrap().is_busy());
+            brain.stop_moving();
+        }
+    }
+
+    #[test]
     fn a_silent_big_brain_is_not_waited_for_and_none_is_asked_against_the_operators_will() {
         for fails in [false, true] {
             let (mut brain, script, duck, mut voice) = brain();
             let big = Script::default();
-            brain.big = Some(Box::new(big.clone()));
+            asks_only(&mut brain, &big);
             brain.asks = Asks::Always;
             brain.tick(&now(0., &duck), &mut voice);
             brain.ask("Why is the sea salty?", false, None);
@@ -790,7 +912,7 @@ mod tests {
         }
         let (mut brain, script, ..) = brain();
         let big = Script::default();
-        brain.big = Some(Box::new(big.clone()));
+        asks_only(&mut brain, &big);
         brain.asks = Asks::LocalOnly;
         brain.ask("Ask the big brain why the sea is salty", false, None);
         assert_eq!((big.told().len(), script.told().len()), (0, 1));

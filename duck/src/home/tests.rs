@@ -179,6 +179,97 @@ fn the_home_is_as_it_was_after_a_restart() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn what_is_switched_off_lights_nothing_and_all_off_still_makes_it_dark() {
+    let (mut home, told, dir) = home("gated", false);
+    said(&mut home, "turn on your lamp").unwrap();
+    until(&mut home, |_, events| events.contains(&HomeEvent::Elvis(ElvisOrder::Lamp([255; 3]))));
+    home.set_enabled(Backend::Hue, false);
+    let why = "Philips Hue is switched off on my Home page.".to_string();
+    for words in ["turn on the desk lamp", "turn off the living room", "turn on the fan plug light"] {
+        assert_eq!(said(&mut home, words), Err(why.clone()), "{words}");
+    }
+    home.set("hue:1", false, None, None);
+    let events = until(&mut home, |_, events| events.contains(&HomeEvent::Failed(why.clone())));
+    assert!(events.contains(&HomeEvent::Changed) && home.view.devices[0].is_on);
+    // Also one that was asked for before and comes too late.
+    home.send(Job::Want(vec![Want { id: "hue:1".into(), on: true, level: None, color: None }]));
+    until(&mut home, |_, events| events.contains(&HomeEvent::Failed(why.clone())));
+    said(&mut home, "movie night").unwrap();
+    assert!(home.view.devices.iter().all(|device| device.level != 0.1) && told.lock().unwrap().is_empty());
+    home.set_enabled(Backend::Elvis, false);
+    assert_eq!(said(&mut home, "turn on your lamp"), Err("Elvis is switched off on my Home page.".into()));
+    said(&mut home, "everything off").unwrap();
+    until(&mut home, |_, events| events.contains(&HomeEvent::Elvis(ElvisOrder::Lamp([0; 3]))));
+    assert!(told.lock().unwrap()[0].iter().all(|want| !want.on) && told.lock().unwrap()[0].len() == 4);
+    assert!(home.view.devices.iter().all(|device| !device.is_on));
+    assert_eq!(Backend::ArtNet.refusal(), "The Art-Net rig is switched off on my Home page.");
+    drop(home);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A bridge that is only paired where it was last said to be.
+struct Bridge(Option<String>, Arc<Mutex<Vec<String>>>);
+
+impl HomeBackend for Bridge {
+    fn backend(&self) -> Backend {
+        Backend::Hue
+    }
+    fn load(&mut self, _: Vec<HomeDevice>) -> bool {
+        false
+    }
+    fn apply(&mut self, _: &[Want], _: &mut Vec<HomeEvent>) -> Result<(), String> {
+        Ok(())
+    }
+    fn devices(&self) -> &[HomeDevice] {
+        &[]
+    }
+    fn status(&self) -> String {
+        "ready".into()
+    }
+    fn set_address(&mut self, address: &str) -> Result<(), String> {
+        self.0 = (address != "far").then(|| address.into());
+        self.0.as_ref().map(|_| ()).ok_or("too far".into())
+    }
+    fn pair(&mut self) -> Pairing {
+        self.1.lock().unwrap().push(self.0.clone().unwrap_or_default());
+        Pairing::Done
+    }
+}
+
+#[test]
+fn it_is_paired_at_the_address_given_or_not_at_all() {
+    let (asked, dir) = (Arc::new(Mutex::new(Vec::new())), folder("pair"));
+    let mut home = begin(vec![Box::new(Bridge(Some("before".into()), asked.clone()))], &dir);
+    home.pair_hue(Some("far"));
+    assert!(home.view.is_pairing);
+    until(&mut home, |home, events| events.contains(&HomeEvent::Failed("too far".into())) && !home.view.is_pairing);
+    assert!(asked.lock().unwrap().is_empty(), "not the one before");
+    home.pair_hue(Some(" near "));
+    until(&mut home, |_, events| events.contains(&HomeEvent::Paired(Backend::Hue, 0)));
+    home.pair_hue(None);
+    until(&mut home, |_, events| events.contains(&HomeEvent::Paired(Backend::Hue, 0)));
+    assert_eq!(*asked.lock().unwrap(), ["near", "near"]);
+    drop(home);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_is_read_for_the_operator_alone_and_never_through_a_link() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let dir = folder("files");
+    store::save(&dir, "other.json", "{}").unwrap();
+    std::fs::set_permissions(dir.join("other.json"), std::fs::Permissions::from_mode(0o644)).unwrap();
+    symlink(dir.join("other.json"), dir.join("linked.json")).unwrap();
+    assert!(store::read(&dir, "linked.json").is_err() && store::read(&dir, "none.json").unwrap().is_none());
+    let rights = || std::fs::metadata(dir.join("other.json")).unwrap().permissions().mode() & 0o777;
+    assert_eq!(rights(), 0o644, "what a link leads to is left alone");
+    assert!(store::read(&dir, "other.json").unwrap().is_some());
+    assert_eq!(rights(), 0o600);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 static RIG: Mutex<Vec<Option<(f32, [u8; 3])>>> = Mutex::new(Vec::new());
 
 struct FakeRig;

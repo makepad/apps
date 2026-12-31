@@ -148,20 +148,17 @@ impl Worker {
     }
 
     /// Gives the robot something to say, mono at 24 kHz and as long as you like, after all it was given before.
-    /// Returns whether it was taken: not without a robot that speaks, nor while very much waits.
-    pub fn speak(&mut self, pcm: Vec<i16>) -> bool {
+    /// Gives it back where it is not taken: without a robot that speaks, or while very much waits.
+    pub fn speak(&mut self, pcm: Vec<i16>) -> Result<(), Vec<i16>> {
         let duck = self.latest();
         if !(duck.connected && duck.has_speaker) {
-            return false;
+            return Err(pcm);
         }
-        if pcm.is_empty() {
-            return true;
-        }
-        let taken = self.speech.push((self.control.hushes.load(Ordering::Relaxed), pcm)).is_ok();
-        if taken {
+        if !pcm.is_empty() {
+            self.speech.push((self.control.hushes.load(Ordering::Relaxed), pcm)).map_err(|(_, pcm)| pcm)?;
             self.control.speaks.store(true, Ordering::Release);
         }
-        taken
+        Ok(())
     }
 
     /// The robot falls silent, and forgets what it still had to say.

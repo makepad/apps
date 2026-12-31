@@ -4,11 +4,11 @@
 //! nothing. A thread of its own talks to the [`HomeBackend`]s. What cannot be done is told later, with
 //! [`HomeEvent::Failed`], and the screen's picture is put right.
 //!
-//! No backend touches the network before it is switched on or somebody asks for one of its lights by name.
+//! A backend that is switched off lights nothing, whoever asks. It is only made dark, by "all off".
 mod dmx;
 mod elvis;
 mod hue;
-mod store;
+pub(crate) mod store;
 mod words;
 
 use crate::ai::tools::Reply;
@@ -61,6 +61,11 @@ impl Backend {
             Self::Hue => "Philips Hue",
             Self::Elvis => "Elvis",
         }
+    }
+
+    /// Why it does nothing.
+    fn refusal(self) -> String {
+        format!("{}{} is switched off on my Home page.", if self == Self::ArtNet { "The " } else { "" }, self.name())
     }
 
     /// Its name in the file and before its devices' numbers.
@@ -183,6 +188,11 @@ impl HomeView {
         self.backends.iter().any(|view| view.backend == backend && view.enabled)
     }
 
+    /// Whether a device is lit though its backend was switched off meanwhile.
+    fn is_left_on(&self, device: &HomeDevice) -> bool {
+        device.is_on && !self.is_enabled(device.backend)
+    }
+
     /// The lights that "the lights" means: not the duck's own.
     fn all_lights(&self) -> Vec<usize> {
         (0..self.devices.len()).filter(|i| self.devices[*i].backend != Backend::Elvis && self.is_enabled(self.devices[*i].backend)).collect()
@@ -288,7 +298,8 @@ enum Job {
     Want(Vec<Want>),
     Enable(Backend, bool),
     Address(Backend, String),
-    Pair(Backend),
+    /// With the one at this address, if there is a new one.
+    Pair(Backend, Option<String>),
     Save(Stored),
 }
 
@@ -376,6 +387,11 @@ impl Home {
     /// One light by its number, from the panel. What is `None` stays as it is.
     pub fn set(&mut self, id: &str, on: bool, level: Option<f32>, color: Option<[u8; 3]>) {
         if let Some(device) = self.view.devices.iter().find(|device| device.id == id) {
+            if !self.view.is_enabled(device.backend) {
+                // The panel is drawn again as it was.
+                self.events.extend([HomeEvent::Changed, HomeEvent::Failed(device.backend.refusal())]);
+                return;
+            }
             let level = level.filter(|level| device.kind.has_level() && level.is_finite()).map(|level| level.clamp(0., 1.));
             let color = color.filter(|_| device.kind.has_color());
             self.change(vec![Want { id: id.into(), on, level, color }]);
@@ -388,7 +404,9 @@ impl Home {
             let names: Vec<_> = self.view.scenes.iter().map(|scene| scene.name).collect();
             return Err(format!("I know no scene {name:?}, only {}.", names.join(", ")));
         };
-        let of = self.view.all_lights().into_iter().chain((0..self.view.devices.len()).filter(|i| scene.mood == Mood::Off && self.view.devices[*i].backend == Backend::Elvis));
+        // "All off" also reaches the duck's lamp, and whatever was left on when its backend was switched off.
+        let is_lit = |i: &usize| self.view.devices[*i].backend == Backend::Elvis || self.view.is_left_on(&self.view.devices[*i]);
+        let of = self.view.all_lights().into_iter().chain((0..self.view.devices.len()).filter(|i| scene.mood == Mood::Off && is_lit(i)));
         let wants = of.enumerate().filter_map(|(n, i)| {
             let device = &self.view.devices[i];
             match scene.mood {
@@ -464,10 +482,11 @@ impl Home {
     }
 
     /// Makes friends with the bridge while its button is pressed; tries for half a minute.
-    pub fn pair_hue(&mut self) {
+    /// `address`: where it is, if that is another place than before.
+    pub fn pair_hue(&mut self, address: Option<&str>) {
         self.view.is_pairing = true;
         self.events.push(HomeEvent::Changed);
-        self.send(Job::Pair(Backend::Hue));
+        self.send(Job::Pair(Backend::Hue, address.map(|address| address.trim().into())));
     }
 
     /// Takes the news in; call it every frame.
@@ -696,7 +715,15 @@ impl Works {
                     Ok(())
                 }),
                 Job::Address(backend, address) => self.with(backend, |of| of.backend.set_address(&address)),
-                Job::Pair(backend) => {
+                Job::Pair(backend, address) => {
+                    self.pairing = None;
+                    let mut is_there = true;
+                    if let Some(address) = address {
+                        self.with(backend, |of| of.backend.set_address(&address).inspect_err(|_| is_there = false));
+                    }
+                    if !is_there {
+                        continue;
+                    }
                     let now = Instant::now();
                     self.pairing = Some((backend, now, now + PAIR_FOR));
                     self.pair(now);
@@ -729,7 +756,13 @@ impl Works {
                 continue;
             }
             let mut out = Vec::new();
-            self.with(backend, |of| of.backend.apply(&ours, &mut out));
+            self.with(backend, |of| {
+                // It may have been switched off since they were asked for.
+                if !of.enabled && ours.iter().any(|want| want.on) {
+                    return Err(backend.refusal());
+                }
+                of.backend.apply(&ours, &mut out)
+            });
             out.into_iter().for_each(|event| self.tell(News::Event(event)));
         }
         wants.clear();

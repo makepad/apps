@@ -18,6 +18,7 @@ use std::collections::VecDeque;
 use std::path::Path;
 
 pub const STOPPED: &str = "refused: operator E-STOP is active";
+pub const EMERGENCY_STOP: &str = "emergency_stop";
 pub const DOCKED: &str = "refused: the duck sits on its charger or on a desk, where only its head may move; the operator can switch the desk mode off";
 const NO_PEOPLE: &str = "nothing tells the duck where people are yet; look with look_camera and walk in short steps";
 const NO_BALL: &str = "nothing tells the duck where the ball is yet; look with look_camera and walk in short steps";
@@ -85,7 +86,7 @@ const TOOLS: [(&str, &str, &str, &str); 17] = [
     ("set_lamp", "Sets the colour of the lamp in the face; all 0 is off.", r#""r":{"type":"integer","description":"0 to 255"},"g":{"type":"integer","description":"0 to 255"},"b":{"type":"integer","description":"0 to 255"}"#, r#""r","g","b""#),
     ("sound_call", "Makes a duck's sound.", r#""call":{"type":"string","enum":["quack","chirp","trill","squawk"]}"#, r#""call""#),
     ("say", "Speaks a text aloud now, before your answer is finished. Your answer itself is spoken too: do not repeat it here.", r#""text":{"type":"string","description":"at most 400 characters"}"#, r#""text""#),
-    ("emergency_stop", "Cuts the power of all servos at once; the duck falls limp, this conversation's turn ends, and only the operator can undo it. For danger only.", "", ""),
+    (EMERGENCY_STOP, "Cuts the power of all servos at once; the duck falls limp, this conversation's turn ends, and only the operator can undo it. For danger only.", "", ""),
     ("come_over", "Walks over to the person, around what stands in the way, stops in front of them and looks up at them. Answers when it is there, or why it is not.", "", ""),
     ("follow_me", "Walks after the person, a little behind them, and waits where they wait. Goes on until stop_playing.", "", ""),
     ("kick_ball", "Looks for the ball, walks up to it and kicks it. Answers when that is done, or why it is not.", "", ""),
@@ -177,7 +178,7 @@ impl ToolCall {
                     long => return Err(format!("text is too long: {long} of {SAY_CHARS} characters; say it in parts")),
                 }
             }
-            "emergency_stop" => Self::EmergencyStop,
+            EMERGENCY_STOP => Self::EmergencyStop,
             "come_over" => Self::Play(Play::ComeOver),
             "follow_me" => Self::Play(Play::FollowMe),
             "kick_ball" => Self::Play(Play::KickBall),
@@ -438,12 +439,14 @@ impl Runner {
         });
     }
 
-    /// Ends the walk under way and forgets those that wait.
-    pub fn stop_walks(&mut self, why: &str, at: f64) {
+    /// Ends the walk under way and forgets those that wait. Returns whether the duck was walking for one.
+    pub fn stop_walks(&mut self, why: &str, at: f64) -> bool {
         self.queue_out(|call| matches!(call, ToolCall::Walk(..) | ToolCall::Play(_)), why);
-        if let Some((number, name, Running::Walk { began, .. })) = self.running.take_if(|(_, _, running)| matches!(running, Running::Walk { .. })) {
+        let ended = self.running.take_if(|(_, _, running)| matches!(running, Running::Walk { .. }));
+        if let Some((number, name, Running::Walk { began, .. })) = ended {
             self.replies[number] = Some(failed(name, format!("{why} after {:.1} s", at - began)));
         }
+        ended.is_some()
     }
 
     /// The operator moves the duck, or cuts its power. What waits must not undo that.
@@ -535,6 +538,11 @@ impl Runner {
             }
         }
     }
+}
+
+/// Whether the act lets go of the stick.
+pub fn stands_still(act: &Act) -> bool {
+    matches!(act, Act::Send(UiCmd::Drive(stick)) if stick.speeds == [0.; 3])
 }
 
 /// Lets go of the stick; that counts for whichever duck hears it.

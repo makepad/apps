@@ -1080,16 +1080,21 @@ impl Sound {
         }
     }
 
-    /// Starts the program, unless its round is over.
-    fn start(&self, round: u32, command: &mut Command) -> Option<(Option<ChildStdin>, Option<ChildStdout>)> {
-        let mut run = self.run();
-        if run.round != round {
+    /// Starts the program, unless its round is over. That may take a while, so nobody is kept from
+    /// [`Self::end`] meanwhile; if that came the program goes again.
+    fn start(&self, round: u32, spawn: impl FnOnce() -> std::io::Result<Child>) -> Option<(Option<ChildStdin>, Option<ChildStdout>)> {
+        if self.round() != round {
             return None;
         }
-        let mut child = Reaped(command.spawn().ok()?);
+        let mut child = Reaped(spawn().ok()?);
         let pipes = (child.0.stdin.take(), child.0.stdout.take());
-        run.child = Some(child);
-        Some(pipes)
+        let mut run = self.run();
+        // One that is over is waited for only after the lock is given back.
+        let over = if run.round == round { run.child.replace(child) } else { Some(child) };
+        let is_on = run.round == round;
+        drop(run);
+        drop(over);
+        is_on.then_some(pipes)
     }
 
     fn has_ended(&self) -> bool {
@@ -1218,7 +1223,7 @@ fn play(options: &Options, speaker: &Sound, speech: Receiver<(u32, Vec<i16>)>, o
         }
         if pipe.is_none() && tries.may() {
             since = Instant::now();
-            match speaker.start(round, options.aplay().stdin(Stdio::piped()).stdout(Stdio::null())) {
+            match speaker.start(round, || options.aplay().stdin(Stdio::piped()).stdout(Stdio::null()).spawn()) {
                 Some((stdin, _)) => pipe = stdin,
                 None if speaker.round() == round && tries.failed(Duration::ZERO) => _ = out.send(Message::Refused(kind::SPEAKER)),
                 None => {}
@@ -1243,7 +1248,7 @@ fn record(options: &Options, microphone: &Sound, out: SyncSender<Message>, refus
             continue;
         };
         let since = Instant::now();
-        let pipes = microphone.start(round, options.arecord(channels).stdin(Stdio::null()).stdout(Stdio::piped()));
+        let pipes = microphone.start(round, || options.arecord(channels).stdin(Stdio::null()).stdout(Stdio::piped()).spawn());
         let mut heard = false;
         if let Some((_, Some(mut sound))) = pipes {
             // 20 ms.
@@ -1570,7 +1575,8 @@ fn talk(commands: &mut Commands, mut stream: TcpStream, wires: Wires, ended: &At
         commands.turn(&mut out);
         // States wait here only while the driver keeps up; else they are left out where they are made.
         while out.is_empty() {
-            let Ok(mut message) = sounds.try_recv().or_else(|_| messages.try_recv()) else { break };
+            // What the microphones hear never keeps a state waiting.
+            let Ok(mut message) = messages.try_recv().or_else(|_| sounds.try_recv()) else { break };
             if let Message::State(state) = &mut message {
                 state.mode = commands.check(state);
                 (state.has_speaker, state.offers_mic) = (plays, records);
@@ -2050,6 +2056,30 @@ esac
         fn hear_mode(&mut self, mode: WireMode) {
             self.hear(|message| matches!(message, Message::State(state) if state.mode == mode));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_is_ended_while_it_starts_does_not_run_on() {
+        let (sound, mut pid) = (Sound::default(), 0);
+        let mut start = |ends: bool| {
+            let pipes = sound.start(sound.round(), || {
+                let child = Command::new("/bin/sh").args(["-c", "exec sleep 20"]).stdin(Stdio::null()).stdout(Stdio::null()).spawn()?;
+                pid = child.id();
+                // From another thread it would come just so: nothing is locked here.
+                if ends {
+                    sound.end();
+                }
+                Ok(child)
+            });
+            let runs = Command::new("/bin/sh").args(["-c", &format!("kill -0 {pid}")]).stderr(Stdio::null()).status().unwrap().success();
+            (pipes.is_some(), runs, sound.has_ended())
+        };
+        assert_eq!(start(true), (false, false, true), "it is neither kept nor left behind");
+        assert_eq!(start(false), (true, true, false));
+        sound.end();
+        sound.reap();
+        assert!(sound.has_ended() && sound.start(sound.round().wrapping_sub(1), || panic!("its round is over")).is_none());
     }
 
     #[cfg(unix)]

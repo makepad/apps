@@ -7,10 +7,16 @@ use fab_microduck::sim::LinkPose;
 
 /// The head's place among the link poses.
 pub const HEAD_LINK: usize = Joint::HeadRoll as usize + 1;
-/// Where the sensor sits in the head's frame, in m: in the forehead, over the beak.
-pub const SENSOR_M: [f64; 3] = [0.036, 0., 0.03];
+/// Where the sensor sits in the drawn duck's head, in m: in the forehead, over the beak.
+const SENSOR_M: [f64; 3] = [0.036, 0., 0.03];
+/// And in the stock robot's: in its face's window, beside the camera.
+pub const STOCK_SENSOR_M: [f64; 3] = [0.0545, 0.0155, 0.0122];
 const FIELD_RAD: f64 = std::f64::consts::FRAC_PI_4;
 const RANGE_M: f64 = 4.;
+
+pub fn sensor_m(is_stock_body: bool) -> [f64; 3] {
+    if is_stock_body { STOCK_SENSOR_M } else { SENSOR_M }
+}
 
 /// Where a zone looks, in the head's frame, unit length. Zone 0 is the top left as the duck sees it.
 pub fn direction(zone: usize) -> [f64; 3] {
@@ -32,9 +38,9 @@ pub fn place(pose: &LinkPose, point: [f64; 3]) -> [f64; 3] {
     [0, 1, 2].map(|i| pose.pos[i] + turned[i])
 }
 
-/// What the sensor sees from the head. Distances are along the rays.
-pub fn scan(head: &LinkPose, world: &SimWorld) -> TofFrame {
-    let from = place(head, SENSOR_M);
+/// What the sensor at `sensor` ([`sensor_m`]) sees from the head. Distances are along the rays.
+pub fn scan(head: &LinkPose, sensor: [f64; 3], world: &SimWorld) -> TofFrame {
+    let from = place(head, sensor);
     let mut frame = TofFrame { dist_mm: [0; TOF_ZONES], status: [TOF_NO_TARGET; TOF_ZONES] };
     for zone in 0..TOF_ZONES {
         let distance = world.cast(from, turn(head.quat, direction(zone)));
@@ -58,7 +64,7 @@ mod tests {
 
     #[test]
     fn it_ranges_the_floor_and_the_open() {
-        let frame = scan(&head(0.2, 0.), &EMPTY);
+        let frame = scan(&head(0.2, 0.), SENSOR_M, &EMPTY);
         for zone in 0..TOF_ZONES {
             let down = -direction(zone)[2];
             // The upper half looks over the horizon, and the rows under it nearly so.
@@ -69,7 +75,7 @@ mod tests {
             }
         }
         // Looking down, everything is floor, and the nearest zone is the steepest.
-        let frame = scan(&head(0.2, 1.), &EMPTY);
+        let frame = scan(&head(0.2, 1.), SENSOR_M, &EMPTY);
         assert!(frame.status.iter().all(|&status| status == TOF_VALID));
         assert!(frame.dist_mm[56] < frame.dist_mm[0]);
     }
@@ -79,14 +85,14 @@ mod tests {
         let mut world = EMPTY;
         // A block to the left, its face 0.5 m ahead.
         world.blocks[0] = Block { min: [0.5, 0.05, 0.], max: [0.6, 0.4, 0.4] };
-        let frame = scan(&head(0.2, 0.), &world);
+        let frame = scan(&head(0.2, 0.), SENSOR_M, &world);
         let ahead = |zone: usize| f64::from(frame.dist_mm[zone]) * direction(zone)[0];
         assert!((ahead(3 * 8) - 500.).abs() <= 1.5, "{}", ahead(3 * 8));
         assert_eq!(frame.status[3 * 8 + 7], TOF_NO_TARGET, "nothing on the right");
         // The ball is found by the middle zones only.
         let mut world = EMPTY;
         world.ball = [0.3, 0., 0.2];
-        let frame = scan(&head(0.2, 0.), &world);
+        let frame = scan(&head(0.2, 0.), SENSOR_M, &world);
         let middle = frame.dist_mm[3 * 8 + 3];
         assert!((260..300).contains(&middle), "{middle}");
         assert_eq!(frame.status[0], TOF_NO_TARGET);

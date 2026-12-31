@@ -13,6 +13,12 @@ fab-microduck = { path = "../fab/microduck" }
 # Client side only: the chat, speech and vision models run on a hub, never in this process.
 makepad-ai-hub = { path = "../../../libs/ai/hub", default-features = false, features = ["speech"] }
 makepad-strict-json = { path = "../../../libs/strict_json" }
+# The robot's looks: sculpted as distance fields, meshed once, lit by a studio.
+makepad-csg-sdf = { path = "../../../libs/csg/csg_sdf" }
+makepad-csg-math = { path = "../../../libs/csg/csg_math" }
+makepad-render = { path = "../../../libs/render" }
+makepad-scene = { path = "../../../libs/scene" }
+makepad-hdri-studio = { path = "../engine/hdri_studio" }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)'] }

@@ -573,14 +573,14 @@ impl DuckScene {
         self.block(cx, vec3(24., 24., 0.01), vec3(body.x, body.y, -0.005), BACKDROP, FLOOR);
 
         let on = lamp != [0.; 3];
-        if is_stock || on {
-            let glow = if on { vec4(0.4 + 0.6 * lamp[0], 0.4 + 0.6 * lamp[1], 0.4 + 0.6 * lamp[2], 1.) } else { vec4(0.62, 0.64, 0.66, 1.) };
-            self.dot(cx, lamp_at, 0.0064, glow);
+        if on {
+            let glow = vec4(0.4 + 0.6 * lamp[0], 0.4 + 0.6 * lamp[1], 0.4 + 0.6 * lamp[2], 1.);
+            self.dot(cx, lamp_at, if is_stock { 0.0046 } else { 0.0064 }, glow);
         }
         if is_stock {
             // Red while its picture goes somewhere.
             let records = self.snapshot.source == DuckSource::Sim || self.live_size.is_some();
-            self.dot(cx, narrow(place(&head, RECORDING.map(|mm| mm * 1e-3))), 0.0036, if records { vec4(1., 0.16, 0.12, 1.) } else { vec4(0.20, 0.05, 0.05, 1.) });
+            self.dot(cx, narrow(place(&head, RECORDING.map(|mm| mm * 1e-3))), 0.0026, if records { vec4(1., 0.16, 0.12, 1.) } else { vec4(0.20, 0.05, 0.05, 1.) });
         }
     }
 

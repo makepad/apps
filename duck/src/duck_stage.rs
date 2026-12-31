@@ -8,9 +8,9 @@
 //! meshes stay as they are and are turned with their transforms.
 use crate::daemon::tof::{place, turn, HEAD_LINK};
 use crate::daemon::world::{SimWorld, BALL_RADIUS_M, PADS, PAD_RADIUS_M};
-use crate::duck_model::{self, rgb, Colorway, Mesh, NamedMesh, Placed, Role, LAMP};
+use crate::duck_model::{self, rgb, Colorway, Mesh, NamedMesh, Placed, Role};
 use crate::mesh_upload::{cad_parts, rounded_box};
-use crate::scene::{model, narrow};
+use crate::scene::{lamp_m, model, narrow, LAMP_ALONG};
 use crate::stl_override;
 use crate::types::{DuckSnapshot, DuckSource};
 use fab_microduck::cad::DuckDimensions;
@@ -96,10 +96,13 @@ const fn fnv(bytes: &[u8], mut hash: u64) -> u64 {
 
 const FNV: u64 = 0xcbf2_9ce4_8422_2325;
 const MAGIC: &[u8; 8] = b"DUCKSC01";
+/// Raise it when the meshes change by more than the two files that [`cache_file`] hashes: the fields' or
+/// the mesher's library.
+const SCULPT_ALGO_REV: u64 = 2;
 
 fn cache_file() -> PathBuf {
-    let hash = fnv(include_bytes!("duck_stage.rs"), fnv(include_bytes!("duck_model.rs"), FNV));
-    makepad_widgets::makepad_platform::home::app_state_home().join("duck").join("cache").join(format!("sculpt_v1_{hash:016x}.bin"))
+    let hash = fnv(include_bytes!("duck_stage.rs"), fnv(include_bytes!("duck_model.rs"), fnv(&SCULPT_ALGO_REV.to_le_bytes(), FNV)));
+    makepad_widgets::makepad_platform::home::app_state_home().join("duck").join("cache").join(format!("sculpt_v2_{hash:016x}.bin"))
 }
 
 /// A checksum over whole words: a file of some 10 MB is checked in a few ms.
@@ -143,12 +146,24 @@ fn decode(bytes: &[u8]) -> Option<Vec<Packed>> {
         let vertices: Vec<f32> = take(vertices.checked_mul(4)?)?.as_chunks::<4>().0.iter().map(|v| f32::from_bits(u32::from_le_bytes(*v))).collect();
         let indices: Vec<u32> = take(indices.checked_mul(4)?)?.as_chunks::<4>().0.iter().map(|i| u32::from_le_bytes(*i)).collect();
         let corners = (vertices.len() / MODEL_VERTEX_FLOATS) as u32;
-        if vertices.len() % MODEL_VERTEX_FLOATS != 0 || indices.len() % 3 != 0 || indices.iter().any(|&i| i >= corners) {
+        if vertices.len() % MODEL_VERTEX_FLOATS != 0 || indices.is_empty() || indices.len() % 3 != 0 || indices.iter().any(|&i| i >= corners) {
             return None;
         }
         meshes.push(Packed { name, role, vertices, indices });
     }
-    Some(meshes)
+    rest.is_empty().then_some(meshes)
+}
+
+/// Where the meshes go; `None` if a part of the duck is missing.
+fn places(meshes: &[Packed]) -> Option<Vec<Placed>> {
+    duck_model::places(&meshes.iter().map(|part| part.name.as_str()).collect::<Vec<_>>())
+}
+
+/// The whole duck from the last start's file, or `None`: then it is sculpted again.
+fn kept(file: &Path) -> Option<(Vec<Packed>, Vec<Placed>)> {
+    let meshes = decode(&std::fs::read(file).ok()?)?;
+    let placed = places(&meshes)?;
+    Some((meshes, placed))
 }
 
 /// Writes beside it and moves it there, so that no start reads half a file; and drops older ones.
@@ -156,12 +171,16 @@ fn keep(file: &Path, meshes: &[Packed]) -> std::io::Result<()> {
     let folder = file.parent().ok_or(std::io::ErrorKind::NotFound)?;
     std::fs::create_dir_all(folder)?;
     let new = file.with_extension(format!("{}.new", std::process::id()));
-    std::fs::write(&new, encode(meshes))?;
-    std::fs::rename(&new, file)?;
+    if let Err(e) = std::fs::write(&new, encode(meshes)).and_then(|()| std::fs::rename(&new, file)) {
+        // It may not be there at all; what went wrong first is what counts.
+        let _ = std::fs::remove_file(&new);
+        return Err(e);
+    }
     for old in std::fs::read_dir(folder)?.flatten().map(|old| old.path()) {
         let is_ours = old.file_name().is_some_and(|name| { let name = name.to_string_lossy(); name.starts_with("sculpt_v") && name.ends_with(".bin") });
         if is_ours && old != file {
-            std::fs::remove_file(old)?;
+            // Another start may have dropped it already.
+            std::fs::remove_file(old).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })?;
         }
     }
     Ok(())
@@ -238,9 +257,16 @@ fn make_room(pool: &TaskPool) -> Result<Looks, String> {
 /// The duck, sculpted or read back.
 fn make_duck(pool: &TaskPool, cache: &Path, own_meshes: &Path) -> Result<Looks, String> {
     let started = Instant::now();
-    let kept = std::fs::read(cache).ok().and_then(|bytes| decode(&bytes));
+    let kept = kept(cache);
     let found = kept.is_some();
-    let mut meshes = kept.unwrap_or_else(|| duck_model::sculpt(|count, work| pool.fan_out(count, work)).into_iter().map(Packed::of).collect());
+    let (mut meshes, placed) = match kept {
+        Some(kept) => kept,
+        None => {
+            let meshes: Vec<_> = duck_model::sculpt(|count, work| pool.fan_out(count, work)).into_iter().map(Packed::of).collect();
+            let placed = places(&meshes).ok_or("a sculpted mesh is missing")?;
+            (meshes, placed)
+        }
+    };
     let made_ms = started.elapsed().as_secs_f64() * 1e3;
     let mut notes = Vec::new();
     if !found {
@@ -248,8 +274,6 @@ fn make_duck(pool: &TaskPool, cache: &Path, own_meshes: &Path) -> Result<Looks, 
             notes.push(format!("The sculpted meshes are not kept for the next start: {e}"));
         }
     }
-    let names: Vec<_> = meshes.iter().map(|part| part.name.as_str()).collect();
-    let placed = duck_model::places(&names).ok_or("a sculpted mesh is missing")?;
     if own_meshes.is_dir() {
         let mut named: Vec<_> = meshes.iter().map(|part| NamedMesh { name: part.name.clone(), role: part.role, mesh: Mesh::default() }).collect();
         notes.extend(stl_override::apply(own_meshes, &mut named));
@@ -283,6 +307,10 @@ pub struct Stage {
     world: World,
     looks: [Option<TaskHandle<Result<Looks, String>>>; 2],
     studio: Option<TaskHandle<Result<GeneratedEnvMap, String>>>,
+    /// The studio's lights wait here until a frame has drawn lit models: when those first come under an
+    /// environment, Metal's compiler fails on one of their shaders.
+    pending_studio: Option<GeneratedEnvMap>,
+    drew_lit: bool,
     /// The renderer's names for [`Looks::models`].
     ids: Vec<String>,
     bodies: [Vec<Part>; 2],
@@ -290,6 +318,8 @@ pub struct Stage {
     /// Counts what came from the pool.
     news: u32,
     layout: Option<Layout>,
+    /// How many models the list in the renderer has.
+    lit: usize,
     pub colors: Colorway,
 }
 
@@ -312,7 +342,7 @@ impl Stage {
         let studio = pool.submit_named(Class::Visible, "duck-studio", move || bake_studio(&for_studio));
         let told = |what: &str, e| log!("The duck's {what}: {e:?}");
         Self {
-            renderer, world, ids: Vec::new(), bodies: Default::default(), things: Vec::new(), news: 0, layout: None, colors: Colorway::default(),
+            renderer, world, pending_studio: None, drew_lit: false, ids: Vec::new(), bodies: Default::default(), things: Vec::new(), news: 0, layout: None, lit: 0, colors: Colorway::default(),
             looks: [room, duck].map(|job| job.map_err(|e| told("looks", e)).ok()), studio: studio.map_err(|e| told("studio", e)).ok(),
         }
     }
@@ -334,19 +364,20 @@ impl Stage {
         if let Some(done) = self.studio.as_mut().and_then(TaskHandle::try_take) {
             self.studio = None;
             match done.map_err(|e| format!("{e:?}")).and_then(|done| done) {
-                Ok(baked) => {
-                    self.light(baked);
-                    is_new = true;
-                }
+                Ok(baked) => self.pending_studio = Some(baked),
                 Err(e) => log!("The studio stays dark: {e}"),
             }
+        }
+        if let Some(baked) = self.pending_studio.take_if(|_| self.drew_lit) {
+            self.light(baked);
+            is_new = true;
         }
         is_new
     }
 
     /// Whether the picture will still change by itself: lights and pipelines get ready over some frames.
     pub fn settles(&self, cx: &Cx) -> bool {
-        self.looks.iter().any(Option::is_some) || self.studio.is_some() || !self.renderer.items_ready(cx)
+        self.looks.iter().any(Option::is_some) || self.studio.is_some() || self.pending_studio.is_some() || !self.renderer.items_ready(cx)
     }
 
     fn install(&mut self, cx: &mut Cx, looks: Looks) {
@@ -384,7 +415,7 @@ impl Stage {
         let things = if sim { &self.things[..] } else { &[] };
         let layout = Some((self.news, stock, sim));
         let is_new = self.layout != layout;
-        self.layout = layout;
+        (self.layout, self.lit) = (layout, parts.len() + things.len());
         let (ids, colors) = (&self.ids, self.colors);
         self.renderer.rebuild_models(|list| {
             if is_new {
@@ -399,7 +430,7 @@ impl Stage {
             let head = &poses[HEAD_LINK];
             let [r, g, b] = snapshot.flashlight_rgb.map(|c| f32::from(c) / 255.);
             self.world.lights.push(Light::Spot {
-                pos: to_render(narrow(place(head, LAMP.map(|mm| mm * 1e-3)))), dir: to_render(narrow(turn(head.quat, [1., 0., -0.12]))).normalize(),
+                pos: to_render(narrow(place(head, lamp_m(stock)))), dir: to_render(narrow(turn(head.quat, LAMP_ALONG))),
                 color: vec3(r, g, b), intensity: 3., range: 2.5, cone: vec2(16., 34.), shadow: false,
             });
         }
@@ -414,6 +445,7 @@ impl Stage {
         models.draw_vars.options.cull_mode = CullMode::Back;
         if first {
             self.renderer.draw_scene_full(cx, list, &mut draws, &self.world, state, None, Some(models));
+            self.drew_lit |= self.lit > 0;
         } else {
             self.renderer.draw_scene_view(cx, list, &mut draws, &self.world, state, Some(models));
         }
@@ -503,13 +535,27 @@ mod tests {
         let mut wrong = packed();
         wrong[1].indices[0] = u32::MAX;
         assert!(decode(&encode(&wrong)).is_none());
+        wrong[1].indices.clear();
+        assert!(decode(&encode(&wrong)).is_none(), "an empty part");
+        // Nor bytes after the last part.
+        let mut long = bytes[..bytes.len() - 8].to_vec();
+        long.push(0);
+        long.extend(checksum(&long).to_le_bytes());
+        assert!(decode(&long).is_none());
 
         let folder = std::env::temp_dir().join(format!("duck-cache-{}", std::process::id()));
-        let (old, new) = (folder.join("sculpt_v1_00.bin"), folder.join("sculpt_v1_01.bin"));
+        let (old, new) = (folder.join("sculpt_v1_00.bin"), folder.join("sculpt_v2_01.bin"));
         keep(&old, &packed()).unwrap();
         keep(&new, &packed()).unwrap();
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
         assert_eq!(std::fs::read(&new).unwrap(), bytes);
+        // A good file without the whole duck in it is none.
+        assert!(kept(&new).is_none());
+        // What cannot take its place leaves nothing behind.
+        let taken = folder.join("taken");
+        std::fs::create_dir_all(taken.join("full")).unwrap();
+        assert!(keep(&taken, &packed()).is_err());
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

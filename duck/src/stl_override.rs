@@ -5,12 +5,14 @@
 use crate::duck_model::{Mesh, NamedMesh};
 use crate::mesh_upload::smoothed;
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Nothing on this robot is further from its link than this, mm.
 const REACH_MM: f32 = 400.;
 /// More than this is a scan, not a part.
 const MOST_TRIANGLES: usize = 2_000_000;
+const MOST_BYTES: u64 = 64 << 20;
 
 pub fn folder() -> PathBuf {
     makepad_widgets::makepad_platform::home::app_state_home().join("duck").join("meshes")
@@ -25,7 +27,7 @@ pub fn apply(folder: &Path, meshes: &mut [NamedMesh]) -> Vec<String> {
         let name = path.file_stem().unwrap_or_default().to_string_lossy();
         let done = match meshes.iter_mut().find(|part| part.name == name) {
             None => Err(String::from("no part has this name")),
-            Some(part) => std::fs::read(&path).map_err(|e| e.to_string()).and_then(|bytes| read(&bytes)).map(|mesh| part.mesh = mesh),
+            Some(part) => load(&path).and_then(|bytes| read(&bytes)).map(|mesh| part.mesh = mesh),
         };
         told.push(match done {
             Ok(()) => format!("The mesh {name}.stl is used"),
@@ -33,6 +35,23 @@ pub fn apply(folder: &Path, meshes: &mut [NamedMesh]) -> Vec<String> {
         });
     }
     told
+}
+
+/// A plain file's bytes, if they are not too many. Links, pipes and folders are not followed or opened.
+fn load(path: &Path) -> Result<Vec<u8>, String> {
+    let about = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if !about.file_type().is_file() {
+        return Err("it is no plain file".into());
+    }
+    let mut bytes = Vec::new();
+    if about.len() <= MOST_BYTES {
+        // It may grow while it is read.
+        std::fs::File::open(path).and_then(|file| file.take(MOST_BYTES + 1).read_to_end(&mut bytes)).map_err(|e| e.to_string())?;
+    }
+    if about.len().max(bytes.len() as u64) > MOST_BYTES {
+        return Err(format!("it is larger than {} MB", MOST_BYTES >> 20));
+    }
+    Ok(bytes)
 }
 
 /// Reads a binary or text STL.
@@ -67,15 +86,25 @@ fn read_text(bytes: &[u8]) -> Result<Vec<[f32; 3]>, String> {
     if !text.trim_start().starts_with("solid") || text.contains('\0') {
         return Err("it is cut off or not an STL file".into());
     }
-    let mut words = text.split_ascii_whitespace();
     let mut corners = Vec::new();
-    while let Some(word) = words.next() {
-        if word == "vertex" {
-            let mut next = || words.next().and_then(|word| word.parse().ok()).ok_or("a vertex has no three numbers");
-            corners.push([next()?, next()?, next()?]);
+    // Where the open facet's corners begin.
+    let mut facet = None;
+    // By lines, as a solid's name may be any words.
+    for line in text.lines() {
+        let mut words = line.split_ascii_whitespace();
+        match (words.next(), facet) {
+            (Some("facet"), None) if corners.len() / 3 >= MOST_TRIANGLES => return Err(format!("more than {MOST_TRIANGLES} triangles are too many")),
+            (Some("facet"), None) => facet = Some(corners.len()),
+            (Some("vertex"), Some(first)) if corners.len() < first + 3 => {
+                let mut next = || words.next().and_then(|word| word.parse().ok()).ok_or("a vertex has no three numbers");
+                corners.push([next()?, next()?, next()?]);
+            }
+            (Some("endfacet"), Some(first)) if corners.len() == first + 3 => facet = None,
+            (Some("facet" | "vertex" | "endfacet" | "endsolid"), Some(_)) | (Some("vertex" | "endfacet"), None) => return Err("a facet has not three corners".into()),
+            _ => {}
         }
     }
-    Ok(corners)
+    if facet.is_some() { Err("it is cut off in a facet".into()) } else { Ok(corners) }
 }
 
 #[cfg(test)]
@@ -123,13 +152,37 @@ mod tests {
         let mut none = CORNERS;
         none[0][0][2] = f32::NAN;
         for (bytes, why) in [
-            (whole[..whole.len() - 7].to_vec(), "cut off"), (Vec::new(), "not an STL"), (b"solid x\nvertex 1 2\nendsolid".to_vec(), "three numbers"),
+            (whole[..whole.len() - 7].to_vec(), "cut off"), (Vec::new(), "not an STL"), (b"solid x\nfacet\nvertex 1 2\nendsolid".to_vec(), "three numbers"),
+            (b"solid x\nvertex 1 2 3\nendsolid".to_vec(), "not three corners"), (b"solid x\nfacet\nvertex 1 2 3".to_vec(), "cut off in a facet"),
             (binary(&far), "1000000 mm"), (binary(&none), "NaN"), (binary(&[]), "0 corners"), (binary(&[[[1.; 3]; 3]]), "no area"),
-            (text(&CORNERS).replacen("vertex 0 0 0e0\n", "", 1).into_bytes(), "11 corners"),
+            (text(&CORNERS).replacen("vertex 0 0 0e0\n", "", 1).into_bytes(), "not three corners"),
+            (text(&CORNERS).replacen("vertex 0 0 0e0\n", "vertex 0 0 0\nvertex 0 0 0\n", 1).into_bytes(), "not three corners"),
+            // One corner too few in one facet and one too many in the next still make whole triangles.
+            (text(&CORNERS).replacen("endloop\nendfacet\nfacet normal 0 0 0\nouter loop\nvertex 0 0 0e0\n", "vertex 0 0 0\nendloop\nendfacet\nfacet normal 0 0 0\nouter loop\n", 1).into_bytes(), "not three corners"),
         ] {
             let error = read(&bytes).unwrap_err();
             assert!(error.contains(why), "{error} does not say {why}");
         }
+    }
+
+    #[test]
+    fn only_plain_files_of_a_sensible_size_are_opened() {
+        let folder = std::env::temp_dir().join(format!("duck-stl-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("folder.stl")).unwrap();
+        let (plain, large) = (folder.join("plain.stl"), folder.join("large.stl"));
+        std::fs::write(&plain, b"solid").unwrap();
+        // Sparse: it takes no room.
+        std::fs::File::create(&large).unwrap().set_len(MOST_BYTES + 1).unwrap();
+        let mut refused = vec![(folder.join("folder.stl"), "no plain file"), (large, "larger than 64 MB")];
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&plain, folder.join("link.stl")).unwrap();
+            refused.push((folder.join("link.stl"), "no plain file"));
+        }
+        let (found, refused): (_, Vec<_>) = (load(&plain), refused.into_iter().map(|(path, why)| (load(&path).unwrap_err(), why)).collect());
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(found.unwrap(), b"solid");
+        assert!(refused.iter().all(|(error, why)| error.contains(why)), "{refused:?}");
     }
 
     #[test]

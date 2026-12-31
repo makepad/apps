@@ -416,6 +416,8 @@ const EYE: [f64; 3] = [57., 0., 12.];
 /// The lamp in the face and the red light beside the camera, in the head's frame, mm.
 pub const LAMP: [f64; 3] = [54.2, -15.5, 8.5];
 pub const RECORDING: [f64; 3] = [54.0, -15.5, 18.5];
+/// The middle of the jaw's root, in the head's frame, mm: from beside the hinge to the bill.
+const JAW_ROOT: [Vec3d; 2] = [Vec3d { x: 18., y: 0., z: -2. }, Vec3d { x: 46., y: 0., z: -12.8 }];
 /// Half of a servo's depth along its axis.
 const DEEP: f64 = 11.;
 
@@ -476,14 +478,14 @@ fn casts() -> Vec<Cast> {
     // The hip's bracket hangs the roll servo under the yaw axis.
     let hanger = block(v(-9., -11.5, -3.6), v(15.4, 11.5, -0.6), 1.2).and(block(v(-11.6, -9., -24.), v(-8.4, 9., -0.6), 1.2), 2.5);
     cast("left_hip_hanger", Role::Accent, [-13., -13., -26.], [17., 13., 1.], 0.9, hanger);
-    // From the roll horn round the corner to the hip's servo.
+    // From the roll horn round the corner into the side of the hip's servo.
     let corner = func(|p| {
         let (x, y) = ((p.x - 1.7).abs() - 1.7, (p.y - 11.).abs() - 21.);
         let z = p.z.hypot((p.y.min(0.)) * 1.) - (9.4 - 0.13 * p.y.max(0.));
         rounded(rounded(y, z, 1.4), x, 1.4)
     });
-    let corner = corner.and(block(v(-5., 16., -4.6), v(3.2, 30.6, 4.6), 1.6), 3.);
-    cast("left_hip_corner", Role::Accent, [-12., -13., -12.], [5., 34., 12.], 0.7, corner);
+    let corner = corner.and(block(v(-10.5, 16., -4.6), v(3.2, 30.6, 4.6), 1.6), 3.);
+    cast("left_hip_corner", Role::Accent, [-13., -13., -12.], [5., 34., 12.], 0.7, corner);
     // The thigh: a cheek on either side, from the hip to the knee.
     let (hip, knee) = ([0., 0.], [-35.77, -22.]);
     let cheek = |low, high| plate(low, high, 1.1, arm(hip, knee, 11.5, 11., 3.5)).less(plate(low - 9., high + 9., 0., slot(hip, knee, 0.36, 0.64, 3.4)), 0.8);
@@ -545,7 +547,10 @@ fn casts() -> Vec<Cast> {
     let jaw = ball(v(50., 0., -13.2), v(15., 19.5, 5.2)).and(ball(v(67., 0., -12.8), v(17., 20.5, 4.4)), 8.)
         .within(under(v(60., 0., -11.7), v(0.03, 0., 1.)), 2.4)
         .less(ball(v(62., 0., -10.6), v(17., 14.5, 3.2)), 1.);
-    cast("beak_lower", Role::Beak, [33., -23., -20.], [87., 23., -9.], 0.6, jaw);
+    // Its root reaches back to the hinge, inside the head, and shows as a throat when the bill opens.
+    let root = cone(JAW_ROOT[0], JAW_ROOT[1], 6.5, 4.6);
+    let jaw = jaw.and(func(move |p| root.distance(v(p.x, p.y * 0.6, p.z))), 2.);
+    cast("beak_lower", Role::Beak, [9., -23., -20.], [87., 23., 6.], 0.6, jaw);
 
     // An XL330, about: 20 x 34 x 26 mm, its horn towards z and the axis near its end.
     let housing = block(v(-10., -24.5, -DEEP), v(10., 9.5, DEEP), 1.4)
@@ -800,6 +805,47 @@ mod tests {
             });
             assert!(on_it.count() > 0, "{joint:?} has no horn on its axis");
         }
+    }
+
+    /// What a joint moves stays in touch with what holds it.
+    #[test]
+    fn jaw_and_hips_hold_together_in_every_pose() {
+        let (casts, sculpture, body) = (casts(), coarse(), alpha::body());
+        let solid = |name: &str| casts.iter().find(|cast| cast.name == name).unwrap();
+        let (head, jaw, hinge) = (solid("head"), solid("beak_lower"), body.beak);
+        let axis = v(hinge.origin_m[0], hinge.origin_m[1], hinge.origin_m[2]) * 1e3;
+        for i in 0..=20 {
+            let (s, c) = (hinge.max_rad * f64::from(i) / 20.).sin_cos();
+            let d = JAW_ROOT[0] - axis;
+            let turned = axis + v(d.x * c + d.z * s, d.y, d.z * c - d.x * s);
+            assert!(head.form.distance(turned) < -5., "the jaw leaves the head at step {i}");
+            let along = JAW_ROOT[0] + (JAW_ROOT[1] - JAW_ROOT[0]) * (f64::from(i) / 20.);
+            assert!(jaw.form.distance(along) < -2., "the jaw's root is thin at step {i}");
+        }
+        // Closed, no root shows under the head.
+        let jaw = &sculpture.meshes.iter().find(|part| part.name == "beak_lower").unwrap().mesh;
+        for p in jaw.positions.iter().map(|p| v(f64::from(p[0]), f64::from(p[1]), f64::from(p[2])) * 1e3).filter(|p| p.x < 31.) {
+            assert!(head.form.distance(p) < 0., "the jaw's root shows at {p:?}");
+        }
+        // The hip's bracket and servo are on one link; a corner of the bracket is inside the servo.
+        let servo = sculpture.meshes.iter().position(|part| part.name == "servo").unwrap();
+        for (joint, name) in [(Joint::LeftHipRoll, "left_hip_corner"), (Joint::RightHipRoll, "right_hip_corner")] {
+            let at = sculpture.placed.iter().find(|placed| placed.mesh == servo && placed.pose == joint as usize + 1).unwrap().at.v;
+            let bracket = &sculpture.meshes.iter().find(|part| part.name == name).unwrap().mesh;
+            let deepest = bracket.positions.iter().map(|p| {
+                let d = vec3(p[0] - at[12], p[1] - at[13], p[2] - at[14]);
+                let own = [0, 4, 8].map(|i| f64::from(d.dot(vec3(at[i], at[i + 1], at[i + 2]))) * 1e3);
+                solid("servo").form.distance(v(own[0], own[1], own[2]))
+            }).fold(f64::MAX, f64::min);
+            assert!(deepest < -1., "{name} ends {deepest} mm from its servo");
+        }
+    }
+
+    #[test]
+    fn the_simulated_sensor_looks_out_of_its_window() {
+        let [x, y, z] = crate::daemon::tof::STOCK_SENSOR_M.map(|m| m * 1e3);
+        let window = casts().into_iter().find(|cast| cast.name == "range_window").unwrap();
+        assert!(window.form.distance(v(x, y, z)).abs() < 1e-6);
     }
 
     #[test]

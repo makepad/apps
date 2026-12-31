@@ -337,7 +337,7 @@ impl SimTransport {
         let poses = self.duck.simulator().link_poses();
         let out = &mut self.snapshot;
         if self.scan_in == 0 {
-            out.set_tof(&tof::scan(&poses[HEAD_LINK], &self.world));
+            out.set_tof(&tof::scan(&poses[HEAD_LINK], tof::sensor_m(self.duck.state().policy.loaded > 0), &self.world));
             // 15 times a second: every third or fourth step.
             self.scan_in = if out.step % 3 == 0 { 4 } else { 3 };
         }

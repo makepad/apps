@@ -3,9 +3,12 @@
 use crate::duck_model::{vec, xyz, Mesh, Role};
 use fab_microduck::cad::{Duck, Material};
 use makepad_widgets::*;
+use std::collections::BTreeMap;
 
 /// Faces meeting at less than this (its cosine) are shaded as one round surface.
 const SMOOTH_COS: f32 = 0.8;
+/// More faces than this at one point are taken together by their direction.
+const MANY_FACES: usize = 64;
 
 /// The drawn duck's parts: the place of its pose in `DuckSnapshot::link_poses`, and what it is made of.
 pub fn cad_parts(duck: &Duck) -> Vec<(usize, Role, Mesh)> {
@@ -26,10 +29,22 @@ pub fn cad_parts(duck: &Duck) -> Vec<(usize, Role, Mesh)> {
 pub fn smoothed(points: &[[f32; 3]], triangles: &[[u32; 3]]) -> Mesh {
     let corner = |i: u32| vec(points[i as usize]) * 1e-3;
     // Not normalised, so that a large face counts more where several meet.
-    let faces: Vec<Vec3f> = triangles.iter().map(|t| { let [a, b, c] = t.map(corner); Vec3f::cross(b - a, c - a) }).collect();
+    let mut faces: Vec<Vec3f> = triangles.iter().map(|t| { let [a, b, c] = t.map(corner); Vec3f::cross(b - a, c - a) }).collect();
     let mut around = vec![Vec::new(); points.len()];
     for (face, triangle) in triangles.iter().enumerate() {
         triangle.iter().for_each(|&i| around[i as usize].push(face));
+    }
+    // Every corner goes through all faces at its point. Where very many meet, those that look nearly the
+    // same way become one, so that the work grows with the triangles and not with their square.
+    for list in around.iter_mut().filter(|list| list.len() > MANY_FACES) {
+        let mut ways = BTreeMap::new();
+        for face in list.drain(..).map(|f| faces[f]).filter(|face| face.length() > 1e-14) {
+            let way = xyz(face.normalize()).map(|v| (v * 4.).round() as i8);
+            let sum = ways.entry(way).or_insert(vec3(0., 0., 0.));
+            *sum = *sum + face;
+        }
+        list.extend(faces.len()..faces.len() + ways.len());
+        faces.extend(ways.into_values());
     }
     let mut mesh = Mesh::default();
     for (triangle, face) in triangles.iter().zip(&faces) {
@@ -148,6 +163,20 @@ mod tests {
         for ((_, _, mesh), part) in cad_parts(&duck).iter().zip(&duck.parts) {
             assert_eq!(mesh.indices.len(), part.mesh.triangles.len() * 3);
             faces_outwards(&part.mesh.name, mesh);
+        }
+    }
+
+    /// A cone's tip, where all of its faces meet.
+    #[test]
+    fn a_point_of_very_many_faces_is_shaded_like_one_of_few() {
+        const SIDES: u32 = 100_000;
+        let ring = (0..SIDES).map(|i| (std::f32::consts::TAU * i as f32 / SIDES as f32).sin_cos());
+        let points: Vec<_> = [[0., 0., 10.], [0., 0., 0.]].into_iter().chain(ring.map(|(s, c)| [50. * c, 50. * s, 0.])).collect();
+        let sides: Vec<_> = (0..SIDES).flat_map(|i| { let (a, b) = (2 + i, 2 + (i + 1) % SIDES); [[0, a, b], [1, b, a]] }).collect();
+        let mesh = smoothed(&points, &sides);
+        faces_outwards("cone", &mesh);
+        for (p, n) in mesh.positions.iter().zip(&mesh.normals).filter(|(p, _)| p[0] == 0. && p[1] == 0.) {
+            assert!(n[2].abs() > 0.995 && (n[2] > 0.) == (p[2] > 0.), "{n:?} at {p:?}");
         }
     }
 

@@ -4,7 +4,7 @@
 //! What is lit is [`Stage`]'s; the floor and the markers are drawn here, over it in the same pass.
 //! Cost: one instance a part, thing and marker, for each of the two passes, and only when something
 //! moved. Nothing here allocates.
-use crate::daemon::tof::{direction, place, turn, HEAD_LINK, SENSOR_M};
+use crate::daemon::tof::{direction, place, turn, sensor_m, HEAD_LINK};
 use crate::duck_model::{Colorway, LAMP, RECORDING};
 use crate::duck_stage::{to_render, Stage, BACKDROP};
 use crate::link::{CameraFrame, TOF_ZONES};
@@ -200,6 +200,14 @@ const FIELD_OF_VIEW: f32 = 38.;
 /// field of view in degrees.
 const EYE_M: [f64; 3] = [0.047, 0., 0.024];
 const STOCK_EYE_M: [f64; 3] = [0.057, 0., 0.012];
+/// Where the lamp shines, in the head's frame: a little down.
+pub const LAMP_ALONG: [f64; 3] = [0.993, 0., -0.119];
+
+/// The lamp's place in either head, in m.
+pub fn lamp_m(is_stock_body: bool) -> [f64; 3] {
+    if is_stock_body { LAMP.map(|mm| mm * 1e-3) } else { [EYE_M[0] - 0.004, 0., EYE_M[2] + 0.012] }
+}
+
 const EYE_FIELD: f32 = 52.;
 const EYE_NEAR: f32 = 0.004;
 const EYE_SIZE: Vec2d = Vec2d { x: 240., y: 135. };
@@ -556,8 +564,8 @@ impl DuckScene {
         self.draw_surface.shadow_body = vec4(body.x, body.y, 0.095, 0.30);
         let lamp = self.snapshot.flashlight_rgb.map(|c| f32::from(c) / 255.);
         let is_stock = self.snapshot.is_stock_body;
-        let lamp_m = if is_stock { LAMP.map(|mm| mm * 1e-3) } else { [EYE_M[0] - 0.004, 0., EYE_M[2] + 0.012] };
-        (self.draw_surface.lamp_from, self.draw_surface.lamp_along) = (narrow(place(&head, lamp_m)).to_vec4(), narrow(turn(head.quat, [0.993, 0., -0.119])).to_vec4());
+        let lamp_at = narrow(place(&head, lamp_m(is_stock)));
+        (self.draw_surface.lamp_from, self.draw_surface.lamp_along) = (lamp_at.to_vec4(), narrow(turn(head.quat, LAMP_ALONG)).to_vec4());
         self.draw_surface.lamp_color = vec4(lamp[0], lamp[1], lamp[2], 1.);
         if let Some(stage) = &self.stage {
             stage.renderer.bind_sun_cascades(cx, &mut self.draw_surface.draw_vars);
@@ -567,7 +575,7 @@ impl DuckScene {
         let on = lamp != [0.; 3];
         if is_stock || on {
             let glow = if on { vec4(0.4 + 0.6 * lamp[0], 0.4 + 0.6 * lamp[1], 0.4 + 0.6 * lamp[2], 1.) } else { vec4(0.62, 0.64, 0.66, 1.) };
-            self.dot(cx, narrow(place(&head, lamp_m)), 0.0064, glow);
+            self.dot(cx, lamp_at, 0.0064, glow);
         }
         if is_stock {
             // Red while its picture goes somewhere.
@@ -609,7 +617,7 @@ impl DuckScene {
         }
         if self.shows_rays {
             let head = self.poses()[HEAD_LINK];
-            let from = place(&head, SENSOR_M);
+            let from = place(&head, sensor_m(self.snapshot.is_stock_body));
             for zone in 0..TOF_ZONES {
                 if !tof_is_usable(self.snapshot.tof_status[zone]) {
                     continue;

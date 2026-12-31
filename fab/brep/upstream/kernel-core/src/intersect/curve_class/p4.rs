@@ -93,7 +93,6 @@ use crate::geom::extent1d::{Extent1d, ExtentPointType};
 use crate::geom::extent2d::{Extent2d, SS_NONE, SS_UMAX, SS_UMIN, SS_VMAX, SS_VMIN};
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::periodic_extent1d::PeriodicExtent1d;
-use crate::geom::solution_array::{ObjectKind, SolutionObject};
 use crate::geom::tol::{
     are_same, eff_zero, is_degenerate_vec3, scaled_zero2, scaled_zero_of_curve,
     xsect_tol_3d_from_zones, zone_tol_3d, SmallTopoType, ANG_TOL_DEG,
@@ -249,14 +248,7 @@ struct UvSectorIo<O> {
 }
 
 /// The handle of the face surface inside this unit's point drops.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct SurfHandle;
-
-impl SolutionObject for SurfHandle {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Surface
-    }
-}
+use crate::surface::surface::p4::NoObject as SurfHandle;
 
 // ---- part 2 callees -------------------------------------------------------------------
 
@@ -2498,4 +2490,4 @@ struct TouchContext<'a, O, G> {
 #[cfg(test)]
 #[path = "p4_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, T1.

@@ -105,7 +105,7 @@ use crate::geom::global_solver::{Branch, GlobalSolve, SolverOperation};
 use crate::geom::pseudo_box::LineHit as PseudoHit;
 use crate::geom::solution_array::{
     Contact, SideRecord, Solution, SolutionArray, SolutionEnd, SolutionObject, SolutionType,
-    SortKey,
+    SortKey, MAX_TREES,
 };
 use crate::geom::tol::{are_same, scaled_zero2};
 use crate::geom::tree::{AuxDataType, NodeId, Tree};
@@ -1854,7 +1854,7 @@ fn absorbed_marks(marks: &[bool], absorbed: &[(usize, usize)]) -> Vec<bool> {
 /// Those of the evaluations and approximate lengths, a solution node without its tree
 /// (see [`CombineContext`]), and [`SolidError::Unported`] from the calls into units not
 /// ported yet.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)] // upstream's arguments
+#[allow(clippy::too_many_arguments)] // upstream's arguments
 pub fn global_curve_intersect_combine_solutions<O: SolutionObject>(
     k: &Kernel,
     surface: &Surface,
@@ -1864,6 +1864,163 @@ pub fn global_curve_intersect_combine_solutions<O: SolutionObject>(
     distance_tolerance: f64,
     ctx: &CombineContext<'_, O>,
     solutions: &mut SolutionArray<O>,
+) -> Result<()> {
+    let mut call = CombineCall {
+        ctx,
+        solutions,
+        kept: SolutionArray::new(),
+    };
+    combine_solutions(
+        k,
+        surface,
+        uv_domain,
+        curve,
+        interval,
+        distance_tolerance,
+        ctx.edge_tolerance,
+        &mut call,
+    )
+}
+
+/// The solutions the combination works on and the cache nodes they name.
+/// [`combine_solutions`] reaches both only through this, so it is compiled once and not
+/// again for every handle type: a solution read here has no objects, and a write leaves
+/// the objects of its slot as they are.
+trait CombineSolutions {
+    /// The number of solutions.
+    fn len(&self) -> usize;
+    /// Solution `i` without its objects.
+    fn get_at(&self, i: usize) -> Result<Solution<p4::NoObject>>;
+    /// Writes all of solution `i` but its objects.
+    fn set_at(&mut self, i: usize, solution: &Solution<p4::NoObject>) -> Result<()>;
+    /// Copies solution `from`, objects included, to slot `to`.
+    fn copy(&mut self, from: usize, to: usize) -> Result<()>;
+    /// [`SolutionArray::swap`].
+    fn swap(&mut self, i: usize, j: usize) -> Result<()>;
+    /// [`SolutionArray::set_size`].
+    fn set_size(&mut self, size: usize);
+    /// The limit root mark of every solution.
+    fn limit_roots(&self) -> Vec<bool>;
+    /// [`replaced_limit_spans`].
+    fn replaced_limit_spans(&self, carried: &[bool]) -> Vec<[f64; 2]>;
+    /// [`CombineContext::node_spans`].
+    fn node_spans(&self, nodes: &[Option<NodeId>]) -> Result<Option<(Extent1d, Extent2d)>>;
+    /// [`drop_and_trim_curve`] with the caller's surface cache.
+    fn drop_curve(
+        &self,
+        k: &Kernel,
+        surface: &Surface,
+        domain: &Extent2d,
+        curve: &Curve,
+        interval: &Extent1d,
+        tol: f64,
+    ) -> Result<DropAndTrim>;
+    /// Carries solution `i` over to the replacement.
+    fn keep(&mut self, i: usize) -> Result<()>;
+    /// Adds `solution`, of the caller's curve and surface, to the replacement.
+    fn keep_new(&mut self, solution: &Solution<p4::NoObject>);
+    /// Replaces the solutions by the replacement.
+    fn replace(&mut self);
+}
+
+/// The caller of [`combine_solutions`].
+struct CombineCall<'a, 'c, O> {
+    ctx: &'a CombineContext<'c, O>,
+    solutions: &'a mut SolutionArray<O>,
+    /// The replacement when a coincidence is found.
+    kept: SolutionArray<O>,
+}
+
+/// `s` with `objects` for its own.
+const fn with_objects<O: Copy, P: Copy>(
+    s: &Solution<P>,
+    objects: [Option<O>; MAX_TREES],
+) -> Solution<O> {
+    Solution {
+        solution_type: s.solution_type,
+        num_variables: s.num_variables,
+        start: s.start,
+        end: s.end,
+        num_objects: s.num_objects,
+        objects,
+        nodes: s.nodes,
+        contact: s.contact,
+        unique: s.unique,
+        shared_contact: s.shared_contact,
+        limit_root: s.limit_root,
+    }
+}
+
+impl<O: SolutionObject> CombineSolutions for CombineCall<'_, '_, O> {
+    fn len(&self) -> usize {
+        self.solutions.len()
+    }
+    fn get_at(&self, i: usize) -> Result<Solution<p4::NoObject>> {
+        Ok(with_objects(self.solutions.at(i)?, [None; MAX_TREES]))
+    }
+    fn set_at(&mut self, i: usize, solution: &Solution<p4::NoObject>) -> Result<()> {
+        let objects = self.solutions.at(i)?.objects;
+        self.solutions.set_at(i, &with_objects(solution, objects))
+    }
+    fn copy(&mut self, from: usize, to: usize) -> Result<()> {
+        let solution = self.solutions.get_at(from)?;
+        self.solutions.set_at(to, &solution)
+    }
+    fn swap(&mut self, i: usize, j: usize) -> Result<()> {
+        self.solutions.swap(i, j)
+    }
+    fn set_size(&mut self, size: usize) {
+        self.solutions.set_size(size);
+    }
+    fn limit_roots(&self) -> Vec<bool> {
+        let all = self.solutions.as_slice().iter();
+        all.map(|s| s.limit_root).collect()
+    }
+    fn replaced_limit_spans(&self, carried: &[bool]) -> Vec<[f64; 2]> {
+        replaced_limit_spans(self.solutions.as_slice(), carried)
+    }
+    fn node_spans(&self, nodes: &[Option<NodeId>]) -> Result<Option<(Extent1d, Extent2d)>> {
+        self.ctx.node_spans(nodes)
+    }
+    fn drop_curve(
+        &self,
+        k: &Kernel,
+        surface: &Surface,
+        domain: &Extent2d,
+        curve: &Curve,
+        interval: &Extent1d,
+        tol: f64,
+    ) -> Result<DropAndTrim> {
+        let cache = self.ctx.surface_cache;
+        drop_and_trim_curve(k, surface, cache, domain, curve, interval, tol)
+    }
+    fn keep(&mut self, i: usize) -> Result<()> {
+        self.kept.add(self.solutions.at(i)?);
+        Ok(())
+    }
+    fn keep_new(&mut self, solution: &Solution<p4::NoObject>) {
+        let mut objects = [None; MAX_TREES];
+        objects[0] = self.ctx.curve_handle;
+        objects[1] = self.ctx.surface_handle;
+        self.kept.add(&with_objects(solution, objects));
+    }
+    fn replace(&mut self) {
+        self.solutions.reset();
+        self.solutions.append(&self.kept);
+    }
+}
+
+/// [`global_curve_intersect_combine_solutions`] over its caller's solutions.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)] // upstream's arguments
+fn combine_solutions(
+    k: &Kernel,
+    surface: &Surface,
+    uv_domain: &Extent2d,
+    curve: &Curve,
+    interval: &Extent1d,
+    distance_tolerance: f64,
+    edge_tolerance: Option<f64>,
+    solutions: &mut dyn CombineSolutions,
 ) -> Result<()> {
     let tol = distance_tolerance;
     let mut found_coincidence = false;
@@ -1875,7 +2032,7 @@ pub fn global_curve_intersect_combine_solutions<O: SolutionObject>(
     // set up rSolutions array indexing for Point and interval solutions
     let mut last_interval = 0;
     let mut last_point = 0;
-    if !solutions.is_empty() {
+    if solutions.len() > 0 {
         let first = solutions.get_at(0)?;
         if first.solution_type == SolutionType::RangeOfValues {
             last_interval = 0;
@@ -1889,7 +2046,7 @@ pub fn global_curve_intersect_combine_solutions<O: SolutionObject>(
                 uv_domain,
                 curve,
                 interval,
-                ctx.edge_tolerance,
+                edge_tolerance,
                 &first,
             )? {
                 found_coincidence = true;
@@ -2029,7 +2186,7 @@ pub fn global_curve_intersect_combine_solutions<O: SolutionObject>(
                     uv_domain,
                     curve,
                     interval,
-                    ctx.edge_tolerance,
+                    edge_tolerance,
                     &first,
                 )? {
                     found_coincidence = true;
@@ -2116,6 +2273,7 @@ pub fn global_curve_intersect_combine_solutions<O: SolutionObject>(
             } else {
                 // just use the better solution
                 let mut kept = if curr.start.solution_value < last_end.solution_value {
+                    solutions.copy(ii, last_slot)?;
                     curr
                 } else {
                     last_sol
@@ -2145,13 +2303,13 @@ pub fn global_curve_intersect_combine_solutions<O: SolutionObject>(
                 last_point = next;
             }
             if next != ii {
-                solutions.set_at(next, &curr)?;
+                solutions.copy(ii, next)?;
             }
         }
     }
 
     // Set rSolutions array Size after all combining has been done.
-    if !solutions.is_empty() {
+    if solutions.len() > 0 {
         let last = if last_interval == NO_INDEX {
             last_point
         } else if last_point == NO_INDEX {
@@ -2217,7 +2375,7 @@ pub fn global_curve_intersect_combine_solutions<O: SolutionObject>(
             let pt_start = pt_sol.start;
 
             // Get the cache subdivision intervals containing this point
-            if let Some((pt_ivl1, dom)) = ctx.node_spans(&pt_sol.nodes)? {
+            if let Some((pt_ivl1, dom)) = solutions.node_spans(&pt_sol.nodes)? {
                 let pt_ivl2 = dom.u_interval();
                 let pt_ivl3 = dom.v_interval();
 
@@ -2281,7 +2439,7 @@ pub fn global_curve_intersect_combine_solutions<O: SolutionObject>(
         }
     }
 
-    let marks: Vec<bool> = solutions.as_slice().iter().map(|s| s.limit_root).collect();
+    let marks = solutions.limit_roots();
     for (ii, m) in absorbed_marks(&marks, &absorbed).into_iter().enumerate() {
         if m && !marks.get(ii).copied().unwrap_or(true) {
             let mut s = solutions.get_at(ii)?;
@@ -2298,12 +2456,11 @@ pub fn global_curve_intersect_combine_solutions<O: SolutionObject>(
                 continue;
             }
             if ii != next {
-                let s = solutions.get_at(ii)?;
-                solutions.set_at(next, &s)?;
+                solutions.copy(ii, next)?;
             }
             next += 1;
         }
-        if !solutions.is_empty() {
+        if solutions.len() > 0 {
             solutions.set_size(next);
         }
     }
@@ -2376,10 +2533,11 @@ pub fn global_curve_intersect_combine_solutions<O: SolutionObject>(
     }
 
     // a NonDegenerate RangeOfValues solution means a coincidence
-    for sol in solutions.as_slice() {
+    for ii in 0..solutions.len() {
         if found_coincidence {
             break;
         }
+        let sol = solutions.get_at(ii)?;
         if sol.solution_type == SolutionType::RangeOfValues
             && p(&sol.end, 0)? - p(&sol.start, 0)? > 0.02 * interval.length()
         {
@@ -2388,10 +2546,10 @@ pub fn global_curve_intersect_combine_solutions<O: SolutionObject>(
     }
     if found_coincidence {
         // keep every point solution not tangent with the surface
-        let mut tmp = SolutionArray::new();
         // (not upstream) which solutions are carried over, for the limit root marks
         let mut carried = vec![false; solutions.len()];
-        for (slot, sol) in carried.iter_mut().zip(solutions.as_slice()) {
+        for (ii, slot) in carried.iter_mut().enumerate() {
+            let sol = solutions.get_at(ii)?;
             if sol.solution_type == SolutionType::SingleValue {
                 let pv = curve.evaluate(k, p(&sol.start, 0)?, 1, true, true)?;
                 let uv = Point2::new(p(&sol.start, 1)?, p(&sol.start, 2)?);
@@ -2406,22 +2564,14 @@ pub fn global_curve_intersect_combine_solutions<O: SolutionObject>(
                     )
                 })?;
                 if !tangent.is_perpendicular_to(normal, 2.0) {
-                    tmp.add(sol);
+                    solutions.keep(ii)?;
                     *slot = true;
                 }
             }
         }
 
         // replace the coincident parts by the curve's drop onto the surface
-        let dropped = drop_and_trim_curve(
-            k,
-            surface,
-            ctx.surface_cache,
-            uv_domain,
-            curve,
-            interval,
-            tol,
-        )?;
+        let dropped = solutions.drop_curve(k, surface, uv_domain, curve, interval, tol)?;
         if dropped.dist_to_surface > tol {
             return Ok(());
         }
@@ -2429,7 +2579,7 @@ pub fn global_curve_intersect_combine_solutions<O: SolutionObject>(
         // (the drop is parameterized as the curve is: its ends are the ranges' curve
         // parameters), within the tolerance as a stretch of the curve's parameter: exact
         // where the curve's speed is constant; elsewhere every range takes it
-        let spans = replaced_limit_spans(solutions.as_slice(), &carried);
+        let spans = solutions.replaced_limit_spans(&carried);
         let widen = match constant_speed(k, curve)? {
             _ if spans.is_empty() => Some(0.0),
             Some(speed) if speed > 0.0 && speed.is_finite() => Some(tol / speed),
@@ -2440,8 +2590,6 @@ pub fn global_curve_intersect_combine_solutions<O: SolutionObject>(
             let mut sol = Solution::new();
             sol.num_variables = 3;
             sol.num_objects = 2;
-            sol.objects[0] = ctx.curve_handle;
-            sol.objects[1] = ctx.surface_handle;
             sol.solution_type = SolutionType::RangeOfValues;
             let start = uv_curve.evaluate_point(k, ivl.min())?;
             sol.start.solution_value = dropped.dist_to_surface;
@@ -2454,11 +2602,10 @@ pub fn global_curve_intersect_combine_solutions<O: SolutionObject>(
             set_p(&mut sol.end, 1, end.x)?;
             set_p(&mut sol.end, 2, end.y)?;
             sol.limit_root = drop_range_marked(&spans, ivl.min(), ivl.max(), widen);
-            tmp.add(&sol);
+            solutions.keep_new(&sol);
         }
         if !dropped.uv_curves.is_empty() {
-            solutions.reset();
-            solutions.append(&tmp);
+            solutions.replace();
         }
         return Ok(());
     }
@@ -2468,4 +2615,4 @@ pub fn global_curve_intersect_combine_solutions<O: SolutionObject>(
 #[cfg(test)]
 #[path = "p10_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0036, T1.

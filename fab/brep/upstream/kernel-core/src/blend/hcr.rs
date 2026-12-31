@@ -97,7 +97,7 @@ use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::grid::Grid;
 use crate::geom::object::ObjectRef;
-use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
+use crate::geom::solution_array::{ObjectKind, SolutionType};
 use crate::geom::tol::{are_same, xsect_tol_3d_from_zones, zone_tol3d, UNINIT_TOL};
 use crate::geom::tree::{NodeGeomType, Tree};
 use crate::intersect::curve_class::p1::CurveClassification;
@@ -228,17 +228,7 @@ impl ClassGeometry<HcrObject> for Geometry<'_> {
 }
 
 /// The solution handle of the unit's curve solves.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct CurveHandle(Extent1d);
-
-impl SolutionObject for CurveHandle {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Curve
-    }
-    fn natural_interval(&self) -> Option<Extent1d> {
-        Some(self.0)
-    }
-}
+use crate::geom::solution_array::ObjRef as CurveHandle;
 
 // ---- callees -------------------------------------------------------------------------------
 
@@ -636,15 +626,8 @@ fn face_surface_cache(
 }
 
 /// The handle a silhouette trace's surface cache names the scene's entities by (the
-/// [`entity_handles`] index); its solves keep no objects.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct SilhouetteHandle(usize);
-
-impl SolutionObject for SilhouetteHandle {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Surface
-    }
-}
+/// [`entity_handles`] index above [`ENTITY_HANDLE_BASE`]); its solves keep no objects.
+use crate::geom::solution_array::ObjRef as SilhouetteHandle;
 
 /// `smsurf_GetSurfaceCache` of `surface`, the surface of scene face `f` (an evaluation
 /// copy), built through that face with its tree (`GetTree`, through the face), for
@@ -663,15 +646,17 @@ fn silhouette_cache(
 ) -> Result<Option<SurfaceCache<SilhouetteHandle>>> {
     let (to_handle, to_entity) = entity_handles(scene);
     let handle_of = |e| {
-        to_handle
+        let index = to_handle
             .get(&e)
-            .copied()
-            .map(SilhouetteHandle)
-            .ok_or(undefined("cache entity"))
+            .and_then(|i: &usize| i.checked_sub(ENTITY_HANDLE_BASE))
+            .ok_or(undefined("cache entity"))?;
+        u32::try_from(index)
+            .map(|i| SilhouetteHandle::plain(ObjectKind::Surface, i))
+            .map_err(|_| undefined("too many scene entities for a handle"))
     };
     let entity_of = |h: SilhouetteHandle| {
-        h.0.checked_sub(ENTITY_HANDLE_BASE)
-            .and_then(|i| to_entity.get(i))
+        to_entity
+            .get(h.id() as usize)
             .copied()
             .ok_or(undefined("cache handle"))
     };
@@ -1933,7 +1918,7 @@ impl Hcr {
             .ok_or(undefined("classification curve not resolved"))?;
         let curve_zone = cc.src_zone_tol_3d();
         let ivl = cc.interval();
-        let handle = CurveHandle(curve.natural_interval());
+        let handle = CurveHandle::curve(0, curve.natural_interval());
 
         // build bounding box for curve big enough to include all projected geometry
         let req = BoundingBoxRequest {
@@ -2040,7 +2025,7 @@ impl Hcr {
             let opts = crate::curve::curve::p9::CurveSolveOptions {
                 target_distance: None,
                 opt_vectors: Some(&view),
-                handles: [Some(handle), Some(CurveHandle(other.natural_interval()))],
+                handles: [Some(handle), Some(CurveHandle::curve(0, other.natural_interval()))],
             };
             let sols = curve.global_curve_solve(
                 k,
@@ -2090,4 +2075,4 @@ impl Hcr {
 #[cfg(test)]
 #[path = "hcr_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, T1.

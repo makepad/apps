@@ -194,14 +194,7 @@ pub struct Dupin {
 
 /// The surface handle of an intersector built without surface caches (its solver
 /// never runs over trees).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct NoSurfaceHandle;
-
-impl SolutionObject for NoSurfaceHandle {
-    fn kind(&self) -> crate::geom::solution_array::ObjectKind {
-        crate::geom::solution_array::ObjectKind::Surface
-    }
-}
+pub use crate::surface::surface::p4::NoObject as NoSurfaceHandle;
 
 /// The outputs [`AdvSurfaceIntersector::find_interior_curves`] appends to.
 #[derive(Debug, Clone, Default)]
@@ -2139,4 +2132,4 @@ fn unbound_patch(op: &'static str) -> SolidError {
 #[cfg(test)]
 #[path = "adv_surface_intersector_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, T1.

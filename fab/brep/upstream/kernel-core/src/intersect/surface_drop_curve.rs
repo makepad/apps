@@ -109,7 +109,9 @@ use crate::geom::extent2d::Extent2d;
 use crate::geom::geom_utility::p1::line_closest_point;
 use crate::geom::geom_utility::p2::ContinuityType;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
-use crate::geom::solution_array::{ObjectKind, Solution, SolutionObject, SolutionType};
+use crate::geom::solution_array::{
+    ObjRef, ObjectKind, SolutionEnd, SolutionObject, SolutionType,
+};
 use crate::geom::tol::is_zero;
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::{Point3, Vec3};
@@ -125,6 +127,7 @@ use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::knots::Side;
 use crate::surface::surface::p2::drop_vectors;
 use crate::surface::surface::{Surface, SurfaceKind};
+use crate::surface::surface_cache::p1::IsoBoundaryCurves;
 use crate::surface::surface_cache::SurfaceCache;
 use crate::surface::surface_point_solve::p3::EmptyAnswer;
 
@@ -139,6 +142,34 @@ const NUM_TEST_POINTS: usize = 5;
 const OP_CPV: &str = "intersect::surface_drop_curve::SurfaceDropCurve::compute_point_values";
 const OP_STEP: &str = "intersect::surface_drop_curve::SurfaceDropCurve::step_size";
 const OP_BOUNDARY: &str = "intersect::surface_drop_curve::SurfaceDropCurve::boundary_start_points";
+
+/// What [`SurfaceDropCurve::boundary_start_points`] reads of its surface cache: neither
+/// answer names the cache's handle type.
+trait BoundaryCache {
+    /// [`SurfaceCache::iso_boundary_curves`].
+    fn iso_boundary_curves(
+        &mut self,
+        k: &Kernel,
+        uv_domain: &Extent2d,
+        approx_tol_3d: f64,
+    ) -> Result<IsoBoundaryCurves>;
+    /// [`SurfaceCache::surface`].
+    fn surface(&self) -> &Surface;
+}
+
+impl<O: SolutionObject> BoundaryCache for SurfaceCache<O> {
+    fn iso_boundary_curves(
+        &mut self,
+        k: &Kernel,
+        uv_domain: &Extent2d,
+        approx_tol_3d: f64,
+    ) -> Result<IsoBoundaryCurves> {
+        SurfaceCache::iso_boundary_curves(self, k, uv_domain, approx_tol_3d)
+    }
+    fn surface(&self) -> &Surface {
+        SurfaceCache::surface(self)
+    }
+}
 const OP_TRACE2: &str = "intersect::surface_drop_curve::SurfaceDropCurve::trace_curve_2";
 
 /// `SmSurfaceDropCurve::IsKindOf`: the drop curve type or a base type
@@ -184,15 +215,11 @@ const fn side(from_left: bool) -> Side {
     }
 }
 
-/// The objects of the curve solves (no solution keeps one).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct NoObject;
+/// The objects of the unnamed solves (no solution keeps one).
+use crate::surface::surface::p4::NoObject;
 
-impl SolutionObject for NoObject {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Curve
-    }
-}
+/// The object the global point solves name: a curve, whose parameter range they cannot read.
+const SOLVE_OBJECT: ObjRef = ObjRef::plain(ObjectKind::Curve, 0);
 
 // ---- callees that dispatch on the surface kind ------------------------------------------
 
@@ -236,14 +263,14 @@ fn surface_local_point_solve(
         point,
         guess,
     )?;
-    Ok((r.found, start_uv(&r.solution)))
+    Ok((r.found, start_uv(&r.solution.start)))
 }
 
 /// The UV point of a surface solution's start parameters.
-fn start_uv(s: &Solution<NoObject>) -> Point2 {
+fn start_uv(start: &SolutionEnd) -> Point2 {
     Point2::new(
-        s.start.parameters.first().copied().unwrap_or(0.0),
-        s.start.parameters.get(1).copied().unwrap_or(0.0),
+        start.parameters.first().copied().unwrap_or(0.0),
+        start.parameters.get(1).copied().unwrap_or(0.0),
     )
 }
 
@@ -262,9 +289,9 @@ fn surface_global_point_solve(
     max_drop_dist: Option<f64>,
     requested: SolutionRequested,
 ) -> Result<Vec<Point2>> {
-    let sols = surface.global_point_solve_point_test_off::<NoObject>(
+    let sols = surface.global_point_solve_point_test_off::<ObjRef>(
         k,
-        Some(NoObject),
+        Some(SOLVE_OBJECT),
         uv_domain,
         op,
         point,
@@ -272,7 +299,7 @@ fn surface_global_point_solve(
         max_drop_dist,
         requested,
     )?;
-    Ok(sols.as_slice().iter().map(start_uv).collect())
+    Ok(sols.as_slice().iter().map(|s| start_uv(&s.start)).collect())
 }
 
 /// [`surface_global_point_solve`] with why an empty answer is empty
@@ -288,9 +315,9 @@ fn surface_global_point_solve_answer(
     max_drop_dist: Option<f64>,
     requested: SolutionRequested,
 ) -> Result<(Vec<Point2>, EmptyAnswer)> {
-    let (sols, answer) = surface.global_point_solve_point_test_off_answer::<NoObject>(
+    let (sols, answer) = surface.global_point_solve_point_test_off_answer::<ObjRef>(
         k,
-        Some(NoObject),
+        Some(SOLVE_OBJECT),
         uv_domain,
         op,
         point,
@@ -298,7 +325,7 @@ fn surface_global_point_solve_answer(
         max_drop_dist,
         requested,
     )?;
-    Ok((sols.as_slice().iter().map(start_uv).collect(), answer))
+    Ok((sols.as_slice().iter().map(|s| start_uv(&s.start)).collect(), answer))
 }
 
 /// The foot `FindBoundaryStartPoints` takes from the drop of the point just past a
@@ -1188,11 +1215,21 @@ impl<'s> SurfaceDropCurve<'s> {
     /// start at a singularity cannot be recovered (a bounded drop that proves no surface
     /// point within its bound skips the start: the curve leaves the surface there);
     /// those of the curve and surface queries, intersections, drops and point solves.
-    #[allow(clippy::too_many_lines)] // one upstream function
     pub fn boundary_start_points<O: SolutionObject>(
         &mut self,
         k: &Kernel,
         cache: &mut SurfaceCache<O>,
+        out: &mut TraceOutput,
+    ) -> Result<()> {
+        self.boundary_start_points_over(k, cache, out)
+    }
+
+    /// [`SurfaceDropCurve::boundary_start_points`] over what it reads of the cache.
+    #[allow(clippy::too_many_lines)] // one upstream function
+    fn boundary_start_points_over(
+        &mut self,
+        k: &Kernel,
+        cache: &mut dyn BoundaryCache,
         out: &mut TraceOutput,
     ) -> Result<()> {
         let surface = self.base.surface;
@@ -2489,4 +2526,4 @@ impl<'s> SurfaceTrace<'s> for SurfaceDropCurve<'s> {
 #[cfg(test)]
 #[path = "surface_drop_curve_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0036, T1.

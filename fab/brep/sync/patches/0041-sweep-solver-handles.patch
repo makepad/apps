@@ -1,0 +1,59 @@
+Solidsync-Patch: 0041 sweep-solver-handles
+Crate: upstream/sweep
+What: The sweep's profile and screw overlap solves use the kernel's unnamed handle `NoObject`.
+Refreshed-At: 0db854caa3cfd1ff76abb815bbcfdec08e13965e
+Why: Follows patch 0035: their own handle types each compiled the solvers again.
+Guard: makepad-csg-brep-sweep/lib::crossing_bspline_profile_is_refused_before_prevalidated_sweep; makepad-csg-brep-sweep/lib::the_issues_trapezoid_is_arranged_against_its_neighbours
+Upstreamable: yes: with 0035
+Files: src/sweep/api_brep.rs base=e9476263d0fa933aa190a0a2c53fd6e253dfd86e0037d9093e2171c8cbafaccd result=7b38d36faa57bef75162ef7deaa05e1239b64e670c296c016a369148222a185f
+Files: src/sweep/screw/overlap.rs base=1efa5de33c93787ccb1517e462ae90eedd514d3f5ea6faaa87b6b7d54a99cff2 result=7961570db8a7ba557db1b9b55e08cc1f6b70b4706af321f7211ceb1fc6cc4d6d
+---
+diff --git a/src/sweep/api_brep.rs b/src/sweep/api_brep.rs
+index 2efcf55..6c70d8e 100644
+--- a/src/sweep/api_brep.rs
++++ b/src/sweep/api_brep.rs
+@@ -130,14 +130,7 @@ const OP_ROTATIONAL_REPS: &str = "sweep::api_brep::create_rotational_sweep_with_
+ const OP_NON_MANIFOLD: &str = "sweep::api_brep::non_manifold_sweep";
+ 
+ // The solver carries the curve domains internally when no external handles are supplied.
+-#[derive(Clone, Copy, PartialEq)]
+-struct ProfileCurve;
+-
+-impl crate::geom::solution_array::SolutionObject for ProfileCurve {
+-    fn kind(&self) -> crate::geom::solution_array::ObjectKind {
+-        crate::geom::solution_array::ObjectKind::Curve
+-    }
+-}
++use crate::surface::surface::p4::NoObject as ProfileCurve;
+ 
+ /// How the gaps between offset profile curves are filled by a draft sweep or taper
+ /// extrusion (`SmOffsetCornerType`).
+diff --git a/src/sweep/screw/overlap.rs b/src/sweep/screw/overlap.rs
+index b372ad8..9ee77c1 100644
+--- a/src/sweep/screw/overlap.rs
++++ b/src/sweep/screw/overlap.rs
+@@ -10,7 +10,7 @@ use crate::curve::spline_projection::bezier_spans;
+ use crate::error::Result;
+ use crate::geom::axis2_placement::Axis2Placement;
+ use crate::geom::extent1d::Extent1d;
+-use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
++use crate::geom::solution_array::SolutionType;
+ use crate::kernel::Kernel;
+ use crate::math::{Point2, Point3, Vec3};
+ use crate::nurbs::b_spline_curve::BSplineCurve;
+@@ -100,14 +100,7 @@ impl Frame {
+ }
+ 
+ /// The unnamed solution object of the curve solves here.
+-#[derive(Clone, Copy, Debug, PartialEq)]
+-struct Unnamed;
+-
+-impl SolutionObject for Unnamed {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Other
+-    }
+-}
++use crate::surface::surface::p4::NoObject as Unnamed;
+ 
+ /// A stretch `[lo, hi]` of `curve` lying on copy `n` of `other`; `other_lo` and `other_hi` are
+ /// the matching parameters of `other`.

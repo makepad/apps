@@ -87,7 +87,7 @@ use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::matrix::Matrix;
-use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
+use crate::geom::solution_array::{ObjectKind, SolutionType};
 use crate::geom::tol::are_same;
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::{Point3, Vec3};
@@ -373,10 +373,10 @@ impl SurfaceIntersector<'_> {
                 let opts = CurveIntersectOptions {
                     skip_global_coincidence_check: false,
                     handles: [
-                        Some(BoundaryCurve(0, Some(ivl1))),
-                        Some(BoundaryCurve(1, Some(ivl2))),
+                        Some(BoundaryCurve::curve(0, ivl1)),
+                        Some(BoundaryCurve::curve(1, ivl2)),
                     ],
-                    analytic_handles: [Some(BoundaryCurve(2, None)), Some(BoundaryCurve(3, None))],
+                    analytic_handles: [Some(BoundaryCurve::plain(ObjectKind::Curve, 2)), Some(BoundaryCurve::plain(ObjectKind::Curve, 3))],
                 };
                 let solutions =
                     crv1.global_curve_intersect(k, &ivl1, &crv2, &ivl2, distance_tol, &opts)?;
@@ -2265,18 +2265,7 @@ const LEFT_UPPER_EXACT: EvaluateFlags = EvaluateFlags {
 /// intersection solutions (`0`: the first curve, `1`: the second, `2` / `3`: their
 /// analytic replacements) with its natural interval (`None` for the analytic
 /// replacements, which the handle cannot reach).
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct BoundaryCurve(u8, Option<Extent1d>);
-
-impl SolutionObject for BoundaryCurve {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Curve
-    }
-
-    fn natural_interval(&self) -> Option<Extent1d> {
-        self.1
-    }
-}
+use crate::geom::solution_array::ObjRef as BoundaryCurve;
 
 // ---- unported callees --------------------------------------------------------------------------
 
@@ -2517,4 +2506,4 @@ const LAW_DELTA_TRIES: usize = 6;
 #[cfg(test)]
 #[path = "p2_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, T1.

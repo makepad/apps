@@ -103,7 +103,7 @@ use crate::geom::global_solver::{GlobalSolve, GlobalSolver, SolverOperation};
 use crate::geom::matrix::Matrix;
 use crate::geom::pseudo_box::PseudoBox;
 use crate::geom::solution_array::{
-    ObjectKind, SolutionArray, SolutionObject, SolutionType, SortKey,
+    SolutionArray, SolutionObject, SolutionType, SortKey,
 };
 use crate::geom::tol::{are_same, is_zero, is_zero_to_tol, within_contact_tol, ZONE_TOL_3D};
 use crate::geom::vector2d::{Point2, Vec2};
@@ -201,18 +201,7 @@ pub fn stop_on_warning(
 /// `1..=4` the boundary lines, `10 +` those for their analytic replacements) and the
 /// curve's natural interval (what upstream reads through the curve pointer). Distinct
 /// curves have distinct handles, as upstream's pointers.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct CurveHandle(u8, Extent1d);
-
-impl SolutionObject for CurveHandle {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Curve
-    }
-
-    fn natural_interval(&self) -> Option<Extent1d> {
-        Some(self.1)
-    }
-}
+use crate::geom::solution_array::ObjRef as CurveHandle;
 
 /// Whether a plane has a face (`SmSurface::GetFace`), and that face's tolerance as its
 /// B-rep cached it on the [`Surface`] ([`Surface::owner_zone_tol_3d`]).
@@ -1209,7 +1198,7 @@ impl Plane {
         ];
 
         // for every boundary line
-        for (line_id, line) in (1u8..).zip(&lines) {
+        for (line_id, line) in (1u32..).zip(&lines) {
             // A section needs every boundary solve. Ordinary trimming keeps the upstream status policy.
             let line_curve = Curve::from(line.clone());
             let boundary_hits = curve.global_curve_intersect(
@@ -1221,12 +1210,12 @@ impl Plane {
                 &CurveIntersectOptions {
                     skip_global_coincidence_check: false,
                     handles: [
-                        Some(CurveHandle(0, ivl)),
-                        Some(CurveHandle(line_id, line.natural_interval())),
+                        Some(CurveHandle::curve(0, ivl)),
+                        Some(CurveHandle::curve(line_id, line.natural_interval())),
                     ],
                     analytic_handles: [
-                        Some(CurveHandle(10, ivl)),
-                        Some(CurveHandle(10 + line_id, line.natural_interval())),
+                        Some(CurveHandle::curve(10, ivl)),
+                        Some(CurveHandle::curve(10 + line_id, line.natural_interval())),
                     ],
                 },
             );
@@ -2107,4 +2096,4 @@ pub(crate) fn global_surface_intersect_into<O: SolutionObject + Copy + PartialEq
 #[cfg(test)]
 #[path = "p2_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, T1.

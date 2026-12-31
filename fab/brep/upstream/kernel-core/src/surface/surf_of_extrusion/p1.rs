@@ -137,7 +137,7 @@ use crate::geom::geom_utility::p1::{
 };
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::solution_array::{
-    ObjectKind, Solution, SolutionArray, SolutionObject, SolutionType,
+    Solution, SolutionArray, SolutionObject, SolutionType,
 };
 use crate::geom::tol::{are_same, is_zero, is_zero_to_tol};
 use crate::geom::vector2d::Point2;
@@ -270,28 +270,12 @@ fn first(v: &[Vec3]) -> Result<Vec3> {
 /// A handle naming a curve in the curve solves' solutions (upstream's curve
 /// pointer): `id` tells the objects apart (the generator, its cache's analytic
 /// replacement, the directrix line), `ivl` answers `GetNaturalInterval`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct CurveHandle {
-    id: u8,
-    ivl: Extent1d,
-}
+use crate::geom::solution_array::ObjRef as CurveHandle;
 
-impl CurveHandle {
-    /// The generator `c` (`id` 0) and its cache's analytic replacement (`id` 1).
-    fn gen_pair(c: &Curve) -> (Self, Self) {
-        let ivl = c.natural_interval();
-        (Self { id: 0, ivl }, Self { id: 1, ivl })
-    }
-}
-
-impl SolutionObject for CurveHandle {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Curve
-    }
-
-    fn natural_interval(&self) -> Option<Extent1d> {
-        Some(self.ivl)
-    }
+/// The generator `c` (`id` 0) and its cache's analytic replacement (`id` 1).
+fn gen_pair(c: &Curve) -> (CurveHandle, CurveHandle) {
+    let ivl = c.natural_interval();
+    (CurveHandle::curve(0, ivl), CurveHandle::curve(1, ivl))
 }
 
 // ---- results ---------------------------------------------------------------------------
@@ -1505,7 +1489,7 @@ impl SurfOfExtrusion {
         if matches!(gen.kind(), CurveKind::Hyperbola(_) | CurveKind::Parabola(_)) {
             adjust_generator_interval(k, &mut gen, &ivl, self.owner_ivl())?;
         }
-        let (this, analytic) = CurveHandle::gen_pair(&gen);
+        let (this, analytic) = gen_pair(&gen);
         let solutions = gen.global_point_solve_step::<CurveHandle>(
             k,
             &ivl,
@@ -1642,7 +1626,7 @@ impl SurfOfExtrusion {
         let point_in_plane = test_point + point_in_plane_param * line_vec;
 
         // Now solve the problem for TestPoint projected to GenCurvePlane
-        let (gen_handle, analytic_handle) = CurveHandle::gen_pair(gen);
+        let (gen_handle, analytic_handle) = gen_pair(gen);
         let solutions = gen.global_point_solve::<CurveHandle>(
             k,
             &ivl,
@@ -1794,16 +1778,10 @@ impl SurfOfExtrusion {
 
                 if needs_more || params.is_empty() {
                     let line_curve = Curve::from(line);
-                    let (gen_handle, gen_analytic) = CurveHandle::gen_pair(gen);
+                    let (gen_handle, gen_analytic) = gen_pair(gen);
                     let line_ivl = line_curve.natural_interval();
-                    let line_handle = CurveHandle {
-                        id: 2,
-                        ivl: line_ivl,
-                    };
-                    let line_analytic = CurveHandle {
-                        id: 3,
-                        ivl: line_ivl,
-                    };
+                    let line_handle = CurveHandle::curve(2, line_ivl);
+                    let line_analytic = CurveHandle::curve(3, line_ivl);
                     params = match gen.global_curve_intersect::<CurveHandle>(
                         k,
                         &curve_domain,
@@ -2028,11 +2006,8 @@ fn global_curve_solve_projected(
     tol: f64,
     unit_vec: Vec3,
 ) -> Result<SolutionArray<CurveHandle>> {
-    let (gen_handle, _) = CurveHandle::gen_pair(gen);
-    let other_handle = CurveHandle {
-        id: 4,
-        ivl: other.natural_interval(),
-    };
+    let (gen_handle, _) = gen_pair(gen);
+    let other_handle = CurveHandle::curve(4, other.natural_interval());
     let vecs = [unit_vec];
     gen.global_curve_solve::<CurveHandle>(
         k,
@@ -2479,4 +2454,4 @@ impl crate::geom::content::Content for SurfOfExtrusion {
 #[cfg(test)]
 #[path = "p1_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, T1.

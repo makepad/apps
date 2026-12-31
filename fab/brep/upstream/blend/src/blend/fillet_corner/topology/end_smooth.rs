@@ -31,7 +31,6 @@ use crate::error::{EntityRef, Result};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::SolverOperation;
-use crate::geom::solution_array::{ObjectKind, SolutionObject};
 use crate::intersect::point_class::PointClassType;
 use crate::kernel::Kernel;
 use crate::math::{det, Point2, Point3, Vec2, Vec3};
@@ -628,15 +627,6 @@ impl FilletCorner {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct StepEdgeHit;
-
-impl SolutionObject for StepEdgeHit {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Other
-    }
-}
-
 struct StepWallCrossing {
     cap_edge_index: usize,
     side_cap_edge: EdgeId,
@@ -748,7 +738,7 @@ fn find_step_wall_crossing(
             } else {
                 continue;
             };
-            let solutions = rib_curve.global_curve_intersect::<StepEdgeHit>(
+            let solutions = rib_curve.global_curve_intersect::<NoObject>(
                 k,
                 rib_ivl,
                 &wall_b_spline,
@@ -978,4 +968,4 @@ pub(crate) fn cap_plane_through(
 #[cfg(test)]
 #[path = "end_smooth_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0038, T1.

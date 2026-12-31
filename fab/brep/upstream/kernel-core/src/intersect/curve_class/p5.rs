@@ -57,7 +57,8 @@
 //! The differential runner's face zone tolerance of zero is not compared against C++.
 
 use super::p1::{
-    missing_defect, out_of_bounds, set_xsect_curve_through_point, EDGE_NO_VERTEX, EVAL_1ST,
+    missing_defect, out_of_bounds, set_xsect_curve_through_point, SourceReach, EDGE_NO_VERTEX,
+    EVAL_1ST,
 };
 use super::p2::{refine_cci_to_surfaces_in, refine_cci_to_surfaces_mut, RefineCci};
 use super::p6::{
@@ -75,7 +76,7 @@ use crate::geom::extent1d::Extent1d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::solution_array::{
-    ObjectKind, Solution, SolutionArray, SolutionObject, SolutionType,
+    Solution, SolutionArray, SolutionEnd, SolutionType,
 };
 use crate::geom::tol::{
     map_to_1d_on_curve, xsect_tol3d, xsect_tol_3d_from_zones, ANG_TOL_DEG, USE_DEFAULT,
@@ -90,7 +91,7 @@ use crate::nurbs::b_spline_curve::BoundingBoxRequest;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::math::NOW;
 use crate::surface::surface::{Surface, SurfaceKind};
-use crate::topology::Brep;
+use crate::topology::{Brep, VertexId};
 use crate::EntityRef;
 
 /// Mutable access to what classification handles name, for the edits upstream makes
@@ -233,14 +234,7 @@ impl<O: ClassObject, G: ClassGeometryMut<O>> Access<O> for Mutable<'_, G> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-struct NoObject;
-impl SolutionObject for NoObject {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Curve
-    }
-}
-
+use crate::surface::surface::p4::NoObject;
 #[derive(Clone, Copy)]
 enum PairLink {
     Metadata,
@@ -2127,14 +2121,197 @@ fn edge_end_vertex_snap<O: ClassObject>(
     source_zone: f64,
     xsect_tol: f64,
 ) -> Result<bool> {
-    let geometry = access.geometry();
-    let edge_curve = super::p3::edge_curve(geometry, edge)?
-        .ok_or(SolidError::invalid_input(OP, "edge without a curve"))?;
-    let param = sol.start.param(1)?;
-    let edge_dom = super::p3::edge_interval(geometry, edge)?;
-    let (eb, e) = super::p7::edge_of(geometry, edge, "SmEdge::GetStartVertex")?;
-    let start_vertex = crate::topology::edge::start_vertex(eb, e)?;
-    let edge_zone = object_zone_tol_3d(k, geometry, Some(edge))?;
+    let mut site = SnapSite {
+        access,
+        classification,
+        edge,
+        vertex: None,
+    };
+    snap_to_edge_end(k, &mut site, &sol.start, source_zone, xsect_tol)
+}
+
+/// What the vertex check reads and edits of its caller: the edge, the classification and
+/// the vertex at the end being checked. [`snap_to_edge_end`] reaches them only through
+/// this, so it is compiled once and not again for every handle and adapter type.
+trait EdgeEndSite {
+    /// `pEdge->GetCurve()`.
+    fn edge_curve(&self) -> Result<&Curve>;
+    /// `pEdge->GetInterval()`.
+    fn edge_interval(&self) -> Result<Extent1d>;
+    /// The zone tolerance of the edge.
+    fn edge_zone(&self, k: &Kernel) -> Result<f64>;
+    /// `pEdge->GetStartVertex()`.
+    fn start_vertex(&self) -> Result<Option<VertexId>>;
+    /// Makes the edge's vertex at one end the vertex being checked: its zone tolerance.
+    /// The end is `start` (`pEdge->GetStartVertex()`), or with `other` the vertex across
+    /// from it (`pEdge->GetOtherVertex(start)`).
+    fn enter_vertex(&mut self, k: &Kernel, start: Option<VertexId>, other: bool) -> Result<f64>;
+    /// Raises the vertex's tolerance to `tol` when the classification allows it.
+    fn raise_vertex(&mut self, tol: f64) -> Result<()>;
+    /// The classification curve.
+    fn source(&self) -> Result<&Curve>;
+    /// The vertex's point.
+    fn vertex_point(&self) -> Result<Point3>;
+    /// Whether the vertex is a pole of the classification's face.
+    fn at_pole(&self) -> Result<bool>;
+    /// The surface of the classification's face.
+    fn face_surface(&self) -> Option<&Surface>;
+    /// [`CurveClassification::source_reach_at_point`].
+    fn source_reach(&self, k: &Kernel, working: &Curve, point: Point3) -> Result<SourceReach>;
+    /// Whether a native support excludes the vertex as a periodic trim's witness.
+    fn excluded(&self, k: &Kernel, source: &Curve, zones: [f64; 2]) -> Result<bool>;
+    /// Whether a point at `s0` would make a sub-tolerance interval of `source` with both
+    /// ends at the vertex.
+    fn closes_short_interval(&self, k: &Kernel, source: &Curve, s0: f64) -> Result<bool>;
+    /// Inserts the vertex classification of a solution at `param` with deviation `gap`.
+    fn insert_vertex(&mut self, k: &Kernel, param: f64, gap: f64, source_zone: f64) -> Result<()>;
+}
+
+/// The caller of [`snap_to_edge_end`].
+struct SnapSite<'a, O, A> {
+    access: &'a mut A,
+    classification: &'a mut CurveClassification<O>,
+    edge: O,
+    /// The vertex being checked, once entered.
+    vertex: Option<O>,
+}
+
+impl<O: ClassObject, A: Access<O>> SnapSite<'_, O, A> {
+    fn vertex(&self) -> Result<O> {
+        self.vertex
+            .ok_or(SolidError::invalid_input(OP, "vertex without handle"))
+    }
+}
+
+impl<O: ClassObject, A: Access<O>> EdgeEndSite for SnapSite<'_, O, A> {
+    fn edge_curve(&self) -> Result<&Curve> {
+        super::p3::edge_curve(self.access.geometry(), self.edge)?
+            .ok_or(SolidError::invalid_input(OP, "edge without a curve"))
+    }
+    fn edge_interval(&self) -> Result<Extent1d> {
+        super::p3::edge_interval(self.access.geometry(), self.edge)
+    }
+    fn edge_zone(&self, k: &Kernel) -> Result<f64> {
+        object_zone_tol_3d(k, self.access.geometry(), Some(self.edge))
+    }
+    fn start_vertex(&self) -> Result<Option<VertexId>> {
+        let geometry = self.access.geometry();
+        let (eb, e) = super::p7::edge_of(geometry, self.edge, "SmEdge::GetStartVertex")?;
+        crate::topology::edge::start_vertex(eb, e)
+    }
+    fn enter_vertex(&mut self, k: &Kernel, start: Option<VertexId>, other: bool) -> Result<f64> {
+        let geometry = self.access.geometry();
+        let (eb, e) = super::p7::edge_of(geometry, self.edge, "SmEdge::GetOtherVertex")?;
+        let vertex = if other {
+            crate::topology::edge::other_vertex(eb, e, start)?
+        } else {
+            start
+        };
+        let vertex = vertex.ok_or_else(|| missing_defect(OP, EDGE_NO_VERTEX))?;
+        let vtx = geometry
+            .topology_handle_in(eb, EntityRef::Vertex(vertex))
+            .ok_or(SolidError::invalid_input(OP, "vertex without handle"))?;
+        let zone = object_zone_tol_3d(k, geometry, Some(vtx))?;
+        self.vertex = Some(vtx);
+        Ok(zone)
+    }
+    fn raise_vertex(&mut self, tol: f64) -> Result<()> {
+        if self.classification.ok_to_set_tolerance() {
+            let vtx = self.vertex()?;
+            self.access.set_vertex_tolerance(vtx, tol)?;
+        }
+        Ok(())
+    }
+    fn source(&self) -> Result<&Curve> {
+        self.classification.curve_geometry(self.access.geometry())
+    }
+    fn vertex_point(&self) -> Result<Point3> {
+        super::p3::vertex_point(self.access.geometry(), self.vertex()?)
+    }
+    fn at_pole(&self) -> Result<bool> {
+        let face = self.classification.face();
+        Ok(!self.classification.face_known_seam_free()
+            && pole_of_face(self.access.geometry(), self.vertex()?, face)?)
+    }
+    fn face_surface(&self) -> Option<&Surface> {
+        let face = self.classification.face()?;
+        match self.access.geometry().topology_entity(face)? {
+            (fb, EntityRef::Face(face_id)) => fb.face(face_id).ok()?.surface.as_ref(),
+            _ => None,
+        }
+    }
+    fn source_reach(&self, k: &Kernel, working: &Curve, point: Point3) -> Result<SourceReach> {
+        self.classification
+            .source_reach_at_point(k, self.access.geometry(), working, point)
+    }
+    fn excluded(&self, k: &Kernel, source: &Curve, zones: [f64; 2]) -> Result<bool> {
+        let classification = &*self.classification;
+        if !classification.native_material_contacts() {
+            return Ok(false);
+        }
+        let Some(marker) = periodic_trim_witness(k, self.access.geometry(), self.vertex()?)?
+        else {
+            return Ok(false);
+        };
+        let [source_zone, vtx_zone] = zones;
+        Ok(
+            NativeSupport::curve(source, &classification.interval()).is_some_and(|support| {
+                marker.excluded_by(
+                    k,
+                    &support,
+                    source_zone,
+                    vtx_zone,
+                    classification.native_foreign_support(),
+                )
+            }),
+        )
+    }
+    fn closes_short_interval(&self, k: &Kernel, source: &Curve, s0: f64) -> Result<bool> {
+        let vtx = self.vertex()?;
+        let geometry = self.access.geometry();
+        let touches = self
+            .classification
+            .point_classifies_connected_to(geometry, &[vtx])?;
+        let vtx_zone = object_zone_tol_3d(k, geometry, Some(vtx))?;
+        let xsect_vtx_vtx = xsect_tol_3d_from_zones(k, vtx_zone, vtx_zone);
+        for touch in &touches {
+            let lo = if touch.param < s0 { touch.param } else { s0 };
+            let hi = if touch.param > s0 { touch.param } else { s0 };
+            if source
+                .approximate_length(k, &Extent1d::from_min_max(lo, hi), 3, false)?
+                .0
+                < xsect_vtx_vtx
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    fn insert_vertex(&mut self, k: &Kernel, param: f64, gap: f64, source_zone: f64) -> Result<()> {
+        let mut pc = PointClassification::new(source_zone);
+        pc.set_class_object(PointClassType::Vertex, Some(self.vertex()?));
+        pc.set_gap_3d(gap);
+        pc.set_src_zone_tol_3d(source_zone);
+        pc.set_pre_snap_param(param);
+        self.classification
+            .insert_point_class(k, self.access.geometry(), &pc, param, BIG_DOUBLE, false)?;
+        Ok(())
+    }
+}
+
+/// [`edge_end_vertex_snap`] of the solution start `start` over its caller's `site`.
+fn snap_to_edge_end(
+    k: &Kernel,
+    site: &mut dyn EdgeEndSite,
+    start: &SolutionEnd,
+    source_zone: f64,
+    xsect_tol: f64,
+) -> Result<bool> {
+    let edge_curve = site.edge_curve()?;
+    let param = start.param(1)?;
+    let edge_dom = site.edge_interval()?;
+    let start_vertex = site.start_vertex()?;
+    let edge_zone = site.edge_zone(k)?;
     let param_xsect_tol = map_to_1d_on_curve(k, xsect_tol, edge_dom.min(), edge_curve)?;
 
     let near_start = (param - edge_dom.min()).abs() < param_xsect_tol
@@ -2147,51 +2324,28 @@ fn edge_end_vertex_snap<O: ClassObject>(
         if !near {
             continue;
         }
-        let geometry = access.geometry();
-        let (eb, e) = super::p7::edge_of(geometry, edge, "SmEdge::GetOtherVertex")?;
-        let vertex = if at_end {
-            crate::topology::edge::other_vertex(eb, e, start_vertex)?
-        } else {
-            start_vertex
-        };
-        let vertex = vertex.ok_or_else(|| missing_defect(OP, EDGE_NO_VERTEX))?;
-        let vtx = geometry
-            .topology_handle_in(eb, EntityRef::Vertex(vertex))
-            .ok_or(SolidError::invalid_input(OP, "vertex without handle"))?;
-        let mut vtx_zone = object_zone_tol_3d(k, geometry, Some(vtx))?;
+        let mut vtx_zone = site.enter_vertex(k, start_vertex, at_end)?;
 
         if vtx_zone < edge_zone {
-            if classification.ok_to_set_tolerance() {
-                access.set_vertex_tolerance(vtx, edge_zone)?;
-            }
+            site.raise_vertex(edge_zone)?;
             vtx_zone = edge_zone;
         }
-        let geometry = access.geometry();
-        let edge_curve = super::p3::edge_curve(geometry, edge)?
-            .ok_or(SolidError::invalid_input(OP, "edge without a curve"))?;
-        let source = classification.curve_geometry(geometry)?;
+        let edge_curve = site.edge_curve()?;
+        let source = site.source()?;
 
         // (GetXSectTol3d(src, vtx) at the start, (vtx, src) at the end: the same sum)
         let summed = xsect_tol_3d_from_zones(k, source_zone, vtx_zone);
 
         // check the EdgeEnd/Vertex distance (EvaluatePoint's status is ignored)
         let edge_end_pt = ignored(edge_curve.evaluate_point(k, param))?.unwrap_or(Point3::UNDEF);
-        let vertex_point = super::p3::vertex_point(geometry, vtx)?;
+        let vertex_point = site.vertex_point()?;
         let dist = edge_end_pt.distance(vertex_point);
 
         // A pole vertex bounds no material: its tolerance adds nothing, so snap to it
         // only within the curve's own local reach there (matching `intersect_vertices_in`).
-        let pole = dist < summed
-            && !classification.face_known_seam_free()
-            && pole_of_face(geometry, vtx, classification.face())?;
+        let pole = dist < summed && site.at_pole()?;
         let lifted_source = if pole && source.dim() == 2 {
-            classification
-                .face()
-                .and_then(|f| geometry.topology_entity(f))
-                .and_then(|(fb, ent)| match ent {
-                    EntityRef::Face(face_id) => fb.face(face_id).ok()?.surface.as_ref(),
-                    _ => None,
-                })
+            site.face_surface()
                 .map(|surf| super::p9::lifted(k, source, surf))
                 .transpose()?
         } else {
@@ -2199,14 +2353,13 @@ fn edge_end_vertex_snap<O: ClassObject>(
         };
         let working_source = lifted_source.as_ref().unwrap_or(source);
         let cc_vtx_xsect_tol = if pole {
-            let reach =
-                classification.source_reach_at_point(k, geometry, working_source, vertex_point)?;
+            let reach = site.source_reach(k, working_source, vertex_point)?;
             reach.contact_tolerance(xsect_tol3d(k, source_zone), summed)
         } else {
             summed
         };
         let snap_dist = if pole && working_source.dim() == 3 {
-            let src_pt = ignored(working_source.evaluate_point(k, sol.start.param(0)?))?
+            let src_pt = ignored(working_source.evaluate_point(k, start.param(0)?))?
                 .unwrap_or(Point3::UNDEF);
             dist.max(src_pt.distance(vertex_point))
         } else {
@@ -2215,48 +2368,18 @@ fn edge_end_vertex_snap<O: ClassObject>(
 
         // if EdgeEnd/Vertex distance < XSectTol3d(Vtx,ClassCurve) - snap to vertex
         if snap_dist < cc_vtx_xsect_tol {
-            if classification.native_material_contacts() {
-                if let Some(marker) = periodic_trim_witness(k, geometry, vtx)? {
-                    if NativeSupport::curve(source, &classification.interval()).is_some_and(
-                        |support| {
-                            marker.excluded_by(
-                                k,
-                                &support,
-                                source_zone,
-                                vtx_zone,
-                                classification.native_foreign_support(),
-                            )
-                        },
-                    ) {
-                        continue;
-                    }
-                }
+            if site.excluded(k, source, [source_zone, vtx_zone])? {
+                continue;
             }
             // Don't add this vertex as a PointClassification if it would make a
             // sub-tolerant CurveInterval, where both ends are this vertex [B678]
-            let touches = classification.point_classifies_connected_to(geometry, &[vtx])?;
-            let vtx_vtx_zone = object_zone_tol_3d(k, geometry, Some(vtx))?;
-            let xsect_vtx_vtx = xsect_tol_3d_from_zones(k, vtx_vtx_zone, vtx_vtx_zone);
-            let s0 = sol.start.param(0)?;
-            for touch in &touches {
-                let lo = if touch.param < s0 { touch.param } else { s0 };
-                let hi = if touch.param > s0 { touch.param } else { s0 };
-                if source
-                    .approximate_length(k, &Extent1d::from_min_max(lo, hi), 3, false)?
-                    .0
-                    < xsect_vtx_vtx
-                {
-                    return Ok(true);
-                }
+            let s0 = start.param(0)?;
+            if site.closes_short_interval(k, source, s0)? {
+                return Ok(true);
             }
 
             // Insert a Vertex classification.
-            let mut pc = PointClassification::new(source_zone);
-            pc.set_class_object(PointClassType::Vertex, Some(vtx));
-            pc.set_gap_3d(sol.start.solution_value);
-            pc.set_src_zone_tol_3d(source_zone);
-            pc.set_pre_snap_param(s0);
-            classification.insert_point_class(k, geometry, &pc, s0, BIG_DOUBLE, false)?;
+            site.insert_vertex(k, s0, start.solution_value, source_zone)?;
             return Ok(true);
         }
     }
@@ -2394,4 +2517,4 @@ fn vertex_end_gap(
 #[cfg(test)]
 #[path = "p5_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0036, T1.

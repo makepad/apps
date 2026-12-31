@@ -1,5 +1,6 @@
 
     use super::*;
+    use crate::blend::blend_setback::fill_hole_counted;
     use crate::nurbs::b_spline_curve::KnotType;
     use crate::nurbs::b_spline_surface::{BSplineSurfaceForm, CanonicalSurfaceData, SurfParamType};
     use crate::surface::surface::Surface;
@@ -299,6 +300,131 @@
             let want = if contained { 0.0 } else { f64::INFINITY };
             assert_eq!(worst, want, "rows b {b}, c {c}: {worst}");
         }
+    }
+
+    /// A convex corner of a half cylinder (R 20 about z, `y >= 0`, `z >= 0`) at (20, 0, 0): its
+    /// cap, its cut plane and its curved side, square to each other there.
+    fn half_cylinder_corner() -> [Face; 3] {
+        let o = Point3::ZERO;
+        [
+            Face::plane(o, Vec3::new(0.0, 0.0, -1.0)),
+            Face::plane(o, Vec3::new(0.0, -1.0, 0.0)),
+            Face {
+                normal: Vec3::new(1.0, 0.0, 0.0),
+                kind: FaceKind::Cylinder,
+                radius: 20.0,
+                ..Face::default()
+            },
+        ]
+    }
+
+    /// The r 2 rounds of [`half_cylinder_corner`]'s edges, each ending `s` from the corner (at
+    /// u = 0): cap and cut plane along x, cut plane and side along z, cap and side a torus.
+    fn half_cylinder_rounds(s: f64) -> [Surface; 3] {
+        let (big_r, r, c45) = (20.0, 2.0, 0.5f64.sqrt());
+        let straight = |arc: [Point3; 3], w: f64, along: Vec3| {
+            let (mut pts, mut ws) = (Vec::new(), Vec::new());
+            for t in [s, s + 4.0] {
+                for (i, p) in arc.iter().enumerate() {
+                    pts.push(*p + along * t);
+                    ws.push(if i == 1 { w } else { 1.0 });
+                }
+            }
+            Surface::from(
+                BSplineSurface::create_canonical(&CanonicalSurfaceData {
+                    u_degree: 1,
+                    v_degree: 2,
+                    control_points: &pts,
+                    form: BSplineSurfaceForm::Unspecified,
+                    u_multiplicities: &[2, 2],
+                    v_multiplicities: &[3, 3],
+                    u_knots: &[0.0, 1.0],
+                    v_knots: &[0.0, 1.0],
+                    knot_type: KnotType::Unspecified,
+                    weights: Some(&ws),
+                    uv_domain: None,
+                })
+                .unwrap(),
+            )
+        };
+        let p = Point3::new;
+        let cap_cut = straight(
+            [p(big_r, r, 0.0), p(big_r, 0.0, 0.0), p(big_r, 0.0, r)],
+            c45,
+            Vec3::new(-1.0, 0.0, 0.0),
+        );
+        // the ball's centre is r off the cut plane and R - r off the axis; the tangents at its
+        // two feet meet on the cut plane
+        let x = ((big_r - r).powi(2) - r * r).sqrt();
+        let foot = p(x * big_r / (big_r - r), r * big_r / (big_r - r), 0.0);
+        let meet = p(big_r * big_r / foot.x, 0.0, 0.0);
+        let half = 0.5 * (PI - det::acos(r / (big_r - r)));
+        let cut_side = straight(
+            [p(x, 0.0, 0.0), meet, foot],
+            det::cos(half),
+            Vec3::new(0.0, 0.0, 1.0),
+        );
+        // the torus, turned about z to start s along the rim
+        let (sin, cos) = (det::sin(s / big_r), det::cos(s / big_r));
+        let rows = [
+            [big_r - r, 0.0, 1.0],
+            [big_r, 0.0, c45],
+            [big_r, r, 1.0],
+        ];
+        let mut torus = swept(&rows).canonical().unwrap();
+        for q in &mut torus.control_points {
+            *q = p(q.x * cos - q.y * sin, q.x * sin + q.y * cos, q.z);
+        }
+        let cap_side = Surface::from(
+            BSplineSurface::create_canonical(&CanonicalSurfaceData {
+                u_degree: 2,
+                v_degree: 2,
+                control_points: &torus.control_points,
+                form: BSplineSurfaceForm::Unspecified,
+                u_multiplicities: &[3, 3],
+                v_multiplicities: &[3, 3],
+                u_knots: &[0.0, 1.0],
+                v_knots: &[0.0, 1.0],
+                knot_type: KnotType::Unspecified,
+                weights: Some(&torus.weights),
+                uv_domain: None,
+            })
+            .unwrap(),
+        );
+        [cap_cut, cut_side, cap_side]
+    }
+
+    /// The G1 fill of a convex corner beside a cylinder: with the rounds ending 8 from the corner
+    /// it is certified at the least degree that holds and stays in the material of all three
+    /// faces; ending 1 from it (r 2) the rails cross behind the ends, which is refused before
+    /// any programme is solved.
+    #[test]
+    fn a_corner_beside_a_cylinder_fills_inside_its_faces() {
+        let kernel = Kernel::default();
+        let faces = half_cylinder_corner();
+        let fill_at = |s: f64| {
+            let rounds = half_cylinder_rounds(s);
+            let input = rounds.each_ref().map(|surface| Round {
+                surface,
+                along: SurfParamType::U,
+                end: 0.0,
+                corner_above: false,
+            });
+            let mut stats = FillStats::default();
+            let fill = fill_hole_counted(&kernel, &faces, &input, 1, 1e-9, true, &mut stats);
+            assert_eq!(stats.curved_fills, 1);
+            (fill, stats)
+        };
+        let (fill, stats) = fill_at(8.0);
+        let fill = fill.unwrap();
+        assert_eq!((fill.degree, stats.curved_degrees), (5, 2));
+        // a setback patch per round and an interior part per face
+        assert_eq!(fill.patches.len(), 6);
+        assert_eq!(containment_curved(&fill, &faces, true).unwrap(), 0.0);
+
+        let (fill, stats) = fill_at(1.0);
+        assert!(fill.is_err());
+        assert_eq!(stats.solves, 0);
     }
 
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

@@ -16,7 +16,7 @@ use fab_microduck::dynamixel::{xl330, ServoHealth};
 use fab_microduck::imu::{normalized, tilt};
 use fab_microduck::sim::{Physics, Simulator};
 use fab_microduck::JOINTS;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
@@ -154,6 +154,11 @@ impl Outbox {
         }
     }
 
+    /// Whether the socket took a part of a movement, but not all of it. Init moves nothing by itself.
+    fn has_cut_motion(&self) -> bool {
+        self.begun < self.sent && is_motion(self.bytes[self.begun + 3]) && self.bytes[self.begun + 3] != kind::INIT
+    }
+
     /// Puts the message before everything that waits, which is dropped.
     pub fn push_urgent(&mut self, message: &Message) {
         self.withdraw(|_| true);
@@ -172,6 +177,8 @@ impl Outbox {
 #[derive(Default)]
 struct Going {
     out: Outbox,
+    /// The [`DuckSnapshot::session`] in which `out` was last looked through.
+    session: u32,
     /// Since when the stick is held, and when a picture was asked for.
     stick: Option<Instant>,
     asked: Option<Instant>,
@@ -297,7 +304,8 @@ impl Link {
         Some(message)
     }
 
-    /// Hands the socket what the operator asked for, a stop first. Returns whether it took any.
+    /// Hands the socket what the operator asked for, a stop first. Returns whether it took any. An error
+    /// ends the connection, also where only that keeps an old movement from the robot.
     fn send(&mut self, going: &mut Going, to: &mut impl Write) -> std::io::Result<bool> {
         self.take_stop();
         if self.stop == Stop::Owed {
@@ -306,7 +314,12 @@ impl Link {
         // While the socket is full commands wait in their ring, where a drive grows old and a stop
         // can still overtake them. But a drive that waits here must hear that the stick was let go, and
         // what was asked of a robot that has gone silent must not wait there until it is back.
-        let fresh = self.is_fresh();
+        // One that is back already was silent too: a new session begins with nothing that moves it.
+        let fresh = self.is_fresh() && going.session == self.snapshot.session;
+        going.session = self.snapshot.session;
+        if !fresh && self.stop == Stop::None && going.out.has_cut_motion() {
+            return Err(ErrorKind::TimedOut.into());
+        }
         while going.out.is_empty() || going.stick.is_some() || !fresh {
             let Some(command) = self.ends.commands.pop() else { break };
             match command {
@@ -332,7 +345,7 @@ impl Link {
                 going.out.push(&message);
             }
         }
-        if going.stick.is_some_and(|since| since.elapsed() > STICK || !self.is_fresh() || self.stop != Stop::None) {
+        if going.stick.is_some_and(|since| since.elapsed() > STICK || !fresh || self.stop != Stop::None) {
             going.stick = None;
             // A skill or a pose that waits was asked for with a click of its own, and stays.
             going.out.push_still(|of| of == kind::DRIVE);
@@ -409,6 +422,9 @@ impl Link {
         self.take_stop();
         if matches!(self.stop, Stop::Owed | Stop::Told) {
             going.push_stop();
+        } else if going.out.has_cut_motion() {
+            // Any more bytes would complete it. The robot stops by itself when the link ends.
+            return;
         } else {
             going.out.push_still(is_motion);
         }
@@ -445,11 +461,13 @@ impl Link {
             news = true;
             match message {
                 Message::State(state) => {
+                    // It may be back before anybody saw that it was silent.
+                    let was_silent = self.state_at.is_some_and(|at| at.elapsed() >= FRESH);
                     self.state_at = Some(Instant::now());
-                    if !self.snapshot.connected {
+                    if !self.snapshot.connected || was_silent {
                         self.snapshot.connected = true;
                         // Whoever held the stick before this has to press it again.
-                        self.snapshot.session += 1;
+                        self.snapshot.session = self.snapshot.session.wrapping_add(1).max(1);
                     }
                     if matches!(self.snapshot.notice, Notice::Connecting | Notice::NoState) {
                         self.snapshot.notice = Notice::None;
@@ -540,7 +558,6 @@ mod tests {
     use crate::daemon::{channels, Worker};
     use crate::link::{CameraFrame, SkillRequest, HEADER, SERVOS};
     use crate::types::Motion;
-    use std::io::ErrorKind;
     use std::net::TcpListener;
 
     /// The robot's end of a link on this machine.
@@ -902,7 +919,7 @@ mod tests {
         let (worker, ends) = channels(DuckSource::LiveLink);
         let mut link = Link::new(ends);
         tell(&mut link, Message::State(standing()));
-        let going = Going { asked: Some(Instant::now()), ..Default::default() };
+        let going = Going { session: link.snapshot.session, asked: Some(Instant::now()), ..Default::default() };
         (worker, link, going, Narrow { room, got: Vec::new() })
     }
 
@@ -1038,6 +1055,60 @@ mod tests {
                 socket.room = usize::MAX;
                 (0..2).for_each(|_| _ = link.send(&mut going, &mut socket).unwrap());
                 assert_eq!(took(&mut socket), [Message::Quack], "{command:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_robot_back_before_its_silence_was_seen_begins_a_new_session() {
+        let (mut worker, mut link, mut going, mut socket) = linked(0);
+        tell(&mut link, Message::State(standing()));
+        assert_eq!(link.snapshot.session, 1, "it was never silent");
+        // One waits for the socket, the others in their ring.
+        worker.send(UiCmd::Enable);
+        link.send(&mut going, &mut socket).unwrap();
+        assert!(!going.out.is_empty());
+        let held = stick(&mut worker);
+        [UiCmd::Skill(SkillRequest::StandUp), held, UiCmd::Scoped(1, MOTIONS[0]), UiCmd::Quack].into_iter().for_each(|command| worker.send(command));
+        link.state_at = link.state_at.map(|at| at - FRESH);
+        tell(&mut link, Message::State(standing()));
+        assert!(link.snapshot.connected && link.is_fresh());
+        assert_eq!(worker.latest().session, 2);
+        socket.room = usize::MAX;
+        link.send(&mut going, &mut socket).unwrap();
+        assert_eq!(took(&mut socket), [Message::Quack]);
+        // What is asked for from now on counts.
+        worker.send(UiCmd::Enable);
+        link.send(&mut going, &mut socket).unwrap();
+        assert_eq!(took(&mut socket), [Message::Enable]);
+    }
+
+    #[test]
+    fn a_cut_movement_is_never_completed_after_a_silence() {
+        for mut motion in MOTIONS.map(|motion| UiCmd::Scoped(1, motion)).into_iter().chain([UiCmd::Enable, UiCmd::Drive(Stick::now([0.1, 0., 0.], 1))]) {
+            // Still silent, back already, and stopped by the operator meanwhile.
+            for (back, stops) in [(false, false), (true, false), (false, true), (true, true)] {
+                let (mut worker, mut link, mut going, mut socket) = linked(1);
+                if let UiCmd::Drive(stick) = &mut motion {
+                    stick.at = Instant::now();
+                }
+                worker.send(motion);
+                link.send(&mut going, &mut socket).unwrap();
+                assert!(going.out.has_cut_motion(), "{motion:?}");
+                link.state_at = link.state_at.map(|at| at - FRESH);
+                if back {
+                    tell(&mut link, Message::State(standing()));
+                }
+                socket.room = usize::MAX;
+                if stops {
+                    worker.emergency_stop();
+                    link.send(&mut going, &mut socket).unwrap();
+                    assert_eq!((took(&mut socket).last(), link.stop), (Some(&Message::EStop), Stop::Told), "{motion:?}");
+                } else {
+                    assert!(link.send(&mut going, &mut socket).is_err(), "{motion:?}");
+                    assert_eq!(socket.got.len(), 1);
+                    assert_eq!(last_words(&mut link, going), [], "nor at the end");
+                }
             }
         }
     }

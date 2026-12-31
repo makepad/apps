@@ -365,8 +365,17 @@ impl App {
 
     /// Ends the model's turn, and what was said for it, before the duck it moves is another one.
     fn part_ai(&mut self) {
+        self.forget_motions();
         if self.ai.change_duck(self.voice.as_mut()) {
             self.send(UiCmd::Drive(Stick::now([0.; 3], 0)));
+        }
+    }
+
+    /// Drops what still waits to move the duck shown, before it is another one or was away.
+    fn forget_motions(&mut self) {
+        self.beak.due = None;
+        if let Some(worker) = self.worker() {
+            worker.forget_motions();
         }
     }
 
@@ -387,6 +396,10 @@ impl App {
                 self.standing.get_or_insert((snapshot.link_poses, snapshot.foot_contacts, snapshot.policy));
                 self.shown = snapshot;
             }
+        }
+        // Before anything is sent, which would hand over what waits.
+        if self.hands.follow(&self.shown) {
+            self.forget_motions();
         }
         if self.ai.follow(&self.shown, self.voice.as_mut()) {
             self.send(UiCmd::Drive(Stick::now([0.; 3], 0)));
@@ -553,12 +566,11 @@ impl App {
         }
         // The sliders said what was asked of the duck shown before.
         self.centre(cx);
-        let mut lamp = [0; 3];
         if source == DuckSource::Sim {
             // A robot is not moved by being looked at; the simulated duck follows its sliders.
             [0, 4, 7].into_iter().for_each(|first| self.send_pose(cx, first));
-            lamp = self.sim.as_mut().map_or(lamp, |sim| sim.latest().flashlight_rgb);
         }
+        let lamp = self.worker().map_or([0; 3], |worker| worker.latest().flashlight_rgb);
         self.ui.segmented_control(cx, ids!(lamp)).set_selected(cx, lamp_index(lamp));
         self.ui.segmented_control(cx, ids!(source)).set_selected(cx, source as usize);
         self.numbers_due = 0.;
@@ -593,6 +605,8 @@ impl App {
     fn disconnect(&mut self, cx: &mut Cx) {
         if self.source == DuckSource::LiveLink {
             self.part_ai();
+            // The next link knows of no lamp yet.
+            self.ui.segmented_control(cx, ids!(lamp)).set_selected(cx, 0);
         }
         self.release_keys();
         self.hands.change_robot();
@@ -666,12 +680,6 @@ impl App {
     fn next_frame(&mut self, cx: &mut Cx, now: f64) {
         self.frame = cx.new_next_frame();
         self.follow_duck();
-        // Before the next drive: the duck that was driven may have been away.
-        if self.hands.follow(&self.shown) {
-            if let Some(worker) = self.worker() {
-                worker.forget_drives();
-            }
-        }
         self.drive(now);
         self.run_ai(cx);
         self.move_robots_beak(cx, now);

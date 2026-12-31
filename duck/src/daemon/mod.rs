@@ -109,9 +109,10 @@ impl Worker {
         self.waiting.drain(..sent);
     }
 
-    /// Drops the drive commands that wait for room; those in the ring are dropped by their session.
-    pub fn forget_drives(&mut self) {
-        self.waiting.retain(|kept| !matches!(kept, UiCmd::Drive(_)));
+    /// Drops what waits for room and would move the duck: it was asked for before the duck was away.
+    /// The link itself looks after what is in the ring.
+    pub fn forget_motions(&mut self) {
+        self.waiting.retain(|kept| !kept.moves());
     }
 
     /// The operator stopped this duck and has not taken it back.
@@ -152,6 +153,7 @@ impl Drop for Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::link::SkillRequest;
     use crate::types::{Motion, Stick};
 
     #[test]
@@ -160,7 +162,7 @@ mod tests {
         let drives: Vec<_> = (0..200).map(|i| UiCmd::Drive(Stick::now([i as f32, 0., 0.], 0))).collect();
         drives.iter().for_each(|drive| worker.send(*drive));
         assert_eq!(worker.waiting, drives[199..], "only the newest drive waits");
-        worker.forget_drives();
+        worker.forget_motions();
         assert!(worker.waiting.is_empty());
         let (head, beak) = (UiCmd::Scoped(1, Motion::Head([0.1; 4])), UiCmd::Scoped(1, Motion::Beak(1.)));
         [UiCmd::Head([0.; 4]), beak, head].into_iter().for_each(|command| worker.send(command));
@@ -175,6 +177,24 @@ mod tests {
         assert!(!ends.take_emergency_stop(), "once");
         worker.send(UiCmd::Init);
         assert_eq!(ends.commands.pop(), Some(UiCmd::Init), "later commands count again");
+    }
+
+    #[test]
+    fn no_movement_that_found_the_ring_full_outlives_the_link() {
+        let (mut worker, mut ends) = channels(DuckSource::LiveLink);
+        while worker.waiting.is_empty() {
+            worker.send(UiCmd::Quack);
+        }
+        let skill = SkillRequest::StandUp;
+        let moves = [UiCmd::Enable, UiCmd::Skill(skill), UiCmd::Head([0.1; 4]), UiCmd::BodyPose([0.; 3]), UiCmd::Beak(1.), UiCmd::Drive(Stick::now([0.1, 0., 0.], 1))];
+        let kept = [UiCmd::Flashlight([1; 3]), UiCmd::Init];
+        moves.into_iter().chain(kept).for_each(|command| worker.send(command));
+        assert_eq!(worker.waiting.len(), 1 + moves.len() + kept.len());
+        worker.send(UiCmd::Scoped(1, Motion::Skill(skill)));
+        worker.forget_motions();
+        ends.forget_commands();
+        worker.flush();
+        assert_eq!(std::iter::from_fn(|| ends.commands.pop()).collect::<Vec<_>>(), [UiCmd::Quack, kept[0], kept[1]]);
     }
 
     #[test]

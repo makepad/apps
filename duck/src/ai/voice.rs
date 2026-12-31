@@ -412,6 +412,11 @@ impl Ears {
         (self.mic != Mic::Off).then(|| self.meter.rms())
     }
 
+    /// Whether someone is talking to it just now: known within a block of sound, long before the words.
+    pub fn hears(&self) -> bool {
+        self.mic == Mic::Held || self.gate.talks
+    }
+
     pub fn awaits(&self) -> bool {
         !self.awaited.is_empty()
     }

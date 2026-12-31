@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 mod ai;
 mod audio;
+mod companion;
 mod daemon;
 mod gauges;
 mod link;

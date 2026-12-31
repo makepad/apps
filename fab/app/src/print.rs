@@ -209,10 +209,15 @@ struct Packaging {
 const SLICE_NOT_READY: &str = "Slice the plate first: the shown slice is out of date.";
 
 /// The printer's report in the log as it changes: connection, job, command answer, stage and
-/// error (never the access code or the serial: none of these carry them).
+/// error (never the access code or the serial: none of these carry them). A lost or refused
+/// connection and what the printer reports wrong are always said, the rest is diagnostic.
 fn log_printer_change(old: Option<&fab_printer_link::Snapshot>, new: &fab_printer_link::Snapshot) {
     if old.is_none_or(|o| o.status != new.status) {
-        log!("fab printer: {}", new.status.label());
+        use fab_printer_link::ConnectionStatus as Link;
+        match new.status {
+            Link::Connecting | Link::Connected => fab::diag!("fab printer: {}", new.status.label()),
+            Link::WrongAccessCode | Link::WrongApiKey | Link::PinMismatch | Link::Offline(_) => log!("fab printer: {}", new.status.label()),
+        }
     }
     let stage = |s: &fab_printer_link::Snapshot| s.job.as_ref().map(|j| j.stage.label());
     if let Some(stage) = stage(new).filter(|l| old.is_none_or(|o| stage(o).as_ref() != Some(l))) {
@@ -223,14 +228,17 @@ fn log_printer_change(old: Option<&fab_printer_link::Snapshot>, new: &fab_printe
     }
     let state = |s: &fab_printer_link::Snapshot| (s.state.gcode_state.clone(), s.state.stage_name(), s.state.print_error);
     let now = state(new);
-    if old.is_none_or(|o| state(o) != now) {
+    if (now.2.is_some_and(|e| e != 0) || fab::diag::on()) && old.is_none_or(|o| state(o) != now) {
         log!("fab printer: state {} stage {} error {:08X}", now.0.as_deref().unwrap_or("-"), now.1.as_deref().unwrap_or("-"), now.2.unwrap_or(0));
     }
     let errors = |s: &fab_printer_link::Snapshot| (s.state.hms.clone(), s.state.errors.clone());
     let wrong = errors(new);
-    if old.is_none_or(|o| errors(o) != wrong) {
+    if (!wrong.0.is_empty() || !wrong.1.is_empty() || fab::diag::on()) && old.is_none_or(|o| errors(o) != wrong) {
         let codes: Vec<String> = wrong.0.iter().map(|h| h.code()).collect();
         log!("fab printer: errors: hms [{}] others {:?}", codes.join(", "), wrong.1);
+    }
+    if !fab::diag::on() {
+        return;
     }
     // What Monitor's stats show, every tenth of a print, to hold against the printer's screen.
     let tenth = |s: &fab_printer_link::Snapshot| s.state.progress.map(|p| (p / 10.0) as u32);
@@ -2640,8 +2648,10 @@ impl Printing {
                 let read = saved.iter().filter(|(meta, _)| state.follow.jobs.position(&meta.id).is_none())
                     .map(|(meta, saved)| CommittedJob::restored(meta.clone(), saved.clone(), now, wall)).collect();
                 state.follow.jobs.merge(read);
-                let read: Vec<String> = saved.iter().map(|(meta, s)| format!("{} {}{}", meta.id, s.state.label(), s.started.map_or(String::new(), |t| format!(" {:.0} s ago", wall - t)))).collect();
-                log!("fab jobs: {} read: {}", saved.len(), read.join(", "));
+                if fab::diag::on() {
+                    let read: Vec<String> = saved.iter().map(|(meta, s)| format!("{} {}{}", meta.id, s.state.label(), s.started.map_or(String::new(), |t| format!(" {:.0} s ago", wall - t)))).collect();
+                    log!("fab jobs: {} read: {}", saved.len(), read.join(", "));
+                }
                 for entry in &self.fleet {
                     if &entry.id != state.shown_choice() {
                         fab::print::follow::recheck_report(state, &entry.id, now);
@@ -2718,7 +2728,7 @@ impl Printing {
                     let began = std::time::Instant::now();
                     let result = jobs::read_package(&dir, &id).map_err(|e| e.to_string()).and_then(|package| preview_of_package(&package, &meta));
                     if let Ok(pv) = &result {
-                        log!("fab jobs: {id} preview from its package in {:.0} ms: {} layers (the job says {}), {} beads, {:.0} s (planned {:.0} s)", began.elapsed().as_secs_f64() * 1000.0, pv.max_layer() + 1, meta.layers, pv.beads.count(), pv.total, meta.planned);
+                        fab::diag!("fab jobs: {id} preview from its package in {:.0} ms: {} layers (the job says {}), {} beads, {:.0} s (planned {:.0} s)", began.elapsed().as_secs_f64() * 1000.0, pv.max_layer() + 1, meta.layers, pv.beads.count(), pv.total, meta.planned);
                     }
                     Cx::post_action(PrintEvent::JobPreview { id, result });
                 });
@@ -3699,7 +3709,7 @@ impl Printing {
             let now = Cx::time_now();
             log_printer_change(state.printer_of(id).map(Arc::as_ref), &snapshot);
             if let Some(line) = fab::print::follow::layer_line(state, id, &snapshot, now) {
-                log!("fab printer: {line}");
+                fab::diag!("fab printer: {line}");
             }
             let target = *id == state.links.picked;
             state.printers.set(id, entry.epoch, snapshot.clone());

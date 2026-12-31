@@ -246,9 +246,9 @@ impl PlateStore {
         self.dir(id).join("scripts").join("map").is_file()
     }
 
-    /// A plate's working copy as a model, none when it has none (or it does not read back whole).
-    pub fn working_model(&self, id: &str) -> Option<fab_model::FabModel> {
-        crate::autosave::Snapshot::recover(&self.dir(id)).ok().flatten().map(|r| r.model)
+    /// A plate's working copy as a model, none when it has none. An error: it does not read back.
+    pub fn working_model(&self, id: &str) -> Result<Option<fab_model::FabModel>, String> {
+        Ok(crate::autosave::Snapshot::recover(&self.dir(id))?.map(|r| r.model))
     }
 
     /// What a plate's folder keeps aside, that no autosave prunes or writes over: a working copy

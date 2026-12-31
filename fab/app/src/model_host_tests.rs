@@ -252,7 +252,7 @@
         let bed = on_worker(&host, |state| state.session.as_ref().unwrap().plate.clone().unwrap());
         assert_ne!(bed, original);
         assert!(store.read(&original).is_some());
-        assert_eq!(store.working_model(&bed).unwrap().content(), expected, "get captured the queued edit");
+        assert_eq!(store.working_model(&bed).unwrap().unwrap().content(), expected, "get captured the queued edit");
         cx.handle_action_receiver();
         assert!(updates.try_iter().any(|name| name == "fold 2"), "the viewport received the new plate");
         std::fs::remove_dir_all(root).unwrap();

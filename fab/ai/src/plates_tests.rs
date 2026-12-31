@@ -666,7 +666,7 @@ fn a_plates_electronics_are_its_files_and_outside_its_object_history() {
     t.model.set_elec_assets(assets.clone());
     assert!(!t.model.is_empty() && t.needs_autosave(), "assets alone form a plate and need autosave");
     t.autosave().expect("autosave a plate with only assets");
-    let only_assets = store(&root).working_model(&e).expect("an asset-only working copy recovers");
+    let only_assets = store(&root).working_model(&e).unwrap().expect("an asset-only working copy recovers");
     assert!(only_assets.docs().is_empty(), "asset-only recovery invents no documents");
     assert_eq!(only_assets.elec_assets(), &assets, "asset-only recovery keeps every byte");
     t.model.set_docs(d1.clone());

@@ -773,12 +773,12 @@ fn show_grown(session: &mut Session, scenes: &mut Scenes, overlay: SurfaceOverla
         let scene = scenes.of(session, &ev, overlay);
         // said before the view can have it: what the view says next is of this shape
         if faded {
-            log!("fab: {part} faded in");
+            fab::diag!("fab: {part} faded in");
         }
         Cx::post_action(HostAction::Done(Box::new(Done { print_setup_seq: None, print_setup_failure: None, person: None, images: Vec::new(), id: 0, ok: true, text: String::new(), review: Mutex::new(None), update: Some(plate_update(session, ev, scene)), measures: None, status: status(session), model_changed: settled, check_slice: None, source_files: None, source_problem: None, capped: None, hover_surface: None })));
         Cx::post_action(HostAction::GrownBuilt);
     }
-    log!("fab: {part} shape built in {:.1} ms", started.elapsed().as_secs_f64() * 1e3);
+    fab::diag!("fab: {part} shape built in {:.1} ms", started.elapsed().as_secs_f64() * 1e3);
 }
 
 /// What the analysis scene reads of a build, in order: display meshes and overhang and wall
@@ -2266,7 +2266,7 @@ impl HostState {
         }
         let recovered = match reopened {
             Some(Ok(ev)) => {
-                log!("fab: opened '{}' ({} solids) as it was left", session.model.name, session.compiled.as_ref().map_or(0, |c| c.instances.iter().map(|i| i.script.program.solids.len()).sum::<usize>()));
+                fab::diag!("fab: opened '{}' ({} solids) as it was left", session.model.name, session.compiled.as_ref().map_or(0, |c| c.instances.iter().map(|i| i.script.program.solids.len()).sum::<usize>()));
                 Ok(ev)
             }
             Some(Err(_)) if gave_way => {
@@ -2413,7 +2413,7 @@ impl HostState {
                 if self.xr {
                     post_xr_plate(&ev, 0);
                 }
-                log!("fab colours: {} for {} parts in {:.2} ms on model worker", mode.label(), ev.part_colors.len(), started.elapsed().as_secs_f64() * 1000.0);
+                fab::diag!("fab colours: {} for {} parts in {:.2} ms on model worker", mode.label(), ev.part_colors.len(), started.elapsed().as_secs_f64() * 1000.0);
                 Cx::post_action(HostAction::Colours(Box::new((ev, scene))));
             }
             return;
@@ -2467,7 +2467,7 @@ impl HostState {
                 _ => Ok(()),
             };
             match &saved {
-                Ok(()) => log!("fab: quitting {:.0} ms after it was asked, the plate's last edits saved", asked.elapsed().as_secs_f64() * 1e3),
+                Ok(()) => fab::diag!("fab: quitting {:.0} ms after it was asked, the plate's last edits saved", asked.elapsed().as_secs_f64() * 1e3),
                 Err(e) => log!("fab: the plate's working copy could not be saved before quitting ({e}); the copy on disk stays as it was"),
             }
             if let Some(j) = queued.1 {
@@ -4357,7 +4357,7 @@ fn commit_param_preserving_paint(
                 let opened = if reply.pending() { session.open_snapshot(&bytes) } else { Err("snapshot request closed".into()) };
                 let result = match &opened {
                     Ok(plate) => {
-                        log!("fab: open_snapshot on the model strand took {:.2} ms", started.elapsed().as_secs_f64() * 1000.0);
+                        fab::diag!("fab: open_snapshot on the model strand took {:.2} ms", started.elapsed().as_secs_f64() * 1000.0);
                         let ev = session.last.clone().expect("switch built the new plate");
                         on_bed(session, &plate.name, Ok(ev))
                     }
@@ -4763,8 +4763,10 @@ impl ModelHost {
                 if let (Some(store), Some((plate, view))) = (&store, &written) {
                     write_view(store, plate, view);
                 }
-                let left = doing.map_or(String::new(), |doing| format!("; the worker's job ({doing}) keeps nothing and is left"));
-                log!("fab: quitting {:.0} ms after it was asked, the plate's edits saved before it{left}", asked.elapsed().as_secs_f64() * 1e3);
+                if fab::diag::on() {
+                    let left = doing.map_or(String::new(), |doing| format!("; the worker's job ({doing}) keeps nothing and is left"));
+                    log!("fab: quitting {:.0} ms after it was asked, the plate's edits saved before it{left}", asked.elapsed().as_secs_f64() * 1e3);
+                }
                 fast_reply.answered.store(true, Ordering::Release);
             };
             match self.pool.submit_named(Class::Interactive, "fab quit", leave) {

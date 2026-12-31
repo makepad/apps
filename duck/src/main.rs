@@ -205,6 +205,30 @@ impl BeakSync {
     }
 }
 
+/// The robot's microphone, as far as it tells.
+#[derive(Default)]
+struct RobotMic {
+    meter: Meter,
+    /// When it last told, and in which session of the robot.
+    heard: Option<(f64, u32)>,
+}
+
+impl RobotMic {
+    /// Sound from before a pause or of another session does not count any more.
+    fn hear(&mut self, pcm: &[i16], session: u32, now: f64) {
+        if self.rms(now).is_none() || self.heard.is_some_and(|(_, of)| of != session) {
+            self.meter.clear();
+        }
+        self.heard = Some((now, session));
+        self.meter.hear(audio::rms(pcm.iter().map(|v| f32::from(*v) / 32768.)), pcm.len() as f32 / audio::MIC_RATE);
+    }
+
+    /// How loud it is; `None` while it is not open.
+    fn rms(&self, now: f64) -> Option<f32> {
+        self.heard.filter(|(at, _)| now - at < ROBOT_QUIET).map(|_| self.meter.rms())
+    }
+}
+
 fn notice_text(notice: Notice, models: &Path, out: &mut String) {
     let _ = match notice {
         Notice::None => Ok(()),
@@ -313,9 +337,7 @@ pub struct App {
     #[rust(true)] balance: bool,
     #[rust] rays: bool,
     #[rust] listens: bool,
-    /// How loud the robot's microphone is, and when it last told.
-    #[rust] robot_meter: Meter,
-    #[rust] robot_heard: Option<f64>,
+    #[rust] robot_mic: RobotMic,
     #[rust] frame: NextFrame,
     #[rust] saving: Option<TaskHandle<Result<String, String>>>,
     /// What the screen itself has to say, before the duck's own notice.
@@ -623,6 +645,7 @@ impl App {
         self.release_keys();
         self.hands.change_robot();
         self.beak = BeakSync::default();
+        self.robot_mic = RobotMic::default();
         // Its thread stops the robot and ends by itself.
         if let Some(mut link) = self.link.take() {
             if link.is_stopped() {
@@ -698,15 +721,14 @@ impl App {
         for worker in [&mut self.sim, &mut self.link].into_iter().flatten() {
             worker.flush();
         }
-        let live = self.link.as_mut().is_some_and(|link| link.latest().connected);
+        let (live, session) = self.link.as_mut().map_or((false, 0), |link| (link.latest().connected, link.latest().session));
         let mut picture = None;
         while let Some(feed) = self.link.as_mut().and_then(Worker::take_feed) {
             match feed {
                 // Only the newest is worth its upload.
                 Feed::Camera(frame) if live && frame.is_whole() => picture = Some(frame),
                 Feed::Mic(pcm) if live => {
-                    self.robot_heard = Some(self.clock.elapsed().as_secs_f64());
-                    self.robot_meter.hear(audio::rms(pcm.iter().map(|v| f32::from(*v) / 32768.)), pcm.len() as f32 / audio::MIC_RATE);
+                    self.robot_mic.hear(&pcm, session, self.clock.elapsed().as_secs_f64());
                     if let Some(voice) = self.voice.as_mut().filter(|_| self.listens && self.source == DuckSource::LiveLink) {
                         voice.hear(&pcm);
                     }
@@ -740,8 +762,7 @@ impl App {
     /// How loud the duck's ear hears it: the robot's own microphone, or the computer's.
     fn mic_rms(&self) -> Option<f32> {
         let now = self.clock.elapsed().as_secs_f64();
-        let robot = self.robot_heard.filter(|at| self.source == DuckSource::LiveLink && now - at < ROBOT_QUIET);
-        robot.map(|_| self.robot_meter.rms()).or_else(|| self.ai.ears.loudness())
+        self.robot_mic.rms(now).filter(|_| self.source == DuckSource::LiveLink).or_else(|| self.ai.ears.loudness())
     }
 
     /// Puts the state on screen. Every setter skips a value it already shows.
@@ -1114,6 +1135,20 @@ mod tests {
         LAMP.into_iter().enumerate().for_each(|(i, rgb)| assert_eq!(lamp_index(rgb), i));
         assert_eq!([[0; 3], [255, 150, 20], [1, 0, 0]].map(lamp_name), [Some("Off"), Some("Amber"), None]);
         assert_eq!([[1, 0, 0], [240, 250, 230], [200, 120, 0], [0, 0, 200]].map(lamp_index), [3, 1, 2, 3]);
+    }
+
+    #[test]
+    fn a_silent_robot_never_brings_an_old_loudness_back() {
+        let (loud, silent) = ([16384i16; 160], [0i16; 160]);
+        // The same session goes on, falls quiet for too long, or is another one.
+        for (session, at, is_old) in [(1, 0.1, false), (1, ROBOT_QUIET, true), (2, 0.1, true)] {
+            let mut mic = RobotMic::default();
+            assert_eq!(mic.rms(0.), None);
+            mic.hear(&loud, 1, 0.);
+            assert_eq!((mic.rms(0.1), mic.rms(ROBOT_QUIET)), (Some(0.5), None));
+            mic.hear(&silent, session, at);
+            assert_eq!(mic.rms(at) == Some(0.), is_old, "session {session} at {at} s");
+        }
     }
 
     #[test]

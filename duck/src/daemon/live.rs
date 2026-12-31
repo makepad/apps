@@ -225,14 +225,14 @@ struct Link {
     inits: u32,
     /// When the robot last told its state on this connection.
     state_at: Option<Instant>,
-    /// The lamp's last colour that the robot had the time to refuse and did not, and since when another
-    /// one was asked for.
-    lamp: ([u8; 3], Option<Instant>),
+    /// For each lamp command that the robot may still refuse, oldest first: the colour before it, and
+    /// when it was asked for. A refusal does not say which one it means, so it counts for the newest.
+    lamps: Vec<([u8; 3], Instant)>,
 }
 
 impl Link {
     fn new(ends: Ends) -> Self {
-        Self { ends, twin: Twin::new(), snapshot: DuckSnapshot::new(DuckSource::LiveLink), began: Instant::now(), stop: Stop::None, inits: 0, state_at: None, lamp: ([0; 3], None) }
+        Self { ends, twin: Twin::new(), snapshot: DuckSnapshot::new(DuckSource::LiveLink), began: Instant::now(), stop: Stop::None, inits: 0, state_at: None, lamps: Vec::new() }
     }
 
     fn publish(&mut self) {
@@ -305,11 +305,8 @@ impl Link {
         let message = message(command)?;
         self.snapshot.notice = Notice::None;
         if let UiCmd::Flashlight(rgb) = command {
-            if self.lamp.1.is_none_or(|at| at.elapsed() > REFUSED_WITHIN) {
-                self.lamp.0 = self.snapshot.flashlight_rgb;
-            }
-            self.lamp.1 = Some(Instant::now());
-            self.snapshot.flashlight_rgb = rgb;
+            self.lamps.retain(|(_, at)| at.elapsed() <= REFUSED_WITHIN);
+            self.lamps.push((std::mem::replace(&mut self.snapshot.flashlight_rgb, rgb), Instant::now()));
         }
         Some(message)
     }
@@ -396,6 +393,8 @@ impl Link {
     fn session(&mut self, mut stream: TcpStream) -> Notice {
         self.ends.forget_commands();
         (self.state_at, self.inits) = (None, 0);
+        // What an earlier connection was asked for is not refused on this one.
+        self.lamps.clear();
         let mut reader = FrameReader::default();
         let mut input = vec![0; 64 * 1024];
         let mut going = Going::default();
@@ -509,8 +508,8 @@ impl Link {
                 Message::Mic16k(pcm) => _ = self.ends.feed.push(Feed::Mic(pcm)),
                 Message::Refused(refused) => {
                     self.snapshot.notice = Notice::Refused(refused);
-                    if refused == kind::FLASHLIGHT {
-                        self.snapshot.flashlight_rgb = self.lamp.0;
+                    if let Some((before, _)) = self.lamps.pop_if(|_| refused == kind::FLASHLIGHT) {
+                        self.snapshot.flashlight_rgb = before;
                     }
                     if refused == kind::INIT && self.inits > 0 {
                         self.inits -= 1;
@@ -1318,16 +1317,21 @@ mod tests {
         };
         // Two in a row, neither of which it can do.
         (ask(&mut link, [255; 3]), ask(&mut link, [9; 3]));
-        for _ in 0..2 {
+        // A third refusal has no command left that it could mean.
+        for shown in [[255; 3], [0; 3], [0; 3]] {
             tell(&mut link, Message::Refused(kind::FLASHLIGHT));
-            assert_eq!(link.snapshot.flashlight_rgb, [0; 3]);
+            assert_eq!(link.snapshot.flashlight_rgb, shown);
         }
-        // One that it did not refuse is what the next refusal goes back to.
-        ask(&mut link, [7; 3]);
-        link.lamp.1 = Instant::now().checked_sub(REFUSED_WITHIN * 2);
-        ask(&mut link, [8; 3]);
-        tell(&mut link, Message::Refused(kind::FLASHLIGHT));
-        assert_eq!(link.snapshot.flashlight_rgb, [7; 3]);
+        // White it can do, and blue, asked for right after or long after, it cannot.
+        for since in [Duration::ZERO, REFUSED_WITHIN * 2] {
+            ask(&mut link, [255; 3]);
+            link.lamps[0].1 -= since;
+            ask(&mut link, [0, 0, 255]);
+            assert_eq!(link.lamps.len(), if since.is_zero() { 2 } else { 1 });
+            tell(&mut link, Message::Refused(kind::FLASHLIGHT));
+            assert_eq!(link.snapshot.flashlight_rgb, [255; 3]);
+            link.lamps.clear();
+        }
     }
 
     #[test]

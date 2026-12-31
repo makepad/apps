@@ -5589,14 +5589,14 @@ impl Widget for FabViewport {
         self.draw_calls = 0;
         self.debug_frames = self.debug_frames.wrapping_add(1);
         if self.debug_frames < 4 {
-            log!(
+            crate::diag!(
                 "fab vp frame{} rect={:?} dpi={} batches={} model={} lut={:?} passes(aux={:?},lit={:?},comp={:?})",
                 self.debug_frames, rect, cx.current_dpi_factor(),
                 scene.batch_geometries.len(), scene.model_id, self.elem_lut.size(),
                 self.aux_pass.draw_pass_id(), self.lit_pass.draw_pass_id(),
                 self.comp_pass.draw_pass_id()
             );
-            log!(
+            crate::diag!(
                 "fab vp textures aux={:?} lit={:?} comp={:?} depth={:?}",
                 self.aux_texture.texture_id(),
                 self.lit_texture.texture_id(),
@@ -5762,7 +5762,7 @@ impl Widget for FabViewport {
                 && scene.renderer.environment_ready() && !scene.renderer.environment_pending()
             {
                 scene.studio_lit = true;
-                log!("fab studio: the view is lit ({})", studio_set.map_or("Daylight", stage::StudioSet::label));
+                crate::diag!("fab studio: the view is lit ({})", studio_set.map_or("Daylight", stage::StudioSet::label));
             }
         } else {
             self.spare_scene_key = Some(scene_key);

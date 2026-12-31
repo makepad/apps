@@ -160,7 +160,7 @@ impl SceneGpu {
             // Every resident material layer is static CSM geometry; no lightmap chart is
             // required.
             self.renderer.set_model_casts_shadow(&self.model_id, true);
-            log!("fab viewport: uploaded {} ({} triangles) in {:.1} ms", self.model_id, tris, started.elapsed().as_secs_f64() * 1000.0);
+            crate::diag!("fab viewport: uploaded {} ({} triangles) in {:.1} ms", self.model_id, tris, started.elapsed().as_secs_f64() * 1000.0);
         }
         // The instance changes with the upload, never with a camera. Forks inherit it even
         // when they record before the host pane; no model vector/string per moving frame.
@@ -275,7 +275,7 @@ impl SceneGpu {
             let Some((_, asked)) = slot.task.take() else { continue };
             match result {
                 Ok((baked, light, bake_ms)) => {
-                    log!("fab studio: {set:?} baked in {bake_ms:.0} ms on the pool, registered {:.0} ms after it was asked for", asked.elapsed().as_secs_f64() * 1000.0);
+                    crate::diag!("fab studio: {set:?} baked in {bake_ms:.0} ms on the pool, registered {:.0} ms after it was asked for", asked.elapsed().as_secs_f64() * 1000.0);
                     self.renderer.register_generated_environment(set.environment(), Arc::new(baked.map), baked.keyless.map(Arc::new));
                     slot.keys = Some(stage::StudioKeys { sun: baked.sun, daylight: baked.daylight });
                     slot.light = light;

@@ -8,6 +8,7 @@ pub use fab_sdf_engine;
 pub use fab_sdf_tiles;
 
 pub mod api;
+pub mod diag;
 pub mod document;
 pub mod firmware_net;
 pub mod firmware_transport;

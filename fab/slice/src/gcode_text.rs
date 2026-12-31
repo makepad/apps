@@ -133,14 +133,11 @@ pub struct SliceCache {
 
 impl SliceCache {
     pub fn open(root: &Path) -> Result<SliceCache, String> {
-        let swept = sweep(root);
+        sweep(root);
         let dir = root.join(std::process::id().to_string());
         std::fs::create_dir_all(&dir).map_err(|e| format!("the slice cache {} could not be made: {e}", dir.display()))?;
         let lock = File::create(dir.join("lock")).map_err(|e| format!("the slice cache's lock in {} could not be made: {e}", dir.display()))?;
         lock.try_lock().map_err(|e| format!("the slice cache {} is held by another process: {e}", dir.display()))?;
-        if swept > 0 {
-            eprintln!("[fab] the slice cache {} removed what {swept} ended process(es) left", root.display());
-        }
         Ok(SliceCache { dir, _lock: lock, files: Mutex::new((HashMap::new(), 0)) })
     }
 
@@ -165,19 +162,16 @@ impl SliceCache {
     }
 }
 
-/// Removes the folders under `root` whose process ended (their `lock` is free), returning how
-/// many. A folder with no lock yet is a process starting: it stays.
-fn sweep(root: &Path) -> usize {
-    let Ok(entries) = std::fs::read_dir(root) else { return 0 };
-    let mut swept = 0;
+/// Removes the folders under `root` whose process ended (their `lock` is free). A folder with no lock yet is a process starting: it stays.
+fn sweep(root: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else { return };
     for entry in entries.flatten() {
         let path = entry.path();
         let Ok(lock) = File::open(path.join("lock")) else { continue };
-        if lock.try_lock().is_ok() && std::fs::remove_dir_all(&path).is_ok() {
-            swept += 1;
+        if lock.try_lock().is_ok() {
+            let _ = std::fs::remove_dir_all(&path);
         }
     }
-    swept
 }
 
 #[cfg(test)]

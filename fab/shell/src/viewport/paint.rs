@@ -589,7 +589,7 @@ impl PaintLayer {
                             Some(false) => vol.compact(),
                             None => return,
                         }
-                        log!("fab vp paint: rebaked {} stroke capsules' bricks: {} bricks, {:.1} ms", boxes.len(), vol.bricks(), t.elapsed().as_secs_f64() * 1000.0);
+                        crate::diag!("fab vp paint: rebaked {} stroke capsules' bricks: {} bricks, {:.1} ms", boxes.len(), vol.bricks(), t.elapsed().as_secs_f64() * 1000.0);
                         (vol, at, surface)
                     }
                     None => {
@@ -597,7 +597,7 @@ impl PaintLayer {
                         let Some((vol, again, surface)) = bake_volume_after(&pool, &program, bounds, pitch, field.as_ref().map(|(shape, (_, to))| (&**shape, to)), was, read_before.as_deref()) else { return };
                         let how = again.map_or(String::new(), |n| format!(" ({n} bricks the edit can change baked, the rest kept)"));
                         let read = surface.as_ref().filter(|s| s.kept() > 0).map_or(String::new(), |s| format!(", {} bricks read as before", s.kept()));
-                        log!("fab vp paint: baked {} layers: cell {} mm, {} bricks, {:.1} MB, {:.0} ms{how}{read}", program.layers.len(), vol.cell, vol.bricks(), vol.bytes() as f64 / 1e6, t.elapsed().as_secs_f64() * 1000.0);
+                        crate::diag!("fab vp paint: baked {} layers: cell {} mm, {} bricks, {:.1} MB, {:.0} ms{how}{read}", program.layers.len(), vol.cell, vol.bricks(), vol.bytes() as f64 / 1e6, t.elapsed().as_secs_f64() * 1000.0);
                         (vol, field.map(|(_, at)| at), surface.map(Arc::new))
                     }
                 };
@@ -704,7 +704,7 @@ impl PaintLayer {
                         live.vol.compact();
                     }
                     if std::env::var_os("FAB_PAINT_TIMES").is_some() {
-                        log!("fab vp paint: live dab {} capsules, {:.2} ms", boxes.len(), t.elapsed().as_secs_f64() * 1000.0);
+                        crate::diag!("fab vp paint: live dab {} capsules, {:.2} ms", boxes.len(), t.elapsed().as_secs_f64() * 1000.0);
                     }
                     live.key = key;
                     v.live = Some(live);

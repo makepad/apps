@@ -410,7 +410,7 @@ impl Slot {
             adopted += 1;
         }
         if !elsewhere.is_empty() {
-            log!("fab live tiles: part {part}: {} layers keep their plans' beads, the slice numbers them otherwise (first {})", elsewhere.len(), elsewhere[0]);
+            fab::diag!("fab live tiles: part {part}: {} layers keep their plans' beads, the slice numbers them otherwise (first {})", elsewhere.len(), elsewhere[0]);
         }
         adopted
     }
@@ -1793,7 +1793,7 @@ pub fn hold_input(input: &SliceInput, job: &PrintJob, mut toolpaths: Sliced) -> 
     let revision = h.engine.hold_input(input.plate_id, input.settings_id, input.parts, input.make.clone());
     toolpaths.revision = revision;
     drop(h.toolpaths.set(Arc::new(toolpaths)));
-    log!("fab live input: revision={revision} plate={} brought back", input.plate_id);
+    fab::diag!("fab live input: revision={revision} plate={} brought back", input.plate_id);
     revision
 }
 
@@ -1808,11 +1808,11 @@ pub fn set_input(input: &SliceInput, job: &PrintJob, edited: std::time::Instant)
         let edited = ledger.edit_of(input.plate_id).unwrap_or(edited);
         ledger.newest_edit = Some(edited);
     }
-    log!("fab live edit: plate {}", input.plate_id);
+    fab::diag!("fab live edit: plate {}", input.plate_id);
     h.engine.stop_settle();
     let revision = h.engine.set_input_with(input.plate_id, input.settings_id, input.parts, input.make.clone());
     LEDGER.lock().sent(revision, input.plate_id);
-    log!("fab live input: revision={revision} plate={}", input.plate_id);
+    fab::diag!("fab live input: revision={revision} plate={}", input.plate_id);
     revision
 }
 
@@ -2122,7 +2122,7 @@ pub fn latest_sliced() -> Option<(u64, Result<Arc<crate::print::Sliced>, String>
 fn drawn(id: u64) {
     let lines = LEDGER.lock().drawn(id);
     for line in lines {
-        log!("{line}");
+        fab::diag!("{line}");
     }
 }
 
@@ -2403,7 +2403,7 @@ fn on_event(check: bool, e: LiveEvent) {
                 return;
             }
             // A kept print time: its records follow once the time model has run again.
-            log!("fab live estimate: {:.0} s print time kept, its records follow", estimate.stats.total_time);
+            fab::diag!("fab live estimate: {:.0} s print time kept, its records follow", estimate.stats.total_time);
             let s = &estimate.stats;
             let totals = fab::print::EstimateTotals { seconds: s.total_time, prepare_seconds: s.prepare_time, grams: s.filament_g.iter().sum() };
             Cx::post_action(PrintEvent::Totals { revision, totals });
@@ -2418,7 +2418,7 @@ fn on_event(check: bool, e: LiveEvent) {
                 LEDGER.lock().viewed(revision, part, layer, field_ms, slice_ms, plan_ms);
             }
         }
-        LiveEvent::Stopped { ms } => log!("fab live cancel: shape change to slice idle {ms:.1} ms ({})", if check { "checks" } else { "view" }),
+        LiveEvent::Stopped { ms } => fab::diag!("fab live cancel: shape change to slice idle {ms:.1} ms ({})", if check { "checks" } else { "view" }),
         LiveEvent::Failed { revision, error } => {
             log!("fab: live slice: {error}");
             if check {
@@ -2481,10 +2481,10 @@ fn on_event(check: bool, e: LiveEvent) {
                 let (t, p, ms, k) = was.get(i).copied().unwrap_or_default();
                 // an edit that planned layers again and kept none of the last plan's says why
                 let none = kept.get(i).map(|k| k.1.as_str()).filter(|why| w.3 == k && w.1 > p && !why.is_empty()).map_or(String::new(), |why| format!(" (kept none: {why})"));
-                log!("fab live work: part {i} traced {} planned {} kept {}{none} plan_ms={:.1} revision={revision}", w.0 - t, w.1 - p, w.3 - k, w.2 - ms);
+                fab::diag!("fab live work: part {i} traced {} planned {} kept {}{none} plan_ms={:.1} revision={revision}", w.0 - t, w.1 - p, w.3 - k, w.2 - ms);
             }
             let [events, sent, publishing, publications] = SINK.each_ref().map(|s| s.swap(0, Ordering::Relaxed));
-            log!("fab live sink: {events} part events, {:.0} ms of their senders' time, {publications} publications in {:.0} ms, revision={revision}", sent as f64 / 1e6, publishing as f64 / 1e6);
+            fab::diag!("fab live sink: {events} part events, {:.0} ms of their senders' time, {publications} publications in {:.0} ms, revision={revision}", sent as f64 / 1e6, publishing as f64 / 1e6);
             stats("toolpaths", age);
             post_live(Msg::Toolpaths { revision, parts });
         }
@@ -2613,7 +2613,7 @@ fn issues(l: &mut LiveState, revision: u64, report: Arc<fab_printability::Report
     }
     // The sliced checks whole: they read what the supports tell, so it is in.
     if done == total && total > 0 {
-        log!("fab live checked: revision={revision}");
+        fab::diag!("fab live checked: revision={revision}");
     }
     log_kinds(&report);
     let markers = issue_markers(&report);
@@ -2945,7 +2945,7 @@ fn publish_tiles(l: &mut LiveState) {
     if live_views() {
         let beads = chunks.iter().map(|c| c.beads.count()).sum();
         if let Some(w) = l.tile_stats.add(started.elapsed().as_secs_f64(), built, beads) {
-            log!("fab live tiles: {} publications (avg {:.2} ms, worst {:.2} ms), {} layers built, {} beads", w.n, w.avg_ms(), w.worst * 1e3, w.layers, w.beads);
+            fab::diag!("fab live tiles: {} publications (avg {:.2} ms, worst {:.2} ms), {} layers built, {} beads", w.n, w.avg_ms(), w.worst * 1e3, w.layers, w.beads);
         }
     }
     // Never blank: a layer shown before (new or ghost) stays shown while the part still has it.
@@ -3051,7 +3051,7 @@ fn records_taker(revision: u64, kept: Option<Arc<Estimate>>) -> Option<RecordTak
                 if let Some(pv) = Arc::get_mut(&mut preview).filter(|_| !melts.is_empty()) {
                     crate::print::add_melts(pv, &melts, |tool| estimate.tools.iter().position(|&t| t == tool).and_then(|k| estimate.filament_temps.get(k).copied()));
                 }
-                log!("fab live estimate: {:.0} s print time in {:.0} ms, its preview in {:.0} ms ({:.0} ms built as its records came, {grew} growing previews)", estimate.stats.total_time, estimate.seconds * 1e3, t0.elapsed().as_secs_f64() * 1e3, fed.as_secs_f64() * 1e3);
+                fab::diag!("fab live estimate: {:.0} s print time in {:.0} ms, its preview in {:.0} ms ({:.0} ms built as its records came, {grew} growing previews)", estimate.stats.total_time, estimate.seconds * 1e3, t0.elapsed().as_secs_f64() * 1e3, fed.as_secs_f64() * 1e3);
                 Cx::post_action(PrintEvent::Estimated { revision, preview: preview.clone(), changes: estimate.changes.clone() });
                 if let Some(beads) = slice_beads(&preview) {
                     post_live(Msg::Adopt { revision, beads });
@@ -3113,7 +3113,7 @@ fn adopt(l: &mut LiveState, revision: u64, s: &SliceBeads) -> usize {
         let Some(slot) = slots.get_mut(part).filter(|s| s.key == key) else { continue };
         adopted += slot.adopt(part, &plate_layer, &s.beads, &s.layer_z);
     }
-    log!("fab live tiles: {adopted} layers took the slice's beads in {:.1} ms, revision {revision}", t.elapsed().as_secs_f64() * 1e3);
+    fab::diag!("fab live tiles: {adopted} layers took the slice's beads in {:.1} ms, revision {revision}", t.elapsed().as_secs_f64() * 1e3);
     if adopted > 0 {
         l.unpublished.tiles = true;
         publish_applied(l);
@@ -3210,7 +3210,7 @@ fn refresh_contours(l: &mut LiveState) {
     let segments = parts.iter().flat_map(|p| p.iter().flatten()).flat_map(|b| b.segments().iter().cloned()).collect();
     let all = RetainedInstances::from_segments(PREVIEW_SLOTS, segments).expect("whole instances");
     if let Some(w) = l.bead_stats.add(started.elapsed().as_secs_f64(), built, all.count()) {
-        log!("fab live beads: {} joins (avg {:.2} ms, worst {:.2} ms), {} layers built, {} beads", w.n, w.avg_ms(), w.worst * 1e3, w.layers, w.beads);
+        fab::diag!("fab live beads: {} joins (avg {:.2} ms, worst {:.2} ms), {} layers built, {} beads", w.n, w.avg_ms(), w.worst * 1e3, w.layers, w.beads);
     }
     l.contours = Some(Contours { parts, all, top_layer: top });
     l.contours_of = made_from;
@@ -3306,7 +3306,7 @@ fn stats(level: &'static str, age: f64) {
     };
     if let Some((t, s)) = full {
         let avg = |i: usize| if s.n[i] > 0 { s.sum[i] / s.n[i] as f64 * 1e3 } else { 0.0 };
-        log!("fab live: {:.1} s: contours {} (age avg {:.0} ms, worst {:.0} ms), toolpaths {} (age avg {:.0} ms, worst {:.0} ms)", t, s.n[0], avg(0), s.worst[0] * 1e3, s.n[1], avg(1), s.worst[1] * 1e3);
+        fab::diag!("fab live: {:.1} s: contours {} (age avg {:.0} ms, worst {:.0} ms), toolpaths {} (age avg {:.0} ms, worst {:.0} ms)", t, s.n[0], avg(0), s.worst[0] * 1e3, s.n[1], avg(1), s.worst[1] * 1e3);
     }
 }
 
@@ -3326,7 +3326,7 @@ fn log_kinds(report: &fab_printability::Report) {
         changed
     };
     if changed {
-        log!("fab live issues: {line}");
+        fab::diag!("fab live issues: {line}");
     }
 }
 

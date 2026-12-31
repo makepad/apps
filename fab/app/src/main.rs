@@ -9752,7 +9752,7 @@ impl MatchEvent for App {
                                 self.colour_detail(*detail, plate);
                             }
                             self.ui.redraw(cx);
-                            log!("fab colours: published to the viewport in {:.2} ms", started.elapsed().as_secs_f64() * 1000.0);
+                            fab::diag!("fab colours: published to the viewport in {:.2} ms", started.elapsed().as_secs_f64() * 1000.0);
                         }
                     }
                     HostAction::Shown(model_host::Shown::View(ev, scene)) => {

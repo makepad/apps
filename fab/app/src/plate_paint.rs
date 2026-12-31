@@ -87,6 +87,9 @@ impl From<String> for Unpainted {
     }
 }
 
+/// Why an empty plate has no picture: its ordinary state, no failure.
+const NOTHING_TO_SHOW: &str = "the plate has nothing to show";
+
 /// Paint `order` on a background worker; its end comes as [`crate::model_host::HostAction::Painted`].
 /// False when the pool takes no work (the app is closing).
 pub fn start(pool: &TaskPool, order: Order) -> bool {
@@ -96,13 +99,17 @@ pub fn start(pool: &TaskPool, order: Order) -> bool {
         let started = std::time::Instant::now();
         let painted = match paint(&order) {
             Ok(true) => {
-                log!("fab: painted the picture of {} in {:.0} ms", order.key, started.elapsed().as_secs_f64() * 1e3);
+                fab::diag!("fab: painted the picture of {} in {:.0} ms", order.key, started.elapsed().as_secs_f64() * 1e3);
                 Painted::Done { seen, written: true }
             }
             Ok(false) => Painted::Done { seen, written: false },
             Err(Unpainted { why, memory: true }) if !order.alone => {
                 log!("fab: the picture of {} waits until no other picture builds: {why}", order.key);
                 Painted::Again(seen)
+            }
+            Err(Unpainted { why, .. }) if why == NOTHING_TO_SHOW => {
+                fab::diag!("fab: no picture of {}: {why}", order.key);
+                Painted::Done { seen, written: false }
             }
             Err(Unpainted { why, .. }) => {
                 log!("fab: no picture of {}: {why}", order.key);
@@ -171,7 +178,7 @@ fn paint_built(order: &Order, shared: ScriptEnv, env_for: fab_ai::EnvFor) -> Res
             Some(model) => model,
             None => match file {
                 Some(file) if file.is_file() => fab_model::project::load(file, &shared)?,
-                _ => return Err(String::from("the plate has nothing to show").into()),
+                _ => return Err(String::from(NOTHING_TO_SHOW).into()),
             },
         },
         Subject::Demo(demo) => demo.model()?,

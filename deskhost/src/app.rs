@@ -32,11 +32,13 @@ script_mod! {
                 chrome: WindowChrome.None
                 window.title: "Desk Host"
                 window.dropdown: true
+                window.transparent: true
                 show_bg: false
                 pass +: {clear_color: #x00000000}
                 window.inner_size: vec2(420, 420)
                 body +: {
-                    drop_view := mod.widgets.DeskHostView{card: true}
+                    // solid: nothing blurs the desktop behind a tray window
+                    drop_view := mod.widgets.DeskHostView{card: true tokens +: {popups +: {background_alpha: 1.0}}}
                 }
             }
         }

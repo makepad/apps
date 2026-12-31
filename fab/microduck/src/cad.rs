@@ -303,7 +303,7 @@ pub struct RigidBody {
 
 impl RigidBody {
     /// A box of even density, from its corners in mm.
-    fn cuboid((min, max): Bounds, mass_kg: f64) -> Self {
+    pub(crate) fn cuboid((min, max): Bounds, mass_kg: f64) -> Self {
         let size = scale(sub(max, min), 1e-3).map(|v| v * v);
         let sum = size[0] + size[1] + size[2];
         let inertia = std::array::from_fn(|r| std::array::from_fn(|k| if r == k { mass_kg / 12. * (sum - size[r]) } else { 0. }));
@@ -326,7 +326,8 @@ impl RigidBody {
     }
 }
 
-type Bounds = (Vec3, Vec3);
+/// A box's lowest and highest corner.
+pub(crate) type Bounds = (Vec3, Vec3);
 
 fn grown((min, max): Bounds, by: f64) -> Bounds {
     (min.map(|v| v - by), max.map(|v| v + by))
@@ -413,6 +414,13 @@ impl Solid {
         }
         mesh
     }
+}
+
+/// A plain box, for a body that is measured and not drawn here.
+pub(crate) fn box_mesh(name: &'static str, material: Material, bounds: Bounds) -> PartMesh {
+    let mut solid = Solid::new(false);
+    solid.add(bounds);
+    solid.mesh(name, material)
 }
 
 /// Skins rings of equally many points, each counterclockwise about the direction the rings go in.
@@ -713,7 +721,7 @@ const BOARD_HOLES: [f64; 2] = [23., 58.];
 const HIP_ROLL_LIMIT: f64 = 0.4;
 
 /// How far the lower beak opens.
-const BEAK_OPEN_RAD: f64 = 0.6;
+pub(crate) const BEAK_OPEN_RAD: f64 = 0.6;
 /// The lower beak's place among the links' poses, after the torso's and the joints'.
 pub const BEAK_LINK: usize = 1 + JOINTS;
 

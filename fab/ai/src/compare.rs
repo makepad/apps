@@ -1258,7 +1258,7 @@ fn search(job: &CompareJob, meshes: &[[[f64; 3]; 3]], views: &[CapturedView], sa
         }
         pitch += FIT_STEP;
     }
-    tried.sort_by(|a, b| b.2.total_cmp(&a.2));
+    tried.sort_by(best_fit_first);
     // the best few basins, each refined: no two within two coarse steps
     let apart = |a: (f32, f32), b: (f32, f32)| wrap(a.0 - b.0).abs() > 2.0 * FIT_STEP || (a.1 - b.1).abs() > 2.0 * FIT_STEP;
     let mut starts: Vec<(f32, f32)> = Vec::new();
@@ -1290,7 +1290,7 @@ fn search(job: &CompareJob, meshes: &[[[f64; 3]; 3]], views: &[CapturedView], sa
             (yaw, pitch, best)
         })
         .collect();
-    found.sort_by(|a, b| b.2.total_cmp(&a.2));
+    found.sort_by(best_fit_first);
     // what the survey's samples miss: each survey view's own drawing against the samples seen from it
     let mut missed: Vec<(String, f64)> = Vec::new();
     for (name, v) in job.views.iter().zip(views) {
@@ -1360,3 +1360,8 @@ fn fit_answer(job: &CompareJob, meshes: &[[[f64; 3]; 3]], views: &[CapturedView]
 #[cfg(test)]
 #[path = "compare_tests.rs"]
 mod tests;
+
+/// `(yaw, pitch, fit)`, the best fit first.
+fn best_fit_first(a: &(f32, f32, f64), b: &(f32, f32, f64)) -> std::cmp::Ordering {
+    b.2.total_cmp(&a.2)
+}

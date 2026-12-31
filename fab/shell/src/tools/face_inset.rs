@@ -517,7 +517,7 @@ fn detect_circle(pts: &[[f64; 2]]) -> Option<([f64; 2], f64)> {
         }
         angles.push((p[1] - c[1]).atan2(p[0] - c[0]));
     }
-    angles.sort_by(|a, b| a.total_cmp(b));
+    angles.sort_by(f64::total_cmp);
     let mut max_gap = 0.0_f64;
     for i in 0..angles.len() {
         let next = if i + 1 < angles.len() {

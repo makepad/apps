@@ -2153,7 +2153,7 @@ impl Session {
                         rows.push((Want { on: hit.object.clone(), kind: Kind::Edit, solids: vec![solid], at: Some(add_scaled(o, d, t)), named: None, loop_edges: Vec::new() }, t / scale));
                     }
                 }
-                rows.sort_by(|a, b| a.1.total_cmp(&b.1));
+                rows.sort_by(by_depth);
                 let at = field_at(&f.shape.root, hit.point, hit.normal, tol);
                 if let (Some(w), Some((r, dist))) = (at.winner.and_then(name), at.runner) {
                     if dist.abs() <= 3.0 * tol + at.joint.map_or(0.0, |j| j.1) {
@@ -2176,7 +2176,7 @@ impl Session {
                         }
                     }
                 }
-                rows[exact_rows..].sort_by(|a, b| a.1.total_cmp(&b.1));
+                rows[exact_rows..].sort_by(by_depth);
             }
         }
         rows.push((Want { on: hit.object.clone(), kind: Kind::Body, solids: vec![hit.object.clone()], at: Some(hit.point), named: None, loop_edges: Vec::new() }, hit.depth));
@@ -2684,7 +2684,7 @@ impl Session {
                     rows.push((Want { solids: vec![id], at: Some(add_scaled(from, hit.dir, t.max(0.0))), ..want(Kind::Feature) }, t));
                 }
             }
-            rows[first_feature..].sort_by(|a, b| a.1.total_cmp(&b.1));
+            rows[first_feature..].sort_by(by_depth);
             rows.push((want(Kind::Body), hit.depth));
             return Ok(self.view_rows(rows, Some(hit.normal)));
         }
@@ -2828,4 +2828,9 @@ impl Session {
         }
         Ok(self.picks_value(drain))
     }
+}
+
+/// Picks in the order a ray meets them.
+fn by_depth(a: &(Want, f64), b: &(Want, f64)) -> std::cmp::Ordering {
+    a.1.total_cmp(&b.1)
 }

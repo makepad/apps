@@ -178,6 +178,8 @@ pub struct DuckControl<C> {
     silent_ticks: u32,
     /// Every joint has answered once.
     started: bool,
+    /// No goal was sent yet since the servos were resumed: the first one is gentle in every mode.
+    waking: bool,
     pub telemetry: DuckTelemetry,
 }
 
@@ -194,8 +196,15 @@ impl<C: Controller> DuckControl<C> {
             phase: 0.,
             silent_ticks: 0,
             started: false,
+            waking: false,
             telemetry: DuckTelemetry::default(),
         }
+    }
+
+    /// Stops the duck for a reason that is found after its step.
+    fn stop(&mut self, cause: StopCause) {
+        self.brain.stop(cause);
+        (self.telemetry.mode, self.telemetry.stop, self.telemetry.command) = (self.brain.mode(), self.brain.stop_cause(), *self.brain.applied());
     }
 
     fn observation(&self, imu: &ImuSample) -> Observation {
@@ -260,7 +269,7 @@ impl<C: Controller> DuckControl<C> {
             }
             // Gentle homing speed while settling into DEFAULT_POSE so boot never kicks folded legs.
             const IDLE_MAX_RAD_S: f32 = 1.2;
-            let gentle = self.brain.mode() == DuckMode::Idle;
+            let gentle = self.waking || self.brain.mode() == DuckMode::Idle;
             for (i, servo) in self.servos.iter().enumerate() {
                 let goal = DEFAULT_POSE[i] + ACTION_SCALE * action[i] + head[i];
                 let capped = if gentle { JointServo { max_rad_s: servo.max_rad_s.min(IDLE_MAX_RAD_S), ..*servo } } else { *servo };
@@ -294,28 +303,59 @@ impl<T: ServoTransport, C: Controller> Robot<T, C> {
         Ok(Self { bus, control, torque: true })
     }
 
+    /// Lets the servos go. If the port does not take that, the duck stops, and lets go again every
+    /// tick; either way it wakes only through [`ServoBus::resume`].
+    fn release(&mut self) -> Result<(), DxlError> {
+        self.torque = false;
+        let released = self.bus.release();
+        if released.is_err() {
+            self.control.stop(StopCause::ServoFault);
+        }
+        released
+    }
+
+    /// The joints move on from the goals that their servos were last sent.
+    fn go_on_from_sent(&mut self) {
+        self.control.goals = std::array::from_fn(|i| self.bus.health[i].goal_rad);
+    }
+
     /// Reads the joints, thinks, and sends the goals. When the port itself fails the servos' own
-    /// watchdog lets them go.
+    /// watchdog lets them go. When the torque cannot be taken up again the duck stops, limp.
     pub fn tick(&mut self, now_us: u64, imu: &ImuSample) -> Result<(), DxlError> {
+        let started_us = self.bus.transport.busy_us();
         let readings = self.bus.read_joints()?;
+        let mut sent = Ok(());
         match self.control.tick(now_us, imu, &readings) {
             Some(goals) => {
-                if !self.torque {
-                    // Clear any tripped watchdog and arm it, write current goals, then energise.
-                    self.bus.arm_watchdog()?;
-                    self.bus.write_goals(goals)?;
-                    self.bus.enable_torque()?;
-                    self.torque = true;
+                if self.torque {
+                    sent = self.bus.write_goals(goals);
+                    if sent.is_ok() {
+                        self.control.waking = false;
+                    } else {
+                        self.go_on_from_sent();
+                    }
                 } else {
-                    self.bus.write_goals(goals)?;
+                    if let Err(error) = self.bus.resume() {
+                        self.control.stop(StopCause::ServoFault);
+                        return Err(error);
+                    }
+                    // The joints hold the pose they were found in now.
+                    self.go_on_from_sent();
+                    (self.torque, self.control.waking) = (true, true);
                 }
+                sent = sent.and_then(|()| self.bus.write_beak(self.control.brain.applied().beak_open, CONTROL_PERIOD));
             }
-            None => {
-                // Every tick: one lost packet must not leave a servo pushing.
-                self.bus.release()?;
-                self.torque = false;
-            }
+            // Every tick: one lost packet must not leave a servo pushing.
+            None => self.release()?,
         }
-        Ok(())
+        // Whatever became of the goals: a joint may have lost its torque meanwhile.
+        if self.bus.poll_health()?.is_some() {
+            // A joint does not push although it should, or the beak takes its goals: no balancing on
+            // that, not for one step more.
+            self.control.stop(StopCause::ServoFault);
+            self.release()?;
+        }
+        self.bus.stats.bus_load_pct = (self.bus.transport.busy_us() - started_us) as f32 * 1e-4 / CONTROL_PERIOD;
+        sent
     }
 }

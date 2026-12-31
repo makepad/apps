@@ -390,7 +390,7 @@ impl Env {
             }
         }
         // cpp:286: std::sort ties are identical trace indices; retain its order.
-        out.sort_unstable_by(|a, b| a.cmp(b));
+        out.sort_unstable();
         out.dedup();
         out
     }
@@ -1477,8 +1477,8 @@ fn changed_nets(snap_t: &[Trace], snap_v: &[Via], board: &OBoard) -> Vec<i32> {
         // New adapter containers: iterate BTreeMap values in net order to
         // canonicalise each multiset; duplicates are retained.
         for (traces, vias) in out.values_mut() {
-            traces.sort_unstable_by(|a, b| a.cmp(b));
-            vias.sort_unstable_by(|a, b| a.cmp(b));
+            traces.sort_unstable();
+            vias.sort_unstable();
         }
         out
     }

@@ -127,7 +127,7 @@ impl Gamut {
     /// How `picture`'s colours (linear) print their lightness.
     pub fn tone(&self, picture: &[Rgb]) -> Tone {
         let mut ls: Vec<f32> = picture.iter().map(|c| oklab::oklab(c.map(|x| x.clamp(0.0, 1.0)))[0]).collect();
-        ls.sort_by(|a, b| a.total_cmp(b));
+        ls.sort_by(f32::total_cmp);
         let at = |q: f64| ls.get(((ls.len().max(1) - 1) as f64 * q).round() as usize).copied();
         let (black, white) = (at(OUTLIERS).unwrap_or(0.0), at(1.0 - OUTLIERS).unwrap_or(1.0));
         // a picture that fits moves in whole; a wider one stays where it is and is eased

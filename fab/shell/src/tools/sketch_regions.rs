@@ -263,7 +263,7 @@ pub fn interior_anchor(outer: &[[f64; 2]], holes: &[Vec<[f64; 2]>]) -> [f64; 2] 
                 }
             }
         }
-        xs.sort_by(|a, b| a.total_cmp(b));
+        xs.sort_by(f64::total_cmp);
         for pair in xs.chunks_exact(2) {
             let w = pair[1] - pair[0];
             if w > 1e-6 {
@@ -551,7 +551,7 @@ fn refine_circle_members(members: &[(&SketchSpline, Vec<[f64; 2]>)]) -> Vec<Vec<
                     angles.push(a);
                 }
             }
-            angles.sort_by(|a, b| a.total_cmp(b));
+            angles.sort_by(f64::total_cmp);
             angles
                 .into_iter()
                 .map(|a| [c[0] + r * a.cos(), c[1] + r * a.sin()])
@@ -647,7 +647,7 @@ fn build_cluster(cluster_idx: usize, z: f64, zk: i64, members: &[(&SketchSpline,
         let mut ts = std::mem::take(&mut splits[i]);
         ts.push(0.0);
         ts.push(1.0);
-        ts.sort_by(|a, b| a.total_cmp(b));
+        ts.sort_by(f64::total_cmp);
         let mut uniq: Vec<f64> = Vec::with_capacity(ts.len());
         for t in ts {
             if uniq.last().is_none_or(|&prev| (t - prev).abs() > 1e-6) {

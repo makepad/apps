@@ -51,7 +51,7 @@ fn grid_cell(tris: &[TriRec]) -> f64 {
         return PROJECTED_CELL_M;
     }
     let mid = extents.len() / 2;
-    let (_, median, _) = extents.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+    let (_, median, _) = extents.select_nth_unstable_by(mid, f64::total_cmp);
     (*median * 2.0).clamp(MIN_CELL_M, PROJECTED_CELL_M)
 }
 

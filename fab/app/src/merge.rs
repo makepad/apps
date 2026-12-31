@@ -1049,7 +1049,7 @@ pub fn compose_plan(
         round_mm((lo[2] + hi[2]) * 0.5),
     ];
     let mut spans = [(hi[0] - lo[0]).abs(), (hi[1] - lo[1]).abs(), (hi[2] - lo[2]).abs()];
-    spans.sort_by(|a, b| a.total_cmp(b));
+    spans.sort_by(f64::total_cmp);
     let max_bevel = round_mm((spans[1] * 0.5).max(spans[0] * 0.95).clamp(4.0, 200.0));
 
     // Inline every source operand into a scoped Splash helper function.
@@ -1312,7 +1312,7 @@ pub fn surface_extrude_many_plan(
         round_mm((lo[2] + hi[2]) * 0.5),
     ];
     let mut spans = [(hi[0] - lo[0]).abs(), (hi[1] - lo[1]).abs(), (hi[2] - lo[2]).abs()];
-    spans.sort_by(|a, b| a.total_cmp(b));
+    spans.sort_by(f64::total_cmp);
     let max_bevel = round_mm((spans[1] * 0.5).max(spans[0] * 0.95).clamp(4.0, 200.0));
 
     let inlined = inline_brep_operand(target_inst, &solid.id, 1)?;

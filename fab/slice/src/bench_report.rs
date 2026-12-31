@@ -206,7 +206,7 @@ impl fmt::Display for Report {
                 *by.entry(&s.what).or_default() += s.ns;
             }
             let mut by: Vec<(String, u64)> = by.into_iter().map(|(w, ns)| (w.to_string(), ns)).collect();
-            by.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            by.sort_by(longest_first);
             writeln!(f, "  critical path {:.1} ms: {}", ms(self.path_ns), causes(&by))?;
             let step = |s: &Step| if s.count > 1 { format!("{} x{} {:.1}", s.what, s.count, ms(s.ns)) } else { format!("{} {:.1}", s.what, ms(s.ns)) };
             let chain: Vec<String> = if self.path.len() <= 12 {
@@ -418,7 +418,7 @@ fn idle(spans: &[&Span], all: &[Span], by_id: &HashMap<u64, &Span>, cap: usize, 
     stalls.truncate(3);
     out.stalls = stalls;
     out.causes = causes.into_iter().collect();
-    out.causes.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    out.causes.sort_by(longest_first);
     out
 }
 
@@ -483,6 +483,11 @@ fn stage_costs(spans: &[Span]) -> Vec<StageCost> {
     let mut out: Vec<StageCost> = by.into_iter().map(|((part, stage, device), (ns, layers))| StageCost { part, stage, device, ns, layers: layers.len() }).collect();
     out.sort_by(|a, b| (a.part, rank(a.stage), a.stage, a.device).cmp(&(b.part, rank(b.stage), b.stage, b.device)));
     out
+}
+
+/// `(cause, time)`, the longest first.
+fn longest_first(a: &(String, u64), b: &(String, u64)) -> std::cmp::Ordering {
+    b.1.cmp(&a.1).then(a.0.cmp(&b.0))
 }
 
 #[cfg(test)]

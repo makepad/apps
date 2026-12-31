@@ -108,24 +108,30 @@ impl Costmap {
         room
     }
 
-    /// How far a place is from the nearest known drop within the distance that is kept from one: measured from
-    /// the place itself to the drop's cell, so it still shrinks where `cliff_room` has no less to tell.
-    fn cliff_gap(&self, at: [f32; 2]) -> f32 {
+    /// True if `to` lies within `CLIFF_KEEP` of any known drop cell and is strictly closer to
+    /// that individual drop cell than `from` is (so a nearer rear cliff never masks approaching
+    /// a forward cliff, and no tolerance permits creeping closer to a drop).
+    fn nears_any_cliff(&self, from: [f32; 2], to: [f32; 2]) -> bool {
         const REACH: isize = (CLIFF_KEEP / CELL_M) as isize + 1;
-        let Some(middle) = self.cell(at) else { return 0. };
+        let Some(middle) = self.cell(to) else { return true };
         let (cx, cy) = ((middle % ACROSS) as isize, (middle / ACROSS) as isize);
-        let mut gap = f32::INFINITY;
+        let cell_dist = |p: [f32; 2], place: [f32; 2]| {
+            let [dx, dy] = [0, 1].map(|i| ((place[i] - p[i]).abs() - CELL_M * 0.5).max(0.));
+            dx.hypot(dy)
+        };
         for y in (cy - REACH).max(0)..=(cy + REACH).min(ACROSS as isize - 1) {
             for x in (cx - REACH).max(0)..=(cx + REACH).min(ACROSS as isize - 1) {
                 let cell = y as usize * ACROSS + x as usize;
                 if self.ground[cell] == Ground::Cliff {
                     let place = self.place(cell);
-                    let [dx, dy] = [0, 1].map(|i| ((place[i] - at[i]).abs() - CELL_M * 0.5).max(0.));
-                    gap = gap.min(dx.hypot(dy));
+                    let to_gap = cell_dist(to, place);
+                    if to_gap < CLIFF_KEEP && to_gap < cell_dist(from, place) {
+                        return true;
+                    }
                 }
             }
         }
-        gap
+        false
     }
 
     /// Reads everything anew at the next refresh: the map has dropped some of what this was read from.
@@ -926,7 +932,7 @@ impl Navigator {
             None => map.costmap.room(place),
             Some(spared) => map.costmap.obstacle_room(place, spared),
         };
-        let (here, cliff_here, gap_here) = (room_at(at), map.costmap.cliff_room(at), map.costmap.cliff_gap(at));
+        let (here, cliff_here) = (room_at(at), map.costmap.cliff_room(at));
         let meets_cliff = map.costmap.meets_cliff(&map.stance);
         // Once it peeks, it wants to know a little more than the next step.
         let reach = if self.peeking.0.is_some() { 0.36 } else { 0.24 };
@@ -934,8 +940,9 @@ impl Navigator {
             let far = i as f32 * CELL_M * 0.5;
             let next = [0, 1].map(|axis| at[axis] + ahead[axis] * far);
             let nears = |room: f32, here: f32| room < 0. && room < here - 0.005;
-            // However near a drop it is already, the next step goes neither onto it nor nearer to it.
-            if meets_cliff || nears(room_at(next), here) || nears(map.costmap.cliff_room(next), cliff_here) || nears(map.costmap.cliff_gap(next) - CLIFF_KEEP, gap_here - CLIFF_KEEP) {
+            let cliff_next = map.costmap.cliff_room(next);
+            // However near a drop it is already, the next step goes neither onto it nor nearer to any drop.
+            if meets_cliff || nears(room_at(next), here) || (cliff_next < 0. && cliff_next < cliff_here) || map.costmap.nears_any_cliff(at, next) {
                 self.planned = None;
                 let is_over = self.waiting.lasts(now) > WAIT;
                 return Some(if is_over { self.ended(Outcome::Blocked) } else { Steering { phase: Phase::Walk, ..Steering::default() } });
@@ -1195,6 +1202,35 @@ mod tests {
         assert!(world.voxels.cell([0.17, 0.01, 0.05]).is_some_and(|cell| cell.hits >= 2), "the ball is still there");
         assert!(world.costmap.cliff_room([0.14, 0.02]) < 0.);
         assert_eq!(Navigator::default().guard(&world, 0., ball).map(|steering| steering.phase), Some(Phase::Walk));
+    }
+
+    #[test]
+    fn approaching_any_individual_drop_is_blocked_without_slack() {
+        // Counterexample 1: [0.02, 0.02] heading 0, drop at [0.05, 0.09] shrinks clearance from 63.25 mm to 60 mm.
+        let mut world = floor_but(|_, _| false);
+        (0..12).for_each(|_| look_down(&mut world.voxels, 0.05, 0.09, -0.6));
+        world.costmap.refresh(&world.voxels, [0.; 2]);
+        assert_eq!(world.costmap.ground([0.05, 0.09]), Ground::Cliff);
+        world.stance = Stance { at: [0.02, 0.02], yaw: 0., eye_height: 0.2 };
+        assert_eq!(Navigator::default().guard(&world, 0., None).map(|s| s.phase), Some(Phase::Walk));
+
+        // Counterexample 2: [0.01, 0.01] heading 0, rear cliff at [-0.01, 0.01] must NOT mask forward cliff at [0.17, 0.01].
+        let mut world = floor_but(|_, _| false);
+        for drop in [[-0.01, 0.01], [0.17, 0.01]] {
+            (0..12).for_each(|_| look_down(&mut world.voxels, drop[0], drop[1], -0.6));
+        }
+        world.costmap.refresh(&world.voxels, [0.; 2]);
+        assert_eq!(world.costmap.ground([-0.01, 0.01]), Ground::Cliff);
+        assert_eq!(world.costmap.ground([0.17, 0.01]), Ground::Cliff);
+        world.stance = Stance { at: [0.01, 0.01], yaw: 0., eye_height: 0.2 };
+        assert_eq!(Navigator::default().guard(&world, 0., None).map(|s| s.phase), Some(Phase::Walk));
+
+        // Walking away from a single rear cliff with clear floor ahead remains allowed.
+        let mut world = floor_but(|_, _| false);
+        (0..12).for_each(|_| look_down(&mut world.voxels, -0.01, 0.01, -0.6));
+        world.costmap.refresh(&world.voxels, [0.; 2]);
+        world.stance = Stance { at: [0.01, 0.01], yaw: 0., eye_height: 0.2 };
+        assert_eq!(Navigator::default().guard(&world, 0., None), None);
     }
 
     #[test]

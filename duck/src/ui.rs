@@ -53,7 +53,7 @@ script_mod! {
                             state := Label{height: Fit padding: 0. margin: 0. text: "Idle" draw_text +: {text_style: theme.font_bold{font_size: 10.5}}}
                         }
                         source := Tabs{options: ["Sim 500 Hz" "MakepadOS Link"]}
-                        host := TextInput{width: 190 height: 32 margin: 0. empty_text: "Robot's host:port" draw_text.text_style.font_size: 11}
+                        host := TextInput{width: 170 height: 32 margin: 0. empty_text: "Robot's host:port" draw_text.text_style.font_size: 11}
                         connect := Action{width: 98 text: "Connect"}
                         vitals := Info{}
                     }
@@ -95,6 +95,10 @@ script_mod! {
                                         picture := Action{width: Fill text: "Save picture"}
                                         listen := Action{width: Fill text: "Listen to robot"}
                                     }
+                                }
+                                policy_tools := Row{
+                                    policies := Info{}
+                                    load_models := Action{height: 28 text: "Reload"}
                                 }
                                 gauges := DuckGauges{}
                                 pose := View{

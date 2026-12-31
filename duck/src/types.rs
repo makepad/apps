@@ -28,6 +28,8 @@ pub enum FallRecoveryBadge {
     /// Standing, or ready to; the fall guard watches.
     #[default]
     Armed,
+    /// Nobody watches for falls: it is not standing yet, or goes over on purpose.
+    Disarmed,
     /// On its way down, its joints already soft.
     Falling,
     Limp,
@@ -45,6 +47,7 @@ impl FallRecoveryBadge {
     pub fn name(self) -> &'static str {
         match self {
             Self::Armed => "standing",
+            Self::Disarmed => "not guarded",
             Self::Falling => "falling",
             Self::Limp => "limp",
             Self::PoseRamp | Self::StandUpRetry(_) => "getting up",

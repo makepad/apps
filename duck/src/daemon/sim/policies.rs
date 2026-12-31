@@ -28,13 +28,13 @@ const ENABLE_GAIN: u16 = (200. * SUPPLY) as u16;
 /// How fast the joints go to the resting pose before the policy has them, rad/s, and the gain there.
 const IDLE_RAD_S: f32 = 1.2;
 const IDLE_GAIN: u16 = 160;
+/// How often a joint is asked in one control step. One that is silent stops the duck in that very step,
+/// so on a line that loses packets the usual three tries are too few.
+const ATTEMPTS: u32 = 8;
 /// What the walking policy is asked for on its way to a place, in m/s and rad/s. Below about 0.25 m/s
 /// and 1.2 rad/s it stands where it is.
 const WALK_M_S: f32 = 0.4;
 const TURN_RAD_S: f32 = 1.2;
-/// Control steps in a row that a joint may stay silent, as in the built-in brain. Its last reading
-/// stands in until then.
-const LOST_AFTER_STEPS: u32 = 5;
 
 /// The one that everything else hands back to: it walks, stands and gets up.
 const WALK: &str = "velstand";
@@ -132,9 +132,8 @@ pub struct PolicyDuck {
     asked_up: bool,
     /// Something failed. It lasts until Init, or until the duck is asked to get up and all is well.
     stop: Option<StopCause>,
-    /// The joints' last readings, and for how many steps some joint has not answered.
+    /// The joints' last readings.
     joints: [JointReading; JOINTS],
-    silent_steps: u32,
     walks: bool,
     eval_us: f32,
 }
@@ -143,14 +142,13 @@ impl PolicyDuck {
     pub fn new(loaded: Loaded) -> Result<Self, DxlError> {
         let (simulator, bus) = Self::fresh()?;
         Ok(Self {
+            joints: found(&simulator),
             simulator, bus, loaded,
-            fall: LimpFallController::default(),
+            fall: watching(),
             power: Power::Stand,
             torque: true,
             asked_up: false,
             stop: None,
-            joints: Default::default(),
-            silent_steps: 0,
             walks: false,
             eval_us: 0.,
         })
@@ -161,25 +159,22 @@ impl PolicyDuck {
         let (body, simulator) = (alpha::body(), alpha::init_sim(Physics::default()));
         let (servos, beak) = (body.servos(), body.beak_servo());
         let mut transport = MockServoBus::new(servos.iter().chain([&beak]).map(|servo| servo.id));
-        for (servo, angle) in servos.iter().zip(simulator.angles) {
-            transport.set_joint(servo, JointReading { position_rad: angle as f32, ..Default::default() });
-        }
+        servos.iter().zip(found(&simulator)).for_each(|(servo, reading)| transport.set_joint(servo, reading));
         transport.set_joint(&beak, JointReading::default());
         let mut bus = ServoBus::new(transport, servos).with_beak(beak);
         bus.fast_sync_read = true;
+        bus.attempts = ATTEMPTS;
         bus.enable(ENABLE_GAIN)?;
         Ok((simulator, bus))
     }
 
-    /// Whether the duck may push now, going by this step's answers. One that is missing is made up for
-    /// by the joint's last for a few steps.
+    /// Whether the duck may push now, going by this step's answers alone: a joint's last reading says
+    /// nothing of whether it is still there.
     fn safety(&mut self, readings: &[Option<JointReading>; JOINTS], servo_fault: bool, e_stop: bool) -> RecoverySafety {
-        self.silent_steps = if readings.iter().all(Option::is_some) { 0 } else { self.silent_steps.saturating_add(1) };
         for (joint, reading) in self.joints.iter_mut().zip(readings) {
             *joint = reading.unwrap_or(*joint);
         }
-        let known = if self.silent_steps < LOST_AFTER_STEPS { self.joints.map(Some) } else { *readings };
-        RecoverySafety::new(self.simulator.time_us(), &self.simulator.imu(), &known, e_stop, servo_fault)
+        RecoverySafety::new(self.simulator.time_us(), &self.simulator.imu(), readings, e_stop, servo_fault)
     }
 
     fn cause(&self, safety: RecoverySafety) -> StopCause {
@@ -219,8 +214,7 @@ impl PolicyDuck {
             Ok(readings) => readings,
             // Someone still talks on the line. Nothing may be sent into that, and nothing is known.
             Err(DxlError::BusBusy) => {
-                let safety = self.safety(&[None; JOINTS], false, wish.e_stop);
-                if !safety.joints_ok {
+                if self.power != Power::Limp {
                     self.stop.get_or_insert(StopCause::ServoLost);
                 }
                 return Ok(Notice::None);
@@ -272,6 +266,12 @@ impl PolicyDuck {
         Ok(notice)
     }
 
+    /// The servos stop pushing now, whatever becomes of the packet that tells them.
+    fn cut_torque(&mut self) {
+        self.torque = false;
+        self.bus.transport.cut_torque();
+    }
+
     fn send(&mut self, goals: Option<PolicyGoals>, beak: f32) -> Result<(), DxlError> {
         let Some(PolicyGoals { goals, gain }) = goals else {
             // Every step: nothing confirms it.
@@ -291,6 +291,18 @@ impl PolicyDuck {
         self.bus.move_joints(&goals, CONTROL_PERIOD)?;
         self.bus.write_beak(beak, CONTROL_PERIOD)
     }
+}
+
+/// The joints as the simulator has them.
+fn found(simulator: &Simulator) -> [JointReading; JOINTS] {
+    simulator.angles.map(|angle| JointReading { position_rad: angle as f32, ..Default::default() })
+}
+
+/// The fall watch of a duck that was just put on its feet.
+fn watching() -> LimpFallController {
+    let mut fall = LimpFallController::default();
+    fall.arm();
+    fall
 }
 
 /// The command as the policies take it, inside what the robot's neck and trunk can do.
@@ -356,8 +368,8 @@ impl Body for PolicyDuck {
     fn stand_anew(&mut self) -> Result<(), DxlError> {
         (self.simulator, self.bus) = Self::fresh()?;
         (self.power, self.torque, self.asked_up, self.stop) = (Power::Stand, true, false, None);
-        (self.joints, self.silent_steps, self.walks) = (Default::default(), 0, false);
-        self.fall = LimpFallController::default();
+        (self.joints, self.walks) = (found(&self.simulator), false);
+        self.fall = watching();
         self.loaded.set.restart();
         Ok(())
     }
@@ -383,6 +395,9 @@ impl Body for PolicyDuck {
     fn relax(&mut self) {
         (self.power, self.asked_up) = (Power::Limp, false);
         self.fall.disarm();
+        // At once, also while the clock stands still. A port that fails is told again in every step.
+        _ = self.bus.release();
+        self.cut_torque();
     }
 
     fn stand_up(&mut self) -> Notice {
@@ -408,6 +423,9 @@ impl Body for PolicyDuck {
         let began_us = self.bus.transport.elapsed_us;
         let result = self.control(wish);
         self.bus.stats.bus_load_pct = (self.bus.transport.elapsed_us - began_us) as f32 * 1e-4 / CONTROL_PERIOD;
+        if self.stop.is_some() || self.power == Power::Limp {
+            self.cut_torque();
+        }
         self.simulator.run_servos(&mut self.bus.transport, &self.bus.joints, self.bus.beak.as_ref());
         // After an error of the port the servos' own watchdog lets them go.
         result.unwrap_or(Notice::ServoFault)
@@ -436,7 +454,8 @@ impl Body for PolicyDuck {
             FallRecoveryState::StandUpWatch { retries_used, .. } => FallRecoveryBadge::StandUpRetry(retries_used + 1),
             FallRecoveryState::Parked { .. } => FallRecoveryBadge::Parked,
             FallRecoveryState::Stopped => FallRecoveryBadge::Stopped,
-            FallRecoveryState::Disarmed | FallRecoveryState::Armed => FallRecoveryBadge::Armed,
+            FallRecoveryState::Disarmed => FallRecoveryBadge::Disarmed,
+            FallRecoveryState::Armed => FallRecoveryBadge::Armed,
         };
         let active = self.loaded.set.active();
         let policy = PolicyStatus { active: Some(file_of(active)), loaded: self.loaded.fit, refused: self.loaded.refused, eval_us: self.eval_us };

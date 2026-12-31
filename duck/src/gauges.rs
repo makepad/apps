@@ -204,6 +204,7 @@ impl DuckGauges {
         at = self.fact(cx, at, "Stopped", format_args!("{}", stop_words(&s)));
         at = match s.recovery {
             FallRecoveryBadge::Armed => self.fact(cx, at, "Fall guard", format_args!("armed")),
+            FallRecoveryBadge::Disarmed => self.fact(cx, at, "Fall guard", format_args!("off until it stands")),
             FallRecoveryBadge::Falling => self.fact(cx, at, "Fall guard", format_args!("falling, joints soft")),
             FallRecoveryBadge::Stopped => self.fact(cx, at, "Fall guard", format_args!("stopped")),
             FallRecoveryBadge::Limp => self.fact(cx, at, "Fall guard", format_args!("limp")),

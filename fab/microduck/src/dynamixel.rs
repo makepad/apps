@@ -1282,6 +1282,11 @@ impl MockServoBus {
         }
     }
 
+    /// Takes every servo's torque off, without a packet that could be lost.
+    pub fn cut_torque(&mut self) {
+        self.servos.iter_mut().for_each(|servo| servo.set(register::TORQUE_ENABLE, [0]));
+    }
+
     /// The servos whose cables are out, as [`Self::set_disconnected`] takes them.
     pub fn disconnected_mask(&self) -> u32 {
         self.servos.iter().filter(|servo| !servo.powered).fold(0, |mask, servo| mask | 1 << (servo.id - 1))

@@ -215,7 +215,7 @@ impl SimTransport {
                     let drops = self.duck.bus().transport.drop_per_mille;
                     self.duck = duck;
                     self.duck.bus_mut().transport.drop_per_mille = drops;
-                    self.reset();
+                    self.start_over();
                     if self.duck.state().policy.active.is_none() {
                         self.snapshot.notice = Notice::NoPolicies;
                     }
@@ -254,6 +254,11 @@ impl SimTransport {
             self.snapshot.notice = Notice::ServoFault;
         }
         self.duck.bus_mut().transport.drop_per_mille = drops;
+        self.start_over();
+    }
+
+    /// All around a duck that was just put on its feet. A stop that holds takes its torque off again.
+    fn start_over(&mut self) {
         self.feet = self.duck.simulator().foot_contacts();
         self.world = SimWorld::default();
         (self.head, self.body, self.beak) = ([0.; 4], [0.; 3], 0.);
@@ -351,15 +356,17 @@ impl SimTransport {
 
     /// Does what the screen asked for since the last time. Returns whether it asked for anything.
     fn take_commands(&mut self, ends: &mut Ends) -> bool {
-        let mut changed = ends.take_emergency_stop();
-        if changed {
-            self.emergency_stop();
-        }
-        while let Some(command) = ends.commands.pop() {
+        let mut changed = false;
+        loop {
+            // Before each command and after the last: reading the policies takes long enough to press it.
+            if ends.take_emergency_stop() {
+                changed = true;
+                self.emergency_stop();
+            }
+            let Some(command) = ends.commands.pop() else { return changed };
             changed = true;
             self.command(command);
         }
-        changed
     }
 
     /// One turn of the clock. Paused, only what a command changed is shown anew, so that a resting
@@ -411,6 +418,7 @@ mod tests {
     use crate::test_alloc::measured;
     use crate::daemon::channels;
     use crate::types::{Emotion, Stick};
+    use fab_microduck::cad::Joint;
     use fab_microduck::imu::projected_gravity;
     use fab_microduck::policy_set::observation61;
     use fab_microduck::JOINTS;
@@ -443,7 +451,8 @@ mod tests {
     }
 
     /// An ONNX file of one layer from `inputs` numbers to the joints: the standing pose, with the ankles
-    /// held against leaning and pitching. It keeps its balance, and can neither walk nor get up.
+    /// held against leaning and pitching. It keeps its balance, and can neither walk nor get up. It
+    /// looks to the side by the forward speed that it is asked for.
     fn balancing(inputs: u8) -> Vec<u8> {
         fn varint(mut value: usize, out: &mut Vec<u8>) {
             while value >= 0x80 {
@@ -463,6 +472,9 @@ mod tests {
         let mut values = vec![0f32; usize::from(inputs) * JOINTS];
         for (input, gain) in [(observation61::GRAVITY, 0.7), (observation61::GYRO + 1, 0.1)] {
             (values[input * JOINTS + 4], values[input * JOINTS + 13]) = (gain, -gain);
+        }
+        if usize::from(inputs) == observation61::SIZE {
+            values[observation61::COMMAND * JOINTS + 7] = 1.;
         }
         let values: Vec<u8> = values.into_iter().flat_map(f32::to_le_bytes).collect();
         // Two sizes, float32, a name and the weights.
@@ -619,7 +631,101 @@ mod tests {
 
     fn has_torque(sim: &SimTransport) -> bool {
         let bus = sim.duck.bus();
-        (0..15).any(|i| bus.joints.get(i).is_some_and(|servo| bus.transport.goal(servo).is_some()))
+        bus.joints.iter().chain(&bus.beak).any(|servo| bus.transport.goal(servo).is_some())
+    }
+
+    #[test]
+    fn a_stop_takes_the_torque_off_without_the_clock_or_the_wire() {
+        let models = Models::new("torque", &[("velstand", &balancing(61))]);
+        for folder in [PathBuf::new(), models.0.clone()] {
+            for drops in [0, 1000] {
+                let mut sim = SimTransport::new(Arc::default(), folder.clone()).unwrap();
+                run(&mut sim, 25);
+                assert!(has_torque(&sim));
+                sim.command(UiCmd::DropPerMille(drops));
+                sim.command(UiCmd::Speed(SimSpeed::Paused));
+                sim.emergency_stop();
+                assert!(!has_torque(&sim), "before any step");
+                for command in [UiCmd::Reset, UiCmd::LoadModels, UiCmd::Enable, UiCmd::Skill(SkillRequest::StandUp)] {
+                    sim.command(command);
+                    sim.turn(true);
+                    assert!(!has_torque(&sim) && sim.snapshot.operator_stop == OperatorStop::Holds, "{command:?}");
+                }
+                // Nor in any step after, and nothing turns the joints but the fall.
+                for _ in 0..20 {
+                    sim.step();
+                    assert!(!has_torque(&sim));
+                    assert!(sim.duck.simulator().torques.iter().all(|torque| torque.abs() < 0.05), "{:?}", sim.duck.simulator().torques);
+                }
+                // Stopped and taken back while paused, it takes its torque up again.
+                sim.command(UiCmd::DropPerMille(0));
+                [UiCmd::Reset, UiCmd::Init, UiCmd::Enable].into_iter().for_each(|command| sim.command(command));
+                run(&mut sim, 100);
+                assert_eq!((sim.snapshot.mode, sim.snapshot.stop), (DuckMode::Stand, None));
+                // A stop of its own: nothing answers any more, nor hears that it is to let go.
+                sim.command(UiCmd::DropPerMille(1000));
+                run(&mut sim, 10);
+                assert!(sim.snapshot.stop.is_some() && !has_torque(&sim), "{:?}", sim.snapshot.stop);
+            }
+        }
+    }
+
+    #[test]
+    fn it_does_not_get_up_on_old_readings() {
+        let models = Models::new("fresh", &[("velstand", &balancing(61))]);
+        for steps in [0, 25] {
+            let mut sim = models.sim();
+            run(&mut sim, steps);
+            sim.command(UiCmd::ToggleServo(4));
+            sim.command(UiCmd::Skill(SkillRequest::StandUp));
+            for _ in 0..10 {
+                sim.step();
+                assert!(sim.snapshot.stop.is_some() && !sim.snapshot.recovery.is_getting_up() && !has_torque(&sim), "{:?}", sim.snapshot.recovery);
+            }
+            assert_eq!(sim.snapshot.notice, Notice::ServoFault);
+            // Back again, all is well.
+            sim.command(UiCmd::ToggleServo(4));
+            sim.step();
+            sim.command(UiCmd::Skill(SkillRequest::StandUp));
+            sim.step();
+            assert!(sim.snapshot.recovery.is_getting_up());
+        }
+    }
+
+    #[test]
+    fn falls_are_watched_for_as_soon_as_it_was_put_on_its_feet() {
+        let models = Models::new("armed", &[("velstand", &balancing(61))]);
+        for command in [UiCmd::Reset, UiCmd::LoadModels] {
+            let mut sim = models.sim();
+            run(&mut sim, 25);
+            sim.command(command);
+            sim.turn(true);
+            assert_eq!(sim.snapshot.recovery, FallRecoveryBadge::Armed);
+            sim.command(UiCmd::DropFront);
+            run_until(&mut sim, 60, |badge| badge == FallRecoveryBadge::Falling);
+            run_until(&mut sim, 200, |badge| badge == FallRecoveryBadge::PoseRamp);
+            // Init leaves it to whoever pressed it.
+            sim.command(UiCmd::Init);
+            sim.step();
+            assert_eq!(sim.snapshot.recovery, FallRecoveryBadge::Disarmed);
+        }
+    }
+
+    #[test]
+    fn the_pads_full_speed_reaches_the_policy() {
+        let models = Models::new("drive", &[("velstand", &balancing(61))]);
+        let look = |speed: f32| {
+            let mut sim = models.sim();
+            for _ in 0..10 {
+                sim.command(drive(speed));
+                run(&mut sim, 10);
+            }
+            assert_eq!(sim.snapshot.mode, if speed == 0. { DuckMode::Stand } else { DuckMode::Walk });
+            sim.snapshot.servo_health[Joint::HeadYaw as usize].goal_rad
+        };
+        let [still, slow, full] = [0., 0.2, crate::SIM_SPEEDS[0]].map(look);
+        assert!((slow - still).abs() > 0.05, "{still}, {slow}");
+        assert!(((full - still) / (slow - still) - 2.).abs() < 0.05, "{still}, {slow}, {full}: not cut to less");
     }
 
     #[test]
@@ -738,7 +844,8 @@ mod tests {
 
     #[test]
     fn the_drawn_duck_stays_up_at_the_pads_full_speeds() {
-        for speeds in [[crate::FORWARD_M_S, 0., 0.], [-crate::FORWARD_M_S, 0., 0.], [0., crate::SIDEWAYS_M_S, 0.], [0., 0., crate::TURN_RAD_S], [crate::FORWARD_M_S, crate::SIDEWAYS_M_S, crate::TURN_RAD_S]] {
+        let [forward, sideways, turn] = crate::SIM_SPEEDS;
+        for speeds in [[forward, 0., 0.], [-forward, 0., 0.], [0., sideways, 0.], [0., 0., turn], crate::SIM_SPEEDS] {
             let mut sim = sim();
             run(&mut sim, 25);
             for _ in 0..25 {

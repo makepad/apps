@@ -137,6 +137,17 @@ impl GaitDuck {
         self.duck.robot.control.controller.offsets = offsets;
     }
 
+    /// [`SimulatedDuck::tick`], but a duck that stopped is let go even when the packet for that is lost.
+    fn tick(&mut self) -> Result<(), DxlError> {
+        let SimulatedDuck { simulator, robot } = &mut self.duck;
+        robot.tick(simulator.time_us(), &simulator.imu())?;
+        if !robot.control.brain.mode().has_torque() {
+            robot.bus.transport.cut_torque();
+        }
+        simulator.run_servos(&mut robot.bus.transport, &robot.bus.joints, robot.bus.beak.as_ref());
+        Ok(())
+    }
+
     /// Counts the tries to get up. The last one leaves it limp, waiting for a hand.
     fn follow_getting_up(&mut self) -> Notice {
         let Some(steps) = self.getting_up else { return Notice::None };
@@ -208,6 +219,9 @@ impl Body for GaitDuck {
 
     fn relax(&mut self) {
         (self.power, self.getting_up, self.skill) = (Power::Limp, None, None);
+        // At once, also while the clock stands still. A port that fails has stopped the brain.
+        _ = self.duck.robot.release();
+        self.bus_mut().transport.cut_torque();
     }
 
     /// Only from a fall: another stop has a cause that getting up does not mend.
@@ -261,7 +275,7 @@ impl Body for GaitDuck {
         };
         // Refused only for a number that is not finite, and then the last command stays in force.
         let now_us = self.duck.simulator.time_us();
-        let failed = self.duck.robot.control.brain.command(command, now_us).is_err() || self.duck.tick().is_err();
+        let failed = self.duck.robot.control.brain.command(command, now_us).is_err() || self.tick().is_err();
         match self.follow_getting_up() {
             Notice::None if failed => Notice::ServoFault,
             notice => notice,

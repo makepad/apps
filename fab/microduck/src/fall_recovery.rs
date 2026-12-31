@@ -157,6 +157,13 @@ impl LimpFallController {
         }
     }
 
+    /// Falls are watched for from the next step on, without the wait: the duck was just put on its feet.
+    pub fn arm(&mut self) {
+        if self.state == FallRecoveryState::Disarmed {
+            self.enter(FallRecoveryState::Armed);
+        }
+    }
+
     /// Asked to: stands up from wherever it lies, its joints at these angles, with all its tries. The
     /// only way out of a stop. False, and nothing changes, while it is not safe.
     #[must_use]

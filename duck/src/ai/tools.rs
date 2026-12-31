@@ -1,0 +1,764 @@
+//! The twelve things the model can do with the duck: what it is told about them, how its calls are
+//! read, and how they are carried out one after the other.
+//!
+//! Nothing here reaches the duck by itself. The [`Runner`] hands out [`Act`]s, which the app does
+//! as if the operator had asked for them. Moving is refused while the operator's stop holds.
+use crate::audio::Call;
+use crate::link::SkillRequest;
+use crate::types::{tof_is_usable, DuckSnapshot, DuckSource, Emotion, Notice, OperatorStop, Stick, UiCmd};
+use fab_microduck::behavior::StopCause;
+use makepad_ai_hub::local_llm::ToolSpec;
+use makepad_strict_json::{obj, parse, s, Value};
+use std::collections::VecDeque;
+
+pub const STOPPED: &str = "refused: operator E-STOP is active";
+/// The longest text of one `say`, in characters: half a minute of speech.
+const SAY_CHARS: usize = 400;
+/// How often a walk is told again, s: well inside the duck's own deadman.
+const DRIVE_EVERY: f64 = 0.05;
+/// How long the duck has to object to a command, s.
+const SETTLE: f64 = 0.3;
+/// How long a picture may take, s, and how long after one the next is taken.
+const LOOK: f64 = 3.;
+const LOOK_EVERY: f64 = 1.5;
+
+/// A call that was read and is within the duck's limits.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ToolCall {
+    Status,
+    Look,
+    /// Forward, left (m/s), turning left (rad/s), and for how long (s).
+    Walk([f32; 3], f32),
+    Stop,
+    Head([f32; 4]),
+    BodyPose([f32; 3]),
+    Emotion(Emotion),
+    Skill(SkillRequest),
+    Lamp([u8; 3]),
+    Sound(Call),
+    Say(String),
+    EmergencyStop,
+}
+
+const EMOTIONS: [(&str, Emotion); 6] = [
+    ("neutral", Emotion::Neutral), ("happy", Emotion::Happy), ("curious", Emotion::Curious),
+    ("alert", Emotion::Alert), ("excited", Emotion::Excited), ("sleepy", Emotion::Sleepy),
+];
+const SKILLS: [(&str, SkillRequest); 6] = [
+    ("stand_up", SkillRequest::StandUp), ("sit_toggle", SkillRequest::SitToggle), ("ground_pick", SkillRequest::GroundPick),
+    ("kick_left", SkillRequest::KickLeft), ("kick_right", SkillRequest::KickRight), ("roulade", SkillRequest::Roulade),
+];
+const CALLS: [(&str, Call); 4] = [("quack", Call::Quack), ("chirp", Call::Chirp), ("trill", Call::Trill), ("squawk", Call::Squawk)];
+
+/// Name, description, and the parameters' JSON schema: its properties and which are required.
+const TOOLS: [(&str, &str, &str, &str); 12] = [
+    ("duck_status", "How the duck is now: mode, E-STOP, battery, servo temperatures, tilt, and the nearest obstacle ahead.", "", ""),
+    ("look_camera", "Takes a picture with the camera in the duck's head and shows it to you.", "", ""),
+    ("walk", "Walks at a steady speed for a while, then stops by itself; answers when it has stopped. Speeds left out are 0.",
+        r#""vx":{"type":"number","description":"forward, m/s, -0.45 to 0.45"},"vy":{"type":"number","description":"to the left, m/s, -0.25 to 0.25"},"yaw_rate":{"type":"number","description":"turning left, rad/s, -1.2 to 1.2"},"duration_s":{"type":"number","description":"seconds, at most 4"}"#, r#""duration_s""#),
+    ("stop", "Stops walking at once, also a walk called just before. A walk ends by itself, so this is only for cutting one short.", "", ""),
+    ("look_head", "Turns the head there and keeps it there, angles in rad. Angles left out are 0, which is straight ahead.",
+        r#""neck_yaw":{"type":"number","description":"the neck, -0.52 to 0.52"},"head_pitch":{"type":"number","description":"positive looks down, -0.52 to 0.52"},"head_yaw":{"type":"number","description":"positive looks left, -0.87 to 0.87"},"head_roll":{"type":"number","description":"tilts the head, -0.43 to 0.43"}"#, ""),
+    ("set_body_pose", "Leans or lowers the body while standing, and keeps it so. What is left out is 0, the resting stance.",
+        r#""height":{"type":"number","description":"m above rest, -0.03 to 0.008"},"roll":{"type":"number","description":"rad, -0.08 to 0.08"},"pitch":{"type":"number","description":"rad, -0.12 to 0.12"}"#, ""),
+    ("set_emotion", "Shows an emotion with head and beak for a few seconds.", r#""emotion":{"type":"string","enum":["neutral","happy","curious","alert","excited","sleepy"]}"#, r#""emotion""#),
+    ("run_skill", "Starts a trained movement. Says so when the duck cannot do it.", r#""skill":{"type":"string","enum":["stand_up","sit_toggle","ground_pick","kick_left","kick_right","roulade"]}"#, r#""skill""#),
+    ("set_lamp", "Sets the colour of the lamp in the face; all 0 is off.", r#""r":{"type":"integer","description":"0 to 255"},"g":{"type":"integer","description":"0 to 255"},"b":{"type":"integer","description":"0 to 255"}"#, r#""r","g","b""#),
+    ("sound_call", "Makes a duck's sound.", r#""call":{"type":"string","enum":["quack","chirp","trill","squawk"]}"#, r#""call""#),
+    ("say", "Speaks a text aloud now, before your answer is finished. Your answer itself is spoken too: do not repeat it here.", r#""text":{"type":"string","description":"at most 400 characters"}"#, r#""text""#),
+    ("emergency_stop", "Cuts the power of all servos at once; the duck falls limp, this conversation's turn ends, and only the operator can undo it. For danger only.", "", ""),
+];
+
+pub fn specs() -> Vec<ToolSpec> {
+    TOOLS.iter().map(|(name, words, properties, required)| {
+        ToolSpec::new(*name, *words, format!(r#"{{"type":"object","properties":{{{properties}}},"required":[{required}],"additionalProperties":false}}"#))
+    }).collect()
+}
+
+/// The arguments of one call. Each may be used once, and none may be left over.
+struct Args<'a>(Vec<(&'a str, &'a str)>);
+
+impl<'a> Args<'a> {
+    fn take(&mut self, name: &str) -> Result<Option<&'a str>, String> {
+        let Some(at) = self.0.iter().position(|(key, _)| *key == name) else { return Ok(None) };
+        let (_, value) = self.0.swap_remove(at);
+        if self.0.iter().any(|(key, _)| *key == name) {
+            return Err(format!("{name} is given twice"));
+        }
+        Ok(Some(value))
+    }
+
+    fn needed(&mut self, name: &str) -> Result<&'a str, String> {
+        self.take(name)?.ok_or_else(|| format!("{name} is missing"))
+    }
+
+    /// A JSON number, brought within the limits; 0 where it is left out.
+    fn number(&mut self, name: &str, low: f32, high: f32) -> Result<f32, String> {
+        let Some(text) = self.take(name)? else { return Ok(0.) };
+        let value = match parse(text.trim().as_bytes()) {
+            Ok(Value::Int(value)) => value as f64,
+            Ok(Value::F64(value)) if value.is_finite() => value,
+            _ => return Err(format!("{name} must be a number, not {text:?}")),
+        };
+        Ok(value.clamp(low.into(), high.into()) as f32)
+    }
+
+    fn one_of<T: Copy>(&mut self, name: &str, all: &[(&str, T)]) -> Result<T, String> {
+        let word = self.needed(name)?.trim();
+        all.iter().find(|(name, _)| *name == word).map(|(_, value)| *value).ok_or_else(|| {
+            let names: Vec<_> = all.iter().map(|(name, _)| *name).collect();
+            format!("{name} must be one of {}, not {word:?}", names.join(", "))
+        })
+    }
+}
+
+impl ToolCall {
+    /// Reads a call as the hub hands it over: every value is its text.
+    pub fn read(name: &str, args: &[(String, String)]) -> Result<Self, String> {
+        let mut args = Args(args.iter().map(|(key, value)| (key.as_str(), value.as_str())).collect());
+        let call = match name {
+            "duck_status" => Self::Status,
+            "look_camera" => Self::Look,
+            "walk" => {
+                let speeds = [args.number("vx", -0.45, 0.45)?, args.number("vy", -0.25, 0.25)?, args.number("yaw_rate", -1.2, 1.2)?];
+                let given = args.0.iter().any(|(key, _)| *key == "duration_s");
+                let seconds = args.number("duration_s", 0., 4.)?;
+                if !given || seconds <= 0. {
+                    return Err("duration_s must be more than 0".into());
+                }
+                Self::Walk(speeds, seconds)
+            }
+            "stop" => Self::Stop,
+            "look_head" => Self::Head([args.number("neck_yaw", -0.52, 0.52)?, args.number("head_pitch", -0.52, 0.52)?, args.number("head_yaw", -0.87, 0.87)?, args.number("head_roll", -0.43, 0.43)?]),
+            "set_body_pose" => Self::BodyPose([args.number("height", -0.03, 0.008)?, args.number("roll", -0.08, 0.08)?, args.number("pitch", -0.12, 0.12)?]),
+            "set_emotion" => Self::Emotion(args.one_of("emotion", &EMOTIONS)?),
+            "run_skill" => Self::Skill(args.one_of("skill", &SKILLS)?),
+            "set_lamp" => {
+                let mut channel = |name: &str| {
+                    let text = args.needed(name)?;
+                    match parse(text.trim().as_bytes()) {
+                        Ok(Value::Int(value)) => Ok(value.clamp(0, 255) as u8),
+                        _ => Err(format!("{name} must be a whole number, not {text:?}")),
+                    }
+                };
+                Self::Lamp([channel("r")?, channel("g")?, channel("b")?])
+            }
+            "sound_call" => Self::Sound(args.one_of("call", &CALLS)?),
+            "say" => {
+                let text = args.needed("text")?.trim();
+                match text.chars().count() {
+                    0 => return Err("text is empty".into()),
+                    1..=SAY_CHARS => Self::Say(text.into()),
+                    long => return Err(format!("text is too long: {long} of {SAY_CHARS} characters; say it in parts")),
+                }
+            }
+            "emergency_stop" => Self::EmergencyStop,
+            _ => return Err(format!("there is no tool {name:?}")),
+        };
+        match args.0.first() {
+            Some((extra, _)) => Err(format!("{name} takes no {extra}")),
+            None => Ok(call),
+        }
+    }
+
+    /// The duck pushes for this one, so an emergency stop forbids it.
+    pub fn moves(&self) -> bool {
+        matches!(self, Self::Walk(..) | Self::Head(_) | Self::BodyPose(_) | Self::Skill(_))
+    }
+
+    fn name(&self) -> &'static str {
+        TOOLS[match self {
+            Self::Status => 0,
+            Self::Look => 1,
+            Self::Walk(..) => 2,
+            Self::Stop => 3,
+            Self::Head(_) => 4,
+            Self::BodyPose(_) => 5,
+            Self::Emotion(_) => 6,
+            Self::Skill(_) => 7,
+            Self::Lamp(_) => 8,
+            Self::Sound(_) => 9,
+            Self::Say(_) => 10,
+            Self::EmergencyStop => 11,
+        }].0
+    }
+}
+
+/// What the app is to do.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Act {
+    Send(UiCmd),
+    Call(Call),
+    /// Take a picture and hand it to [`super::Brain::see`].
+    Look,
+    Say(String),
+    EmergencyStop,
+}
+
+/// The duck and what surrounds it, as the screen knows them at one moment.
+pub struct Now<'a> {
+    /// Seconds on a clock that only goes forward.
+    pub at: f64,
+    pub duck: &'a DuckSnapshot,
+    /// The operator's stop holds, or was asked for and is not in the snapshot yet.
+    pub stopped: bool,
+    /// The simulator's clock stands still.
+    pub paused: bool,
+    /// The operator drives by hand.
+    pub hands: bool,
+    /// The operator lets the model see.
+    pub sees: bool,
+    /// Why nothing can be spoken, if so.
+    pub mute: Option<&'a str>,
+}
+
+/// A tool's answer: one JSON object, and whether it tells of a failure. The hub puts it between
+/// `<tool_response>` tags.
+pub type Reply = (String, bool);
+
+fn done(name: &str, facts: Vec<(&str, Value)>) -> Reply {
+    let head = [("ok", Value::Bool(true)), ("tool", s(name))];
+    (obj(head.into_iter().chain(facts).collect()).to_json(), false)
+}
+
+fn failed(name: &str, why: impl Into<String>) -> Reply {
+    (obj(vec![("ok", Value::Bool(false)), ("tool", s(name)), ("error", s(why))]).to_json(), true)
+}
+
+/// To three decimals; `null` where nothing was measured.
+fn number(value: f32) -> Value {
+    if value.is_finite() { Value::F64((f64::from(value) * 1e3).round() / 1e3) } else { Value::Null }
+}
+
+fn numbers(values: &[f32]) -> Value {
+    Value::Arr(values.iter().map(|value| number(*value)).collect())
+}
+
+/// How far gravity points along the body's own z: -1 is upright, 1 is upside down.
+fn gravity_z([_, x, y, _]: [f32; 4]) -> f32 {
+    2. * (x * x + y * y) - 1.
+}
+
+fn status(now: &Now) -> Reply {
+    let duck = now.duck;
+    let live = duck.source == DuckSource::LiveLink;
+    let mut facts = vec![("source", s(if live { "live" } else { "sim" })), ("e_stop", Value::Bool(now.stopped))];
+    if live && !duck.connected {
+        // What it said last is no longer known to be so.
+        facts.push(("connected", Value::Bool(false)));
+        return done("duck_status", facts);
+    }
+    let temps = duck.servo_health.iter().filter(|servo| servo.online && servo.temp_c > 0.).map(|servo| servo.temp_c);
+    let (low, high) = temps.fold((f32::INFINITY, f32::NEG_INFINITY), |(low, high), t| (low.min(t), high.max(t)));
+    let nearest = duck.tof_dist_mm.iter().zip(duck.tof_status).filter(|(_, status)| tof_is_usable(*status)).map(|(mm, _)| *mm).min();
+    let gravity = if live && duck.body_imu.orientation_us.is_none() { f32::NAN } else { gravity_z(duck.body_imu.quat_wxyz) };
+    let feeling = Emotion::ALL.into_iter().max_by(|a, b| duck.emotion_weights[*a as usize].total_cmp(&duck.emotion_weights[*b as usize]));
+    facts.extend([
+        ("connected", Value::Bool(true)),
+        ("mode", s(duck.mode.name())),
+        ("stop_cause", duck.stop.map_or(Value::Null, |cause: StopCause| s(cause.name()))),
+        ("paused", Value::Bool(now.paused)),
+        ("fallen", Value::Bool(duck.fallen)),
+        ("gravity_z", number(gravity)),
+        ("battery_v", if duck.battery_v > 0. { number(duck.battery_v) } else { Value::Null }),
+        ("servo_temp_c", numbers(&[low, high])),
+        // A robot does not say what drives it, nor how it feels.
+        ("policy", if live { Value::Null } else { s("built-in gait") }),
+        ("emotion", if live { Value::Null } else { feeling.map_or(Value::Null, |emotion| s(emotion.name())) }),
+        ("skill", duck.skill.map_or(Value::Null, |skill| s(crate::skill_name(skill)))),
+        ("nearest_obstacle_m", nearest.map_or(Value::Null, |mm| number(f32::from(mm) * 1e-3))),
+    ]);
+    done("duck_status", facts)
+}
+
+/// Why the duck will not do this now.
+fn refusal(call: &ToolCall, now: &Now) -> Option<String> {
+    let duck = now.duck;
+    let live = duck.source == DuckSource::LiveLink;
+    let why = match call {
+        _ if call.moves() && (now.stopped || duck.operator_stop != OperatorStop::None) => STOPPED,
+        ToolCall::Status | ToolCall::Stop | ToolCall::EmergencyStop => return None,
+        ToolCall::Say(_) => return now.mute.map(Into::into),
+        ToolCall::Look if !now.sees => "the operator has switched your vision off",
+        _ if live && !duck.connected => "no robot is connected",
+        _ if call.moves() && now.paused => "the simulator is paused; the operator can start it again",
+        ToolCall::Walk(..) if now.hands => "the operator is driving",
+        ToolCall::Walk(..) if !duck.mode.is_balancing() => "the duck is not standing; the operator must press Init, then Enable",
+        ToolCall::Head(_) | ToolCall::BodyPose(_) if !duck.mode.has_torque() => "the servos are off; the operator must press Init, then Enable",
+        ToolCall::Emotion(_) if live => "the robot takes no emotions; use look_head or sound_call",
+        ToolCall::Sound(call) if live && *call != Call::Quack => "the robot can only quack",
+        _ => return None,
+    };
+    Some(why.into())
+}
+
+/// What the duck objected to, if it did.
+fn objection(notice: Notice) -> Option<String> {
+    if matches!(notice, Notice::None | Notice::Connecting | Notice::NoState) {
+        return None;
+    }
+    let mut words = String::new();
+    crate::notice_text(notice, &mut words);
+    Some(words)
+}
+
+#[derive(Debug)]
+enum Running {
+    Walk { speeds: [f32; 3], began: f64, until: f64, due: f64, from: [f64; 3] },
+    /// The command is out; the duck may still object.
+    Settle { until: f64, facts: Vec<(&'static str, Value)> },
+    /// The picture is asked for `at` that time.
+    Look { at: f64, asked: bool },
+}
+
+/// Carries out the calls of one turn in their order, one at a time, and keeps their answers.
+#[derive(Default)]
+pub struct Runner {
+    /// Calls that wait, each with the number of its answer.
+    queue: VecDeque<(usize, ToolCall)>,
+    running: Option<(usize, &'static str, Running)>,
+    replies: Vec<Option<Reply>>,
+    /// When the last picture was asked for.
+    looked: Option<f64>,
+}
+
+impl Runner {
+    /// Takes a call. A stop does not wait for its turn.
+    pub fn call(&mut self, name: &str, args: &[(String, String)], now: &Now, acts: &mut Vec<Act>) {
+        let number = self.replies.len();
+        self.replies.push(None);
+        match ToolCall::read(name, args) {
+            Err(why) => self.replies[number] = Some(failed(name, why)),
+            Ok(ToolCall::EmergencyStop) => {
+                acts.push(Act::EmergencyStop);
+                self.replies[number] = Some(done(name, vec![]));
+            }
+            Ok(ToolCall::Stop) => {
+                self.stop_walks("cut short by stop", now.at);
+                acts.push(stand_still());
+                self.replies[number] = Some(done(name, vec![]));
+            }
+            Ok(call) => self.queue.push_back((number, call)),
+        }
+    }
+
+    /// Ends the walk under way and forgets those that wait.
+    pub fn stop_walks(&mut self, why: &str, at: f64) {
+        self.queue.retain(|(number, call)| {
+            let walk = matches!(call, ToolCall::Walk(..));
+            if walk {
+                self.replies[*number] = Some(failed(call.name(), why));
+            }
+            !walk
+        });
+        if let Some((number, name, Running::Walk { began, .. })) = self.running.take_if(|(_, _, running)| matches!(running, Running::Walk { .. })) {
+            self.replies[number] = Some(failed(name, format!("{why} after {:.1} s", at - began)));
+        }
+    }
+
+    /// Forgets everything. Returns whether the duck was walking for it.
+    pub fn clear(&mut self) -> bool {
+        self.queue.clear();
+        self.replies.clear();
+        matches!(self.running.take(), Some((_, _, Running::Walk { .. })))
+    }
+
+    /// The answers in the order of the calls, once all are there.
+    pub fn take_replies(&mut self) -> Option<Vec<Reply>> {
+        if self.replies.is_empty() || self.replies.iter().any(Option::is_none) {
+            return None;
+        }
+        Some(self.replies.drain(..).flatten().collect())
+    }
+
+    /// Whether a picture is awaited.
+    pub fn looks(&self) -> bool {
+        matches!(self.running, Some((_, _, Running::Look { asked: true, .. })))
+    }
+
+    /// The picture is on its way to the model, or there is none.
+    pub fn looked(&mut self, seen: Result<(), String>) {
+        if let Some((number, name, _)) = self.running.take_if(|(_, _, running)| matches!(running, Running::Look { asked: true, .. })) {
+            self.replies[number] = Some(match seen {
+                Ok(()) => done(name, vec![("picture", s("attached"))]),
+                Err(why) => failed(name, why),
+            });
+        }
+    }
+
+    /// Goes on with the calls. Idle, it costs nothing.
+    pub fn tick(&mut self, now: &Now, acts: &mut Vec<Act>) {
+        loop {
+            if let Some((number, name, running)) = &mut self.running {
+                let Some(reply) = running.step(name, now, &mut self.looked, acts) else { return };
+                self.replies[*number] = Some(reply);
+                self.running = None;
+            }
+            let Some((number, call)) = self.queue.pop_front() else { return };
+            let name = call.name();
+            match refusal(&call, now) {
+                Some(why) => self.replies[number] = Some(failed(name, why)),
+                None => match Running::begin(call, now, self.looked, acts) {
+                    Ok(running) => self.running = Some((number, name, running)),
+                    Err(reply) => self.replies[number] = Some(reply),
+                },
+            }
+        }
+    }
+}
+
+/// Lets go of the stick; that counts for whichever duck hears it.
+pub fn stand_still() -> Act {
+    Act::Send(UiCmd::Drive(Stick::now([0.; 3], 0)))
+}
+
+impl Running {
+    /// Starts a call that is allowed. `Err` holds the answer of one that is done with that.
+    fn begin(call: ToolCall, now: &Now, looked: Option<f64>, acts: &mut Vec<Act>) -> Result<Self, Reply> {
+        let name = call.name();
+        let (command, facts) = match call {
+            ToolCall::Status => return Err(status(now)),
+            ToolCall::Walk(speeds, seconds) => {
+                return Ok(Self::Walk { speeds, began: now.at, until: now.at + f64::from(seconds), due: now.at, from: now.duck.link_poses[0].pos });
+            }
+            // Pictures fill the conversation: they come one by one, with time for something to change.
+            ToolCall::Look => return Ok(Self::Look { at: looked.map_or(now.at, |last| now.at.max(last + LOOK_EVERY)), asked: false }),
+            ToolCall::Emotion(emotion) => {
+                acts.push(Act::Send(UiCmd::Express(emotion)));
+                acts.extend(crate::EMOTIONS.iter().find(|(_, of, _)| *of == emotion).and_then(|(_, _, call)| *call).map(Act::Call));
+                return Err(done(name, vec![("emotion", s(emotion.name()))]));
+            }
+            ToolCall::Sound(call) => {
+                // The robot has its own voice; the simulator's is made here.
+                acts.push(if now.duck.source == DuckSource::LiveLink { Act::Send(UiCmd::Quack) } else { Act::Call(call) });
+                return Err(done(name, vec![]));
+            }
+            ToolCall::Say(text) => {
+                acts.push(Act::Say(text));
+                return Err(done(name, vec![]));
+            }
+            // These do not wait, see `Runner::call`.
+            ToolCall::Stop | ToolCall::EmergencyStop => return Err(done(name, vec![])),
+            ToolCall::Head(head) => (UiCmd::Head(head), vec![("neck_head_pitch_yaw_roll", numbers(&head))]),
+            ToolCall::BodyPose(body) => (UiCmd::BodyPose(body), vec![("height_roll_pitch", numbers(&body))]),
+            ToolCall::Skill(skill) => (UiCmd::Skill(skill), vec![("started", s(crate::skill_name(skill)))]),
+            ToolCall::Lamp(rgb) => (UiCmd::Flashlight(rgb), vec![("rgb", Value::Arr(rgb.map(|v| Value::Int(v.into())).into()))]),
+        };
+        acts.push(Act::Send(command));
+        Ok(Self::Settle { until: now.at + SETTLE, facts })
+    }
+
+    /// The answer, once it is over.
+    fn step(&mut self, name: &str, now: &Now, looked: &mut Option<f64>, acts: &mut Vec<Act>) -> Option<Reply> {
+        match self {
+            Self::Walk { speeds, began, until, due, from } => {
+                let walked = number((now.at - *began) as f32);
+                let call = ToolCall::Walk(*speeds, 0.);
+                // The first command needs a moment to come back as an objection.
+                let why = refusal(&call, now).or_else(|| objection(now.duck.notice).filter(|_| now.at - *began > SETTLE));
+                if let Some(why) = why {
+                    // Not while the operator drives: their stick has replaced this one.
+                    if !now.hands && !now.stopped {
+                        acts.push(stand_still());
+                    }
+                    return Some(failed(name, why));
+                }
+                if now.at >= *until {
+                    acts.push(stand_still());
+                    let mut facts = vec![("seconds", walked), ("vx_vy_yaw_rate", numbers(speeds))];
+                    if now.duck.source == DuckSource::Sim {
+                        let [x, y, _] = now.duck.link_poses[0].pos;
+                        facts.push(("moved_m", number((x - from[0]).hypot(y - from[1]) as f32)));
+                    }
+                    return Some(done(name, facts));
+                }
+                if now.at >= *due {
+                    *due = now.at + DRIVE_EVERY;
+                    acts.push(Act::Send(UiCmd::Drive(Stick::now(*speeds, now.duck.session))));
+                }
+                None
+            }
+            Self::Settle { until, .. } if now.at < *until => None,
+            Self::Settle { facts, .. } => Some(match objection(now.duck.notice) {
+                Some(why) => failed(name, why),
+                None => done(name, std::mem::take(facts)),
+            }),
+            Self::Look { at, asked } => {
+                if !*asked && now.at >= *at {
+                    (*asked, *looked) = (true, Some(now.at));
+                    *at = now.at;
+                    acts.push(Act::Look);
+                }
+                (*asked && now.at > *at + LOOK).then(|| failed(name, "the camera gave no picture"))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_alloc::measured;
+    use fab_microduck::behavior::DuckMode;
+
+    fn args(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect()
+    }
+
+    fn read(name: &str, pairs: &[(&str, &str)]) -> Result<ToolCall, String> {
+        ToolCall::read(name, &args(pairs))
+    }
+
+    fn standing(source: DuckSource) -> DuckSnapshot {
+        let mut duck = DuckSnapshot::new(source);
+        (duck.mode, duck.connected, duck.session) = (DuckMode::Stand, true, 3);
+        duck
+    }
+
+    fn now(at: f64, duck: &DuckSnapshot) -> Now<'_> {
+        Now { at, duck, stopped: false, paused: false, hands: false, sees: true, mute: None }
+    }
+
+    /// One call, carried out until it is answered; what it did and the answer.
+    fn run(name: &str, pairs: &[(&str, &str)], with: impl Fn(f64) -> Now<'static>) -> (Vec<Act>, Value, bool) {
+        let (mut runner, mut acts, mut at) = (Runner::default(), vec![], 0.);
+        runner.call(name, &args(pairs), &with(at), &mut acts);
+        loop {
+            runner.tick(&with(at), &mut acts);
+            if let Some(replies) = runner.take_replies() {
+                let [(json, is_error)] = &replies[..] else { panic!("{replies:?}") };
+                let reply = parse(json.as_bytes()).unwrap();
+                assert_eq!(reply.get("tool"), Some(&s(name)));
+                assert_eq!(reply.get("ok"), Some(&Value::Bool(!is_error)));
+                return (acts, reply, *is_error);
+            }
+            at += 0.01;
+            assert!(at < 10.);
+        }
+    }
+
+    fn leaked(duck: DuckSnapshot) -> &'static DuckSnapshot {
+        Box::leak(Box::new(duck))
+    }
+
+    fn error(reply: &Value) -> &str {
+        reply.get("error").and_then(Value::as_str).unwrap()
+    }
+
+    #[test]
+    fn every_tool_is_described_and_read() {
+        let calls = [
+            ("duck_status", vec![], ToolCall::Status),
+            ("look_camera", vec![], ToolCall::Look),
+            ("walk", vec![("vx", "0.2"), ("yaw_rate", " -1 "), ("duration_s", "2")], ToolCall::Walk([0.2, 0., -1.], 2.)),
+            ("stop", vec![], ToolCall::Stop),
+            ("look_head", vec![("head_yaw", "0.5")], ToolCall::Head([0., 0., 0.5, 0.])),
+            ("set_body_pose", vec![("height", "-0.01"), ("pitch", "0.05")], ToolCall::BodyPose([-0.01, 0., 0.05])),
+            ("set_emotion", vec![("emotion", "sleepy")], ToolCall::Emotion(Emotion::Sleepy)),
+            ("run_skill", vec![("skill", "kick_left")], ToolCall::Skill(SkillRequest::KickLeft)),
+            ("set_lamp", vec![("r", "1"), ("g", "2"), ("b", "255")], ToolCall::Lamp([1, 2, 255])),
+            ("sound_call", vec![("call", "trill")], ToolCall::Sound(Call::Trill)),
+            ("say", vec![("text", " Hello, \"you\" ")], ToolCall::Say("Hello, \"you\"".into())),
+            ("emergency_stop", vec![], ToolCall::EmergencyStop),
+        ];
+        let specs = specs();
+        assert_eq!(specs.len(), calls.len());
+        for (spec, (name, pairs, call)) in specs.iter().zip(&calls) {
+            assert_eq!((spec.name.as_str(), call.name()), (*name, *name));
+            assert_eq!(read(name, pairs).as_ref(), Ok(call));
+            // Only what the schema names is taken, and what it requires is.
+            let schema = parse(spec.parameters.as_bytes()).unwrap();
+            let Some(Value::Obj(properties)) = schema.get("properties") else { panic!("{name}") };
+            assert!(pairs.iter().all(|(key, _)| properties.iter().any(|(name, _)| name == key)));
+            assert!(read(name, &[&pairs[..], &[("volume", "1")]].concat()).is_err(), "{name}");
+            for required in schema.get("required").and_then(Value::as_arr).unwrap() {
+                let without: Vec<_> = pairs.iter().copied().filter(|(key, _)| Some(*key) != required.as_str()).collect();
+                assert!(read(name, &without).is_err(), "{name} without {required:?}");
+            }
+        }
+        assert!(read("fly", &[]).is_err());
+    }
+
+    #[test]
+    fn numbers_are_clamped_and_what_is_none_is_rejected() {
+        assert_eq!(read("walk", &[("vx", "9"), ("vy", "-9"), ("yaw_rate", "1e30"), ("duration_s", "600")]), Ok(ToolCall::Walk([0.45, -0.25, 1.2], 4.)));
+        assert_eq!(read("look_head", &[("neck_yaw", "-7"), ("head_pitch", "7"), ("head_yaw", "7"), ("head_roll", "-7")]), Ok(ToolCall::Head([-0.52, 0.52, 0.87, -0.43])));
+        assert_eq!(read("set_body_pose", &[("height", "1"), ("roll", "-1"), ("pitch", "1")]), Ok(ToolCall::BodyPose([0.008, -0.08, 0.12])));
+        assert_eq!(read("set_lamp", &[("r", "-5"), ("g", "256"), ("b", "0")]), Ok(ToolCall::Lamp([0, 255, 0])));
+        for bad in ["NaN", "nan", "inf", "-Infinity", "1e999", "", "fast", "0.1 m/s", "\"0.1\"", "[1]", "{}", "null", "true", "0x1", "1,5"] {
+            assert!(read("walk", &[("vx", bad), ("duration_s", "1")]).is_err(), "{bad}");
+            assert!(read("look_head", &[("head_yaw", bad)]).is_err(), "{bad}");
+            assert!(read("set_body_pose", &[("height", bad)]).is_err(), "{bad}");
+            assert!(read("set_lamp", &[("r", bad), ("g", "0"), ("b", "0")]).is_err(), "{bad}");
+        }
+        for bad in [&[("vx", "0.1"), ("vx", "0.2"), ("duration_s", "1")][..], &[("duration_s", "0")], &[("duration_s", "-1")]] {
+            assert!(read("walk", bad).is_err());
+        }
+        assert!(read("set_lamp", &[("r", "1.5"), ("g", "0"), ("b", "0")]).is_err());
+        assert!(read("set_emotion", &[("emotion", "Happy!")]).is_err());
+        assert!(read("say", &[("text", "  ")]).is_err());
+        assert!(read("say", &[("text", &"é".repeat(400))]).is_ok());
+        assert!(read("say", &[("text", &"é".repeat(401))]).is_err());
+    }
+
+    #[test]
+    fn a_stop_refuses_all_that_moves_and_nothing_else() {
+        let walk = [("vx", "0.2"), ("duration_s", "1")];
+        let moves = [("walk", &walk[..]), ("look_head", &[("head_yaw", "0.2")]), ("set_body_pose", &[("roll", "0.1")]), ("run_skill", &[("skill", "stand_up")])];
+        let duck = leaked(standing(DuckSource::Sim));
+        let mut held = *duck;
+        held.operator_stop = OperatorStop::Holds;
+        let held = leaked(held);
+        // Told by the button, before the snapshot knows; and the other way round.
+        for (duck, stopped) in [(duck, true), (held, false), (held, true)] {
+            let with = move |at| Now { stopped, ..now(at, duck) };
+            for (name, pairs) in moves {
+                let (acts, reply, is_error) = run(name, pairs, with);
+                assert!(is_error && acts.is_empty(), "{name}: {acts:?}");
+                assert_eq!(error(&reply), STOPPED);
+            }
+            for name in ["duck_status", "stop", "emergency_stop"] {
+                let (acts, _, is_error) = run(name, &[], with);
+                assert!(!is_error, "{name}");
+                assert!(acts.iter().all(|act| !matches!(act, Act::Send(command) if command.moves())));
+            }
+        }
+    }
+
+    #[test]
+    fn a_walk_is_repeated_and_ends_by_itself() {
+        let duck = leaked(standing(DuckSource::Sim));
+        let (acts, reply, is_error) = run("walk", &[("vx", "0.2"), ("duration_s", "2")], |at| now(at, duck));
+        let Some((Act::Send(UiCmd::Drive(last)), before)) = acts.split_last() else { panic!("{acts:?}") };
+        assert_eq!((last.speeds, is_error), ([0.; 3], false));
+        assert!((35..=41).contains(&before.len()), "{}", before.len());
+        assert!(before.iter().all(|act| matches!(act, Act::Send(UiCmd::Drive(stick)) if stick.speeds == [0.2, 0., 0.] && stick.session == 3)));
+        assert!(matches!(reply.get("seconds"), Some(Value::F64(seconds)) if (2. ..2.02).contains(seconds)));
+    }
+
+    #[test]
+    fn a_walk_ends_at_once_when_it_is_stopped_or_the_duck_cannot_go_on() {
+        let duck = standing(DuckSource::Sim);
+        let mut fallen = duck;
+        fallen.mode = DuckMode::EmergencyStop;
+        let walk = args(&[("vx", "0.2"), ("duration_s", "4")]);
+        let started = |acts: &mut Vec<Act>| {
+            let mut runner = Runner::default();
+            runner.call("walk", &walk, &now(0., &duck), acts);
+            runner.call("walk", &walk, &now(0., &duck), acts);
+            runner.tick(&now(0., &duck), acts);
+            assert!(matches!(acts[..], [Act::Send(UiCmd::Drive(stick))] if stick.speeds[0] == 0.2));
+            acts.clear();
+            runner
+        };
+        let still = |acts: &[Act]| matches!(acts, [Act::Send(UiCmd::Drive(stick))] if stick.speeds == [0.; 3]);
+
+        let (mut acts, later) = (vec![], now(1., &duck));
+        let mut runner = started(&mut acts);
+        runner.call("stop", &[], &later, &mut acts);
+        assert!(still(&acts), "{acts:?}");
+        let replies = runner.take_replies().unwrap();
+        assert_eq!(replies.iter().map(|(_, is_error)| *is_error).collect::<Vec<_>>(), [true, true, false]);
+        runner.tick(&later, &mut acts);
+        assert!(still(&acts), "nothing walks on");
+
+        // The operator's stop cuts the torque itself; a fall and hands on the keys end it too.
+        for (now, sends) in [(Now { stopped: true, ..now(1., &duck) }, 0), (Now { hands: true, ..now(1., &duck) }, 0), (now(1., &fallen), 1)] {
+            acts.clear();
+            let mut runner = started(&mut acts);
+            runner.tick(&now, &mut acts);
+            assert_eq!(acts.len(), sends);
+            assert!(sends == 0 || still(&acts));
+            assert!(runner.take_replies().unwrap().iter().all(|(_, is_error)| *is_error));
+        }
+        acts.clear();
+        assert!(started(&mut acts).clear(), "it walked");
+        assert!(!Runner::default().clear());
+    }
+
+    #[test]
+    fn the_duck_is_asked_and_its_objections_are_told() {
+        let duck = leaked(standing(DuckSource::Sim));
+        let (acts, reply, is_error) = run("run_skill", &[("skill", "kick_right")], |at| now(at, duck));
+        assert_eq!((acts, is_error), (vec![Act::Send(UiCmd::Skill(SkillRequest::KickRight))], false));
+        assert_eq!(reply.get("started"), Some(&s("right kick")));
+        let mut refuses = *duck;
+        refuses.notice = Notice::NeedsPolicy(SkillRequest::Roulade);
+        let refuses = leaked(refuses);
+        let (_, reply, is_error) = run("run_skill", &[("skill", "roulade")], |at| now(at, refuses));
+        assert!(is_error && error(&reply).contains("roulade"), "{reply:?}");
+
+        let with = |at| now(at, duck);
+        assert_eq!(run("set_lamp", &[("r", "9"), ("g", "8"), ("b", "7")], with).0, [Act::Send(UiCmd::Flashlight([9, 8, 7]))]);
+        assert_eq!(run("set_emotion", &[("emotion", "happy")], with).0, [Act::Send(UiCmd::Express(Emotion::Happy)), Act::Call(Call::Chirp)]);
+        assert_eq!(run("sound_call", &[("call", "squawk")], with).0, [Act::Call(Call::Squawk)]);
+        assert_eq!(run("say", &[("text", "Hi")], with).0, [Act::Say("Hi".into())]);
+        assert_eq!(error(&run("say", &[("text", "Hi")], |at| Now { mute: Some("muted"), ..with(at) }).1), "muted");
+        assert_eq!(run("emergency_stop", &[], with).0, [Act::EmergencyStop]);
+        assert!(run("walk", &[("duration_s", "1")], |at| Now { paused: true, ..with(at) }).2);
+
+        // A robot: what it cannot do, and what it can only do while it is there.
+        let robot = leaked(standing(DuckSource::LiveLink));
+        assert_eq!(run("sound_call", &[("call", "quack")], |at| now(at, robot)).0, [Act::Send(UiCmd::Quack)]);
+        assert!(run("sound_call", &[("call", "chirp")], |at| now(at, robot)).2);
+        assert!(run("set_emotion", &[("emotion", "happy")], |at| now(at, robot)).2);
+        let gone = leaked(DuckSnapshot::new(DuckSource::LiveLink));
+        for (name, pairs) in [("walk", &[("duration_s", "1")][..]), ("look_camera", &[]), ("set_lamp", &[("r", "1"), ("g", "1"), ("b", "1")])] {
+            assert_eq!(error(&run(name, pairs, |at| now(at, gone)).1), "no robot is connected");
+        }
+    }
+
+    #[test]
+    fn pictures_come_one_by_one_and_answers_keep_their_order() {
+        let duck = standing(DuckSource::Sim);
+        let (mut runner, mut acts) = (Runner::default(), vec![]);
+        for name in ["look_camera", "look_camera", "nonsense", "duck_status"] {
+            runner.call(name, &[], &now(0., &duck), &mut acts);
+        }
+        runner.tick(&now(0., &duck), &mut acts);
+        assert_eq!((&acts[..], runner.looks()), (&[Act::Look][..], true));
+        runner.looked(Ok(()));
+        runner.tick(&now(0.1, &duck), &mut acts);
+        assert!(acts.len() == 1 && !runner.looks(), "the second waits a while");
+        assert!(runner.take_replies().is_none());
+        runner.tick(&now(1.6, &duck), &mut acts);
+        assert_eq!(acts.len(), 2);
+        // No picture comes this time.
+        runner.tick(&now(4.7, &duck), &mut acts);
+        let replies = runner.take_replies().unwrap();
+        assert_eq!(replies.iter().map(|(_, is_error)| *is_error).collect::<Vec<_>>(), [false, true, true, false]);
+        assert!(replies[3].0.contains("\"mode\":\"stand\""), "{}", replies[3].0);
+        assert_eq!(error(&run("look_camera", &[], |at| Now { sees: false, ..now(at, leaked(duck)) }).1), "the operator has switched your vision off");
+    }
+
+    #[test]
+    fn the_status_tells_what_is_known_and_no_more() {
+        let mut duck = standing(DuckSource::Sim);
+        (duck.battery_v, duck.body_imu.quat_wxyz) = (7.4, [0., 1., 0., 0.]);
+        (duck.tof_dist_mm[5], duck.tof_status[5]) = (420, 5);
+        (duck.servo_health[2].online, duck.servo_health[2].temp_c) = (true, 41.);
+        let reply = parse(status(&now(0., &duck)).0.as_bytes()).unwrap();
+        for (name, value) in [("source", s("sim")), ("e_stop", Value::Bool(false)), ("battery_v", Value::F64(7.4)), ("gravity_z", Value::F64(1.)), ("nearest_obstacle_m", Value::F64(0.42)), ("servo_temp_c", Value::Arr(vec![Value::F64(41.); 2]))] {
+            assert_eq!(reply.get(name), Some(&value), "{name}");
+        }
+        let gone = DuckSnapshot::new(DuckSource::LiveLink);
+        let reply = parse(status(&now(0., &gone)).0.as_bytes()).unwrap();
+        assert_eq!((reply.get("connected"), reply.get("mode")), (Some(&Value::Bool(false)), None));
+    }
+
+    #[test]
+    fn waiting_and_walking_allocate_nothing() {
+        let duck = standing(DuckSource::Sim);
+        let (mut runner, mut acts) = (Runner::default(), Vec::with_capacity(4));
+        assert_eq!(measured(|| runner.tick(&now(0., &duck), &mut acts)), 0);
+        runner.call("walk", &args(&[("vx", "0.1"), ("duration_s", "4")]), &now(0., &duck), &mut acts);
+        runner.tick(&now(0., &duck), &mut acts);
+        let allocations = measured(|| {
+            for frame in 1..200 {
+                acts.clear();
+                runner.tick(&now(f64::from(frame) / 60., &duck), &mut acts);
+            }
+        });
+        assert_eq!(allocations, 0);
+    }
+}

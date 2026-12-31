@@ -2,12 +2,14 @@
 //!
 //! Each duck runs on a thread of its own ([`daemon`]). The screen takes the newest snapshot every
 //! frame and hands over commands; it waits for neither.
+#![cfg_attr(not(test), forbid(unsafe_code))]
 pub use makepad_widgets;
 use makepad_widgets::makepad_platform::thread::{Class, TaskHandle};
 use makepad_widgets::*;
 use std::fmt::Write;
 use std::path::PathBuf;
 
+mod ai;
 mod audio;
 mod daemon;
 mod gauges;
@@ -20,6 +22,9 @@ mod test_alloc;
 mod types;
 mod ui;
 
+use ai::tools::{Act, Now};
+use ai::voice::Mic;
+use ai::Brain;
 use audio::{Call, Voice};
 use daemon::{live, sim::SimTransport, Worker};
 use fab_microduck::behavior::{DuckMode, StopCause};
@@ -235,6 +240,17 @@ pub struct App {
     #[rust] closes: bool,
     #[rust] numbers_due: f64,
     #[rust] page: Page,
+    /// The model's page is shown instead of one of the gauges'.
+    #[rust] ai_page: bool,
+    #[rust] ai: Brain,
+    /// Since the start; for the model's movements, which frames alone do not drive.
+    #[rust(std::time::Instant::now())] clock: std::time::Instant,
+    /// The next picture of the head camera is to be saved.
+    #[rust] saves_picture: bool,
+    /// The robot's beak follows the speech, and when it is told next.
+    #[rust] beak_due: Option<f64>,
+    /// Frames for which the conversation is still scrolled to its end.
+    #[rust] ai_scrolls: u8,
     #[rust(2usize)] speed: usize,
     #[rust(true)] balance: bool,
     #[rust] rays: bool,
@@ -285,6 +301,145 @@ impl App {
         for worker in [&mut self.sim, &mut self.link].into_iter().flatten() {
             worker.emergency_stop();
         }
+        self.ai.on_estop(self.voice.as_mut());
+        self.beak_due = None;
+    }
+
+    /// Ends the model's turn before the duck it moves is another one, or its own movements count.
+    fn interrupt_ai(&mut self) {
+        if self.ai.cancel(self.voice.as_mut()) {
+            self.send(UiCmd::Drive(Stick::now([0.; 3], 0)));
+        }
+    }
+
+    fn ask_ai(&mut self, cx: &mut Cx, look: bool) {
+        let input = self.ui.text_input(cx, ids!(ai_text));
+        let text = input.text();
+        if self.ai.ask(&text, look, self.voice.as_mut()) {
+            self.send(UiCmd::Drive(Stick::now([0.; 3], 0)));
+        }
+        input.set_text(cx, "");
+    }
+
+    /// Opens the microphone, or closes it. Whoever talks is not talked over.
+    fn listen(&mut self, cx: &mut Cx, mic: Mic) {
+        if mic == Mic::Off {
+            return self.ai.ears.release(cx);
+        }
+        self.ai.mouth.hush(self.voice.as_mut());
+        let wake = self.ai.wake.clone();
+        self.ai.ears.open(cx, mic, &wake);
+    }
+
+    /// Lets the model go on, and does what it asks for.
+    fn run_ai(&mut self, cx: &mut Cx) {
+        let Some(mut voice) = self.voice.take() else { return };
+        let stopped = self.worker().is_some_and(Worker::is_stopped);
+        let mute = if self.ai.speaks { self.ai.mouth.failed.clone() } else { Some("the operator has muted you".into()) };
+        let now = Now {
+            at: self.clock.elapsed().as_secs_f64(),
+            duck: &self.shown,
+            stopped,
+            paused: self.source == DuckSource::Sim && SPEEDS[self.speed] == SimSpeed::Paused,
+            hands: self.hands.held() != 0,
+            sees: self.ai.sees,
+            mute: mute.as_deref(),
+        };
+        self.ai.tick(&now, &mut voice);
+        self.voice = Some(voice);
+        let mut acts = std::mem::take(&mut self.ai.acts);
+        for act in acts.drain(..) {
+            match act {
+                Act::Send(command) => {
+                    self.send(command);
+                    self.show_pose(cx, command);
+                }
+                Act::Call(call) => _ = self.voice.as_mut().map(|voice| voice.say(call)),
+                Act::Look => match self.scene(cx, |cx, scene| scene.capture_eye(cx)) {
+                    Some(Ok(Some(picture))) => self.show_ai(cx, picture),
+                    Some(Ok(None)) => {}
+                    _ => self.ai.see(Err("the camera has no picture yet".into())),
+                },
+                Act::Say(text) => {
+                    let wake = self.ai.wake.clone();
+                    self.ai.mouth.say(&text, &wake);
+                }
+                Act::EmergencyStop => self.emergency_stop(),
+            }
+        }
+        // Its room is used again, unless something was asked for meanwhile.
+        if self.ai.acts.is_empty() {
+            self.ai.acts = acts;
+        }
+    }
+
+    /// Makes a picture ready for the model, away from the screen's thread.
+    fn show_ai(&mut self, cx: &mut Cx, picture: Picture) {
+        if self.ai.wants_picture() {
+            match cx.task_pool().submit(Class::Interactive, move || ai::vision::encode(picture)) {
+                Ok(task) => self.ai.encoding = Some(task),
+                Err(e) => self.ai.see(Err(format!("{e:?}"))),
+            }
+        }
+    }
+
+    /// Puts the sliders where the model has moved the duck, so that the next touch of one does not
+    /// throw the others back.
+    fn show_pose(&mut self, cx: &mut Cx, command: UiCmd) {
+        let mut set = |i: usize, value: f32| self.ui.slider(cx, POSE[i]).set_value(cx, value.into());
+        match command {
+            UiCmd::Head(head) => head.into_iter().enumerate().for_each(|(i, rad)| set(i, rad.to_degrees())),
+            UiCmd::BodyPose([height, roll, pitch]) => [height * 1e3, roll.to_degrees(), pitch.to_degrees()].into_iter().enumerate().for_each(|(i, value)| set(4 + i, value)),
+            _ => {}
+        }
+    }
+
+    /// The robot's beak follows what the duck says here; the simulator's does so by itself.
+    fn move_robots_beak(&mut self, cx: &mut Cx, now: f64) {
+        let speaks = self.voice.as_ref().is_some_and(Voice::is_speaking);
+        let can = self.source == DuckSource::LiveLink && self.shown.connected && self.shown.mode.has_torque() && !self.worker().is_some_and(Worker::is_stopped);
+        if !can || !speaks && self.beak_due.is_none() {
+            self.beak_due = None;
+            return;
+        }
+        if speaks && self.beak_due.is_some_and(|due| now < due) {
+            return;
+        }
+        self.beak_due = speaks.then_some(now + DRIVE_EVERY);
+        let asked = self.slider(cx, 7) / 100.;
+        let level = self.voice.as_ref().filter(|_| speaks).map_or(0., |voice| f32::from_bits(voice.level.load(std::sync::atomic::Ordering::Relaxed)));
+        if let Some(worker) = self.worker() {
+            worker.send(UiCmd::Beak(asked.max(level)));
+        }
+    }
+
+    fn show_ai_page(&mut self, cx: &mut Cx) {
+        self.ui.view(cx, ids!(ai_panel)).set_visible(cx, self.ai_page);
+        self.ui.view(cx, ids!(inspector)).set_visible(cx, !self.ai_page);
+        if !self.ai_page {
+            return;
+        }
+        let mut words = std::mem::take(&mut self.words);
+        words.clear();
+        self.ai.status(&mut words);
+        self.ui.label(cx, ids!(ai_route)).set_text(cx, &words);
+        self.ui.label(cx, ids!(ai_doing)).set_text(cx, self.ai.doing());
+        words.clear();
+        if self.ai.take_log(&mut words) {
+            self.ui.label(cx, ids!(ai_log)).set_text(cx, &words);
+            self.ai_scrolls = 3;
+        }
+        self.words = words;
+        // The new end is known only once it was drawn.
+        if self.ai_scrolls > 0 {
+            self.ai_scrolls -= 1;
+            self.ui.view(cx, ids!(ai_scroll)).set_scroll_pos(cx, dvec2(0., 1e9));
+        }
+        let mic = self.ai.ears.mic;
+        self.ui.button(cx, ids!(ai_talk)).set_active(cx, mic == Mic::Held);
+        self.ui.button(cx, ids!(ai_open)).set_active(cx, mic == Mic::Open);
+        self.ui.button(cx, ids!(ai_look)).set_enabled(cx, self.ai.sees);
+        self.ui.button(cx, ids!(ai_stop)).set_enabled(cx, self.ai.is_busy() || self.voice.as_ref().is_some_and(Voice::is_speaking));
     }
 
     fn release_keys(&mut self) {
@@ -302,6 +457,7 @@ impl App {
         if source == self.source {
             return;
         }
+        self.interrupt_ai();
         self.release_keys();
         self.source = source;
         self.own_notice.clear();
@@ -350,6 +506,9 @@ impl App {
     }
 
     fn disconnect(&mut self, cx: &mut Cx) {
+        if self.source == DuckSource::LiveLink {
+            self.interrupt_ai();
+        }
         self.release_keys();
         self.hands.change_robot();
         // Its thread stops the robot and ends by itself.
@@ -441,6 +600,8 @@ impl App {
             }
         }
         self.drive(now);
+        self.run_ai(cx);
+        self.move_robots_beak(cx, now);
         for worker in [&mut self.sim, &mut self.link].into_iter().flatten() {
             worker.flush();
         }
@@ -557,6 +718,7 @@ impl App {
         }
         self.ui.button(cx, ids!(listen)).set_enabled(cx, !sim);
         self.ui.button(cx, ids!(picture)).set_enabled(cx, self.saving.is_none());
+        self.show_ai_page(cx);
         if let Some(mut gauges) = self.ui.widget(cx, ids!(gauges)).borrow_mut::<DuckGauges>() {
             gauges.show(cx, self.page, &shown);
         }
@@ -565,8 +727,9 @@ impl App {
 
 impl MatchEvent for App {
     fn handle_actions(&mut self, cx: &mut Cx, actions: &Actions) {
-        let clicked = |cx: &mut Cx, id: &[LiveId]| self.ui.button(cx, id).clicked(actions);
-        let tab = |cx: &mut Cx, id: &[LiveId]| self.ui.segmented_control(cx, id).selected(actions);
+        let ui = self.ui.clone();
+        let clicked = |cx: &mut Cx, id: &[LiveId]| ui.button(cx, id).clicked(actions);
+        let tab = |cx: &mut Cx, id: &[LiveId]| ui.segmented_control(cx, id).selected(actions);
 
         if self.ui.button(cx, ids!(estop)).pressed(actions) || clicked(cx, ids!(estop)) {
             self.emergency_stop();
@@ -581,7 +744,25 @@ impl MatchEvent for App {
                 self.hands.pads &= !(1 << i);
             }
         }
+        let talk = self.ui.button(cx, ids!(ai_talk));
+        if talk.pressed(actions) {
+            self.listen(cx, Mic::Held);
+        } else if (talk.clicked(actions) || talk.released(actions)) && self.ai.ears.mic == Mic::Held {
+            self.listen(cx, Mic::Off);
+        }
+        if let Some(sees) = self.ui.check_box(cx, ids!(ai_sees)).changed(actions) {
+            self.ai.sees = sees;
+        }
+        if let Some(speaks) = self.ui.check_box(cx, ids!(ai_speaks)).changed(actions) {
+            self.ai.speaks = speaks;
+            // An engine that was missing is looked for again.
+            self.ai.mouth.failed = None;
+            self.ai.mouth.hush(self.voice.as_mut());
+        }
         if let Some(&(_, command)) = POWER.iter().chain(&SIM_COMMANDS).find(|(id, _)| clicked(cx, id)) {
+            if !matches!(command, UiCmd::Shove | UiCmd::DropFront | UiCmd::DropBack) {
+                self.ai.yield_walk(self.clock.elapsed().as_secs_f64());
+            }
             self.send(command);
             if command == UiCmd::Reset {
                 self.centre(cx);
@@ -616,9 +797,21 @@ impl MatchEvent for App {
             self.own_notice.clear();
             match self.scene(cx, |cx, scene| scene.capture_eye(cx)) {
                 Some(Ok(Some(picture))) => self.save(cx, picture),
-                Some(Err(_)) => self.own_notice = "There is no picture yet.".into(),
-                _ => {}
+                Some(Ok(None)) => self.saves_picture = true,
+                _ => self.own_notice = "There is no picture yet.".into(),
             }
+        } else if clicked(cx, ids!(ai_ask)) || self.ui.text_input(cx, ids!(ai_text)).returned(actions).is_some() {
+            self.ask_ai(cx, false);
+        } else if clicked(cx, ids!(ai_look)) {
+            self.ask_ai(cx, true);
+        } else if clicked(cx, ids!(ai_stop)) {
+            self.interrupt_ai();
+        } else if clicked(cx, ids!(ai_new)) {
+            self.interrupt_ai();
+            self.ai.start_over();
+        } else if clicked(cx, ids!(ai_open)) {
+            let mic = if self.ai.ears.mic == Mic::Open { Mic::Off } else { Mic::Open };
+            self.listen(cx, mic);
         } else if clicked(cx, ids!(centre)) {
             self.centre(cx);
             [0, 4, 7].into_iter().for_each(|first| self.send_pose(cx, first));
@@ -630,7 +823,11 @@ impl MatchEvent for App {
         } else if let Some(i) = tab(cx, ids!(camera)) {
             self.scene(cx, |cx, scene| scene.set_view(cx, View3d::ALL[i.min(4)]));
         } else if let Some(i) = tab(cx, ids!(pages)) {
-            self.page = Page::ALL[i.min(2)];
+            self.ai_page = i == Page::ALL.len();
+            self.ai_scrolls = 3;
+            if !self.ai_page {
+                self.page = Page::ALL[i.min(2)];
+            }
         } else if let Some(i) = tab(cx, ids!(lamp)) {
             self.send(UiCmd::Flashlight(LAMP[i.min(3)]));
         } else if let Some(rate) = self.ui.slider(cx, ids!(drop_rate)).slided(actions) {
@@ -648,6 +845,7 @@ impl MatchEvent for App {
         let of = |cx: &mut Cx, id: &[LiveId]| actions.find_widget_action(self.ui.widget(cx, id).widget_uid());
         let (floor, cable) = (of(cx, ids!(scene)).map(|action| action.cast()), of(cx, ids!(gauges)).map(|action| action.cast()));
         if let (Some(DuckSceneAction::Floor(at)), DuckSource::Sim) = (floor, self.source) {
+            self.ai.yield_walk(self.clock.elapsed().as_secs_f64());
             self.send(UiCmd::WalkTo(at));
         }
         if let Some(GaugesAction::ToggleServo(id)) = cable {
@@ -673,21 +871,46 @@ impl AppMain for App {
                 self.frame = cx.new_next_frame();
             }
             Event::LiveEdit => {
+                self.ui.segmented_control(cx, ids!(pages)).set_selected(cx, if self.ai_page { Page::ALL.len() } else { self.page as usize });
                 self.ui.segmented_control(cx, ids!(source)).set_selected(cx, self.source as usize);
                 self.ui.segmented_control(cx, ids!(speed)).set_selected(cx, self.speed);
             }
-            Event::AudioDevices(devices) => cx.use_audio_outputs(&devices.default_output()),
+            Event::AudioDevices(devices) => {
+                cx.use_audio_outputs(&devices.default_output());
+                self.ai.ears.set_device(cx, devices.default_input().first().copied());
+            }
+            Event::PermissionResult(result) => self.ai.ears.permission(cx, result),
             Event::Signal => {
                 self.leaving.retain(|link| !link.has_ended());
                 if self.closes && self.links_ended() {
                     cx.quit();
                 }
                 if let Some(Some(done)) = self.scene(cx, |cx, scene| scene.take_capture(cx)) {
+                    let saves = std::mem::take(&mut self.saves_picture);
                     match done {
-                        Ok(picture) => self.save(cx, picture),
-                        Err(e) => self.own_notice = format!("The picture was not saved: {e:?}"),
+                        // One picture serves both who asked for it.
+                        Ok(picture) => {
+                            if saves {
+                                if self.ai.wants_picture() {
+                                    self.show_ai(cx, Picture { rgba: picture.rgba.clone(), ..picture });
+                                }
+                                self.save(cx, picture);
+                            } else {
+                                self.show_ai(cx, picture);
+                            }
+                        }
+                        Err(e) => {
+                            if saves {
+                                self.own_notice = format!("The picture was not saved: {e:?}");
+                            }
+                            if self.ai.wants_picture() {
+                                self.ai.see(Err(format!("the camera's picture was lost: {e:?}")));
+                            }
+                        }
                     }
                 }
+                // What the hub sent does not wait for the next frame.
+                self.run_ai(cx);
             }
             // Nothing waits here: the screen goes on until the link's thread signals its end.
             Event::QuitRequested(quit) => {
@@ -702,6 +925,17 @@ impl AppMain for App {
             }
             // Works in the text field too.
             Event::KeyDown(key) if key.key_code == KeyCode::Escape => self.emergency_stop(),
+            // On the model's page Space is for talking, not for the button that was clicked last.
+            Event::KeyDown(KeyEvent { key_code: KeyCode::Space, is_repeat, .. }) if self.ai_page && !cx.text_input_has_focus() => {
+                if !is_repeat && self.ai.ears.mic != Mic::Held {
+                    self.listen(cx, Mic::Held);
+                }
+                return;
+            }
+            Event::KeyUp(KeyEvent { key_code: KeyCode::Space, .. }) if self.ai.ears.mic == Mic::Held => {
+                self.listen(cx, Mic::Off);
+                return;
+            }
             // A key that only repeats was pressed before, perhaps before a stop or for another duck.
             Event::KeyDown(key) if !key.is_repeat && !cx.text_input_has_focus() && !(key.modifiers.control || key.modifiers.logo || key.modifiers.alt) => {
                 if let Some(i) = DRIVE.iter().position(|(_, code, _)| *code == key.key_code) {
@@ -715,8 +949,14 @@ impl AppMain for App {
                 }
             }
             // The key-up would go to another window.
-            Event::WindowLostFocus(_) | Event::Pause | Event::Background => self.release_keys(),
+            Event::WindowLostFocus(_) | Event::Pause | Event::Background => {
+                self.release_keys();
+                if self.ai.ears.mic == Mic::Held {
+                    self.listen(cx, Mic::Off);
+                }
+            }
             Event::Shutdown => {
+                self.ai.shut_down();
                 // Dropped, their threads end by themselves. A robot whose link had no time to stop it
                 // does so by its own deadman.
                 (self.link, self.sim) = (None, None);

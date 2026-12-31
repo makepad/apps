@@ -1,9 +1,9 @@
-//! The duck's voice: quacks and chirps made on the audio thread, and the robot's microphone when it
-//! is listened to. The callback owns its state; it takes no lock and allocates nothing.
+//! The duck's voice: quacks and chirps made on the audio thread, the speech it is given, and the
+//! robot's microphone when it is listened to. The callback owns its state; it takes no lock and allocates nothing.
 use makepad_lock_free::{ring, Consumer, Producer};
 use makepad_widgets::makepad_platform::audio::AudioBuffer;
 use std::f32::consts::TAU;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,21 +40,40 @@ impl Call {
 const MIC_RATE: f32 = 16_000.;
 /// Loudness is measured 50 times a second, as often as the beak moves.
 const LEVEL_HZ: f32 = 50.;
+/// Speech waits for the audio thread at this rate, samples a second.
+pub const SPEECH_RATE: u32 = 24_000;
+/// Speech handed over ahead of its playing, s: longer than any pause between two frames.
+const SPEECH_AHEAD_S: usize = 2;
 
 /// The screen's side.
 pub struct Voice {
     calls: Producer<Call>,
     mic: Producer<i16>,
+    speech: Producer<f32>,
+    /// Speech samples handed over so far.
+    spoken: u64,
+    marks: Arc<SpeechMarks>,
     /// How loud the voice is now, f32 bits from 0 to 1.
     pub level: Arc<AtomicU32>,
+}
+
+/// How far the speech is, both counted in samples since the start.
+#[derive(Default)]
+struct SpeechMarks {
+    /// Everything before this is thrown away unheard. Written by the screen.
+    hushed: AtomicU64,
+    /// Played or thrown away. Written by the audio thread.
+    played: AtomicU64,
 }
 
 impl Voice {
     pub fn new() -> (Self, Synth) {
         let ((calls, called), (mic, heard)) = (ring(8), ring(MIC_RATE as usize / 2));
-        let level = Arc::new(AtomicU32::new(0));
-        let synth = Synth { calls: called, mic: heard, level: level.clone(), call: None, phase: 0., body: [Resonance::default(); 2], mic_at: 0., mic_now: 0., mic_next: 0., sum: 0., summed: 0 };
-        (Self { calls, mic, level }, synth)
+        let (speech, said) = ring(SPEECH_RATE as usize * SPEECH_AHEAD_S);
+        let (level, marks) = (Arc::new(AtomicU32::new(0)), Arc::new(SpeechMarks::default()));
+        let speaking = Speech { ring: said, marks: marks.clone(), popped: 0, resampler: Resampler::default() };
+        let synth = Synth { calls: called, mic: heard, speech: speaking, level: level.clone(), call: None, phase: 0., body: [Resonance::default(); 2], mic_at: 0., mic_now: 0., mic_next: 0., sum: 0., summed: 0 };
+        (Self { calls, mic, speech, spoken: 0, marks, level }, synth)
     }
 
     /// Eight calls wait at most: a ninth in that second is not missed.
@@ -65,6 +84,77 @@ impl Voice {
     /// Half a second waits at most, so what is heard stays close to now.
     pub fn hear(&mut self, pcm: &[i16]) {
         self.mic.push_slice(pcm);
+    }
+
+    /// Speaks mono samples at [`SPEECH_RATE`]. Returns how many there was room for; the rest is to be
+    /// given again later.
+    pub fn speak_pcm(&mut self, pcm: &[f32]) -> usize {
+        let took = self.speech.push_slice(pcm);
+        self.spoken += took as u64;
+        took
+    }
+
+    /// Falls silent: what was handed over and not yet played never sounds.
+    pub fn hush(&mut self) {
+        self.marks.hushed.store(self.spoken, Ordering::Release);
+    }
+
+    pub fn is_speaking(&self) -> bool {
+        self.marks.hushed.load(Ordering::Relaxed).max(self.marks.played.load(Ordering::Acquire)) < self.spoken
+    }
+}
+
+/// Reads samples at one rate as if they had been taken at another: a cubic curve through the four
+/// around each moment.
+#[derive(Clone, Copy, Default)]
+pub struct Resampler {
+    around: [f32; 4],
+    /// Between the middle two, 0 to 1.
+    at: f32,
+}
+
+impl Resampler {
+    /// The next output sample. `step` is how many inputs one output covers.
+    pub fn next(&mut self, step: f32, mut input: impl FnMut() -> f32) -> f32 {
+        self.at += step;
+        while self.at >= 1. {
+            self.at -= 1.;
+            self.around = [self.around[1], self.around[2], self.around[3], input()];
+        }
+        let ([a, b, c, d], t) = (self.around, self.at);
+        (((0.5 * (d - a) + 1.5 * (b - c)) * t + a - 2.5 * b + 2. * c - 0.5 * d) * t + 0.5 * (c - a)) * t + b
+    }
+}
+
+/// The audio thread's end of the speech.
+struct Speech {
+    ring: Consumer<f32>,
+    marks: Arc<SpeechMarks>,
+    popped: u64,
+    resampler: Resampler,
+}
+
+impl Speech {
+    /// Throws away what was hushed since the last buffer.
+    fn heed_hush(&mut self) {
+        let hushed = self.marks.hushed.load(Ordering::Acquire);
+        if self.popped < hushed {
+            while self.popped < hushed && self.ring.pop().is_some() {
+                self.popped += 1;
+            }
+            self.resampler = Resampler::default();
+        }
+    }
+
+    fn next(&mut self, rate: f32) -> f32 {
+        let (ring, popped) = (&mut self.ring, &mut self.popped);
+        self.resampler.next(SPEECH_RATE as f32 / rate, || match ring.pop() {
+            Some(sample) => {
+                *popped += 1;
+                sample
+            }
+            None => 0.,
+        })
     }
 }
 
@@ -88,6 +178,7 @@ impl Resonance {
 pub struct Synth {
     calls: Consumer<Call>,
     mic: Consumer<i16>,
+    speech: Speech,
     level: Arc<AtomicU32>,
     /// The call being made and how far it is, in s.
     call: Option<(Call, f32)>,
@@ -133,8 +224,9 @@ impl Synth {
         if !(rate > 0. && rate.is_finite()) {
             return out.zero();
         }
+        self.speech.heed_hush();
         for frame in 0..out.frame_count() {
-            let voice = self.voice(rate);
+            let voice = self.voice(rate) + self.speech.next(rate);
             let sound = (voice + self.microphone(rate)).clamp(-1., 1.);
             for channel in 0..out.channel_count() {
                 out.channel_mut(channel)[frame] = sound;
@@ -147,6 +239,7 @@ impl Synth {
                 (self.sum, self.summed) = (0., 0);
             }
         }
+        self.speech.marks.played.store(self.speech.popped, Ordering::Release);
     }
 }
 
@@ -184,6 +277,52 @@ mod tests {
         (0..9).for_each(|_| synth.fill(RATE, &mut out));
         synth.fill(RATE, &mut out);
         assert_eq!(out.data[479], 0., "0.1 s of it is over after 0.1 s");
+    }
+
+    #[test]
+    fn speech_sounds_at_any_rate_moves_the_beak_and_is_hushed_at_once() {
+        for rate in [16_000., 44_100., 48_000.] {
+            let (mut voice, mut synth) = Voice::new();
+            let mut out = AudioBuffer::default();
+            out.resize(rate as usize / 100, 2);
+            // Half a second of 300 Hz, then as much silence.
+            let pcm: Vec<f32> = (0..SPEECH_RATE).map(|i| if i < SPEECH_RATE / 2 { 0.4 * (i as f32 * 300. * TAU / SPEECH_RATE as f32).sin() } else { 0. }).collect();
+            let (mut crossings, mut last, mut peak, mut open, mut closed) = (0, 0f32, 0f32, 1f32, 1f32);
+            let allocations = measured(|| {
+                assert_eq!(voice.speak_pcm(&pcm), pcm.len());
+                assert!(voice.is_speaking());
+                for buffer in 0..101 {
+                    synth.fill(rate, &mut out);
+                    for sample in &out.data[..out.data.len() / 2] {
+                        crossings += (last <= 0. && *sample > 0.) as u32;
+                        (last, peak) = (*sample, peak.max(sample.abs()));
+                    }
+                    let level = f32::from_bits(voice.level.load(Ordering::Relaxed));
+                    match buffer {
+                        4..48 => open = open.min(level),
+                        55.. => closed = level,
+                        _ => {}
+                    }
+                }
+            });
+            assert_eq!(allocations, 0);
+            assert!((149..=151).contains(&crossings), "{rate}: {crossings}");
+            assert!((0.39..0.41).contains(&peak) && open > 0.9 && closed == 0., "{rate}: peak {peak}, beak {open} then {closed}");
+            assert!(!voice.is_speaking());
+
+            // The ring takes what it has room for, and a hush spares what is said after it.
+            let long = vec![0.5; SPEECH_RATE as usize * (SPEECH_AHEAD_S + 1)];
+            assert_eq!(voice.speak_pcm(&long), SPEECH_RATE as usize * SPEECH_AHEAD_S);
+            synth.fill(rate, &mut out);
+            voice.hush();
+            assert!(!voice.is_speaking());
+            let allocations = measured(|| synth.fill(rate, &mut out));
+            assert_eq!(allocations, 0);
+            assert!(out.data.iter().all(|v| *v == 0.));
+            assert_eq!(voice.speak_pcm(&[0.25; 2400]), 2400);
+            (0..3).for_each(|_| synth.fill(rate, &mut out));
+            assert!((out.data[10] - 0.25).abs() < 1e-3 && voice.is_speaking());
+        }
     }
 
     #[test]

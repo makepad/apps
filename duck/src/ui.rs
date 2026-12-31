@@ -80,8 +80,39 @@ script_mod! {
                         RectView{width: 1 height: Fill draw_bg.color: #x394349}
                         RectView{
                             width: 350 height: Fill flow: Down padding: 14 spacing: 12 draw_bg.color: #x20292e
-                            pages := Tabs{options: ["State" "Servos" "Sensors"]}
-                            ScrollYView{
+                            pages := Tabs{options: ["State" "Servos" "Sensors" "AI"]}
+                            ai_panel := View{
+                                visible: false width: Fill height: Fill flow: Down spacing: 10
+                                Row{
+                                    RoundedView{
+                                        width: Fill height: 26 align: Align{y: 0.5} padding: Inset{left: 12 right: 12}
+                                        draw_bg +: {color: #x10181c border_radius: 13.0}
+                                        ai_route := Info{max_lines: 1 text_overflow: Ellipsis}
+                                    }
+                                    ai_new := Action{height: 28 text: "New chat"}
+                                }
+                                ai_scroll := ScrollYView{
+                                    width: Fill height: Fill flow: Down padding: Inset{right: 10}
+                                    ai_log := Info{}
+                                }
+                                Row{
+                                    spacing: 12
+                                    ai_doing := Caption{width: Fill max_lines: 2 text_overflow: Ellipsis}
+                                    ai_sees := CheckBoxFlat{text: "Vision" active: true}
+                                    ai_speaks := CheckBoxFlat{text: "Speak" active: true}
+                                }
+                                Row{
+                                    ai_talk := Action{width: Fill height: 36 text: "Hold to talk (Space)"}
+                                    ai_open := Action{height: 36 text: "Hands-free"}
+                                }
+                                ai_text := TextInput{width: Fill height: 34 margin: 0. empty_text: "Ask the duck something" draw_text.text_style.font_size: 11}
+                                Row{
+                                    ai_ask := Action{width: Fill text: "Ask"}
+                                    ai_look := Action{width: Fill text: "Look and ask"}
+                                    ai_stop := Action{width: Fill text: "Interrupt"}
+                                }
+                            }
+                            inspector := ScrollYView{
                                 width: Fill height: Fill flow: Down spacing: 8
                                 padding: Inset{right: 10}
                                 drop_rate := Pose{visible: false text: "Lost packets ‰" min: 0 max: 50 step: 1 precision: 0}

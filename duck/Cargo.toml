@@ -10,6 +10,9 @@ default-run = "makepad-app-duck"
 makepad-widgets = { path = "../../../widgets", default-features = false, features = ["media"] }
 makepad-lock-free = { path = "../../../libs/lock_free" }
 fab-microduck = { path = "../fab/microduck" }
+# Client side only: the chat, speech and vision models run on a hub, never in this process.
+makepad-ai-hub = { path = "../../../libs/ai/hub", default-features = false, features = ["speech"] }
+makepad-strict-json = { path = "../../../libs/strict_json" }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)'] }

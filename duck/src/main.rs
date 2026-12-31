@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 mod ai;
 mod audio;
+mod companion;
 mod daemon;
 mod duck_model;
 mod duck_stage;

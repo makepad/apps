@@ -1,0 +1,15 @@
+[package]
+name = "makepad-app-duck"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "MicroDuck simulator and live robot controller: 3D twin, head camera, servo and sensor inspector"
+default-run = "makepad-app-duck"
+
+[dependencies]
+makepad-widgets = { path = "../../../widgets", default-features = false, features = ["media"] }
+makepad-lock-free = { path = "../../../libs/lock_free" }
+fab-microduck = { path = "../fab/microduck" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)'] }

@@ -1,0 +1,1163 @@
+//! The link to a real duck, MakepadOS or the bridge on its stock system: a TCP client that speaks
+//! [`crate::link`], connects again by itself, and never leaves a robot walking.
+//!
+//! Commands count only while the link is up. What was asked for before it came up is forgotten, but
+//! for an emergency stop: it is told first on every link until the robot says that it stopped, and
+//! nothing that moves the robot goes out before Init has taken it back.
+//!
+//! The socket never blocks, and looking the robot up and connecting, which do, have a thread of their
+//! own. So a stop and the end of the link are seen within a few ms, whatever the network does.
+use super::Ends;
+use crate::link::{hear, kind, FrameReader, Heard, LinkError, Message, Outbox, RobotState, WireMode, HEADER};
+use crate::types::{DuckSnapshot, DuckSource, FallRecoveryBadge, Feed, Notice, OperatorStop, Stick, UiCmd, DEADMAN_MS};
+use fab_microduck::behavior::{DuckMode, StopCause};
+use fab_microduck::cad::DuckDimensions;
+use fab_microduck::dynamixel::{xl330, ServoHealth};
+use fab_microduck::imu::{normalized, tilt};
+use fab_microduck::sim::{Physics, Simulator};
+use fab_microduck::JOINTS;
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::time::{Duration, Instant};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long the thread rests when there is nothing to do.
+const REST: Duration = Duration::from_millis(2);
+/// A robot that tells no state for this long is gone, whatever else still comes from it.
+const SILENCE: Duration = Duration::from_millis(1500);
+/// Its last state is too old to drive by, though the link may only have stumbled.
+const FRESH: Duration = Duration::from_millis(500);
+/// The stick counts for less time here than at the robot, so that this side's stop comes first.
+const STICK: Duration = Duration::from_millis(DEADMAN_MS * 3 / 5);
+/// A picture that did not come by now was lost on the way.
+const PICTURE: Duration = Duration::from_secs(1);
+const RETRY_FIRST: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 500 });
+const RETRY_MOST: Duration = Duration::from_secs(4);
+/// The last word to a robot gets this long to leave.
+const FAREWELL: Duration = Duration::from_millis(300);
+
+/// The frame of a command for the wire; `None` for what only the simulator does.
+fn message(command: UiCmd) -> Option<Message> {
+    Some(match command {
+        UiCmd::Init => Message::Init,
+        UiCmd::Enable => Message::Enable,
+        UiCmd::Relax => Message::Relax,
+        UiCmd::Drive(stick) => Message::Drive(stick.speeds),
+        UiCmd::Head(head) => Message::Head(head),
+        UiCmd::BodyPose(pose) => Message::BodyPose(pose),
+        UiCmd::Beak(open) => Message::Beak(open),
+        UiCmd::Skill(skill) => Message::Skill(skill),
+        UiCmd::Flashlight(rgb) => Message::Flashlight(rgb),
+        UiCmd::Quack => Message::Quack,
+        UiCmd::Express(_) | UiCmd::WalkTo(_) | UiCmd::Shove | UiCmd::DropFront | UiCmd::DropBack | UiCmd::Reset | UiCmd::Speed(_) | UiCmd::DropPerMille(_) | UiCmd::ToggleServo(_) => return None,
+    })
+}
+
+/// Puts the drawn duck where the robot says it is. The simulator's tree gives the links' places;
+/// its physics never runs.
+struct Twin(Simulator, f64);
+
+impl Twin {
+    fn new() -> Self {
+        let duck = DuckDimensions::default().build().expect("the default duck can be built");
+        Self(Simulator::new(&duck, Physics::default()), duck.beak.max_rad)
+    }
+
+    fn place(&self, out: &mut DuckSnapshot) {
+        (out.link_poses, out.foot_contacts, out.com_world) = (self.0.link_poses(), self.0.foot_contacts(), self.0.com_world());
+    }
+
+    fn show(&mut self, state: &RobotState, out: &mut DuckSnapshot) {
+        let sim = &mut self.0;
+        sim.quat_wxyz = normalized(state.quat_wxyz).unwrap_or([1., 0., 0., 0.]).map(f64::from);
+        sim.angles = std::array::from_fn(|i| f64::from(state.joints_rad[i]));
+        sim.beak.angle_rad = f64::from(state.joints_rad[JOINTS]).clamp(0., self.1);
+        sim.position = [f64::from(state.position_m[0]), f64::from(state.position_m[1]), 0.];
+        // Its lower foot on the floor, or, where it lies, the torso.
+        let lowest = sim.foot_contacts().iter().fold(f64::MAX, |low, foot| low.min(foot.point[2]));
+        sim.position[2] = (-lowest).max(0.045);
+        self.place(out);
+        out.beak_open = (self.0.beak.angle_rad / self.1) as f32;
+    }
+}
+
+/// `now_us` is the time on this machine's clock.
+fn take_state(state: &RobotState, now_us: u64, twin: &mut Twin, out: &mut DuckSnapshot) {
+    twin.show(state, out);
+    out.mode = match state.mode {
+        WireMode::Idle => DuckMode::Idle,
+        WireMode::Stand => DuckMode::Stand,
+        WireMode::Walk => DuckMode::Walk,
+        WireMode::Limp => DuckMode::Limp,
+        WireMode::EmergencyStop => DuckMode::EmergencyStop,
+    };
+    (out.fallen, out.limp, out.picked_up) = (state.fallen, state.limp, state.picked_up);
+    out.recovery = if state.limp { FallRecoveryBadge::Limp } else { FallRecoveryBadge::Armed };
+    (out.body_imu.quat_wxyz, out.body_imu.gyro_rad_s) = (state.quat_wxyz, state.gyro_rad_s);
+    let has_attitude = normalized(state.quat_wxyz).is_some();
+    (out.body_imu.orientation_us, out.body_imu.gyro_us) = (has_attitude.then_some(now_us), Some(now_us));
+    (out.battery_v, out.cpu_temp_c, out.loop_hz, out.missed_ticks) = (state.battery_v, state.cpu_temp_c, state.loop_hz, state.missed_ticks);
+    for (i, servo) in out.servo_health.iter_mut().enumerate() {
+        let torque_nm = state.currents_ma[i] * 1e-3 * xl330::TORQUE_PER_AMP as f32;
+        *servo = ServoHealth {
+            id: i as u8 + 1,
+            hw_error: 0,
+            online: true,
+            angle_rad: state.joints_rad[i],
+            goal_rad: state.goals_rad[i],
+            vel_rad_s: state.velocities_rad_s[i],
+            torque_nm,
+            load_pct: 100. * torque_nm.abs() / xl330::STALL_TORQUE_NM as f32,
+            temp_c: state.temps_c[i],
+            voltage_v: 0.,
+        };
+    }
+    out.remember(normalized(state.quat_wxyz).map_or(0., tilt));
+}
+
+/// Tries every address of the host once.
+fn connect(host: &str) -> Option<TcpStream> {
+    let stream = host.to_socket_addrs().ok()?.find_map(|address| TcpStream::connect_timeout(&address, CONNECT_TIMEOUT).ok())?;
+    stream.set_nodelay(true).ok()?;
+    stream.set_nonblocking(true).ok()?;
+    Some(stream)
+}
+
+/// Connects on a thread of its own each time it is asked, until nobody can ask any more.
+fn connector(host: String) -> std::io::Result<(Sender<()>, Receiver<Option<TcpStream>>)> {
+    let (ask, asked) = channel();
+    let (answer, answers) = channel();
+    std::thread::Builder::new().name("duck-connect".into()).spawn(move || {
+        while asked.recv().is_ok() && answer.send(connect(&host)).is_ok() {}
+    })?;
+    Ok((ask, answers))
+}
+
+/// Whether a message of this kind makes the robot move or push.
+fn is_motion(of: u8) -> bool {
+    matches!(of, kind::INIT | kind::ENABLE | kind::DRIVE | kind::HEAD | kind::BODY_POSE | kind::BEAK | kind::SKILL)
+}
+
+impl Outbox {
+    /// Drops the waiting frames of the kinds that `drops` picks. The frame that the socket already
+    /// took a part of stays, as the stream would be lost without its rest.
+    fn withdraw(&mut self, drops: impl Fn(u8) -> bool) {
+        let mut at = self.begun;
+        while at < self.bytes.len() {
+            let end = self.frame_end(at);
+            if at >= self.sent && drops(self.bytes[at + 3]) {
+                self.bytes.drain(at..end);
+            } else {
+                at = end;
+            }
+        }
+    }
+
+    /// Puts the message before everything that waits, which is dropped.
+    pub fn push_urgent(&mut self, message: &Message) {
+        self.withdraw(|_| true);
+        self.push(message);
+    }
+
+    /// Tells the robot to stand still, and takes back what waits of the kinds that `drops` picks: it
+    /// must not move the robot when the socket has room again.
+    fn push_still(&mut self, drops: impl Fn(u8) -> bool) {
+        self.withdraw(drops);
+        self.push(&Message::Drive([0.; 3]));
+    }
+}
+
+/// What is on its way to the robot on one connection.
+#[derive(Default)]
+struct Going {
+    out: Outbox,
+    /// Since when the stick is held, and when a picture was asked for.
+    stick: Option<Instant>,
+    asked: Option<Instant>,
+    /// How many Inits that count for [`Link::inits`] wait in `out`.
+    inits: u32,
+    /// The stop waits in `out`, or the rest of it.
+    estop: bool,
+}
+
+impl Going {
+    /// Puts the stop before everything that waits, unless it is on its way already.
+    fn push_stop(&mut self) {
+        if !self.estop {
+            self.out.push_urgent(&Message::EStop);
+            (self.stick, self.inits, self.estop) = (None, 0, true);
+        }
+    }
+}
+
+/// How far the operator's stop is with the robot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stop {
+    None,
+    /// The socket has not taken all of it, or there is no link. What the robot tells is no answer yet.
+    Owed,
+    /// The socket took it; the robot has not said that it stopped.
+    Told,
+    Holds,
+    /// The socket took an Init; the robot has not said that it left the stop.
+    Leaving,
+}
+
+struct Link {
+    ends: Ends,
+    twin: Twin,
+    snapshot: DuckSnapshot,
+    began: Instant,
+    stop: Stop,
+    /// The Inits sent since the last stop that the robot did not refuse, also after it looked as if
+    /// it had left the stop. When it has refused them all, the stop is back.
+    inits: u32,
+    /// When the robot last told its state on this connection.
+    state_at: Option<Instant>,
+}
+
+impl Link {
+    fn new(ends: Ends) -> Self {
+        Self { ends, twin: Twin::new(), snapshot: DuckSnapshot::new(DuckSource::LiveLink), began: Instant::now(), stop: Stop::None, inits: 0, state_at: None }
+    }
+
+    fn publish(&mut self) {
+        self.snapshot.step += 1;
+        self.ends.snapshots.publish(self.snapshot);
+    }
+
+    /// The robot does not answer, or not any more.
+    fn tell(&mut self, notice: Notice) {
+        let s = &mut self.snapshot;
+        (s.notice, s.connected) = (notice, false);
+        (s.body_imu.orientation_us, s.body_imu.gyro_us) = (None, None);
+        self.publish();
+    }
+
+    fn set_stop(&mut self, stop: Stop) {
+        self.stop = stop;
+        if stop == Stop::Owed {
+            self.inits = 0;
+        }
+        let shown = match stop {
+            Stop::None => OperatorStop::None,
+            Stop::Owed => OperatorStop::Unsent,
+            Stop::Told => OperatorStop::Unconfirmed,
+            Stop::Holds | Stop::Leaving => OperatorStop::Holds,
+        };
+        if self.snapshot.operator_stop != shown {
+            self.snapshot.operator_stop = shown;
+            self.snapshot.stop = (stop != Stop::None).then_some(StopCause::Requested);
+            self.publish();
+        }
+    }
+
+    /// Whether the operator asked for a stop since the last look.
+    fn take_stop(&mut self) -> bool {
+        let asked = self.ends.take_emergency_stop();
+        if asked {
+            self.set_stop(Stop::Owed);
+        }
+        asked
+    }
+
+    /// Whether the robot last told that it is stopped.
+    fn is_stopped(&self) -> bool {
+        self.snapshot.mode == DuckMode::EmergencyStop || self.snapshot.limp
+    }
+
+    fn is_fresh(&self) -> bool {
+        self.state_at.is_some_and(|at| at.elapsed() < FRESH)
+    }
+
+    /// Whether the stick may drive the robot now.
+    fn drives(&self, stick: &Stick) -> bool {
+        stick.session == self.snapshot.session && self.snapshot.connected && self.is_fresh() && self.stop == Stop::None && stick.at.elapsed() < STICK
+    }
+
+    /// What goes out for a command, if anything does.
+    fn command(&mut self, command: UiCmd) -> Option<Message> {
+        // Nor does Init count before the robot has the stop and says so.
+        if self.stop != Stop::None && command.moves() || command == UiCmd::Init && matches!(self.stop, Stop::Owed | Stop::Told) {
+            self.snapshot.notice = Notice::Stopped;
+            self.publish();
+            return None;
+        }
+        let message = message(command)?;
+        self.snapshot.notice = Notice::None;
+        if let UiCmd::Flashlight(rgb) = command {
+            self.snapshot.flashlight_rgb = rgb;
+        }
+        Some(message)
+    }
+
+    /// Hands the socket what the operator asked for, a stop first. Returns whether it took any.
+    fn send(&mut self, going: &mut Going, to: &mut impl Write) -> std::io::Result<bool> {
+        self.take_stop();
+        if self.stop == Stop::Owed {
+            going.push_stop();
+        }
+        // While the socket is full commands wait in their ring, where a drive grows old and a stop
+        // can still overtake them. But a drive that waits here must hear that the stick was let go.
+        while going.out.is_empty() || going.stick.is_some() {
+            let Some(command) = self.ends.commands.pop() else { break };
+            match command {
+                UiCmd::Drive(held) if command.moves() => {
+                    if !self.drives(&held) {
+                        continue;
+                    }
+                    going.stick = Some(held.at);
+                }
+                UiCmd::Drive(_) => going.stick = None,
+                _ => {}
+            }
+            if let Some(message) = self.command(command) {
+                // One that had no stop to take back brings none when it is refused.
+                if message == Message::Init && (self.stop != Stop::None || self.inits > 0) {
+                    going.inits += 1;
+                }
+                if message.kind() == kind::DRIVE {
+                    going.out.withdraw(|of| of == kind::DRIVE);
+                }
+                going.out.push(&message);
+            }
+        }
+        if going.stick.is_some_and(|since| since.elapsed() > STICK || !self.is_fresh() || self.stop != Stop::None) {
+            going.stick = None;
+            // A skill or a pose that waits was asked for with a click of its own, and stays.
+            going.out.push_still(|of| of == kind::DRIVE);
+        }
+        if self.snapshot.connected && going.out.is_empty() && going.asked.is_none_or(|at| at.elapsed() > PICTURE) {
+            going.asked = Some(Instant::now());
+            going.out.push(&Message::RequestCamera);
+        }
+        // What has left whole can be answered, also while a frame behind it waits.
+        let (mut told, mut inits) = (false, 0);
+        let wrote = going.out.flush(to, |of| match of {
+            kind::ESTOP => (going.estop, told) = (false, true),
+            kind::INIT if going.inits > 0 => (going.inits, inits) = (going.inits - 1, inits + 1),
+            _ => {}
+        });
+        self.inits += inits;
+        match self.stop {
+            Stop::Owed if told => self.set_stop(Stop::Told),
+            Stop::Holds if inits > 0 => self.set_stop(Stop::Leaving),
+            _ => {}
+        }
+        wrote
+    }
+
+    /// One connection, from its first byte to its end, and what to say about that end.
+    fn session(&mut self, mut stream: TcpStream) -> Notice {
+        self.ends.forget_commands();
+        (self.state_at, self.inits) = (None, 0);
+        let mut reader = FrameReader::default();
+        let mut input = vec![0; 64 * 1024];
+        let mut going = Going::default();
+        let began = Instant::now();
+        let notice = loop {
+            // Before anything more is sent: what waits must not move the robot now.
+            if self.ends.must_quit() {
+                break Notice::None;
+            }
+            let Ok(wrote) = self.send(&mut going, &mut stream) else { break Notice::LinkLost };
+            let heard = match hear(&mut stream, &mut input, &mut reader) {
+                Ok(Heard::End) | Err(_) => break Notice::LinkLost,
+                Ok(heard) => heard == Heard::Bytes,
+            };
+            match self.take_messages(&mut reader) {
+                Ok(true) => going.asked = None,
+                Ok(false) => {}
+                Err(_) => break Notice::WrongProtocol,
+            }
+            if self.state_at.unwrap_or(began).elapsed() > SILENCE {
+                break Notice::LinkLost;
+            }
+            if self.snapshot.connected && !self.is_fresh() {
+                self.tell(Notice::NoState);
+            }
+            if !(wrote || heard) {
+                std::thread::sleep(REST);
+            }
+        };
+        self.farewell(stream, going);
+        // A stop without an answer may not have reached the robot. An Init may have: `Leaving` stays,
+        // so that a robot found standing on the next link is not stopped for having obeyed it.
+        if self.stop == Stop::Told {
+            self.set_stop(Stop::Owed);
+        }
+        notice
+    }
+
+    /// Leaves the robot standing, or stopped if that is what it was last asked. It may still hear
+    /// this when it is not heard any more.
+    fn farewell(&mut self, mut stream: TcpStream, mut going: Going) {
+        self.take_stop();
+        if matches!(self.stop, Stop::Owed | Stop::Told) {
+            going.push_stop();
+        } else {
+            going.out.push_still(is_motion);
+        }
+        let mut out = going.out;
+        let since = Instant::now();
+        let mut ended = false;
+        let mut input = [0; 4096];
+        while since.elapsed() < FAREWELL {
+            if !out.is_empty() {
+                if out.flush(&mut stream, |_| {}).is_err() {
+                    return;
+                }
+                if out.is_empty() {
+                    let _ = stream.shutdown(Shutdown::Write);
+                }
+            }
+            // Closing a socket with something unread in it can take back what was sent last. So read
+            // until the robot closes its end.
+            while !ended && since.elapsed() < FAREWELL {
+                let Ok(len) = stream.read(&mut input) else { break };
+                ended = len == 0;
+            }
+            if ended && out.is_empty() {
+                return;
+            }
+            std::thread::sleep(REST);
+        }
+    }
+
+    /// Whether a picture was among them.
+    fn take_messages(&mut self, reader: &mut FrameReader) -> Result<bool, LinkError> {
+        let (mut news, mut picture) = (false, false);
+        while let Some(message) = reader.next()? {
+            news = true;
+            match message {
+                Message::State(state) => {
+                    self.state_at = Some(Instant::now());
+                    if !self.snapshot.connected {
+                        self.snapshot.connected = true;
+                        // Whoever held the stick before this has to press it again.
+                        self.snapshot.session += 1;
+                    }
+                    if matches!(self.snapshot.notice, Notice::Connecting | Notice::NoState) {
+                        self.snapshot.notice = Notice::None;
+                    }
+                    take_state(&state, self.began.elapsed().as_micros() as u64, &mut self.twin, &mut self.snapshot);
+                    match self.stop {
+                        Stop::Told if self.is_stopped() => self.set_stop(Stop::Holds),
+                        // Somebody else got it up, so it is stopped again.
+                        Stop::Holds if !self.is_stopped() => self.set_stop(Stop::Owed),
+                        Stop::Leaving if !self.is_stopped() => self.set_stop(Stop::None),
+                        _ => {}
+                    }
+                }
+                Message::Tof(frame) => self.snapshot.set_tof(&frame),
+                Message::Nfc(tag) => self.snapshot.nfc_tag_id = tag,
+                // A screen that is not looking takes none, and the next is newer anyway.
+                Message::Camera(frame) => {
+                    picture = true;
+                    let _ = self.ends.feed.push(Feed::Camera(frame));
+                }
+                Message::Mic16k(pcm) => _ = self.ends.feed.push(Feed::Mic(pcm)),
+                Message::Refused(refused) => {
+                    self.snapshot.notice = Notice::Refused(refused);
+                    if refused == kind::INIT && self.inits > 0 {
+                        self.inits -= 1;
+                        // Another one may still take the stop back.
+                        if self.inits == 0 {
+                            self.set_stop(if self.is_stopped() { Stop::Holds } else { Stop::Owed });
+                        }
+                    }
+                }
+                // A driver's messages mean nothing from a duck.
+                _ => {}
+            }
+        }
+        if news {
+            self.publish();
+        }
+        Ok(picture)
+    }
+}
+
+pub fn run(host: String, ends: Ends) {
+    let mut link = Link::new(ends);
+    // Standing, until the robot tells how it is.
+    link.twin.place(&mut link.snapshot);
+    let mut wait = RETRY_FIRST;
+    link.tell(Notice::Connecting);
+    let Ok((ask, answers)) = connector(host) else { return link.tell(Notice::CannotReach) };
+    while !link.ends.must_quit() && ask.send(()).is_ok() {
+        let stream = loop {
+            match answers.try_recv() {
+                Ok(stream) => break stream,
+                Err(TryRecvError::Disconnected) => break None,
+                Err(TryRecvError::Empty) => {}
+            }
+            // The connector lets go of a connection that comes too late.
+            if link.ends.must_quit() {
+                return;
+            }
+            link.take_stop();
+            std::thread::sleep(REST);
+        };
+        let notice = match stream {
+            Some(stream) => {
+                let sessions = link.snapshot.session;
+                let notice = link.session(stream);
+                if link.snapshot.session != sessions {
+                    wait = RETRY_FIRST;
+                }
+                notice
+            }
+            None => Notice::CannotReach,
+        };
+        link.tell(notice);
+        let since = Instant::now();
+        while since.elapsed() < wait && !link.ends.must_quit() {
+            link.take_stop();
+            std::thread::sleep(REST * 5);
+        }
+        wait = (wait * 2).min(RETRY_MOST);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::{channels, Worker};
+    use crate::link::{CameraFrame, SERVOS};
+    use std::io::ErrorKind;
+    use std::net::TcpListener;
+
+    /// The robot's end of a link on this machine.
+    struct Robot {
+        stream: TcpStream,
+        reader: FrameReader,
+    }
+
+    impl Robot {
+        fn meet(listener: &TcpListener) -> Self {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            Self { stream, reader: FrameReader::default() }
+        }
+
+        fn say(&mut self, message: Message) {
+            let mut out = Vec::new();
+            assert!(message.encode_into(&mut out));
+            self.stream.write_all(&out).unwrap();
+        }
+
+        /// The next message for which `pick` has an answer.
+        fn hear<T>(&mut self, mut pick: impl FnMut(&Message) -> Option<T>) -> T {
+            let mut input = [0; 4096];
+            loop {
+                while let Some(message) = self.reader.next().unwrap() {
+                    if let Some(answer) = pick(&message) {
+                        return answer;
+                    }
+                }
+                let len = self.stream.read(&mut input).unwrap();
+                assert!(len > 0, "the link closed");
+                self.reader.push(&input[..len]);
+            }
+        }
+    }
+
+    /// Tells its state every 10 ms while `check` has no answer for the messages it gets.
+    fn converse<T>(robot: &mut Robot, state: RobotState, mut check: impl FnMut(&Message) -> Option<T>) -> T {
+        let since = Instant::now();
+        robot.stream.set_read_timeout(Some(Duration::from_millis(10))).unwrap();
+        let mut input = [0; 4096];
+        let answer = loop {
+            assert!(since.elapsed() < Duration::from_secs(5));
+            robot.say(Message::State(state));
+            if let Ok(len) = robot.stream.read(&mut input) {
+                assert!(len > 0, "the link closed");
+                robot.reader.push(&input[..len]);
+            }
+            if let Some(answer) = std::iter::from_fn(|| robot.reader.next().unwrap()).find_map(|message| check(&message)) {
+                break answer;
+            }
+        };
+        robot.stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        answer
+    }
+
+    fn standing() -> RobotState {
+        RobotState { mode: WireMode::Stand, quat_wxyz: [1., 0., 0., 0.], ..Default::default() }
+    }
+
+    fn stopped() -> RobotState {
+        RobotState { mode: WireMode::EmergencyStop, limp: true, ..standing() }
+    }
+
+    fn stick(worker: &mut Worker) -> UiCmd {
+        UiCmd::Drive(Stick::now([0.1, 0., 0.], worker.latest().session))
+    }
+
+    fn start() -> (TcpListener, Worker, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let (worker, ends) = channels(DuckSource::LiveLink);
+        (listener, worker, std::thread::spawn(move || run(host, ends)))
+    }
+
+    fn drive(message: &Message) -> Option<[f32; 3]> {
+        if let Message::Drive(drive) = message { Some(*drive) } else { None }
+    }
+
+    fn wait_for(worker: &mut Worker, what: impl Fn(&DuckSnapshot) -> bool) -> DuckSnapshot {
+        let since = Instant::now();
+        loop {
+            let snapshot = *worker.latest();
+            if what(&snapshot) {
+                return snapshot;
+            }
+            assert!(since.elapsed() < Duration::from_secs(5), "{:?}", snapshot.notice);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_robot_is_shown_and_never_left_walking() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let (mut worker, ends) = channels(DuckSource::LiveLink);
+        // Asked for before there was a link: only the stop may still count.
+        worker.send(UiCmd::Enable);
+        worker.emergency_stop();
+        let thread = std::thread::spawn(move || run(host, ends));
+        let mut robot = Robot::meet(&listener);
+        let first = robot.hear(|message| Some(message.clone()));
+        assert_eq!(first, Message::EStop);
+
+        // It never says that it stopped, so the stop holds until Init, and Init until it says it left.
+        robot.say(Message::State(standing()));
+        assert_eq!(wait_for(&mut worker, |s| s.connected).operator_stop, OperatorStop::Unconfirmed);
+        robot.say(Message::State(stopped()));
+        wait_for(&mut worker, |s| s.operator_stop == OperatorStop::Holds);
+        worker.send(UiCmd::Init);
+        // One picture at a time is asked for, here or after this.
+        let mut asked = false;
+        robot.hear(|message| {
+            asked |= *message == Message::RequestCamera;
+            (*message == Message::Init).then_some(())
+        });
+
+        let mut state = RobotState { battery_v: 7.2, ..standing() };
+        state.joints_rad[..JOINTS].copy_from_slice(&fab_microduck::cad::DEFAULT_POSE);
+        state.currents_ma = [100.; SERVOS];
+        robot.say(Message::State(state));
+        robot.say(Message::Refused(kind::HEAD));
+        let shown = wait_for(&mut worker, |s| s.notice == Notice::Refused(kind::HEAD));
+        assert!(shown.connected && shown.mode == DuckMode::Stand && shown.battery_v == 7.2);
+        assert_eq!((shown.operator_stop, shown.stop), (OperatorStop::None, None));
+        assert!(shown.body_imu.orientation_us.is_some() && shown.head_imu.orientation_us.is_none(), "the horizon shows what is measured");
+        assert!((shown.servo_health[3].torque_nm - 0.0354).abs() < 1e-4);
+        let sole = shown.foot_contacts.iter().map(|foot| foot.point[2]).fold(f64::MAX, f64::min);
+        assert!(sole.abs() < 1e-6 && shown.link_poses[0].pos[2] > 0.08, "it stands on the floor");
+
+        if !asked {
+            converse(&mut robot, state, |message| (*message == Message::RequestCamera).then_some(()));
+        }
+        robot.say(Message::Camera(CameraFrame { width: 1, height: 1, rgb: vec![1, 2, 3] }));
+        robot.hear(|message| (*message == Message::RequestCamera).then_some(()));
+        let since = Instant::now();
+        let picture = loop {
+            if let Some(Feed::Camera(frame)) = worker.take_feed() {
+                break frame;
+            }
+            assert!(since.elapsed() < Duration::from_secs(5));
+        };
+        assert_eq!(picture.rgb, [1, 2, 3]);
+
+        // The screen freezes with the stick held: the link lets go of it.
+        converse(&mut robot, state, |_| Some(()));
+        let command = stick(&mut worker);
+        worker.send(command);
+        assert_eq!(converse(&mut robot, state, drive), [0.1, 0., 0.]);
+        let held = Instant::now();
+        assert_eq!(converse(&mut robot, state, drive), [0.; 3]);
+        assert!(held.elapsed() < Duration::from_millis(DEADMAN_MS));
+        // And quitting stops the robot at once.
+        let command = stick(&mut worker);
+        worker.send(command);
+        assert_eq!(converse(&mut robot, state, drive), [0.1, 0., 0.]);
+        let asked = Instant::now();
+        drop(worker);
+        assert_eq!(robot.hear(drive), [0.; 3]);
+        drop(robot);
+        thread.join().unwrap();
+        assert!(asked.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn it_comes_back_after_a_stranger_answered() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let (mut worker, ends) = channels(DuckSource::LiveLink);
+        let thread = std::thread::spawn(move || run(host, ends));
+        let mut stranger = Robot::meet(&listener);
+        stranger.stream.write_all(b"SSH-2.0").unwrap();
+        wait_for(&mut worker, |s| s.notice == Notice::WrongProtocol && !s.connected);
+        assert!(worker.latest().link_poses[0].pos[2] > 0.1, "a duck not heard from yet stands");
+        let mut robot = Robot::meet(&listener);
+        robot.say(Message::State(RobotState::default()));
+        wait_for(&mut worker, |s| s.connected);
+        drop(worker);
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn a_stop_that_did_not_arrive_is_told_again_and_holds_until_init() {
+        let (listener, mut worker, thread) = start();
+        let mut robot = Robot::meet(&listener);
+        converse(&mut robot, standing(), |message| (*message == Message::RequestCamera).then_some(()));
+        // The robot goes in the moment of the stop, which gets lost with the link.
+        worker.emergency_stop();
+        drop(robot);
+        wait_for(&mut worker, |s| !s.connected && s.operator_stop != OperatorStop::None && s.stop == Some(StopCause::Requested));
+        // Told first on every link until the robot confirms it.
+        let mut robot = Robot::meet(&listener);
+        assert_eq!(robot.hear(|message| Some(message.clone())), Message::EStop);
+        drop(robot);
+        let mut robot = Robot::meet(&listener);
+        assert_eq!(robot.hear(|message| Some(message.clone())), Message::EStop);
+        converse(&mut robot, stopped(), |message| (*message == Message::RequestCamera).then_some(()));
+        wait_for(&mut worker, |s| s.connected && s.operator_stop == OperatorStop::Holds);
+
+        // Nothing that moves the robot passes; the lamp, sent last, does.
+        let moves = [UiCmd::Enable, stick(&mut worker), UiCmd::Skill(crate::link::SkillRequest::StandUp), UiCmd::Head([0.1; 4]), UiCmd::BodyPose([0.; 3]), UiCmd::Beak(1.)];
+        moves.into_iter().chain([UiCmd::Flashlight([1; 3])]).for_each(|command| worker.send(command));
+        converse(&mut robot, stopped(), |message| match message {
+            Message::RequestCamera => None,
+            Message::Flashlight(_) => Some(()),
+            other => panic!("{other:?} during a stop"),
+        });
+
+        // An Init that the robot refuses leaves the stop as it is.
+        worker.send(UiCmd::Init);
+        converse(&mut robot, stopped(), |message| (*message == Message::Init).then_some(()));
+        robot.say(Message::Refused(kind::INIT));
+        assert_eq!(wait_for(&mut worker, |s| s.notice == Notice::Refused(kind::INIT)).operator_stop, OperatorStop::Holds);
+        // The next one it does.
+        worker.send(UiCmd::Init);
+        converse(&mut robot, stopped(), |message| (*message == Message::Init).then_some(()));
+        robot.say(Message::State(standing()));
+        wait_for(&mut worker, |s| s.operator_stop == OperatorStop::None && s.stop.is_none());
+        worker.send(UiCmd::Enable);
+        converse(&mut robot, standing(), |message| (*message == Message::Enable).then_some(()));
+
+        // A stop just before the end is the last word, instead of standing still.
+        worker.emergency_stop();
+        drop(worker);
+        robot.hear(|message| match message {
+            Message::Drive(_) => panic!("not the stop"),
+            message => (*message == Message::EStop).then_some(()),
+        });
+        drop(robot);
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn a_stick_held_through_a_lost_link_does_not_drive_again() {
+        let (listener, mut worker, thread) = start();
+        let mut robot = Robot::meet(&listener);
+        converse(&mut robot, standing(), |_| Some(()));
+        wait_for(&mut worker, |s| s.connected);
+        let held = stick(&mut worker);
+        worker.send(held);
+        assert_eq!(converse(&mut robot, standing(), drive), [0.1, 0., 0.]);
+        drop(robot);
+        // The same hand still holds it: its commands are new, but of the session before.
+        let UiCmd::Drive(before) = held else { unreachable!() };
+        let hold = |worker: &mut Worker| worker.send(UiCmd::Drive(Stick::now(before.speeds, before.session)));
+        let mut robot = Robot::meet(&listener);
+        hold(&mut worker);
+        converse(&mut robot, standing(), |message| (*message == Message::RequestCamera).then_some(()));
+        wait_for(&mut worker, |s| s.connected && s.session > before.session);
+        // Nor does one that waited too long on its way.
+        let late = Stick { at: Instant::now() - STICK, ..Stick::now([0.1, 0., 0.], worker.latest().session) };
+        for _ in 0..5 {
+            hold(&mut worker);
+            worker.send(UiCmd::Drive(late));
+        }
+        worker.send(UiCmd::Quack);
+        converse(&mut robot, standing(), |message| match message {
+            Message::Drive(speeds) => panic!("it drives: {speeds:?}"),
+            message => (*message == Message::Quack).then_some(()),
+        });
+        // A new press does.
+        let pressed = stick(&mut worker);
+        worker.send(pressed);
+        assert_eq!(converse(&mut robot, standing(), drive), [0.1, 0., 0.]);
+
+        // Pictures and sound alone do not count as an answer.
+        let session = worker.latest().session;
+        let since = Instant::now();
+        while worker.latest().connected {
+            assert!(since.elapsed() < SILENCE, "it is still taken for live");
+            robot.say(Message::Mic16k(vec![0; 16]));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(worker.latest().notice, Notice::NoState);
+        assert_eq!(robot.hear(drive), [0.; 3], "it stopped by itself");
+        robot.say(Message::State(standing()));
+        wait_for(&mut worker, |s| s.connected && s.session == session + 1 && s.notice == Notice::None);
+        drop(worker);
+        drop(robot);
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn a_stop_and_the_end_wait_for_no_robot() {
+        // It does not read, nor close its end.
+        let (listener, mut worker, thread) = start();
+        let mut robot = Robot::meet(&listener);
+        converse(&mut robot, standing(), |_| Some(()));
+        wait_for(&mut worker, |s| s.connected);
+        worker.emergency_stop();
+        wait_for(&mut worker, |s| s.operator_stop == OperatorStop::Unconfirmed);
+        let asked = Instant::now();
+        drop(worker);
+        thread.join().unwrap();
+        assert!(asked.elapsed() < Duration::from_secs(1), "{:?}", asked.elapsed());
+
+        // There is none: an address without a port reaches nobody.
+        let (mut worker, ends) = channels(DuckSource::LiveLink);
+        let thread = std::thread::spawn(move || run("nobody".into(), ends));
+        worker.emergency_stop();
+        wait_for(&mut worker, |s| s.operator_stop == OperatorStop::Unsent && s.notice == Notice::CannotReach);
+        drop(worker);
+        thread.join().unwrap();
+    }
+
+    /// Takes `room` bytes, then no more until it gets room again.
+    struct Narrow {
+        room: usize,
+        got: Vec<u8>,
+    }
+
+    impl Write for Narrow {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let len = bytes.len().min(self.room);
+            if len == 0 {
+                return Err(ErrorKind::WouldBlock.into());
+            }
+            self.room -= len;
+            self.got.extend_from_slice(&bytes[..len]);
+            Ok(len)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_stop_overtakes_what_a_full_socket_did_not_take() {
+        // Nothing taken yet, the first frame cut, the first one whole, and the second one cut.
+        for (room, before) in [(0, 0), (5, 1), (HEADER + 12, 1), (HEADER + 13, 2)] {
+            let (mut out, mut socket) = (Outbox::default(), Narrow { room, got: Vec::new() });
+            let drives = [0.1, 0.2, 0.3].map(|x| Message::Drive([x, 0., 0.]));
+            drives.iter().for_each(|drive| out.push(drive));
+            assert_eq!(out.flush(&mut socket, |_| {}).unwrap(), room > 0);
+            assert!(!out.is_empty());
+            out.push_urgent(&Message::EStop);
+            socket.room = usize::MAX;
+            out.flush(&mut socket, |_| {}).unwrap();
+            assert!(out.is_empty());
+            let mut reader = FrameReader::default();
+            reader.push(&socket.got);
+            let got: Vec<_> = std::iter::from_fn(|| reader.next().unwrap()).collect();
+            let wanted: Vec<_> = drives[..before].iter().cloned().chain([Message::EStop]).collect();
+            assert_eq!(got, wanted, "{room} bytes taken");
+        }
+    }
+
+    /// The messages the socket took since the last look, but for the pictures asked for.
+    fn took(socket: &mut Narrow) -> Vec<Message> {
+        let mut reader = FrameReader::default();
+        reader.push(&std::mem::take(&mut socket.got));
+        std::iter::from_fn(|| reader.next().unwrap()).filter(|message| *message != Message::RequestCamera).collect()
+    }
+
+    /// A link to a robot that stands, without its thread.
+    fn linked(room: usize) -> (Worker, Link, Going, Narrow) {
+        let (worker, ends) = channels(DuckSource::LiveLink);
+        let mut link = Link::new(ends);
+        tell(&mut link, Message::State(standing()));
+        let going = Going { asked: Some(Instant::now()), ..Default::default() };
+        (worker, link, going, Narrow { room, got: Vec::new() })
+    }
+
+    fn tell(link: &mut Link, message: Message) {
+        let (mut reader, mut bytes) = (FrameReader::default(), Vec::new());
+        assert!(message.encode_into(&mut bytes));
+        reader.push(&bytes);
+        link.take_messages(&mut reader).unwrap();
+    }
+
+    #[test]
+    fn a_stop_is_told_only_when_it_left_whole_and_init_waits_for_its_answer() {
+        let limp = || Message::State(RobotState { mode: WireMode::Limp, limp: true, ..standing() });
+        // Nothing of the stop's frame has left, and a part of it.
+        for room in [0, HEADER - 1] {
+            let (mut worker, mut link, mut going, mut socket) = linked(room);
+            worker.emergency_stop();
+            for _ in 0..3 {
+                link.send(&mut going, &mut socket).unwrap();
+                // It was limp already, which is no answer.
+                tell(&mut link, limp());
+                assert_eq!((link.stop, worker.latest().operator_stop), (Stop::Owed, OperatorStop::Unsent), "{room} bytes taken");
+            }
+            socket.room = usize::MAX;
+            link.send(&mut going, &mut socket).unwrap();
+            assert_eq!(link.stop, Stop::Told);
+            assert!(took(&mut socket).iter().all(|message| *message == Message::EStop));
+
+            // Init does not overtake the robot's answer.
+            worker.send(UiCmd::Init);
+            link.send(&mut going, &mut socket).unwrap();
+            assert_eq!((took(&mut socket), link.stop, link.snapshot.notice), (vec![], Stop::Told, Notice::Stopped));
+            tell(&mut link, limp());
+            assert_eq!(link.stop, Stop::Holds);
+
+            // The stop holds while Init waits, and another stop takes that Init back.
+            socket.room = 0;
+            worker.send(UiCmd::Init);
+            link.send(&mut going, &mut socket).unwrap();
+            tell(&mut link, limp());
+            assert_eq!(link.stop, Stop::Holds);
+            worker.emergency_stop();
+            socket.room = usize::MAX;
+            link.send(&mut going, &mut socket).unwrap();
+            assert_eq!((took(&mut socket), link.stop), (vec![Message::EStop], Stop::Told));
+            tell(&mut link, limp());
+
+            // Limp is stopped after Init as well, and a refused Init changes nothing.
+            worker.send(UiCmd::Init);
+            link.send(&mut going, &mut socket).unwrap();
+            assert_eq!((took(&mut socket), link.stop), (vec![Message::Init], Stop::Leaving));
+            tell(&mut link, limp());
+            assert_eq!(link.stop, Stop::Leaving);
+            tell(&mut link, Message::Refused(kind::INIT));
+            assert_eq!(link.stop, Stop::Holds);
+            worker.send(UiCmd::Init);
+            link.send(&mut going, &mut socket).unwrap();
+            tell(&mut link, Message::State(standing()));
+            assert_eq!(link.stop, Stop::None);
+        }
+    }
+
+    #[test]
+    fn a_drive_that_waited_too_long_is_taken_back() {
+        let still = Message::Drive([0.; 3]);
+        // The stick grows old, and so does what the robot told last.
+        for silent in [false, true] {
+            let (mut worker, mut link, mut going, mut socket) = linked(0);
+            let held = stick(&mut worker);
+            worker.send(held);
+            link.send(&mut going, &mut socket).unwrap();
+            assert!(going.stick.is_some() && !going.out.is_empty());
+            if silent {
+                link.state_at = link.state_at.map(|at| at - FRESH);
+            } else {
+                going.stick = going.stick.map(|at| at - STICK);
+            }
+            link.send(&mut going, &mut socket).unwrap();
+            socket.room = usize::MAX;
+            link.send(&mut going, &mut socket).unwrap();
+            assert_eq!(took(&mut socket), [still.clone()]);
+        }
+        // Other commands keep their place; at the end nothing that moves the robot does.
+        for (at_the_end, wanted) in [(false, vec![Message::Enable, Message::Quack, still.clone()]), (true, vec![Message::Quack, still.clone()])] {
+            let (mut out, mut socket) = (Outbox::default(), Narrow { room: usize::MAX, got: Vec::new() });
+            [Message::Drive([0.1, 0., 0.]), Message::Enable, Message::Drive([0.2, 0., 0.]), Message::Quack].iter().for_each(|message| out.push(message));
+            out.push_still(|of| if at_the_end { is_motion(of) } else { of == kind::DRIVE });
+            out.flush(&mut socket, |_| {}).unwrap();
+            assert_eq!(took(&mut socket), wanted);
+        }
+    }
+
+    /// A link whose robot has confirmed the stop.
+    fn held() -> (Worker, Link, Going, Narrow) {
+        let (mut worker, mut link, mut going, mut socket) = linked(usize::MAX);
+        stop(&mut worker, &mut link, &mut going, &mut socket);
+        tell(&mut link, Message::State(stopped()));
+        assert_eq!(link.stop, Stop::Holds);
+        (worker, link, going, socket)
+    }
+
+    fn stop(worker: &mut Worker, link: &mut Link, going: &mut Going, socket: &mut Narrow) {
+        worker.emergency_stop();
+        link.send(going, socket).unwrap();
+        assert_eq!((took(socket), link.stop), (vec![Message::EStop], Stop::Told));
+    }
+
+    #[test]
+    fn a_released_stick_takes_back_the_drive_that_waits() {
+        let (mut worker, mut link, mut going, mut socket) = linked(0);
+        let held = stick(&mut worker);
+        worker.send(held);
+        link.send(&mut going, &mut socket).unwrap();
+        assert!(!going.out.is_empty());
+        worker.send(UiCmd::Quack);
+        worker.send(UiCmd::Drive(Stick::now([0.; 3], link.snapshot.session)));
+        link.send(&mut going, &mut socket).unwrap();
+        socket.room = usize::MAX;
+        link.send(&mut going, &mut socket).unwrap();
+        assert_eq!(took(&mut socket), [Message::Quack, Message::Drive([0.; 3])]);
+    }
+
+    /// What the robot still hears when the link ends with `going` on its way.
+    fn last_words(link: &mut Link, going: Going) -> Vec<Message> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let mut robot = Robot::meet(&listener);
+        let robot = std::thread::spawn(move || {
+            let mut all = Vec::new();
+            robot.stream.read_to_end(&mut all).unwrap();
+            all
+        });
+        link.farewell(stream, going);
+        took(&mut Narrow { room: 0, got: robot.join().unwrap() })
+    }
+
+    #[test]
+    fn nothing_that_waits_moves_the_robot_at_the_end() {
+        let (mut worker, mut link, mut going, mut socket) = linked(0);
+        // One waits for the socket, the others in their ring.
+        worker.send(UiCmd::Enable);
+        link.send(&mut going, &mut socket).unwrap();
+        let held = stick(&mut worker);
+        [held, UiCmd::Skill(crate::link::SkillRequest::StandUp)].into_iter().for_each(|command| worker.send(command));
+        drop(worker);
+        assert!(link.ends.must_quit());
+        assert_eq!(last_words(&mut link, going), [Message::Drive([0.; 3])]);
+    }
+
+    #[test]
+    fn an_init_that_waits_does_not_take_the_stop_back_at_the_end() {
+        let (mut worker, mut link, mut going, mut socket) = held();
+        socket.room = 0;
+        worker.send(UiCmd::Init);
+        link.send(&mut going, &mut socket).unwrap();
+        assert_eq!((going.inits, going.out.is_empty()), (1, false));
+        drop(worker);
+        assert_eq!(last_words(&mut link, going), [Message::Drive([0.; 3])]);
+        assert_eq!(link.stop, Stop::Holds);
+    }
+
+    #[test]
+    fn a_robot_that_gets_up_during_a_stop_is_stopped_again() {
+        let (mut worker, mut link, mut going, mut socket) = held();
+        tell(&mut link, Message::State(RobotState { mode: WireMode::Walk, ..standing() }));
+        assert_eq!(link.stop, Stop::Owed);
+        link.send(&mut going, &mut socket).unwrap();
+        assert_eq!((took(&mut socket), worker.latest().operator_stop), (vec![Message::EStop], OperatorStop::Unconfirmed));
+        tell(&mut link, Message::State(stopped()));
+        assert_eq!(worker.latest().operator_stop, OperatorStop::Holds);
+    }
+
+    #[test]
+    fn a_late_refusal_of_init_brings_the_stop_back() {
+        for (state, wanted) in [(stopped(), Stop::Holds), (standing(), Stop::Owed)] {
+            let (mut worker, mut link, mut going, mut socket) = held();
+            // Of two Inits the first refusal leaves one that may still count.
+            for _ in 0..2 {
+                worker.send(UiCmd::Init);
+                link.send(&mut going, &mut socket).unwrap();
+            }
+            tell(&mut link, Message::Refused(kind::INIT));
+            assert_eq!(link.stop, Stop::Leaving);
+            tell(&mut link, Message::State(standing()));
+            assert_eq!(link.stop, Stop::None);
+            tell(&mut link, Message::State(state));
+            tell(&mut link, Message::Refused(kind::INIT));
+            assert_eq!(link.stop, wanted);
+        }
+        // An Init that had no stop to take back brings none.
+        let (mut worker, mut link, mut going, mut socket) = held();
+        worker.send(UiCmd::Init);
+        link.send(&mut going, &mut socket).unwrap();
+        tell(&mut link, Message::State(standing()));
+        worker.send(UiCmd::Init);
+        link.send(&mut going, &mut socket).unwrap();
+        tell(&mut link, Message::Refused(kind::INIT));
+        assert_eq!(link.stop, Stop::None);
+    }
+
+    #[test]
+    fn a_second_init_does_not_hide_that_the_first_was_refused() {
+        // The second one still waits when the first is refused, or has left.
+        for room in [0, usize::MAX] {
+            let (mut worker, mut link, mut going, mut socket) = held();
+            worker.send(UiCmd::Init);
+            link.send(&mut going, &mut socket).unwrap();
+            tell(&mut link, Message::State(standing()));
+            assert_eq!((took(&mut socket), link.stop), (vec![Message::Init], Stop::None));
+            socket.room = room;
+            worker.send(UiCmd::Init);
+            link.send(&mut going, &mut socket).unwrap();
+            tell(&mut link, Message::Refused(kind::INIT));
+            if room > 0 {
+                assert_eq!((took(&mut socket), link.stop), (vec![Message::Init], Stop::None), "the second may still count");
+                tell(&mut link, Message::Refused(kind::INIT));
+            }
+            assert_eq!(link.stop, Stop::Owed);
+            socket.room = usize::MAX;
+            link.send(&mut going, &mut socket).unwrap();
+            assert_eq!((took(&mut socket), link.stop), (vec![Message::EStop], Stop::Told));
+        }
+    }
+
+    #[test]
+    fn what_left_whole_counts_while_a_frame_behind_it_waits() {
+        let (mut worker, mut link, mut going, mut socket) = held();
+        let cut_behind = |link: &mut Link, going: &mut Going, socket: &mut Narrow| {
+            socket.room = 0;
+            link.send(going, socket).unwrap();
+            // The first frame whole, and a part of the one behind it.
+            socket.room = going.out.bytes.len() + HEADER - 1;
+            going.out.push(&Message::Quack);
+            link.send(going, socket).unwrap();
+            assert!(!going.out.is_empty());
+        };
+        worker.send(UiCmd::Init);
+        cut_behind(&mut link, &mut going, &mut socket);
+        assert_eq!((link.stop, link.inits, going.inits), (Stop::Leaving, 1, 0));
+        tell(&mut link, Message::Refused(kind::INIT));
+        assert_eq!((link.stop, link.inits), (Stop::Holds, 0));
+        // The rest counts nothing again.
+        socket.room = usize::MAX;
+        link.send(&mut going, &mut socket).unwrap();
+        assert_eq!((took(&mut socket), link.stop, link.inits), (vec![Message::Init, Message::Quack], Stop::Holds, 0));
+
+        // A stop is told as soon, and a later one is a new one.
+        worker.emergency_stop();
+        cut_behind(&mut link, &mut going, &mut socket);
+        assert_eq!((link.stop, going.estop), (Stop::Told, false));
+        socket.room = usize::MAX;
+        worker.emergency_stop();
+        link.send(&mut going, &mut socket).unwrap();
+        assert_eq!((took(&mut socket), link.stop), (vec![Message::EStop, Message::Quack, Message::EStop], Stop::Told));
+    }
+
+    #[test]
+    fn a_stop_cut_on_its_way_is_finished_and_not_told_twice() {
+        let (mut worker, mut link, mut going, mut socket) = linked(HEADER - 1);
+        worker.emergency_stop();
+        for _ in 0..3 {
+            link.send(&mut going, &mut socket).unwrap();
+            assert_eq!(link.stop, Stop::Owed);
+        }
+        socket.room = usize::MAX;
+        link.send(&mut going, &mut socket).unwrap();
+        assert_eq!((took(&mut socket), link.stop), (vec![Message::EStop], Stop::Told));
+        // A later stop is a new one.
+        stop(&mut worker, &mut link, &mut going, &mut socket);
+    }
+}

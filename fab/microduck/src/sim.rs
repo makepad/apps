@@ -98,6 +98,13 @@ impl Drive {
     }
 }
 
+/// The jaw's angle and speed at the head and at the end of its travel, which are hard stops: it goes
+/// no further, and what touches one has no speed towards it.
+fn hard_stops(angle: f64, rate: f64, max_rad: f64) -> (f64, f64) {
+    let outward = angle <= 0. && rate < 0. || angle >= max_rad && rate > 0.;
+    (angle.clamp(0., max_rad), if outward { 0. } else { rate })
+}
+
 /// An end stop's torque, and what an end velocity takes from it.
 fn end_stop(angle: f64, min_rad: f64, max_rad: f64) -> (f64, f64) {
     let beyond = angle - angle.clamp(min_rad, max_rad);
@@ -519,13 +526,8 @@ impl Simulator {
         let servo = self.beak_drive.torque(angle, rate);
         let inertia = self.jaw_inertia + self.physics.rotor_inertia;
         let torque = servo.0 + dot(hinge.axis, cross(arm, weight));
-        let mut end = (inertia * rate + STEP * torque) / (inertia + STEP * (servo.1 + self.physics.gear_damping));
-        // The head and the end of its travel are hard stops: the jaw ends there, and its speed too.
-        let moved = angle + STEP * end;
-        let angle = moved.clamp(0., hinge.max_rad);
-        if angle != moved {
-            end = 0.;
-        }
+        let end = (inertia * rate + STEP * torque) / (inertia + STEP * (servo.1 + self.physics.gear_damping));
+        let (angle, end) = hard_stops(angle + STEP * end, end, hinge.max_rad);
         self.beak = BeakState { angle_rad: angle, vel_rad_s: end, torque_nm: servo.0 - servo.1 * end };
     }
 
@@ -914,12 +916,13 @@ mod tests {
         duck.simulator.beak = BeakState { angle_rad: 0.1, ..Default::default() };
         duck.robot.bus.transport.set_joint(&beak, JointReading { position_rad: 0.1, ..Default::default() });
         // Up again, its first goal lost: the last packet but the health poll's two requests and answers.
+        // The joints get no goal in that tick: they hold where they were found.
         let mut bus_only = |lost: bool| {
             let us = duck.simulator.time_us();
             duck.robot.control.brain.command(say(DuckMode::Idle), us).unwrap();
             if lost {
-                // The reading, then each servo's 6 writes and 1 read, the torques, the joints' goals.
-                let before = 1 + SERVOS + 2 * (SERVOS * 7 + SERVOS) + 1;
+                // The reading, then each servo's settings, 6 writes and 1 read, and its torque.
+                let before = 1 + SERVOS + 2 * SERVOS * (1 + 7 + 1);
                 duck.robot.bus.transport.faults = (0..before).map(|_| None).chain([Some(crate::dynamixel::Fault::Drop)]).collect();
             }
             duck.robot.tick(us, &duck.simulator.imu()).unwrap();
@@ -999,6 +1002,10 @@ mod tests {
             stops[1] += usize::from(angle == full);
         }
         assert!(fastest > 5. && stops.iter().all(|&steps| steps > 100), "{fastest} rad/s, {stops:?}");
+        // Exactly at a stop, past it, and on the way back.
+        for (moved, rate, after) in [(0., -1., (0., 0.)), (full, 1., (full, 0.)), (-0.1, -1., (0., 0.)), (full + 0.1, 1., (full, 0.)), (0., 1., (0., 1.)), (full, -1., (full, -1.))] {
+            assert_eq!(hard_stops(moved, rate, full), after, "{moved} at {rate}");
+        }
     }
 
     #[test]
@@ -1007,6 +1014,8 @@ mod tests {
         sim.position[2] = 5.;
         sim.spin = [0., 0., 10.];
         sim.rates[Joint::HeadPitch as usize] = 5.;
+        // Half open, so that it is free to swing.
+        sim.beak.angle_rad = 0.3;
         let head_spin = |sim: &Simulator| rotate(&quat_matrix(sim.link_poses()[HEAD].quat), sim.head_imu().gyro_rad_s.map(f64::from));
         let arm = |sim: &Simulator| rotate(&quat_matrix(sim.link_poses()[HEAD].quat), sim.hinge.origin_m);
         let (before, from) = (head_spin(&sim), arm(&sim));
@@ -1017,6 +1026,17 @@ mod tests {
         let offset = sub(sim.hinge_acceleration, sim.head_acceleration);
         assert!(norm(expected) > 3., "{expected:?}");
         assert!(norm(sub(offset, expected)) < 0.05 * norm(expected), "{offset:?} is not {expected:?}");
+        // The jaw, hanging free, takes up the speed that its hinge's acceleration gives it.
+        let (jaw, hinge, head) = (&sim.hinge.jaw, &sim.hinge, quat_matrix(sim.link_poses()[HEAD].quat));
+        let com = rotate(&axis_angle(hinge.axis, 0.3), sub(jaw.com_m, hinge.origin_m));
+        let swing = |acceleration: Vec3| {
+            let felt = rotate(&transpose(&head), add(acceleration, [0., 0., GRAVITY]));
+            let torque = dot(hinge.axis, cross(com, scale(felt, -jaw.mass_kg)));
+            STEP * torque / (sim.jaw_inertia + sim.physics.rotor_inertia + STEP * sim.physics.gear_damping)
+        };
+        let (by_hinge, by_head) = (swing(add(sim.head_acceleration, expected)), swing(sim.head_acceleration));
+        println!("jaw {} rad/s, by its hinge {by_hinge}, by the head's origin {by_head}", sim.beak.vel_rad_s);
+        assert!((sim.beak.vel_rad_s - by_hinge).abs() < 0.1 * (by_hinge - by_head).abs(), "{} is not {by_hinge}", sim.beak.vel_rad_s);
     }
 
     #[test]

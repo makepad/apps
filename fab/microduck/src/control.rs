@@ -301,17 +301,23 @@ impl<T: ServoTransport, C: Controller> Robot<T, C> {
     }
 
     /// Reads the joints, thinks, and sends the goals. When the port itself fails the servos' own
-    /// watchdog lets them go.
+    /// watchdog lets them go. When the torque cannot be taken up again the duck stops, limp.
     pub fn tick(&mut self, now_us: u64, imu: &ImuSample) -> Result<(), DxlError> {
         let started_us = self.bus.transport.busy_us();
         let readings = self.bus.read_joints()?;
         match self.control.tick(now_us, imu, &readings) {
             Some(goals) => {
-                if !self.torque {
-                    self.bus.resume()?;
+                if self.torque {
+                    self.bus.write_goals(goals)?;
+                } else {
+                    if let Err(error) = self.bus.resume() {
+                        self.control.stop(StopCause::ServoFault);
+                        return Err(error);
+                    }
+                    // The joints hold the pose they were found in now, and move on from there.
+                    self.control.goals = std::array::from_fn(|i| self.bus.health[i].goal_rad);
                     self.torque = true;
                 }
-                self.bus.write_goals(goals)?;
                 self.bus.write_beak(self.control.brain.applied().beak_open, CONTROL_PERIOD)?;
             }
             None => {
@@ -321,7 +327,8 @@ impl<T: ServoTransport, C: Controller> Robot<T, C> {
             }
         }
         if self.bus.poll_health()?.is_some() {
-            // A joint does not push although it should: no balancing on it, not for one step more.
+            // A joint does not push although it should, or the beak takes its goals: no balancing on
+            // that, not for one step more.
             self.control.stop(StopCause::ServoFault);
             self.bus.release()?;
             self.torque = false;

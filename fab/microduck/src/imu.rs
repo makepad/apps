@@ -198,7 +198,8 @@ impl Bno085 {
             let vector = |q: i32| [4, 6, 8].map(|at| word(at) / (1 << q) as f32);
             let measured_us = || {
                 let delay = i64::from(body[2] >> 2) << 8 | i64::from(body[3]);
-                interrupt_us.saturating_add_signed((delay - base_ticks) * 100)
+                // Never after the interrupt that told of it, or old data would pass for fresh.
+                interrupt_us.saturating_add_signed((delay - base_ticks) * 100).min(interrupt_us)
             };
             match id {
                 report::BASE_TIMESTAMP => base_ticks = ticks(),
@@ -512,6 +513,19 @@ mod tests {
     }
 
     #[test]
+    fn no_measurement_is_from_the_future() {
+        let mut imu = Bno085::default();
+        let rotation = sensor(0x05, 0, &[0, 0, 0, 16384, 0]);
+        // A base a second after the interrupt, a rebase as far, and a delay with nothing to count from.
+        let [a, b, c, d] = (-10_000i32).to_le_bytes();
+        let [e, f, g, h] = 10_000i32.to_le_bytes();
+        for (base, report) in [(&[0xfb, a, b, c, d][..], &rotation), (&[0xfa, e, f, g, h], &rotation), (&[], &sensor(0x05, 10_000, &[0, 0, 0, 16384, 0]))] {
+            imu.take_frame(&frame(3, &[base, report]), 5_000_000).unwrap();
+            assert_eq!(imu.sample.orientation_us, Some(5_000_000), "{base:?}");
+        }
+    }
+
+    #[test]
     fn a_bad_frame_changes_nothing() {
         let good = frame(3, &[&[0xfb, 1, 0, 0, 0], &sensor(0x02, 0, &[512, 0, 0]), &sensor(0x05, 0, &[0, 0, 0, 16384, 0])]);
         let mut imu = Bno085::default();
@@ -636,8 +650,8 @@ mod tests {
         for end in (0..good.len()).filter(|end| end % 7 != 0) {
             assert_eq!(imu.take_fifo(&good[..end], 7), Err(ImuError::Truncated), "cut at {end}");
         }
-        // 1.0 twice, NaN, infinity.
-        for bad in [[0x3c00, 0x3c00, 0], [0x7e00, 0, 0], [0, 0x7c00, 0]] {
+        // 1.0 twice, NaN, infinity, and each part possible but the whole 1.5 % too long.
+        for bad in [[0x3c00, 0x3c00, 0], [0x7e00, 0, 0], [0, 0x7c00, 0], [0x3c00, 0x3000, 0]] {
             let words = [fifo(fifo_tag::GYROSCOPE, [9; 3]), fifo(fifo_tag::GAME_ROTATION_VECTOR, bad)].concat();
             assert_eq!(imu.take_fifo(&words, 7), Err(ImuError::BadQuaternion));
         }
@@ -650,6 +664,9 @@ mod tests {
         }
         assert_eq!(imu.sample, before);
         assert!(imu.take_fifo(&good, 7).unwrap().rotation);
+        // Longer than 1 by no more than the rounding: half a turn.
+        assert!(imu.take_fifo(&fifo(fifo_tag::GAME_ROTATION_VECTOR, [0x39a9, 0x39a8, 0]), 8).unwrap().rotation);
+        assert_eq!(imu.sample.imu.quat_wxyz[0], 0.);
     }
 
     #[test]

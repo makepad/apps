@@ -41,8 +41,6 @@ pub const VIEW_SIZE: usize = 518;
 const DEPTH_FIELD: f32 = 60.;
 /// Fewer range finder zones than this say nothing about the depth's scale.
 const ANCHORS: usize = 6;
-/// No answer's picture has more pixels than this.
-const MOST_PIXELS: usize = 3840 * 2160;
 /// How long a hub may take to let a job in, and how long to answer it: a model that is not loaded yet
 /// takes its time. After that the lane is free for a newer picture.
 const ADMISSION: Duration = Duration::from_secs(20);
@@ -101,6 +99,8 @@ pub struct DepthFrame {
     pub scale: f32,
     /// The range finder gave that scale.
     pub is_anchored: bool,
+    /// The [`DuckWorldMap::scale_epoch`] when the depth was asked for: what its metres count for.
+    pub scale_epoch: u64,
 }
 
 impl DepthFrame {
@@ -150,8 +150,9 @@ pub struct Job {
 }
 
 pub enum Question {
-    /// How wide the answer is wanted, and the scale to use where the range finder sees nothing.
-    Depth { shot: Arc<Shot>, width: usize, scale: f32 },
+    /// How wide the answer is wanted, whether the picture's ranges may tell the scale, and the one to use
+    /// where they do not.
+    Depth { shot: Arc<Shot>, width: usize, has_ranges: bool, scale: f32 },
     Views(Vec<KeyShot>),
     Segment { shot: Arc<Shot>, view: Arc<DepthFrame>, label: Label },
     Body { shot: Arc<Shot>, view: Arc<DepthFrame> },
@@ -265,8 +266,8 @@ pub fn perform(job: Job, hub: &dyn VisionHub, quit: &AtomicBool) -> Answer {
     let Job { asked, question } = job;
     let lane = question.lane();
     let (shot, result) = match question {
-        Question::Depth { shot, width, scale } => {
-            let depth = shot.png().and_then(|png| hub.run(Domain::Depth, ask(DEPTH_MODEL, png, None), quit)).and_then(|answer| read_depth(&shot, &answer, width, scale));
+        Question::Depth { shot, width, has_ranges, scale } => {
+            let depth = shot.png().and_then(|png| hub.run(Domain::Depth, ask(DEPTH_MODEL, png, None), quit)).and_then(|answer| read_depth(&shot, &answer, width, has_ranges, scale, asked.scale_epoch));
             (Some(shot), depth.map(|depth| WorldUpdate::Depth(Arc::new(depth))))
         }
         Question::Views(views) => {
@@ -288,28 +289,50 @@ pub fn perform(job: Job, hub: &dyn VisionHub, quit: &AtomicBool) -> Answer {
     Answer { lane, asked, shot, result }
 }
 
-/// A PNG of one channel: its size, its samples, and the most that one can be. What it says of itself is
-/// checked before there is room made for it.
-fn read_grey(png: &[u8]) -> Result<(usize, usize, Vec<u16>, u16), String> {
+/// Whether a PNG says that it is grey alone, 8 or 16 bits deep and of the size of the picture that was asked
+/// about, and is no longer than such a one can be. The decoder copies all of a file before it tells the
+/// first thing about it, so this reads the bytes themselves. Returns whether it has 16 bits.
+fn check_grey(png: &[u8], lens: &Lens) -> Result<bool, String> {
+    const BEGINS: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+    let head = png.strip_prefix(BEGINS).and_then(|rest| rest.first_chunk::<10>()).ok_or("the answer is no PNG")?;
+    let [w0, w1, w2, w3, h0, h1, h2, h3, depth, colour] = *head;
+    let (width, height) = (u32::from_be_bytes([w0, w1, w2, w3]), u32::from_be_bytes([h0, h1, h2, h3]));
+    if (width as usize, height as usize) != (lens.width, lens.height) {
+        return Err(format!("the answer is {width}×{height}, not the picture's {}×{}", lens.width, lens.height));
+    }
+    if colour != 0 || !matches!(depth, 8 | 16) {
+        return Err("the answer's PNG is not grey alone".into());
+    }
+    // Each row has a byte before it. What cannot be packed grows a little, and there is room for a few notes.
+    let whole = (lens.width * usize::from(depth / 8) + 1) * lens.height;
+    let most = whole + whole / 8 + (1 << 16);
+    if png.len() > most {
+        return Err(format!("the answer's PNG has {} bytes, and its size needs {most} at most", png.len()));
+    }
+    Ok(depth == 16)
+}
+
+/// A PNG of one channel, of the size of the picture that was asked about: its samples, and the most that one
+/// can be.
+fn read_grey(png: &[u8], lens: &Lens) -> Result<(Vec<u16>, u16), String> {
+    let is_deep = check_grey(png, lens)?;
     let mut decoder = PngDecoder::new(ZCursor::new(png));
     let broken = |why| format!("the answer is no PNG: {why:?}");
     decoder.decode_headers().map_err(broken)?;
-    let (width, height) = decoder.dimensions().ok_or("the answer's PNG has no size")?;
-    let pixels = width.checked_mul(height).filter(|pixels| (1..=MOST_PIXELS).contains(pixels)).ok_or_else(|| format!("the answer's PNG is {width}×{height}"))?;
-    if decoder.colorspace() != Some(ColorSpace::Luma) || decoder.is_animated() {
-        return Err("the answer's PNG is not grey alone".into());
+    // A second header, or notes on transparency, would make something else of it.
+    if decoder.dimensions() != Some((lens.width, lens.height)) || decoder.colorspace() != Some(ColorSpace::Luma) || decoder.depth() != Some(if is_deep { BitDepth::Sixteen } else { BitDepth::Eight }) || decoder.is_animated() {
+        return Err("the answer's PNG is not what it begins with".into());
     }
-    let is_deep = decoder.depth() == Some(BitDepth::Sixteen);
     let bytes = decoder.decode_raw().map_err(broken)?;
-    if bytes.len() != pixels * if is_deep { 2 } else { 1 } {
+    if bytes.len() != lens.width * lens.height * if is_deep { 2 } else { 1 } {
         return Err("the answer's PNG has another shape than it says".into());
     }
     // The order that the decoder has put 16 bits in.
     let word = if decoder.byte_endian() == ByteEndian::BE { u16::from_be_bytes } else { u16::from_le_bytes };
     Ok(if is_deep {
-        (width, height, bytes.as_chunks::<2>().0.iter().map(|pair| word(*pair)).collect(), u16::MAX)
+        (bytes.as_chunks::<2>().0.iter().map(|pair| word(*pair)).collect(), u16::MAX)
     } else {
-        (width, height, bytes.into_iter().map(u16::from).collect(), u8::MAX.into())
+        (bytes.into_iter().map(u16::from).collect(), u8::MAX.into())
     })
 }
 
@@ -336,15 +359,15 @@ fn floats<const N: usize>(value: Option<&Value>) -> Option<[f32; N]> {
 }
 
 /// The depth picture: millimetres in 16 bits, 0 for unknown, and a sidecar that says so.
-fn read_depth(shot: &Shot, answer: &[Vec<u8>], width: usize, fallback: f32) -> Result<DepthFrame, String> {
+fn read_depth(shot: &Shot, answer: &[Vec<u8>], width: usize, has_ranges: bool, fallback: f32, scale_epoch: u64) -> Result<DepthFrame, String> {
     let [png, sidecar, ..] = answer else { return Err("the depth model sent no picture and sidecar".into()) };
     let sidecar = read_json(sidecar)?;
     if sidecar.get("metric").and_then(Value::as_bool) != Some(true) || sidecar.get("unit").and_then(Value::as_str) != Some("mm") {
         return Err("the depth is not in millimetres".into());
     }
-    let (from_width, from_height, mm, most) = read_grey(png)?;
-    if most != u16::MAX || (from_width, from_height) != (shot.lens.width, shot.lens.height) {
-        return Err(format!("the depth is {from_width}×{from_height}, not the picture's {}×{} in 16 bits", shot.lens.width, shot.lens.height));
+    let (mm, most) = read_grey(png, &shot.lens)?;
+    if most != u16::MAX {
+        return Err("the depth has 8 bits and not 16".into());
     }
     // `focal_px` is of the size that the model worked at, whose width it does not tell. What both have in
     // common is the field of view, and so the share by which our lens is longer.
@@ -358,18 +381,20 @@ fn read_depth(shot: &Shot, answer: &[Vec<u8>], width: usize, fallback: f32) -> R
         z.push(f32::from(mm[shot.lens.index(from)]) * 1e-3 * stretch);
         rgb.push(shot.pixel(from));
     }
-    let measured = depth_scale(&shot.sensed, &lens, &z);
+    let measured = if has_ranges { depth_scale(&shot.sensed, &lens, &z) } else { None };
     let scale = measured.unwrap_or(fallback);
     z.iter_mut().for_each(|z| *z *= scale);
-    Ok(DepthFrame { sensed: shot.sensed, lens, z, rgb, scale, is_anchored: measured.is_some() })
+    Ok(DepthFrame { sensed: shot.sensed, lens, z, rgb, scale, is_anchored: measured.is_some(), scale_epoch })
 }
 
 /// By how much the range finder says that everything is farther than the picture says.
 fn depth_scale(sensed: &Sensed, lens: &Lens, z: &[f32]) -> Option<f32> {
     let mut ratios = [0f32; crate::link::TOF_ZONES];
     let mut count = 0;
+    // The ranges are a little older than the picture, and the head may have turned since.
+    let cam_from_ranges = sensed.odom_from_cam.inverse().after(&sensed.ranged_from);
     for beam in sensed.beams.iter().filter(|beam| (TOF_RANGE[0]..=TOF_RANGE[1]).contains(&beam.far)) {
-        let p = add(beam.from, scale(beam.along, beam.far));
+        let p = cam_from_ranges.apply(add(beam.from, scale(beam.along, beam.far)));
         let Some(at) = lens.project(p) else { continue };
         let i = lens.index(at);
         let (x, y) = (i % lens.width, i / lens.width);
@@ -473,17 +498,15 @@ fn read_views(views: &[KeyShot], answer: &[Vec<u8>]) -> Result<Vec<ViewFix>, Str
         }
         // Too little of the picture was understood to say anything about its size.
         let scale = if ratios.len() < 60 { 1. } else { median(&mut ratios).unwrap_or(1.) };
-        fixes.push(ViewFix { id: view.id, world_from_cam, scale: scale.clamp(0.5, 2.) });
+        fixes.push(ViewFix { id: view.id, world_from_cam, scale: scale.clamp(0.5, 2.), scale_epoch: view.view.scale_epoch });
     }
     Ok(fixes)
 }
 
 /// The mask of all instances together: each patch that hangs together is one thing.
 fn read_masks(shot: &Shot, view: &DepthFrame, label: Label, answer: &[Vec<u8>]) -> Result<Vec<Sighting>, String> {
-    let (width, height, mask, most) = read_grey(answer.first().ok_or("the segmenter sent no mask")?)?;
-    if (width, height) != (shot.lens.width, shot.lens.height) {
-        return Err(format!("the mask is {width}×{height}, not the picture's size"));
-    }
+    let (mask, most) = read_grey(answer.first().ok_or("the segmenter sent no mask")?, &shot.lens)?;
+    let (width, height) = (shot.lens.width, shot.lens.height);
     // Newer hubs also say how sure they are of each box.
     let told = answer.get(2).and_then(|json| parse(json).ok());
     let boxes: Vec<([f32; 4], f32)> = told.as_ref().and_then(|told| told.get("detections")?.as_arr()).unwrap_or_default().iter()
@@ -627,6 +650,9 @@ pub struct Perception {
     next: usize,
     /// See [`Asked`].
     session_gen: u64,
+    /// The newest ranges that a depth was asked for with. Each tell the scale of one picture: from the next
+    /// one the same would be said again, as if it had been measured twice.
+    anchored: Option<Instant>,
     now: f64,
 }
 
@@ -638,7 +664,7 @@ impl Perception {
     /// Another duck, another room.
     pub fn start_over(&mut self) {
         // Their threads are still busy with the old one's questions.
-        *self = Self { lanes: self.lanes, session_gen: self.session_gen + 1, now: self.now, ..Self::default() };
+        *self = Self { lanes: self.lanes, session_gen: self.session_gen + 1, anchored: self.anchored, now: self.now, ..Self::default() };
     }
 
     /// The lanes whose last question was answered, a bit for each.
@@ -667,7 +693,9 @@ impl Perception {
             let is_calm = query.is_none() && !map.wants_keyframe(&shot.sensed.odom_from_cam);
             if self.is_free(Lane::Depth, config.depth_every * if is_calm { CALM } else { 1. }) {
                 if let Some(shot) = self.shot.take() {
-                    self.ask(Question::Depth { shot, width: config.depth_width, scale: map.depth_scale }, map, jobs);
+                    let has_ranges = shot.sensed.ranged > self.anchored;
+                    self.anchored = self.anchored.max(shot.sensed.ranged);
+                    self.ask(Question::Depth { shot, width: config.depth_width, has_ranges, scale: map.depth_scale }, map, jobs);
                 }
             }
         }
@@ -704,9 +732,14 @@ impl Perception {
 
     pub fn learn(&mut self, answer: Answer, map: &mut DuckWorldMap) {
         let state = &mut self.lanes[answer.lane as usize];
-        (state.is_busy, state.has_answered) = (false, answer.result.is_ok());
+        state.is_busy = false;
+        if answer.asked.session_gen != self.session_gen {
+            // It is about another room, and says nothing of how the model does in this one.
+            return;
+        }
+        state.has_answered = answer.result.is_ok();
         state.failures = if answer.result.is_ok() { 0 } else { state.failures + 1 };
-        let mut update = match answer.result {
+        let update = match answer.result {
             Ok(update) => update,
             Err(why) => {
                 // Once for a row of failures.
@@ -716,20 +749,11 @@ impl Perception {
                 return;
             }
         };
-        // It is about another room.
-        if answer.asked.session_gen != self.session_gen {
-            return;
-        }
-        if answer.asked.scale_epoch != map.scale_epoch {
-            match &mut update {
-                // Its metres come from a scale that was found wrong meanwhile. The next picture has the new one.
-                WorldUpdate::Depth(view) if !view.is_anchored => return,
-                // The poses count; how far things are is known better since.
-                WorldUpdate::Views(fixes) => fixes.iter_mut().for_each(|fix| fix.scale = 1.),
-                _ => {}
-            }
-        }
         if let (WorldUpdate::Depth(view), Some(shot)) = (&update, answer.shot) {
+            if map.is_outdated(view) {
+                // The next picture has the new scale.
+                return;
+            }
             // First the keyframe: what is new in this picture belongs to it.
             if map.wants_keyframe(&view.sensed.odom_from_cam) {
                 let keyframe = map.add_keyframe(&view.sensed.odom_from_cam, view.is_anchored);

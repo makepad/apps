@@ -168,6 +168,8 @@ pub struct DuckSnapshot {
     pub tof_status: [u8; TOF_ZONES],
     /// When these ranges came; `None` while there are none. It also tells one frame from the next.
     pub tof_at: Option<Instant>,
+    /// Where the head was when it measured them.
+    pub tof_head: LinkPose,
     /// The tag at the beak, 0 for none.
     pub nfc_tag_id: u8,
     pub battery_v: f32,
@@ -227,6 +229,7 @@ impl DuckSnapshot {
             tof_dist_mm: [0; TOF_ZONES],
             tof_status: [TOF_NO_TARGET; TOF_ZONES],
             tof_at: None,
+            tof_head: LinkPose { pos: [0.; 3], quat: [1., 0., 0., 0.] },
             nfc_tag_id: 0,
             battery_v: 0.,
             cpu_temp_c: 0.,
@@ -258,8 +261,9 @@ impl DuckSnapshot {
         }
     }
 
-    pub fn set_tof(&mut self, frame: &TofFrame) {
-        (self.tof_dist_mm, self.tof_status, self.tof_at) = (frame.dist_mm, frame.status, Some(Instant::now()));
+    /// New ranges, and where the head is that measured them.
+    pub fn set_tof(&mut self, frame: &TofFrame, head: LinkPose) {
+        (self.tof_dist_mm, self.tof_status, self.tof_at, self.tof_head) = (frame.dist_mm, frame.status, Some(Instant::now()), head);
     }
 
     /// What was near the duck before it was away says nothing about now.

@@ -20,6 +20,8 @@ const DEEPEST: i16 = -4;
 /// How far the duck's middle keeps from things, and from drops, m.
 const OBSTACLE_KEEP: f32 = 0.09;
 const CLIFF_KEEP: f32 = 0.12;
+/// So many cells around a drop are told how much room they have to it. The others have plenty.
+const CLIFF_REACH: usize = 5;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
@@ -28,6 +30,7 @@ pub enum Ground {
     Unknown,
     Floor,
     Obstacle,
+    /// Also where something stands at it, or in it: nothing excuses a drop.
     Cliff,
 }
 
@@ -36,7 +39,8 @@ pub struct Costmap {
     ground: Vec<Ground>,
     /// How far the duck's middle may still go towards the nearest hazard, m; below zero it is too near.
     room: Vec<f32>,
-    /// The same towards the nearest drop alone, which nothing excuses.
+    /// The same towards the nearest drop alone, which nothing excuses. It is never too much, wherever in the
+    /// two cells the duck and the drop are.
     cliff_room: Vec<f32>,
     /// The first cell's chunk.
     origin: Option<[i16; 2]>,
@@ -179,10 +183,10 @@ impl Costmap {
         }
         let corner = [x - origin[0], y - origin[1]].map(|v| v as usize * PER_CHUNK);
         for (i, tally) in tallies.iter().enumerate() {
-            let ground = if tally.obstacle >= 2 {
-                Ground::Obstacle
-            } else if tally.is_open || tally.voids >= 2 && tally.voids > tally.floor || tally.floor == 0 && tally.below >= 2 {
+            let ground = if tally.is_open || tally.voids >= 2 && tally.voids > tally.floor || tally.floor == 0 && tally.below >= 2 {
                 Ground::Cliff
+            } else if tally.obstacle >= 2 {
+                Ground::Obstacle
             } else if tally.floor > 0 {
                 Ground::Floor
             } else {
@@ -192,16 +196,33 @@ impl Costmap {
         }
     }
 
-    /// The distance to the nearest hazard for every cell, in two passes.
+    /// The distance to the nearest hazard for every cell: to obstacles in two passes, which is a little too
+    /// much across the rows, and to drops as exactly as the cells allow.
     fn measure_room(&mut self) {
-        for ((room, cliff_room), ground) in self.room.iter_mut().zip(&mut self.cliff_room).zip(&self.ground) {
+        for (room, ground) in self.room.iter_mut().zip(&self.ground) {
             // From its edge, which is half a cell nearer than its middle.
             *room = if *ground == Ground::Obstacle { -OBSTACLE_KEEP - CELL_M * 0.5 } else { 1. };
-            *cliff_room = if *ground == Ground::Cliff { -CLIFF_KEEP - CELL_M * 0.5 } else { 1. };
         }
-        for room in [&mut self.room, &mut self.cliff_room] {
-            (0..ACROSS * ACROSS).for_each(|at| Self::settle(room, at, true));
-            (0..ACROSS * ACROSS).rev().for_each(|at| Self::settle(room, at, false));
+        (0..ACROSS * ACROSS).for_each(|at| Self::settle(&mut self.room, at, true));
+        (0..ACROSS * ACROSS).rev().for_each(|at| Self::settle(&mut self.room, at, false));
+        self.cliff_room.fill(1.);
+        // From the nearest corner of the one cell to the nearest of the other.
+        let gap = |cells: usize| cells.saturating_sub(1) as f32;
+        let rooms: [[f32; CLIFF_REACH + 1]; CLIFF_REACH + 1] = std::array::from_fn(|y| std::array::from_fn(|x| (gap(x).hypot(gap(y)) - CLIFF_KEEP / CELL_M) * CELL_M));
+        for at in (0..ACROSS * ACROSS).filter(|at| self.ground[*at] == Ground::Cliff) {
+            let (cx, cy) = (at % ACROSS, at / ACROSS);
+            let is_inner = cx > 0 && cy > 0 && cx < ACROSS - 1 && cy < ACROSS - 1 && [at - 1, at + 1, at - ACROSS, at + ACROSS].iter().all(|next| self.ground[*next] == Ground::Cliff);
+            if is_inner {
+                // The drops around it are nearer to everything that is no drop.
+                self.cliff_room[at] = rooms[0][0];
+                continue;
+            }
+            for y in cy.saturating_sub(CLIFF_REACH)..=(cy + CLIFF_REACH).min(ACROSS - 1) {
+                for x in cx.saturating_sub(CLIFF_REACH)..=(cx + CLIFF_REACH).min(ACROSS - 1) {
+                    let room = &mut self.cliff_room[y * ACROSS + x];
+                    *room = room.min(rooms[y.abs_diff(cy)][x.abs_diff(cx)]);
+                }
+            }
         }
         for (room, cliff_room) in self.room.iter_mut().zip(&self.cliff_room) {
             *room = room.min(*cliff_room);
@@ -236,6 +257,36 @@ impl Costmap {
             }
         }
         best.map(|(_, at)| stance.to(self.place(at)))
+    }
+
+    /// Whether the ground is known in every cell that the way ahead touches, be it with a corner: from the
+    /// duck's feet on `reach` far, and `aside` to both sides. What is under a `spared` thing does not count.
+    fn is_seen(&self, stance: &Stance, reach: f32, aside: f32, spared: Option<Spared>) -> bool {
+        /// More than the rounding.
+        const TOUCH: f32 = 1e-5;
+        let Some(origin) = self.origin else { return false };
+        let corner = origin.map(|v| f32::from(v) * CHUNK_M);
+        let ahead = stance.ahead();
+        let [cos, sin] = ahead.map(f32::abs);
+        // Half of what a cell covers of the way's own directions, and half of what the way covers of the grid's.
+        let wide = CELL_M * 0.5 * (cos + sin) + TOUCH;
+        let (middle, long) = ((UNDERFOOT_M + reach) * 0.5, (reach - UNDERFOOT_M) * 0.5);
+        let half = [cos * long + sin * aside + TOUCH, sin * long + cos * aside + TOUCH];
+        let cells = [0, 1].map(|i| {
+            let middle = stance.at[i] + ahead[i] * middle - corner[i];
+            [middle - half[i], middle + half[i]].map(|v| (v / CELL_M).floor() as isize)
+        });
+        let across = 0..ACROSS as isize;
+        (cells[1][0]..=cells[1][1]).all(|y| {
+            (cells[0][0]..=cells[0][1]).all(|x| {
+                let place = [corner[0] + (x as f32 + 0.5) * CELL_M, corner[1] + (y as f32 + 0.5) * CELL_M];
+                let [dx, dy] = [place[0] - stance.at[0], place[1] - stance.at[1]];
+                let (far, left) = (dx * ahead[0] + dy * ahead[1], dy * ahead[0] - dx * ahead[1]);
+                (far - middle).abs() - wide > long || left.abs() - wide > aside
+                    || spared.is_some_and(|spared| spared.covers(place))
+                    || across.contains(&x) && across.contains(&y) && self.ground[y as usize * ACROSS + x as usize] != Ground::Unknown
+            })
+        })
     }
 
     /// Whether the straight way between two places is known floor with room to spare.
@@ -456,7 +507,8 @@ const BALL_LOST: f64 = 12.;
 const SEEK: f64 = 18.;
 const PEEK: f64 = 6.;
 const WAIT: f64 = 5.;
-/// It stands so long before it kicks, and waits so long for a look at the ball from there, s.
+/// It stands so long before it kicks. Then it waits so long for a look at the ball from there, and no older
+/// look counts, s.
 const SETTLE: f64 = 0.4;
 const LOOK_AGAIN: f64 = 2.;
 /// Without news of the duck for so long, s, it stands still.
@@ -710,18 +762,29 @@ impl Navigator {
         // Where the ball lies now, not where it lay when the line was chosen.
         let (behind, aside) = Strike { ball: at, ..strike }.measure(stance.at);
         let off = wrap(strike.heading - stance.yaw);
-        let is_true = off.abs() <= KICK_TRUE.0 && aside.abs() <= KICK_TRUE.1 && behind >= 0.;
-        let is_near = behind <= self.limits.strike;
+        // And from the body as it stands: the foot kicks where that points, not where the line does.
+        let (far, bearing) = stance.to(at);
+        let (ahead, left) = (far * bearing.cos(), far * bearing.sin());
+        let is_near = ahead <= self.limits.strike;
+        let is_beside = if is_near { (left + strike.beside).abs() <= KICK_TRUE.1 && ahead >= 0. } else { aside.abs() <= KICK_TRUE.1 && behind >= 0. };
+        let is_true = off.abs() <= KICK_TRUE.0 && is_beside;
         if is_near {
             // It stands still first: a kick begins from standing. Meanwhile the ball may roll on, so then
-            // it must be seen once more, unless it lies where the eye cannot see it.
+            // it must be seen once more. A ball that is not seen from there is not kicked at.
             let stood = self.settling.lasts(now);
-            if stood < SETTLE || ball.last_seen_s < now - stood + SETTLE && stood < LOOK_AGAIN {
+            let is_fresh = ball.last_seen_s >= now - stood + SETTLE && now - ball.last_seen_s <= LOOK_AGAIN;
+            if stood >= SETTLE + LOOK_AGAIN && !is_fresh {
+                return self.ended(Outcome::Lost);
+            }
+            if stood < SETTLE || !is_fresh {
                 return Steering { head, phase: Phase::LineUp, ..Steering::default() };
             }
+        } else {
+            // It walks on, and has to stand still anew.
+            self.settling.0 = None;
         }
         // Too far off to the side to be true at the ball, or past it: once more from behind.
-        if behind <= STAGE_M && !is_true {
+        if (is_near || behind <= STAGE_M) && !is_true {
             self.tries += 1;
             (self.strike, self.settling.0) = (None, None);
             return if self.tries > 4 { self.ended(Outcome::Misaligned) } else { Steering { head, phase: Phase::LineUp, ..Steering::default() } };
@@ -820,19 +883,19 @@ impl Navigator {
         let (here, cliff_here) = (room_at(at), map.costmap.cliff_room(at));
         // Once it peeks, it wants to know a little more than the next step.
         let reach = if self.peeking.0.is_some() { 0.36 } else { 0.24 };
-        let mut is_dark = false;
-        for i in 1..=(reach / CELL_M * 2.) as usize {
+        for i in 1..=(STEP_M / CELL_M * 2.).round() as usize {
             let far = i as f32 * CELL_M * 0.5;
             let next = [0, 1].map(|axis| at[axis] + ahead[axis] * far);
             let nears = |room: f32, here: f32| room < 0. && room < here - 0.005;
-            if far <= STEP_M && (nears(room_at(next), here) || nears(map.costmap.cliff_room(next), cliff_here)) {
+            if nears(room_at(next), here) || nears(map.costmap.cliff_room(next), cliff_here) {
                 self.planned = None;
                 let is_over = self.waiting.lasts(now) > WAIT;
                 return Some(if is_over { self.ended(Outcome::Blocked) } else { Steering { phase: Phase::Walk, ..Steering::default() } });
             }
-            is_dark |= far > UNDERFOOT_M && map.costmap.ground(next) == Ground::Unknown && !spared.is_some_and(|spared| spared.covers(next));
         }
-        if !is_dark {
+        // As wide as its feet stand. Behind a ball that it means to kick there is always a shadow, so there
+        // the line that it walks on counts.
+        if map.costmap.is_seen(&map.stance, reach, if spared.is_some() { 0. } else { FOOT_M }, spared) {
             self.peeking.0 = None;
             return None;
         }
@@ -895,8 +958,12 @@ fn face(stance: &Stance, person: &WorldEntity) -> [f32; 4] {
 #[cfg(test)]
 mod tests {
     use super::super::voxel_map::{MOST_HITS, VOXEL_M};
-    use super::super::{Beam, Pose};
+    use super::super::entities::Sighting;
+    use super::super::hub_client::DepthFrame;
+    use super::super::{Beam, Lens, Pose, Sensed, WorldUpdate};
     use super::*;
+    use crate::types::DuckSnapshot;
+    use std::sync::Arc;
 
     /// Voxels at these heights, measured from right above each of them.
     fn room(height: impl Fn(f32, f32) -> Option<f32>) -> Costmap {
@@ -1012,6 +1079,163 @@ mod tests {
         assert_eq!(guarded(Some(0.2), 0.2), None, "a wall behind it is beyond the next step");
         assert_eq!(guarded(Some(0.2), 0.12), Some(Phase::Walk), "a wall");
         assert_eq!(guarded(None, 0.2), Some(Phase::Peek), "nobody saw the floor there");
+    }
+
+    /// Floor all around, but where `hole` says that nobody looked.
+    fn floor_but(hole: impl Fn(f32, f32) -> bool) -> DuckWorldMap {
+        let mut world = DuckWorldMap::new(Default::default());
+        for (x, y) in (-30..30).flat_map(|x| (-30..30).map(move |y| ((x as f32 + 0.5) * VOXEL_M, (y as f32 + 0.5) * VOXEL_M))) {
+            if !hole(x, y) {
+                (0..3).for_each(|_| look_down(&mut world.voxels, x, y, 0.));
+            }
+        }
+        world.costmap.refresh(&world.voxels, [0.; 2]);
+        world
+    }
+
+    #[test]
+    fn no_cell_on_the_way_is_too_small_a_gap_to_be_seen() {
+        const DIAGONAL: f32 = std::f32::consts::FRAC_PI_4;
+        // Nothing in the way that is spared, and then only the line itself is looked at.
+        let nowhere = Some(Spared { at: [9.; 2], reach: 0. });
+        let guarded = |world: &mut DuckWorldMap, at: [f32; 2], yaw: f32, spared: Option<Spared>| {
+            world.stance = Stance { at, yaw, eye_height: 0.2 };
+            Navigator::default().guard(world, 0., spared).map(|steering| steering.phase)
+        };
+        for (at, yaw, corner) in [
+            // From 5 to 9 cm before it, between the feet and the first place that was looked at.
+            ([0.03, 0.02], 0., [0.08, 0.]), ([0.03, 0.02], DIAGONAL, [0.08, 0.04]), ([0.03, 0.03], DIAGONAL, [0.08, 0.08]),
+            // The way cuts off a corner of 1 cm, and one touches only the corner.
+            ([0.03, 0.022], DIAGONAL, [0.12, 0.08]), ([0.03, 0.03], DIAGONAL, [0.12, 0.08]),
+        ] {
+            let mut world = floor_but(|x, y| (corner[0]..corner[0] + CELL_M).contains(&x) && (corner[1]..corner[1] + CELL_M).contains(&y));
+            assert_eq!(world.costmap.ground(corner.map(|v| v + 0.02)), Ground::Unknown);
+            for spared in [None, nowhere] {
+                assert_eq!(guarded(&mut world, at, yaw, spared), Some(Phase::Peek), "{at:?} {yaw} {corner:?}");
+                assert_eq!(guarded(&mut world, at, yaw + std::f32::consts::PI, spared), None, "nothing is unknown behind it");
+            }
+        }
+        // Beside the line, where a foot goes.
+        let mut world = floor_but(|x, y| (0.12..0.16).contains(&x) && (0.04..0.08).contains(&y));
+        assert_eq!((guarded(&mut world, [0.03, 0.02], 0., None), guarded(&mut world, [0.03, 0.02], 0., nowhere)), (Some(Phase::Peek), None));
+        // What it stands on counts for seen.
+        let mut world = floor_but(|x, y| (0. ..0.04).contains(&x) && (0. ..0.04).contains(&y));
+        assert_eq!(guarded(&mut world, [0.02, 0.02], 0., None), None);
+    }
+
+    #[test]
+    fn a_drop_under_the_ball_is_still_a_drop() {
+        let mut world = floor_but(|_, _| false);
+        // One part of the ball's own cell shows the ball, and the other the depth.
+        (0..3).for_each(|_| look_down(&mut world.voxels, 0.17, 0.01, 0.05));
+        world.costmap.refresh(&world.voxels, [0.; 2]);
+        world.stance = Stance { at: [0.02, 0.02], yaw: 0., eye_height: 0.2 };
+        let ball = Some(Spared { at: [0.17, 0.02], reach: 0.035 + CELL_M });
+        assert_eq!(world.costmap.ground([0.18, 0.02]), Ground::Obstacle);
+        assert!(world.costmap.cliff_room([0.14, 0.02]) > 0.);
+        assert_eq!(Navigator::default().guard(&world, 0., ball), None);
+        (0..12).for_each(|_| look_down(&mut world.voxels, 0.19, 0.01, -0.6));
+        world.costmap.refresh(&world.voxels, [0.; 2]);
+        assert!(world.voxels.cell([0.17, 0.01, 0.05]).is_some_and(|cell| cell.hits >= 2), "the ball is still there");
+        assert!(world.costmap.cliff_room([0.14, 0.02]) < 0.);
+        assert_eq!(Navigator::default().guard(&world, 0., ball).map(|steering| steering.phase), Some(Phase::Walk));
+    }
+
+    #[test]
+    fn there_is_never_more_room_to_a_drop_than_there_is() {
+        let to_drop = |drop: [f32; 2]| {
+            let mut world = floor_but(|_, _| false);
+            (0..12).for_each(|_| look_down(&mut world.voxels, drop[0], drop[1], -0.6));
+            world.costmap.refresh(&world.voxels, [0.; 2]);
+            assert_eq!(world.costmap.ground(drop), Ground::Cliff);
+            world.costmap
+        };
+        // 9.2 cm away, across the corners of both cells.
+        let drop = [-0.081, 0.081];
+        let map = to_drop(drop);
+        assert!(map.cliff_room([0.001, 0.039]) < 0., "{}", map.cliff_room([0.001, 0.039]));
+        for at in (-60..60).flat_map(|x| (-60..60).map(move |y| [x as f32 * 0.005 + 0.001, y as f32 * 0.005 + 0.001])) {
+            let far = (at[0] - drop[0]).hypot(at[1] - drop[1]);
+            let room = map.cliff_room(at);
+            assert!(room >= 1. && far > 0.18 || room <= far - CLIFF_KEEP + 1e-5, "{room} at {at:?}, {far} away");
+            assert!(room >= 0. || far < CLIFF_KEEP + 2. * CELL_M * std::f32::consts::SQRT_2, "nor much less: {room} at {at:?}, {far} away");
+            assert!(map.room(at) <= room);
+        }
+    }
+
+    /// A duck in its last step before a kick with its left foot along the x axis, and a ball that it saw at 0 s.
+    fn before(ball: [f32; 2], yaw: f32) -> (DuckWorldMap, Navigator) {
+        let mut world = floor_but(|_, _| false);
+        world.stance = Stance { at: [0.; 2], yaw, eye_height: 0.2 };
+        see_ball(&mut world, ball, 0.);
+        let mut navigator = Navigator::default();
+        navigator.begin(Errand::AlignAndKickBall(Label::of("ball")), 0.);
+        navigator.strike = Some(Strike { skill: SkillRequest::KickLeft, ball, heading: 0., beside: -FOOT_M, is_lined_up: true });
+        (world, navigator)
+    }
+
+    fn see_ball(world: &mut DuckWorldMap, [x, y]: [f32; 2], at: f64) {
+        let sensed = Sensed::of(&DuckSnapshot::new(DuckSource::Sim), 0, at);
+        let view = Arc::new(DepthFrame { sensed, lens: Lens::of_field(16, 9, 52.), z: vec![0.; 144], rgb: vec![[0; 3]; 144], scale: 1., is_anchored: true, scale_epoch: 0 });
+        let sighting = Sighting { label: Label::of("ball"), kind: EntityKind::Ball, score: 1., center: [x, y, 0.035], radius: 0.035, ..Sighting::default() };
+        world.apply(&WorldUpdate::Seen { query: Label::of("ball"), sightings: vec![sighting], view });
+    }
+
+    fn step_at(world: &mut DuckWorldMap, navigator: &mut Navigator, at: f64) -> Steering {
+        world.at = at;
+        navigator.step(world, at)
+    }
+
+    #[test]
+    fn a_ball_that_is_not_seen_again_is_not_kicked_at() {
+        // It is there, or so the map says, and the duck stands right.
+        let (mut world, mut navigator) = before([0.12, FOOT_M], 0.);
+        let mut last = Steering::default();
+        for i in 1..=300 {
+            last = step_at(&mut world, &mut navigator, f64::from(i) * 0.02);
+            assert_eq!((last.skill, last.drive), (None, [0.; 3]));
+            if last.outcome.is_some() {
+                break;
+            }
+        }
+        assert_eq!(last.outcome, Some(Outcome::Lost));
+        // Seen while it came to a stand is not enough, and seen from where it stands is.
+        let (mut world, mut navigator) = before([0.12, FOOT_M], 0.);
+        assert_eq!(step_at(&mut world, &mut navigator, 0.1).skill, None);
+        see_ball(&mut world, [0.12, FOOT_M], 0.3);
+        assert_eq!(step_at(&mut world, &mut navigator, 0.7).skill, None);
+        see_ball(&mut world, [0.12, FOOT_M], 0.6);
+        assert_eq!(step_at(&mut world, &mut navigator, 0.8).skill, Some(SkillRequest::KickLeft));
+    }
+
+    #[test]
+    fn a_duck_that_walks_on_has_to_stand_still_anew() {
+        let (mut world, mut navigator) = before([0.12, FOOT_M], 0.);
+        assert_eq!(step_at(&mut world, &mut navigator, 0.1).drive, [0.; 3]);
+        // Pushed back a little: it takes another step.
+        world.stance.at[0] = -0.06;
+        assert!(step_at(&mut world, &mut navigator, 0.3).drive[0] > 0.);
+        world.stance.at[0] = 0.;
+        assert_eq!(step_at(&mut world, &mut navigator, 0.5).drive, [0.; 3]);
+        // Long enough since the first time that it stood, and not since the second.
+        see_ball(&mut world, [0.12, FOOT_M], 0.6);
+        let early = step_at(&mut world, &mut navigator, 0.7);
+        assert_eq!((early.skill, early.phase), (None, Phase::LineUp));
+        assert_eq!(step_at(&mut world, &mut navigator, 0.95).skill, None, "that look was from before it stood");
+        see_ball(&mut world, [0.12, FOOT_M], 0.95);
+        assert_eq!(step_at(&mut world, &mut navigator, 1.).skill, Some(SkillRequest::KickLeft));
+    }
+
+    #[test]
+    fn the_foot_must_be_behind_the_ball_as_the_body_stands() {
+        // On its line within 2 cm and turned by 11 degrees, each of which would do: 4.8 cm beside the foot.
+        for (ball, yaw, kicks) in [([0.155, 0.065], -0.19, false), ([0.155, 0.065], 0., true), ([0.14, FOOT_M], 0.1, true)] {
+            let (mut world, mut navigator) = before(ball, yaw);
+            assert_eq!(step_at(&mut world, &mut navigator, 0.1).skill, None);
+            see_ball(&mut world, ball, 0.55);
+            let steering = step_at(&mut world, &mut navigator, 0.6);
+            assert_eq!((steering.skill.is_some(), navigator.tries), (kicks, u32::from(!kicks)), "{ball:?} {yaw}: {steering:?}");
+        }
     }
 
     #[test]

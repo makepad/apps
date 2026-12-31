@@ -29,18 +29,24 @@ mod types;
 mod ui;
 pub mod world;
 
-use ai::tools::{Act, Now};
 use ai::voice::Mic;
 use ai::Brain;
-use audio::{Call, Meter, Voice};
+use audio::{Meter, Voice};
 use daemon::{live, sim::{models_dir, SimTransport}, Worker};
 use fab_microduck::behavior::{DuckMode, StopCause};
 use fab_microduck::sim::{FootContact, LinkPose, LINK_POSES};
 use gauges::{DuckGauges, GaugesAction, Page};
-use link::{kind, SkillRequest};
+use link::kind;
 use stream::video_router::{self, FrameRouter, FrameSubscription, StampedFrame};
-use scene::{DuckScene, DuckSceneAction, Picture, View3d};
-use types::{DuckSnapshot, DuckSource, Emotion, FallRecoveryBadge, Feed, Motion, Notice, OperatorStop, SimSpeed, Stick, UiCmd};
+use scene::{DuckScene, DuckSceneAction, View3d};
+use types::Feed;
+
+// What the functions of [`world`] and [`stream`] take and give, and what that is made of.
+pub use ai::tools::{Act, Now, Reply};
+pub use audio::Call;
+pub use link::{CameraFrame, CameraPose, FrameStamp, PolicySlotInfo, PoseSample, ShortStr, SkillRequest, Telemetry, TofFrame, VideoFrame, TOF_ZONES};
+pub use scene::Picture;
+pub use types::{DuckSnapshot, DuckSource, Emotion, FallRecoveryBadge, Motion, Notice, OperatorStop, PolicyStatus, SimSpeed, Stick, UiCmd};
 
 app_main!(App);
 

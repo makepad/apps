@@ -133,8 +133,9 @@ fn silence(now: &Now, world: &WorldSnapshot) -> Option<&'static str> {
     if (world.source, world.session) != (now.duck.source, now.duck.session) {
         return Some("the map is of another duck, or from before this one was away");
     }
-    // Also when either is no number.
-    (!(now.at - world.at <= QUIET)).then_some("the map of the room does not follow the duck")
+    // What is not finite, or from later than now, is no news either.
+    let is_news = now.at.is_finite() && world.at.is_finite() && (0. ..=QUIET).contains(&(now.at - world.at));
+    (!is_news).then_some("the map of the room does not follow the duck")
 }
 
 impl WorldTools {
@@ -360,13 +361,19 @@ mod tests {
         let before = WorldSnapshot { session: 2, ..world(1., 1, WALKS) };
         let sim = WorldSnapshot { source: DuckSource::Sim, ..world(1., 1, WALKS) };
         let lost = world(1., 1, Steering { drive: [f32::NAN, 0., 0.], ..WALKS });
-        for told in [before, sim, lost] {
+        // Nor by news from a clock that is ahead, or has none of the time.
+        let [ahead, never] = [1.1, f64::INFINITY].map(|at| world(at, 1, WALKS));
+        for told in [before, sim, lost, ahead, never] {
             let (mut tools, mut orders, mut acts) = (WorldTools::default(), vec![], vec![]);
             assert_eq!(tools.call("come_over", &[], &now(0., &duck), &world(0., 0, Steering::default()), &mut orders, &mut acts), None);
             assert!(tools.tick(&now(1., &duck), &told, &mut orders, &mut acts).is_some_and(|(_, is_error)| is_error));
             assert!(matches!(acts[..], [Act::Send(UiCmd::Drive(stick))] if stick.speeds == [0.; 3]), "{acts:?}");
             assert!(told.steering.drive[0].is_nan() || tools.call("come_over", &[], &now(1., &duck), &told, &mut orders, &mut acts).is_some_and(|(_, is_error)| is_error));
         }
+        for at in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(silence(&now(at, &duck), &world(at, 1, WALKS)).is_some() && silence(&now(at, &duck), &world(1., 1, WALKS)).is_some());
+        }
+        assert!(silence(&now(1., &duck), &world(1., 1, WALKS)).is_none() && silence(&now(1.3, &duck), &world(1., 1, WALKS)).is_none());
         // A real one is never asked for more than its most.
         let (mut tools, mut orders, mut acts) = (WorldTools::default(), vec![], vec![]);
         tools.call("come_over", &[], &now(0., &duck), &world(0., 0, Steering::default()), &mut orders, &mut acts);

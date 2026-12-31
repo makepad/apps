@@ -21,6 +21,7 @@ use crate::daemon::tof::{direction, place, sensor_m, turn, HEAD_LINK};
 use crate::link::TOF_ZONES;
 use crate::types::{tof_is_usable, DuckSnapshot, DuckSource, TOF_NO_TARGET};
 use costmap::{Costmap, Errand, Navigator, Steering};
+use fab_microduck::sim::LinkPose;
 use entities::{EntityGraph, Sighting, WorldEntity};
 use hub_client::{Answer, DepthFrame, HubWorkers, Job, Perception, Shot, VisionHub};
 use makepad_lock_free::{ring, triple_buffer, Consumer, Producer, Reader, Writer};
@@ -273,7 +274,11 @@ pub struct Sensed {
     pub beams: [Beam; TOF_ZONES],
     /// When the beams were measured, `None` for none. The same ones are still in what is sensed after them.
     pub ranged: Option<Instant>,
-    /// The [`DuckSnapshot::session`] it comes from: another one has an odometry of its own.
+    /// Where the camera was at that moment. The beams are in the frame that it had there.
+    pub ranged_from: Pose,
+    /// The [`World::robot`] and the [`DuckSnapshot::session`] it comes from: another one has an odometry of
+    /// its own.
+    pub robot: u32,
     pub session: u32,
     pub source: DuckSource,
 }
@@ -289,13 +294,17 @@ pub const TOF_RANGE: [f32; 2] = [0.05, 2.];
 const TOF_FRESH: Duration = Duration::from_millis(200);
 
 impl Sensed {
-    pub fn of(duck: &DuckSnapshot, at: f64) -> Self {
+    /// `robot` is the [`World::robot`] at the moment when `duck` was read.
+    pub fn of(duck: &DuckSnapshot, robot: u32, at: f64) -> Self {
         let narrow = |v: [f64; 3]| v.map(|v| v as f32);
-        let (torso, head) = (&duck.link_poses[0], &duck.link_poses[HEAD_LINK]);
+        let torso = &duck.link_poses[0];
         let eye_m = if duck.is_stock_body { STOCK_EYE_M } else { EYE_M };
-        let eye = narrow(place(head, eye_m));
-        let axes = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]].map(|axis| narrow(turn(head.quat, axis)));
-        let odom_from_head = Pose { rot: std::array::from_fn(|r| std::array::from_fn(|c| axes[c][r])), pos: eye };
+        let camera = |head: &LinkPose| {
+            let axes = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]].map(|axis| narrow(turn(head.quat, axis)));
+            let odom_from_head = Pose { rot: std::array::from_fn(|r| std::array::from_fn(|c| axes[c][r])), pos: narrow(place(head, eye_m)) };
+            odom_from_head.after(&Pose { rot: HEAD_FROM_CAM, pos: [0.; 3] })
+        };
+        let odom_from_cam = camera(&duck.link_poses[HEAD_LINK]);
         let cam_from_head = Pose { rot: HEAD_FROM_CAM, pos: [0.; 3] }.inverse();
         // A sensor that fell silent, or was never there, says nothing: not even that nothing is in sight.
         let ranged = duck.tof_at.filter(|at| at.elapsed() < TOF_FRESH);
@@ -316,10 +325,12 @@ impl Sensed {
         let ahead = narrow(turn(torso.quat, [1., 0., 0.]));
         Self {
             at,
-            stance: Stance { at: [torso.pos[0] as f32, torso.pos[1] as f32], yaw: ahead[1].atan2(ahead[0]), eye_height: eye[2] },
-            odom_from_cam: odom_from_head.after(&Pose { rot: HEAD_FROM_CAM, pos: [0.; 3] }),
+            stance: Stance { at: [torso.pos[0] as f32, torso.pos[1] as f32], yaw: ahead[1].atan2(ahead[0]), eye_height: odom_from_cam.pos[2] },
+            odom_from_cam,
             beams,
             ranged,
+            ranged_from: camera(&duck.tof_head),
+            robot,
             session: duck.session,
             source: duck.source,
         }
@@ -328,8 +339,8 @@ impl Sensed {
     /// Whether every number in it is one.
     fn is_finite(&self) -> bool {
         let Stance { at, yaw, eye_height } = self.stance;
-        let numbers = at.iter().chain([&yaw, &eye_height]).chain(self.odom_from_cam.rot.iter().flatten()).chain(&self.odom_from_cam.pos);
-        self.at.is_finite() && numbers.into_iter().all(|v| v.is_finite())
+        let poses = [&self.odom_from_cam, &self.ranged_from].into_iter().flat_map(|pose| pose.rot.iter().flatten().chain(&pose.pos));
+        self.at.is_finite() && at.iter().chain([&yaw, &eye_height]).chain(poses).all(|v| v.is_finite())
     }
 }
 
@@ -351,6 +362,8 @@ pub struct ViewFix {
     pub id: u32,
     pub world_from_cam: Pose,
     pub scale: f32,
+    /// The [`DepthFrame::scale_epoch`] of the depth that `scale` was measured against.
+    pub scale_epoch: u64,
 }
 
 /// Where the camera was when it saw something worth coming back to.
@@ -431,12 +444,12 @@ impl DuckWorldMap {
             }
             self.trail.push_back([x, y]);
         }
-        // Beams count at the moment they are new, and never from where the duck went since.
+        // Beams count once, and from where they were measured.
         let are_new = sensed.ranged.is_some() && sensed.ranged != self.beams;
         self.beams = sensed.ranged;
         if are_new && sensed.at - self.ranged >= RANGE_EVERY {
             self.ranged = sensed.at;
-            self.voxels.fuse_beams(&self.world_from_cam, &sensed.beams, self.anchor());
+            self.voxels.fuse_beams(&self.to_world(&sensed.ranged_from), &sensed.beams, self.anchor());
         }
         self.settle();
     }
@@ -479,7 +492,19 @@ impl DuckWorldMap {
         keyframe
     }
 
+    /// Whether a picture's metres come from a scale that was found wrong since. Those that the range finder
+    /// gave itself are not worth less for what it said later.
+    pub fn is_outdated(&self, view: &DepthFrame) -> bool {
+        !view.is_anchored && view.scale_epoch != self.scale_epoch
+    }
+
+    /// Takes in what a model saw, unless it was measured in metres that do not count any more.
     pub fn apply(&mut self, update: &WorldUpdate) {
+        if let WorldUpdate::Depth(view) | WorldUpdate::Seen { view, .. } = update {
+            if self.is_outdated(view) {
+                return;
+            }
+        }
         match update {
             WorldUpdate::Depth(frame) => {
                 self.depth_scale = frame.scale;
@@ -514,11 +539,13 @@ impl DuckWorldMap {
                 return;
             }
             let flat = delta.flattened(old.pos);
-            let scale = if keyframe.is_anchored { 1. } else { fix.scale };
+            // Its pose counts. How far things are is known better since its depth was made.
+            let is_known = keyframe.is_anchored || fix.scale_epoch != self.scale_epoch;
+            let scale = if is_known { 1. } else { fix.scale };
             moves.push(Move { anchor: fix.id, delta: flat, about: old.pos, scale });
-            newest = Some((flat, scale, keyframe.is_anchored));
+            newest = Some((flat, scale));
         }
-        let Some((flat, scale, was_anchored)) = newest else { return };
+        let Some((flat, scale)) = newest else { return };
         for step in &moves {
             if let Some(keyframe) = self.keyframes.iter_mut().find(|keyframe| keyframe.id == step.anchor) {
                 (keyframe.world_from_cam, keyframe.is_anchored) = (step.delta.after(&keyframe.world_from_cam), true);
@@ -530,7 +557,7 @@ impl DuckWorldMap {
             keyframe.world_from_cam = flat.after(&keyframe.world_from_cam);
             moves.push(Move { anchor: keyframe.id, scale: 1., ..last });
         }
-        if !was_anchored && scale != 1. {
+        if scale != 1. {
             self.depth_scale *= scale;
             self.scale_epoch += 1;
         }
@@ -594,7 +621,8 @@ pub enum Order {
     /// Its number, which the snapshot repeats.
     Begin(u32, Errand),
     Halt,
-    /// Another robot is linked, whose first session may have the number of the one before.
+    /// Another robot is linked, whose first session may have the number of the one before. It counts
+    /// [`World::robot`] on.
     StartOver,
 }
 
@@ -610,17 +638,19 @@ pub struct WorldEngine {
     pub navigator: Navigator,
     pub perception: Perception,
     errand: u32,
+    /// Counts the [`Order::StartOver`]s, as [`World::robot`] does on the other side.
+    robot: u32,
     session: Option<(DuckSource, u32)>,
 }
 
 impl WorldEngine {
     pub fn new(config: WorldConfig) -> Self {
-        Self { map: DuckWorldMap::new(config), navigator: Navigator::default(), perception: Perception::default(), errand: 0, session: None }
+        Self { map: DuckWorldMap::new(config), navigator: Navigator::default(), perception: Perception::default(), errand: 0, robot: 0, session: None }
     }
 
     pub fn sense(&mut self, sensed: &Sensed) {
-        if !sensed.is_finite() {
-            // Nobody knows where it is. Without news it stands still.
+        if !sensed.is_finite() || sensed.robot != self.robot {
+            // Nobody knows where it is, or it is not linked any more. Without news it stands still.
             return;
         }
         let session = (sensed.source, sensed.session);
@@ -640,9 +670,9 @@ impl WorldEngine {
         self.session = None;
     }
 
-    /// A picture of another session than the duck's shows another room.
+    /// A picture of another robot or session than the duck's shows another room.
     pub fn see(&mut self, shot: Arc<Shot>) {
-        if self.session == Some((shot.sensed.source, shot.sensed.session)) && shot.sensed.is_finite() {
+        if shot.sensed.robot == self.robot && self.session == Some((shot.sensed.source, shot.sensed.session)) && shot.sensed.is_finite() {
             self.perception.offer(shot);
         }
     }
@@ -654,7 +684,10 @@ impl WorldEngine {
                 self.navigator.begin(errand, self.map.at);
             }
             Order::Halt => self.navigator.halt(),
-            Order::StartOver => self.start_over(),
+            Order::StartOver => {
+                self.robot = self.robot.wrapping_add(1);
+                self.start_over();
+            }
         }
     }
 
@@ -705,6 +738,7 @@ pub struct World {
     inputs: Producer<Input>,
     /// Orders that found the ring full.
     waiting: Vec<Order>,
+    robot: u32,
     snapshots: Reader<WorldSnapshot>,
     overlays: Reader<WorldOverlayMesh>,
     quit: Arc<AtomicBool>,
@@ -717,7 +751,7 @@ impl World {
         let (overlay, overlays) = triple_buffer(WorldOverlayMesh::default());
         let quit = Arc::new(AtomicBool::new(false));
         // From here on every way out ends the hub's threads as well.
-        let world = Self { inputs, waiting: Vec::new(), snapshots, overlays, quit: quit.clone() };
+        let world = Self { inputs, waiting: Vec::new(), robot: 0, snapshots, overlays, quit: quit.clone() };
         let workers = HubWorkers::spawn(spawner, hub, quit.clone())?;
         let options = ThreadOptions { name: Some("duck-world".into()), ..Default::default() };
         spawner.spawn_worker(options, move || run(WorldEngine::new(config), taken, workers, snapshot, overlay, &quit))?.detach();
@@ -742,8 +776,15 @@ impl World {
     }
 
     pub fn order(&mut self, order: Order) {
+        self.robot = self.robot.wrapping_add(u32::from(order == Order::StartOver));
         self.waiting.push(order);
         self.flush();
+    }
+
+    /// The number of the robot that is linked now, for [`Sensed::of`]. Read it with the snapshot that goes with
+    /// a picture and not when the picture is handed over: one that is late then still tells whose it is.
+    pub fn robot(&self) -> u32 {
+        self.robot
     }
 
     /// Hands over what waited for room, in its order.

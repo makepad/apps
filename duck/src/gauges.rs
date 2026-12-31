@@ -1,10 +1,13 @@
-//! The inspector's three pages of numbers: state, servos and sensors, drawn by one widget.
+//! The inspector's pages of numbers, drawn by one widget: the status, which shows the policies, the
+//! drive, the vitals and every joint at once, and the sensors.
 //!
-//! Cost: a few rectangles and one or two texts for each row, only when the screen has a new
-//! snapshot for it. The numbers are written into one string that is used again.
+//! DOD budget: one draw for each snapshot shown (12 a second), about 250 texts and 100 rectangles for
+//! the status page. The numbers are written into one string that is used again: no allocation here.
+//! What is shown is one `Copy` snapshot of at most 8 KB.
+use crate::daemon::tof::HEAD_LINK;
 use crate::daemon::world::PADS;
-use crate::link::TOF_ZONES;
-use crate::types::{tof_is_usable, DuckSnapshot, DuckSource, Emotion, FallRecoveryBadge, OperatorStop, HISTORY, NO_POLICY};
+use crate::link::{POLICY_SLOTS, TOF_ZONES};
+use crate::types::{tof_is_usable, DuckSnapshot, DuckSource, Emotion, FallRecoveryBadge, OperatorStop, HISTORY, JOINT_NAMES};
 use fab_microduck::behavior::{DuckMode, StopCause};
 use fab_microduck::dynamixel::{hardware_error, ServoHealth};
 use fab_microduck::SERVOS;
@@ -47,6 +50,8 @@ script_mod! {
         draw_rect +: {color: #xffffff}
         draw_horizon: mod.draw.DuckHorizon{}
         draw_text +: {color: #xc5d1d4 text_style: theme.font_regular{font_size: 10}}
+        draw_small +: {color: #xc5d1d4 text_style: theme.font_regular{font_size: 8.5}}
+        draw_number +: {color: #xc5d1d4 text_style: theme.font_code{font_size: 8}}
         draw_head +: {color: #x95bcb9 text_style: theme.font_bold{font_size: 10}}
     }
 }
@@ -62,20 +67,62 @@ pub struct DuckHorizon {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Page {
     #[default]
-    State,
-    Servos,
+    Status,
     Sensors,
+    /// Sliders alone, which are no part of this widget.
+    Pose,
 }
 
 impl Page {
-    pub const ALL: [Self; 3] = [Self::State, Self::Servos, Self::Sensors];
+    pub const ALL: [Self; 3] = [Self::Status, Self::Sensors, Self::Pose];
 
-    fn height(self) -> f64 {
+    fn height(self, room: f64, source: DuckSource) -> f64 {
         match self {
-            Self::State => ROW * (STATE_ROWS + 1.) + 26. * Emotion::ALL.len() as f64,
-            Self::Servos => ROW * 5. + SERVO_ROW * SERVOS as f64,
-            Self::Sensors => HEAT_TOP + CELL * 8. + 28. + 3. * PLOT,
+            Self::Status => StatusRows::fit(room, source).height,
+            Self::Sensors => HEAT_TOP + CELL * 8. + 28. + 3. * PLOT + 5. * ROW,
+            Self::Pose => 0.,
         }
+    }
+}
+
+/// How high the parts of the status page are: as the page's height allows, down to what can be read.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct StatusRows {
+    /// One of the two rows of policy slots, a row of facts, one of moods, the table's header, a joint.
+    slot: f64,
+    fact: f64,
+    mood: f64,
+    header: f64,
+    joint: f64,
+    gap: f64,
+    /// Where the table's first joint is, and where all ends.
+    joints: f64,
+    height: f64,
+}
+
+impl StatusRows {
+    fn fit(room: f64, source: DuckSource) -> Self {
+        // A robot does not tell its moods.
+        let moods = if source == DuckSource::Sim { 4. } else { 0. };
+        // Two lines each, however low the rest.
+        let slot = 28.;
+        let of = |scale: f64| {
+            let [fact, mood, header, joint, gap] = [16., 14., 18., 19., 6.].map(|high| high * scale);
+            let joints = 2. * slot + gap + (FACTS / 2) as f64 * fact + gap + if moods > 0. { moods * mood + gap } else { 0. } + header;
+            Self { slot, fact, mood, header, joint, gap, joints, height: joints + SERVOS as f64 * joint + 2. * GROUP_GAP }
+        };
+        let fixed = 2. * (GROUP_GAP + slot);
+        of(((room - fixed) / (of(1.).height - fixed)).clamp(0.74, 1.2))
+    }
+
+    /// Where joint `i`'s row begins. The legs and the head are groups of five.
+    fn joint_at(&self, i: usize) -> f64 {
+        self.joints + self.joint * i as f64 + GROUP_GAP * (i / 5) as f64
+    }
+
+    /// The button that pulls servo `i`'s cable, in the page.
+    fn cable(&self, width: f64, i: usize) -> Rect {
+        Rect { pos: dvec2(width - CABLE, self.joint_at(i) + 1.), size: dvec2(CABLE, self.joint - 2.) }
     }
 }
 
@@ -87,16 +134,14 @@ pub enum GaugesAction {
     ToggleServo(u8),
 }
 
-const NAMES: [&str; SERVOS] = [
-    "Left hip yaw", "Left hip roll", "Left hip pitch", "Left knee", "Left ankle", "Right hip yaw", "Right hip roll", "Right hip pitch",
-    "Right knee", "Right ankle", "Neck pitch", "Head pitch", "Head yaw", "Head roll", "Beak",
-];
-
 const ROW: f64 = 22.;
-const STATE_ROWS: f64 = 11.;
-const SERVO_ROW: f64 = 40.;
+/// Between the legs' and the head's joints.
+const GROUP_GAP: f64 = 3.;
+const CABLE: f64 = 30.;
 /// The angle at a gauge's ends, rad.
-const GAUGE_RAD: f64 = 1.8;
+const GAUGE_RAD: f64 = 2.5;
+/// A joint further than this from its goal is marked, rad.
+const FAR_RAD: f32 = 10. * std::f32::consts::PI / 180.;
 const HORIZON: f64 = 96.;
 const HEAT_TOP: f64 = HORIZON + 3. * ROW + 14.;
 const CELL: f64 = 26.;
@@ -108,6 +153,8 @@ const fn ink(r: f32, g: f32, b: f32) -> Vec4f {
 const TEXT: Vec4f = ink(0.77, 0.82, 0.83);
 const QUIET: Vec4f = ink(0.58, 0.66, 0.68);
 const BAD: Vec4f = ink(1., 0.50, 0.44);
+const WARN: Vec4f = ink(0.99, 0.76, 0.36);
+const CHOSEN: Vec4f = ink(0.10, 0.36, 0.34);
 const TRACK: Vec4f = ink(0.09, 0.13, 0.15);
 const MARK: Vec4f = ink(0.30, 0.74, 0.70);
 const GOAL: Vec4f = ink(0.94, 0.95, 0.93);
@@ -135,14 +182,141 @@ fn stop_words(s: &DuckSnapshot) -> &'static str {
 
 fn fault(servo: &ServoHealth) -> &'static str {
     match servo.hw_error {
-        _ if !servo.online => "No answer",
+        _ if !servo.online => "No reply",
         0 => "",
         e if e & hardware_error::OVERHEATING != 0 => "Too hot",
         e if e & hardware_error::OVERLOAD != 0 => "Overload",
         e if e & hardware_error::INPUT_VOLTAGE != 0 => "Voltage",
-        e if e & hardware_error::ELECTRICAL_SHOCK != 0 => "Electrical",
+        e if e & hardware_error::ELECTRICAL_SHOCK != 0 => "Electric",
         _ => "Fault",
     }
+}
+
+fn guard(badge: FallRecoveryBadge, out: &mut String) {
+    let _ = match badge {
+        FallRecoveryBadge::Armed => out.write_str("armed"),
+        FallRecoveryBadge::Disarmed => out.write_str("off until it stands"),
+        FallRecoveryBadge::Falling => out.write_str("falling, joints soft"),
+        FallRecoveryBadge::Stopped => out.write_str("stopped"),
+        FallRecoveryBadge::Limp => out.write_str("limp"),
+        FallRecoveryBadge::PoseRamp => out.write_str("to the resting pose"),
+        FallRecoveryBadge::StandUpRetry(n) => write!(out, "getting up, try {n}"),
+        FallRecoveryBadge::Parked => out.write_str("parked, needs a hand"),
+    };
+}
+
+/// The facts on the status page, two a row.
+const FACTS: usize = 18;
+
+/// Writes fact `i` and returns its name. What was not measured is `--`.
+fn fact(i: usize, s: &DuckSnapshot, out: &mut String) -> &'static str {
+    let t = &s.telemetry;
+    let sim = s.source == DuckSource::Sim;
+    let speeds = |[x, y, turn]: [f32; 3], out: &mut String| write!(out, "x {:+.2}  y {:+.2}  turn {:+.2}", x + 0., y + 0., turn + 0.);
+    let attitude = |quat: [f32; 4], out: &mut String| {
+        let [roll, pitch] = lean(quat).map(|rad| tidy(rad.to_degrees(), 10.));
+        write!(out, "roll {roll:+.1}°  pitch {pitch:+.1}°")
+    };
+    let nothing = |out: &mut String| out.write_str("--");
+    let (name, _) = match i {
+        0 => ("Legs", match s.skill {
+            Some(skill) => write!(out, "{}, {}", s.mode.name(), crate::skill_name(skill)),
+            None => out.write_str(s.mode.name()),
+        }),
+        1 => ("Fall guard", {
+            guard(s.recovery, out);
+            Ok(())
+        }),
+        2 => ("Stopped", out.write_str(stop_words(s))),
+        3 => ("In a hand", write!(out, "{}  ·  gain {}", if s.picked_up { "yes" } else { "no" }, t.safety_gain)),
+        4 => ("Asked", speeds(t.move_requested, out)),
+        5 => ("Applied", speeds(t.move_applied, out)),
+        6 => ("Limit", out.write_str(t.limited_by.as_str())),
+        7 if sim => ("Loop", write!(out, "{:.0} Hz, {:.1} ms late, {} lost", s.loop_hz, s.jitter_us * 1e-3, s.missed_ticks)),
+        // A robot tells no single step's delay.
+        7 => ("Loop", write!(out, "{:.1} Hz, {} lost", s.loop_hz, s.missed_ticks)),
+        8 if s.battery_v > 0. => ("Battery", write!(out, "{:.2} V  ({:.0} %)", s.battery_v, t.battery_pct)),
+        8 => ("Battery", nothing(out)),
+        9 if s.cpu_temp_c > 0. => ("CPU", {
+            let _ = write!(out, "{:.0} °C", s.cpu_temp_c);
+            if t.cpu_khz > 0 { write!(out, "  ·  {:.2} GHz", t.cpu_khz as f32 * 1e-6) } else { Ok(()) }
+        }),
+        9 => ("CPU", nothing(out)),
+        10 if t.motor_max_c > 0. => ("Motors", write!(out, "{:.0} °C {}, mean {:.0}", t.motor_max_c, t.hottest_motor.as_str(), t.motor_mean_c)),
+        10 => ("Motors", nothing(out)),
+        11 if sim => ("Servo bus", write!(out, "{} / {}, {} lost", s.bus_stats.tx_packets, s.bus_stats.rx_packets, s.bus_stats.dropped)),
+        11 => ("Servo bus", write!(out, "{} errors in a row", t.bus_consec_err)),
+        12 if s.body_imu.orientation_us.is_some() => ("Body", attitude(s.body_imu.quat_wxyz, out)),
+        12 => ("Body", nothing(out)),
+        // By the body's sensor and the neck's joints, as the robot itself has it.
+        13 if s.body_imu.orientation_us.is_some() => ("Head", attitude(s.link_poses[HEAD_LINK].quat.map(|v| v as f32), out)),
+        13 => ("Head", nothing(out)),
+        14 => ("Beak", {
+            let _ = write!(out, "{:.0} %  ·  ", s.beak_open * 100.);
+            match s.nfc_tag_id {
+                0 => out.write_str("no tag"),
+                id => write!(out, "tag {id} {}", PADS.iter().find(|pad| pad.id == id).map_or("", |pad| pad.name)),
+            }
+        }),
+        15 => ("Nearest", match nearest(s) {
+            Some(mm) => write!(out, "{mm} mm"),
+            None => nothing(out),
+        }),
+        16 if sim => ("Camera", out.write_str("drawn with the view")),
+        16 if t.camera_fps > 0. => ("Camera", write!(out, "{:.1} fps", t.camera_fps)),
+        16 => ("Camera", nothing(out)),
+        _ => ("IMU", write!(out, "{} stale reads", t.imu_stale)),
+    };
+    name
+}
+
+/// Rounded to a share of one, so that nothing reads as -0.0.
+fn tidy(value: f32, per_one: f32) -> f32 {
+    (value * per_one).round() / per_one + 0.
+}
+
+fn nearest(s: &DuckSnapshot) -> Option<u16> {
+    s.tof_dist_mm.iter().zip(s.tof_status).filter(|(_, status)| tof_is_usable(*status)).map(|(mm, _)| *mm).min()
+}
+
+/// The numbers in a joint's row, each with its column's width in characters.
+const NUMBERS: [(&str, usize); 6] = [("Pos°", 7), ("Goal°", 7), ("Err°", 7), ("rad/s", 6), ("", 6), ("°C", 4)];
+
+/// Writes number `column` of joint `i`. What was not measured is `--`.
+fn joint_number(column: usize, i: usize, s: &DuckSnapshot, out: &mut String) {
+    let servo = &s.servo_health[i];
+    let _ = match column {
+        0 => write!(out, "{:.1}", tidy(servo.angle_rad.to_degrees(), 10.)),
+        1 => write!(out, "{:.1}", tidy(servo.goal_rad.to_degrees(), 10.)),
+        2 => write!(out, "{:+.1}", tidy((servo.angle_rad - servo.goal_rad).to_degrees(), 10.)),
+        3 if servo.vel_rad_s.abs() >= 9.95 => write!(out, "{:.1}", servo.vel_rad_s),
+        3 => write!(out, "{:.2}", tidy(servo.vel_rad_s, 100.)),
+        4 if s.source == DuckSource::Sim => write!(out, "{:.2}", tidy(servo.torque_nm, 100.)),
+        4 => write!(out, "{:.0}", tidy(s.current_ma[i], 1.)),
+        _ if servo.temp_c > 0. => write!(out, "{:.0}", servo.temp_c),
+        _ => out.write_str("--"),
+    };
+}
+
+/// What is wrong with joint `i`, and the colour of its bar.
+fn joint_state(i: usize, s: &DuckSnapshot, out: &mut String) -> Vec4f {
+    let servo = &s.servo_health[i];
+    let problem = fault(servo);
+    match s.telemetry.impact_guard[i] {
+        _ if !problem.is_empty() => out.push_str(problem),
+        0 => {
+            out.push_str("ok");
+            return if (servo.angle_rad - servo.goal_rad).abs() > FAR_RAD { WARN } else { MARK };
+        }
+        guard => _ = write!(out, "Guard {guard}"),
+    }
+    BAD
+}
+
+/// As much of a policy's file name as `most` characters show: without its ending where that helps.
+fn short_model(model: &str, most: usize) -> &str {
+    let name = if model.len() > most { model.strip_suffix(".onnx").unwrap_or(model) } else { model };
+    name.get(..most).unwrap_or(name)
 }
 
 #[derive(Script, ScriptHook, Widget)]
@@ -155,17 +329,22 @@ pub struct DuckGauges {
     #[live] draw_horizon: DuckHorizon,
     #[live] draw_text: DrawText,
     #[live] draw_head: DrawText,
+    /// The status page's: names, and numbers whose digits are all as wide.
+    #[live] draw_small: DrawText,
+    #[live] draw_number: DrawText,
     #[rust(DuckSnapshot::new(DuckSource::Sim))] snapshot: DuckSnapshot,
     #[rust] page: Page,
+    /// The height that the status page may fill.
+    #[rust] room: f64,
     /// Where the pointer is, for the distance under it.
     #[rust] pointer: Option<Vec2d>,
     #[rust] words: String,
 }
 
 impl DuckGauges {
-    pub fn show(&mut self, cx: &mut Cx, page: Page, snapshot: &DuckSnapshot) {
-        if page != self.page || snapshot.step != self.snapshot.step || snapshot.source != self.snapshot.source {
-            (self.page, self.snapshot) = (page, *snapshot);
+    pub fn show(&mut self, cx: &mut Cx, page: Page, room: f64, snapshot: &DuckSnapshot) {
+        if page != self.page || room != self.room || snapshot.step != self.snapshot.step || snapshot.source != self.snapshot.source {
+            (self.page, self.room, self.snapshot) = (page, room, *snapshot);
             self.area.redraw(cx);
         }
     }
@@ -185,114 +364,154 @@ impl DuckGauges {
     /// A row with a name and its value; returns where the next one goes.
     fn fact(&mut self, cx: &mut Cx2d, at: Vec2d, name: &str, value: Arguments) -> Vec2d {
         self.text(cx, at, QUIET, format_args!("{name}"));
-        self.text(cx, at + dvec2(122., 0.), TEXT, value);
+        self.text(cx, at + dvec2(132., 0.), TEXT, value);
         at + dvec2(0., ROW)
     }
 
-    fn draw_state(&mut self, cx: &mut Cx2d, rect: Rect) {
+    /// The width of a character and the height of a line.
+    fn measure(cx: &mut Cx2d, draw: &DrawText) -> (f64, f64) {
+        let size = draw.layout(cx, 0., 0., None, false, Align::default(), "0").size_in_lpxs;
+        (f64::from(size.width), f64::from(size.height))
+    }
+
+    /// Draws `words` in small letters.
+    fn small(&mut self, cx: &mut Cx2d, pos: Vec2d, color: Vec4f) {
+        self.draw_small.color = color;
+        self.draw_small.draw_abs(cx, pos, &self.words);
+    }
+
+    fn small_text(&mut self, cx: &mut Cx2d, pos: Vec2d, color: Vec4f, words: &str) {
+        self.draw_small.color = color;
+        self.draw_small.draw_abs(cx, pos, words);
+    }
+
+    fn draw_status(&mut self, cx: &mut Cx2d, rect: Rect) {
         let s = self.snapshot;
-        let mut at = rect.pos;
         if s.source == DuckSource::LiveLink && !s.connected {
             // What it last said is no longer known to be so.
-            self.text(cx, at, QUIET, format_args!("No robot is connected."));
+            self.text(cx, rect.pos, QUIET, format_args!("No robot is connected."));
             return;
         }
-        at = self.fact(cx, at, "Control loop", format_args!("{:.0} Hz", s.loop_hz));
-        at = self.fact(cx, at, "Last step late by", format_args!("{:.0} µs", s.jitter_us));
-        at = self.fact(cx, at, "Missed steps", format_args!("{}", s.missed_ticks));
-        at = self.fact(cx, at, "Legs", format_args!("{}", s.mode.name()));
-        at = self.fact(cx, at, "Stopped", format_args!("{}", stop_words(&s)));
-        at = match s.recovery {
-            FallRecoveryBadge::Armed => self.fact(cx, at, "Fall guard", format_args!("armed")),
-            FallRecoveryBadge::Disarmed => self.fact(cx, at, "Fall guard", format_args!("off until it stands")),
-            FallRecoveryBadge::Falling => self.fact(cx, at, "Fall guard", format_args!("falling, joints soft")),
-            FallRecoveryBadge::Stopped => self.fact(cx, at, "Fall guard", format_args!("stopped")),
-            FallRecoveryBadge::Limp => self.fact(cx, at, "Fall guard", format_args!("limp")),
-            FallRecoveryBadge::PoseRamp => self.fact(cx, at, "Fall guard", format_args!("moving to the resting pose")),
-            FallRecoveryBadge::StandUpRetry(n) => self.fact(cx, at, "Fall guard", format_args!("getting up, try {n}")),
-            FallRecoveryBadge::Parked => self.fact(cx, at, "Fall guard", format_args!("parked, needs a hand")),
-        };
-        at = match (s.source, s.policy.active) {
-            (DuckSource::LiveLink, _) => self.fact(cx, at, "Policy", format_args!("the robot's own")),
-            (_, Some(file)) => self.fact(cx, at, "Policy", format_args!("{file}, {:.0} µs", s.policy.eval_us)),
-            (_, None) => self.fact(cx, at, "Policy", format_args!("{NO_POLICY}")),
-        };
-        at = match s.skill {
-            Some(skill) => self.fact(cx, at, "Skill", format_args!("{}", crate::skill_name(skill))),
-            None => self.fact(cx, at, "Skill", format_args!("none")),
-        };
-        at = self.fact(cx, at, "In a hand", format_args!("{}", if s.picked_up { "yes" } else { "no" }));
-        at = self.fact(cx, at, "Beak", format_args!("{:.0} % open", s.beak_open * 100.));
-        at = match s.nfc_tag_id {
-            0 => self.fact(cx, at, "Tag at the beak", format_args!("none")),
-            id => self.fact(cx, at, "Tag at the beak", format_args!("{id}  {}", PADS.iter().find(|pad| pad.id == id).map_or("", |pad| pad.name))),
-        };
-        self.draw_head.draw_abs(cx, at + dvec2(0., 4.), "Emotion layers");
-        at.y += ROW + 4.;
-        let wide = rect.size.x - 122. - 44.;
-        for emotion in Emotion::ALL {
-            let weight = s.emotion_weights[emotion as usize].clamp(0., 1.);
-            self.text(cx, at, QUIET, format_args!("{}", emotion.name()));
-            self.rect(cx, at + dvec2(122., 3.), dvec2(wide, 8.), TRACK);
-            self.rect(cx, at + dvec2(122., 3.), dvec2(wide * f64::from(weight), 8.), MARK);
-            self.text(cx, at + dvec2(122. + wide + 8., 0.), TEXT, format_args!("{:.0} %", weight * 100.));
-            at.y += 26.;
+        let rows = StatusRows::fit(self.room, s.source);
+        let (_, line) = Self::measure(cx, &self.draw_small);
+        let mut at = rect.pos;
+        self.draw_slots(cx, Rect { pos: at, size: dvec2(rect.size.x, rows.slot * 2.) }, line);
+        at.y += 2. * rows.slot + rows.gap;
+        let half = rect.size.x * 0.5;
+        for i in 0..FACTS {
+            let pos = at + dvec2((i % 2) as f64 * half, (i / 2) as f64 * rows.fact + (rows.fact - line) * 0.5);
+            self.words.clear();
+            let name = fact(i, &s, &mut self.words);
+            let color = match i {
+                2 if self.words != "no" => BAD,
+                6 if !matches!(self.words.as_str(), "none" | "deadman") => WARN,
+                _ => TEXT,
+            };
+            self.small(cx, pos + dvec2(58., 0.), color);
+            self.small_text(cx, pos, QUIET, name);
+        }
+        at.y += (FACTS / 2) as f64 * rows.fact + rows.gap;
+        if s.source == DuckSource::Sim {
+            for (i, emotion) in Emotion::ALL.into_iter().enumerate() {
+                let pos = at + dvec2((i % 2) as f64 * half, (i / 2) as f64 * rows.mood);
+                let weight = f64::from(s.emotion_weights[emotion as usize].clamp(0., 1.));
+                let bar = pos + dvec2(58., rows.mood * 0.5 - 2.5);
+                let wide = half - 58. - 48.;
+                self.rect(cx, bar, dvec2(wide, 5.), TRACK);
+                self.rect(cx, bar, dvec2(wide * weight, 5.), MARK);
+                let words = pos + dvec2(0., (rows.mood - line) * 0.5);
+                self.small_text(cx, words, QUIET, emotion.name());
+                self.words.clear();
+                let _ = write!(self.words, "{:.0} %", weight * 100.);
+                self.small(cx, words + dvec2(half - 40., 0.), TEXT);
+            }
+        }
+        self.draw_joints(cx, rect, rows, line);
+    }
+
+    /// The seven places for policies, four and three, the one that drives marked.
+    fn draw_slots(&mut self, cx: &mut Cx2d, rect: Rect, line: f64) {
+        let size = dvec2(rect.size.x / 4., rect.size.y / 2.);
+        for (i, (slot, info)) in POLICY_SLOTS.into_iter().zip(self.snapshot.telemetry.policy_slots).enumerate() {
+            let pos = rect.pos + dvec2((i % 4) as f64 * size.x, (i / 4) as f64 * size.y);
+            self.rect(cx, pos, size - dvec2(3., 3.), if info.active { CHOSEN } else { TRACK });
+            // The two lines share what the cell has, and may touch.
+            let step = ((size.y - 3.) * 0.5).min(line);
+            let top = (size.y - 3. - step - line) * 0.5;
+            self.small_text(cx, pos + dvec2(5., top), if info.active { MARK } else { QUIET }, slot);
+            let model = if info.model.is_empty() { "(none)" } else { short_model(info.model.as_str(), 17) };
+            self.small_text(cx, pos + dvec2(5., top + step), if info.active { GOAL } else if info.model.is_empty() { QUIET } else { TEXT }, model);
         }
     }
 
-    fn draw_servos(&mut self, cx: &mut Cx2d, rect: Rect) {
-        let bus = self.snapshot.bus_stats;
-        let mut at = rect.pos;
-        at = self.fact(cx, at, "Asked  /  answers", format_args!("{}  /  {}", bus.tx_packets, bus.rx_packets));
-        at = self.fact(cx, at, "Asked again  /  lost", format_args!("{}  /  {}", bus.retries, bus.dropped));
-        at = self.fact(cx, at, "Broken  /  too late", format_args!("{}  /  {}", bus.crc_errors, bus.timeouts));
-        at = self.fact(cx, at, "Bus busy", format_args!("{:.0} %", bus.bus_load_pct));
-        self.draw_head.draw_abs(cx, at + dvec2(0., 2.), "Angle, with a line at the goal");
-        at.y += ROW;
-        let sim = self.snapshot.source == DuckSource::Sim;
-        let wide = rect.size.x - if sim { 60. } else { 0. };
-        for (i, name) in NAMES.into_iter().enumerate() {
-            let servo = self.snapshot.servo_health[i];
-            let known = self.snapshot.connected || sim;
-            let problem = if known { fault(&servo) } else { "" };
-            self.text(cx, at, TEXT, format_args!("{}  {name}", i + 1));
-            if !problem.is_empty() {
-                self.text(cx, at + dvec2(122., 0.), BAD, format_args!("! {problem}"));
-            } else if known {
-                // Rounded first, so that nothing reads as -0.00.
-                let torque = (servo.torque_nm * 100.).round() / 100. + 0.;
-                self.text(cx, at + dvec2(114., 0.), QUIET, format_args!("{torque:.2} Nm"));
-                // Zero is a servo that was not measured.
-                match servo.temp_c {
-                    0. => self.text(cx, at + dvec2(178., 0.), QUIET, format_args!("--")),
-                    temp => self.text(cx, at + dvec2(178., 0.), QUIET, format_args!("{temp:.0} °C")),
-                }
-                // A robot that does not tell its servos' voltage sends none.
-                if servo.voltage_v > 0. {
-                    self.text(cx, at + dvec2(216., 0.), QUIET, format_args!("{:.1} V", servo.voltage_v));
-                }
+    /// Every joint in a row of its own.
+    fn draw_joints(&mut self, cx: &mut Cx2d, rect: Rect, rows: StatusRows, line: f64) {
+        const NAME: f64 = 84.;
+        const STATE: f64 = 46.;
+        const SPACE: f64 = 4.;
+        let s = self.snapshot;
+        let sim = s.source == DuckSource::Sim;
+        let (digit, number_line) = Self::measure(cx, &self.draw_number);
+        let numbers = NUMBERS.iter().map(|(_, wide)| *wide as f64 * digit).sum::<f64>();
+        let state_at = rect.size.x - STATE - if sim { CABLE + SPACE } else { 0. };
+        let bar_wide = (state_at - 2. * SPACE - numbers - NAME).max(20.);
+        let first = NAME + bar_wide;
+
+        let head = rect.pos + dvec2(0., rows.joints - rows.header + (rows.header - line) * 0.5);
+        self.small_text(cx, head, QUIET, "#   Joint");
+        self.small_text(cx, head + dvec2(NAME, 0.), QUIET, "Angle | goal");
+        let mut right = first;
+        for (column, (name, wide)) in NUMBERS.into_iter().enumerate() {
+            right += wide as f64 * digit;
+            let name = if column == 4 { if sim { "Nm" } else { "mA" } } else { name };
+            let wide = self.draw_small.layout(cx, 0., 0., None, false, Align::default(), name).size_in_lpxs.width;
+            self.small_text(cx, head + dvec2(right - f64::from(wide), 0.), QUIET, name);
+        }
+        self.small_text(cx, head + dvec2(state_at, 0.), QUIET, "State");
+
+        for (i, name) in JOINT_NAMES.into_iter().enumerate() {
+            let servo = s.servo_health[i];
+            let at = rect.pos + dvec2(0., rows.joint_at(i));
+            let words = at + dvec2(0., (rows.joint - line) * 0.5);
+            if i % 2 == 0 {
+                self.rect(cx, at, dvec2(rect.size.x, rows.joint), ink(0.143, 0.182, 0.204));
             }
-            let place = |rad: f32| (0.5 + f64::from(rad) / GAUGE_RAD * 0.5).clamp(0., 1.) * (wide - 60.);
-            let bar = at + dvec2(0., 18.);
-            self.rect(cx, bar, dvec2(wide - 60., 7.), TRACK);
-            if known {
-                let (zero, angle) = (place(0.), place(servo.angle_rad));
-                self.rect(cx, bar + dvec2(zero.min(angle), 0.), dvec2((angle - zero).abs().max(1.), 7.), if problem.is_empty() { MARK } else { BAD });
-                self.rect(cx, bar + dvec2(place(servo.goal_rad) - 1., -2.), dvec2(2., 11.), GOAL);
-                self.text(cx, bar + dvec2(wide - 52., -4.), TEXT, format_args!("{:.1}°", servo.angle_rad.to_degrees()));
+            self.words.clear();
+            let _ = write!(self.words, "{}", i + 1);
+            self.small(cx, words, QUIET);
+            self.small_text(cx, words + dvec2(18., 0.), TEXT, name);
+
+            self.words.clear();
+            let color = joint_state(i, &s, &mut self.words);
+            self.small(cx, words + dvec2(state_at, 0.), if color == BAD { BAD } else { QUIET });
+
+            let high = 7.;
+            let bar = at + dvec2(NAME, (rows.joint - high) * 0.5);
+            let place = |rad: f32| (0.5 + f64::from(rad) / GAUGE_RAD * 0.5).clamp(0., 1.) * bar_wide;
+            let (zero, angle) = (place(0.), place(servo.angle_rad));
+            self.rect(cx, bar, dvec2(bar_wide, high), TRACK);
+            self.rect(cx, bar + dvec2(zero.min(angle), 0.), dvec2((angle - zero).abs().max(1.), high), color);
+            self.rect(cx, bar + dvec2((place(servo.goal_rad) - 1.).max(0.), -2.), dvec2(2., high + 4.), GOAL);
+
+            let mut right = first;
+            for (column, (_, wide)) in NUMBERS.into_iter().enumerate() {
+                right += wide as f64 * digit;
+                self.words.clear();
+                joint_number(column, i, &s, &mut self.words);
+                self.draw_number.color = if column == 2 && color != MARK { color } else if column == 0 { TEXT } else { QUIET };
+                // ASCII, so a byte is a character.
+                let pos = at + dvec2(right - self.words.len() as f64 * digit, (rows.joint - number_line) * 0.5);
+                self.draw_number.draw_abs(cx, pos, &self.words);
             }
             if sim {
-                let cable = Self::cable(rect, i);
-                self.rect(cx, cable.pos, cable.size, ink(0.21, 0.27, 0.30));
-                self.text(cx, cable.pos + dvec2(8., 5.), TEXT, format_args!("{}", if servo.online { "Unplug" } else { "Plug in" }));
+                let cable = rows.cable(rect.size.x, i);
+                let pos = rect.pos + cable.pos;
+                self.rect(cx, pos, cable.size, if servo.online { ink(0.21, 0.27, 0.30) } else { ink(0.45, 0.20, 0.18) });
+                let word = if servo.online { "On" } else { "Off" };
+                let wide = self.draw_small.layout(cx, 0., 0., None, false, Align::default(), word).size_in_lpxs.width;
+                self.small_text(cx, pos + (cable.size - dvec2(f64::from(wide), line)) * 0.5, TEXT, word);
             }
-            at.y += SERVO_ROW;
         }
-    }
-
-    /// The button that pulls servo `i`'s cable.
-    fn cable(rect: Rect, i: usize) -> Rect {
-        Rect { pos: rect.pos + dvec2(rect.size.x - 54., ROW * 5. + SERVO_ROW * i as f64 + 2.), size: dvec2(54., 24.) }
     }
 
     fn cell(rect: Rect, zone: usize) -> Rect {
@@ -327,7 +546,7 @@ impl DuckGauges {
                 under = Some((zone, usable, mm));
             }
         }
-        let nearest = (0..TOF_ZONES).filter(|&zone| tof_is_usable(self.snapshot.tof_status[zone])).map(|zone| self.snapshot.tof_dist_mm[zone]).min();
+        let nearest = nearest(&self.snapshot);
         let foot = rect.pos + dvec2(0., HEAT_TOP + CELL * 8. + 4.);
         match (under, nearest) {
             (Some((zone, true, mm)), _) => self.text(cx, foot, TEXT, format_args!("Row {}, column {}: {mm} mm", zone / 8 + 1, zone % 8 + 1)),
@@ -352,6 +571,14 @@ impl DuckGauges {
         self.draw_line(cx, at, rect.size.x, "Body's lean, last 2.6 s", |s| &s.obs_ring);
         at.y += PLOT;
         self.draw_line(cx, at, rect.size.x, "Goals from the resting pose, last 2.6 s", |s| &s.action_ring);
+        at.y += PLOT;
+        let bus = self.snapshot.bus_stats;
+        self.draw_head.draw_abs(cx, at, "Servo bus");
+        at.y += ROW;
+        at = self.fact(cx, at, "Asked  /  answers", format_args!("{}  /  {}", bus.tx_packets, bus.rx_packets));
+        at = self.fact(cx, at, "Asked again  /  lost", format_args!("{}  /  {}", bus.retries, bus.dropped));
+        at = self.fact(cx, at, "Broken  /  too late", format_args!("{}  /  {}", bus.crc_errors, bus.timeouts));
+        self.fact(cx, at, "Bus busy", format_args!("{:.0} %", bus.bus_load_pct));
     }
 
     /// The history as columns under their value, each with its own scale from 0.
@@ -380,13 +607,13 @@ impl DuckGauges {
 
 impl Widget for DuckGauges {
     fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
-        let rect = cx.walk_turtle(Walk { height: Size::Fixed(self.page.height()), ..walk });
+        let rect = cx.walk_turtle(Walk { height: Size::Fixed(self.page.height(self.room, self.snapshot.source)), ..walk });
         self.draw_ground.draw_abs(cx, rect);
         self.area = self.draw_ground.area();
         match self.page {
-            Page::State => self.draw_state(cx, rect),
-            Page::Servos => self.draw_servos(cx, rect),
+            Page::Status => self.draw_status(cx, rect),
             Page::Sensors => self.draw_sensors(cx, rect),
+            Page::Pose => {}
         }
         DrawStep::done()
     }
@@ -395,7 +622,8 @@ impl Widget for DuckGauges {
         let hit = event.hits(cx, self.area);
         let rect = self.area.rect(cx);
         let sim = self.snapshot.source == DuckSource::Sim;
-        let cable = |at: Vec2d| (0..SERVOS).find(|&i| self.page == Page::Servos && sim && Self::cable(rect, i).contains(at));
+        let rows = StatusRows::fit(self.room, self.snapshot.source);
+        let cable = |at: Vec2d| (0..SERVOS).find(|&i| self.page == Page::Status && sim && rows.cable(rect.size.x, i).contains(at - rect.pos));
         match hit {
             Hit::FingerHoverIn(e) | Hit::FingerHoverOver(e) => {
                 cx.set_cursor(if cable(e.abs).is_some() { MouseCursor::Hand } else { MouseCursor::Default });
@@ -421,6 +649,99 @@ impl Widget for DuckGauges {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_alloc::measured;
+
+    #[test]
+    fn the_status_fills_its_page_and_shows_every_joint() {
+        for source in [DuckSource::Sim, DuckSource::LiveLink] {
+            // What the page has in a window of 1400x880 and of 1100x720.
+            for room in [625., 465.] {
+                let rows = StatusRows::fit(room, source);
+                assert!(rows.height <= room && rows.joint >= 14., "{room}: {rows:?}");
+                assert!((rows.joint_at(SERVOS - 1) + rows.joint - rows.height).abs() < 1e-6);
+                for i in 1..SERVOS {
+                    let [above, below] = [i - 1, i].map(|i| rows.cable(462., i));
+                    assert!(above.pos.y + above.size.y <= below.pos.y && below.pos.x + below.size.x <= 462.);
+                }
+            }
+            // Before its first layout, and in a tiny window, it is as low as can be read, and scrolls.
+            assert_eq!(StatusRows::fit(0., source), StatusRows::fit(100., source));
+        }
+    }
+
+    #[test]
+    fn the_status_is_written_without_allocating() {
+        let mut out = String::with_capacity(64);
+        for source in [DuckSource::Sim, DuckSource::LiveLink] {
+            let mut s = DuckSnapshot::new(source);
+            (s.battery_v, s.cpu_temp_c, s.body_imu.orientation_us) = (7.21, 59.4, Some(1));
+            (s.telemetry.motor_max_c, s.telemetry.cpu_khz, s.telemetry.battery_pct) = (36., 1_800_000, 38.2);
+            s.telemetry.hottest_motor.set("mouth");
+            (s.recovery, s.telemetry.impact_guard[2]) = (FallRecoveryBadge::StandUpRetry(3), 2);
+            let allocations = measured(|| {
+                for i in 0..FACTS {
+                    out.clear();
+                    fact(i, &s, &mut out);
+                    assert!(!out.is_empty() || i == 6);
+                }
+                for i in 0..SERVOS {
+                    for column in 0..NUMBERS.len() {
+                        out.clear();
+                        joint_number(column, i, &s, &mut out);
+                    }
+                    joint_state(i, &s, &mut out);
+                }
+            });
+            assert_eq!(allocations, 0);
+        }
+    }
+
+    #[test]
+    fn facts_and_joints_read_as_measured() {
+        let mut s = DuckSnapshot::new(DuckSource::LiveLink);
+        fn told(i: usize, s: &DuckSnapshot) -> String {
+            let mut out = String::new();
+            let name = fact(i, s, &mut out);
+            format!("{name}: {out}")
+        }
+        assert_eq!([8, 9, 10, 12, 13, 16].map(|i| told(i, &s)), ["Battery: --", "CPU: --", "Motors: --", "Body: --", "Head: --", "Camera: --"]);
+        let t = &mut s.telemetry;
+        (t.move_requested, t.move_applied) = ([0.4, 0., -1.2], [0.1, -0., -0.2]);
+        (t.battery_pct, t.motor_max_c, t.motor_mean_c, t.cpu_khz, t.camera_fps, t.safety_gain) = (38.2, 36., 28.5, 1_800_000, 29.9, 200);
+        t.hottest_motor.set("mouth");
+        t.limited_by.set("deadman");
+        (s.battery_v, s.cpu_temp_c) = (7.21, 59.4);
+        assert_eq!([3, 4, 5, 6].map(|i| told(i, &s)), ["In a hand: no  ·  gain 200", "Asked: x +0.40  y +0.00  turn -1.20", "Applied: x +0.10  y +0.00  turn -0.20", "Limit: deadman"]);
+        assert_eq!([8, 9, 10, 16].map(|i| told(i, &s)), ["Battery: 7.21 V  (38 %)", "CPU: 59 °C  ·  1.80 GHz", "Motors: 36 °C mouth, mean 28", "Camera: 29.9 fps"]);
+
+        let joint = |i: usize, s: &DuckSnapshot| {
+            let mut out = String::new();
+            for column in 0..NUMBERS.len() {
+                joint_number(column, i, s, &mut out);
+                out.push(' ');
+            }
+            let color = joint_state(i, s, &mut out);
+            (out, color)
+        };
+        let servo = &mut s.servo_health[3];
+        (servo.online, servo.angle_rad, servo.goal_rad, servo.vel_rad_s) = (true, 0.5, 0.49, -0.001);
+        s.current_ma[3] = 212.4;
+        assert_eq!(joint(3, &s), ("28.6 28.1 +0.6 0.00 212 -- ok".into(), MARK));
+        s.servo_health[3].goal_rad = 0.2;
+        assert_eq!(joint(3, &s).1, WARN);
+        s.telemetry.impact_guard[3] = 2;
+        assert_eq!(joint(3, &s), ("28.6 11.5 +17.2 0.00 212 -- Guard 2".into(), BAD));
+        s.servo_health[3].online = false;
+        assert!(joint(3, &s).0.ends_with("No reply"));
+        // The widest numbers fit their columns with a space between.
+        (s.servo_health[3].angle_rad, s.servo_health[3].goal_rad, s.servo_health[3].vel_rad_s, s.current_ma[3]) = (-3.1, 3.1, -10.8, -1750.);
+        for (column, (_, wide)) in NUMBERS.into_iter().enumerate() {
+            let mut out = String::new();
+            joint_number(column, 3, &s, &mut out);
+            assert!(out.len() < wide, "{out}");
+        }
+        assert_eq!([short_model("alpha_ground_pick.onnx", 17), short_model("velstand.onnx", 17), short_model("a_very_long_policy_name.onnx", 17)], ["alpha_ground_pick", "velstand.onnx", "a_very_long_polic"]);
+    }
 
     #[test]
     fn lean_tells_roll_from_pitch() {

@@ -1,4 +1,4 @@
-//! `duck_bridge`: DuckLinkV1 for a duck on its stock system, until MakepadOS speaks it there.
+//! `duck_bridge`: DuckLinkV2 for a duck on its stock system, until MakepadOS speaks it there.
 //!
 //! It runs on the robot and asks the robot's own `robotctl` for everything, which talks to the
 //! daemons' sockets: the robot's fall guard, limits and policies stay in charge. What `robotctl` has
@@ -18,7 +18,7 @@
 #[path = "../link.rs"]
 mod link;
 
-use link::{hear, kind, CameraFrame, FrameReader, Heard, Message, Outbox, RobotState, SkillRequest, WireMode, SERVOS};
+use link::{hear, kind, CameraFrame, FrameReader, Heard, Message, Outbox, PolicySlotInfo, RobotState, ShortStr, SkillRequest, Telemetry, WireMode, POLICY_SLOTS, SERVOS};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read};
 use std::net::{TcpListener, TcpStream};
@@ -29,6 +29,8 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::time::{Duration, Instant};
 
 const PICTURE_WIDTH: usize = 320;
+/// Where the robot's camera daemon keeps its frame rate.
+const CAMERA_FILE: &str = "/run/mediad/camera.json";
 const HEALTH_EVERY: Duration = Duration::from_secs(5);
 /// How long a thread rests when there is nothing to do.
 const REST: Duration = Duration::from_millis(2);
@@ -151,8 +153,34 @@ fn numbers<const N: usize>(json: Option<&str>) -> Option<[f32; N]> {
     words.next().is_none().then_some(out)
 }
 
+fn number(json: Option<&str>) -> Option<f32> {
+    json?.parse().ok().filter(|v: &f32| v.is_finite())
+}
+
+/// A text without its quotes. Names have nothing escaped in them.
+fn text(json: Option<&str>) -> Option<&str> {
+    json?.strip_prefix('"')?.strip_suffix('"')
+}
+
+/// The texts of an array, one behind the other.
+fn texts<const N: usize>(json: Option<&str>) -> ShortStr<N> {
+    let mut out = ShortStr::default();
+    let mut rest = json.and_then(|json| json.strip_prefix('[')).unwrap_or_default();
+    while let Some(end) = value_end(rest).filter(|end| *end > 0) {
+        if let Some(word) = text(Some(rest[..end].trim())) {
+            if !out.is_empty() {
+                out.push(", ");
+            }
+            out.push(word);
+        }
+        let Some(after) = rest[end..].strip_prefix(',') else { break };
+        rest = after;
+    }
+    out
+}
+
 /// The robot counts left leg, neck, head and mouth, right leg; the wire both legs, then the rest.
-fn wire_order(robot: [f32; SERVOS]) -> [f32; SERVOS] {
+fn wire_order<T: Copy>(robot: [T; SERVOS]) -> [T; SERVOS] {
     std::array::from_fn(|i| match i {
         0..5 => robot[i],
         5..10 => robot[i + 5],
@@ -160,25 +188,129 @@ fn wire_order(robot: [f32; SERVOS]) -> [f32; SERVOS] {
     })
 }
 
-/// What `robotctl health` tells that the state does not.
+/// What `robotctl health` tells that the state does not. Zero is what it did not tell.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Health {
     battery_v: f32,
+    battery_pct: f32,
     cpu_temp_c: f32,
+    cpu_khz: u32,
+    motor_max_c: f32,
+    motor_mean_c: f32,
+    hottest_motor: ShortStr<16>,
+    bus_consec_err: u16,
+    imu_stale: u32,
+    camera_fps: f32,
 }
 
+/// The answer of `robotctl health --json`; `None` where the robot is not in it.
+fn read_health_json(json: &str) -> Option<Health> {
+    let robot = field(json, "robot").filter(|robot| robot.starts_with('{'))?;
+    let at = |part: &str, name: &str| field(robot, part).and_then(|part| field(part, name));
+    let value = |part: &str, name: &str| number(at(part, name)).unwrap_or_default();
+    Some(Health {
+        battery_v: value("battery", "volts"),
+        battery_pct: value("battery", "percent"),
+        cpu_temp_c: number(field(robot, "cpu_temp_c")).unwrap_or_default(),
+        cpu_khz: value("cpu_throttle", "khz") as u32,
+        motor_max_c: value("motors", "max_c"),
+        motor_mean_c: value("motors", "mean_c"),
+        hottest_motor: ShortStr::of(text(at("motors", "hottest")).unwrap_or_default()),
+        bus_consec_err: value("bus", "consecutive_errors") as u16,
+        imu_stale: value("imu", "stale_blocks") as u32,
+        camera_fps: number(field(json, "camera").and_then(|camera| field(camera, "fps"))).unwrap_or_default(),
+    })
+}
+
+/// The same for people, from a `robotctl` that knows no `--json` there.
 fn read_health(text: &str) -> Health {
-    let first = |name: &str| {
-        text.lines().find_map(|line| {
-            let mut words = line.split_whitespace();
-            (words.next() == Some(name)).then(|| words.next()?.parse().ok().filter(|v: &f32| v.is_finite())).flatten()
-        })
-    };
-    Health { battery_v: first("battery").unwrap_or(0.), cpu_temp_c: first("cpu").unwrap_or(0.) }
+    let line = |name: &str| text.lines().map(str::trim_start).find_map(|line| line.strip_prefix(name)?.strip_prefix(' ')).unwrap_or_default();
+    let first = |text: &str| number(text.split_whitespace().next()).unwrap_or_default();
+    let between = |text: &str| text.split_once('(').and_then(|(_, rest)| rest.split_once(')')).map_or(String::new(), |(inside, _)| inside.to_string());
+    let (battery, motors, imu) = (line("battery"), line("motors"), line("imu"));
+    Health {
+        battery_v: first(battery),
+        battery_pct: number(between(battery).strip_suffix('%')).unwrap_or_default(),
+        cpu_temp_c: first(line("cpu")),
+        motor_max_c: first(motors),
+        motor_mean_c: motors.split_once('·').map_or(0., |(_, mean)| first(mean)),
+        hottest_motor: ShortStr::of(&between(motors)),
+        imu_stale: imu.split_once(',').map_or(0., |(_, stale)| first(stale)) as u32,
+        camera_fps: first(line("camera")),
+        ..Default::default()
+    }
+}
+
+/// What `robotctl policy list` tells: the file in each slot, and the slot that drives when nothing else
+/// is asked for.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Policies {
+    mode: ShortStr<24>,
+    models: [ShortStr<28>; POLICY_SLOTS.len()],
+}
+
+/// The file's name without its folders.
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn read_policies(text: &str) -> Option<Policies> {
+    let mut out = Policies::default();
+    let mut rows = text.lines();
+    loop {
+        let line = rows.next()?.trim();
+        if let Some(mode) = line.strip_prefix("mode:") {
+            out.mode.set(mode.trim());
+        }
+        if line.starts_with("SLOT") {
+            break;
+        }
+    }
+    for row in rows {
+        let mut words = row.split_whitespace();
+        let slot = words.next().and_then(|name| POLICY_SLOTS.iter().position(|slot| *slot == name));
+        if let (Some(slot), Some(model)) = (slot, words.nth(1).filter(|model| *model != "(none)")) {
+            out.models[slot].set(file_name(model));
+        }
+    }
+    Some(out)
+}
+
+impl Policies {
+    /// Writes down what `running`, the robot's word for it, means: a slot, a file, or `held`.
+    fn resolve(&self, running: &str, limp: bool, out: &mut Telemetry) {
+        out.policy_slots = self.models.map(|model| PolicySlotInfo { model, active: false });
+        let slot_of = |name: &str| POLICY_SLOTS.iter().position(|slot| *slot == name);
+        let file = file_name(running);
+        let is_file = file.ends_with(".onnx");
+        let slot = if is_file { self.models.iter().position(|model| !model.is_empty() && *model == ShortStr::of(file)) } else { slot_of(running) };
+        // Nothing drives while it is held or limp: shown is what will.
+        let next = slot.or_else(|| (running == "held").then(|| slot_of(self.mode.as_str()).unwrap_or(0)));
+        if is_file {
+            out.policy_model.set(file);
+        } else if let Some(slot) = next {
+            out.policy_model.set(self.models[slot].as_str());
+        }
+        out.policy_mode.set(match slot {
+            _ if limp => "limp",
+            Some(slot) => POLICY_SLOTS[slot],
+            None => file,
+        });
+        if let Some(slot) = slot.filter(|_| !limp) {
+            out.policy_slots[slot].active = true;
+        }
+    }
+}
+
+/// What is asked for every few seconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Slow {
+    health: Health,
+    policies: Policies,
 }
 
 /// The state in one line of `robotctl monitor --json`.
-fn read_state(line: &str, health: Health) -> Option<RobotState> {
+fn read_state(line: &str, Slow { health, policies }: &Slow) -> Option<RobotState> {
     if field(line, "method")? != "\"robot.state\"" {
         return None;
     }
@@ -186,12 +318,33 @@ fn read_state(line: &str, health: Health) -> Option<RobotState> {
     let (imu, safety, timing) = (field(state, "imu")?, field(state, "safety")?, field(state, "loop")?);
     let is = |name: &str| field(safety, name) == Some("true");
     let per_servo = |name: &str| numbers(field(state, name)).map(wire_order);
-    let applied: [f32; 3] = numbers(field(state, "move").and_then(|moving| field(moving, "applied"))).unwrap_or_default();
+    let moving = |name: &str| field(state, "move").and_then(|moving| field(moving, name));
+    let running = text(field(state, "policy")).unwrap_or_default();
+    let mut telemetry = Telemetry {
+        move_requested: numbers(moving("requested")).unwrap_or_default(),
+        move_applied: numbers(moving("applied")).unwrap_or_default(),
+        limited_by: texts(moving("limited_by")),
+        safety_gain: number(field(safety, "gain")).unwrap_or_default() as u16,
+        impact_guard: per_servo("impact_guard").unwrap_or_default().map(|guard| guard as u8),
+        battery_pct: health.battery_pct,
+        motor_max_c: health.motor_max_c,
+        motor_mean_c: health.motor_mean_c,
+        hottest_motor: health.hottest_motor,
+        cpu_khz: health.cpu_khz,
+        bus_consec_err: health.bus_consec_err,
+        imu_stale: health.imu_stale,
+        camera_fps: health.camera_fps,
+        ..Default::default()
+    };
+    if telemetry.limited_by.is_empty() {
+        telemetry.limited_by.set("none");
+    }
+    policies.resolve(running, is("limp"), &mut telemetry);
     let mode = if is("limp") {
         WireMode::Limp
-    } else if field(state, "policy") == Some("\"held\"") {
+    } else if running == "held" {
         WireMode::Idle
-    } else if applied != [0.; 3] {
+    } else if telemetry.move_applied != [0.; 3] {
         WireMode::Walk
     } else {
         WireMode::Stand
@@ -212,8 +365,9 @@ fn read_state(line: &str, health: Health) -> Option<RobotState> {
         temps_c: [0.; SERVOS],
         battery_v: health.battery_v,
         cpu_temp_c: health.cpu_temp_c,
-        loop_hz: field(timing, "hz")?.parse().ok().filter(|hz: &f32| hz.is_finite())?,
+        loop_hz: number(field(timing, "hz"))?,
         missed_ticks: field(timing, "missed")?.parse().ok()?,
+        telemetry,
     })
 }
 
@@ -498,11 +652,28 @@ impl Drop for Ending<'_> {
     }
 }
 
-fn check_health(options: &Options, healths: SyncSender<Health>, ended: &AtomicBool) {
+fn ask_health(options: &Options, ended: &AtomicBool) -> Option<Health> {
+    let told = |words: &[&str]| ask(options.robotctl(words), ended).map(|output| String::from_utf8_lossy(&output.stdout).into_owned());
+    // It ends with an error where something is wrong with the robot, and tells what all the same.
+    let mut health = match told(&["health", "--json"]).and_then(|json| read_health_json(&json)) {
+        Some(health) => health,
+        None => read_health(&told(&["health"])?),
+    };
+    if health.camera_fps == 0. {
+        let camera = std::fs::read_to_string(CAMERA_FILE).unwrap_or_default();
+        health.camera_fps = number(field(&camera, "fps")).unwrap_or_default();
+    }
+    Some(health)
+}
+
+/// Tells anew what is only asked for now and then. What the robot does not answer stays as it was.
+fn check_health(options: &Options, tell: SyncSender<Slow>, ended: &AtomicBool) {
+    let mut slow = Slow::default();
     while !ended.load(Ordering::Acquire) {
-        if let Some(output) = ask(options.robotctl(&["health"]), ended) {
-            let _ = healths.try_send(read_health(&String::from_utf8_lossy(&output.stdout)));
-        }
+        let policies = ask(options.robotctl(&["policy", "list"]), ended).and_then(|output| read_policies(&String::from_utf8_lossy(&output.stdout)));
+        slow.policies = policies.unwrap_or(slow.policies);
+        slow.health = ask_health(options, ended).unwrap_or(slow.health);
+        let _ = tell.try_send(slow);
         let since = Instant::now();
         while since.elapsed() < HEALTH_EVERY && !ended.load(Ordering::Acquire) {
             std::thread::sleep(REST * 10);
@@ -510,14 +681,14 @@ fn check_health(options: &Options, healths: SyncSender<Health>, ended: &AtomicBo
     }
 }
 
-fn watch(monitor: impl Read, healths: Receiver<Health>, out: SyncSender<Message>, ended: &AtomicBool) {
+fn watch(monitor: impl Read, news: Receiver<Slow>, out: SyncSender<Message>, ended: &AtomicBool) {
     let _ending = Ending(ended);
-    let mut health = Health::default();
+    let mut slow = Slow::default();
     for line in BufReader::new(monitor).lines() {
         let Ok(line) = line else { break };
-        health = healths.try_recv().unwrap_or(health);
+        slow = news.try_recv().unwrap_or(slow);
         // A client that reads too slowly misses states; the next one is newer.
-        if let Some(state) = read_state(&line, health) {
+        if let Some(state) = read_state(&line, &slow) {
             let _ = out.try_send(Message::State(state));
         }
     }
@@ -545,11 +716,11 @@ fn serve(commands: &mut Commands, folder: &str, stream: TcpStream) -> std::io::R
         let mut monitor = Reaped(options.robotctl(&["monitor", "--json", "--hz", "50"]).stdout(Stdio::piped()).spawn()?);
         let (send, messages) = sync_channel(8);
         let (ask, asked) = sync_channel(1);
-        let (tell, healths) = sync_channel(1);
+        let (tell, news) = sync_channel(1);
         let (options, file, ended) = (&options, &file, &ended);
         if let Some(lines) = monitor.0.stdout.take() {
             let send = send.clone();
-            scope.spawn(move || watch(lines, healths, send, ended));
+            scope.spawn(move || watch(lines, news, send, ended));
         }
         scope.spawn(move || check_health(options, tell, ended));
         scope.spawn(move || film(options, file, asked, send, ended));
@@ -622,22 +793,113 @@ fn main() {
 mod tests {
     use super::*;
 
+    const HEALTH: &str = "robot     healthy
+  loop      49.9 of 50.0 Hz · 666179 ticks · 671 missed · last 14 ms ago
+  bus       ok
+  imu       ready, 194 stale reads — 1 in 3433
+  battery   7.21 V (38%)
+  motors    36 °C max (mouth) · 29 °C mean
+  cpu       59 °C
+board     face-board-v1
+camera    29.9 fps, 1280x720 UYVY, 11 dropped — no viewer
+";
+
+    #[test]
+    fn health_reads_alike_from_json_and_from_the_page() {
+        let json = r#"{
+  "robot": {
+    "battery": {"volts": 7.21, "percent": 38.2},
+    "bus": {"consecutive_errors": 2, "startup_failures": 0},
+    "control_loop": {"target_hz": 50.0, "achieved_hz": 49.9, "ticks": 666179, "missed": 671, "last_tick_age_ms": 14},
+    "cpu_temp_c": 59.4,
+    "cpu_throttle": {"level": 0, "max_level": 4, "khz": 1800000, "max_khz": 1800000},
+    "imu": {"ready": true, "stale_blocks": 194, "consecutive_stale_blocks": 0},
+    "motors": {"hottest": "mouth", "max_c": 36.0, "mean_c": 28.5}
+  }
+}
+"#;
+        let health = read_health_json(json).unwrap();
+        let mouth = ShortStr::of("mouth");
+        assert_eq!(health, Health {
+            battery_v: 7.21, battery_pct: 38.2, cpu_temp_c: 59.4, cpu_khz: 1_800_000, motor_max_c: 36., motor_mean_c: 28.5,
+            hottest_motor: mouth, bus_consec_err: 2, imu_stale: 194, camera_fps: 0.,
+        });
+        assert_eq!(read_health(HEALTH), Health {
+            battery_v: 7.21, battery_pct: 38., cpu_temp_c: 59., motor_max_c: 36., motor_mean_c: 29., hottest_motor: mouth, imu_stale: 194, camera_fps: 29.9,
+            ..Default::default()
+        });
+        for none in ["", "error: unexpected argument '--json'", "{\"robot\": null}", "{}"] {
+            assert_eq!(read_health_json(none), None, "{none}");
+        }
+        assert_eq!(read_health("error"), Health::default());
+    }
+
+    const POLICIES: &str = "mode: walk
+
+   SLOT         ORIGIN     POLICY
+   walk         official   velstand.onnx
+   stand        -          (none)
+   sitstand     official   alpha_sitstand.onnx
+   ground_pick  official   alpha_ground_pick.onnx
+   kick_left    official   ball_kick_left.onnx
+   kick_right   local      /var/lib/robot/ball_kick_right.onnx
+   roulade      -          (none)
+";
+
+    #[test]
+    fn the_robots_word_for_its_policy_names_the_file() {
+        let policies = read_policies(POLICIES).unwrap();
+        assert_eq!(policies.models.map(|model| model.as_str().len()), [13, 0, 19, 22, 19, 20, 0]);
+        assert_eq!(read_policies("error: no such socket"), None);
+        let resolve = |running: &str, limp: bool| {
+            let mut out = Telemetry::default();
+            policies.resolve(running, limp, &mut out);
+            let active = out.policy_slots.iter().position(|slot| slot.active).map(|slot| POLICY_SLOTS[slot]);
+            (out.policy_mode.as_str().to_string(), out.policy_model.as_str().to_string(), active)
+        };
+        let told = |mode: &str, model: &str, active| (mode.to_string(), model.to_string(), active);
+        assert_eq!(resolve("walk", false), told("walk", "velstand.onnx", Some("walk")));
+        assert_eq!(resolve("held", false), told("held", "velstand.onnx", None), "it will drive, and does not yet");
+        assert_eq!(resolve("walk", true), told("limp", "velstand.onnx", None));
+        assert_eq!(resolve("ball_kick_right.onnx", false), told("kick_right", "ball_kick_right.onnx", Some("kick_right")));
+        // A skill of the owner's own, by its name and by its file, and a slot whose file is not known.
+        assert_eq!(resolve("dance", false), told("dance", "", None));
+        assert_eq!(resolve("/tmp/dance.onnx", false), told("dance.onnx", "dance.onnx", None));
+        assert_eq!(resolve("stand", false), told("stand", "", Some("stand")));
+    }
+
+    #[test]
+    fn a_state_tells_all_that_the_robot_does() {
+        // A line of a robot, without its skeleton; the numbers are made easy to tell apart.
+        let line = r#"{"jsonrpc":"2.0","method":"robot.state","params":{"currents_ma":[0.0,10.0,20.0,30.0,40.0,50.0,60.0,70.0,80.0,90.0,100.0,110.0,120.0,130.0,140.0],"frames":{"head_imu":{"pos":[-0.04,-0.04,0.08],"quat":[0.45,0.18,-0.08,-0.86]}},"head":[0.0,0.0,0.0,0.0],"impact_guard":[0,0,0,2,0,0,0,0,0,1,0,0,0,0,3],"imu":{"gyro":[-0.006,0.005,0.002],"quat":[0.28,0.8,0.17,-0.48]},"joints":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14],"loop":{"hz":50.01550956434183,"missed":4},"move":{"applied":[0.1,0.0,-0.2],"limited_by":["deadman","accel"],"requested":[0.4,0.0,-1.2]},"odom":{"position":[-0.04,-0.04,0.05],"yaw":0.004},"policy":"held","safety":{"fallen":true,"gain":200,"gravity":[0.8,-0.2,0.3],"limp":false,"picked_up":false},"t":610.3,"t_ns":618436556734,"targets":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14],"velocities":[0.0,0.5,0,0,0,0,0,0,0,0,-0.5,0,0,0,0]}}"#;
+        let slow = Slow { health: read_health(HEALTH), policies: read_policies(POLICIES).unwrap() };
+        let state = read_state(line, &slow).unwrap();
+        let t = &state.telemetry;
+        assert_eq!((t.policy_mode.as_str(), t.policy_model.as_str(), t.limited_by.as_str()), ("held", "velstand.onnx", "deadman, accel"));
+        assert_eq!((t.move_requested, t.move_applied, t.safety_gain), ([0.4, 0., -1.2], [0.1, 0., -0.2], 200));
+        assert_eq!((t.impact_guard[3], t.impact_guard[14], t.impact_guard[9]), (2, 1, 3), "in the wire's order");
+        assert_eq!((state.velocities_rad_s[1], state.velocities_rad_s[5], state.currents_ma[14]), (0.5, -0.5, 90.));
+        assert_eq!((t.battery_pct, t.motor_max_c, t.hottest_motor.as_str(), t.imu_stale, t.camera_fps), (38., 36., "mouth", 194, 29.9));
+        // Free to go, nothing holds it back.
+        let free = read_state(&line.replace(r#"["deadman","accel"]"#, "[]"), &slow).unwrap();
+        assert_eq!(free.telemetry.limited_by.as_str(), "none");
+    }
+
     #[test]
     fn a_state_line_becomes_a_state() {
         let line = r#"{"jsonrpc":"2.0","method":"robot.state","params":{"currents_ma":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14],"frames":{"imu":{"quat":[9,9,9,9]}},"imu":{"gyro":[-0.5,0.25,0.125],"quat":[0.5,0.5,-0.5,0.5]},"joints":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14],"loop":{"hz":50.0,"missed":4},"move":{"applied":[0.1,0.0,0.0],"limited_by":["a \"b\" ]"]},"odom":{"position":[1,2,3],"yaw":0.0},"policy":"walk","safety":{"fallen":true,"limp":false,"picked_up":true}}}"#;
-        let health = read_health("robot     healthy\n  battery   7.15 V (34%)\n  cpu       56 °C\n");
-        assert_eq!(health, Health { battery_v: 7.15, cpu_temp_c: 56. });
-        let state = read_state(line, health).unwrap();
+        let slow = Slow { health: read_health(HEALTH), ..Default::default() };
+        let state = read_state(line, &slow).unwrap();
         // Left leg, right leg, neck and head, beak.
         assert_eq!(state.joints_rad, [0., 1., 2., 3., 4., 10., 11., 12., 13., 14., 5., 6., 7., 8., 9.]);
         assert_eq!((state.currents_ma, state.goals_rad), (state.joints_rad, state.joints_rad));
         assert_eq!((state.quat_wxyz, state.gyro_rad_s, state.position_m), ([0.5, 0.5, -0.5, 0.5], [-0.5, 0.25, 0.125], [1., 2., 3.]));
         assert_eq!((state.mode, state.fallen, state.limp, state.picked_up), (WireMode::Walk, true, false, true));
-        assert_eq!((state.battery_v, state.loop_hz, state.missed_ticks), (7.15, 50., 4));
+        assert_eq!((state.battery_v, state.loop_hz, state.missed_ticks), (7.21, 50., 4));
         let held = line.replace("\"walk\"", "\"held\"");
-        assert_eq!(read_state(&held, health).unwrap().mode, WireMode::Idle);
+        assert_eq!(read_state(&held, &slow).unwrap().mode, WireMode::Idle);
         for broken in ["", "{", "{\"method\":", &line[..line.len() - 40], &line.replace("[0,1,2", "[1e99,1,2"), &line.replace("robot.state", "robot.other")] {
-            assert_eq!(read_state(broken, health), None, "{broken}");
+            assert_eq!(read_state(broken, &slow), None, "{broken}");
         }
     }
 

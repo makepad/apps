@@ -1,8 +1,8 @@
 //! The drawn duck on the built-in gait, for a machine without the trained policies. It walks and does
 //! small skills; it cannot get up from the ground or roll over.
-use super::{Body, Power, State, Wish};
-use crate::link::SkillRequest;
-use crate::types::{FallRecoveryBadge, Notice};
+use super::{Body, Power, Runs, State, Wish};
+use crate::link::{ShortStr, SkillRequest};
+use crate::types::{FallRecoveryBadge, Notice, NO_POLICY};
 use fab_microduck::behavior::{DuckCommand, DuckMode, StopCause};
 use fab_microduck::cad::{Duck, DuckDimensions, Joint};
 use fab_microduck::control::{Controller, GaitController, Observation, ACTION_SCALE, CONTROL_PERIOD};
@@ -87,13 +87,15 @@ pub struct GaitDuck {
     /// Steps since the duck began to get up.
     getting_up: Option<u32>,
     parked: bool,
+    /// The speeds that the gait was last given.
+    applied: [f32; 3],
 }
 
 impl GaitDuck {
     pub fn new() -> Result<Self, DxlError> {
         let model = DuckDimensions::default().build().expect("the default duck can be built");
         let duck = Self::fresh(&model)?;
-        Ok(Self { model, duck, power: Power::Stand, sitting: false, crouch: 0., neck: 0., skill: None, getting_up: None, parked: false })
+        Ok(Self { model, duck, power: Power::Stand, sitting: false, crouch: 0., neck: 0., skill: None, getting_up: None, parked: false, applied: [0.; 3] })
     }
 
     fn fresh(model: &Duck) -> Result<SimulatedDuck<PosedGait>, DxlError> {
@@ -262,6 +264,7 @@ impl Body for GaitDuck {
         };
         self.lay_pose(pose, wish);
         let [vx, vy, yaw_rate] = std::array::from_fn(|i| wish.drive[i].clamp(-MOST[i], MOST[i]));
+        self.applied = if mode == DuckMode::Walk { [vx, vy, yaw_rate] } else { [0.; 3] };
         let command = DuckCommand {
             vx,
             vy,
@@ -294,6 +297,7 @@ impl Body for GaitDuck {
             None => FallRecoveryBadge::Armed,
         };
         let skill = self.skill.map(|(skill, _)| skill).or(self.sitting.then_some(SkillRequest::SitToggle));
-        State { mode, stop: self.duck.robot.control.brain.stop_cause(), recovery, skill, policy: Default::default() }
+        let [name, file] = NO_POLICY;
+        State { mode, stop: self.duck.robot.control.brain.stop_cause(), recovery, skill, policy: Default::default(), runs: Runs { mode: name, model: ShortStr::of(file), applied: if self.mode() == DuckMode::Walk { self.applied } else { [0.; 3] }, ..Default::default() } }
     }
 }

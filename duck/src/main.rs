@@ -32,7 +32,7 @@ use fab_microduck::sim::{FootContact, LinkPose, LINK_POSES};
 use gauges::{DuckGauges, GaugesAction, Page};
 use link::{kind, SkillRequest};
 use scene::{DuckScene, DuckSceneAction, Picture, View3d};
-use types::{DuckSnapshot, DuckSource, Emotion, FallRecoveryBadge, Feed, Motion, Notice, OperatorStop, PolicyStatus, SimSpeed, Stick, UiCmd};
+use types::{DuckSnapshot, DuckSource, Emotion, FallRecoveryBadge, Feed, Motion, Notice, OperatorStop, SimSpeed, Stick, UiCmd};
 
 app_main!(App);
 
@@ -206,7 +206,7 @@ fn notice_text(notice: Notice, models: &Path, out: &mut String) {
         Notice::Stopped => write!(out, "The duck is stopped and does not move. Press Init first."),
         Notice::MustStand => write!(out, "The duck must stand for that. Press Init, then Enable."),
         Notice::CannotGetUp => write!(out, "It could not get up by itself. Press Reset to put it on its feet."),
-        Notice::ServoFault => write!(out, "A servo stopped working, see Servos. Press Init to go on."),
+        Notice::ServoFault => write!(out, "A servo stopped working, see Status. Press Init to go on."),
         Notice::Refused(of) => write!(out, "The robot cannot do that: {}.", match of {
             kind::DRIVE => "driving",
             kind::HEAD => "moving its head",
@@ -277,7 +277,7 @@ pub struct App {
     #[rust] source: DuckSource,
     #[rust(DuckSnapshot::new(DuckSource::Sim))] shown: DuckSnapshot,
     /// The simulated duck as it stood at first.
-    #[rust] standing: Option<([LinkPose; LINK_POSES], [FootContact; 8], PolicyStatus)>,
+    #[rust] standing: Option<([LinkPose; LINK_POSES], [FootContact; 8], bool)>,
     /// Where the policies are looked for.
     #[rust(models_dir())] models: PathBuf,
     #[rust] voice: Option<Voice>,
@@ -389,13 +389,12 @@ impl App {
             // duck before it last did.
             None => {
                 self.shown = DuckSnapshot::new(self.source);
-                if let Some((poses, contacts, policy)) = self.standing {
-                    // The policy goes with them: it tells whose poses they are.
-                    (self.shown.link_poses, self.shown.foot_contacts, self.shown.policy) = (poses, contacts, policy);
+                if let Some((poses, contacts, is_stock_body)) = self.standing {
+                    (self.shown.link_poses, self.shown.foot_contacts, self.shown.is_stock_body) = (poses, contacts, is_stock_body);
                 }
             }
             Some(snapshot) => {
-                self.standing.get_or_insert((snapshot.link_poses, snapshot.foot_contacts, snapshot.policy));
+                self.standing.get_or_insert((snapshot.link_poses, snapshot.foot_contacts, snapshot.is_stock_body));
                 self.shown = snapshot;
             }
         }
@@ -765,7 +764,7 @@ impl App {
             words.push_str(match shown.stop {
                 Some(StopCause::Fell) => "It fell and lies limp. Press Get Up, or Init when it is on its feet.",
                 None | Some(StopCause::Requested) => "Stopped, torque off. Press Init to go on.",
-                Some(_) => "It stopped because something failed, see State and Servos. Press Init to go on.",
+                Some(_) => "It stopped because something failed, see Status. Press Init to go on.",
             });
         }
         if words.is_empty() {
@@ -777,12 +776,25 @@ impl App {
         }
         self.ui.label(cx, ids!(notice)).set_text(cx, &words);
         words.clear();
-        let _ = match (shown.policy.loaded, shown.policy.refused) {
-            (0, _) => write!(words, "No trained policies"),
-            (loaded, 0) => write!(words, "{loaded} trained policies"),
-            (loaded, refused) => write!(words, "{loaded} trained policies, {refused} refused"),
-        };
-        self.ui.label(cx, ids!(policies)).set_text(cx, &words);
+        let known = sim || shown.connected;
+        let model = shown.telemetry.policy_model.as_str();
+        self.ui.label(cx, ids!(policy_model)).set_text(cx, match model {
+            _ if !known => "No robot",
+            "" => "Model not told",
+            model => model,
+        });
+        if known {
+            let _ = write!(words, "{}", shown.telemetry.policy_mode.as_str());
+            if !sim {
+                words.push_str("  ·  live");
+            } else if shown.policy.loaded > 0 {
+                let _ = write!(words, "  ·  {:.0} µs  ·  {} files", shown.policy.eval_us, shown.policy.loaded);
+            }
+            if shown.policy.refused > 0 {
+                let _ = write!(words, ", {} refused", shown.policy.refused);
+            }
+        }
+        self.ui.label(cx, ids!(policy_state)).set_text(cx, &words);
         self.words = words;
 
         self.ui.button(cx, ids!(connect)).set_text(cx, if self.link.is_some() { "Disconnect" } else { "Connect" });
@@ -790,10 +802,11 @@ impl App {
         for (id, _) in SIM_COMMANDS {
             self.ui.button(cx, id).set_visible(cx, sim);
         }
-        self.ui.view(cx, ids!(pose)).set_visible(cx, self.page == Page::State);
-        self.ui.view(cx, ids!(policy_tools)).set_visible(cx, sim && self.page == Page::State);
+        self.ui.view(cx, ids!(pose)).set_visible(cx, self.page == Page::Pose);
+        self.ui.view(cx, ids!(policy_tools)).set_visible(cx, !self.ai_page && self.page == Page::Status);
+        self.ui.button(cx, ids!(load_models)).set_visible(cx, sim);
         self.ui.view(cx, ids!(sensor_tools)).set_visible(cx, self.page == Page::Sensors);
-        self.ui.widget(cx, ids!(drop_rate)).set_visible(cx, sim && self.page == Page::Servos);
+        self.ui.widget(cx, ids!(drop_rate)).set_visible(cx, sim);
         let can = sim || shown.connected;
         for id in POWER.map(|(id, _)| id).into_iter().chain(SKILLS.map(|(id, _)| id)).chain(DRIVE.map(|(id, _, _)| id)).chain([ids!(quack) as &[LiveId]]) {
             self.ui.button(cx, id).set_enabled(cx, can);
@@ -811,7 +824,9 @@ impl App {
         self.ui.button(cx, ids!(picture)).set_enabled(cx, self.saving.is_none());
         self.show_ai_page(cx);
         if let Some(mut gauges) = self.ui.widget(cx, ids!(gauges)).borrow_mut::<DuckGauges>() {
-            gauges.show(cx, self.page, &shown);
+            // The status fills the page's height, whatever that is, so that all of it is seen at once.
+            let room = self.ui.view(cx, ids!(inspector)).area().rect(cx).size.y;
+            gauges.show(cx, self.page, room, &shown);
         }
     }
 }

@@ -1,4 +1,4 @@
-//! `DuckLinkV1`: length-framed messages between a duck and whoever drives it, over TCP.
+//! `DuckLinkV2`: length-framed messages between a duck and whoever drives it, over TCP.
 //!
 //! A frame is `D K`, the version, the message's kind, the payload's length (u32) and the payload,
 //! everything little endian. Joints come in the order of `fab_microduck::cad::Joint::ALL`, the beak
@@ -7,7 +7,7 @@
 use std::fmt;
 use std::io::{ErrorKind, Read, Write};
 
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 2;
 /// The most a frame may carry: a 640x480 picture and room to spare.
 pub const MAX_PAYLOAD: usize = 1 << 20;
 pub const HEADER: usize = 8;
@@ -46,6 +46,99 @@ impl WireMode {
     pub const ALL: [Self; 5] = [Self::Idle, Self::Stand, Self::Walk, Self::Limp, Self::EmergencyStop];
 }
 
+/// Up to `N` printable ASCII characters in place, for state that is copied and never allocates. What is
+/// longer is cut, and any other character becomes a `?`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ShortStr<const N: usize> {
+    len: u8,
+    /// Zero after `len`, so that equal texts are equal bytes.
+    bytes: [u8; N],
+}
+
+impl<const N: usize> ShortStr<N> {
+    pub fn of(text: &str) -> Self {
+        let mut out = Self::default();
+        out.set(text);
+        out
+    }
+
+    pub fn set(&mut self, text: &str) {
+        *self = Self::default();
+        self.push(text);
+    }
+
+    pub fn push(&mut self, text: &str) {
+        const { assert!(N <= u8::MAX as usize) };
+        let from = usize::from(self.len);
+        for (byte, c) in self.bytes[from..].iter_mut().zip(text.chars()) {
+            *byte = if matches!(c, ' '..='~') { c as u8 } else { b'?' };
+            self.len += 1;
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or_default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl<const N: usize> Default for ShortStr<N> {
+    fn default() -> Self {
+        Self { len: 0, bytes: [0; N] }
+    }
+}
+
+impl<const N: usize> fmt::Debug for ShortStr<N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.as_str().fmt(f)
+    }
+}
+
+/// The places a robot has for policies, in the order of [`Telemetry::policy_slots`].
+pub const POLICY_SLOTS: [&str; 7] = ["walk", "stand", "sitstand", "ground_pick", "kick_left", "kick_right", "roulade"];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PolicySlotInfo {
+    /// The file whose policy is loaded there; empty for none.
+    pub model: ShortStr<28>,
+    /// It drives the joints now.
+    pub active: bool,
+}
+
+/// What a duck runs and how it fares, beside its joints. Numbers that nobody measured are zero, and
+/// texts that nobody told are empty.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Telemetry {
+    /// The slot whose policy drives, or why none does: `held`, `limp`, `procedural`.
+    pub policy_mode: ShortStr<24>,
+    /// The file of the policy that drives. While the duck is held, of the one that will.
+    pub policy_model: ShortStr<32>,
+    pub policy_slots: [PolicySlotInfo; POLICY_SLOTS.len()],
+    /// Forward, left (m/s), turning left (rad/s): as asked for, and as the policy got it.
+    pub move_requested: [f32; 3],
+    pub move_applied: [f32; 3],
+    /// What stands between the two, or `none`.
+    pub limited_by: ShortStr<40>,
+    /// The joints' position gain.
+    pub safety_gain: u16,
+    pub battery_pct: f32,
+    pub motor_max_c: f32,
+    pub motor_mean_c: f32,
+    pub hottest_motor: ShortStr<16>,
+    pub cpu_khz: u32,
+    /// Failed exchanges on the servo bus since the last good one.
+    pub bus_consec_err: u16,
+    /// Reads of the IMU that brought nothing new.
+    pub imu_stale: u32,
+    pub camera_fps: f32,
+    /// Above zero where the robot protects a joint from a hard hit.
+    pub impact_guard: [u8; SERVOS],
+}
+const _: () = assert!(size_of::<Telemetry>() <= 512 && !std::mem::needs_drop::<Telemetry>());
+
 /// The body's state, 50 times a second.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RobotState {
@@ -68,6 +161,7 @@ pub struct RobotState {
     pub cpu_temp_c: f32,
     pub loop_hz: f32,
     pub missed_ticks: u32,
+    pub telemetry: Telemetry,
 }
 
 /// The head's 8x8 depth sensor, row by row from the top left.
@@ -223,6 +317,7 @@ impl Message {
                     put_floats(out, values);
                 }
                 out.extend_from_slice(&s.missed_ticks.to_le_bytes());
+                put_telemetry(out, &s.telemetry);
             }
             Self::Tof(frame) => {
                 for mm in frame.dist_mm {
@@ -288,6 +383,30 @@ fn put_floats(out: &mut Vec<u8>, values: &[f32]) {
     }
 }
 
+fn put_text<const N: usize>(out: &mut Vec<u8>, text: &ShortStr<N>) {
+    out.push(text.len);
+    out.extend_from_slice(&text.bytes);
+}
+
+fn put_telemetry(out: &mut Vec<u8>, t: &Telemetry) {
+    put_text(out, &t.policy_mode);
+    put_text(out, &t.policy_model);
+    for slot in &t.policy_slots {
+        put_text(out, &slot.model);
+        out.push(u8::from(slot.active));
+    }
+    put_floats(out, &t.move_requested);
+    put_floats(out, &t.move_applied);
+    put_text(out, &t.limited_by);
+    out.extend_from_slice(&t.safety_gain.to_le_bytes());
+    put_floats(out, &[t.battery_pct, t.motor_max_c, t.motor_mean_c, t.camera_fps]);
+    put_text(out, &t.hottest_motor);
+    out.extend_from_slice(&t.cpu_khz.to_le_bytes());
+    out.extend_from_slice(&t.bus_consec_err.to_le_bytes());
+    out.extend_from_slice(&t.imu_stale.to_le_bytes());
+    out.extend_from_slice(&t.impact_guard);
+}
+
 /// What is left of a payload; each read takes its part, or is `None` where that is not there.
 struct Payload<'a>(&'a [u8]);
 
@@ -304,6 +423,35 @@ impl Payload<'_> {
 
     fn u16(&mut self) -> Option<u16> {
         self.bytes().map(u16::from_le_bytes)
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        self.bytes().map(u32::from_le_bytes)
+    }
+
+    /// A text as [`put_text`] writes it, and nothing else in its place.
+    fn text<const N: usize>(&mut self) -> Option<ShortStr<N>> {
+        let text = ShortStr { len: self.byte()?, bytes: self.bytes::<N>()? };
+        let (used, rest) = text.bytes.split_at_checked(usize::from(text.len))?;
+        (used.iter().all(|byte| matches!(byte, b' '..=b'~')) && rest.iter().all(|byte| *byte == 0)).then_some(text)
+    }
+
+    fn slot(&mut self) -> Option<PolicySlotInfo> {
+        Some(PolicySlotInfo { model: self.text()?, active: self.byte()? != 0 })
+    }
+
+    fn telemetry(&mut self) -> Option<Telemetry> {
+        let (policy_mode, policy_model) = (self.text()?, self.text()?);
+        let mut policy_slots = [PolicySlotInfo::default(); POLICY_SLOTS.len()];
+        for slot in &mut policy_slots {
+            *slot = self.slot()?;
+        }
+        let (move_requested, move_applied, limited_by, safety_gain) = (self.floats()?, self.floats()?, self.text()?, self.u16()?);
+        let [battery_pct, motor_max_c, motor_mean_c, camera_fps] = self.floats()?;
+        Some(Telemetry {
+            policy_mode, policy_model, policy_slots, move_requested, move_applied, limited_by, safety_gain, battery_pct, motor_max_c, motor_mean_c, camera_fps,
+            hottest_motor: self.text()?, cpu_khz: self.u32()?, bus_consec_err: self.u16()?, imu_stale: self.u32()?, impact_guard: self.bytes()?,
+        })
     }
 
     /// Finite numbers only: nothing that moves a robot may be NaN.
@@ -324,11 +472,11 @@ impl Payload<'_> {
         let (quat_wxyz, gyro_rad_s, position_m) = (self.floats()?, self.floats()?, self.floats()?);
         let (joints_rad, goals_rad, velocities_rad_s, currents_ma, temps_c) = (self.floats()?, self.floats()?, self.floats()?, self.floats()?, self.floats()?);
         let [battery_v, cpu_temp_c, loop_hz] = self.floats()?;
-        let missed_ticks = u32::from_le_bytes(self.bytes()?);
+        let missed_ticks = self.u32()?;
         Some(RobotState {
             mode, fallen: flags & 1 != 0, limp: flags & 2 != 0, picked_up: flags & 4 != 0,
             quat_wxyz, gyro_rad_s, position_m, joints_rad, goals_rad, velocities_rad_s, currents_ma, temps_c,
-            battery_v, cpu_temp_c, loop_hz, missed_ticks,
+            battery_v, cpu_temp_c, loop_hz, missed_ticks, telemetry: self.telemetry()?,
         })
     }
 
@@ -471,10 +619,50 @@ pub fn hear(from: &mut impl Read, input: &mut [u8], reader: &mut FrameReader) ->
 mod tests {
     use super::*;
 
+    fn telemetry() -> Telemetry {
+        let mut slots = ["velstand.onnx", "", "alpha_sitstand.onnx", "alpha_ground_pick.onnx", "ball_kick_left.onnx", "ball_kick_right.onnx", ""]
+            .map(|model| PolicySlotInfo { model: ShortStr::of(model), active: false });
+        slots[4].active = true;
+        Telemetry {
+            policy_mode: ShortStr::of("kick_left"), policy_model: ShortStr::of("ball_kick_left.onnx"), policy_slots: slots,
+            move_requested: [0.4, -0.1, 1.2], move_applied: [0.2, 0., 0.6], limited_by: ShortStr::of("deadman, skill"), safety_gain: 200,
+            battery_pct: 38.2, motor_max_c: 36., motor_mean_c: 28.5, hottest_motor: ShortStr::of("mouth"), cpu_khz: 1_800_000,
+            bus_consec_err: 3, imu_stale: 70_000, camera_fps: 29.9, impact_guard: std::array::from_fn(|i| i as u8),
+        }
+    }
+
+    #[test]
+    fn a_short_text_is_cut_and_stays_ascii() {
+        let mut text = ShortStr::<8>::of("velstand.onnx");
+        assert_eq!((text.as_str(), text.is_empty()), ("velstand", false));
+        text.push("more");
+        assert_eq!(text.as_str(), "velstand");
+        text.set("a\u{e9}\n");
+        assert_eq!((text.as_str(), text), ("a??", ShortStr::of("a??")), "nothing is left of the text before");
+        text.push("b");
+        assert_eq!(text.as_str(), "a??b");
+        assert!(ShortStr::<8>::of("").is_empty() && ShortStr::<0>::of("a").is_empty());
+    }
+
+    #[test]
+    fn a_text_that_is_none_is_refused() {
+        let mut wire = Vec::new();
+        Message::State(RobotState { telemetry: telemetry(), ..Default::default() }).encode_into(&mut wire);
+        let at = wire.windows(9).position(|bytes| bytes == b"kick_left").unwrap();
+        // Longer than its place, a byte that is no letter, and one behind its end.
+        for (at, byte) in [(at - 1, 25), (at, 0xff), (at + 9, b'x')] {
+            let mut broken = wire.clone();
+            broken[at] = byte;
+            assert_eq!(read(&broken), Err(LinkError::Malformed(kind::STATE)), "{byte}");
+        }
+    }
+
     fn every_message() -> Vec<Message> {
         let mut state = RobotState { mode: WireMode::Walk, limp: true, quat_wxyz: [1., 0., 0., 0.], battery_v: 7.1, missed_ticks: 9, ..Default::default() };
         state.joints_rad = std::array::from_fn(|i| i as f32 * 0.1);
         state.temps_c[14] = 32.;
+        (state.velocities_rad_s[3], state.currents_ma[9]) = (-1.5, 240.);
+        state.telemetry = telemetry();
         let mut messages = vec![
             Message::State(state),
             Message::Tof(TofFrame { dist_mm: std::array::from_fn(|i| i as u16 * 60), status: std::array::from_fn(|i| i as u8) }),
@@ -535,8 +723,8 @@ mod tests {
     fn malformed_frames_are_refused() {
         assert_eq!(read(b"GET / HTTP/1.1"), Err(LinkError::NotDuckLink));
         assert_eq!(read(b"X"), Err(LinkError::NotDuckLink));
-        assert_eq!(read(&[b'D', b'K', 2, kind::INIT, 0, 0, 0, 0]), Err(LinkError::Version(2)));
-        assert_eq!(read(&[b'D', b'K', 1, kind::CAMERA, 0, 0, 0, 0xff]), Err(LinkError::TooLong(0xff00_0000)));
+        assert_eq!(read(&[b'D', b'K', 1, kind::INIT, 0, 0, 0, 0]), Err(LinkError::Version(1)));
+        assert_eq!(read(&[b'D', b'K', VERSION, kind::CAMERA, 0, 0, 0, 0xff]), Err(LinkError::TooLong(0xff00_0000)));
         assert_eq!(read(&frame(0x7f, &[])), Err(LinkError::UnknownKind(0x7f)));
         for (kind, payload) in [
             (kind::INIT, &[0u8][..]),

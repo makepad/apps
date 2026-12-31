@@ -10,8 +10,8 @@ use super::emotion::Blender;
 use super::tof::{self, HEAD_LINK};
 use super::world::SimWorld;
 use super::Ends;
-use crate::link::SkillRequest;
-use crate::types::{DuckSnapshot, DuckSource, FallRecoveryBadge, Notice, OperatorStop, PolicyStatus, SimSpeed, UiCmd, DEADMAN_MS};
+use crate::link::{PolicySlotInfo, ShortStr, SkillRequest, Telemetry, POLICY_SLOTS};
+use crate::types::{milliamps, DuckSnapshot, DuckSource, FallRecoveryBadge, Notice, OperatorStop, PolicyStatus, SimSpeed, UiCmd, DEADMAN_MS, JOINT_NAMES};
 use fab_microduck::behavior::{DuckMode, StopCause};
 use fab_microduck::cad::BEAK_LINK;
 use fab_microduck::control::CONTROL_PERIOD;
@@ -63,6 +63,19 @@ struct State {
     recovery: FallRecoveryBadge,
     skill: Option<SkillRequest>,
     policy: PolicyStatus,
+    runs: Runs,
+}
+
+/// What drives the joints.
+#[derive(Default)]
+struct Runs {
+    mode: &'static str,
+    model: ShortStr<32>,
+    slots: [PolicySlotInfo; POLICY_SLOTS.len()],
+    /// The speeds it was given in the last step.
+    applied: [f32; 3],
+    /// The joints' gain; 0 where it is not the robot's own.
+    gain: u16,
 }
 
 /// A simulated body with what moves it. The notices are what the operator should know of it.
@@ -101,6 +114,8 @@ pub struct SimTransport {
     /// itself, which getting up and Reset clear. Only Init takes this back.
     operator_estop: bool,
     drive: [f32; 3],
+    /// The speeds wanted in the last step, the operator's or the waypoint's.
+    asked: [f32; 3],
     /// Control steps since the last drive command.
     drive_age: u32,
     head: [f32; 4],
@@ -142,6 +157,7 @@ impl SimTransport {
             blender: Blender::default(),
             operator_estop: false,
             drive: [0.; 3],
+            asked: [0.; 3],
             drive_age: 0,
             head: [0.; 4],
             body: [0.; 3],
@@ -164,7 +180,7 @@ impl SimTransport {
     }
 
     fn halt(&mut self) {
-        (self.drive, self.snapshot.waypoint) = ([0.; 3], None);
+        (self.drive, self.asked, self.snapshot.waypoint) = ([0.; 3], [0.; 3], None);
     }
 
     pub fn command(&mut self, command: UiCmd) {
@@ -218,7 +234,7 @@ impl SimTransport {
                     self.duck = duck;
                     self.duck.bus_mut().transport.drop_per_mille = drops;
                     self.start_over();
-                    if self.duck.state().policy.active.is_none() {
+                    if self.duck.state().policy.loaded == 0 {
                         self.snapshot.notice = Notice::NoPolicies;
                     }
                 }
@@ -295,8 +311,9 @@ impl SimTransport {
         let seconds = CONTROL_PERIOD;
         let gesture = self.blender.tick(seconds);
         let voice = f32::from_bits(self.voice.load(Ordering::Relaxed));
+        self.asked = self.wanted_drive();
         let wish = Wish {
-            drive: self.wanted_drive(),
+            drive: self.asked,
             head: [self.head[0] + gesture.neck, self.head[1] + gesture.pitch, self.head[2] + gesture.yaw, self.head[3] + gesture.roll],
             body: self.body,
             crouch: gesture.crouch,
@@ -346,6 +363,7 @@ impl SimTransport {
         out.battery_v = sim.voltage_v as f32;
         (out.mode, out.stop) = if self.operator_estop { (DuckMode::EmergencyStop, Some(StopCause::Requested)) } else { (state.mode, state.stop) };
         (out.recovery, out.skill, out.policy) = (state.recovery, state.skill, state.policy);
+        out.is_stock_body = state.policy.loaded > 0;
         out.operator_stop = if self.operator_estop { OperatorStop::Holds } else { OperatorStop::None };
         // On its belly it leans less than a duck about to fall, but lies low.
         let lean = tilt(imu.quat_wxyz);
@@ -354,6 +372,34 @@ impl SimTransport {
         out.beak_open = bus.beak.map_or(0., |beak| sim.beak.angle_rad as f32 / beak.max_rad);
         out.emotion_weights = self.blender.weights;
         out.ball = self.world.ball.map(|v| v as f32);
+        out.current_ma = out.servo_health.map(|servo| milliamps(servo.torque_nm));
+        let answers = || out.servo_health.iter().enumerate().filter(|(_, servo)| servo.online);
+        let hottest = answers().max_by(|(_, a), (_, b)| a.temp_c.total_cmp(&b.temp_c));
+        let asks_nothing = out.waypoint.is_none() && self.drive_age > DEADMAN_STEPS;
+        out.telemetry = Telemetry {
+            policy_mode: ShortStr::of(state.runs.mode),
+            policy_model: state.runs.model,
+            policy_slots: state.runs.slots,
+            move_requested: self.asked,
+            move_applied: state.runs.applied,
+            limited_by: ShortStr::of(match state.recovery {
+                _ if out.operator_stop != OperatorStop::None || out.stop.is_some() => "stopped",
+                badge if out.fallen || badge.is_getting_up() => "fallen",
+                _ if out.limp => "limp",
+                _ if state.skill.is_some() => "skill",
+                _ if self.asked != state.runs.applied && state.runs.applied == [0.; 3] => "held",
+                _ if self.asked != state.runs.applied => "top speed",
+                _ if asks_nothing => "deadman",
+                _ => "none",
+            }),
+            safety_gain: state.runs.gain,
+            // Its supply never runs down.
+            battery_pct: 100.,
+            motor_max_c: hottest.map_or(0., |(_, servo)| servo.temp_c),
+            motor_mean_c: answers().map(|(_, servo)| servo.temp_c).sum::<f32>() / answers().count().max(1) as f32,
+            hottest_motor: ShortStr::of(hottest.map_or("", |(i, _)| JOINT_NAMES[i])),
+            ..Default::default()
+        };
     }
 
     /// Does what the screen asked for since the last time. Returns whether it asked for anything.
@@ -422,7 +468,8 @@ mod tests {
     use crate::types::{Emotion, Stick};
     use fab_microduck::cad::Joint;
     use fab_microduck::imu::projected_gravity;
-    use fab_microduck::policy_set::observation61;
+    use crate::types::NO_POLICY;
+    use fab_microduck::policy_set::{observation61, PolicySlot};
     use fab_microduck::JOINTS;
 
     /// The drawn duck: there are no policies.
@@ -868,6 +915,9 @@ mod tests {
             let mut sim = SimTransport::new(Arc::default(), folder).unwrap();
             run(&mut sim, 25);
             assert_eq!((sim.snapshot.policy, sim.snapshot.mode), (PolicyStatus::default(), DuckMode::Stand));
+            let t = &sim.snapshot.telemetry;
+            assert_eq!([t.policy_mode.as_str(), t.policy_model.as_str()], NO_POLICY);
+            assert!(t.policy_slots.iter().all(|slot| slot.model.is_empty() && !slot.active) && !sim.snapshot.is_stock_body);
             sim.command(UiCmd::LoadModels);
             assert_eq!(sim.snapshot.notice, Notice::NoPolicies);
             sim.command(UiCmd::Skill(SkillRequest::Roulade));
@@ -880,7 +930,7 @@ mod tests {
         let (good, wrong) = (balancing(61), balancing(51));
         let models = Models::new("load", &[("velstand", &wrong), ("alpha_stand", &good)]);
         let mut sim = models.sim();
-        assert!(!sim.snapshot.is_stock_body(), "nothing to walk with");
+        assert!(!sim.snapshot.is_stock_body, "nothing to walk with");
         for (name, bytes) in [("velstand", &good[..]), ("ball_kick_left", &wrong), ("ball_kick_right", b"no onnx"), ("roller", &good)] {
             std::fs::write(models.0.join(name).with_extension("onnx"), bytes).unwrap();
         }
@@ -889,7 +939,7 @@ mod tests {
         sim.command(UiCmd::LoadModels);
         run(&mut sim, 5);
         let s = &sim.snapshot;
-        assert_eq!((s.policy.active, s.policy.loaded, s.policy.refused, s.notice), (Some("velstand"), 3, 2, Notice::None));
+        assert_eq!((s.telemetry.policy_model.as_str(), s.policy.loaded, s.policy.refused, s.notice), ("velstand.onnx", 3, 2, Notice::None));
         assert!(s.mode == DuckMode::EmergencyStop && !has_torque(&sim));
         sim.command(UiCmd::Init);
         sim.command(UiCmd::Reset);
@@ -898,6 +948,50 @@ mod tests {
         assert!(sim.snapshot.policy.eval_us > 0.);
         sim.command(UiCmd::Skill(SkillRequest::KickLeft));
         assert_eq!(sim.snapshot.notice, Notice::NeedsPolicy(SkillRequest::KickLeft), "its file was refused");
+    }
+
+    #[test]
+    fn it_tells_which_model_runs_and_what_holds_a_drive_back() {
+        assert_eq!(PolicySlot::ALL.map(PolicySlot::name), POLICY_SLOTS);
+        let good = balancing(61);
+        let models = Models::new("told", &["velstand", "ball_kick_left"].map(|name| (name, &good[..])));
+        let mut sim = models.sim();
+        /// Mode, model, the slot that drives, and what limits the drive.
+        fn told(sim: &SimTransport) -> [&str; 4] {
+            let t = &sim.snapshot.telemetry;
+            let active = t.policy_slots.iter().position(|slot| slot.active).map_or("", |slot| POLICY_SLOTS[slot]);
+            [t.policy_mode.as_str(), t.policy_model.as_str(), active, t.limited_by.as_str()]
+        }
+        run(&mut sim, 30);
+        assert_eq!(told(&sim), ["walk", "velstand.onnx", "walk", "deadman"]);
+        let t = &sim.snapshot.telemetry;
+        assert_eq!(t.policy_slots.map(|slot| slot.model.as_str().len()), [13, 0, 0, 0, 19, 0, 0]);
+        assert!(t.safety_gain > 0 && t.motor_max_c >= t.motor_mean_c && t.motor_mean_c > 0. && !t.hottest_motor.is_empty());
+        sim.command(drive(0.2));
+        run(&mut sim, 2);
+        let t = &sim.snapshot.telemetry;
+        assert_eq!((t.move_requested, t.move_applied, t.limited_by.as_str()), ([0.2, 0., 0.], [0.2, 0., 0.], "none"));
+        // The kick does not walk meanwhile.
+        sim.command(UiCmd::Skill(SkillRequest::KickLeft));
+        sim.command(drive(0.2));
+        run(&mut sim, 2);
+        assert_eq!(told(&sim), ["kick_left", "ball_kick_left.onnx", "kick_left", "skill"]);
+        assert_eq!(sim.snapshot.telemetry.move_applied, [0.; 3]);
+        // At once, also while the clock stands still.
+        sim.emergency_stop();
+        sim.refresh();
+        assert_eq!((told(&sim), sim.snapshot.telemetry.safety_gain), (["limp", "ball_kick_left.onnx", "", "stopped"], 0));
+        [UiCmd::Init, UiCmd::Reset].into_iter().for_each(|command| sim.command(command));
+        sim.command(UiCmd::Init);
+        run(&mut sim, 2);
+        assert_eq!(told(&sim)[..3], ["held", "velstand.onnx", ""]);
+        // The built-in gait is slower than it is asked to be.
+        let mut sim = self::sim();
+        run(&mut sim, 25);
+        sim.command(drive(0.4));
+        run(&mut sim, 2);
+        let t = &sim.snapshot.telemetry;
+        assert_eq!((t.move_requested[0], t.move_applied[0], t.limited_by.as_str()), (0.4, 0.1, "top speed"));
     }
 
     /// The robot's own policies get it up; this one only balances, and a hand helps.

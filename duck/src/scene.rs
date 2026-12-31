@@ -228,6 +228,33 @@ impl View3d {
     pub const ALL: [Self; 5] = [Self::Follow, Self::Studio, Self::Front, Self::Top, Self::Head];
 }
 
+/// The first `parts` of: the model, its mode, what the duck does, and how long the policy thinks.
+fn policy_caption(s: &DuckSnapshot, parts: usize, out: &mut String) {
+    let live = s.source == DuckSource::LiveLink;
+    if live && !s.connected {
+        return out.push_str("RL: no robot");
+    }
+    let t = &s.telemetry;
+    out.push_str("RL: ");
+    out.push_str(if t.policy_model.is_empty() { "not told" } else { t.policy_model.as_str() });
+    if parts > 1 && t.policy_mode.as_str() != NO_POLICY[0] {
+        out.push_str("  ·  ");
+        out.push_str(t.policy_mode.as_str());
+    }
+    if parts > 2 {
+        out.push_str("  ·  ");
+        out.push_str(match s.recovery {
+            _ if s.operator_stop != OperatorStop::None => "stopped",
+            _ if live => "live",
+            FallRecoveryBadge::Armed if s.mode == DuckMode::Walk => "walking",
+            recovery => recovery.name(),
+        });
+    }
+    if parts > 3 && s.policy.eval_us > 0. {
+        let _ = write!(out, "  ·  {:.0} µs", s.policy.eval_us);
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Camera {
     yaw: f32,
@@ -368,7 +395,7 @@ impl DuckScene {
     pub fn advance(&mut self, cx: &mut Cx, snapshot: &DuckSnapshot, now: f64) -> bool {
         let glide = self.glide.get_or_insert_with(|| Glide::at(&snapshot.link_poses, now));
         let is_new = snapshot.step != self.snapshot.step || snapshot.source != self.snapshot.source;
-        if snapshot.is_stock_body() != self.snapshot.is_stock_body() {
+        if snapshot.is_stock_body != self.snapshot.is_stock_body {
             // Another body does not grow out of the last one.
             *glide = Glide::at(&snapshot.link_poses, now);
         }
@@ -451,7 +478,7 @@ impl DuckScene {
     }
 
     fn eye_m(&self) -> [f64; 3] {
-        if self.snapshot.is_stock_body() { STOCK_EYE_M } else { EYE_M }
+        if self.snapshot.is_stock_body { STOCK_EYE_M } else { EYE_M }
     }
 
     fn middle(&self) -> Vec3f {
@@ -519,7 +546,7 @@ impl DuckScene {
         self.draw_surface.lamp_color = vec4(lamp[0], lamp[1], lamp[2], 1.);
 
         self.block(cx, vec3(24., 24., 0.01), vec3(body.x, body.y, -0.005), vec4(1., 1., 1., 1.), FLOOR);
-        for part in &self.parts[usize::from(self.snapshot.is_stock_body())] {
+        for part in &self.parts[usize::from(self.snapshot.is_stock_body)] {
             self.draw_surface.draw(cx, &part.geometry, model(&poses[part.pose]), part.color, part.gloss);
         }
         if self.snapshot.source == DuckSource::Sim {
@@ -603,23 +630,21 @@ impl DuckScene {
         (Mat4f::look_at(from, from + axis([1., 0., 0.]), axis([0., 0., 1.])), Mat4f::perspective(EYE_FIELD, aspect, 0.004, 25.))
     }
 
-    /// The policy at work and what the duck does about a fall, in a corner of the simulator's view.
+    /// The policy at work and what the duck does, in a corner of the view.
     fn draw_policy(&mut self, cx: &mut Cx2d, scene: Rect) {
-        self.caption.clear();
-        let s = &self.snapshot;
-        let doing = match s.recovery {
-            _ if s.operator_stop != OperatorStop::None => "stopped",
-            FallRecoveryBadge::Armed if s.mode == DuckMode::Walk => "walking",
-            recovery => recovery.name(),
-        };
-        let _ = write!(self.caption, "{}  ·  {doing}", s.policy.active.unwrap_or(NO_POLICY));
-        let size = dvec2(24. + 6.4 * self.caption.chars().count() as f64, 26.);
-        if size.x + 28. > scene.size.x {
-            return;
+        // In a narrow view the name of the policy stays, and the rest goes from the end.
+        for parts in (1..=4).rev() {
+            self.caption.clear();
+            policy_caption(&self.snapshot, parts, &mut self.caption);
+            let text = self.draw_text.layout(cx, 0., 0., None, false, Align::default(), &self.caption).size_in_lpxs;
+            let size = dvec2(24. + f64::from(text.width), 26.);
+            if size.x + 28. <= scene.size.x || parts == 1 {
+                let frame = Rect { pos: scene.pos + dvec2(14., 12.), size };
+                self.draw_frame.draw_abs(cx, frame);
+                self.draw_text.draw_abs(cx, frame.pos + dvec2(12., (size.y - f64::from(text.height)) * 0.5), &self.caption);
+                return;
+            }
         }
-        let frame = Rect { pos: scene.pos + dvec2(14., 12.), size };
-        self.draw_frame.draw_abs(cx, frame);
-        self.draw_text.draw_abs(cx, frame.pos + dvec2(12., 7.), &self.caption);
     }
 
     fn draw_eye_view(&mut self, cx: &mut Cx2d, scene: Rect) {
@@ -705,9 +730,7 @@ impl Widget for DuckScene {
         self.area = self.draw_image.area();
         cx.set_pass_area(&self.pass, self.area);
         self.draw_eye_view(cx, rect);
-        if self.snapshot.source == DuckSource::Sim {
-            self.draw_policy(cx, rect);
-        }
+        self.draw_policy(cx, rect);
         DrawStep::done()
     }
 
@@ -758,6 +781,33 @@ impl Widget for DuckScene {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_caption_names_the_model_of_either_duck() {
+        let mut out = String::with_capacity(128);
+        let mut caption = |s: &DuckSnapshot, parts: usize| {
+            out.clear();
+            policy_caption(s, parts, &mut out);
+            out.clone()
+        };
+        let mut s = DuckSnapshot::new(DuckSource::Sim);
+        s.telemetry.policy_mode.set("walk");
+        s.telemetry.policy_model.set("velstand.onnx");
+        s.policy.eval_us = 41.2;
+        assert_eq!(caption(&s, 4), "RL: velstand.onnx  ·  walk  ·  standing  ·  41 µs");
+        assert_eq!(caption(&s, 1), "RL: velstand.onnx");
+        (s.telemetry.policy_mode, s.telemetry.policy_model, s.policy.eval_us) = (Default::default(), Default::default(), 0.);
+        s.telemetry.policy_mode.set(NO_POLICY[0]);
+        s.telemetry.policy_model.set(NO_POLICY[1]);
+        assert_eq!(caption(&s, 4), "RL: none (procedural)  ·  standing");
+        let mut s = DuckSnapshot::new(DuckSource::LiveLink);
+        assert_eq!(caption(&s, 4), "RL: no robot");
+        s.connected = true;
+        s.telemetry.policy_mode.set("held");
+        assert_eq!(caption(&s, 4), "RL: not told  ·  held  ·  live");
+        s.telemetry.policy_model.set("velstand.onnx");
+        assert_eq!(caption(&s, 4), "RL: velstand.onnx  ·  held  ·  live");
+    }
 
     #[test]
     fn the_outline_goes_around_the_loaded_corners() {

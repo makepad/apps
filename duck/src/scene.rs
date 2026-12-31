@@ -6,8 +6,9 @@
 use crate::daemon::tof::{direction, place, turn, HEAD_LINK, SENSOR_M};
 use crate::daemon::world::{SimWorld, BALL_RADIUS_M, PADS, PAD_RADIUS_M};
 use crate::link::{CameraFrame, TOF_ZONES};
-use crate::mesh_upload::{cube, sphere, upload, DrawnPart};
-use crate::types::{tof_is_usable, DuckSnapshot, DuckSource};
+use crate::mesh_upload::{cube, sphere, upload, upload_stock, DrawnPart};
+use crate::types::{tof_is_usable, DuckSnapshot, DuckSource, FallRecoveryBadge, OperatorStop, NO_POLICY};
+use fab_microduck::behavior::DuckMode;
 use fab_microduck::cad::DuckDimensions;
 use fab_microduck::sim::{LinkPose, LINK_POSES};
 use makepad_widgets::*;
@@ -198,8 +199,10 @@ fn outline(points: &mut [[f64; 2]]) -> ([[f64; 2]; 8], usize) {
 }
 
 const FIELD_OF_VIEW: f32 = 38.;
-/// The head camera's place in the head's frame, in m, and its vertical field of view in degrees.
+/// The head camera's place in the drawn duck's head and in the stock robot's, in m, and its vertical
+/// field of view in degrees.
 const EYE_M: [f64; 3] = [0.047, 0., 0.024];
+const STOCK_EYE_M: [f64; 3] = [0.057, 0., 0.012];
 const EYE_FIELD: f32 = 52.;
 const EYE_SIZE: Vec2d = Vec2d { x: 240., y: 135. };
 
@@ -325,7 +328,8 @@ pub struct DuckScene {
     #[rust] live_size: Option<(usize, usize)>,
     #[rust] live_fps: f32,
     #[rust] live_at: f64,
-    #[rust] parts: Vec<DrawnPart>,
+    /// The drawn duck's, and the stock robot's.
+    #[rust] parts: [Vec<DrawnPart>; 2],
     #[rust] shapes: Option<(Geometry, Geometry)>,
     #[rust(DuckSnapshot::new(DuckSource::Sim))] snapshot: DuckSnapshot,
     #[rust] glide: Option<Glide>,
@@ -345,7 +349,7 @@ impl ScriptHook for DuckScene {
     fn on_after_new(&mut self, vm: &mut ScriptVm) {
         vm.with_cx_mut(|cx| {
             let duck = DuckDimensions::default().build().expect("the default duck can be built");
-            self.parts = upload(cx, &duck);
+            self.parts = [upload(cx, &duck), upload_stock(cx)];
             self.shapes = Some((cube(cx), sphere(cx)));
             self.live_texture = Texture::new_with_format(cx, TextureFormat::VecBGRAu8_32 { width: 1, height: 1, data: Some(vec![0xff00_0000]), updated: TextureUpdated::Full });
             for (pass, color, depth) in [(&self.pass, &mut self.color_texture, &mut self.depth_texture), (&self.eye_pass, &mut self.eye_texture, &mut self.eye_depth)] {
@@ -364,6 +368,10 @@ impl DuckScene {
     pub fn advance(&mut self, cx: &mut Cx, snapshot: &DuckSnapshot, now: f64) -> bool {
         let glide = self.glide.get_or_insert_with(|| Glide::at(&snapshot.link_poses, now));
         let is_new = snapshot.step != self.snapshot.step || snapshot.source != self.snapshot.source;
+        if snapshot.is_stock_body() != self.snapshot.is_stock_body() {
+            // Another body does not grow out of the last one.
+            *glide = Glide::at(&snapshot.link_poses, now);
+        }
         if is_new {
             self.snapshot = *snapshot;
         }
@@ -437,6 +445,10 @@ impl DuckScene {
         self.glide.as_ref().map_or(&self.snapshot.link_poses, |glide| &glide.now)
     }
 
+    fn eye_m(&self) -> [f64; 3] {
+        if self.snapshot.is_stock_body() { STOCK_EYE_M } else { EYE_M }
+    }
+
     fn middle(&self) -> Vec3f {
         self.camera.target + if self.view == View3d::Studio { vec3(0., 0., 0.) } else { self.followed }
     }
@@ -498,11 +510,11 @@ impl DuckScene {
         self.draw_surface.shadow_body = vec4(body.x, body.y, 0.085, 0.38);
         let head = &poses[HEAD_LINK];
         let lamp = self.snapshot.flashlight_rgb.map(|c| f32::from(c) / 255.);
-        (self.draw_surface.lamp_from, self.draw_surface.lamp_along) = (narrow(place(head, EYE_M)).to_vec4(), narrow(turn(head.quat, [1., 0., 0.])).to_vec4());
+        (self.draw_surface.lamp_from, self.draw_surface.lamp_along) = (narrow(place(head, self.eye_m())).to_vec4(), narrow(turn(head.quat, [1., 0., 0.])).to_vec4());
         self.draw_surface.lamp_color = vec4(lamp[0], lamp[1], lamp[2], 1.);
 
         self.block(cx, vec3(24., 24., 0.01), vec3(body.x, body.y, -0.005), vec4(1., 1., 1., 1.), FLOOR);
-        for part in &self.parts {
+        for part in &self.parts[usize::from(self.snapshot.is_stock_body())] {
             self.draw_surface.draw(cx, &part.geometry, model(&poses[part.pose]), part.color, part.gloss);
         }
         if self.snapshot.source == DuckSource::Sim {
@@ -521,7 +533,8 @@ impl DuckScene {
         }
         // The lamp itself.
         if lamp != [0.; 3] {
-            let at = narrow(place(head, [EYE_M[0] - 0.004, 0., EYE_M[2] + 0.012]));
+            let eye = self.eye_m();
+            let at = narrow(place(head, [eye[0] - 0.004, 0., eye[2] + 0.012]));
             self.dot(cx, at, 0.007, vec4(0.4 + 0.6 * lamp[0], 0.4 + 0.6 * lamp[1], 0.4 + 0.6 * lamp[2], 1.), PLAIN);
         }
     }
@@ -580,9 +593,28 @@ impl DuckScene {
 
     fn eye_camera(&self, aspect: f32) -> (Mat4f, Mat4f) {
         let head = &self.poses()[HEAD_LINK];
-        let from = narrow(place(head, EYE_M));
+        let from = narrow(place(head, self.eye_m()));
         let axis = |v| narrow(turn(head.quat, v));
         (Mat4f::look_at(from, from + axis([1., 0., 0.]), axis([0., 0., 1.])), Mat4f::perspective(EYE_FIELD, aspect, 0.004, 25.))
+    }
+
+    /// The policy at work and what the duck does about a fall, in a corner of the simulator's view.
+    fn draw_policy(&mut self, cx: &mut Cx2d, scene: Rect) {
+        self.caption.clear();
+        let s = &self.snapshot;
+        let doing = match s.recovery {
+            _ if s.operator_stop != OperatorStop::None => "stopped",
+            FallRecoveryBadge::Armed if s.mode == DuckMode::Walk => "walking",
+            recovery => recovery.name(),
+        };
+        let _ = write!(self.caption, "{}  ·  {doing}", s.policy.active.unwrap_or(NO_POLICY));
+        let size = dvec2(24. + 6.4 * self.caption.chars().count() as f64, 26.);
+        if size.x + 28. > scene.size.x {
+            return;
+        }
+        let frame = Rect { pos: scene.pos + dvec2(14., 12.), size };
+        self.draw_frame.draw_abs(cx, frame);
+        self.draw_text.draw_abs(cx, frame.pos + dvec2(12., 7.), &self.caption);
     }
 
     fn draw_eye_view(&mut self, cx: &mut Cx2d, scene: Rect) {
@@ -668,6 +700,9 @@ impl Widget for DuckScene {
         self.area = self.draw_image.area();
         cx.set_pass_area(&self.pass, self.area);
         self.draw_eye_view(cx, rect);
+        if self.snapshot.source == DuckSource::Sim {
+            self.draw_policy(cx, rect);
+        }
         DrawStep::done()
     }
 

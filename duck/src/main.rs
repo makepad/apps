@@ -7,7 +7,7 @@ pub use makepad_widgets;
 use makepad_widgets::makepad_platform::thread::{Class, TaskHandle};
 use makepad_widgets::*;
 use std::fmt::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 mod ai;
 mod audio;
@@ -26,13 +26,13 @@ use ai::tools::{Act, Now};
 use ai::voice::Mic;
 use ai::Brain;
 use audio::{Call, Voice};
-use daemon::{live, sim::SimTransport, Worker};
+use daemon::{live, sim::{models_dir, SimTransport}, Worker};
 use fab_microduck::behavior::{DuckMode, StopCause};
 use fab_microduck::sim::{FootContact, LinkPose, LINK_POSES};
 use gauges::{DuckGauges, GaugesAction, Page};
 use link::{kind, SkillRequest};
 use scene::{DuckScene, DuckSceneAction, Picture, View3d};
-use types::{DuckSnapshot, DuckSource, Emotion, Feed, Notice, OperatorStop, SimSpeed, Stick, UiCmd};
+use types::{DuckSnapshot, DuckSource, Emotion, FallRecoveryBadge, Feed, Notice, OperatorStop, PolicyStatus, SimSpeed, Stick, UiCmd};
 
 app_main!(App);
 
@@ -40,18 +40,21 @@ app_main!(App);
 const DRIVE_EVERY: f64 = 0.05;
 /// How often the numbers change, s: faster could not be read.
 const NUMBERS_EVERY: f64 = 0.08;
-const FORWARD_M_S: f32 = 0.1;
-const SIDEWAYS_M_S: f32 = 0.05;
-const TURN_RAD_S: f32 = 0.8;
+/// What a held key asks of the simulated duck: forward and sideways (m/s) and turning (rad/s). The
+/// robot's walking policy stands still when asked for less than about 0.25 m/s forward, 0.36 back, 0.3
+/// to the side or 1.2 rad/s on the spot. All three together, any faster, and it falls.
+const SIM_SPEEDS: [f32; 3] = [0.4, 0.3, 1.2];
+/// The same of a real robot, which can fall off a table: slow until it was tried on one.
+const LIVE_SPEEDS: [f32; 3] = [0.1, 0.05, 0.8];
 
-/// The drive pad's keys: button, key, and which way it drives.
+/// The drive pad's keys: button, key, and which way it drives, as shares of the full speeds.
 const DRIVE: [(&[LiveId], KeyCode, [f32; 3]); 6] = [
-    (ids!(key_w), KeyCode::KeyW, [FORWARD_M_S, 0., 0.]),
-    (ids!(key_s), KeyCode::KeyS, [-FORWARD_M_S, 0., 0.]),
-    (ids!(key_a), KeyCode::KeyA, [0., SIDEWAYS_M_S, 0.]),
-    (ids!(key_d), KeyCode::KeyD, [0., -SIDEWAYS_M_S, 0.]),
-    (ids!(key_q), KeyCode::KeyQ, [0., 0., TURN_RAD_S]),
-    (ids!(key_e), KeyCode::KeyE, [0., 0., -TURN_RAD_S]),
+    (ids!(key_w), KeyCode::KeyW, [1., 0., 0.]),
+    (ids!(key_s), KeyCode::KeyS, [-1., 0., 0.]),
+    (ids!(key_a), KeyCode::KeyA, [0., 1., 0.]),
+    (ids!(key_d), KeyCode::KeyD, [0., -1., 0.]),
+    (ids!(key_q), KeyCode::KeyQ, [0., 0., 1.]),
+    (ids!(key_e), KeyCode::KeyE, [0., 0., -1.]),
 ];
 
 const SKILLS: [(&[LiveId], SkillRequest); 6] = [
@@ -91,11 +94,15 @@ pub fn skill_name(skill: SkillRequest) -> &'static str {
     }
 }
 
-/// The sum of the held keys, each bit one of [`DRIVE`].
-fn drive_of(held: u8) -> [f32; 3] {
+/// The sum of the held keys, each bit one of [`DRIVE`], at the speeds for this duck.
+fn drive_of(held: u8, source: DuckSource) -> [f32; 3] {
+    let speeds = match source {
+        DuckSource::Sim => SIM_SPEEDS,
+        DuckSource::LiveLink => LIVE_SPEEDS,
+    };
     let mut sum = [0.; 3];
     for (_, (_, _, way)) in DRIVE.iter().enumerate().filter(|(i, _)| held & 1 << i != 0) {
-        (0..3).for_each(|axis| sum[axis] += way[axis]);
+        (0..3).for_each(|axis| sum[axis] += way[axis] * speeds[axis]);
     }
     sum
 }
@@ -141,7 +148,7 @@ impl Hands {
     }
 
     /// What to tell the duck now: the held keys again and again, and to stand still once after them.
-    fn drive(&mut self, now: f64) -> Option<Stick> {
+    fn drive(&mut self, now: f64, source: DuckSource) -> Option<Stick> {
         let held = self.held();
         if held == 0 {
             self.due = 0.;
@@ -151,14 +158,16 @@ impl Hands {
             return None;
         }
         (self.drives, self.due) = (true, now + DRIVE_EVERY);
-        Some(Stick::now(drive_of(held), self.session))
+        Some(Stick::now(drive_of(held, source), self.session))
     }
 }
 
-fn notice_text(notice: Notice, out: &mut String) {
+fn notice_text(notice: Notice, models: &Path, out: &mut String) {
     let _ = match notice {
         Notice::None => Ok(()),
-        Notice::NeedsPolicy(skill) => write!(out, "The simulator cannot do the {} yet: it needs a trained policy.", skill_name(skill)),
+        Notice::NeedsPolicy(skill) => write!(out, "There is no policy for the {} in the models folder.", skill_name(skill)),
+        Notice::NoPolicies => write!(out, "No velstand.onnx in {}: the built-in gait walks.", models.display()),
+        Notice::Busy(skill) => write!(out, "It is still busy: {}.", skill_name(skill)),
         Notice::Stopped => write!(out, "The duck is stopped and does not move. Press Init first."),
         Notice::MustStand => write!(out, "The duck must stand for that. Press Init, then Enable."),
         Notice::CannotGetUp => write!(out, "It could not get up by itself. Press Reset to put it on its feet."),
@@ -200,7 +209,10 @@ fn state_word(s: &DuckSnapshot, linked: bool) -> (&'static str, Vec4f) {
             None | Some(StopCause::Requested) => "E-STOP",
             Some(_) => "Fault",
         }, BAD),
+        _ if s.recovery == FallRecoveryBadge::Falling => ("Falling", BAD),
+        _ if s.recovery.is_getting_up() => ("Getting up", BUSY),
         _ if s.fallen => ("Fallen", BAD),
+        _ if s.recovery == FallRecoveryBadge::Limp => ("Limp", BUSY),
         DuckMode::Limp => ("Limp", BUSY),
         DuckMode::Walk => ("Walk", GOOD),
         DuckMode::Stand => ("Stand", GOOD),
@@ -230,7 +242,9 @@ pub struct App {
     #[rust] source: DuckSource,
     #[rust(DuckSnapshot::new(DuckSource::Sim))] shown: DuckSnapshot,
     /// The simulated duck as it stood at first.
-    #[rust] standing: Option<([LinkPose; LINK_POSES], [FootContact; 8])>,
+    #[rust] standing: Option<([LinkPose; LINK_POSES], [FootContact; 8], PolicyStatus)>,
+    /// Where the policies are looked for.
+    #[rust(models_dir())] models: PathBuf,
     #[rust] voice: Option<Voice>,
     #[rust] hands: Hands,
     #[rust] host: String,
@@ -268,7 +282,8 @@ impl App {
         let level = voice.level.clone();
         self.voice = Some(voice);
         cx.audio_output(0, move |info, out| synth.fill(info.sample_rate as f32, out));
-        let sim = Worker::spawn(&cx.thread_spawner(), "duck-sim", DuckSource::Sim, move |ends| match SimTransport::new(level) {
+        let models = self.models.clone();
+        let sim = Worker::spawn(&cx.thread_spawner(), "duck-sim", DuckSource::Sim, move |ends| match SimTransport::new(level, models) {
             Ok(sim) => sim.run(ends),
             Err(e) => error!("the simulated duck cannot start: {e:?}"),
         });
@@ -454,7 +469,7 @@ impl App {
     }
 
     fn drive(&mut self, now: f64) {
-        if let Some(stick) = self.hands.drive(now) {
+        if let Some(stick) = self.hands.drive(now, self.source) {
             self.send(UiCmd::Drive(stick));
         }
     }
@@ -590,12 +605,13 @@ impl App {
             // duck before it last did.
             None => {
                 self.shown = DuckSnapshot::new(self.source);
-                if let Some((poses, contacts)) = self.standing {
-                    (self.shown.link_poses, self.shown.foot_contacts) = (poses, contacts);
+                if let Some((poses, contacts, policy)) = self.standing {
+                    // The policy goes with them: it tells whose poses they are.
+                    (self.shown.link_poses, self.shown.foot_contacts, self.shown.policy) = (poses, contacts, policy);
                 }
             }
             Some(snapshot) => {
-                self.standing.get_or_insert((snapshot.link_poses, snapshot.foot_contacts));
+                self.standing.get_or_insert((snapshot.link_poses, snapshot.foot_contacts, snapshot.policy));
                 self.shown = snapshot;
             }
         }
@@ -681,7 +697,7 @@ impl App {
             words.push_str(&self.own_notice);
         }
         if words.is_empty() {
-            notice_text(shown.notice, &mut words);
+            notice_text(shown.notice, &self.models, &mut words);
         }
         if words.is_empty() && (sim || shown.connected) && shown.mode == DuckMode::EmergencyStop {
             // Other commands clear the notice, but not the stop.
@@ -699,6 +715,13 @@ impl App {
             });
         }
         self.ui.label(cx, ids!(notice)).set_text(cx, &words);
+        words.clear();
+        let _ = match (shown.policy.loaded, shown.policy.refused) {
+            (0, _) => write!(words, "No trained policies"),
+            (loaded, 0) => write!(words, "{loaded} trained policies"),
+            (loaded, refused) => write!(words, "{loaded} trained policies, {refused} refused"),
+        };
+        self.ui.label(cx, ids!(policies)).set_text(cx, &words);
         self.words = words;
 
         self.ui.button(cx, ids!(connect)).set_text(cx, if self.link.is_some() { "Disconnect" } else { "Connect" });
@@ -707,6 +730,7 @@ impl App {
             self.ui.button(cx, id).set_visible(cx, sim);
         }
         self.ui.view(cx, ids!(pose)).set_visible(cx, self.page == Page::State);
+        self.ui.view(cx, ids!(policy_tools)).set_visible(cx, sim && self.page == Page::State);
         self.ui.view(cx, ids!(sensor_tools)).set_visible(cx, self.page == Page::Sensors);
         self.ui.widget(cx, ids!(drop_rate)).set_visible(cx, sim && self.page == Page::Servos);
         let can = sim || shown.connected;
@@ -780,6 +804,9 @@ impl MatchEvent for App {
             if let (Some(voice), Some(call)) = (&mut self.voice, call) {
                 voice.say(call);
             }
+        } else if clicked(cx, ids!(load_models)) {
+            self.send(UiCmd::LoadModels);
+            self.centre(cx);
         } else if clicked(cx, ids!(quack)) {
             self.send(UiCmd::Quack);
             if let Some(voice) = self.voice.as_mut().filter(|_| self.source == DuckSource::Sim) {
@@ -984,9 +1011,23 @@ mod tests {
 
     #[test]
     fn held_keys_add_up_and_cancel() {
-        assert_eq!(drive_of(0), [0.; 3]);
-        assert_eq!(drive_of(0b01_0001), [FORWARD_M_S, 0., TURN_RAD_S]);
-        assert_eq!(drive_of(0b11_1111), [0.; 3]);
+        for source in [DuckSource::Sim, DuckSource::LiveLink] {
+            assert_eq!((drive_of(0, source), drive_of(0b11_1111, source)), ([0.; 3], [0.; 3]));
+        }
+        assert_eq!(drive_of(0b01_0001, DuckSource::Sim), [0.4, 0., 1.2]);
+    }
+
+    #[test]
+    fn a_real_robot_is_never_asked_for_the_simulators_speeds() {
+        let mut most = [[0f32; 3]; 2];
+        for held in 0..1 << DRIVE.len() {
+            for (most, source) in most.iter_mut().zip([DuckSource::Sim, DuckSource::LiveLink]) {
+                let mut hands = Hands { keys: held, ..Hands::default() };
+                let speeds = hands.drive(1., source).map_or([0.; 3], |stick| stick.speeds);
+                (0..3).for_each(|axis| most[axis] = most[axis].max(speeds[axis].abs()));
+            }
+        }
+        assert_eq!(most, [[0.4, 0.3, 1.2], [0.1, 0.05, 0.8]]);
     }
 
     #[test]
@@ -997,9 +1038,9 @@ mod tests {
         let mut frame = |hands: &mut Hands, duck: &DuckSnapshot| {
             now += 0.1;
             hands.follow(duck);
-            hands.drive(now).map(|stick| (stick.speeds, stick.session))
+            hands.drive(now, duck.source).map(|stick| (stick.speeds, stick.session))
         };
-        let forward = [FORWARD_M_S, 0., 0.];
+        let forward = [LIVE_SPEEDS[0], 0., 0.];
         // Pressed before the robot answers.
         hands.keys = 1;
         assert_eq!(frame(&mut hands, &duck), None);
@@ -1047,6 +1088,11 @@ mod tests {
         let mut s = DuckSnapshot::new(DuckSource::Sim);
         (s.mode, s.fallen) = (DuckMode::Walk, true);
         assert_eq!(state_word(&s, false).0, "Fallen");
+        // As a robot tells it that lies limp.
+        (s.mode, s.limp, s.recovery) = (DuckMode::Limp, true, FallRecoveryBadge::Limp);
+        assert_eq!(state_word(&s, false).0, "Fallen");
+        s.fallen = false;
+        assert_eq!(state_word(&s, false).0, "Limp");
         s.mode = DuckMode::EmergencyStop;
         assert_eq!(state_word(&s, false).0, "E-STOP", "wherever it lies");
         s.stop = Some(StopCause::Fell);

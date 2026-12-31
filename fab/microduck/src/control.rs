@@ -305,7 +305,7 @@ impl<T: ServoTransport, C: Controller> Robot<T, C> {
 
     /// Lets the servos go. If the port does not take that, the duck stops, and lets go again every
     /// tick; either way it wakes only through [`ServoBus::resume`].
-    fn release(&mut self) -> Result<(), DxlError> {
+    pub fn release(&mut self) -> Result<(), DxlError> {
         self.torque = false;
         let released = self.bus.release();
         if released.is_err() {

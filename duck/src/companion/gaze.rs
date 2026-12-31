@@ -2,7 +2,7 @@
 //!
 //! All angles here are the drawn duck's: neck and pitch positive nose down, yaw positive to the left,
 //! roll positive to the right. [`for_body`] turns them into the command for the body that is there.
-use crate::daemon::tof::SENSOR_M;
+use crate::daemon::tof::sensor_m;
 use fab_microduck::imu::normalized;
 
 /// Neck, pitch, yaw, roll, rad.
@@ -14,8 +14,13 @@ pub const HEAD_MOST: Head = [0.5, 0.5, 0.87, 0.43];
 /// The fastest that a target is followed, rad/s and rad/s².
 pub const HEAD_SPEED: Head = [1.5, 1.5, 3., 2.];
 pub const HEAD_ACCEL: Head = [14., 14., 26., 20.];
-/// How directly a small error is closed, 1/s.
+/// The same for the whole pose, with all that is laid over the gaze: room for a nod on the beat, and none
+/// for a jerk.
+pub const POSE_SPEED: f32 = 5.;
+pub const POSE_ACCEL: f32 = 40.;
+/// How directly a small error is closed, 1/s: by the gaze, and by the whole pose.
 const STIFFNESS: f32 = 9.;
+const POSE_STIFFNESS: f32 = 25.;
 
 /// The same pose as the joints of this body take it. The stock robot's neck and roll servos turn the
 /// other way round, see [`fab_microduck::alpha`].
@@ -39,16 +44,16 @@ fn unturned([w, x, y, z]: [f32; 4], v: [f32; 3]) -> [f32; 3] {
 }
 
 /// The pose with which the eye looks at `target`. `torso` is how the body is turned, `pivot` where the
-/// head is; all in the room's frame, in m. A target out of reach is looked towards. `None` for one that
+/// head is; all in the room's frame, in m. `is_stock` tells whose eye it is. A target out of reach is looked towards. `None` for one that
 /// is no place, or inside the head.
-pub fn aim(torso: [f32; 4], pivot: [f32; 3], target: [f32; 3], roll: f32) -> Option<Head> {
+pub fn aim(torso: [f32; 4], pivot: [f32; 3], target: [f32; 3], roll: f32, is_stock: bool) -> Option<Head> {
     let [x, y, z] = unturned(normalized(torso)?, [0, 1, 2].map(|i| target[i] - pivot[i]));
     let far = (x * x + y * y + z * z).sqrt();
     if !far.is_finite() || far < 0.05 {
         return None;
     }
     // The eye sits over the pivot, so it must look down a little more.
-    let up = (z / far).clamp(-1., 1.).asin() - (SENSOR_M[2] as f32 / far).asin();
+    let up = (z / far).clamp(-1., 1.).asin() - (sensor_m(is_stock)[2] as f32 / far).asin();
     // First what the neck can turn: from there on, up and down stay well defined.
     let side = y.atan2(x).clamp(-HEAD_MOST[2], HEAD_MOST[2]);
     let to = [up.cos() * side.cos(), up.cos() * side.sin(), up.sin()];
@@ -57,13 +62,13 @@ pub fn aim(torso: [f32; 4], pivot: [f32; 3], target: [f32; 3], roll: f32) -> Opt
 }
 
 /// One joint's way to its target: as fast as it may, and braking in time, so that it does not swing past.
-fn approach(at: &mut f32, speed: &mut f32, target: f32, most_speed: f32, most_accel: f32, seconds: f32) {
+fn approach(at: &mut f32, speed: &mut f32, target: f32, stiffness: f32, most_speed: f32, most_accel: f32, seconds: f32) {
     let error = target - *at;
     // Braking at less than the limit leaves room for the steps in time. Close by, the error dies away
     // by itself; the two meet with the same slope.
     let brake = 0.7 * most_accel;
-    let near = brake / (STIFFNESS * STIFFNESS);
-    let wanted = if error.abs() <= near { STIFFNESS * error.abs() } else { (2. * brake * (error.abs() - near / 2.)).sqrt() };
+    let near = brake / (stiffness * stiffness);
+    let wanted = if error.abs() <= near { stiffness * error.abs() } else { (2. * brake * (error.abs() - near / 2.)).sqrt() };
     let wanted = wanted.min(most_speed).copysign(error);
     *speed += (wanted - *speed).clamp(-most_accel * seconds, most_accel * seconds);
     *at += *speed * seconds;
@@ -84,10 +89,19 @@ impl Gaze {
     pub fn step(&mut self, target: Head, seconds: f32) -> Head {
         let target = clamped(target);
         for i in 0..4 {
-            approach(&mut self.at[i], &mut self.speed[i], target[i], HEAD_SPEED[i], HEAD_ACCEL[i], seconds);
+            approach(&mut self.at[i], &mut self.speed[i], target[i], STIFFNESS, HEAD_SPEED[i], HEAD_ACCEL[i], seconds);
         }
         self.at = clamped(self.at);
         self.at
+    }
+
+    /// Follows the whole pose closely, within [`POSE_SPEED`] and [`POSE_ACCEL`].
+    pub fn chase(&mut self, target: Head, seconds: f32) {
+        let target = clamped(target);
+        for i in 0..4 {
+            approach(&mut self.at[i], &mut self.speed[i], target[i], POSE_STIFFNESS, POSE_SPEED, POSE_ACCEL, seconds);
+        }
+        self.at = clamped(self.at);
     }
 }
 
@@ -121,14 +135,14 @@ mod tests {
                 // The pivot moves with the neck, so it is looked up again as it goes.
                 for _ in 0..12 {
                     let poses = sim.link_poses();
-                    let head = aim(poses[0].quat.map(|v| v as f32), poses[HEAD_LINK].pos.map(|v| v as f32), target.map(|v| v as f32), 0.).unwrap();
+                    let head = aim(poses[0].quat.map(|v| v as f32), poses[HEAD_LINK].pos.map(|v| v as f32), target.map(|v| v as f32), 0., is_stock).unwrap();
                     for (i, angle) in for_body(head, is_stock).into_iter().enumerate() {
                         let joint = Joint::NeckPitch as usize + i;
                         sim.angles[joint] = rest[joint] + f64::from(angle);
                     }
                 }
                 let head = sim.link_poses()[HEAD_LINK];
-                let (eye, forward) = (place(&head, SENSOR_M), turn(head.quat, [1., 0., 0.]));
+                let (eye, forward) = (place(&head, sensor_m(is_stock)), turn(head.quat, [1., 0., 0.]));
                 let to = [0, 1, 2].map(|i| target[i] - eye[i]);
                 let far = to.iter().map(|v| v * v).sum::<f64>().sqrt();
                 let off = (to.iter().zip(forward).map(|(a, b)| a * b).sum::<f64>() / far).clamp(-1., 1.).acos();
@@ -154,13 +168,13 @@ mod tests {
             let angle = step as f32 * 0.7;
             let target = [angle.cos() * 0.4, angle.sin() * 0.4, (angle * 0.3).sin() * 3.];
             let target = if step % 97 == 0 { [f32::NAN; 3] } else { target };
-            let head = aim([1., 0., 0., 0.], [0., 0., 0.2], target, angle.sin()).unwrap_or([f32::INFINITY, f32::NAN, 9., -9.]);
+            let head = aim([1., 0., 0., 0.], [0., 0., 0.2], target, angle.sin(), false).unwrap_or([f32::INFINITY, f32::NAN, 9., -9.]);
             for (at, most) in gaze.step(head, DT).into_iter().zip(HEAD_MOST) {
                 assert!(at.abs() <= most, "{at}");
             }
         }
-        assert_eq!(aim([1., 0., 0., 0.], [0.; 3], [0.01, 0., 0.], 0.), None);
-        assert_eq!(aim([0.; 4], [0.; 3], [1., 0., 0.], 0.), None);
+        assert_eq!(aim([1., 0., 0., 0.], [0.; 3], [0.01, 0., 0.], 0., false), None);
+        assert_eq!(aim([0.; 4], [0.; 3], [1., 0., 0.], 0., false), None);
     }
 
     #[test]

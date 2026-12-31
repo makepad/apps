@@ -25,11 +25,15 @@ const SEARCH_S: f32 = 24.;
 const GIVES_UP_S: f32 = 75.;
 /// Something this near is walked around, or turned away from on the spot, m.
 const AVOID_M: f32 = 0.36;
-const NEAR_M: f32 = 0.2;
+pub const NEAR_M: f32 = 0.2;
 pub const BALL_RADIUS_M: f32 = 0.021;
 /// The ball lies right for a kick: the most between toe and ball, and off the foot's middle, m.
 const KICK_GAP_M: f32 = 0.03;
 const KICK_OFF_M: f32 = 0.018;
+/// It has no eyes behind: at most this far back, over floor that it has just walked, m.
+const BACK_MOST_M: f32 = 0.08;
+/// It waits this long for a safe moment to kick, s.
+const KICK_WAITS_S: f32 = 3.;
 /// A ball that moved this far was hit, m.
 const HIT_M: f32 = 0.06;
 const KICKS: u8 = 3;
@@ -40,6 +44,9 @@ const TOES_S: f32 = 8.;
 const DANCE_S: f32 = 30.;
 /// Its own beat, with no music to hear.
 const OWN_BPM: f32 = 112.;
+/// Faster music gets every other beat: the neck could not follow, and the lamp must stay under three
+/// flashes a second. Music near the limit stays with what it had.
+const HALVES_BPM: [f32; 2] = [150., 170.];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Play {
@@ -136,6 +143,8 @@ pub struct Game {
     edge_s: f32,
     blind_s: f32,
     blocked_s: f32,
+    /// How far back the floor is known, m.
+    back_m: f32,
     has_seen: bool,
     foot: usize,
     kicks: u8,
@@ -147,7 +156,7 @@ impl Game {
     pub fn new(play: Play) -> Self {
         Self {
             play, phase: Phase::Search, phase_s: 0., all_s: 0., search_s: 0., turn_from: 0., side: 1., turns: false, detour_m: 0., edge_s: 0., blind_s: 0.,
-            blocked_s: 0., has_seen: false, foot: 0, kicks: 0, ball_was: [0.; 2], dance: Dance::default(),
+            blocked_s: 0., back_m: 0., has_seen: false, foot: 0, kicks: 0, ball_was: [0.; 2], dance: Dance::default(),
         }
     }
 
@@ -301,6 +310,10 @@ impl Game {
         let [toe, middle] = i.feet[self.foot];
         // To the ball's near side, and from the foot's middle to the ball's.
         let (gap, off) = (ahead - toe - BALL_RADIUS_M, left - middle);
+        if !gap.is_finite() || !off.is_finite() {
+            // Where its feet are is not known.
+            return wish;
+        }
         match self.phase {
             Phase::Search | Phase::With => {
                 self.enter(Phase::Go);
@@ -309,12 +322,18 @@ impl Game {
             }
             Phase::Go if gap <= KICK_GAP_M => {
                 if gap < -0.03 {
-                    // Beside the foot or under it: back over the floor it came from.
-                    wish.walk[0] = -i.gait.slow;
+                    // Beside the foot or under it: back over the floor it came from, and no further.
+                    if self.back_m > 0. {
+                        wish.walk[0] = -i.gait.slow;
+                        self.back_m -= i.gait.slow * seconds;
+                    } else {
+                        wish.ended = Some(Outcome::GaveUp);
+                    }
                 } else if off.abs() > KICK_OFF_M {
                     // Turning on the spot moves the ball over to the foot, wherever the kick then goes.
                     wish.walk[2] = i.gait.turn.copysign(off);
                 } else {
+                    self.blind_s = 0.;
                     self.enter(Phase::Settle);
                 }
                 if i.ground.edge {
@@ -327,18 +346,33 @@ impl Game {
                     Ok(walk) => wish.walk = walk,
                     Err(why) => (wish.ended, wish.cue) = (Some(why), Cue::of(why)),
                 }
+                if i.ground.is_clear() {
+                    self.back_m = (self.back_m + wish.walk[0].max(0.) * seconds).min(BACK_MOST_M);
+                }
                 if wish.walk[0] > 0. || !i.ground.floor {
                     wish.look = Look::Walking(at);
                 }
             }
+            // Asked in every step, also in the one that kicks: the pause begins anew after whatever was wrong.
+            Phase::Settle if !i.may_kick() => {
+                (self.phase_s, self.blind_s) = (0., self.blind_s + seconds);
+                let why = match i.ground {
+                    Ground { edge: true, .. } => Some(Outcome::Edge),
+                    _ if self.blind_s < KICK_WAITS_S => None,
+                    Ground { floor: false, .. } => Some(Outcome::Blind),
+                    ground if !ground.is_clear() => Some(Outcome::Blocked),
+                    _ => Some(Outcome::GaveUp),
+                };
+                (wish.ended, wish.cue) = (why, why.and_then(Cue::of));
+            }
             Phase::Settle if self.phase_s > 0.6 && !i.is_busy => {
                 // It may have swayed or the ball rolled while it came to a stand.
-                if gap.abs() > KICK_GAP_M + 0.02 || off.abs() > KICK_OFF_M + 0.012 {
-                    self.enter(Phase::Go);
-                } else {
+                if gap.abs() <= KICK_GAP_M + 0.02 && off.abs() <= KICK_OFF_M + 0.012 {
                     wish.skill = Some(if self.foot == 0 { SkillRequest::KickLeft } else { SkillRequest::KickRight });
                     (self.kicks, self.ball_was) = (self.kicks + 1, [at[0], at[1]]);
                     self.enter(Phase::Watch);
+                } else {
+                    self.enter(Phase::Go);
                 }
             }
             Phase::Settle => {}
@@ -375,12 +409,14 @@ struct Dance {
     /// Beats danced so far, and how fast.
     beats: f32,
     bpm: f32,
+    /// It dances to every other beat.
+    halves: bool,
     seconds: f32,
 }
 
 impl Default for Dance {
     fn default() -> Self {
-        Self { beats: 0., bpm: OWN_BPM, seconds: 0. }
+        Self { beats: 0., bpm: OWN_BPM, halves: false, seconds: 0. }
     }
 }
 
@@ -389,9 +425,8 @@ impl Dance {
         self.seconds += seconds;
         self.beats += self.bpm / 60. * seconds;
         if let Some(Beat { bpm, phase }) = beat.filter(|beat| beat.phase.is_finite() && (40. ..=240.).contains(&beat.bpm)) {
-            // Fast music gets every other beat: the neck could not follow, and the lamp must stay under
-            // three flashes a second.
-            let every = if bpm > 160. { 2. } else { 1. };
+            self.halves = bpm > HALVES_BPM[usize::from(!self.halves)];
+            let every = if self.halves { 2. } else { 1. };
             self.bpm += (bpm / every - self.bpm) * (3. * seconds).min(1.);
             let late = (phase - self.beats * every + 0.5).rem_euclid(1.) - 0.5;
             self.beats += late / every * (4. * seconds).min(1.);

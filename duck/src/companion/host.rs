@@ -4,10 +4,10 @@ use super::gaze::Head;
 use super::play_modes::{BeatTracker, Play, BALL_RADIUS_M};
 use super::{CompanionEngine, CompanionInputs, Cue, Gait, Ground, Outcome, Sighting, STEP_S};
 use crate::ai::tools::{Act, Now, LIVE_WALK_MOST};
-use crate::daemon::tof::{direction, place, turn, HEAD_LINK, SENSOR_M};
-use crate::link::kind;
-use crate::types::{tof_is_usable, DuckSnapshot, DuckSource, FallRecoveryBadge, Motion, Notice, OperatorStop, Stick, UiCmd};
-use fab_microduck::behavior::StopCause;
+use crate::daemon::tof::{direction, place, turn, sensor_m, HEAD_LINK};
+use crate::link::{kind, SkillRequest};
+use crate::types::{tof_is_usable, DuckSnapshot, DuckSource, FallRecoveryBadge, Motion, Notice, OperatorStop, Stick, UiCmd, TOF_NO_TARGET};
+use fab_microduck::behavior::{DuckMode, StopCause};
 use fab_microduck::cad::{Joint, DEFAULT_POSE};
 use fab_microduck::imu::{roll_pitch_yaw, tilt};
 use fab_microduck::policy_set::JointAxisMap;
@@ -20,6 +20,10 @@ const LAMP_EVERY: f64 = 0.08;
 const HEAD_LEAST: f32 = 0.003;
 const BODY_LEAST: f32 = 0.0004;
 const BEAK_LEAST: f32 = 0.03;
+/// What was seen longer ago than this is forgotten, s.
+const FORGET_S: f32 = 12.;
+/// How long a refusal from before a command may still stand in the duck's state, s.
+const SETTLE: f64 = 0.3;
 /// Half of what the head's camera sees to the side, and up and down, rad.
 const CAMERA_RAD: [f64; 2] = [0.55, 0.45];
 const CAMERA_M: f64 = 2.5;
@@ -47,6 +51,24 @@ pub struct Around {
     pub settles: bool,
 }
 
+/// A kind of command that the duck may refuse from now on.
+#[derive(Clone, Copy)]
+struct Asked {
+    at: f64,
+    /// What the duck objected to before it.
+    stale: Notice,
+}
+
+impl Asked {
+    /// Whether the duck refused it, and not something before.
+    fn is_refused(&mut self, of: u8, at: f64, notice: Notice) -> bool {
+        if notice != self.stale {
+            self.stale = Notice::None;
+        }
+        notice == Notice::Refused(of) && (notice != self.stale || at - self.at > SETTLE)
+    }
+}
+
 /// What was sent last.
 #[derive(Default)]
 struct Sent {
@@ -54,6 +76,9 @@ struct Sent {
     body: Option<[f32; 3]>,
     beak: f32,
     drives: bool,
+    /// Since when it walks, and the last kick, in this game.
+    walk: Option<Asked>,
+    kick: Option<Asked>,
     drive_due: f64,
     lamp_due: f64,
     /// The lamp as it was before the dance.
@@ -72,6 +97,10 @@ pub struct Companion {
     at: Option<f64>,
     owed_s: f64,
     sent: Sent,
+    /// The operator took the duck in hand: whether it gets up is theirs to say, until it stands again.
+    leaves_it: bool,
+    /// The session in which the depth sensor has seen anything: there is one.
+    has_tof: Option<u32>,
     /// What this robot said that it cannot do, in that session.
     refused: (u32, [bool; 4]),
 }
@@ -82,6 +111,7 @@ const KINDS: [u8; 4] = [kind::HEAD, kind::BODY_POSE, kind::BEAK, kind::FLASHLIGH
 impl Companion {
     pub fn begin(&mut self, play: Play) {
         self.ended = None;
+        (self.sent.walk, self.sent.kick) = (None, None);
         self.engine.play(play);
     }
 
@@ -91,20 +121,26 @@ impl Companion {
         std::mem::take(&mut self.sent.drives)
     }
 
+    /// The operator moves the duck, or cuts its power: it is not got up against their will.
+    pub fn yield_to_operator(&mut self) {
+        self.stop();
+        self.leaves_it = true;
+    }
+
     /// Lets go of the duck: it was stopped, or is another one from now on.
     pub fn sleep(&mut self) -> bool {
         let walked = self.stop();
         self.engine.sleep();
         // The lamp and the beak are put right when there is a duck to tell.
         let sent = Sent { beak: self.sent.beak, lamp_was: self.sent.lamp_was, ..Sent::default() };
-        *self = Self { engine: self.engine, trackers: self.trackers, ended: self.ended, refused: self.refused, sent, ..Self::default() };
+        *self = Self { engine: self.engine, trackers: self.trackers, ended: self.ended, refused: self.refused, leaves_it: self.leaves_it, has_tof: self.has_tof, sent, ..Self::default() };
         walked
     }
 
     /// Another duck from now on, see [`Self::sleep`].
     pub fn change_duck(&mut self) -> bool {
         let walked = self.sleep();
-        (self.sent, self.ended) = (Sent::default(), None);
+        (self.sent, self.ended, self.leaves_it, self.has_tof) = (Sent::default(), None, false, None);
         walked
     }
 
@@ -122,9 +158,15 @@ impl Companion {
     /// One frame: as many steps as are due, then what came of them. Returns what the duck wants to say.
     pub fn tick(&mut self, now: &Now, around: &Around, acts: &mut Vec<Act>) -> Option<Cue> {
         let duck = now.duck;
-        let passed = now.at - self.at.replace(now.at).unwrap_or(now.at);
+        let passed = (now.at - self.at.replace(now.at).unwrap_or(now.at)).max(0.);
+        // Also while it rests: what was seen before that must not count as new afterwards.
+        self.grow_old(passed as f32);
+        if duck.tof_status.iter().any(|status| *status != TOF_NO_TARGET) {
+            self.has_tof = Some(duck.session);
+        }
+        self.leaves_it &= duck.fallen || !duck.mode.is_balancing();
         let is_there = duck.source == DuckSource::Sim || duck.connected;
-        if now.stopped || duck.operator_stop != OperatorStop::None || !is_there {
+        if now.stopped || duck.operator_stop != OperatorStop::None || is_stopped(duck) || !is_there {
             if self.engine.is_awake() || self.engine.playing().is_some() {
                 self.sleep();
             }
@@ -140,6 +182,18 @@ impl Companion {
         if around.loudness.is_none() {
             self.beat = BeatTracker::default();
         }
+        if duck.session != self.refused.0 {
+            self.refused = (duck.session, [false; 4]);
+        }
+        if let Notice::Refused(of) = duck.notice {
+            (0..KINDS.len()).filter(|i| KINDS[*i] == of).for_each(|i| self.refused.1[i] = true);
+        }
+        if let Some(why) = self.hindrance(now) {
+            self.ended = self.engine.stop(why).or(self.ended);
+            if std::mem::take(&mut self.sent.drives) {
+                acts.push(Act::Send(UiCmd::Drive(Stick::now([0.; 3], duck.session))));
+            }
+        }
         let attends = around.listening || around.thinking || around.speech.is_some() || around.shown;
         if attends || self.engine.playing().is_some() || self.engine.never_rests {
             self.engine.wake(head_of(duck), duck.is_stock_body);
@@ -150,13 +204,13 @@ impl Companion {
             return None;
         }
         // After a pause the duck goes on from there and does not hurry after it.
-        self.owed_s = if passed > 0.25 { 0. } else { self.owed_s + passed.max(0.) };
+        self.owed_s = if passed > 0.25 { 0. } else { self.owed_s + passed };
         let steps = (self.owed_s / f64::from(STEP_S)) as u32;
         if steps == 0 {
             return None;
         }
         self.owed_s -= f64::from(steps) * f64::from(STEP_S);
-        self.look_around(duck, steps as f32 * STEP_S);
+        self.look_around(duck);
         let mut inputs = self.inputs(duck, around);
         let (mut cue, mut skill) = (None, None);
         let mut out = None;
@@ -174,13 +228,8 @@ impl Companion {
 
         let session = duck.session;
         let mut send = |motion| acts.push(Act::Send(UiCmd::Scoped(session, motion)));
-        let Sent { head, body, beak, drives, drive_due, lamp_due, lamp_was } = &mut self.sent;
-        if session != self.refused.0 {
-            self.refused = (session, [false; 4]);
-        }
-        if let Notice::Refused(of) = duck.notice {
-            (0..KINDS.len()).filter(|i| KINDS[*i] == of).for_each(|i| self.refused.1[i] = true);
-        }
+        let Sent { head, body, beak, drives, walk, kick, drive_due, lamp_due, lamp_was } = &mut self.sent;
+        let asked = Asked { at: now.at, stale: duck.notice };
         let [no_head, no_body, no_beak, no_lamp] = self.refused.1;
         let differs = |a: &[f32], b: Option<&[f32]>, least: f32| b.is_none_or(|b| a.iter().zip(b).any(|(a, b)| (a - b).abs() > least));
         if duck.mode.has_torque() && !around.settles {
@@ -199,14 +248,16 @@ impl Companion {
                 send(Motion::Beak(open));
             }
             if let Some(skill) = skill {
+                *kick = Some(asked);
                 send(Motion::Skill(skill));
             }
-        } else if let Some(skill) = skill.filter(|_| !around.settles) {
+        } else if let Some(skill) = skill.filter(|skill| *skill == SkillRequest::StandUp && !around.settles) {
             // It lies without torque, and getting up takes it back.
             send(Motion::Skill(skill));
         }
         if out.walk != [0.; 3] {
             if now.at >= *drive_due {
+                walk.get_or_insert(asked);
                 (*drives, *drive_due) = (true, now.at + DRIVE_EVERY);
                 acts.push(Act::Send(UiCmd::Drive(Stick::now(out.walk, session))));
             }
@@ -226,14 +277,35 @@ impl Companion {
         cue
     }
 
-    /// Where the ball is, in the simulator. What was seen before gets older.
-    fn look_around(&mut self, duck: &DuckSnapshot, seconds: f32) {
-        for sighting in [&mut self.person, &mut self.ball].into_iter().flatten() {
-            sighting.age_s += seconds;
+    /// Why the game cannot go on, apart from what the engine senses by itself.
+    fn hindrance(&mut self, now: &Now) -> Option<Outcome> {
+        let duck = now.duck;
+        self.engine.playing()?;
+        if !duck.mode.has_torque() && !duck.picked_up && !duck.fallen {
+            let falls = duck.stop == Some(StopCause::Fell) || duck.recovery == FallRecoveryBadge::Falling;
+            return Some(if falls { Outcome::Fell } else { Outcome::Stopped });
         }
+        // Every game needs the head: it dances with it, and sees the floor and its target with it.
+        let [no_head, ..] = self.refused.1;
+        let no_walk = self.sent.walk.as_mut().is_some_and(|walk| walk.is_refused(kind::DRIVE, now.at, duck.notice));
+        let no_kick = self.sent.kick.as_mut().is_some_and(|kick| kick.is_refused(kind::SKILL, now.at, duck.notice));
+        (no_head || no_walk || no_kick).then_some(Outcome::Refused)
+    }
+
+    fn grow_old(&mut self, seconds: f32) {
+        for seen in [&mut self.person, &mut self.ball] {
+            if let Some(sighting) = seen {
+                sighting.age_s += seconds;
+            }
+            seen.take_if(|sighting| !(sighting.age_s < FORGET_S));
+        }
+    }
+
+    /// Where the ball is, in the simulator.
+    fn look_around(&mut self, duck: &DuckSnapshot) {
         if duck.source == DuckSource::Sim {
             let head = &duck.link_poses[HEAD_LINK];
-            let eye = place(head, SENSOR_M);
+            let eye = place(head, sensor_m(duck.is_stock_body));
             let [w, x, y, z] = head.quat;
             let to = turn([w, -x, -y, -z], [0, 1, 2].map(|i| f64::from(duck.ball[i]) - eye[i]));
             let (side, up) = (to[1].atan2(to[0]), to[2].atan2(to[0]));
@@ -249,13 +321,12 @@ impl Companion {
         let [_, _, heading] = roll_pitch_yaw(quat);
         let place = [torso.pos[0] as f32, torso.pos[1] as f32];
         let ball = self.ball.filter(|_| self.engine.playing() == Some(Play::KickBall)).map(|ball| [ball.at[0], ball.at[1]]);
-        let is_up = matches!(duck.stop, None | Some(StopCause::Fell));
         CompanionInputs {
             e_stop: false,
             in_hand: duck.picked_up,
             fallen: duck.fallen,
             rising: duck.recovery.is_getting_up(),
-            can_rise: is_up && duck.recovery != FallRecoveryBadge::Parked && duck.recovery != FallRecoveryBadge::Falling,
+            can_rise: fell_in_sim(duck) && !self.leaves_it && duck.recovery != FallRecoveryBadge::Parked && duck.recovery != FallRecoveryBadge::Falling,
             balancing: duck.mode.is_balancing(),
             is_busy: duck.skill.is_some(),
             lean_rad: tilt(quat),
@@ -268,7 +339,7 @@ impl Companion {
             gait: gait(duck),
             person: self.person,
             ball: self.ball,
-            ground: ground(duck, place, heading, ball),
+            ground: if self.has_tof == Some(duck.session) { ground(duck, place, heading, ball) } else { Ground::default() },
             listening: around.listening,
             thinking: around.thinking,
             speech: around.speech,
@@ -276,6 +347,17 @@ impl Companion {
             beat: None,
         }
     }
+}
+
+/// The one stop that the duck may be got up from by itself. A robot has its own guard for that: asked to
+/// from here, one that somebody made limp would take its torque back.
+fn fell_in_sim(duck: &DuckSnapshot) -> bool {
+    duck.source == DuckSource::Sim && duck.stop == Some(StopCause::Fell)
+}
+
+/// The duck itself says that it is stopped, whoever did it.
+fn is_stopped(duck: &DuckSnapshot) -> bool {
+    !fell_in_sim(duck) && (duck.mode == DuckMode::EmergencyStop || duck.stop.is_some())
 }
 
 /// The speeds that carry this duck. The simulator's trained policies stand still when asked for less than
@@ -312,10 +394,11 @@ fn feet(duck: &DuckSnapshot, place: [f32; 2], heading: f32) -> [[f32; 2]; 2] {
     })
 }
 
-/// What the depth sensor's zones say of the way ahead. `but` is a ball that is meant to be walked up to.
+/// What the depth sensor's zones say of the way ahead, on a duck that has one: seeing nothing where the
+/// floor should be is an edge. `but` is a ball that is meant to be walked up to.
 pub fn ground(duck: &DuckSnapshot, at: [f32; 2], heading: f32, but: Option<[f32; 2]>) -> Ground {
     let head = &duck.link_poses[HEAD_LINK];
-    let eye = place(head, SENSOR_M);
+    let eye = place(head, sensor_m(duck.is_stock_body));
     let mut out = Ground::default();
     let mut gone = 0;
     for zone in 0..duck.tof_status.len() {

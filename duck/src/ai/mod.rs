@@ -11,15 +11,16 @@ pub mod voice;
 
 use crate::audio::Voice;
 use crate::companion::host::{Around, Companion};
-use crate::companion::Cue;
+use crate::companion::{Cue, Outcome};
 use makepad_ai_hub::hub_chat::{probe_fleet_inventory, stop_fleet_probes, ChatReach, HubChatConfig, HubChatSession};
 use makepad_ai_hub::local_llm::{ChatEvent, LocalLlmConfig};
+use makepad_ai_hub::providers::no_model;
 use makepad_ai_hub::providers::provider::{validate_tool_images, ToolImage};
 use makepad_ai_hub::speech::WakeHook;
 use crate::types::{DuckSnapshot, DuckSource, UiCmd};
 use makepad_widgets::makepad_platform::thread::{SignalToUI, TaskHandle};
 use std::cell::RefCell;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -96,14 +97,15 @@ fn best_of<'a>(offers: impl IntoIterator<Item = &'a str>) -> Option<usize> {
 
 /// Waits for the best model among growing offers, but not for long once there is any.
 fn choose(offers: Receiver<Option<usize>>, first: Duration, better: Duration) -> Option<&'static str> {
-    let (mut best, mut until, mut any) = (None, Instant::now() + first, false);
+    let last = Instant::now() + first;
+    let (mut best, mut until, mut any) = (None::<usize>, last, false);
     while let Ok(offer) = offers.recv_timeout(until.saturating_duration_since(Instant::now())) {
-        best = offer;
+        best = best.into_iter().chain(offer).min();
         if best == Some(0) {
             break;
         }
         if !std::mem::replace(&mut any, true) {
-            until = Instant::now() + better;
+            until = last.min(Instant::now() + better);
         }
     }
     best.map(|i| RATHER[i])
@@ -114,6 +116,14 @@ struct Choosing {
     /// The session and whether its model was chosen here.
     coming: Receiver<(HubChatSession, bool)>,
     state: RefCell<Chosen>,
+    /// Nobody waits for it any more.
+    is_over: Arc<AtomicBool>,
+}
+
+impl Drop for Choosing {
+    fn drop(&mut self) {
+        self.is_over.store(true, Ordering::Relaxed);
+    }
 }
 
 #[derive(Default)]
@@ -199,9 +209,11 @@ impl Chat for Choosing {
     }
 }
 
-fn start_chat(wake: &WakeHook) -> Box<dyn Chat> {
+/// Begins a conversation. `skip_preferred`: a model that was chosen here failed, so the hub chooses.
+fn start_chat(wake: &WakeHook, skip_preferred: bool) -> Box<dyn Chat> {
     let required = std::env::var(makepad_ai_hub::hub::REQUIRED_MODEL_ENV).ok().map(|model| model.trim().to_string()).filter(|model| !model.is_empty());
-    if required.is_some() {
+    // Without any model the session says so by itself, and looks for none.
+    if required.is_some() || skip_preferred || no_model().is_some() {
         return Box::new(session(required, wake.clone()));
     }
     let ((offer, offers), (ready, coming)) = (channel(), channel());
@@ -209,14 +221,18 @@ fn start_chat(wake: &WakeHook) -> Box<dyn Chat> {
         // It ends by itself, a few seconds later at most, or with `stop_fleet_probes`.
         let _ = probe_fleet_inventory(|found| _ = offer.send(best_of(found.iter().map(|found| found.model.as_str()))));
     });
-    let wake = wake.clone();
+    let (wake, is_over) = (wake.clone(), Arc::new(AtomicBool::new(false)));
+    let over = is_over.clone();
     std::thread::spawn(move || {
         let model = choose(offers, HUBS_WITHIN, BETTER_WITHIN);
-        // Nobody waits for it any more if this fails.
+        if over.load(Ordering::Relaxed) {
+            return;
+        }
+        // It may have ended in just this moment: then the session does too.
         let _ = ready.send((session(model.map(Into::into), wake.clone()), model.is_some()));
         wake();
     });
-    Box::new(Choosing { coming, state: RefCell::default() })
+    Box::new(Choosing { coming, state: RefCell::default(), is_over })
 }
 
 fn session(model: Option<String>, wake: WakeHook) -> HubChatSession {
@@ -234,10 +250,42 @@ fn session(model: Option<String>, wake: WakeHook) -> HubChatSession {
     })
 }
 
-/// Bare words to stop are obeyed before the model has heard them.
-fn says_stop(text: &str) -> bool {
-    let word = text.split(|c: char| !c.is_alphanumeric()).find(|word| !word.is_empty()).unwrap_or("");
-    ["stop", "halt", "freeze", "wait"].iter().any(|stop| word.eq_ignore_ascii_case(stop))
+/// Whether the duck is told to stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Halt {
+    No,
+    /// It begins like that, and goes on with something for the model.
+    AndMore,
+    /// One of the sentences is that and nothing else: it is obeyed here, and the model does not hear it.
+    Only,
+}
+
+/// Words to stop are obeyed before a model has heard them.
+fn halt(text: &str) -> Halt {
+    const STOPS: [&str; 4] = ["stop", "halt", "freeze", "wait"];
+    // Whom it is said to and how, before the word; and what else may follow it.
+    const BEFORE: [&str; 21] = [
+        "duck", "ducky", "microduck", "micro", "hey", "hi", "oh", "ok", "okay", "no", "please", "now", "just", "can", "could", "would", "will", "you", "and", "so", "whoa",
+    ];
+    const AFTER: [&str; 22] = [
+        "it", "that", "this", "there", "here", "right", "now", "please", "duck", "ducky", "microduck", "moving", "walking", "running", "dancing", "following", "playing",
+        "kicking", "me", "everything", "immediately", "okay",
+    ];
+    let is_among = |words: &[&str], word: &str| words.iter().any(|of| word.eq_ignore_ascii_case(of));
+    let mut out = Halt::No;
+    for sentence in text.split(['.', '!', '?', ';', '\n', '…']) {
+        // An apostrophe is part of its word: "don't stop" has none of these before the stop.
+        let words = || sentence.split(|c: char| !c.is_alphanumeric() && !matches!(c, '\'' | '’')).filter(|word| !word.is_empty());
+        let mut rest = words().skip_while(|word| is_among(&BEFORE, word));
+        if !rest.next().is_some_and(|word| is_among(&STOPS, word)) {
+            continue;
+        }
+        if rest.all(|word| is_among(&STOPS, word) || is_among(&AFTER, word)) {
+            return Halt::Only;
+        }
+        out = Halt::AndMore;
+    }
+    out
 }
 
 /// Whether the words are about something that is held up to the duck: the picture then goes along with
@@ -297,6 +345,10 @@ enum Turn {
 
 pub struct Brain {
     chat: Option<Box<dyn Chat>>,
+    /// The model of this conversation has said something: it works, and what was said is worth keeping.
+    ever_replied: bool,
+    /// The model chosen here failed; the hub's own choice is asked from now on.
+    skip_preferred: bool,
     turn: Turn,
     runner: Runner,
     /// What the duck does by itself.
@@ -326,6 +378,8 @@ impl Default for Brain {
     fn default() -> Self {
         Self {
             chat: None,
+            ever_replied: false,
+            skip_preferred: false,
             turn: Turn::None,
             runner: Runner::default(),
             companion: Companion::default(),
@@ -349,7 +403,8 @@ impl Default for Brain {
 
 impl Brain {
     /// Asks the model, with a picture of what the duck sees if `look`. A turn under way ends first; a game
-    /// goes on, unless the words are to stop. Returns whether the duck was walking for what ended.
+    /// goes on, unless the words are to stop; with nothing else in them they are obeyed here and the model is
+    /// not asked. Returns whether the duck must be told to stand still.
     pub fn ask(&mut self, text: &str, look: bool, voice: Option<&mut Voice>) -> bool {
         let look = look && self.sees;
         let text = match text.trim() {
@@ -357,8 +412,17 @@ impl Brain {
             "" => return false,
             text => text,
         };
-        let walked = self.end_turn(voice) | (says_stop(text) && self.companion.stop());
+        let halt = halt(text);
+        let walked = self.end_turn(voice) | (halt != Halt::No && self.companion.stop());
         self.log.add(Who::Operator, text);
+        if halt == Halt::Only {
+            const OBEYS: &str = "Okay, stopping!";
+            self.log.add(Who::Duck, OBEYS);
+            if self.speaks {
+                self.acts.push(Act::Say(OBEYS.into()));
+            }
+            return true;
+        }
         self.turn = Turn::Sees { question: text.into(), until: None };
         if look {
             self.acts.push(Act::Look);
@@ -371,7 +435,7 @@ impl Brain {
     /// Sends the question that waited.
     fn pose_question(&mut self, image: Option<ToolImage>) {
         let Turn::Sees { question, .. } = std::mem::take(&mut self.turn) else { return };
-        let chat = self.chat.get_or_insert_with(|| start_chat(&self.wake));
+        let chat = self.chat.get_or_insert_with(|| start_chat(&self.wake, self.skip_preferred));
         if let Some(Err(why)) = image.map(|image| chat.attach(image)) {
             self.log.add(Who::Note, format!("Without a picture: {why}"));
         }
@@ -466,12 +530,12 @@ impl Brain {
     /// The operator moves the duck themselves.
     pub fn yield_walk(&mut self, at: f64) {
         self.runner.stop_walks("the operator took over", at);
-        self.companion.stop();
+        self.companion.yield_to_operator();
     }
 
     /// Forgets the conversation; the next question begins a new one.
     pub fn start_over(&mut self) {
-        self.chat = None;
+        (self.chat, self.ever_replied, self.skip_preferred) = (None, false, false);
         self.log = Log { changed: true, ..Log::default() };
     }
 
@@ -482,8 +546,9 @@ impl Brain {
         (self.chat, self.mouth, self.ears) = (None, Mouth::default(), Ears::default());
     }
 
+    /// Whether there is something to interrupt: a turn, or a game that goes on without one.
     pub fn is_busy(&self) -> bool {
-        self.turn != Turn::None
+        self.turn != Turn::None || self.companion.engine.playing().is_some()
     }
 
     /// Speaks whole sentences as they come; `all` also what has no end yet.
@@ -501,6 +566,7 @@ impl Brain {
     }
 
     fn hear_model(&mut self, event: ChatEvent, now: &Now) {
+        self.ever_replied |= matches!(event, ChatEvent::Delta(_) | ChatEvent::ToolCall { .. } | ChatEvent::TurnDone { .. });
         match event {
             ChatEvent::Loading { phase, .. } | ChatEvent::Working(phase) => self.phase = phase,
             ChatEvent::Ready { .. } => self.phase.clear(),
@@ -523,7 +589,7 @@ impl Brain {
             ChatEvent::Failed(why) => self.fail(why),
             ChatEvent::ContextFull => {
                 self.fail("The conversation is full; the next question starts a new one.".into());
-                self.chat = None;
+                (self.chat, self.ever_replied) = (None, false);
             }
         }
     }
@@ -534,8 +600,10 @@ impl Brain {
             self.acts.push(tools::stand_still());
         }
         self.log.add(Who::Note, why);
-        // The next question looks for a model anew.
-        self.chat.take_if(|chat| chat.is_replaceable());
+        // One that never answered is not asked again. One that did keeps its conversation.
+        if !self.ever_replied && self.chat.take_if(|chat| chat.is_replaceable()).is_some() {
+            self.skip_preferred = true;
+        }
         self.turn = Turn::None;
         self.unspoken.clear();
         self.phase.clear();
@@ -607,7 +675,13 @@ impl Brain {
             is_walked: self.runner.walks(),
             settles: self.runner.settles(now.at),
         };
-        let Some(cue) = self.companion.tick(now, &around, &mut self.acts) else { return };
+        let refused = |companion: &Companion| companion.ended.filter(|(_, how)| *how == Outcome::Refused);
+        let before = refused(&self.companion);
+        let cue = self.companion.tick(now, &around, &mut self.acts);
+        if let Some((play, how)) = refused(&self.companion).filter(|_| before.is_none()) {
+            self.log.add(Who::Note, format!("The game \"{}\" is over: {}.", play.name(), how.words()));
+        }
+        let Some(cue) = cue else { return };
         let (words, call) = cue.words();
         if now.duck.source == DuckSource::Sim {
             self.acts.push(Act::Call(call));
@@ -685,7 +759,7 @@ mod tests {
     }
 
     #[derive(Clone, Default)]
-    struct Script(Rc<RefCell<(Vec<ChatEvent>, Vec<Told>)>>);
+    struct Script(Rc<RefCell<(Vec<ChatEvent>, Vec<Told>)>>, bool);
 
     impl Chat for Script {
         fn ask(&self, text: String) {
@@ -708,6 +782,9 @@ mod tests {
         }
         fn route(&self) -> Option<String> {
             Some("script".into())
+        }
+        fn is_replaceable(&self) -> bool {
+            self.1
         }
     }
 
@@ -903,6 +980,10 @@ mod tests {
                 brain.tick(&now(f64::from(frame) / 60., &duck), &mut voice);
             }
             assert_eq!(plays(&brain), Some(Play::KickBall));
+            // Also between turns the game can be interrupted.
+            let turn = std::mem::take(&mut brain.turn);
+            assert!(brain.is_busy());
+            brain.turn = turn;
             assert_eq!(script.told(), [Told::Ask("Let us play ball".into())], "its end is not known yet");
             // Something else is said meanwhile.
             brain.ask("You are funny", false, None);
@@ -923,6 +1004,64 @@ mod tests {
             brain.tick(&now, &mut voice);
             assert_eq!(plays(&brain), None, "{ends}");
         }
+    }
+
+    #[test]
+    fn a_bare_stop_is_obeyed_here_and_no_model_hears_it() {
+        for text in [
+            "stop", "STOP!", "Duck, stop!", "duck stop", "Hey duck, stop!", "halt", "Freeze!", "  wait, wait", "Please stop now.", "Can you stop, please?", "Stop walking!",
+            // Two utterances in one breath, whichever came first.
+            "Let us dance. Duck, stop!", "Come over here\nstop", "Stop!\nWhat is this?",
+        ] {
+            let (mut brain, script, duck, mut voice) = brain();
+            brain.speaks = true;
+            brain.companion.begin(Play::Dance);
+            assert!(brain.ask(text, true, None), "the duck is told to stand still: {text}");
+            assert_eq!((brain.companion.engine.playing(), &brain.acts[..]), (None, &[Act::Say("Okay, stopping!".into())][..]), "{text}");
+            brain.acts.clear();
+            brain.speaks = false;
+            (0..60).for_each(|frame| brain.tick(&now(f64::from(frame) / 60., &duck), &mut voice));
+            assert!(script.told().is_empty() && !brain.is_busy());
+            assert!(!brain.acts.iter().any(|act| matches!(act, Act::Send(UiCmd::Drive(_) | UiCmd::Scoped(_, Motion::Skill(_))))), "{:?}", brain.acts);
+        }
+        for text in ["Stop, I want to show you something", "Wait for me!"] {
+            assert_eq!(halt(text), Halt::AndMore, "{text}");
+        }
+        for text in ["", "don't stop", "Please don’t stop dancing", "Never stop!", "Stopwatch", "Where is the bus stop?", "What does freeze mean?"] {
+            assert_eq!(halt(text), Halt::No, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_model_that_never_answered_is_not_asked_again() {
+        for replied in [false, true] {
+            let (mut brain, _, duck, mut voice) = brain();
+            let script = Script(Rc::default(), true);
+            brain.chat = Some(Box::new(script.clone()));
+            brain.ask("Hello", false, None);
+            script.says(replied.then(|| ChatEvent::Delta("Hi".into())).into_iter().chain([ChatEvent::Failed("gone".into())]));
+            brain.tick(&now(0., &duck), &mut voice);
+            // What was said is kept, else the hub chooses.
+            assert_eq!((brain.chat.is_some(), brain.skip_preferred, brain.is_busy()), (replied, !replied, false));
+            brain.start_over();
+            assert!(brain.chat.is_none() && !brain.skip_preferred && !brain.ever_replied);
+        }
+        // A search that nobody waits for any more begins no session.
+        let is_over = Arc::new(AtomicBool::new(false));
+        drop(Choosing { coming: channel().1, state: RefCell::default(), is_over: is_over.clone() });
+        assert!(is_over.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_game_that_the_robot_refuses_is_told_of_once() {
+        let (mut brain, _script, mut duck, mut voice) = brain();
+        (duck.source, duck.session, duck.notice) = (DuckSource::LiveLink, 1, crate::types::Notice::Refused(crate::link::kind::HEAD));
+        brain.follow(&duck, None);
+        brain.companion.begin(Play::FollowMe);
+        (0..30).for_each(|frame| brain.tick(&now(f64::from(frame) / 60., &duck), &mut voice));
+        let mut log = String::new();
+        brain.take_log(&mut log);
+        assert_eq!((log.matches("refuses").count(), brain.is_busy()), (1, false), "{log}");
     }
 
     #[test]
@@ -963,7 +1102,12 @@ mod tests {
         assert_eq!(choice(&[]), None);
         assert_eq!(choice(&[&["qwen3.5-9b"], &["qwen3.5-9b", "gemma-4-26b-a4b"]]), Some("gemma-4-26b-a4b"));
         assert_eq!(choice(&[&["gemma-4-26b-a4b-vision", "gemma-4-e4b-vision"]]), Some("gemma-4-e4b-vision"));
-        assert!(["Stop!", "  wait, wait", "FREEZE"].iter().all(|text| says_stop(text)) && !["don't stop", "", "Stopwatch"].iter().any(|text| says_stop(text)));
+        assert_eq!(choice(&[&["gemma-4-26b-a4b"], &["qwen3.5-9b"], &["gemma-4-e4b"]]), Some("gemma-4-e4b"), "a worse offer later takes nothing back");
+        // However long a better one may take, it is not waited for beyond the first limit.
+        let ((offer, offers), began) = (channel(), Instant::now());
+        offer.send(Some(3)).unwrap();
+        assert_eq!(choose(offers, Duration::from_millis(20), Duration::from_secs(60)), Some(RATHER[3]));
+        assert!(began.elapsed() < Duration::from_secs(10));
         assert!(shows_something("Guess what I'm holding!") && shows_something("What is this?") && !shows_something("Come over here"));
         assert!(!PROMPT.to_ascii_lowercase().contains("nfc"));
     }

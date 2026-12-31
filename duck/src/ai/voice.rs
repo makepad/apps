@@ -400,8 +400,8 @@ impl Ears {
         let mut understood: Option<String> = None;
         for event in self.session.as_ref().map(SttSession::poll).unwrap_or_default() {
             if let Some(text) = self.hear_engine(event) {
-                // Two sentences in one breath are one question.
-                understood = Some(understood.map_or(text.clone(), |before| format!("{before} {text}")));
+                // Two sentences in one breath are one question, but a stop among them is still one.
+                understood = Some(understood.map_or(text.clone(), |before| format!("{before}\n{text}")));
             }
         }
         understood

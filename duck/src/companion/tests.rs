@@ -1,16 +1,16 @@
 //! The whole companion in a room of its own: what it sends moves a duck, and what that duck then
 //! senses is all it knows.
 use super::host::{Around, Companion, Trackers};
-use super::play_modes::{BeatTracker, BALL_RADIUS_M, COME_M, FOLLOW_M};
+use super::play_modes::{BeatTracker, BALL_RADIUS_M, COME_M, FOLLOW_M, NEAR_M};
 use super::*;
 use crate::ai::tools::{Act, Now};
 use crate::daemon::sim::SimTransport;
-use crate::daemon::tof::{direction, place, turn, HEAD_LINK, SENSOR_M};
+use crate::daemon::tof::{direction, place, sensor_m, turn, HEAD_LINK};
 use crate::daemon::world::{Block, SimWorld};
-use crate::link::TOF_ZONES;
+use crate::link::{kind, TOF_ZONES};
 use crate::test_alloc::measured;
-use crate::types::{DuckSnapshot, DuckSource, Motion, OperatorStop, UiCmd, TOF_NO_TARGET, TOF_VALID};
-use fab_microduck::behavior::DuckMode;
+use crate::types::{DuckSnapshot, DuckSource, Motion, Notice, OperatorStop, UiCmd, TOF_NO_TARGET, TOF_VALID};
+use fab_microduck::behavior::{DuckMode, StopCause};
 use std::path::PathBuf;
 
 const FAR_AWAY: Block = Block { min: [90.; 3], max: [91.; 3] };
@@ -74,7 +74,7 @@ impl Room {
         }
         let head = self.duck.link_poses[HEAD_LINK];
         self.world.ball = self.duck.ball.map(f64::from);
-        let eye = place(&head, SENSOR_M);
+        let eye = place(&head, sensor_m(self.duck.is_stock_body));
         for zone in 0..TOF_ZONES {
             let ray = turn(head.quat, direction(zone));
             let far = self.world.cast(eye, ray);
@@ -222,7 +222,7 @@ fn it_is_never_quite_still_and_comes_to_rest_only_when_it_may() {
         for step in 0..3000 {
             let out = engine.step(STEP_S, &inputs());
             if !out.moves {
-                assert!(!never_rests && step as f32 * STEP_S > LINGERS_S && engine.head.iter().all(|v| v.abs() < 0.05), "{step}: {:?}", engine.head);
+                assert!(!never_rests && step as f32 * STEP_S > LINGERS_S && engine.head.at.iter().all(|v| v.abs() < 0.05), "{step}: {:?}", engine.head.at);
                 break;
             }
             assert_eq!((out.walk, out.skill, out.cue, out.lamp), ([0.; 3], None, None, None));
@@ -239,7 +239,7 @@ fn it_is_never_quite_still_and_comes_to_rest_only_when_it_may() {
 fn whatever_happens_all_joints_stay_in_range_and_move_smoothly() {
     let mut engine = awake();
     engine.never_rests = true;
-    let (mut head, mut body) = ([0f32; 4], [0f32; 3]);
+    let (mut head, mut speed, mut body) = ([0f32; 4], [0f32; 4], [0f32; 3]);
     for step in 0..12_000u32 {
         let (part, t) = (step / 150, step as f32 * STEP_S);
         if step % 600 == 0 {
@@ -255,7 +255,10 @@ fn whatever_happens_all_joints_stay_in_range_and_move_smoothly() {
         };
         let out = engine.step(STEP_S, &i);
         for k in 0..4 {
-            assert!(out.head[k].abs() <= gaze::HEAD_MOST[k] && (out.head[k] - head[k]).abs() <= HEAD_FASTEST * STEP_S * 1.001, "step {step}, joint {k}: {:?}", out.head);
+            assert!(out.head[k].abs() <= gaze::HEAD_MOST[k] && (out.head[k] - head[k]).abs() <= gaze::POSE_SPEED * STEP_S * 1.001, "step {step}, joint {k}: {:?}", out.head);
+            let now = (out.head[k] - head[k]) / STEP_S;
+            assert!((now - speed[k]).abs() <= gaze::POSE_ACCEL * STEP_S * 1.01, "step {step}, joint {k}: from {} to {now} rad/s", speed[k]);
+            speed[k] = now;
         }
         for k in 0..3 {
             assert!((BODY_LEAST[k]..=BODY_MOST[k]).contains(&out.body[k]) && (out.body[k] - body[k]).abs() <= BODY_SPEED[k] * STEP_S * 1.001, "step {step}: {:?}", out.body);
@@ -315,6 +318,134 @@ fn it_comes_over_around_what_stands_in_the_way_and_looks_up() {
 }
 
 #[test]
+fn at_a_cliff_or_an_obstacle_it_does_not_coast() {
+    let full = CompanionInputs { gait: Gait { cruise: 0.32, slow: 0.27, turn: 1.2 }, person: seen(FACE), ..inputs() };
+    for ground in [Ground { edge: true, ..full.ground }, Ground { floor: false, ..full.ground }, Ground { ahead_m: NEAR_M - 0.01, ..full.ground }] {
+        for play in [Play::ComeOver, Play::FollowMe] {
+            let mut engine = awake();
+            engine.play(play);
+            assert_eq!((0..100).map(|_| engine.step(STEP_S, &full).walk[0]).last(), Some(0.32));
+            for _ in 0..50 {
+                assert_eq!(engine.step(STEP_S, &CompanionInputs { ground, ..full }).walk[0], 0., "{ground:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn it_kicks_only_if_all_is_well_in_that_very_step() {
+    let ready = CompanionInputs { ball: seen([0.09, 0.03, BALL_RADIUS_M]), ..inputs() };
+    let until_kick = |engine: &mut CompanionEngine| (0..200).position(|_| engine.step(STEP_S, &ready).skill.is_some());
+    let begin = || {
+        let mut engine = awake();
+        engine.play(Play::KickBall);
+        engine
+    };
+    let kicks_at = until_kick(&mut begin()).expect("nothing is in its way");
+    let ground = |ground| CompanionInputs { ground, ..ready };
+    for (upset, why) in [
+        (ground(Ground { edge: true, ..ready.ground }), Outcome::Edge),
+        (ground(Ground { floor: false, ..ready.ground }), Outcome::Blind),
+        (ground(Ground { ahead_m: 0.1, ..ready.ground }), Outcome::Blocked),
+        (CompanionInputs { lean_rad: 0.5, ..ready }, Outcome::GaveUp),
+        (CompanionInputs { lean_rad: f32::NAN, ..ready }, Outcome::GaveUp),
+        (CompanionInputs { balancing: false, ..ready }, Outcome::GaveUp),
+        (CompanionInputs { in_hand: true, ..ready }, Outcome::PickedUp),
+        (CompanionInputs { fallen: true, ..ready }, Outcome::Fell),
+        (CompanionInputs { e_stop: true, ..ready }, Outcome::Stopped),
+    ] {
+        // It comes up in the last step before the kick, and stays.
+        let mut engine = begin();
+        (0..kicks_at).for_each(|_| assert_eq!(engine.step(STEP_S, &ready).skill, None));
+        let ended = (0..200).find_map(|_| {
+            let out = engine.step(STEP_S, &upset);
+            assert_eq!(out.skill, None, "{why:?}");
+            out.ended
+        });
+        assert_eq!(ended, Some((Play::KickBall, why)));
+    }
+    // It sways for a moment: the pause begins anew.
+    let mut engine = begin();
+    (0..kicks_at).for_each(|_| _ = engine.step(STEP_S, &ready));
+    assert_eq!(engine.step(STEP_S, &CompanionInputs { lean_rad: 0.5, ..ready }).skill, None);
+    assert!(until_kick(&mut engine).is_some_and(|steps| steps >= 29));
+    // Where its feet are is not known.
+    let lost = CompanionInputs { feet: [[f32::NAN; 2]; 2], ..ready };
+    let mut engine = begin();
+    (0..500).map(|_| engine.step(STEP_S, &lost)).for_each(|out| assert_eq!((out.skill, out.walk), (None, [0.; 3])));
+}
+
+#[test]
+fn it_backs_off_from_the_ball_only_over_floor_it_has_walked() {
+    let at = |x| CompanionInputs { ball: seen([x, 0.03, BALL_RADIUS_M]), ..inputs() };
+    for (approach, most) in [(0, 0.), (150, 0.085)] {
+        let mut engine = awake();
+        engine.play(Play::KickBall);
+        (0..approach).for_each(|_| assert!(engine.step(STEP_S, &at(0.6)).walk[0] >= 0.));
+        // The ball rolls under its foot and stays there.
+        let (mut back, mut ended) = (0., None);
+        for _ in 0..500 {
+            let out = engine.step(STEP_S, &at(0.03));
+            back -= out.walk[0].min(0.) * STEP_S;
+            ended = ended.or(out.ended);
+        }
+        assert_eq!(ended, Some((Play::KickBall, Outcome::GaveUp)));
+        assert!(back <= most && (back > 0.) == (approach > 0), "{back} m back");
+    }
+    // The ball rolls on to its other side: it turns there, and does not coast backwards.
+    let mut engine = awake();
+    engine.play(Play::KickBall);
+    (0..150).for_each(|_| _ = engine.step(STEP_S, &at(0.6)));
+    assert!((0..10).map(|_| engine.step(STEP_S, &at(0.03)).walk[0]).last().unwrap() < -0.05);
+    let out = engine.step(STEP_S, &CompanionInputs { ball: seen([0.08, 0.08, BALL_RADIUS_M]), ..inputs() });
+    assert!(out.walk[0] == 0. && out.walk[2] > 0., "{:?}", out.walk);
+}
+
+#[test]
+fn what_is_no_place_is_no_target() {
+    let nan = f32::NAN;
+    let sound = CompanionInputs { person: seen([1., 0., 0.9]), ball: seen([0.09, 0.03, BALL_RADIUS_M]), ..inputs() };
+    let with = |sighting| CompanionInputs { person: Some(sighting), ball: Some(sighting), ..sound };
+    for i in [
+        with(Sighting { at: [nan, 0., 0.02], age_s: 0. }), with(Sighting { at: [0.09, nan, 0.02], age_s: 0. }), with(Sighting { at: [0.09, 0.03, nan], age_s: 0. }),
+        with(Sighting { at: [f32::INFINITY, 0., 0.02], age_s: 0. }), with(Sighting { at: [0.09, 0.03, 0.02], age_s: nan }),
+        CompanionInputs { heading: nan, ..sound }, CompanionInputs { place: [0., nan], ..sound },
+    ] {
+        for play in [Play::ComeOver, Play::FollowMe, Play::KickBall] {
+            let mut engine = awake();
+            engine.play(play);
+            let ended = (0..2000).find_map(|_| {
+                let out = engine.step(STEP_S, &i);
+                assert!(out.walk[0] == 0. && out.walk[2].is_finite() && out.skill.is_none() && out.head.iter().all(|v| v.is_finite()), "{play:?}: {out:?}");
+                out.ended
+            });
+            assert_eq!(ended, Some((play, Outcome::NotFound)));
+        }
+    }
+}
+
+#[test]
+fn what_was_seen_long_ago_is_not_walked_to() {
+    // Before it woke up, in frames as they come or in one long one; and while the frames are slow.
+    for (frames, gap) in [(60 * 5, 0.), (0, 120.), (3, 2.)] {
+        let mut room = Room::new();
+        room.frame();
+        room.companion.person = Some(Sighting { at: [1.5, 0., 0.9], age_s: 0. });
+        for _ in 0..frames {
+            room.time += gap;
+            room.frame();
+        }
+        assert!(!room.companion.engine.is_awake());
+        room.time += if frames == 0 { gap } else { 0. };
+        room.companion.begin(Play::ComeOver);
+        for _ in 0..120 {
+            room.frame();
+            assert!(room.walk == [0.; 3] && room.cues.is_empty(), "{frames} {gap}: {:?}", room.cues);
+        }
+    }
+}
+
+#[test]
 fn it_never_walks_over_an_edge_or_onto_what_it_does_not_see() {
     for play in [Play::ComeOver, Play::FollowMe] {
         let mut room = Room::new();
@@ -323,10 +454,11 @@ fn it_never_walks_over_an_edge_or_onto_what_it_does_not_see() {
         assert!(room.at[0] > 0.1 && room.at[0] < 0.45 && room.walk == [0.; 3], "{:?}", room.at);
         assert_eq!(room.cues.last(), Some(&Cue::Edge));
     }
-    // A sensor that says nothing at all is an edge everywhere.
+    // Nothing was ever measured, as on a robot without the sensor: no edge is made up, and no step taken.
     let mut room = Room::new();
     (room.floor_to, room.person) = (-9., Some([2., 0., 0.6]));
-    assert_eq!((room.play(Play::ComeOver, 30), room.at), (Some(Outcome::Edge), [0.; 2]));
+    room.sense();
+    assert_eq!((room.play(Play::ComeOver, 30), room.at), (Some(Outcome::Blind), [0.; 2]));
     // Walled in, it gives up.
     let mut room = Room::new();
     room.person = Some([2., 0., 0.9]);
@@ -461,6 +593,22 @@ fn it_dances_on_the_beat_and_gives_the_lamp_back() {
         let flashes = lamps.windows(2).filter(|w| w[1] > w[0] + 40).count();
         assert!(flashes <= 30, "{bpm}: {flashes} in 10 s");
     }
+    // Music around the limit is danced to in one way, the one it began with.
+    for (before, nods) in [(120f32, 24..=29), (200., 12..=15)] {
+        let mut engine = awake();
+        engine.play(Play::Dance);
+        let (mut beats, mut heads) = (0f32, vec![]);
+        for step in 0..1000 {
+            let bpm = if step < 400 { before } else { 160. + 7. * (step as f32 * STEP_S * 5.).sin() };
+            beats += bpm / 60. * STEP_S;
+            let out = engine.step(STEP_S, &CompanionInputs { beat: Some(Beat { bpm, phase: beats.fract() }), ..inputs() });
+            if step >= 500 {
+                heads.push(out.head[1]);
+            }
+        }
+        let count = heads.windows(3).filter(|w| w[1] > w[0] && w[1] >= w[2] && w[1] > 0.03).count();
+        assert!(nods.contains(&count), "from {before}: {count} nods in 10 s");
+    }
     let mut engine = awake();
     engine.play(Play::Dance);
     let ended = (0..2000).find_map(|_| engine.step(STEP_S, &inputs()).ended);
@@ -506,6 +654,109 @@ fn a_frame_allocates_nothing_whatever_it_plays() {
     let mut engine = awake();
     let i = CompanionInputs { person: seen(FACE), listening: true, ..inputs() };
     assert_eq!(measured(|| (0..500).for_each(|_| _ = engine.step(STEP_S, &i))), 0);
+}
+
+#[test]
+fn a_limp_duck_is_never_got_up_against_somebodys_will() {
+    use {DuckMode::*, DuckSource::*};
+    for (source, mode, stop, by_operator, gets_up) in [
+        (Sim, EmergencyStop, Some(StopCause::Fell), false, true),
+        // The operator has pressed Relax after the fall, which leaves its cause in place.
+        (Sim, Limp, Some(StopCause::Fell), true, false),
+        (Sim, Limp, None, false, false),
+        (Sim, EmergencyStop, Some(StopCause::ServoLost), false, false),
+        (LiveLink, Limp, None, false, false),
+        (LiveLink, Limp, Some(StopCause::Fell), false, false),
+        (LiveLink, EmergencyStop, None, false, false),
+        (LiveLink, Idle, None, false, false),
+    ] {
+        let mut room = Room::new();
+        (room.duck.source, room.around.listening) = (source, true);
+        (0..60).for_each(|_| room.frame());
+        (room.duck.mode, room.duck.stop, room.duck.fallen) = (mode, stop, true);
+        room.duck.limp = !mode.has_torque();
+        room.frame();
+        if by_operator {
+            room.companion.yield_to_operator();
+        }
+        for frame in 0..600 {
+            // It may fall asleep and wake up again meanwhile.
+            if frame == 200 {
+                room.companion.sleep();
+            }
+            room.frame();
+            assert!(!room.acts.contains(&Act::Send(UiCmd::Enable)));
+        }
+        assert_eq!(room.skills.contains(&SkillRequest::StandUp), gets_up, "{source:?} {mode:?} {stop:?} {by_operator}: {:?}", room.skills);
+    }
+}
+
+#[test]
+fn a_stop_that_the_duck_reports_ends_the_game() {
+    for (source, mode, stop, is_silent) in [
+        (DuckSource::LiveLink, DuckMode::EmergencyStop, None, true),
+        (DuckSource::LiveLink, DuckMode::Stand, Some(StopCause::Requested), true),
+        (DuckSource::Sim, DuckMode::EmergencyStop, Some(StopCause::ServoFault), true),
+        // Relaxed by somebody.
+        (DuckSource::LiveLink, DuckMode::Limp, None, false),
+    ] {
+        for play in [Play::ComeOver, Play::Dance] {
+            let mut room = Room::new();
+            (room.person, room.duck.source) = (Some([2.5, 0., 0.9]), source);
+            room.companion.begin(play);
+            (0..120).for_each(|_| room.frame());
+            assert_eq!((room.companion.engine.playing(), room.walk[0] > 0.), (Some(play), play == Play::ComeOver));
+            (room.duck.mode, room.duck.stop) = (mode, stop);
+            assert_eq!(room.duck.operator_stop, OperatorStop::None);
+            room.frame();
+            assert_eq!((room.companion.engine.playing(), room.companion.ended), (None, Some((play, Outcome::Stopped))), "{mode:?}");
+            for _ in 0..120 {
+                assert!(!is_silent || room.acts.is_empty(), "{:?}", room.acts);
+                assert!(!room.acts.iter().any(|act| matches!(act, Act::Send(UiCmd::Scoped(..)))), "{:?}", room.acts);
+                room.frame();
+            }
+            // It is got up again, and does not go on with that.
+            (room.duck.mode, room.duck.stop, room.walk) = (DuckMode::Stand, None, [0.; 3]);
+            (0..60).for_each(|_| room.frame());
+            assert_eq!((room.companion.engine.playing(), room.walk), (None, [0.; 3]));
+        }
+    }
+}
+
+#[test]
+fn a_robot_that_refuses_ends_the_game_and_says_so() {
+    let live = || {
+        let mut room = Room::new();
+        (room.person, room.duck.source, room.duck.ball) = (Some([2.5, 0., 0.9]), DuckSource::LiveLink, [-9., 0., 0.]);
+        room
+    };
+    for (of, play, ends) in [
+        (kind::DRIVE, Play::FollowMe, true), (kind::HEAD, Play::FollowMe, true), (kind::HEAD, Play::Dance, true),
+        // It does without these.
+        (kind::BODY_POSE, Play::FollowMe, false), (kind::BEAK, Play::Dance, false), (kind::FLASHLIGHT, Play::Dance, false),
+    ] {
+        let mut room = live();
+        room.companion.begin(play);
+        (0..120).for_each(|_| room.frame());
+        room.duck.notice = Notice::Refused(of);
+        (0..30).for_each(|_| room.frame());
+        assert_eq!(room.companion.ended, ends.then_some((play, Outcome::Refused)), "{of:#x}");
+        assert_eq!(room.walk[0] > 0., !ends && play == Play::FollowMe);
+    }
+    // An old refusal, of a stick that the operator held, is not one of this walk; one that stays is.
+    for is_old in [true, false] {
+        let mut room = live();
+        room.duck.notice = Notice::Refused(kind::DRIVE);
+        room.companion.begin(Play::FollowMe);
+        for _ in 0..240 {
+            let walked = room.walk[0] > 0.;
+            room.frame();
+            if is_old && walked {
+                room.duck.notice = Notice::None;
+            }
+        }
+        assert_eq!(room.companion.ended, (!is_old).then_some((Play::FollowMe, Outcome::Refused)));
+    }
 }
 
 #[test]

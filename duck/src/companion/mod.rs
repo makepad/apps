@@ -16,7 +16,7 @@ use crate::link::SkillRequest;
 use crate::types::{Emotion, EMOTIONS};
 use gaze::{aim, clamped, for_body, look, Gaze, Head};
 use micro_life::{ease, MicroLife};
-use play_modes::{Beat, Game, Look, Play, LOST_S};
+use play_modes::{Beat, Game, Look, Play, LOST_S, NEAR_M};
 
 /// One step, s.
 pub const STEP_S: f32 = 0.02;
@@ -24,8 +24,6 @@ pub const STEP_S: f32 = 0.02;
 const BODY_LEAST: [f32; 3] = [-0.03, -0.08, -0.12];
 const BODY_MOST: [f32; 3] = [0.008, 0.08, 0.12];
 const BODY_SPEED: [f32; 3] = [0.05, 0.4, 0.4];
-/// The head never turns faster than this, all movements together, rad/s.
-const HEAD_FASTEST: f32 = 5.;
 /// The walk changes by this much, m/s² and rad/s².
 const WALK_ACCEL: [f32; 3] = [0.8, 0.8, 6.];
 /// Leaning further than this, the duck is about to fall: nothing pulls at it then, rad.
@@ -81,6 +79,8 @@ pub enum Outcome {
     Fell,
     Missed,
     GaveUp,
+    /// The robot does not take the commands that the game is made of.
+    Refused,
 }
 
 impl Outcome {
@@ -95,7 +95,8 @@ impl Outcome {
             Self::PickedUp => "it was picked up",
             Self::Fell => "it fell",
             Self::Missed => "it kicked, and the ball did not move",
-            Self::GaveUp => "it took too long",
+            Self::GaveUp => "it did not get there",
+            Self::Refused => "the robot refuses the commands that this needs",
         }
     }
 }
@@ -158,6 +159,13 @@ pub struct Sighting {
     pub age_s: f32,
 }
 
+impl Sighting {
+    /// It names a place, and not one that a comparison lets slip through.
+    fn is_sound(&self) -> bool {
+        self.at.iter().all(|v| v.is_finite()) && self.age_s >= 0.
+    }
+}
+
 /// What the depth sensor says of the floor around, in m.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Ground {
@@ -176,6 +184,13 @@ impl Default for Ground {
     /// Nothing is seen, so nothing is safe to walk on.
     fn default() -> Self {
         Self { ahead_m: f32::INFINITY, left_m: 0., right_m: 0., edge: false, floor: false }
+    }
+}
+
+impl Ground {
+    /// There is floor ahead, and room on it.
+    pub fn is_clear(&self) -> bool {
+        self.floor && !self.edge && self.ahead_m >= NEAR_M
     }
 }
 
@@ -229,6 +244,23 @@ impl CompanionInputs {
         let (x, y) = (at[0] - self.place[0], at[1] - self.place[1]);
         (x.hypot(y), wrap(y.atan2(x) - self.heading))
     }
+
+    /// Nothing pulls at a duck that is carried, lies, or is about to.
+    fn is_safe(&self) -> bool {
+        !self.in_hand && !self.fallen && self.lean_rad <= LEAN_MOST
+    }
+
+    /// The duck stands well enough on one foot, with nothing before the other but the ball.
+    pub fn may_kick(&self) -> bool {
+        !self.e_stop && self.is_safe() && self.balancing && self.ground.is_clear()
+    }
+
+    /// Without what cannot be: a sighting that is no place, or any while the duck's own is unknown.
+    fn sound(&self) -> Self {
+        let is_placed = self.heading.is_finite() && self.place.iter().all(|v| v.is_finite());
+        let sound = |sighting: Option<Sighting>| sighting.filter(|sighting| is_placed && sighting.is_sound());
+        Self { person: sound(self.person), ball: sound(self.ball), ..*self }
+    }
 }
 
 /// What the duck is to do now.
@@ -274,7 +306,7 @@ pub struct CompanionEngine {
     held_head: Option<Head>,
     body_rest: [f32; 3],
     /// What was put out last, in the drawn duck's angles.
-    head: Head,
+    head: Gaze,
     body: [f32; 3],
     walk: [f32; 3],
     beak: f32,
@@ -293,7 +325,7 @@ impl Default for CompanionEngine {
     fn default() -> Self {
         Self {
             never_rests: false, awake: false, calm_s: 0., life: MicroLife::default(), gaze: Gaze::default(), game: None, held_head: None, body_rest: [0.; 3],
-            head: [0.; 4], body: [0.; 3], walk: [0.; 3], beak: 0., shown_s: 0., was_thinking: false, lock: 0., ball_lay: None, ball_rolls_s: 0., said: None,
+            head: Gaze::default(), body: [0.; 3], walk: [0.; 3], beak: 0., shown_s: 0., was_thinking: false, lock: 0., ball_lay: None, ball_rolls_s: 0., said: None,
         }
     }
 }
@@ -307,8 +339,8 @@ impl CompanionEngine {
     pub fn wake(&mut self, head: Head, is_stock_body: bool) {
         if !self.awake {
             // Turning the signs twice gives them back.
-            let head = clamped(for_body(head, is_stock_body));
-            (self.awake, self.calm_s, self.gaze, self.head) = (true, 0., Gaze::from(head), head);
+            let head = Gaze::from(for_body(head, is_stock_body));
+            (self.awake, self.calm_s, self.gaze, self.head) = (true, 0., head, head);
         }
     }
 
@@ -368,11 +400,11 @@ impl CompanionEngine {
         if !self.awake {
             return CompanionOutput::STILL;
         }
+        let i = &i.sound();
         let seconds = if seconds.is_finite() { seconds.clamp(0., 0.1) } else { 0. };
         let reaction = self.life.react(i, seconds);
         let (mut cue, mut skill) = (reaction.cue, reaction.skill);
-        // Nothing pulls at a duck that is carried, lies, or is about to.
-        let is_safe = !i.in_hand && !i.fallen && i.lean_rad <= LEAN_MOST;
+        let is_safe = i.is_safe();
         let mut ended = match (i.in_hand, i.fallen) {
             (true, _) => self.stop(Outcome::PickedUp),
             (_, true) => self.stop(Outcome::Fell),
@@ -412,7 +444,7 @@ impl CompanionEngine {
                 wish.walk = [0.; 3];
             }
         }
-        let at = |at: [f32; 3], roll: f32| aim(i.torso, i.head_at, at, roll);
+        let at = |at: [f32; 3], roll: f32| aim(i.torso, i.head_at, at, roll, i.is_stock_body);
         let (target, feel) = match (&wish, mode) {
             (Some(wish), _) => (match wish.look {
                 Look::To(head) => head,
@@ -442,9 +474,8 @@ impl CompanionEngine {
         let speech = i.speech.filter(|level| level.is_finite()).map_or(0., |level| level.clamp(0., 1.));
         let (sway, wiggle) = (wish.filter(|_| is_safe).map_or([0.; 4], |wish| wish.sway), self.life.wiggle());
         let moods = [gesture.neck, gesture.pitch - 0.1 * speech, gesture.yaw, gesture.roll];
-        let head = clamped(std::array::from_fn(|k| base[k] + share * moods[k] + sway[k] + wiggle[k]));
-        let turn = HEAD_FASTEST * seconds;
-        self.head = std::array::from_fn(|k| self.head[k] + (head[k] - self.head[k]).clamp(-turn, turn));
+        // The sum is what the neck feels, so that is what is kept smooth.
+        self.head.chase(std::array::from_fn(|k| base[k] + share * moods[k] + sway[k] + wiggle[k]), seconds);
 
         let breath = self.life.breathe(is_safe && !rests && self.walk == [0.; 3], seconds);
         let lean_in = if is_shown && self.game.is_none() { 0.07 } else { 0. };
@@ -455,7 +486,7 @@ impl CompanionEngine {
         }
 
         let wanted = wish.map_or([0.; 3], |wish| wish.walk);
-        if !is_safe || !i.balancing || wanted == [0.; 3] || i.ground.edge && self.walk[0] > 0. {
+        if !is_safe || !i.balancing || wanted == [0.; 3] || !wanted.iter().all(|v| v.is_finite()) || i.ground.edge && self.walk[0] > 0. {
             // Not by and by: the duck keeps its balance by itself.
             self.walk = [0.; 3];
         } else {
@@ -463,6 +494,14 @@ impl CompanionEngine {
             for k in 0..3 {
                 let speed = WALK_ACCEL[k] * seconds;
                 self.walk[k] = (self.walk[k] + (wanted[k] - self.walk[k]).clamp(-speed, speed)).clamp(-most[k], most[k]);
+            }
+            // Slowing down by and by would carry it on towards what it must not reach.
+            if !i.ground.is_clear() {
+                self.walk[0] = self.walk[0].min(0.);
+            }
+            // Nor backwards, where it sees nothing.
+            if wanted[0] >= 0. {
+                self.walk[0] = self.walk[0].max(0.);
             }
         }
 
@@ -481,7 +520,7 @@ impl CompanionEngine {
             self.awake = false;
         }
         CompanionOutput {
-            moves: true, mode, head: for_body(self.head, i.is_stock_body), body: self.body, walk: self.walk, beak: self.beak.clamp(0., 1.),
+            moves: true, mode, head: for_body(self.head.at, i.is_stock_body), body: self.body, walk: self.walk, beak: self.beak.clamp(0., 1.),
             feelings: self.life.feelings(), lamp: wish.filter(|wish| wish.ended.is_none()).and_then(|wish| wish.lamp), skill, cue, ended,
         }
     }

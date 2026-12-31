@@ -215,6 +215,8 @@ pub struct CompanionInputs {
     pub balancing: bool,
     /// A skill is under way.
     pub is_busy: bool,
+    /// It says itself that it walks: during a skill, or sitting, it is told to and does not.
+    pub is_walking: bool,
     pub lean_rad: f32,
     pub place: [f32; 2],
     pub heading: f32,
@@ -505,7 +507,7 @@ impl CompanionEngine {
             }
         }
         if let Some(game) = &mut self.game {
-            game.went(self.walk[0], seconds);
+            game.went(if i.is_walking && !i.is_busy { self.walk[0] } else { 0. }, i.heading, seconds);
         }
 
         // The beak opens fast and closes softly, with the syllables.

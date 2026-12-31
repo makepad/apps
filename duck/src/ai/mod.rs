@@ -639,6 +639,10 @@ impl Brain {
                 self.acts.push(tools::stand_still());
             }
         }
+        // Whether a game goes on is seen before the model hears of it.
+        let was_refused = self.is_game_refused();
+        self.companion.check(now, &mut self.acts);
+        self.note_refusal(was_refused);
         let mute = if self.speaks { self.mouth.failed.as_deref() } else { Some("the operator has muted you") };
         let before = self.acts.len();
         (self.runner.trackers, self.runner.playing) = (self.companion.trackers, self.companion.engine.playing());
@@ -664,6 +668,17 @@ impl Brain {
         self.mouth.tick(voice);
     }
 
+    fn is_game_refused(&self) -> bool {
+        matches!(self.companion.ended, Some((_, Outcome::Refused)))
+    }
+
+    /// Says that the robot has refused the game, if it had not before.
+    fn note_refusal(&mut self, was_refused: bool) {
+        if let Some((play, how @ Outcome::Refused)) = self.companion.ended.filter(|_| !was_refused) {
+            self.log.add(Who::Note, format!("The game \"{}\" is over: {}.", play.name(), how.words()));
+        }
+    }
+
     /// What the duck does by itself in this frame.
     fn live(&mut self, now: &Now, voice: &Voice) {
         let around = Around {
@@ -675,12 +690,9 @@ impl Brain {
             is_walked: self.runner.walks(),
             settles: self.runner.settles(now.at),
         };
-        let refused = |companion: &Companion| companion.ended.filter(|(_, how)| *how == Outcome::Refused);
-        let before = refused(&self.companion);
+        let was_refused = self.is_game_refused();
         let cue = self.companion.tick(now, &around, &mut self.acts);
-        if let Some((play, how)) = refused(&self.companion).filter(|_| before.is_none()) {
-            self.log.add(Who::Note, format!("The game \"{}\" is over: {}.", play.name(), how.words()));
-        }
+        self.note_refusal(was_refused);
         let Some(cue) = cue else { return };
         let (words, call) = cue.words();
         if now.duck.source == DuckSource::Sim {
@@ -940,7 +952,9 @@ mod tests {
 
     #[test]
     fn a_game_that_cannot_begin_is_not_told_as_started() {
-        for refuses in [true, false] {
+        // The last one arrives in the very frame that would tell of the start.
+        for refused_at in [Some(3), Some(36), None] {
+            let refuses = refused_at.is_some();
             let (mut brain, script, mut duck, mut voice) = brain();
             (duck.source, duck.session) = (DuckSource::LiveLink, 1);
             brain.follow(&duck, None);
@@ -948,11 +962,15 @@ mod tests {
             script.told();
             script.says([call("dance_party", &[]), done(1)]);
             for frame in 0..60 {
-                brain.tick(&now(f64::from(frame) / 60., &duck), &mut voice);
-                if refuses && frame == 3 {
+                if refused_at == Some(frame) {
+                    assert_eq!(script.told(), [], "nothing is told yet");
                     duck.notice = crate::types::Notice::Refused(crate::link::kind::HEAD);
                 }
+                brain.tick(&now(f64::from(frame) / 60., &duck), &mut voice);
             }
+            let mut log = String::new();
+            brain.take_log(&mut log);
+            assert_eq!(log.matches("is over").count(), usize::from(refuses), "{log}");
             assert_eq!((script.told(), brain.companion.engine.playing().is_some()), (vec![Told::Answer(vec![refuses])], !refuses));
         }
     }

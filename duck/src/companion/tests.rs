@@ -116,6 +116,9 @@ impl Room {
         let (sin, cos) = self.heading.sin_cos();
         self.at = [self.at[0] + self.walk[0] * cos * DT, self.at[1] + self.walk[0] * sin * DT];
         self.heading += self.walk[2] * DT;
+        if self.duck.mode.is_balancing() {
+            self.duck.mode = if self.walk == [0.; 3] { DuckMode::Stand } else { DuckMode::Walk };
+        }
         if self.objects.is_some() && (self.time * 60.).round() as u32 % 10 == 0 {
             self.duck.notice = self.says;
         }
@@ -143,7 +146,7 @@ impl Room {
 /// A duck that stands on a floor it sees, with nobody around.
 fn inputs() -> CompanionInputs {
     CompanionInputs {
-        e_stop: false, in_hand: false, fallen: false, rising: false, can_rise: true, balancing: true, is_busy: false, lean_rad: 0., place: [0.; 2], heading: 0.,
+        e_stop: false, in_hand: false, fallen: false, rising: false, can_rise: true, balancing: true, is_busy: false, is_walking: true, lean_rad: 0., place: [0.; 2], heading: 0.,
         torso: [1., 0., 0., 0.], head_at: [0.02, 0., 0.22], feet: [[0.05, 0.03], [0.05, -0.03]], is_stock_body: false,
         gait: Gait { cruise: 0.1, slow: 0.06, turn: 0.6 }, person: None, ball: None, ground: Ground { floor: true, ..Ground::default() }, listening: false,
         thinking: false, speech: None, shown: false, beat: None,
@@ -453,6 +456,18 @@ fn it_backs_off_from_the_ball_only_over_floor_it_has_walked() {
             out.ended
         });
         assert_eq!(ended, Some((Play::KickBall, Outcome::GaveUp)));
+    }
+    // Told to walk, it does something else, or it has turned since: nothing it knows is behind it.
+    let turned = |i, heading: f32| CompanionInputs { heading, place: [0.03 - 0.03 * heading.cos(), 0.03 - 0.03 * heading.sin()], ..i };
+    for (approach, heading, may) in [
+        (CompanionInputs { is_busy: true, ..at(0.6) }, 0., false), (CompanionInputs { is_walking: false, ..at(0.6) }, 0., false),
+        (at(0.6), 0.1, true), (at(0.6), 0.5, false), (at(0.6), -0.5, false),
+    ] {
+        let mut engine = awake();
+        engine.play(Play::KickBall);
+        assert!((0..100).map(|_| engine.step(STEP_S, &approach).walk[0]).last().unwrap() > 0.05);
+        let back = (0..100).any(|_| engine.step(STEP_S, &turned(at(0.03), heading)).walk[0] < 0.);
+        assert_eq!(back, may, "{heading} {} {}", approach.is_busy, approach.is_walking);
     }
     // The ball rolls on to its other side: it turns there, and does not coast backwards.
     let mut engine = awake();
@@ -776,6 +791,27 @@ fn a_kick_that_the_simulator_refuses_is_not_tried_again() {
         let mut room = Room::new();
         (room.duck.ball, room.objects) = ([0.5, 0.05, BALL_RADIUS_M], Some(notice));
         assert_eq!((room.play(Play::KickBall, 60), room.skills.len()), (Some(Outcome::Refused), 1), "{notice:?}");
+    }
+}
+
+#[test]
+fn what_the_duck_refuses_after_it_took_the_kick_is_no_refusal_of_it() {
+    use SkillRequest::{KickLeft, KickRight, Roulade};
+    // Frames after the kick; it is given 0.3 s to be refused.
+    for (after, notice, ends) in [
+        (6, Notice::NeedsPolicy(KickLeft), true), (6, Notice::MustStand, true), (6, Notice::Busy(Roulade), true),
+        (6, Notice::NeedsPolicy(KickRight), false), (6, Notice::NeedsPolicy(Roulade), false),
+        (30, Notice::NeedsPolicy(KickLeft), false), (30, Notice::MustStand, false), (30, Notice::Busy(Roulade), false),
+    ] {
+        let mut room = Room::new();
+        room.duck.ball = [0.5, 0.05, BALL_RADIUS_M];
+        room.companion.begin(Play::KickBall);
+        assert!((0..60 * 60).any(|_| { room.frame(); !room.skills.is_empty() }));
+        assert_eq!(room.skills, [KickLeft]);
+        (0..after).for_each(|_| room.frame());
+        room.duck.notice = notice;
+        (0..60).for_each(|_| room.frame());
+        assert_eq!(room.companion.ended, ends.then_some((Play::KickBall, Outcome::Refused)), "{after} {notice:?}");
     }
 }
 

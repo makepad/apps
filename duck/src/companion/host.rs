@@ -83,9 +83,10 @@ struct Sent {
     beak: f32,
     /// The walk; all 0 while it stands.
     drive: [f32; 3],
-    /// Since when it walks, and the last kick, in this game.
+    /// Since when it walks in this game.
     walk: Option<Asked>,
-    kick: Option<Asked>,
+    /// The last kick, until the duck has had its time to object.
+    kick: Option<(Asked, SkillRequest)>,
     drive_due: f64,
     lamp_due: f64,
     /// The lamp as it was before the dance.
@@ -135,7 +136,7 @@ impl Companion {
 
     /// Whether the duck may still object to a kick: another command now would wipe that out.
     pub fn settles(&self, at: f64) -> bool {
-        self.sent.kick.is_some_and(|kick| kick.settles(at))
+        self.sent.kick.is_some_and(|(kick, _)| kick.settles(at))
     }
 
     /// The operator moves the duck, or cuts its power: it is not got up against their will.
@@ -173,32 +174,23 @@ impl Companion {
         }
     }
 
-    /// One frame: as many steps as are due, then what came of them. Returns what the duck wants to say.
-    pub fn tick(&mut self, now: &Now, around: &Around, acts: &mut Vec<Act>) -> Option<Cue> {
+    /// Ends the game if the duck, as it is in this frame, or the operator does not let it go on; also before
+    /// anybody is told how the game goes. Returns whether the companion may move the duck now.
+    pub fn check(&mut self, now: &Now, acts: &mut Vec<Act>) -> bool {
         let duck = now.duck;
-        let passed = (now.at - self.at.replace(now.at).unwrap_or(now.at)).max(0.);
-        // Also while it rests: what was seen before that must not count as new afterwards.
-        self.grow_old(passed as f32);
-        if duck.tof_status.iter().any(|status| *status != TOF_NO_TARGET) {
-            self.has_tof = Some(duck.session);
-        }
-        self.leaves_it &= duck.fallen || !duck.mode.is_balancing();
         let is_there = duck.source == DuckSource::Sim || duck.connected;
         if now.stopped || duck.operator_stop != OperatorStop::None || is_stopped(duck) || !is_there {
             if self.engine.is_awake() || self.engine.playing().is_some() {
                 self.sleep();
             }
-            return None;
+            return false;
         }
         if now.paused {
-            return None;
+            return false;
         }
-        if now.hands || around.is_walked {
+        if now.hands {
             // Whoever walks the duck has replaced this stick already.
             self.stop();
-        }
-        if around.loudness.is_none() {
-            self.beat = BeatTracker::default();
         }
         if duck.session != self.refused.0 {
             self.refused = (duck.session, [false; 4]);
@@ -211,6 +203,29 @@ impl Companion {
             if self.halts() {
                 acts.push(Act::Send(UiCmd::Drive(Stick::now([0.; 3], duck.session))));
             }
+        }
+        true
+    }
+
+    /// One frame: as many steps as are due, then what came of them. Returns what the duck wants to say.
+    pub fn tick(&mut self, now: &Now, around: &Around, acts: &mut Vec<Act>) -> Option<Cue> {
+        let duck = now.duck;
+        let passed = (now.at - self.at.replace(now.at).unwrap_or(now.at)).max(0.);
+        // Also while it rests: what was seen before that must not count as new afterwards.
+        self.grow_old(passed as f32);
+        if duck.tof_status.iter().any(|status| *status != TOF_NO_TARGET) {
+            self.has_tof = Some(duck.session);
+        }
+        self.leaves_it &= duck.fallen || !duck.mode.is_balancing();
+        if around.is_walked {
+            // A tool has replaced this stick already.
+            self.stop();
+        }
+        if !self.check(now, acts) {
+            return None;
+        }
+        if around.loudness.is_none() {
+            self.beat = BeatTracker::default();
         }
         if self.settles(now.at) {
             // It stands still for this. Its poses go on from where they are: a jump could topple it.
@@ -271,7 +286,7 @@ impl Companion {
                 send(Motion::Beak(open));
             }
             if let Some(skill) = skill {
-                *kick = Some(asked);
+                *kick = Some((asked, skill));
                 send(Motion::Skill(skill));
             }
         } else if let Some(skill) = skill.filter(|skill| *skill == SkillRequest::StandUp && !around.settles) {
@@ -314,8 +329,12 @@ impl Companion {
         let [no_head, ..] = self.refused.1;
         let no_walk = duck.notice == Notice::Refused(kind::DRIVE);
         let no_walk = self.sent.walk.as_mut().is_some_and(|walk| walk.is_refused(now.at, duck.notice, no_walk));
-        let no_kick = matches!(duck.notice, Notice::Refused(kind::SKILL) | Notice::NeedsPolicy(SkillRequest::KickLeft | SkillRequest::KickRight) | Notice::MustStand | Notice::Busy(_));
-        let no_kick = self.sent.kick.as_mut().is_some_and(|kick| kick.is_refused(now.at, duck.notice, no_kick));
+        let no_kick = self.sent.kick.as_mut().is_some_and(|(kick, skill)| {
+            let says_no = matches!(duck.notice, Notice::Refused(kind::SKILL) | Notice::MustStand | Notice::Busy(_)) || duck.notice == Notice::NeedsPolicy(*skill);
+            kick.is_refused(now.at, duck.notice, says_no)
+        });
+        // Nobody objected in time: what the duck refuses from now on is something else.
+        self.sent.kick.take_if(|(kick, _)| !kick.settles(now.at));
         (no_head || no_walk || no_kick).then_some(Outcome::Refused)
     }
 
@@ -356,6 +375,7 @@ impl Companion {
             can_rise: fell_in_sim(duck) && !self.leaves_it && duck.recovery != FallRecoveryBadge::Parked && duck.recovery != FallRecoveryBadge::Falling,
             balancing: duck.mode.is_balancing(),
             is_busy: duck.skill.is_some(),
+            is_walking: duck.mode == DuckMode::Walk,
             lean_rad: tilt(quat),
             place,
             heading,

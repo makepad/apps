@@ -32,6 +32,8 @@ const KICK_GAP_M: f32 = 0.03;
 const KICK_OFF_M: f32 = 0.018;
 /// It has no eyes behind: at most this far back, over floor that it has just walked, m.
 const BACK_MOST_M: f32 = 0.08;
+/// Turned further than this from the way it came, rad, the floor behind it is another.
+const BACK_TURN: f32 = 0.3;
 /// It waits this long for a safe moment to kick, s.
 const KICK_WAITS_S: f32 = 3.;
 /// A ball that moved this far was hit, m.
@@ -143,8 +145,9 @@ pub struct Game {
     edge_s: f32,
     blind_s: f32,
     blocked_s: f32,
-    /// How far back the floor is known, m.
+    /// How far back the floor is known, m, and which way it was heading over it.
     back_m: f32,
+    back_heading: f32,
     has_seen: bool,
     foot: usize,
     kicks: u8,
@@ -156,7 +159,7 @@ impl Game {
     pub fn new(play: Play) -> Self {
         Self {
             play, phase: Phase::Search, phase_s: 0., all_s: 0., search_s: 0., turn_from: 0., side: 1., turns: false, detour_m: 0., edge_s: 0., blind_s: 0.,
-            blocked_s: 0., back_m: 0., has_seen: false, foot: 0, kicks: 0, ball_was: [0.; 2], dance: Dance::default(),
+            blocked_s: 0., back_m: 0., back_heading: 0., has_seen: false, foot: 0, kicks: 0, ball_was: [0.; 2], dance: Dance::default(),
         }
     }
 
@@ -169,6 +172,9 @@ impl Game {
 
     pub fn step(&mut self, i: &CompanionInputs, seconds: f32) -> Wish {
         (self.phase_s, self.all_s) = (self.phase_s + seconds, self.all_s + seconds);
+        if wrap(i.heading - self.back_heading).abs() > BACK_TURN {
+            self.back_m = 0.;
+        }
         let mut wish = match self.play {
             Play::ComeOver | Play::FollowMe => self.join(i, seconds),
             Play::KickBall => self.kick(i, seconds),
@@ -180,9 +186,14 @@ impl Game {
         wish
     }
 
-    /// The duck was told to walk forward so fast, after all that held it back: that floor is known.
-    pub fn went(&mut self, forward: f32, seconds: f32) {
-        self.back_m = (self.back_m + forward.max(0.) * seconds).min(BACK_MOST_M);
+    /// The duck walks forward so fast, after all that held it back: that floor is known.
+    pub fn went(&mut self, forward: f32, heading: f32, seconds: f32) {
+        let ahead = forward.max(0.) * seconds;
+        if ahead > 0. {
+            self.back_m = (self.back_m + ahead).min(BACK_MOST_M);
+            // The mean over that floor, so that a bend on the way there counts by its share.
+            self.back_heading += wrap(heading - self.back_heading) * (ahead / self.back_m).min(1.);
+        }
     }
 
     /// Looks around, then turns on the spot and looks around again.

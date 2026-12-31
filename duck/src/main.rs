@@ -390,6 +390,12 @@ impl App {
         match command {
             UiCmd::Head(head) => head.into_iter().enumerate().for_each(|(i, rad)| set(i, rad.to_degrees())),
             UiCmd::BodyPose([height, roll, pitch]) => [height * 1e3, roll.to_degrees(), pitch.to_degrees()].into_iter().enumerate().for_each(|(i, value)| set(4 + i, value)),
+            UiCmd::Flashlight(rgb) => {
+                // Any colour is possible: the nearest one is shown, and Off only for a dark lamp.
+                let far = |i: &usize| LAMP[*i].iter().zip(rgb).map(|(a, b)| u32::from(a.abs_diff(b)).pow(2)).sum::<u32>();
+                let i = if rgb == LAMP[0] { 0 } else { (1..LAMP.len()).min_by_key(far).unwrap_or(0) };
+                self.ui.segmented_control(cx, ids!(lamp)).set_selected(cx, i);
+            }
             _ => {}
         }
     }

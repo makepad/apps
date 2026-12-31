@@ -100,7 +100,7 @@ impl Frame {
 }
 
 /// The unnamed solution object of the curve solves here.
-use crate::geom::solution_array::ObjRef as Unnamed;
+use crate::surface::surface::p4::NoObject as Unnamed;
 
 /// A stretch `[lo, hi]` of `curve` lying on copy `n` of `other`; `other_lo` and `other_hi` are
 /// the matching parameters of `other`.
@@ -660,4 +660,4 @@ impl Section {
 #[cfg(test)]
 #[path = "overlap_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0041, T1.

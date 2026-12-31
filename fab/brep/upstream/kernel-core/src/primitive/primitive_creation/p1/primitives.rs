@@ -2311,4 +2311,4 @@ fn swept_face_not_made(e: SolidError) -> SolidError {
 #[cfg(test)]
 #[path = "primitives_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, T1.

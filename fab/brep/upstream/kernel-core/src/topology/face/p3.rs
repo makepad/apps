@@ -4147,4 +4147,4 @@ fn edge_box(k: &Kernel, b: &Brep, e: EdgeId) -> Option<Extent3d> {
 #[allow(clippy::unwrap_used)]
 #[path = "p3_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, T1.

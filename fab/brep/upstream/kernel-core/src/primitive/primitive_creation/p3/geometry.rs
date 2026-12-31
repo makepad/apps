@@ -380,4 +380,4 @@ pub fn prepare_curve_sweep(
 #[cfg(test)]
 #[path = "geometry_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, T1.

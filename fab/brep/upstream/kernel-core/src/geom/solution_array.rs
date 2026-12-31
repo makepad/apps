@@ -118,7 +118,7 @@ use crate::blend::fillet_section::interval::{round_down, round_up};
 use crate::error::{Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::object;
-use crate::geom::tree::NodeId;
+use crate::geom::tree::{NodeId, TreeNode};
 use crate::limits::try_reserve_total;
 use crate::math::{max3, Point3, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQRT};
 
@@ -557,6 +557,10 @@ pub struct ObjRef {
 }
 
 const _: () = assert!(size_of::<ObjRef>() <= 24);
+// A solution carries MAX_TREES handles and a tree node one: a solve that names nothing
+// takes the zero-sized `surface::surface::p4::NoObject`, whose records are asserted there.
+const _: () = assert!(size_of::<Solution<ObjRef>>() <= 448);
+const _: () = assert!(size_of::<TreeNode<ObjRef>>() <= 176);
 
 impl ObjRef {
     /// Curve `id` with its natural interval.
@@ -1880,6 +1884,33 @@ impl<O: SolutionObject> SolutionArray<O> {
         out
     }
 
+    /// The solutions with every object replaced by `name` of it.
+    pub(crate) fn map_objects<P: SolutionObject>(
+        self,
+        name: impl Fn(O) -> P,
+    ) -> SolutionArray<P> {
+        SolutionArray {
+            data: self
+                .data
+                .into_iter()
+                .map(|s| Solution {
+                    solution_type: s.solution_type,
+                    num_variables: s.num_variables,
+                    start: s.start,
+                    end: s.end,
+                    num_objects: s.num_objects,
+                    objects: s.objects.map(|o| o.map(&name)),
+                    nodes: s.nodes,
+                    contact: s.contact,
+                    unique: s.unique,
+                    shared_contact: s.shared_contact,
+                    limit_root: s.limit_root,
+                })
+                .collect(),
+            side_record: self.side_record,
+        }
+    }
+
     /// Appends `solution`; returns its index (`Add`).
     pub fn add(&mut self, solution: &Solution<O>) -> usize {
         let index = self.data.len();
@@ -2140,4 +2171,4 @@ fn bad_index(operation: &'static str) -> SolidError {
 #[cfg(test)]
 #[path = "solution_array_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, T1.

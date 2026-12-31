@@ -109,7 +109,9 @@ use crate::geom::extent2d::Extent2d;
 use crate::geom::geom_utility::p1::line_closest_point;
 use crate::geom::geom_utility::p2::ContinuityType;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
-use crate::geom::solution_array::{ObjectKind, Solution, SolutionObject, SolutionType};
+use crate::geom::solution_array::{
+    ObjRef, ObjectKind, SolutionEnd, SolutionObject, SolutionType,
+};
 use crate::geom::tol::is_zero;
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::{Point3, Vec3};
@@ -213,8 +215,11 @@ const fn side(from_left: bool) -> Side {
     }
 }
 
-/// The objects of the curve solves (no solution keeps one).
-use crate::geom::solution_array::ObjRef as NoObject;
+/// The objects of the unnamed solves (no solution keeps one).
+use crate::surface::surface::p4::NoObject;
+
+/// The object the global point solves name: a curve, whose parameter range they cannot read.
+const SOLVE_OBJECT: ObjRef = ObjRef::plain(ObjectKind::Curve, 0);
 
 // ---- callees that dispatch on the surface kind ------------------------------------------
 
@@ -258,14 +263,14 @@ fn surface_local_point_solve(
         point,
         guess,
     )?;
-    Ok((r.found, start_uv(&r.solution)))
+    Ok((r.found, start_uv(&r.solution.start)))
 }
 
 /// The UV point of a surface solution's start parameters.
-fn start_uv(s: &Solution<NoObject>) -> Point2 {
+fn start_uv(start: &SolutionEnd) -> Point2 {
     Point2::new(
-        s.start.parameters.first().copied().unwrap_or(0.0),
-        s.start.parameters.get(1).copied().unwrap_or(0.0),
+        start.parameters.first().copied().unwrap_or(0.0),
+        start.parameters.get(1).copied().unwrap_or(0.0),
     )
 }
 
@@ -284,9 +289,9 @@ fn surface_global_point_solve(
     max_drop_dist: Option<f64>,
     requested: SolutionRequested,
 ) -> Result<Vec<Point2>> {
-    let sols = surface.global_point_solve_point_test_off::<NoObject>(
+    let sols = surface.global_point_solve_point_test_off::<ObjRef>(
         k,
-        Some(NoObject::plain(ObjectKind::Curve, 0)),
+        Some(SOLVE_OBJECT),
         uv_domain,
         op,
         point,
@@ -294,7 +299,7 @@ fn surface_global_point_solve(
         max_drop_dist,
         requested,
     )?;
-    Ok(sols.as_slice().iter().map(start_uv).collect())
+    Ok(sols.as_slice().iter().map(|s| start_uv(&s.start)).collect())
 }
 
 /// [`surface_global_point_solve`] with why an empty answer is empty
@@ -310,9 +315,9 @@ fn surface_global_point_solve_answer(
     max_drop_dist: Option<f64>,
     requested: SolutionRequested,
 ) -> Result<(Vec<Point2>, EmptyAnswer)> {
-    let (sols, answer) = surface.global_point_solve_point_test_off_answer::<NoObject>(
+    let (sols, answer) = surface.global_point_solve_point_test_off_answer::<ObjRef>(
         k,
-        Some(NoObject::plain(ObjectKind::Curve, 0)),
+        Some(SOLVE_OBJECT),
         uv_domain,
         op,
         point,
@@ -320,7 +325,7 @@ fn surface_global_point_solve_answer(
         max_drop_dist,
         requested,
     )?;
-    Ok((sols.as_slice().iter().map(start_uv).collect(), answer))
+    Ok((sols.as_slice().iter().map(|s| start_uv(&s.start)).collect(), answer))
 }
 
 /// The foot `FindBoundaryStartPoints` takes from the drop of the point just past a
@@ -2521,4 +2526,4 @@ impl<'s> SurfaceTrace<'s> for SurfaceDropCurve<'s> {
 #[cfg(test)]
 #[path = "surface_drop_curve_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0036, T1.

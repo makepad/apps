@@ -2962,4 +2962,4 @@ pub(crate) fn band_breaks_through_the_part_cached(
 #[cfg(test)]
 #[path = "band_cuts_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0038, T1.

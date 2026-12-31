@@ -206,7 +206,7 @@ use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::object::{self, ObjectRef};
-use crate::geom::solution_array::{ObjectKind, SolutionEnd};
+use crate::geom::solution_array::SolutionEnd;
 use crate::geom::tol::{
     xsect_tol3d, xsect_tol_3d_from_zones, zone_tol3d, zone_tol_3d, SmallTopoType, UNINIT_TOL,
     ZONE_TOL_3D,
@@ -2760,7 +2760,7 @@ fn face_point_test_on(b: &Brep, f: FaceId, surface: &Surface) -> Result<bool> {
 
 /// The solution handle of the volume point solve, whose solutions never leave
 /// [`volume_global_point_solve`].
-use crate::geom::solution_array::ObjRef as VolumeHandle;
+use crate::surface::volume::p2::NoHandle as VolumeHandle;
 
 /// `SmVolume::GlobalPointSolve(point, bFoundAnswer, solutions, &domain)` (compounding,
 /// the default): the start of the first solution when one was found. A found answer
@@ -2772,7 +2772,7 @@ fn volume_global_point_solve(
     param_domain: &Extent3d,
 ) -> Result<Option<SolutionEnd>> {
     let (found, solutions) =
-        volume.global_point_solve(k, point, Some(param_domain), true, VolumeHandle::plain(ObjectKind::Volume, 0))?;
+        volume.global_point_solve(k, point, Some(param_domain), true, VolumeHandle)?;
     if !found {
         return Ok(None);
     }
@@ -3016,4 +3016,4 @@ pub const fn space_unbend_is_kind_of(t: i64) -> bool {
 #[cfg(test)]
 #[path = "point_class_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, T1.

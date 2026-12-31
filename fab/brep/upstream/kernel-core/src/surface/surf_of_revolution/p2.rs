@@ -106,7 +106,7 @@ pub(crate) fn not_within_tolerance(operation: &'static str) -> SolidError {
 }
 
 /// The solution object of solves whose solutions name no object.
-use crate::geom::solution_array::ObjRef as NoHandle;
+use crate::surface::surface::p4::NoObject as NoHandle;
 
 /// The outputs of [`SurfOfRevolution::step_inversion_with_outputs`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1404,4 +1404,4 @@ impl SurfOfRevolution {
 #[cfg(test)]
 #[path = "p2_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, T1.

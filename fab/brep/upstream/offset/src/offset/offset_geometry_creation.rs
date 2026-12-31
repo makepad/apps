@@ -12905,4 +12905,4 @@ fn runs_round_same_side<O: ClassObject + SolutionObject>(
 #[cfg(test)]
 #[path = "offset_geometry_creation_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0040, T1.

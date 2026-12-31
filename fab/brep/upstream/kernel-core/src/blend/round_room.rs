@@ -198,3 +198,4 @@ pub fn rounds_cross(k: &Kernel, b: &Brep, made: &[FaceId]) -> Result<()> {
 #[cfg(test)]
 #[path = "round_room_tests.rs"]
 mod tests;
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035.

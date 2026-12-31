@@ -2463,7 +2463,7 @@ pub fn is_grazing_intersection(
 
 /// A solution handle naming nothing (the curve/curve solutions of
 /// `CoincidenceCheck` only use their parameters).
-use crate::geom::solution_array::ObjRef as NoObject;
+use crate::surface::surface::p4::NoObject;
 
 /// The uv of parameter `t` on boundary `index` of `domain` (0: v min, 1: u max,
 /// 2: v max, 3: u min) and the inward binormal of that boundary.
@@ -2634,4 +2634,4 @@ impl crate::geom::content::Content for Plane {
 #[cfg(test)]
 #[path = "p1_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, T1.

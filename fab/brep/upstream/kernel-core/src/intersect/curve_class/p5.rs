@@ -91,7 +91,7 @@ use crate::nurbs::b_spline_curve::BoundingBoxRequest;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::math::NOW;
 use crate::surface::surface::{Surface, SurfaceKind};
-use crate::topology::Brep;
+use crate::topology::{Brep, VertexId};
 use crate::EntityRef;
 
 /// Mutable access to what classification handles name, for the edits upstream makes
@@ -234,7 +234,7 @@ impl<O: ClassObject, G: ClassGeometryMut<O>> Access<O> for Mutable<'_, G> {
     }
 }
 
-use crate::geom::solution_array::ObjRef as NoObject;
+use crate::surface::surface::p4::NoObject;
 #[derive(Clone, Copy)]
 enum PairLink {
     Metadata,
@@ -2140,10 +2140,12 @@ trait EdgeEndSite {
     fn edge_interval(&self) -> Result<Extent1d>;
     /// The zone tolerance of the edge.
     fn edge_zone(&self, k: &Kernel) -> Result<f64>;
-    /// The B-rep edge (`upstream` names the call an adapter without one defers).
-    fn brep_edge(&self, upstream: &'static str) -> Result<(&Brep, crate::topology::EdgeId)>;
-    /// Makes `vertex` of the edge's B-rep the vertex being checked: its zone tolerance.
-    fn enter_vertex(&mut self, k: &Kernel, vertex: crate::topology::VertexId) -> Result<f64>;
+    /// `pEdge->GetStartVertex()`.
+    fn start_vertex(&self) -> Result<Option<VertexId>>;
+    /// Makes the edge's vertex at one end the vertex being checked: its zone tolerance.
+    /// The end is `start` (`pEdge->GetStartVertex()`), or with `other` the vertex across
+    /// from it (`pEdge->GetOtherVertex(start)`).
+    fn enter_vertex(&mut self, k: &Kernel, start: Option<VertexId>, other: bool) -> Result<f64>;
     /// Raises the vertex's tolerance to `tol` when the classification allows it.
     fn raise_vertex(&mut self, tol: f64) -> Result<()>;
     /// The classification curve.
@@ -2192,12 +2194,20 @@ impl<O: ClassObject, A: Access<O>> EdgeEndSite for SnapSite<'_, O, A> {
     fn edge_zone(&self, k: &Kernel) -> Result<f64> {
         object_zone_tol_3d(k, self.access.geometry(), Some(self.edge))
     }
-    fn brep_edge(&self, upstream: &'static str) -> Result<(&Brep, crate::topology::EdgeId)> {
-        super::p7::edge_of(self.access.geometry(), self.edge, upstream)
-    }
-    fn enter_vertex(&mut self, k: &Kernel, vertex: crate::topology::VertexId) -> Result<f64> {
+    fn start_vertex(&self) -> Result<Option<VertexId>> {
         let geometry = self.access.geometry();
-        let (eb, _) = super::p7::edge_of(geometry, self.edge, "SmEdge::GetOtherVertex")?;
+        let (eb, e) = super::p7::edge_of(geometry, self.edge, "SmEdge::GetStartVertex")?;
+        crate::topology::edge::start_vertex(eb, e)
+    }
+    fn enter_vertex(&mut self, k: &Kernel, start: Option<VertexId>, other: bool) -> Result<f64> {
+        let geometry = self.access.geometry();
+        let (eb, e) = super::p7::edge_of(geometry, self.edge, "SmEdge::GetOtherVertex")?;
+        let vertex = if other {
+            crate::topology::edge::other_vertex(eb, e, start)?
+        } else {
+            start
+        };
+        let vertex = vertex.ok_or_else(|| missing_defect(OP, EDGE_NO_VERTEX))?;
         let vtx = geometry
             .topology_handle_in(eb, EntityRef::Vertex(vertex))
             .ok_or(SolidError::invalid_input(OP, "vertex without handle"))?;
@@ -2300,8 +2310,7 @@ fn snap_to_edge_end(
     let edge_curve = site.edge_curve()?;
     let param = start.param(1)?;
     let edge_dom = site.edge_interval()?;
-    let (eb, e) = site.brep_edge("SmEdge::GetStartVertex")?;
-    let start_vertex = crate::topology::edge::start_vertex(eb, e)?;
+    let start_vertex = site.start_vertex()?;
     let edge_zone = site.edge_zone(k)?;
     let param_xsect_tol = map_to_1d_on_curve(k, xsect_tol, edge_dom.min(), edge_curve)?;
 
@@ -2315,14 +2324,7 @@ fn snap_to_edge_end(
         if !near {
             continue;
         }
-        let (eb, e) = site.brep_edge("SmEdge::GetOtherVertex")?;
-        let vertex = if at_end {
-            crate::topology::edge::other_vertex(eb, e, start_vertex)?
-        } else {
-            start_vertex
-        };
-        let vertex = vertex.ok_or_else(|| missing_defect(OP, EDGE_NO_VERTEX))?;
-        let mut vtx_zone = site.enter_vertex(k, vertex)?;
+        let mut vtx_zone = site.enter_vertex(k, start_vertex, at_end)?;
 
         if vtx_zone < edge_zone {
             site.raise_vertex(edge_zone)?;
@@ -2515,4 +2517,4 @@ fn vertex_end_gap(
 #[cfg(test)]
 #[path = "p5_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0036, T1.

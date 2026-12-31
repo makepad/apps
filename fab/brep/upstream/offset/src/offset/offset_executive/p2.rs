@@ -7400,4 +7400,4 @@ fn order_edgeuses_by_brep(brep: &Brep, edgeuses: &[EdgeuseId]) -> Result<Vec<Edg
 #[cfg(test)]
 #[path = "p2_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): S1, O1, patch 0020, T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): S1, O1, patch 0020, patch 0040, T1.

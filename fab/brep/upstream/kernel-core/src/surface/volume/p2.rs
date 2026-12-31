@@ -145,8 +145,15 @@ pub struct InvPoints {
     pub gaps: Vec<f64>,
 }
 
-/// The solution handle of the inverse point maps, whose solutions never leave them.
-use crate::geom::solution_array::ObjRef as NoHandle;
+/// The solution handle of the volume point solves whose solutions never leave their caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NoHandle;
+
+impl SolutionObject for NoHandle {
+    fn kind(&self) -> ObjectKind {
+        ObjectKind::Volume
+    }
+}
 
 /// A simple transform volume (the orient maps are simple `SmTransform`s).
 const fn simple(t: &Transform) -> Volume {
@@ -1259,7 +1266,7 @@ impl Volume {
         if let Some(g) = param_guess {
             solutions.set_size(1);
             if let Some(sol) = solutions.get_mut(0) {
-                match self.local_point_solve_simple(proj_point, g, sol, param_domain, NoHandle::plain(ObjectKind::Volume, 0)) {
+                match self.local_point_solve_simple(proj_point, g, sol, param_domain, NoHandle) {
                     Ok(f) => success = f,
                     Err(e) if e.is_unported_or_cancelled() => return Err(e),
                     Err(_) => {
@@ -1273,7 +1280,7 @@ impl Volume {
         // When LocalPointSolve() can't be used or fails, try GlobalPointSolve
         if !success {
             success =
-                self.global_point_solve_simple(proj_point, &mut solutions, param_domain, NoHandle::plain(ObjectKind::Volume, 0))?;
+                self.global_point_solve_simple(proj_point, &mut solutions, param_domain, NoHandle)?;
             if !status_ok {
                 success = false;
             }
@@ -1707,4 +1714,4 @@ fn read_map_type(db: &mut DatabaseReader) -> Result<i64> {
 #[cfg(test)]
 #[path = "p2_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, T1.

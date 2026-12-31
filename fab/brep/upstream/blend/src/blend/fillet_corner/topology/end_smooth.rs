@@ -627,8 +627,6 @@ impl FilletCorner {
     }
 }
 
-use crate::geom::solution_array::ObjRef as StepEdgeHit;
-
 struct StepWallCrossing {
     cap_edge_index: usize,
     side_cap_edge: EdgeId,
@@ -740,7 +738,7 @@ fn find_step_wall_crossing(
             } else {
                 continue;
             };
-            let solutions = rib_curve.global_curve_intersect::<StepEdgeHit>(
+            let solutions = rib_curve.global_curve_intersect::<NoObject>(
                 k,
                 rib_ivl,
                 &wall_b_spline,
@@ -970,4 +968,4 @@ pub(crate) fn cap_plane_through(
 #[cfg(test)]
 #[path = "end_smooth_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0038, T1.

@@ -129,7 +129,7 @@ use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_P
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
-use crate::geom::solution_array::{SolutionArray, SolutionObject};
+use crate::geom::solution_array::{ObjRef, SolutionArray, SolutionObject};
 use crate::geom::tol::zone_tol3d;
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::kernel::Kernel;
@@ -1845,7 +1845,7 @@ impl FilletBrep {
         // replacements, as upstream's do: `IdenticalSolutions` merges near-duplicates
         // within `1e-4` of the curve's interval before the `!= 1` count below
         let (ivl1, ivl2) = (c1.natural_interval(), c2.natural_interval());
-        let handle = |id: u32, ivl| Some(CurveObjectHandle::curve(id, ivl));
+        let handle = |id: u8, ivl| Some(ObjRef::from(CurveObjectHandle { id, ivl }));
         let solutions = c1.global_curve_intersect(
             k,
             &ivl1,
@@ -3430,4 +3430,4 @@ const CORNER_BLEND_EMPTY: &str = "the corner blend returned no surface and no er
 #[cfg(test)]
 #[path = "p4_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0038, T1.

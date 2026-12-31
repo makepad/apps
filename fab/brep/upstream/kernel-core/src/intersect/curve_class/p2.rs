@@ -2227,4 +2227,4 @@ fn set_uv(points: &mut [Point2], i: usize, uv: Point2) -> Result<()> {
 #[cfg(test)]
 #[path = "p2_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0036, T1.

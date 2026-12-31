@@ -809,4 +809,4 @@ fn extract(s: &mut InputStream, slot: &mut f64) {
 #[cfg(test)]
 #[path = "hyperbola_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, T1.

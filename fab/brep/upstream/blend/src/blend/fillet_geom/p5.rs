@@ -158,6 +158,7 @@ use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
+use crate::geom::solution_array::ObjRef;
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::kernel::Kernel;
 use crate::math::det;
@@ -675,11 +676,11 @@ const OP_SPLIT: &str = "blend::fillet_geom::p5::FilletBrep::update_geom_split_fa
 /// if the cache's analytic replacement keeps the B-spline's parameterisation (upstream
 /// reads the replacement's own `GetNaturalInterval()`); the 300 generated cases agree
 /// bit for bit under it.
-fn rail_solve_options(curve: &Curve) -> GlobalPointSolveOptions<'static, CurveObjectHandle> {
+fn rail_solve_options(curve: &Curve) -> GlobalPointSolveOptions<'static, ObjRef> {
     let ivl = curve.natural_interval();
     GlobalPointSolveOptions {
-        handle: Some(CurveObjectHandle::curve(0, ivl)),
-        analytic_handle: Some(CurveObjectHandle::curve(1, ivl)),
+        handle: Some(CurveObjectHandle { id: 0, ivl }.into()),
+        analytic_handle: Some(CurveObjectHandle { id: 1, ivl }.into()),
         ..GlobalPointSolveOptions::default()
     }
 }
@@ -4911,4 +4912,4 @@ const NO_DROPPED_VECTOR: &str = "the drop of one vector into the surface's UV sp
 #[cfg(test)]
 #[path = "p5_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0038, T1.

@@ -130,7 +130,7 @@ const OP_ROTATIONAL_REPS: &str = "sweep::api_brep::create_rotational_sweep_with_
 const OP_NON_MANIFOLD: &str = "sweep::api_brep::non_manifold_sweep";
 
 // The solver carries the curve domains internally when no external handles are supplied.
-use crate::geom::solution_array::ObjRef as ProfileCurve;
+use crate::surface::surface::p4::NoObject as ProfileCurve;
 
 /// How the gaps between offset profile curves are filled by a draft sweep or taper
 /// extrusion (`SmOffsetCornerType`).
@@ -1624,4 +1624,4 @@ fn sweep_curves(
 #[cfg(test)]
 #[path = "api_brep_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0018, T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0018, patch 0041, T1.

@@ -343,7 +343,7 @@ enum SmallRadius {
 const SHARP_END_CUTS: usize = 53;
 
 /// The analysed curve in the solutions of [`global_property_analysis`] (unread).
-use crate::geom::solution_array::ObjRef as SelfCurve;
+use crate::surface::surface::p4::NoObject as SelfCurve;
 
 /// `SmCurve::GlobalPropertyAnalysis` of `curve` over `domain` (no extra arguments) with
 /// minimum separation `min_sep`: whether the call returned `SM_SUCCESS` and the
@@ -3363,4 +3363,4 @@ pub fn assert_no_periodic_jump_of(
 #[cfg(test)]
 #[path = "p3_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): S4, T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): S4, patch 0035, T1.

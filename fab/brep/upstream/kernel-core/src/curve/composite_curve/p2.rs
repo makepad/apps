@@ -112,6 +112,7 @@ use super::p1::{
 const OP_SEG_READ: &str = "curve::composite_curve::p2::CompositeCurveSegment::read_from_db";
 const OP_READ: &str = "curve::composite_curve::p2::CompositeCurve::read_from_db";
 const OP_BOW: &str = "curve::composite_curve::p2::check_bow_ties";
+const OP_PIECE: &str = "curve::composite_curve::p2::piece";
 const OP_OFFSETS: &str =
     "curve::composite_curve::p2::CompositeCurve::create_offsets_of_many_curves";
 const OP_TRIM: &str = "curve::composite_curve::p2::CompositeCurve::intersect_and_trim_offsets";
@@ -296,8 +297,16 @@ impl OffsetMapAttribute {
 use crate::geom::solution_array::ObjRef as PieceHandle;
 
 /// The handle of offset `index` over `ivl`; `analytic` marks the replacement (odd ids).
-fn piece(index: usize, analytic: bool, ivl: Extent1d) -> PieceHandle {
-    PieceHandle::curve(2 * index as u32 + u32::from(analytic), ivl)
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for an `index` whose ids do not fit a handle.
+fn piece(index: usize, analytic: bool, ivl: Extent1d) -> Result<PieceHandle> {
+    u32::try_from(index)
+        .ok()
+        .and_then(|i| i.checked_mul(2))
+        .map(|id| PieceHandle::curve(id | u32::from(analytic), ivl))
+        .ok_or(SolidError::invalid_input(OP_PIECE, "too many curves for a handle"))
 }
 
 /// The cache of offset `index` from `caches` when it was built for `handle` (a
@@ -340,8 +349,8 @@ fn closest_distance(
 ) -> Result<Option<f64>> {
     let oi = orig.natural_interval();
     let opts = GlobalPointSolveOptions {
-        handle: Some(piece(index, false, oi)),
-        analytic_handle: Some(piece(index, true, oi)),
+        handle: Some(piece(index, false, oi)?),
+        analytic_handle: Some(piece(index, true, oi)?),
         ..GlobalPointSolveOptions::default()
     };
     let sols = orig.global_point_solve(
@@ -472,7 +481,7 @@ pub fn fix_bow_tie(
             property_value: Some(offset_distance),
             opt_vectors: &vectors,
             want_comb: false,
-            handle: Some(piece(0, false, ivl)),
+            handle: Some(piece(0, false, ivl)?),
         };
         let sols = ignored(offset_curve.global_property_analysis(
             k,
@@ -1346,12 +1355,12 @@ impl CompositeCurve {
                 let other_ivl = other.curve.natural_interval();
                 let opts = CurveIntersectOptions {
                     handles: [
-                        Some(piece(ii, false, curr_ivl)),
-                        Some(piece(jj, false, other_ivl)),
+                        Some(piece(ii, false, curr_ivl)?),
+                        Some(piece(jj, false, other_ivl)?),
                     ],
                     analytic_handles: [
-                        Some(piece(ii, true, curr_ivl)),
-                        Some(piece(jj, true, other_ivl)),
+                        Some(piece(ii, true, curr_ivl)?),
+                        Some(piece(jj, true, other_ivl)?),
                     ],
                     ..CurveIntersectOptions::default()
                 };
@@ -1548,4 +1557,4 @@ impl CompositeCurve {
 #[cfg(test)]
 #[path = "p2_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, T1.

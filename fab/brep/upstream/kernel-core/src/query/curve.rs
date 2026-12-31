@@ -119,3 +119,4 @@ pub fn closest_point_to_ray(
         distance: sol.start.solution_value,
     }))
 }
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035.

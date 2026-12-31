@@ -232,7 +232,7 @@ pub struct PartialCoincidence {
 }
 
 /// A solution object naming nothing (the coincidence checks here pass no objects).
-pub(super) use crate::geom::solution_array::ObjRef as NoObject;
+pub(super) use crate::surface::surface::p4::NoObject;
 
 impl<O: ClassObject> CurveClassification<O> {
     /// The point classification at interval boundary `index` (`0 ..= size()`) and its
@@ -4574,4 +4574,4 @@ impl<O: ClassObject> SeamProofs<O> {
 #[cfg(test)]
 #[path = "p7_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, T1.

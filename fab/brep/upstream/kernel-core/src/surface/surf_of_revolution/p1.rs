@@ -2640,4 +2640,4 @@ fn sweep_span_deg(span_deg: f64) -> f64 {
         span_deg
     }
 }
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, T1.

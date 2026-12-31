@@ -646,13 +646,13 @@ fn silhouette_cache(
 ) -> Result<Option<SurfaceCache<SilhouetteHandle>>> {
     let (to_handle, to_entity) = entity_handles(scene);
     let handle_of = |e| {
-        to_handle
+        let index = to_handle
             .get(&e)
-            .copied()
-            .and_then(|i: usize| i.checked_sub(ENTITY_HANDLE_BASE))
-            .and_then(|i| u32::try_from(i).ok())
+            .and_then(|i: &usize| i.checked_sub(ENTITY_HANDLE_BASE))
+            .ok_or(undefined("cache entity"))?;
+        u32::try_from(index)
             .map(|i| SilhouetteHandle::plain(ObjectKind::Surface, i))
-            .ok_or(undefined("cache entity"))
+            .map_err(|_| undefined("too many scene entities for a handle"))
     };
     let entity_of = |h: SilhouetteHandle| {
         to_entity
@@ -2075,4 +2075,4 @@ impl Hcr {
 #[cfg(test)]
 #[path = "hcr_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, T1.

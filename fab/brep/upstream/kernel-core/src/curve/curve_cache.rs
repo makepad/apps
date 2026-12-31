@@ -521,6 +521,31 @@ impl<O: Copy + PartialEq> CurveCache<O> {
         }
     }
 
+    /// Appends the next leaf span made from `bez` and its properties, returning the
+    /// Bezier for the leaf list (`OutputSegment`; `copy` is upstream's
+    /// `pSegmentBeziersMgr`: copy the Bezier out of scratch memory).
+    #[allow(clippy::too_many_arguments)] // upstream's signature
+    pub fn output_segment(
+        &mut self,
+        bez: &Nurb,
+        copy: bool,
+        max_length: f64,
+        max_chord_height_squared: f64,
+        max_turning_angle_deg: f64,
+        left_continuity: ContinuityType,
+        right_continuity: ContinuityType,
+    ) -> Nurb {
+        self.spans.output_segment(
+            bez,
+            copy,
+            max_length,
+            max_chord_height_squared,
+            max_turning_angle_deg,
+            left_continuity,
+            right_continuity,
+        )
+    }
+
     /// This cache in another handle space, naming the curve `handle` (not upstream; see
     /// [`crate::curve::curve::p5::make_curve_cache`]): what a build with `handle` gives,
     /// since the handle is only stored. `None` when the tree names other objects.
@@ -750,9 +775,7 @@ impl CurveSpans {
             .ok_or_else(|| invalid(OP_TESS, "continuity index out of range"))
     }
 
-    /// Appends the next leaf span made from `bez` and its properties, returning the
-    /// Bezier for the leaf list (`OutputSegment`; `copy` is upstream's
-    /// `pSegmentBeziersMgr`: copy the Bezier out of scratch memory).
+    /// [`CurveCache::output_segment`].
     fn output_segment(
         &mut self,
         bez: &Nurb,
@@ -1969,4 +1992,4 @@ impl EvalFunction for FindCurveDistanceExtrema<'_> {
 #[cfg(test)]
 #[path = "curve_cache_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0036, T1.

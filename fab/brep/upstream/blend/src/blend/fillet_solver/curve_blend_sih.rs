@@ -941,4 +941,4 @@ pub(crate) fn inherit_executive_handler(
 #[cfg(test)]
 #[path = "curve_blend_sih_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0038, T1.

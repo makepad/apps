@@ -1323,4 +1323,13 @@
         assert_eq!(edges, vec![first], "a crossing curve is not taken");
     }
 
+    #[test]
+    fn a_curve_object_handle_keeps_its_name_in_a_solve() {
+        let ivl = Extent1d::from_min_max(2.0, 5.0);
+        let handle = CurveObjectHandle { id: 3, ivl };
+        let named = ObjRef::from(handle);
+        assert_eq!((named.id(), named.kind()), (3, handle.kind()));
+        assert_eq!(named.natural_interval(), handle.natural_interval());
+    }
+
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

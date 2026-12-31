@@ -2675,4 +2675,4 @@ pub(super) fn containment_curved(fill: &Fill, faces: &[Face], convex: bool) -> R
 #[cfg(test)]
 #[path = "curved_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0037, T1.

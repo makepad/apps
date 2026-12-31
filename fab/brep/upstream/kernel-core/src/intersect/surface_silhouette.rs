@@ -69,7 +69,7 @@ use crate::geom::global_solver::{Branch, GlobalSolver};
 use crate::geom::local_solve1d::{EvalFunction, FunctionValue, LocalSolve1d};
 use crate::geom::polar_box::PolarBox;
 use crate::geom::pseudo_box::PseudoBox;
-use crate::geom::solution_array::{SolutionArray, SolutionObject};
+use crate::geom::solution_array::{ObjRef, SolutionArray, SolutionObject};
 use crate::geom::tol::are_same;
 use crate::geom::tree::{AuxDataType, NodeData, SurfaceAux};
 use crate::geom::vector2d::{Point2, Vec2};
@@ -356,7 +356,7 @@ impl<'s> SurfaceSilhouette<'s> {
         };
         let curve = boundary;
         // the solutions name the curve (its cache tree's owner)
-        opts.handle = Some(BoundaryCurve::curve(0, curve.natural_interval()));
+        opts.handle = Some(ObjRef::curve(0, curve.natural_interval()));
         let analysis = curve.global_property_analysis(
             k,
             interval,
@@ -364,7 +364,9 @@ impl<'s> SurfaceSilhouette<'s> {
             self.base.approx_tol_3d,
             &opts,
         )?;
-        Ok(analysis.solutions)
+        Ok(analysis.solutions.map_objects(|curve| BoundaryCurve {
+            natural_interval: curve.natural_interval(),
+        }))
     }
 
     /// `ComputePointValues`: fills `pnt` with the surface point and derivatives at
@@ -1198,4 +1200,4 @@ impl EvalFunction for FindSilSingEfo<'_> {
 #[cfg(test)]
 #[path = "surface_silhouette_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, T1.

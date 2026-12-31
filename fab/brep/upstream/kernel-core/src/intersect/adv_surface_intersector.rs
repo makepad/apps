@@ -2132,4 +2132,4 @@ fn unbound_patch(op: &'static str) -> SolidError {
 #[cfg(test)]
 #[path = "adv_surface_intersector_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, T1.

@@ -238,4 +238,15 @@
         }
     }
 
+    #[test]
+    fn piece_ids_are_distinct_or_refused() {
+        let ivl = Extent1d::from_min_max(0.0, 1.0);
+        let last = (u32::MAX / 2) as usize;
+        assert_eq!(piece(1, false, ivl).unwrap().id(), 2);
+        assert_eq!(piece(last, true, ivl).unwrap().id(), u32::MAX);
+        for analytic in [false, true] {
+            assert!(piece(last + 1, analytic, ivl).is_err());
+        }
+    }
+
 // Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.

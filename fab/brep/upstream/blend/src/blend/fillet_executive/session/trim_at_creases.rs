@@ -4943,4 +4943,4 @@ pub(super) fn with_target_env_of<R>(
 #[cfg(test)]
 #[path = "trim_at_creases_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0019, patch 0034, T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0019, patch 0034, patch 0039, T1.

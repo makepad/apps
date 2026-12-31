@@ -6950,4 +6950,4 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
 #[cfg(test)]
 #[path = "proto_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, T1.

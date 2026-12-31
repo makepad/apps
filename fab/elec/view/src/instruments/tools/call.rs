@@ -57,6 +57,7 @@ pub(super) fn number(text: &str, unit: &str) -> Result<f64, String> {
     // Bare numbers are SI quantities. A written suffix must have the right dimension.
     let value = if let Some(value) = plain { Some(value) } else {
         let table = circuit_units();
+        let mut scratch = String::new();
         table.entries().iter().find_map(|entry| {
             let digits = text.strip_suffix(entry.suffix.as_str())?;
             let coefficient = digits.parse::<f64>().ok()?;
@@ -67,7 +68,7 @@ pub(super) fn number(text: &str, unit: &str) -> Result<f64, String> {
             }
             let compatible = if unit == "%" { entry.suffix == "%" || entry.suffix == "ppm" }
                 else { qty_of(unit).zip(qty_of(&entry.suffix)).is_some_and(|(a, b)| a.0 == b.0) };
-            compatible.then(|| entry.literal(digits))
+            compatible.then(|| entry.literal(digits, &mut scratch))
         })
     };
     value.filter(|v| v.is_finite()).ok_or_else(|| format!("expected a finite number in {}", if unit.is_empty() { "SI units" } else { unit }))

@@ -256,6 +256,8 @@ impl SimTransport {
         sim.position[2] = 0.22;
         sim.quat_wxyz = [half.cos(), 0., half.sin(), 0.];
         (sim.velocity, sim.spin) = ([0.; 3], [0.; 3]);
+        // In the air the ground gives nothing, also before the next step finds that out.
+        self.feet = sim.foot_contacts().map(|foot| FootContact { force: [0.; 3], ..foot });
     }
 
     /// The duck, its pose, the ball and the wires as they were at the start. The bus's fault rate and
@@ -431,7 +433,7 @@ impl SimTransport {
         out.step += 1;
         out.link_poses = sim.link_poses();
         out.foot_contacts = self.feet;
-        out.foot_loads = sim.foot_loads();
+        out.foot_loads = [0, 4].map(|first| self.feet[first..first + 4].iter().map(|foot| foot.force[2]).sum());
         out.com_world = sim.com_world();
         (out.servo_health, out.bus_stats) = (robot.bus.health, robot.bus.stats);
         (out.body_imu, out.head_imu) = (imu, sim.head_imu());
@@ -728,7 +730,14 @@ mod tests {
             turn(&mut sim, &mut worker, Some(command));
             assert!(stopped(&sim.snapshot), "{command:?}");
         }
+        assert!(sim.snapshot.foot_loads == [0.; 2], "put anew on its feet");
+        turn(&mut sim, &mut worker, Some(UiCmd::Init));
+        sim.command(UiCmd::Enable);
+        run(&mut sim, 25);
+        assert!(sim.snapshot.foot_loads.iter().sum::<f64>() > 1.);
         turn(&mut sim, &mut worker, Some(UiCmd::DropBack));
+        let s = &sim.snapshot;
+        assert!(s.foot_loads == [0.; 2] && s.foot_contacts.iter().all(|foot| foot.force == [0.; 3] && foot.point[2] > 0.05), "in the air");
         assert!(sim.snapshot.link_poses[0].pos[2] > 0.2 && sim.snapshot.fallen, "it hangs where it was put");
         turn(&mut sim, &mut worker, Some(UiCmd::Init));
         assert_eq!((sim.snapshot.stop, sim.snapshot.operator_stop), (None, OperatorStop::None));

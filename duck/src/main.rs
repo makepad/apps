@@ -117,6 +117,11 @@ impl Hands {
         (self.keys, self.pads, self.drives) = (0, 0, false);
     }
 
+    /// Another robot is linked, or none: its sessions count anew, and no robot answers in session 0.
+    fn change_robot(&mut self) {
+        *self = Self::default();
+    }
+
     /// Lets go of everything where the duck cannot be driven, and where it is another one or was away:
     /// what was held then must be pressed again. A pad that is disabled meanwhile never tells that
     /// the finger left it. Returns whether it let go.
@@ -215,6 +220,8 @@ pub struct App {
     #[live] ui: WidgetRef,
     #[rust] sim: Option<Worker>,
     #[rust] link: Option<Worker>,
+    /// Links that were left and still stop their robots.
+    #[rust] leaving: Vec<Worker>,
     #[rust] source: DuckSource,
     #[rust(DuckSnapshot::new(DuckSource::Sim))] shown: DuckSnapshot,
     /// The simulated duck as it stood at first.
@@ -343,20 +350,33 @@ impl App {
     }
 
     fn disconnect(&mut self, cx: &mut Cx) {
+        self.release_keys();
+        self.hands.change_robot();
         // Its thread stops the robot and ends by itself.
         if let Some(mut link) = self.link.take() {
             if link.is_stopped() {
                 self.left_stopped = Some((self.host.clone(), link.latest().operator_stop));
             }
+            link.quit();
+            self.leaving.push(link);
         }
         self.scene(cx, |cx, scene| scene.forget_picture(cx));
     }
 
-    /// Ends the link before the app, and holds the app's end until that is done. Asked a second time,
+    /// Whether every robot has had its last word.
+    fn links_ended(&self) -> bool {
+        self.link.iter().chain(&self.leaving).all(Worker::has_ended)
+    }
+
+    /// Ends the links before the app, and holds the app's end until that is done. Asked a second time,
     /// the app goes at once.
     fn holds_quit(&mut self) -> bool {
-        let Some(link) = self.link.as_ref().filter(|link| !self.closes && !link.has_ended()) else { return false };
-        link.quit();
+        if self.closes || self.links_ended() {
+            return false;
+        }
+        if let Some(link) = &self.link {
+            link.quit();
+        }
         self.closes = true;
         true
     }
@@ -400,16 +420,15 @@ impl App {
 
     fn next_frame(&mut self, cx: &mut Cx, now: f64) {
         self.frame = cx.new_next_frame();
-        match self.worker().map(|worker| *worker.latest()) {
-            // Without a link a standing duck is shown, not what the simulator's last did.
+        match self.worker().map(|worker| *worker.latest()).filter(|snapshot| snapshot.step > 0) {
+            // Without a link, or before its thread has published, a standing duck is shown, not what the
+            // duck before it last did.
             None => {
                 self.shown = DuckSnapshot::new(self.source);
                 if let Some((poses, contacts)) = self.standing {
                     (self.shown.link_poses, self.shown.foot_contacts) = (poses, contacts);
                 }
             }
-            // Its thread has not published yet.
-            Some(snapshot) if snapshot.step == 0 => {}
             Some(snapshot) => {
                 self.standing.get_or_insert((snapshot.link_poses, snapshot.foot_contacts));
                 self.shown = snapshot;
@@ -659,7 +678,8 @@ impl AppMain for App {
             }
             Event::AudioDevices(devices) => cx.use_audio_outputs(&devices.default_output()),
             Event::Signal => {
-                if self.closes && self.link.as_ref().is_none_or(Worker::has_ended) {
+                self.leaving.retain(|link| !link.has_ended());
+                if self.closes && self.links_ended() {
                     cx.quit();
                 }
                 if let Some(Some(done)) = self.scene(cx, |cx, scene| scene.take_capture(cx)) {
@@ -700,6 +720,7 @@ impl AppMain for App {
                 // Dropped, their threads end by themselves. A robot whose link had no time to stop it
                 // does so by its own deadman.
                 (self.link, self.sim) = (None, None);
+                self.leaving.clear();
             }
             _ => {}
         }
@@ -762,6 +783,17 @@ mod tests {
         hands.keys = 0;
         assert_eq!(frame(&mut hands, &duck), Some(([0.; 3], 3)));
         assert_eq!(frame(&mut hands, &duck), None);
+        // Another link, whose first session has the number of the one before.
+        hands.keys = 1;
+        assert_eq!(frame(&mut hands, &duck), Some((forward, 3)));
+        hands.change_robot();
+        (0..5).for_each(|_| assert_eq!(frame(&mut hands, &duck), None));
+        // Also where the key went down again before the new robot answered.
+        hands.change_robot();
+        hands.keys = 1;
+        assert_eq!(frame(&mut hands, &duck), None);
+        hands.keys = 1;
+        assert_eq!(frame(&mut hands, &duck), Some((forward, 3)));
     }
 
     #[test]

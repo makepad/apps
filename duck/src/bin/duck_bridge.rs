@@ -6,8 +6,8 @@
 //! `Refused`, and nothing is guessed at a walking robot. The depth sensor's stream has no documented
 //! form either and is not sent.
 //!
-//! An emergency stop is `robotctl robot relax`, tried until it succeeds, and holds here until an Init
-//! succeeds, whoever drives by then. What moves the robot runs one command at a time, so that none
+//! An emergency stop is `robotctl robot relax`, tried until it succeeds and the robot tells that it is
+//! limp, and holds here until an Init succeeds, whoever drives by then. What moves the robot runs one command at a time, so that none
 //! ends after a stop that came later.
 //!
 //! It listens on this machine alone unless told otherwise, as anyone who reaches it moves the robot:
@@ -324,6 +324,8 @@ struct Commands {
     estopped: bool,
     /// The robot has not taken the stop yet; it is tried from the given moment on.
     owes_stop: Option<Instant>,
+    /// When the last try succeeded. What the robot tells just after may be from before.
+    relaxed: Instant,
     /// The one command to the servos that runs, and those after it.
     actuator: Option<Job>,
     waiting: VecDeque<Message>,
@@ -333,7 +335,7 @@ struct Commands {
 
 impl Commands {
     fn new(options: Options) -> Self {
-        Self { options, estopped: false, owes_stop: None, actuator: None, waiting: VecDeque::new(), others: Vec::new() }
+        Self { options, estopped: false, owes_stop: None, relaxed: Instant::now(), actuator: None, waiting: VecDeque::new(), others: Vec::new() }
     }
 
     fn start(&self, message: Message) -> Result<Job, Message> {
@@ -408,7 +410,7 @@ impl Commands {
                 out.push(&Message::Refused(job.message.kind()));
             }
             match job.message {
-                Message::EStop if done => self.owes_stop = None,
+                Message::EStop if done => (self.owes_stop, self.relaxed) = (None, Instant::now()),
                 Message::EStop => self.owes_stop = Some(Instant::now() + STOP_AGAIN),
                 Message::Init if done => self.estopped = false,
                 _ => {}
@@ -434,10 +436,21 @@ impl Commands {
         }
     }
 
-    /// The mode to show for what the robot tells. It does not know of a stop, only that it is limp.
-    fn mode(&self, told: WireMode) -> WireMode {
-        // One that walks all the same must not read as stopped.
-        if self.estopped && self.owes_stop.is_none() && told != WireMode::Walk { WireMode::EmergencyStop } else { told }
+    /// Checks what the robot tells against the stop, and returns the mode to show. The robot does not
+    /// know of a stop, only that it is limp; one that is not must not read as stopped, and is told again.
+    fn check(&mut self, state: &RobotState) -> WireMode {
+        if !self.estopped || self.owes_stop.is_some() {
+            return state.mode;
+        }
+        // An Init brings the torque back before it succeeds.
+        let begins = self.actuator.as_ref().is_some_and(|job| job.message == Message::Init);
+        if state.limp || begins && state.mode != WireMode::Walk {
+            return WireMode::EmergencyStop;
+        }
+        if self.actuator.is_none() && self.relaxed.elapsed() > STOP_AGAIN {
+            self.owes_stop = Some(Instant::now());
+        }
+        state.mode
     }
 
     /// The driver left. What it asked for ends with it, but for torque off, which is seen through.
@@ -566,7 +579,7 @@ fn talk(commands: &mut Commands, mut stream: TcpStream, messages: Receiver<Messa
         while out.is_empty() {
             let Ok(mut message) = messages.try_recv() else { break };
             if let Message::State(state) = &mut message {
-                state.mode = commands.mode(state.mode);
+                state.mode = commands.check(state);
             }
             out.push(&message);
         }
@@ -685,17 +698,20 @@ mod tests {
             let name = format!("duck-bridge-test-{}-{name}", std::process::id());
             let folder = Folder::new(&name).unwrap();
             let script = folder.0.join("robotctl");
-            // `init` fails while there is a file `broken`, and `relax` the first time it finds `once`.
+            // `init` fails while there is a file `broken`, and `relax` the first time it finds `once`. The
+            // first time it finds `deaf` it succeeds, but the robot goes on, walking if there is `walks`.
             std::fs::write(&script, r#"cd "${0%/*}"
 echo $$ >> pids
 case "$1 $2" in
 "monitor --json") while :; do
-    echo '{"method":"robot.state","params":{"imu":{"gyro":[0,0,0],"quat":[1,0,0,0]},"joints":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"loop":{"hz":50,"missed":0},"policy":"stand","safety":{"limp":false}}}'
+    limp=false; if [ -e limp ]; then limp=true; fi
+    speed=0; if [ -e walks ]; then speed=0.1; fi
+    echo '{"method":"robot.state","params":{"imu":{"gyro":[0,0,0],"quat":[1,0,0,0]},"joints":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"loop":{"hz":50,"missed":0},"move":{"applied":['$speed',0,0]},"policy":"stand","safety":{"limp":'$limp'}}}'
     sleep 0.02
 done;;
 "robot enable") echo enable >> asked; exec sleep 20;;
-"robot relax") echo relax >> asked; if rm once 2>/dev/null; then exit 1; fi;;
-"robot init") echo init >> asked; if [ -e broken ]; then exit 1; fi;;
+"robot relax") echo relax >> asked; if rm once 2>/dev/null; then exit 1; fi; if rm deaf 2>/dev/null; then exit 0; fi; : > limp;;
+"robot init") echo init >> asked; if [ -e broken ]; then exit 1; fi; rm -f limp;;
 "frame --output") printf 'xxxx' > "$3"; echo 2x1 >&2;;
 quack*) exec sleep 20;;
 esac
@@ -810,6 +826,38 @@ esac
             stand.wait_asked("init init enable ");
         });
         assert!(!commands.estopped);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_that_changed_nothing_is_told_again_and_not_shown_as_one() {
+        let (stand, mut commands) = Stand::new("deaf");
+        let write = |name: &str| std::fs::write(stand.folder.0.join(name), "").unwrap();
+        stand.serve(&mut commands, |driver| {
+            // It walks on, and then only stands on, though `robot relax` succeeded.
+            for (mode, asked) in [(WireMode::Walk, "relax relax "), (WireMode::Stand, "relax relax init relax relax ")] {
+                write("deaf");
+                if mode == WireMode::Walk {
+                    write("walks");
+                }
+                driver.hear_mode(mode);
+                driver.say(Message::EStop);
+                driver.hear(|message| match message {
+                    Message::State(state) if state.limp => state.mode == WireMode::EmergencyStop,
+                    Message::State(state) => {
+                        assert_eq!(state.mode, mode, "it has not stopped");
+                        false
+                    }
+                    _ => false,
+                });
+                assert_eq!(stand.asked(), asked);
+                if mode == WireMode::Walk {
+                    std::fs::remove_file(stand.folder.0.join("walks")).unwrap();
+                    driver.say(Message::Init);
+                }
+            }
+        });
+        assert!(commands.estopped && commands.owes_stop.is_none());
     }
 
     #[cfg(unix)]

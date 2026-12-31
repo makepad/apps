@@ -97,7 +97,8 @@ impl Worker {
         self.flush();
         if !self.waiting.is_empty() || self.commands.push(command).is_err() {
             // A held stick repeats itself: only its last word is worth keeping.
-            self.waiting.retain(|kept| std::mem::discriminant(kept) != std::mem::discriminant(&command) || matches!(command, UiCmd::ToggleServo(_)));
+            let kind = std::mem::discriminant(&command.unscoped());
+            self.waiting.retain(|kept| std::mem::discriminant(&kept.unscoped()) != kind || matches!(command, UiCmd::ToggleServo(_)));
             self.waiting.push(command);
         }
     }
@@ -151,7 +152,7 @@ impl Drop for Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::Stick;
+    use crate::types::{Motion, Stick};
 
     #[test]
     fn an_emergency_stop_passes_a_full_ring_and_forgets_what_came_before() {
@@ -161,6 +162,9 @@ mod tests {
         assert_eq!(worker.waiting, drives[199..], "only the newest drive waits");
         worker.forget_drives();
         assert!(worker.waiting.is_empty());
+        let (head, beak) = (UiCmd::Scoped(1, Motion::Head([0.1; 4])), UiCmd::Scoped(1, Motion::Beak(1.)));
+        [UiCmd::Head([0.; 4]), beak, head].into_iter().for_each(|command| worker.send(command));
+        assert_eq!(worker.waiting, [beak, head], "the newest of each kind, whoever asked");
         worker.send(UiCmd::Init);
         assert!(!ends.take_emergency_stop());
         worker.emergency_stop();

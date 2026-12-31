@@ -408,6 +408,14 @@ impl Ears {
 }
 
 #[cfg(test)]
+impl Ears {
+    /// As if that utterance had been heard and its text were on its way.
+    pub fn await_text(&mut self, utterance: u64) {
+        self.awaited.push(utterance);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_alloc::measured;

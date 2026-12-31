@@ -13,6 +13,7 @@ use makepad_ai_hub::hub_chat::{stop_fleet_probes, ChatReach, HubChatConfig, HubC
 use makepad_ai_hub::local_llm::{ChatEvent, LocalLlmConfig};
 use makepad_ai_hub::providers::provider::ToolImage;
 use makepad_ai_hub::speech::WakeHook;
+use crate::types::{DuckSnapshot, DuckSource};
 use makepad_widgets::makepad_platform::thread::{SignalToUI, TaskHandle};
 use std::sync::Arc;
 use tools::{Act, Now, Reply, Runner};
@@ -146,6 +147,8 @@ pub struct Brain {
     pub sees: bool,
     pub speaks: bool,
     was_stopped: bool,
+    /// The duck that the turn is for: which one, whether a robot is there, and its session.
+    duck: (DuckSource, bool, u32),
     pub wake: WakeHook,
 }
 
@@ -167,6 +170,7 @@ impl Default for Brain {
             sees: true,
             speaks: true,
             was_stopped: false,
+            duck: (DuckSource::Sim, false, 0),
             wake: Arc::new(SignalToUI::set_ui_signal),
         }
     }
@@ -260,6 +264,13 @@ impl Brain {
     pub fn change_duck(&mut self, voice: Option<&mut Voice>) -> bool {
         self.ears.forget();
         self.cancel(voice)
+    }
+
+    /// Call it with the newest state before [`Self::tick`]. A robot that went away or came back by itself
+    /// is another duck, see [`Self::change_duck`].
+    pub fn follow(&mut self, duck: &DuckSnapshot, voice: Option<&mut Voice>) -> bool {
+        let duck = (duck.source, duck.source == DuckSource::LiveLink && duck.connected, duck.session);
+        std::mem::replace(&mut self.duck, duck) != duck && self.change_duck(voice)
     }
 
     /// Whether the duck may still object to what the model asked of it.
@@ -444,7 +455,7 @@ mod tests {
     use super::*;
     use crate::audio::SPEECH_RATE;
     use crate::test_alloc::measured;
-    use crate::types::{DuckSnapshot, DuckSource, UiCmd};
+    use crate::types::UiCmd;
     use fab_microduck::behavior::DuckMode;
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -564,6 +575,39 @@ mod tests {
             brain.tick(&Now { stopped: true, ..now(3., &duck) }, &mut voice);
             assert_eq!(script.told(), [Told::Ask("Go on".into()), Told::Answer(vec![true, false])]);
             assert!(brain.acts.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_robot_that_was_away_does_not_go_on_with_the_turn() {
+        // It is seen to be away, or was so for less than a frame.
+        for seen in [true, false] {
+            let (mut brain, script, mut duck, mut voice) = brain();
+            (duck.source, duck.session) = (DuckSource::LiveLink, 1);
+            assert!(!brain.follow(&duck, Some(&mut voice)));
+            brain.ask("Look around", false, None);
+            let moves = || [call("walk", &[("vx", "0.1"), ("duration_s", "4")]), call("look_head", &[("head_yaw", "0.5")]), call("run_skill", &[("skill", "stand_up")]), done(3)];
+            script.says(moves());
+            brain.tick(&now(0., &duck), &mut voice);
+            assert!(matches!(brain.acts[..], [Act::Send(UiCmd::Drive(_))]));
+            assert!(!brain.follow(&duck, Some(&mut voice)) && brain.is_busy(), "the same robot");
+            // More of the turn is on its way, and what the operator said meanwhile.
+            script.says(moves());
+            brain.ears.await_text(5);
+            script.told();
+            if seen {
+                duck.connected = false;
+                assert!(brain.follow(&duck, Some(&mut voice)), "it walked");
+            }
+            (duck.connected, duck.session) = (true, 2);
+            assert_eq!(brain.follow(&duck, Some(&mut voice)), !seen);
+            assert!(!brain.is_busy() && !brain.ears.awaits());
+            for frame in 1..100 {
+                assert!(!brain.follow(&duck, Some(&mut voice)));
+                brain.tick(&now(f64::from(frame) * 0.1, &duck), &mut voice);
+                assert!(brain.acts.is_empty(), "{:?}", brain.acts);
+            }
+            assert_eq!(script.told(), [Told::Stop]);
         }
     }
 

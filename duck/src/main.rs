@@ -32,7 +32,7 @@ use fab_microduck::sim::{FootContact, LinkPose, LINK_POSES};
 use gauges::{DuckGauges, GaugesAction, Page};
 use link::{kind, SkillRequest};
 use scene::{DuckScene, DuckSceneAction, Picture, View3d};
-use types::{DuckSnapshot, DuckSource, Emotion, FallRecoveryBadge, Feed, Notice, OperatorStop, PolicyStatus, SimSpeed, Stick, UiCmd};
+use types::{DuckSnapshot, DuckSource, Emotion, FallRecoveryBadge, Feed, Motion, Notice, OperatorStop, PolicyStatus, SimSpeed, Stick, UiCmd};
 
 app_main!(App);
 
@@ -82,6 +82,13 @@ const LAMP: [[u8; 3]; 4] = [[0; 3], [255, 255, 255], [255, 150, 20], [40, 90, 25
 const SPEEDS: [SimSpeed; 3] = [SimSpeed::Paused, SimSpeed::Quarter, SimSpeed::Full];
 /// The pose sliders: four for the head, three for the body, the beak.
 const POSE: [&[LiveId]; 8] = [ids!(neck), ids!(nod), ids!(look), ids!(tip), ids!(lift), ids!(bank), ids!(bow), ids!(beak)];
+
+/// The place in the lamp switch for a colour. Any is possible: the nearest one is shown, and Off only
+/// for a dark lamp.
+fn lamp_index(rgb: [u8; 3]) -> usize {
+    let far = |i: &usize| LAMP[*i].iter().zip(rgb).map(|(a, b)| u32::from(a.abs_diff(b)).pow(2)).sum::<u32>();
+    if rgb == LAMP[0] { 0 } else { (1..LAMP.len()).min_by_key(far).unwrap_or(0) }
+}
 
 pub fn skill_name(skill: SkillRequest) -> &'static str {
     match skill {
@@ -363,6 +370,29 @@ impl App {
         }
     }
 
+    /// Takes the newest state of the duck shown. Call it before [`Self::run_ai`]: a link goes down and
+    /// comes back by itself, and what the model was asked before that counts no more.
+    fn follow_duck(&mut self) {
+        match self.worker().map(|worker| *worker.latest()).filter(|snapshot| snapshot.step > 0) {
+            // Without a link, or before its thread has published, a standing duck is shown, not what the
+            // duck before it last did.
+            None => {
+                self.shown = DuckSnapshot::new(self.source);
+                if let Some((poses, contacts, policy)) = self.standing {
+                    // The policy goes with them: it tells whose poses they are.
+                    (self.shown.link_poses, self.shown.foot_contacts, self.shown.policy) = (poses, contacts, policy);
+                }
+            }
+            Some(snapshot) => {
+                self.standing.get_or_insert((snapshot.link_poses, snapshot.foot_contacts, snapshot.policy));
+                self.shown = snapshot;
+            }
+        }
+        if self.ai.follow(&self.shown, self.voice.as_mut()) {
+            self.send(UiCmd::Drive(Stick::now([0.; 3], 0)));
+        }
+    }
+
     fn ask_ai(&mut self, cx: &mut Cx, look: bool) {
         let input = self.ui.text_input(cx, ids!(ai_text));
         let text = input.text();
@@ -445,15 +475,10 @@ impl App {
     /// throw the others back.
     fn show_pose(&mut self, cx: &mut Cx, command: UiCmd) {
         let mut set = |i: usize, value: f32| self.ui.slider(cx, POSE[i]).set_value(cx, value.into());
-        match command {
+        match command.unscoped() {
             UiCmd::Head(head) => head.into_iter().enumerate().for_each(|(i, rad)| set(i, rad.to_degrees())),
             UiCmd::BodyPose([height, roll, pitch]) => [height * 1e3, roll.to_degrees(), pitch.to_degrees()].into_iter().enumerate().for_each(|(i, value)| set(4 + i, value)),
-            UiCmd::Flashlight(rgb) => {
-                // Any colour is possible: the nearest one is shown, and Off only for a dark lamp.
-                let far = |i: &usize| LAMP[*i].iter().zip(rgb).map(|(a, b)| u32::from(a.abs_diff(b)).pow(2)).sum::<u32>();
-                let i = if rgb == LAMP[0] { 0 } else { (1..LAMP.len()).min_by_key(far).unwrap_or(0) };
-                self.ui.segmented_control(cx, ids!(lamp)).set_selected(cx, i);
-            }
+            UiCmd::Flashlight(rgb) => self.ui.segmented_control(cx, ids!(lamp)).set_selected(cx, lamp_index(rgb)),
             _ => {}
         }
     }
@@ -466,10 +491,10 @@ impl App {
         if !self.beak.is_due(now, &self.shown, can, speaks, settles) {
             return;
         }
-        let asked = self.slider(cx, 7) / 100.;
+        let (asked, session) = (self.slider(cx, 7) / 100., self.shown.session);
         let level = self.voice.as_ref().filter(|_| speaks).map_or(0., |voice| f32::from_bits(voice.level.load(std::sync::atomic::Ordering::Relaxed)));
         if let Some(worker) = self.worker() {
-            worker.send(UiCmd::Beak(asked.max(level)));
+            worker.send(UiCmd::Scoped(session, Motion::Beak(asked.max(level))));
         }
     }
 
@@ -534,7 +559,7 @@ impl App {
             [0, 4, 7].into_iter().for_each(|first| self.send_pose(cx, first));
             lamp = self.sim.as_mut().map_or(lamp, |sim| sim.latest().flashlight_rgb);
         }
-        self.ui.segmented_control(cx, ids!(lamp)).set_selected(cx, LAMP.iter().position(|rgb| *rgb == lamp).unwrap_or(0));
+        self.ui.segmented_control(cx, ids!(lamp)).set_selected(cx, lamp_index(lamp));
         self.ui.segmented_control(cx, ids!(source)).set_selected(cx, source as usize);
         self.numbers_due = 0.;
     }
@@ -640,21 +665,7 @@ impl App {
 
     fn next_frame(&mut self, cx: &mut Cx, now: f64) {
         self.frame = cx.new_next_frame();
-        match self.worker().map(|worker| *worker.latest()).filter(|snapshot| snapshot.step > 0) {
-            // Without a link, or before its thread has published, a standing duck is shown, not what the
-            // duck before it last did.
-            None => {
-                self.shown = DuckSnapshot::new(self.source);
-                if let Some((poses, contacts, policy)) = self.standing {
-                    // The policy goes with them: it tells whose poses they are.
-                    (self.shown.link_poses, self.shown.foot_contacts, self.shown.policy) = (poses, contacts, policy);
-                }
-            }
-            Some(snapshot) => {
-                self.standing.get_or_insert((snapshot.link_poses, snapshot.foot_contacts, snapshot.policy));
-                self.shown = snapshot;
-            }
-        }
+        self.follow_duck();
         // Before the next drive: the duck that was driven may have been away.
         if self.hands.follow(&self.shown) {
             if let Some(worker) = self.worker() {
@@ -952,6 +963,7 @@ impl AppMain for App {
             }
             Event::PermissionResult(result) => self.ai.ears.permission(cx, result),
             Event::Signal => {
+                self.follow_duck();
                 self.leaving.retain(|link| !link.has_ended());
                 if self.closes && self.links_ended() {
                     cx.quit();
@@ -1051,6 +1063,12 @@ impl AppMain for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lamp_that_shines_is_never_shown_as_off() {
+        LAMP.into_iter().enumerate().for_each(|(i, rgb)| assert_eq!(lamp_index(rgb), i));
+        assert_eq!([[1, 0, 0], [240, 250, 230], [200, 120, 0], [0, 0, 200]].map(lamp_index), [3, 1, 2, 3]);
+    }
 
     #[test]
     fn held_keys_add_up_and_cancel() {

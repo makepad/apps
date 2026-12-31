@@ -168,6 +168,8 @@ impl SimTransport {
     }
 
     pub fn command(&mut self, command: UiCmd) {
+        // The simulated duck is never away.
+        let command = command.unscoped();
         self.snapshot.notice = Notice::None;
         // The head's and the body's pose are only noted: without torque they move nothing.
         if self.operator_estop && command.moves() && !matches!(command, UiCmd::Head(_) | UiCmd::BodyPose(_) | UiCmd::Beak(_)) {
@@ -228,7 +230,7 @@ impl SimTransport {
                 let bus = &mut self.duck.bus_mut().transport;
                 bus.set_disconnected(bus.disconnected_mask() ^ 1 << (id - 1));
             }
-            UiCmd::ToggleServo(_) => {}
+            UiCmd::ToggleServo(_) | UiCmd::Scoped(..) => {}
         }
     }
 

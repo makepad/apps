@@ -292,6 +292,9 @@ pub enum UiCmd {
     Flashlight([u8; 3]),
     /// The robot's own voice; the simulator's is played here.
     Quack,
+    /// A movement for the duck in that [`DuckSnapshot::session`] alone: it is dropped if that one was
+    /// away since.
+    Scoped(u32, Motion),
     // The simulator alone.
     Express(Emotion),
     WalkTo([f32; 2]),
@@ -307,12 +310,32 @@ pub enum UiCmd {
     ToggleServo(u8),
 }
 
+/// A movement asked for once, unlike the stick, which is held.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Motion {
+    Head([f32; 4]),
+    BodyPose([f32; 3]),
+    Beak(f32),
+    Skill(SkillRequest),
+}
+
 impl UiCmd {
+    /// The command itself, whichever session it is for.
+    pub fn unscoped(self) -> Self {
+        match self {
+            Self::Scoped(_, Motion::Head(head)) => Self::Head(head),
+            Self::Scoped(_, Motion::BodyPose(pose)) => Self::BodyPose(pose),
+            Self::Scoped(_, Motion::Beak(open)) => Self::Beak(open),
+            Self::Scoped(_, Motion::Skill(skill)) => Self::Skill(skill),
+            command => command,
+        }
+    }
+
     /// The duck pushes or walks for this one, so an emergency stop forbids it.
     pub fn moves(self) -> bool {
         match self {
             Self::Drive(stick) => stick.speeds != [0.; 3],
-            Self::Enable | Self::Head(_) | Self::BodyPose(_) | Self::Beak(_) | Self::Skill(_) | Self::WalkTo(_) => true,
+            Self::Enable | Self::Head(_) | Self::BodyPose(_) | Self::Beak(_) | Self::Skill(_) | Self::Scoped(..) | Self::WalkTo(_) => true,
             _ => false,
         }
     }

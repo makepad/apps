@@ -5,7 +5,7 @@
 //! as if the operator had asked for them. Moving is refused while the operator's stop holds.
 use crate::audio::Call;
 use crate::link::{kind, SkillRequest};
-use crate::types::{tof_is_usable, DuckSnapshot, DuckSource, Emotion, Notice, OperatorStop, Stick, UiCmd};
+use crate::types::{tof_is_usable, DuckSnapshot, DuckSource, Emotion, Motion, Notice, OperatorStop, Stick, UiCmd};
 use fab_microduck::behavior::StopCause;
 use fab_microduck::imu::projected_gravity;
 use makepad_ai_hub::local_llm::ToolSpec;
@@ -438,6 +438,8 @@ impl Running {
     /// Starts a call that is allowed. `Err` holds the answer of one that is done with that.
     fn begin(call: ToolCall, now: &Now, looked: Option<f64>, acts: &mut Vec<Act>) -> Result<Self, Reply> {
         let name = call.name();
+        // Another robot, or this one after it was away, does not move for it.
+        let scoped = |motion| UiCmd::Scoped(now.duck.session, motion);
         let (command, facts) = match call {
             ToolCall::Status => return Err(status(now)),
             ToolCall::Walk(speeds, seconds) => {
@@ -464,9 +466,9 @@ impl Running {
             }
             // These do not wait, see `Runner::call`.
             ToolCall::Stop | ToolCall::EmergencyStop => return Err(done(name, vec![])),
-            ToolCall::Head(head) => (UiCmd::Head(head), vec![("neck_head_pitch_yaw_roll", numbers(&head))]),
-            ToolCall::BodyPose(body) => (UiCmd::BodyPose(body), vec![("height_roll_pitch", numbers(&body))]),
-            ToolCall::Skill(skill) => (UiCmd::Skill(skill), vec![("started", s(crate::skill_name(skill)))]),
+            ToolCall::Head(head) => (scoped(Motion::Head(head)), vec![("neck_head_pitch_yaw_roll", numbers(&head))]),
+            ToolCall::BodyPose(body) => (scoped(Motion::BodyPose(body)), vec![("height_roll_pitch", numbers(&body))]),
+            ToolCall::Skill(skill) => (scoped(Motion::Skill(skill)), vec![("started", s(crate::skill_name(skill)))]),
             ToolCall::Lamp(rgb) => (UiCmd::Flashlight(rgb), vec![("rgb", Value::Arr(rgb.map(|v| Value::Int(v.into())).into()))]),
         };
         acts.push(Act::Send(command));
@@ -797,7 +799,7 @@ mod tests {
     fn the_duck_is_asked_and_its_objections_are_told() {
         let duck = leaked(standing(DuckSource::Sim));
         let (acts, reply, is_error) = run("run_skill", &[("skill", "kick_right")], |at| now(at, duck));
-        assert_eq!((acts, is_error), (vec![Act::Send(UiCmd::Skill(SkillRequest::KickRight))], false));
+        assert_eq!((acts, is_error), (vec![Act::Send(UiCmd::Scoped(3, Motion::Skill(SkillRequest::KickRight)))], false));
         assert_eq!(reply.get("started"), Some(&s("right kick")));
         let mut refuses = *duck;
         refuses.notice = Notice::NeedsPolicy(SkillRequest::Roulade);
@@ -812,6 +814,8 @@ mod tests {
         assert_eq!(run("say", &[("text", "Hi")], with).0, [Act::Say("Hi".into())]);
         assert_eq!(error(&run("say", &[("text", "Hi")], |at| Now { mute: Some("muted"), ..with(at) }).1), "muted");
         assert_eq!(run("emergency_stop", &[], with).0, [Act::EmergencyStop]);
+        assert_eq!(run("look_head", &[], with).0, [Act::Send(UiCmd::Scoped(3, Motion::Head([0.; 4])))]);
+        assert_eq!(run("set_body_pose", &[], with).0, [Act::Send(UiCmd::Scoped(3, Motion::BodyPose([0.; 3])))]);
         assert!(run("walk", &[("duration_s", "1")], |at| Now { paused: true, ..with(at) }).2);
 
         // A robot: what it cannot do, and what it can only do while it is there.

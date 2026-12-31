@@ -39,7 +39,7 @@ const FAREWELL: Duration = Duration::from_millis(300);
 
 /// The frame of a command for the wire; `None` for what only the simulator does.
 fn message(command: UiCmd) -> Option<Message> {
-    Some(match command {
+    Some(match command.unscoped() {
         UiCmd::Init => Message::Init,
         UiCmd::Enable => Message::Enable,
         UiCmd::Relax => Message::Relax,
@@ -50,7 +50,7 @@ fn message(command: UiCmd) -> Option<Message> {
         UiCmd::Skill(skill) => Message::Skill(skill),
         UiCmd::Flashlight(rgb) => Message::Flashlight(rgb),
         UiCmd::Quack => Message::Quack,
-        UiCmd::Express(_) | UiCmd::WalkTo(_) | UiCmd::Shove | UiCmd::DropFront | UiCmd::DropBack | UiCmd::Reset | UiCmd::LoadModels | UiCmd::Speed(_) | UiCmd::DropPerMille(_) | UiCmd::ToggleServo(_) => return None,
+        UiCmd::Scoped(..) | UiCmd::Express(_) | UiCmd::WalkTo(_) | UiCmd::Shove | UiCmd::DropFront | UiCmd::DropBack | UiCmd::Reset | UiCmd::LoadModels | UiCmd::Speed(_) | UiCmd::DropPerMille(_) | UiCmd::ToggleServo(_) => return None,
     })
 }
 
@@ -271,9 +271,14 @@ impl Link {
         self.state_at.is_some_and(|at| at.elapsed() < FRESH)
     }
 
+    /// Whether what was asked for in that session may move the robot now.
+    fn may_move(&self, session: u32) -> bool {
+        session == self.snapshot.session && self.snapshot.connected && self.is_fresh() && self.stop == Stop::None
+    }
+
     /// Whether the stick may drive the robot now.
     fn drives(&self, stick: &Stick) -> bool {
-        stick.session == self.snapshot.session && self.snapshot.connected && self.is_fresh() && self.stop == Stop::None && stick.at.elapsed() < STICK
+        self.may_move(stick.session) && stick.at.elapsed() < STICK
     }
 
     /// What goes out for a command, if anything does.
@@ -299,8 +304,10 @@ impl Link {
             going.push_stop();
         }
         // While the socket is full commands wait in their ring, where a drive grows old and a stop
-        // can still overtake them. But a drive that waits here must hear that the stick was let go.
-        while going.out.is_empty() || going.stick.is_some() {
+        // can still overtake them. But a drive that waits here must hear that the stick was let go, and
+        // what was asked of a robot that has gone silent must not wait there until it is back.
+        let fresh = self.is_fresh();
+        while going.out.is_empty() || going.stick.is_some() || !fresh {
             let Some(command) = self.ends.commands.pop() else { break };
             match command {
                 UiCmd::Drive(held) if command.moves() => {
@@ -310,6 +317,8 @@ impl Link {
                     going.stick = Some(held.at);
                 }
                 UiCmd::Drive(_) => going.stick = None,
+                UiCmd::Scoped(session, _) if !self.may_move(session) => continue,
+                _ if command.moves() && !fresh => continue,
                 _ => {}
             }
             if let Some(message) = self.command(command) {
@@ -327,6 +336,10 @@ impl Link {
             going.stick = None;
             // A skill or a pose that waits was asked for with a click of its own, and stays.
             going.out.push_still(|of| of == kind::DRIVE);
+        }
+        if !fresh || self.stop != Stop::None {
+            // Of the drives only the word to stand still is left. Init moves nothing by itself, and is counted.
+            going.out.withdraw(|of| is_motion(of) && !matches!(of, kind::DRIVE | kind::INIT));
         }
         if self.snapshot.connected && going.out.is_empty() && going.asked.is_none_or(|at| at.elapsed() > PICTURE) {
             going.asked = Some(Instant::now());
@@ -525,7 +538,8 @@ pub fn run(host: String, ends: Ends) {
 mod tests {
     use super::*;
     use crate::daemon::{channels, Worker};
-    use crate::link::{CameraFrame, HEADER, SERVOS};
+    use crate::link::{CameraFrame, SkillRequest, HEADER, SERVOS};
+    use crate::types::Motion;
     use std::io::ErrorKind;
     use std::net::TcpListener;
 
@@ -978,6 +992,53 @@ mod tests {
             out.push_still(|of| if at_the_end { is_motion(of) } else { of == kind::DRIVE });
             out.flush(&mut socket, |_| {}).unwrap();
             assert_eq!(took(&mut socket), wanted);
+        }
+    }
+
+    const MOTIONS: [Motion; 4] = [Motion::Head([0.1; 4]), Motion::BodyPose([0.; 3]), Motion::Beak(1.), Motion::Skill(SkillRequest::StandUp)];
+
+    #[test]
+    fn a_movement_is_only_for_the_session_it_was_asked_for_in() {
+        let (mut worker, mut link, mut going, mut socket) = linked(usize::MAX);
+        let session = link.snapshot.session;
+        let mut hears = |link: &mut Link, session: u32| {
+            MOTIONS.into_iter().for_each(|motion| worker.send(UiCmd::Scoped(session, motion)));
+            // The socket gets one at a time.
+            MOTIONS.iter().for_each(|_| _ = link.send(&mut going, &mut socket).unwrap());
+            took(&mut socket)
+        };
+        assert_eq!(hears(&mut link, session), [Message::Head([0.1; 4]), Message::BodyPose([0.; 3]), Message::Beak(1.), Message::Skill(SkillRequest::StandUp)]);
+        link.tell(Notice::NoState);
+        assert_eq!(hears(&mut link, session), [], "it is away");
+        tell(&mut link, Message::State(standing()));
+        assert_eq!(link.snapshot.session, session + 1);
+        assert_eq!((hears(&mut link, session), hears(&mut link, 0)), (vec![], vec![]));
+        assert_eq!(hears(&mut link, session + 1).len(), MOTIONS.len());
+        link.set_stop(Stop::Holds);
+        assert_eq!(hears(&mut link, session + 1), []);
+    }
+
+    #[test]
+    fn no_movement_waits_for_a_silent_robot_to_come_back() {
+        for motion in MOTIONS {
+            for command in [UiCmd::Scoped(1, motion), UiCmd::Scoped(1, motion).unscoped(), UiCmd::Enable] {
+                let (mut worker, mut link, mut going, mut socket) = linked(0);
+                assert_eq!(link.snapshot.session, 1);
+                // One waits for the socket, the others in their ring.
+                worker.send(command);
+                link.send(&mut going, &mut socket).unwrap();
+                assert!(!going.out.is_empty());
+                [command, UiCmd::Quack].into_iter().for_each(|command| worker.send(command));
+                link.send(&mut going, &mut socket).unwrap();
+                link.state_at = link.state_at.map(|at| at - FRESH);
+                link.send(&mut going, &mut socket).unwrap();
+                link.tell(Notice::NoState);
+                // It tells its state again, and the socket has room.
+                tell(&mut link, Message::State(standing()));
+                socket.room = usize::MAX;
+                (0..2).for_each(|_| _ = link.send(&mut going, &mut socket).unwrap());
+                assert_eq!(took(&mut socket), [Message::Quack], "{command:?}");
+            }
         }
     }
 

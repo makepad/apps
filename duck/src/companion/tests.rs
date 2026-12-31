@@ -801,6 +801,7 @@ fn what_the_duck_refuses_after_it_took_the_kick_is_no_refusal_of_it() {
     for (after, notice, ends) in [
         (6, Notice::NeedsPolicy(KickLeft), true), (6, Notice::MustStand, true), (6, Notice::Busy(Roulade), true),
         (6, Notice::NeedsPolicy(KickRight), false), (6, Notice::NeedsPolicy(Roulade), false),
+        (17, Notice::Busy(Roulade), false),
         (30, Notice::NeedsPolicy(KickLeft), false), (30, Notice::MustStand, false), (30, Notice::Busy(Roulade), false),
     ] {
         let mut room = Room::new();

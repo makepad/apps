@@ -329,12 +329,12 @@ impl Companion {
         let [no_head, ..] = self.refused.1;
         let no_walk = duck.notice == Notice::Refused(kind::DRIVE);
         let no_walk = self.sent.walk.as_mut().is_some_and(|walk| walk.is_refused(now.at, duck.notice, no_walk));
+        // Nobody objected in time: what the duck refuses from now on is something else.
+        self.sent.kick.take_if(|(kick, _)| !kick.settles(now.at));
         let no_kick = self.sent.kick.as_mut().is_some_and(|(kick, skill)| {
             let says_no = matches!(duck.notice, Notice::Refused(kind::SKILL) | Notice::MustStand | Notice::Busy(_)) || duck.notice == Notice::NeedsPolicy(*skill);
             kick.is_refused(now.at, duck.notice, says_no)
         });
-        // Nobody objected in time: what the duck refuses from now on is something else.
-        self.sent.kick.take_if(|(kick, _)| !kick.settles(now.at));
         (no_head || no_walk || no_kick).then_some(Outcome::Refused)
     }
 

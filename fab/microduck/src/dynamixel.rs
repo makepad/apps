@@ -420,6 +420,8 @@ pub struct ServoBus<T> {
     energised: bool,
     /// Why each servo is not used, if what answers there is not fit to be.
     faults: [Option<DxlError>; SERVOS],
+    /// Servos last read to be another model, a bit each, whatever else is wrong with them.
+    wrong_models: u16,
     /// Whose health is asked for next.
     polled: usize,
     /// Servos to ask besides that one, a bit each: they were silent and may have lost their power.
@@ -441,6 +443,7 @@ impl<T: ServoTransport> ServoBus<T> {
             position_p_gain: xl330::DEFAULT_POSITION_P_GAIN,
             energised: false,
             faults: [None; SERVOS],
+            wrong_models: 0,
             polled: 0,
             suspects: 0,
             packet: [0; MAX_PACKET],
@@ -602,6 +605,7 @@ impl<T: ServoTransport> ServoBus<T> {
         } else {
             self.read::<SETTINGS_LEN>(id, register::MODEL_NUMBER).and_then(|found| {
                 let (model, secondary) = (u16::from_le_bytes([found[0], found[1]]), found[usize::from(register::SECONDARY_ID)]);
+                self.wrong_models = self.wrong_models & !(1 << slot) | u16::from(model != xl330::MODEL_NUMBER) << slot;
                 // First, as other models too take what is written to their second id.
                 if secondary <= MAX_ID && secondary != id && self.joints.iter().chain(&self.beak).any(|other| other.id == secondary) {
                     return Err(DxlError::SecondaryId { id, secondary });
@@ -783,9 +787,10 @@ impl<T: ServoTransport> ServoBus<T> {
     pub fn release(&mut self) -> Result<(), DxlError> {
         self.energised = false;
         // One that listens to a second id may be pushing, as it was told what a joint was.
-        let ours = self.faults.map(|fault| matches!(fault, None | Some(DxlError::SecondaryId { .. })));
-        let servos = self.joints.into_iter().chain(self.beak).zip(ours).filter(|(_, ours)| *ours);
-        self.sync_write(register::TORQUE_ENABLE, servos.map(|(servo, _)| (servo.id, [0])))
+        let (faults, wrong_models) = (self.faults, self.wrong_models);
+        let ours = |slot: usize| wrong_models >> slot & 1 == 0 && matches!(faults[slot], None | Some(DxlError::SecondaryId { .. }));
+        let servos = self.joints.into_iter().chain(self.beak).enumerate().filter(|(slot, _)| ours(*slot));
+        self.sync_write(register::TORQUE_ENABLE, servos.map(|(_, servo)| (servo.id, [0])))
     }
 
     /// Sends the joints their goals, each clamped to its range. No goal is sent if one is not finite.
@@ -2241,6 +2246,35 @@ mod tests {
             // Plugged in while the duck stands, it stops the duck.
             bus.transport.replace(BEAK_SERVO_ID, shadow);
             assert_eq!((0..SERVOS).find_map(|_| bus.poll_health().unwrap()), Some(JOINTS));
+        }
+    }
+
+    #[test]
+    fn another_model_with_a_second_id_gets_no_write_when_the_others_let_go() {
+        for (id, secondary) in [(4, 6), (BEAK_SERVO_ID, 6)] {
+            let shadow = DxlError::SecondaryId { id, secondary };
+            let mut rig = Rig::new();
+            rig.ticks(3, DuckMode::Limp);
+            rig.line().replace(id, |servo| {
+                servo.set(register::MODEL_NUMBER, 1190u16.to_le_bytes());
+                servo.set(register::SECONDARY_ID, [secondary]);
+            });
+            rig.line().sent.clear();
+            assert_eq!(rig.tick(DuckMode::Idle), Err(shadow));
+            rig.ticks(5, DuckMode::EmergencyStop);
+            assert_eq!((rig.stopped(), rig.line().pushing()), (Some(StopCause::ServoFault), 0));
+            // Silence does not make it one of the duck's.
+            rig.line().lose = Box::new(move |sent| if sent.id == id { Loss::Answer } else { Loss::None });
+            assert_eq!(rig.robot.bus.resume(), Err(shadow));
+            rig.robot.bus.release().unwrap();
+            assert_eq!(rig.line().written_to(id), 0);
+            assert!(rig.line().written_to(1) > 0, "the others are let go");
+            // The right model in its place is let go too, though its second id still blocks waking.
+            rig.line().lose = Box::new(|_| Loss::None);
+            rig.line().replace(id, |servo| servo.set(register::SECONDARY_ID, [secondary]));
+            assert_eq!(rig.robot.bus.resume(), Err(shadow));
+            rig.robot.bus.release().unwrap();
+            assert_eq!(rig.line().written_to(id), 1);
         }
     }
 

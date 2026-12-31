@@ -724,8 +724,10 @@ impl SdfLayer {
             }
             if v.tile_shape != Some(sdf.key) {
                 v.tile_shape = Some(sdf.key);
-                let key: String = sdf.key[..8].iter().map(|b| format!("{b:02x}")).collect();
-                crate::diag!("fab vp sdf tiles: {} new shape {key}", v.object);
+                if crate::diag::on() {
+                    let key: String = sdf.key[..8].iter().map(|b| format!("{b:02x}")).collect();
+                    log!("fab vp sdf tiles: {} new shape {key}", v.object);
+                }
                 // nothing else may ask the view to record: the tracer hears of it in that frame
                 record = true;
             }

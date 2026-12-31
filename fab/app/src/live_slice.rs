@@ -2477,11 +2477,11 @@ fn on_event(check: bool, e: LiveEvent) {
             let kept = h.engine.part_kept();
             let now: Vec<(u64, u64, f64, u64)> = h.engine.part_work().into_iter().zip(h.engine.part_plan_ms()).zip(&kept).map(|(((t, p), ms), k)| (t, p, ms, k.0)).collect();
             let was = std::mem::replace(&mut *WORK.lock(), now.clone());
-            for (i, w) in now.iter().enumerate() {
+            for (i, w) in now.iter().enumerate().filter(|_| fab::diag::on()) {
                 let (t, p, ms, k) = was.get(i).copied().unwrap_or_default();
                 // an edit that planned layers again and kept none of the last plan's says why
                 let none = kept.get(i).map(|k| k.1.as_str()).filter(|why| w.3 == k && w.1 > p && !why.is_empty()).map_or(String::new(), |why| format!(" (kept none: {why})"));
-                fab::diag!("fab live work: part {i} traced {} planned {} kept {}{none} plan_ms={:.1} revision={revision}", w.0 - t, w.1 - p, w.3 - k, w.2 - ms);
+                log!("fab live work: part {i} traced {} planned {} kept {}{none} plan_ms={:.1} revision={revision}", w.0 - t, w.1 - p, w.3 - k, w.2 - ms);
             }
             let [events, sent, publishing, publications] = SINK.each_ref().map(|s| s.swap(0, Ordering::Relaxed));
             fab::diag!("fab live sink: {events} part events, {:.0} ms of their senders' time, {publications} publications in {:.0} ms, revision={revision}", sent as f64 / 1e6, publishing as f64 / 1e6);
@@ -3326,7 +3326,7 @@ fn log_kinds(report: &fab_printability::Report) {
         changed
     };
     if changed {
-        fab::diag!("fab live issues: {line}");
+        log!("fab live issues: {line}");
     }
 }
 

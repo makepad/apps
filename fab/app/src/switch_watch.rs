@@ -93,8 +93,12 @@ impl Drop for Timed {
                 w.longest_steps.push(("rest", (end - last) * 1e3));
             }
             let Some(shown) = w.shown.filter(|s| end - s > AFTER) else { return };
+            if !fab::diag::on() {
+                *slot = None;
+                return;
+            }
             let steps: Vec<String> = w.longest_steps.iter().filter(|(_, ms)| *ms >= 1.0).map(|(step, ms)| format!("{step} {ms:.0}")).collect();
-            fab::diag!(
+            log!(
                 "fab switch: shown {:.0} ms after the ask; {} events ({} draws) in the {:.1} s after it, the app busy {:.0} ms, its longest event {} {:.1} ms ({})",
                 (shown - w.asked) * 1e3,
                 w.events,

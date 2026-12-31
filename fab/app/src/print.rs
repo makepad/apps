@@ -209,10 +209,15 @@ struct Packaging {
 const SLICE_NOT_READY: &str = "Slice the plate first: the shown slice is out of date.";
 
 /// The printer's report in the log as it changes: connection, job, command answer, stage and
-/// error (never the access code or the serial: none of these carry them).
+/// error (never the access code or the serial: none of these carry them). A lost or refused
+/// connection and what the printer reports wrong are always said, the rest is diagnostic.
 fn log_printer_change(old: Option<&fab_printer_link::Snapshot>, new: &fab_printer_link::Snapshot) {
     if old.is_none_or(|o| o.status != new.status) {
-        fab::diag!("fab printer: {}", new.status.label());
+        use fab_printer_link::ConnectionStatus as Link;
+        match new.status {
+            Link::Connecting | Link::Connected => fab::diag!("fab printer: {}", new.status.label()),
+            Link::WrongAccessCode | Link::WrongApiKey | Link::PinMismatch | Link::Offline(_) => log!("fab printer: {}", new.status.label()),
+        }
     }
     let stage = |s: &fab_printer_link::Snapshot| s.job.as_ref().map(|j| j.stage.label());
     if let Some(stage) = stage(new).filter(|l| old.is_none_or(|o| stage(o).as_ref() != Some(l))) {
@@ -223,25 +228,28 @@ fn log_printer_change(old: Option<&fab_printer_link::Snapshot>, new: &fab_printe
     }
     let state = |s: &fab_printer_link::Snapshot| (s.state.gcode_state.clone(), s.state.stage_name(), s.state.print_error);
     let now = state(new);
-    if old.is_none_or(|o| state(o) != now) {
-        fab::diag!("fab printer: state {} stage {} error {:08X}", now.0.as_deref().unwrap_or("-"), now.1.as_deref().unwrap_or("-"), now.2.unwrap_or(0));
+    if (now.2.is_some_and(|e| e != 0) || fab::diag::on()) && old.is_none_or(|o| state(o) != now) {
+        log!("fab printer: state {} stage {} error {:08X}", now.0.as_deref().unwrap_or("-"), now.1.as_deref().unwrap_or("-"), now.2.unwrap_or(0));
     }
     let errors = |s: &fab_printer_link::Snapshot| (s.state.hms.clone(), s.state.errors.clone());
     let wrong = errors(new);
-    if old.is_none_or(|o| errors(o) != wrong) {
+    if (!wrong.0.is_empty() || !wrong.1.is_empty() || fab::diag::on()) && old.is_none_or(|o| errors(o) != wrong) {
         let codes: Vec<String> = wrong.0.iter().map(|h| h.code()).collect();
-        fab::diag!("fab printer: errors: hms [{}] others {:?}", codes.join(", "), wrong.1);
+        log!("fab printer: errors: hms [{}] others {:?}", codes.join(", "), wrong.1);
+    }
+    if !fab::diag::on() {
+        return;
     }
     // What Monitor's stats show, every tenth of a print, to hold against the printer's screen.
     let tenth = |s: &fab_printer_link::Snapshot| s.state.progress.map(|p| (p / 10.0) as u32);
     if old.is_none_or(|o| o.state.details.is_empty() || tenth(o) != tenth(new)) && !new.state.details.is_empty() {
-        fab::diag!("fab printer: stats: {}", fab::print::job_stats::printer_lines(new, None).replace('\n', " | "));
+        log!("fab printer: stats: {}", fab::print::job_stats::printer_lines(new, None).replace('\n', " | "));
     }
     // The fields Fab has no name for: their names only, when they first come.
     let fields = |s: &fab_printer_link::Snapshot| s.state.details.len();
     if fields(new) >= old.map_or(0, fields) + 20 {
         let names: std::collections::BTreeSet<String> = new.state.details.iter().map(|(path, _)| path.split('.').map(|p| if p.bytes().all(|b| b.is_ascii_digit()) { "*" } else { p }).collect::<Vec<_>>().join(".")).collect();
-        fab::diag!("fab printer: other fields: {}", names.into_iter().collect::<Vec<_>>().join(" "));
+        log!("fab printer: other fields: {}", names.into_iter().collect::<Vec<_>>().join(" "));
     }
 }
 
@@ -2640,8 +2648,10 @@ impl Printing {
                 let read = saved.iter().filter(|(meta, _)| state.follow.jobs.position(&meta.id).is_none())
                     .map(|(meta, saved)| CommittedJob::restored(meta.clone(), saved.clone(), now, wall)).collect();
                 state.follow.jobs.merge(read);
-                let read: Vec<String> = saved.iter().map(|(meta, s)| format!("{} {}{}", meta.id, s.state.label(), s.started.map_or(String::new(), |t| format!(" {:.0} s ago", wall - t)))).collect();
-                fab::diag!("fab jobs: {} read: {}", saved.len(), read.join(", "));
+                if fab::diag::on() {
+                    let read: Vec<String> = saved.iter().map(|(meta, s)| format!("{} {}{}", meta.id, s.state.label(), s.started.map_or(String::new(), |t| format!(" {:.0} s ago", wall - t)))).collect();
+                    log!("fab jobs: {} read: {}", saved.len(), read.join(", "));
+                }
                 for entry in &self.fleet {
                     if &entry.id != state.shown_choice() {
                         fab::print::follow::recheck_report(state, &entry.id, now);

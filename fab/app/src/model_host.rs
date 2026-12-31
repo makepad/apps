@@ -4425,7 +4425,7 @@ fn commit_param_preserving_paint(
             v.stage("its files", None, Some(0.97));
         }
         if update.is_some() && std::env::var_os("FAB_PARAM_LOG").is_some() {
-            fab::diag!("fab: plate scene + parameters for job {id}: {:.0} ms", t.elapsed().as_secs_f64() * 1000.0);
+            log!("fab: plate scene + parameters for job {id}: {:.0} ms", t.elapsed().as_secs_f64() * 1000.0);
         }
         let review = match &reply.render {
             Some(RenderRequest::Sheets { views, objects, extra, camera, marks }) => Some(session.review_plate().and_then(|ev| review::prepare(&ev, views, objects, extra.as_deref(), camera, marks)).map(Review::Sheets)),
@@ -4763,8 +4763,10 @@ impl ModelHost {
                 if let (Some(store), Some((plate, view))) = (&store, &written) {
                     write_view(store, plate, view);
                 }
-                let left = doing.map_or(String::new(), |doing| format!("; the worker's job ({doing}) keeps nothing and is left"));
-                fab::diag!("fab: quitting {:.0} ms after it was asked, the plate's edits saved before it{left}", asked.elapsed().as_secs_f64() * 1e3);
+                if fab::diag::on() {
+                    let left = doing.map_or(String::new(), |doing| format!("; the worker's job ({doing}) keeps nothing and is left"));
+                    log!("fab: quitting {:.0} ms after it was asked, the plate's edits saved before it{left}", asked.elapsed().as_secs_f64() * 1e3);
+                }
                 fast_reply.answered.store(true, Ordering::Release);
             };
             match self.pool.submit_named(Class::Interactive, "fab quit", leave) {

@@ -651,7 +651,7 @@ fn rebuild_keeps_the_trailing_byte_of_a_recovered_mesh() {
     fs::write(&mesh_path, mesh).unwrap();
     fs::write(plate.join("scripts/map"),
         format!("{previous}\tcurrent.fab.splash\n{previous}\tmeta\n{previous}\tcurrent.meshes/part.mesh\n")).unwrap();
-    let mut model = store.working_model("fixture").unwrap();
+    let mut model = store.working_model("fixture").unwrap().unwrap();
     let decoded = &model.assets["part"].data;
     assert_eq!(fab_model::project::mesh_bytes(decoded), mesh[..mesh.len() - 1]);
     fs::remove_file(mesh_path).unwrap();

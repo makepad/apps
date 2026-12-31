@@ -1,7 +1,7 @@
 //! Puts USB packets and captures on one time axis, whose zero is the trigger of the capture.
 #![forbid(unsafe_code)]
 use crate::host::Instant;
-use std::{collections::VecDeque, sync::OnceLock};
+use std::{collections::VecDeque, fmt::{self, Display}, sync::OnceLock};
 
 /// The clock starts above zero, so an instant from before its first use still has a number.
 const START_NS: u64 = 1 << 40;
@@ -98,7 +98,7 @@ impl Stamps {
 }
 
 /// A signed time in the unit that fits it: `+142.3 µs`.
-pub fn signed_time(t: f64) -> String {
+pub fn signed_time(t: f64) -> impl Display {
     let (scale, unit) = match t.abs() {
         a if a >= 1. => (1., "s"),
         a if a >= 1e-3 => (1e3, "ms"),
@@ -107,7 +107,7 @@ pub fn signed_time(t: f64) -> String {
     };
     let v = t * scale;
     let digits = if unit == "ns" { 0 } else if v.abs() >= 100. { 1 } else { 2 };
-    format!("{}{:.digits$} {unit}", if t < 0. { "−" } else { "+" }, v.abs())
+    fmt::from_fn(move |f| write!(f, "{}{:.digits$} {unit}", if t < 0. { "−" } else { "+" }, v.abs()))
 }
 
 #[cfg(test)]
@@ -124,9 +124,9 @@ mod tests {
         assert!((clock.skew().unwrap() - 12.4e-6).abs() < 1e-12);
         assert_eq!(TriggerClock::new(0, 7), None);
         assert_eq!(TriggerClock::new(9, 0).unwrap().skew(), None);
-        assert_eq!(signed_time(142.3e-6), "+142.3 µs");
-        assert_eq!(signed_time(-1.5e-3), "−1.50 ms");
-        assert_eq!(signed_time(12e-9), "+12 ns");
+        assert_eq!(signed_time(142.3e-6).to_string(), "+142.3 µs");
+        assert_eq!(signed_time(-1.5e-3).to_string(), "−1.50 ms");
+        assert_eq!(signed_time(12e-9).to_string(), "+12 ns");
     }
     #[test]
     fn a_window_takes_the_packets_between_its_edges() {

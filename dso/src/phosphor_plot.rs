@@ -377,17 +377,24 @@ impl DsoPlot {
         };
         let Some((source, _)) = history.sample_source else { return; };
         let source = if source == crate::spectrum::SampleSource::Raw { "RAW" } else { "timed display" };
-        let text = if self.appearance.color_grade {
-            format!("CH{}  {} {} captures   Hit rate 0–100%", channel + 1, history.observations, source)
-        } else { format!("CH{}  {} sample dots", channel + 1, source) };
-        let text = if Self::text_width(&self.draw_text, cx, &text) + 12.0 > plot.size.x && self.appearance.color_grade {
-            format!("{} captures   0–100%", history.observations)
-        } else { text };
-        let width = Self::text_width(&self.draw_text, cx, &text);
-        if width + 12.0 > plot.size.x { return; }
+        let observations = history.observations;
+        let mut text = std::mem::take(&mut self.line_text);
+        if self.appearance.color_grade {
+            rewrite(&mut text, format_args!("CH{}  {observations} {source} captures   Hit rate 0–100%", channel + 1));
+        } else { rewrite(&mut text, format_args!("CH{}  {source} sample dots", channel + 1)); }
+        let mut width = Self::text_width(&self.draw_text, cx, &text);
+        if width + 12.0 > plot.size.x && self.appearance.color_grade {
+            rewrite(&mut text, format_args!("{observations} captures   0–100%"));
+            width = Self::text_width(&self.draw_text, cx, &text);
+        }
+        if width + 12.0 > plot.size.x {
+            self.line_text = text;
+            return;
+        }
         let x = plot.pos.x + plot.size.x - width - 10.0;
         let y = plot.pos.y + plot.size.y - 44.0;
         self.annotation(cx, dvec2(x, y), &text, width, false);
+        self.line_text = text;
         if !self.appearance.color_grade { return; }
         self.draw_phosphor.grade.w = 1.0;
         self.draw_phosphor.draw_abs(cx, rectangle(x, y + 15.0, width, 3.0));

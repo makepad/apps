@@ -90,7 +90,8 @@ fn notch(center_hz: f64, q: f64) -> PrefilterKind {
     }
 }
 
-pub(super) fn hertz(hz: f64) -> String { quantity(hz, 3, "Hz", &[(1e9, "G"), (1e6, "M"), (1e3, "k"), (1., ""), (1e-3, "m")]) }
+fn frequency(hz: f64) -> Quantity<'static> { Quantity::new(hz, 3, "Hz", &[(1e9, "G"), (1e6, "M"), (1e3, "k"), (1., ""), (1e-3, "m")]) }
+pub(super) fn hertz(hz: f64) -> String { frequency(hz).to_string() }
 
 /// A step of the numbers beside the keys. `second` is the band's upper corner.
 pub(super) fn stepped(config: PrefilterConfig, second: bool, up: bool) -> PrefilterConfig {
@@ -126,16 +127,26 @@ pub(super) fn numbers(config: PrefilterConfig) -> [Option<(&'static str, String)
 }
 
 /// The filter in the few words a trace label has room for. None while it is off.
-pub(super) fn badge(config: PrefilterConfig) -> Option<String> {
-    Some(match config.kind {
-        PrefilterKind::Off => return None,
-        PrefilterKind::LowPass { cutoff_hz, .. } => format!("LP {}", hertz(cutoff_hz)),
-        PrefilterKind::HighPass { cutoff_hz, .. } => format!("HP {}", hertz(cutoff_hz)),
-        PrefilterKind::BandPass { low_hz, high_hz, .. } => format!("BP {}–{}", hertz(low_hz), hertz(high_hz)),
-        PrefilterKind::Boxcar { taps } => format!("Boxcar {taps}"),
-        PrefilterKind::Median { taps } => format!("Median {taps}"),
-        kind => format!("{:.0} Hz notch{}", mains(Filter::of(kind)), if config.harmonics { " ×3" } else { "" }),
-    })
+/// The filter of a channel as its trace is labelled.
+#[derive(Clone, Copy)]
+pub(super) struct Badge { config: PrefilterConfig, idle: bool }
+
+pub(super) fn badge(config: PrefilterConfig) -> Option<Badge> {
+    (config.kind != PrefilterKind::Off).then_some(Badge { config, idle: false })
+}
+
+impl Display for Badge {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self.config.kind {
+            PrefilterKind::LowPass { cutoff_hz, .. } => write!(f, "LP {}", frequency(cutoff_hz)),
+            PrefilterKind::HighPass { cutoff_hz, .. } => write!(f, "HP {}", frequency(cutoff_hz)),
+            PrefilterKind::BandPass { low_hz, high_hz, .. } => write!(f, "BP {}–{}", frequency(low_hz), frequency(high_hz)),
+            PrefilterKind::Boxcar { taps } => write!(f, "Boxcar {taps}"),
+            PrefilterKind::Median { taps } => write!(f, "Median {taps}"),
+            kind => write!(f, "{:.0} Hz notch{}", mains(Filter::of(kind)), if self.config.harmonics { " ×3" } else { "" }),
+        }?;
+        if self.idle { f.write_str(" off") } else { Ok(()) }
+    }
 }
 
 impl Frame {
@@ -293,11 +304,10 @@ impl Instrument {
         self.recondition(ch);
     }
 
-    /// The filter of `ch` as its trace is labelled.
-    pub(super) fn prefilter_badge(&self, ch: Channel) -> Option<String> {
+    pub(super) fn prefilter_badge(&self, ch: Channel) -> Option<Badge> {
         let badge = badge(self.prefilter(ch))?;
         let idle = self.acquired().and_then(|s| s.frames[ch.index()].as_ref()).is_some_and(|f| f.filter_source().is_none());
-        Some(if idle { format!("{badge} off") } else { badge })
+        Some(Badge { idle, ..badge })
     }
 
     /// Samples per second of what the filter of `ch` runs over.
@@ -420,8 +430,8 @@ mod tests {
             assert_ne!(up, config);
             assert_eq!(stepped(up, false, false), config, "{filter:?}");
         }
-        assert_eq!(badge(Filter::LowPass.config(1e6)).unwrap(), "LP 20.0 kHz");
-        assert_eq!(badge(Filter::BandPass.with(Some(1e3), Some(2e4), 1e6).unwrap()).unwrap(), "BP 1.00 kHz–20.0 kHz");
+        assert_eq!(badge(Filter::LowPass.config(1e6)).unwrap().to_string(), "LP 20.0 kHz");
+        assert_eq!(badge(Filter::BandPass.with(Some(1e3), Some(2e4), 1e6).unwrap()).unwrap().to_string(), "BP 1.00 kHz–20.0 kHz");
         assert!(Filter::BandPass.with(Some(2e4), Some(1e3), 1e6).is_none());
     }
 
@@ -433,11 +443,11 @@ mod tests {
         s.conditioning.probes[0] = ProbeType::new(ProbeKind::Current, 0.1);
         s.recondition(Channel::Ch1);
         let frame = s.channel_frames()[0].clone();
-        assert_eq!(dc_readout(frame.as_deref()).0, "1.000 A");
-        assert_eq!(dc_readout(s.channel_frames()[1].as_deref()).0, "1.000 V");
+        assert_eq!(dc_readout(frame.as_deref()).0.unwrap().to_string(), "1.000 A");
+        assert_eq!(dc_readout(s.channel_frames()[1].as_deref()).0.unwrap().to_string(), "1.000 V");
         let mut other = Arc::try_unwrap(snapshot(2, 0.)).unwrap();
         other.setup.options[0].probe_ratio = Some(1.);
         s.accept_snapshot(Arc::new(other));
-        assert_eq!(dc_readout(s.channel_frames()[0].as_deref()).0, "1.000 V", "the ratio was changed at the instrument");
+        assert_eq!(dc_readout(s.channel_frames()[0].as_deref()).0.unwrap().to_string(), "1.000 V", "the ratio was changed at the instrument");
     }
 }

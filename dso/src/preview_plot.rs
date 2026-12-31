@@ -53,7 +53,9 @@ impl DsoPlot {
         self.appearance=state.appearance;
         if preset == Preset::Wave(RenderMode::Multimeter) {
             let function = state.meter_functions[i];
-            let (value, _) = state.pane_meter_readout(channel, function);
+            let mut text = self.meter_texts[i].take().unwrap_or_default();
+            state.write_pane_meter(channel, function, &mut text);
+            let value = &text.0;
             let ink = self.channel_colors(channel).0;
             self.draw_rect.color = self.surface_color;
             self.draw_rect.draw_abs(cx, rect);
@@ -61,10 +63,11 @@ impl DsoPlot {
             self.draw_rect.draw_abs(cx, rectangle(rect.pos.x + 2., rect.pos.y + 2., 2., (rect.size.y - 4.).max(1.)));
             let size = self.draw_readout.text_style.font_size;
             self.draw_readout.text_style.font_size = (rect.size.y * 0.58).clamp(9., 23.) as f32;
-            let tw = Self::text_width(&self.draw_readout, cx, &value).max(1.);
+            let tw = Self::text_width(&self.draw_readout, cx, value).max(1.);
             self.draw_readout.text_style.font_size *= ((rect.size.x - 9.).max(1.) / tw).min(1.) as f32;
-            self.draw_readout.draw_abs(cx, rect.pos + dvec2(7., 1.), &value);
+            self.draw_readout.draw_abs(cx, rect.pos + dvec2(7., 1.), value);
             self.draw_readout.text_style.font_size = size;
+            self.meter_texts[i] = Some(text);
             return;
         }
         let (disabled, latest) = preview_frame(state, i, now);
@@ -100,7 +103,7 @@ impl DsoPlot {
             Preset::Wave(mode) if mode.is_spectrum() => state.spectrum_for(&frame),
             _ => None,
         };
-        let meter = if preset == Preset::Meter { MeterTrend::read(&state.meter_history[i], now) } else { None };
+        let meter = if preset == Preset::Meter { MeterTrend::read(&state.meter_history[i], now, &mut self.trend_bins[i]) } else { None };
         if self.preview.last_draw.replace(now).is_some_and(|t| now.duration_since(t) > Duration::from_secs(3)) {
             self.clear_channel(i);
         }
@@ -121,8 +124,9 @@ impl DsoPlot {
         self.draw_rect.draw_abs(cx, rect);
         if preset == Preset::Meter {
             self.meter_grid(cx, rect, pixel, meter.as_ref(), color);
+            if let Some(meter) = meter { self.trend_bins[i] = meter.bins; }
             let (value, _) = crate::dc_readout(Some(&frame));
-            self.draw_text.draw_abs(cx, rect.pos + dvec2(3.0, 1.0), &value);
+            self.draw_text.draw_abs(cx, rect.pos + dvec2(3.0, 1.0), rewrite(&mut self.line_text, crate::OrDash(value)));
             return;
         }
         self.draw_rect.begin_many_instances(cx);

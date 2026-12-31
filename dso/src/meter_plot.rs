@@ -6,15 +6,20 @@ pub(super) struct MeterTrend {
     high: f64,
     end_seconds: f64,
     unit: crate::math_channel::MathUnit,
-    // Seconds since the first capture, minimum, maximum, latest voltage, and gap.
-    bins: Vec<(f64, f64, f64, f64, bool)>,
+    pub(super) bins: Bins,
 }
+/// Seconds since the first capture, minimum, maximum, latest voltage, and gap.
+pub(super) type Bins = Vec<(f64, f64, f64, f64, bool)>;
 
 impl MeterTrend {
-    pub(super) fn read(history: &MeterHistory, now: Instant) -> Option<Self> {
+    /// The bins take the storage of `bins`.
+    pub(super) fn read(history: &MeterHistory, now: Instant, bins: &mut Bins) -> Option<Self> {
         let (low, high) = history.range(now)?;
         let (low, high) = voltage_axis(low, high);
-        Some(Self { low, high, end_seconds: history.elapsed_seconds(now), unit: history.unit, bins: history.bins(now).collect() })
+        let mut bins = std::mem::take(bins);
+        bins.clear();
+        bins.extend(history.bins(now));
+        Some(Self { low, high, end_seconds: history.elapsed_seconds(now), unit: history.unit, bins })
     }
 
     fn segments(&self, graph: Rect, pixel: f64, mut emit: impl FnMut(Vec2d, Vec2d)) {
@@ -259,13 +264,13 @@ impl DsoPlot {
         if body.size.x > 1.0 && body.size.y > 1.0 {
             if header_h > 0.0 {
                 let source = if function.is_some() && body.size.x >= 340.0 { "   ·   CH1/CH2 fixture" } else { "" };
-                let title = format!("CH{}   ·   {}{source}", ch.number(), FUNCTIONS[selected]);
+                let title = rewrite(&mut self.line_text, format_args!("CH{}   ·   {}{source}", ch.number(), FUNCTIONS[selected]));
                 self.draw_rect.color = accent;
                 self.draw_rect.draw_abs(cx, rectangle(body.pos.x, body.pos.y + 2.0, 3.0, 14.0));
                 self.draw_readout.color = readout_color;
                 self.draw_readout.text_style.font_size = if body.size.x >= 200.0 { 13.0 } else { 10.0 };
                 cx.push_clip_rect(rectangle(body.pos.x, body.pos.y, body.size.x, header_h));
-                self.draw_readout.draw_abs(cx, body.pos + dvec2(9.0, 0.0), &title);
+                self.draw_readout.draw_abs(cx, body.pos + dvec2(9.0, 0.0), title);
                 cx.pop_clip_rect();
             }
             let size = self.multimeter_digits_size(cx, &geometry, value);
@@ -286,9 +291,12 @@ impl DsoPlot {
                 let trend = {
                     let state = cx.get_global::<Instrument>();
                     let end = self.history_record.and_then(|_| state.record_history.current()?.1[ch.index()].as_ref().map(|f| f.received_at));
-                    MeterTrend::read(&state.meter_history[ch.index()], end.unwrap_or_else(Instant::now))
+                    MeterTrend::read(&state.meter_history[ch.index()], end.unwrap_or_else(Instant::now), &mut self.trend_bins[ch.index()])
                 };
-                if trend.is_some() { self.meter_chart(cx, chart, pixel, trend.as_ref(), accent); }
+                if let Some(trend) = trend {
+                    self.meter_chart(cx, chart, pixel, Some(&trend), accent);
+                    self.trend_bins[ch.index()] = trend.bins;
+                }
             }
         }
 
@@ -349,14 +357,16 @@ impl DsoPlot {
             self.meter_grid(cx, chart, pixel, trend, color);
             if trend.is_none() {
                 let (value, note) = crate::dc_readout(frame);
-                self.empty_notice(cx, chart, at_origin, if value == "—" { note } else { "Waiting for DC history" });
+                self.empty_notice(cx, chart, at_origin, if value.is_none() { note } else { "Waiting for DC history" });
             }
             return;
         };
         let (value, note) = crate::dc_readout(frame);
+        let mut text = std::mem::take(&mut self.line_text);
+        rewrite(&mut text, crate::OrDash(value));
         let old_size = self.draw_readout.text_style.font_size;
         let old_color = self.draw_readout.color;
-        let size = self.meter_digits_size(cx, reading, fullscreen, &value);
+        let size = self.meter_digits_size(cx, reading, fullscreen, &text);
         let has_note = reading.size.y >= size * 1.45 + 35.0;
         let block_height = 19.0 + size * 1.45 + if has_note { 16.0 } else { 0.0 };
         let mut top = reading.pos.y + ((reading.size.y - block_height) * 0.5).max(0.0);
@@ -366,12 +376,13 @@ impl DsoPlot {
             else { header_x = header_x.max(pane.pos.x + 86.0); }
         }
         self.draw_readout.color = color;
-        self.draw_readout.draw_abs(cx, dvec2(header_x, top), &format!("{label}  ·  DC meter"));
+        self.draw_readout.draw_abs(cx, dvec2(header_x, top), rewrite(&mut text, format_args!("{label}  ·  DC meter")));
         self.draw_readout.text_style.font_size = size as f32;
-        self.draw_readout.draw_abs(cx, dvec2(reading.pos.x, top + 18.0), &value);
+        self.draw_readout.draw_abs(cx, dvec2(reading.pos.x, top + 18.0), rewrite(&mut text, crate::OrDash(value)));
+        self.line_text = text;
         self.draw_readout.text_style.font_size = old_size;
         self.draw_readout.color = old_color;
-        if has_note || value == "—" {
+        if has_note || value.is_none() {
             let y = (top + 18.0 + size * 1.45).min(reading.pos.y + reading.size.y - 13.0);
             self.draw_text.draw_abs(cx, dvec2(reading.pos.x, y), note);
         }
@@ -381,24 +392,23 @@ impl DsoPlot {
     pub(super) fn meter_chart(&mut self, cx: &mut Cx2d, rect: Rect, pixel: f64, trend: Option<&MeterTrend>, color: Vec4f) {
         if rect.size.y < 22.0 || rect.size.x < 45.0 { return; }
         let mut left = (rect.size.x * 0.23).clamp(35.0, 72.0);
-        let mut upper = String::new();
-        let mut lower = String::new();
-        if let Some(data) = trend {
+        let limits = trend.map(|data| {
             let digits = ((data.high.abs().max(data.low.abs()) / (data.high - data.low)).log10().ceil() as i32 + 3).clamp(3, 8) as usize;
-            upper = amount(data.high, digits, data.unit);
-            lower = amount(data.low, digits, data.unit);
-            left = left.max(Self::text_width(&self.draw_text, cx, &upper).max(Self::text_width(&self.draw_text, cx, &lower)) + 7.0);
+            [data.high, data.low].map(|v| Quantity::amount(v, digits, data.unit))
+        });
+        for limit in limits.into_iter().flatten() {
+            left = left.max(Self::text_width(&self.draw_text, cx, rewrite(&mut self.line_text, limit)) + 7.0);
         }
         let graph = rectangle(rect.pos.x + left, rect.pos.y + 5.0, (rect.size.x - left).max(1.0), (rect.size.y - 24.0).max(1.0));
         self.meter_grid(cx, graph, pixel, trend, color);
-        if trend.is_some() {
-            self.draw_text.draw_abs(cx, rect.pos, &upper);
+        if let Some([upper, lower]) = limits {
+            self.draw_text.draw_abs(cx, rect.pos, rewrite(&mut self.line_text, upper));
             if graph.size.y > 22.0 {
-                self.draw_text.draw_abs(cx, dvec2(rect.pos.x, graph.pos.y + graph.size.y - 12.0), &lower);
+                self.draw_text.draw_abs(cx, dvec2(rect.pos.x, graph.pos.y + graph.size.y - 12.0), rewrite(&mut self.line_text, lower));
             }
         }
         let footer = graph.pos.y + graph.size.y + 2.0;
-        self.draw_text.draw_abs(cx, dvec2(graph.pos.x, footer), &format!("−{WINDOW_SECS} s"));
+        self.draw_text.draw_abs(cx, dvec2(graph.pos.x, footer), rewrite(&mut self.line_text, format_args!("−{WINDOW_SECS} s")));
         let end = if self.history_record.is_some() { "record" } else { "now" };
         let end_width = Self::text_width(&self.draw_text, cx, end);
         self.draw_text.draw_abs(cx, dvec2((rect.pos.x + rect.size.x - end_width).max(graph.pos.x), footer), end);

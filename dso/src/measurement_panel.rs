@@ -274,3 +274,26 @@ fn statistics_click(cx: &mut Cx, id: LiveId, ch: Channel) {
     s.configure(gate, s.metric, window);
     state.refresh_statistics(ch);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_row_measured_again_is_written_without_an_allocation() {
+        let mut texts = readout::TextLines::default();
+        let mut row = |metric, value: f64, shown: [&str; 3]| crate::test_alloc::measured(|| {
+            let (scale, unit) = display_unit(metric, value, MathUnit::Volts);
+            texts.clear();
+            for value in [Some(value), None] { texts.push(Cell { value, scale }); }
+            texts.push(unit);
+            assert_eq!([0, 1, 2].map(|i| texts.get(i)), shown);
+        });
+        assert!(row(Metric::Frequency, 12_500., ["12.50", "—", "kHz"]) > 0, "premise: the first row makes the storage");
+        for (metric, value, shown) in [
+            (Metric::Period, 0.0025, ["2.500", "—", "ms"]), (Metric::Duty, 50.25, ["50.25", "—", "%"]), (Metric::PeakToPeak, 0.25, ["250.0", "—", "mV"]),
+        ] {
+            assert_eq!(row(metric, value, shown), 0);
+        }
+    }
+}

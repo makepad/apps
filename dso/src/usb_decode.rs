@@ -1,7 +1,10 @@
 //! Says in plain words what a USB packet is. The decoder follows the control transfers of one
 //! device: its configuration tells what each endpoint carries.
 #![forbid(unsafe_code)]
-use crate::usb_gadget_deck::{character, key, key_name};
+use crate::{
+    readout::{rewrite, TextLines},
+    usb_gadget_deck::{character, key, key_name},
+};
 use makepad_os_core::usb::{
     parse_device, walk_config, ConfigItem, InterfaceDesc, SetupPacket, TransferType, AUDIO_SUBCLASS_MIDI, CLASS_AUDIO, CLASS_CDC, CLASS_CDC_DATA,
     CLASS_HID, CLASS_HUB, CLASS_MISC, CLASS_MSC, CLASS_VIDEO, CLASS_WIRELESS, DESC_CONFIG, DESC_DEVICE, DESC_HID, DESC_HID_REPORT, DESC_STRING,
@@ -10,6 +13,7 @@ use makepad_os_dwc3_gadget::{
     telemetry::{describe_midi, describe_setup, BusEventV2, Direction, Note, FLAG_STALLED},
     usb2::*,
 };
+use std::fmt::{self, Display, Write};
 
 /// What a packet is to the log's filter and to the strip on the scope.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -65,15 +69,18 @@ pub fn class_name(class: u8, subclass: u8) -> &'static str {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Default)]
 pub struct Decoded {
     pub text: String,
     /// What the bytes mean, one per line, for the packet's detail view.
-    pub facts: Vec<String>,
+    pub(crate) facts: TextLines,
 }
 impl Decoded {
-    fn new(text: impl Into<String>) -> Self {
-        Self { text: text.into(), facts: Vec::new() }
+    fn say(&mut self, text: impl Display) {
+        rewrite(&mut self.text, text);
+    }
+    fn fact(&mut self, fact: impl Display) {
+        self.facts.push(fact);
     }
 }
 
@@ -107,44 +114,46 @@ impl Decoder {
         self.stage.clear();
         self.command = None;
     }
-    pub fn decode(&mut self, event: &BusEventV2) -> Decoded {
+    /// Says what `event` is in the storage of `out`.
+    pub fn decode(&mut self, event: &BusEventV2, out: &mut Decoded) {
+        out.facts.clear();
         let data = event.preview();
         match (event.note, event.dir) {
-            (Note::Stall, _) => self.stall(event.ep),
+            (Note::Stall, _) => self.stall(event.ep, out),
             (_, Direction::Bus) => {
                 if matches!(event.note, Note::Attached | Note::Detached | Note::FrontUnplugged) {
                     *self = Self::default();
                 } else if event.note == Note::Reset {
                     self.gap();
                 }
-                Decoded::new(event.note.text())
+                out.say(event.note.text());
             }
-            (_, Direction::Setup) => self.begin(data),
-            (Note::Zero, _) if event.ep == 0 => self.status(),
-            (Note::Zero, _) => Decoded::new("Zero length, end of transfer"),
-            _ if event.ep == 0 => self.control(data),
-            _ => self.data(event, data),
+            (_, Direction::Setup) => self.begin(data, out),
+            (Note::Zero, _) if event.ep == 0 => self.status(out),
+            (Note::Zero, _) => out.say("Zero length, end of transfer"),
+            _ if event.ep == 0 => self.control(data, out),
+            _ => self.data(event, data, out),
         }
     }
 
-    fn stall(&mut self, ep: u8) -> Decoded {
+    fn stall(&mut self, ep: u8, out: &mut Decoded) {
         if ep != 0 {
-            return Decoded::new(format!("STALL on EP{ep:02X}, halted until the host clears it"));
+            return out.say(format_args!("STALL on EP{ep:02X}, halted until the host clears it"));
         }
         self.stage.clear();
         match self.setup.take() {
-            Some(s) => Decoded::new(format!("STALL, refused {}", self.request(s))),
-            None => Decoded::new("STALL on the control pipe"),
+            Some(s) => out.say(format_args!("STALL, refused {}", self.request(s))),
+            None => out.say("STALL on the control pipe"),
         }
     }
 
     // ---- control transfers --------------------------------------------------------------------
 
-    fn begin(&mut self, data: &[u8]) -> Decoded {
+    fn begin(&mut self, data: &[u8], out: &mut Decoded) {
         self.stage.clear();
         let Ok(bytes) = <[u8; 8]>::try_from(data) else {
             self.setup = None;
-            return Decoded::new(format!("SETUP of {} bytes", data.len()));
+            return out.say(format_args!("SETUP of {} bytes", data.len()));
         };
         let s = SetupPacket::from_u64(u64::from_le_bytes(bytes));
         self.setup = Some(s);
@@ -159,30 +168,26 @@ impl Decoder {
         let kind = ["Standard", "Class", "Vendor", "Reserved"][usize::from(s.request_type >> 5 & 3)];
         let to = ["device", "interface", "endpoint", "other"][usize::from(s.request_type & 3)];
         let way = if s.device_to_host() { "device to host" } else { "host to device" };
-        Decoded {
-            text: self.request(s),
-            facts: vec![
-                format!("bmRequestType {:02X}  {kind}, {to}, {way}", s.request_type),
-                format!("bRequest {:02X}  wValue {:04X}", s.request, s.value),
-                format!("wIndex {:04X}  wLength {}", s.index, s.length),
-            ],
-        }
+        out.say(self.request(s));
+        out.fact(format_args!("bmRequestType {:02X}  {kind}, {to}, {way}", s.request_type));
+        out.fact(format_args!("bRequest {:02X}  wValue {:04X}", s.request, s.value));
+        out.fact(format_args!("wIndex {:04X}  wLength {}", s.index, s.length));
     }
     fn class_of(&self, interface: u16) -> Option<(u8, u8)> {
         self.interfaces.get(usize::from(interface as u8)).copied()
     }
     /// A request by name.
-    fn request(&self, s: SetupPacket) -> String {
+    fn request(&self, s: SetupPacket) -> impl Display {
         let class = self.class_of(s.index).map(|c| c.0);
-        match (s.request_type, s.request) {
-            (0x80 | 0x81, GET_DESCRIPTOR) if s.value >> 8 == u16::from(DESC_HID_REPORT) => format!("GET_DESCRIPTOR(HID Report, if{})", s.index),
-            (2, CLEAR_FEATURE) if s.value == 0 => format!("CLEAR_FEATURE(HALT, EP{:02X})", s.index),
-            (2, SET_FEATURE) if s.value == 0 => format!("SET_FEATURE(HALT, EP{:02X})", s.index),
+        fmt::from_fn(move |f| match (s.request_type, s.request) {
+            (0x80 | 0x81, GET_DESCRIPTOR) if s.value >> 8 == u16::from(DESC_HID_REPORT) => write!(f, "GET_DESCRIPTOR(HID Report, if{})", s.index),
+            (2, CLEAR_FEATURE) if s.value == 0 => write!(f, "CLEAR_FEATURE(HALT, EP{:02X})", s.index),
+            (2, SET_FEATURE) if s.value == 0 => write!(f, "SET_FEATURE(HALT, EP{:02X})", s.index),
             (0, SET_FEATURE | CLEAR_FEATURE) if s.value == 1 => {
-                format!("{}_FEATURE(REMOTE_WAKEUP)", if s.request == SET_FEATURE { "SET" } else { "CLEAR" })
+                write!(f, "{}_FEATURE(REMOTE_WAKEUP)", if s.request == SET_FEATURE { "SET" } else { "CLEAR" })
             }
-            (0xa1, 0xfe) if class != Some(CLASS_HID) => "GET_MAX_LUN".into(),
-            (0x21, 0xff) if class != Some(CLASS_HID) => "BULK_ONLY_RESET".into(),
+            (0xa1, 0xfe) if class != Some(CLASS_HID) => f.write_str("GET_MAX_LUN"),
+            (0x21, 0xff) if class != Some(CLASS_HID) => f.write_str("BULK_ONLY_RESET"),
             (0x21 | 0xa1 | 0x22 | 0xa2, request) if class == Some(CLASS_AUDIO) => {
                 let name = match request {
                     0x01 => "SET_CUR",
@@ -190,105 +195,110 @@ impl Decoder {
                     0x82 => "GET_MIN",
                     0x83 => "GET_MAX",
                     0x84 => "GET_RES",
-                    _ => return format!("Audio request {request:02X} (wValue {:04X})", s.value),
+                    _ => return write!(f, "Audio request {request:02X} (wValue {:04X})", s.value),
                 };
-                format!("{name}(audio, control {:02X})", s.value >> 8)
+                write!(f, "{name}(audio, control {:02X})", s.value >> 8)
             }
             (0x21 | 0xa1, request @ (SET_REPORT | GET_REPORT)) if class == Some(CLASS_HID) => {
                 let kind = ["", "Input ", "Output ", "Feature "].get(usize::from(s.value >> 8)).copied().unwrap_or("");
-                format!("{}_REPORT({kind}{}, if{})", if request == SET_REPORT { "SET" } else { "GET" }, s.value & 0xff, s.index)
+                write!(f, "{}_REPORT({kind}{}, if{})", if request == SET_REPORT { "SET" } else { "GET" }, s.value & 0xff, s.index)
             }
             (kind, request) if kind >> 5 & 3 == 2 => {
                 let way = if s.device_to_host() { "IN" } else { "OUT" };
-                format!("Vendor {way} request {request:02X} (wValue {:04X}, wIndex {:04X}, {} B)", s.value, s.index, s.length)
+                write!(f, "Vendor {way} request {request:02X} (wValue {:04X}, wIndex {:04X}, {} B)", s.value, s.index, s.length)
             }
-            _ => describe_setup(s),
-        }
-    }
-    fn status(&mut self) -> Decoded {
-        self.stage.clear();
-        match self.setup.take() {
-            Some(s) => Decoded::new(format!("{} done", self.request(s).split('(').next().unwrap_or_default().trim_end())),
-            None => Decoded::new("Zero length"),
-        }
-    }
-    fn control(&mut self, data: &[u8]) -> Decoded {
-        self.stage.extend_from_slice(data);
-        let Some(s) = self.setup else { return Decoded::new(format!("Control data  {}", preview(data))) };
-        let b = std::mem::take(&mut self.stage);
-        let out = self.answer(s, &b).unwrap_or_else(|| Decoded::new(format!("{} B  {}", b.len(), preview(data))));
-        self.stage = b;
-        out
-    }
-    /// The data stage of a request, `b` being all of it so far.
-    fn answer(&mut self, s: SetupPacket, b: &[u8]) -> Option<Decoded> {
-        Some(match (s.request_type, s.request) {
-            (0x80 | 0x81, GET_DESCRIPTOR) => return self.descriptor((s.value >> 8) as u8, s.value as u8, b),
-            (0x80..=0x82, GET_STATUS) => {
-                let v = u16::from(*b.first()?);
-                Decoded::new(match s.request_type {
-                    0x82 if v & 1 != 0 => "Status: halted".to_string(),
-                    0x82 => "Status: not halted".to_string(),
-                    0x80 => format!("Status: {}-powered{}", if v & 1 != 0 { "self" } else { "bus" }, if v & 2 != 0 { ", may wake the host" } else { "" }),
-                    _ => "Status".to_string(),
-                })
-            }
-            (0x80, GET_CONFIGURATION) => Decoded::new(format!("Configuration {}", b.first()?)),
-            (0x81, GET_INTERFACE) => Decoded::new(format!("Interface {} uses setting {}", s.index, b.first()?)),
-            (0x21, SET_LINE_CODING) | (0xa1, GET_LINE_CODING) if b.len() == 7 => {
-                let c = CdcLineCoding::parse(b)?;
-                Decoded {
-                    text: format!("Line coding {}", line_coding(c)),
-                    facts: vec![
-                        format!("{} baud, {} data bits", c.baud, c.data_bits),
-                        format!("parity {}, {} stop", ["none", "odd", "even", "mark", "space"][usize::from(c.parity)],
-                            ["1", "1.5", "2"][usize::from(c.stop_bits)]),
-                    ],
-                }
-            }
-            (0xa1, 0xfe) => Decoded::new(format!("{} disk unit(s)", u16::from(*b.first()?) + 1)),
-            (0x21, SET_REPORT) if b.len() == 1 && s.value >> 8 == 2 => {
-                let on: Vec<_> = [(1, "Num"), (2, "Caps"), (4, "Scroll")].iter().filter(|l| b[0] & l.0 != 0).map(|l| l.1).collect();
-                Decoded::new(format!("Keyboard lights: {}", if on.is_empty() { "off".into() } else { on.join(", ") }))
-            }
-            _ => return None,
+            _ => f.write_str(&describe_setup(s)),
         })
     }
-    fn descriptor(&mut self, kind: u8, index: u8, b: &[u8]) -> Option<Decoded> {
+    fn status(&mut self, out: &mut Decoded) {
+        self.stage.clear();
+        let Some(s) = self.setup.take() else { return out.say("Zero length") };
+        out.say(self.request(s));
+        let name = out.text.split('(').next().unwrap_or_default().trim_end().len();
+        out.text.truncate(name);
+        out.text.push_str(" done");
+    }
+    fn control(&mut self, data: &[u8], out: &mut Decoded) {
+        self.stage.extend_from_slice(data);
+        let Some(s) = self.setup else { return out.say(format_args!("Control data  {}", preview(data))) };
+        let b = std::mem::take(&mut self.stage);
+        if self.answer(s, &b, out).is_none() {
+            out.facts.clear();
+            out.say(format_args!("{} B  {}", b.len(), preview(data)));
+        }
+        self.stage = b;
+    }
+    /// The data stage of a request, `b` being all of it so far. None when it says nothing.
+    fn answer(&mut self, s: SetupPacket, b: &[u8], out: &mut Decoded) -> Option<()> {
+        match (s.request_type, s.request) {
+            (0x80 | 0x81, GET_DESCRIPTOR) => return self.descriptor((s.value >> 8) as u8, s.value as u8, b, out),
+            (0x80..=0x82, GET_STATUS) => {
+                let v = u16::from(*b.first()?);
+                match s.request_type {
+                    0x82 if v & 1 != 0 => out.say("Status: halted"),
+                    0x82 => out.say("Status: not halted"),
+                    0x80 => out.say(format_args!("Status: {}-powered{}", if v & 1 != 0 { "self" } else { "bus" }, if v & 2 != 0 { ", may wake the host" } else { "" })),
+                    _ => out.say("Status"),
+                }
+            }
+            (0x80, GET_CONFIGURATION) => out.say(format_args!("Configuration {}", b.first()?)),
+            (0x81, GET_INTERFACE) => out.say(format_args!("Interface {} uses setting {}", s.index, b.first()?)),
+            (0x21, SET_LINE_CODING) | (0xa1, GET_LINE_CODING) if b.len() == 7 => {
+                let c = CdcLineCoding::parse(b)?;
+                out.say(format_args!("Line coding {}", line_coding(c)));
+                out.fact(format_args!("{} baud, {} data bits", c.baud, c.data_bits));
+                out.fact(format_args!("parity {}, {} stop", ["none", "odd", "even", "mark", "space"][usize::from(c.parity)],
+                    ["1", "1.5", "2"][usize::from(c.stop_bits)]));
+            }
+            (0xa1, 0xfe) => out.say(format_args!("{} disk unit(s)", u16::from(*b.first()?) + 1)),
+            (0x21, SET_REPORT) if b.len() == 1 && s.value >> 8 == 2 => {
+                let on = [(1, "Num"), (2, "Caps"), (4, "Scroll")].into_iter().filter(|l| b[0] & l.0 != 0).map(|l| l.1);
+                out.say(format_args!("Keyboard lights: {}", list(on, ", ", "off")));
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+    fn descriptor(&mut self, kind: u8, index: u8, b: &[u8], out: &mut Decoded) -> Option<()> {
         match kind {
             DESC_DEVICE => {
-                let Some(d) = parse_device(b) else { return Some(Decoded::new(format!("Device descriptor, first {} B", b.len()))) };
-                Some(Decoded {
-                    text: format!("Device {:04X}:{:04X}, {}", d.vendor, d.product, class_name(d.class, b[5])),
-                    facts: vec![
-                        format!("VID {:04X}  PID {:04X}", d.vendor, d.product),
-                        format!("bDeviceClass {:02X} {}", d.class, class_name(d.class, b[5])),
-                        format!("USB {:x}.{:x}, EP0 {} B, {} configuration(s)", d.usb_bcd >> 8, d.usb_bcd >> 4 & 15, d.max_packet0, d.configs),
-                    ],
-                })
+                let Some(d) = parse_device(b) else {
+                    out.say(format_args!("Device descriptor, first {} B", b.len()));
+                    return Some(());
+                };
+                out.say(format_args!("Device {:04X}:{:04X}, {}", d.vendor, d.product, class_name(d.class, b[5])));
+                out.fact(format_args!("VID {:04X}  PID {:04X}", d.vendor, d.product));
+                out.fact(format_args!("bDeviceClass {:02X} {}", d.class, class_name(d.class, b[5])));
+                out.fact(format_args!("USB {:x}.{:x}, EP0 {} B, {} configuration(s)", d.usb_bcd >> 8, d.usb_bcd >> 4 & 15, d.max_packet0, d.configs));
             }
-            DESC_CONFIG => self.configuration(b),
-            DESC_STRING if index == 0 => Some(Decoded::new("String languages")),
+            DESC_CONFIG => return self.configuration(b, out),
+            DESC_STRING if index == 0 => out.say("String languages"),
             DESC_STRING => {
                 let end = usize::from(*b.first()?).min(b.len());
-                let units: Vec<u16> = b.get(2..end)?.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-                Some(Decoded::new(format!("\"{}\"", String::from_utf16_lossy(&units))))
+                let units = b.get(2..end)?.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]));
+                out.say(fmt::from_fn(|f| {
+                    f.write_char('"')?;
+                    char::decode_utf16(units.clone()).try_for_each(|c| f.write_char(c.unwrap_or(char::REPLACEMENT_CHARACTER)))?;
+                    f.write_char('"')
+                }));
             }
-            6 => Some(Decoded::new("Device qualifier")),
-            7 => Some(Decoded::new(format!("Other speed configuration, {} B", b.len()))),
-            DESC_HID => Some(Decoded::new("HID descriptor")),
-            DESC_HID_REPORT => Some(Decoded::new(format!("HID report descriptor, {} B", b.len()))),
-            _ => None,
+            6 => out.say("Device qualifier"),
+            7 => out.say(format_args!("Other speed configuration, {} B", b.len())),
+            DESC_HID => out.say("HID descriptor"),
+            DESC_HID_REPORT => out.say(format_args!("HID report descriptor, {} B", b.len())),
+            _ => return None,
         }
+        Some(())
     }
-    fn configuration(&mut self, b: &[u8]) -> Option<Decoded> {
+    fn configuration(&mut self, b: &[u8], out: &mut Decoded) -> Option<()> {
         let &[_, _, lo, hi, interfaces, value, ..] = b else { return None };
         let total = u16::from_le_bytes([lo, hi]);
         if b.len() < usize::from(total) {
-            return Some(Decoded::new(format!("Configuration {value}, {} of {total} B", b.len())));
+            out.say(format_args!("Configuration {value}, {} of {total} B", b.len()));
+            return Some(());
         }
-        (self.endpoints, self.interfaces) = (Vec::new(), Vec::new());
-        let mut facts = Vec::new();
+        self.endpoints.clear();
+        self.interfaces.clear();
         let mut now: Option<InterfaceDesc> = None;
         let mut names: Vec<&str> = Vec::new();
         walk_config(b, |item| match item {
@@ -303,8 +313,8 @@ impl Decoder {
                 if !names.contains(&name) {
                     names.push(name);
                 }
-                let setting = if i.alt == 0 { String::new() } else { format!(" setting {}", i.alt) };
-                facts.push(format!("if{}{setting}  class {:02X} {name}", i.number, i.class));
+                let setting = fmt::from_fn(|f| if i.alt == 0 { Ok(()) } else { write!(f, " setting {}", i.alt) });
+                out.fact(format_args!("if{}{setting}  class {:02X} {name}", i.number, i.class));
             }
             ConfigItem::Endpoint(e) => {
                 let Some(i) = now else { return };
@@ -314,17 +324,18 @@ impl Decoder {
                     TransferType::Bulk => "bulk",
                     TransferType::Interrupt => "interrupt",
                 };
-                facts.push(format!("   EP{:02X} {} {kind} {} B", e.address, if e.is_in() { "IN" } else { "OUT" }, e.max_packet_size()));
+                out.fact(format_args!("   EP{:02X} {} {kind} {} B", e.address, if e.is_in() { "IN" } else { "OUT" }, e.max_packet_size()));
                 self.endpoints.push(Endpoint { address: e.address, interface: (i.number, i.alt), class: i.class, subclass: i.subclass, protocol: i.protocol });
             }
             _ => {}
         });
-        Some(Decoded { text: format!("Configuration {value}, {interfaces} interface(s): {}", names.join(", ")), facts })
+        out.say(format_args!("Configuration {value}, {interfaces} interface(s): {}", list(names.iter(), ", ", "")));
+        Some(())
     }
 
     // ---- data endpoints -----------------------------------------------------------------------
 
-    fn data(&mut self, event: &BusEventV2, b: &[u8]) -> Decoded {
+    fn data(&mut self, event: &BusEventV2, b: &[u8], out: &mut Decoded) {
         let ep = endpoint(event);
         let used = |e: &&Endpoint| {
             let setting = self.settings.iter().find(|s| s.0 == e.interface.0).map_or(0, |s| s.1);
@@ -332,30 +343,26 @@ impl Decoder {
         };
         let of = self.endpoints.iter().find(used).or_else(|| self.endpoints.iter().find(|e| e.address == ep));
         match of.map(|e| (e.class, e.subclass, e.protocol)) {
-            Some((CLASS_HID, _, protocol)) => hid(protocol, b),
-            Some((CLASS_CDC_DATA, ..)) => Decoded::new(format!("Serial  {}", ascii(b))),
-            Some((CLASS_CDC, ..)) => notification(b),
-            Some((CLASS_AUDIO, AUDIO_SUBCLASS_MIDI, _)) => midi(b),
-            Some((CLASS_MSC, ..)) => self.storage(event, b),
+            Some((CLASS_HID, _, protocol)) => hid(protocol, b, out),
+            Some((CLASS_CDC_DATA, ..)) => out.say(format_args!("Serial  {}", ascii(b))),
+            Some((CLASS_CDC, ..)) => notification(b, out),
+            Some((CLASS_AUDIO, AUDIO_SUBCLASS_MIDI, _)) => midi(b, out),
+            Some((CLASS_MSC, ..)) => self.storage(event, b, out),
             // Also a disk whose enumeration the log missed: these signatures are its own.
-            _ if b.len() == 31 && b.starts_with(CBW) || b.len() == 13 && b.starts_with(CSW) => self.storage(event, b),
-            of => Decoded::new(format!("{}  {}", of.map_or("Data", |c| class_name(c.0, c.1)), preview(b))),
+            _ if b.len() == 31 && b.starts_with(CBW) || b.len() == 13 && b.starts_with(CSW) => self.storage(event, b, out),
+            of => out.say(format_args!("{}  {}", of.map_or("Data", |c| class_name(c.0, c.1)), preview(b))),
         }
     }
-    fn storage(&mut self, event: &BusEventV2, b: &[u8]) -> Decoded {
+    fn storage(&mut self, event: &BusEventV2, b: &[u8], out: &mut Decoded) {
         let word = |at: usize| u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
         if b.len() == 31 && b.starts_with(CBW) {
             let length = word(8);
             let scsi = Scsi::parse(&b[15..31]);
             self.command = Some(scsi);
-            return Decoded {
-                text: format!("CBW {scsi}"),
-                facts: vec![
-                    format!("CBW tag {:08X}, unit {}", word(4), b[13] & 15),
-                    format!("{length} B {}", if b[12] & 0x80 != 0 { "to the host" } else { "to the device" }),
-                    format!("SCSI {:02X} {}", scsi.code, scsi.name()),
-                ],
-            };
+            out.say(format_args!("CBW {scsi}"));
+            out.fact(format_args!("CBW tag {:08X}, unit {}", word(4), b[13] & 15));
+            out.fact(format_args!("{length} B {}", if b[12] & 0x80 != 0 { "to the host" } else { "to the device" }));
+            return out.fact(format_args!("SCSI {:02X} {}", scsi.code, scsi.name()));
         }
         if b.len() == 13 && b.starts_with(CSW) {
             let result = match b[12] {
@@ -364,106 +371,114 @@ impl Decoder {
                 2 => "Phase error",
                 _ => "Unknown status",
             };
-            let what = self.command.take().map_or_else(String::new, |c| format!(", {}", c.name()));
-            return Decoded {
-                text: format!("CSW {result}{what}"),
-                facts: vec![format!("CSW tag {:08X}", word(4)), format!("residue {} B, status {}", word(8), b[12])],
-            };
+            match self.command.take() {
+                Some(c) => out.say(format_args!("CSW {result}, {}", c.name())),
+                None => out.say(format_args!("CSW {result}")),
+            }
+            out.fact(format_args!("CSW tag {:08X}", word(4)));
+            return out.fact(format_args!("residue {} B, status {}", word(8), b[12]));
         }
         let big = |at: usize| b.get(at..at + 4).map(|v| u32::from_be_bytes([v[0], v[1], v[2], v[3]]));
         match self.command {
-            Some(Scsi { code: 0x12, .. }) if b.len() >= 32 => Decoded::new(format!("INQUIRY data: {} {}", ascii(&b[8..16]).trim(), ascii(&b[16..32]).trim())),
+            Some(Scsi { code: 0x12, .. }) if b.len() >= 32 => out.say(format_args!("INQUIRY data: {} {}", ascii(unpadded(&b[8..16])), ascii(unpadded(&b[16..32])))),
             Some(Scsi { code: 0x25, .. }) if b.len() == 8 => {
                 let (last, size) = (big(0).unwrap_or(0), big(4).unwrap_or(0));
                 let bytes = (u64::from(last) + 1) * u64::from(size);
-                Decoded::new(format!("Capacity {:.1} GB, {size} B blocks", bytes as f64 / 1e9))
+                out.say(format_args!("Capacity {:.1} GB, {size} B blocks", bytes as f64 / 1e9));
             }
-            Some(c) => Decoded::new(format!("{} data, {} B", c.name(), event.wire_len)),
-            None => Decoded::new(format!("Storage data, {} B", event.wire_len)),
+            Some(c) => out.say(format_args!("{} data, {} B", c.name(), event.wire_len)),
+            None => out.say(format_args!("Storage data, {} B", event.wire_len)),
         }
     }
 }
 
 // ---- HID ------------------------------------------------------------------------------------------
 
-fn hid(protocol: u8, b: &[u8]) -> Decoded {
+fn hid(protocol: u8, b: &[u8], out: &mut Decoded) {
     match (protocol, b) {
-        (1, &[modifiers, reserved, a, b, c, d, e, f]) => keyboard([modifiers, reserved, a, b, c, d, e, f]),
-        (2, &[buttons, dx, dy, ref rest @ ..]) => mouse(buttons, dx as i8, dy as i8, rest.first().map_or(0, |&w| w as i8)),
-        _ => Decoded::new(format!("HID report, {} B  {}", b.len(), hex(b, 10))),
+        (1, &[modifiers, reserved, a, b, c, d, e, f]) => keyboard([modifiers, reserved, a, b, c, d, e, f], out),
+        (2, &[buttons, dx, dy, ref rest @ ..]) => mouse(buttons, dx as i8, dy as i8, rest.first().map_or(0, |&w| w as i8), out),
+        _ => out.say(format_args!("HID report, {} B  {}", b.len(), hex(b, 10))),
     }
 }
-fn usage_name(usage: u8) -> String {
-    let name = key_name(usage);
-    if !name.is_empty() {
-        return name.into();
-    }
-    match usage {
-        key::F1..=key::F12 => format!("F{}", usage - key::F1 + 1),
-        0x46 => "Print Screen".into(),
-        0x47 => "Scroll Lock".into(),
-        0x48 => "Pause".into(),
-        0x49 => "Insert".into(),
-        0x53 => "Num Lock".into(),
-        0x54..=0x57 => format!("Keypad {}", ["/", "*", "−", "+"][usize::from(usage - 0x54)]),
-        0x58 => "Keypad Enter".into(),
-        0x59..=0x61 => format!("Keypad {}", usage - 0x58),
-        0x62 => "Keypad 0".into(),
-        0x63 => "Keypad .".into(),
-        0x65 => "Menu".into(),
-        0x68..=0x73 => format!("F{}", usage - 0x68 + 13),
-        _ => character(usage, false).map_or_else(|| format!("key {usage:02X}"), |c| c.to_uppercase().to_string()),
-    }
+fn usage_name(usage: u8) -> impl Display {
+    fmt::from_fn(move |f| {
+        let name = key_name(usage);
+        if !name.is_empty() {
+            return f.write_str(name);
+        }
+        match usage {
+            key::F1..=key::F12 => write!(f, "F{}", usage - key::F1 + 1),
+            0x46 => f.write_str("Print Screen"),
+            0x47 => f.write_str("Scroll Lock"),
+            0x48 => f.write_str("Pause"),
+            0x49 => f.write_str("Insert"),
+            0x53 => f.write_str("Num Lock"),
+            0x54..=0x57 => write!(f, "Keypad {}", ["/", "*", "−", "+"][usize::from(usage - 0x54)]),
+            0x58 => f.write_str("Keypad Enter"),
+            0x59..=0x61 => write!(f, "Keypad {}", usage - 0x58),
+            0x62 => f.write_str("Keypad 0"),
+            0x63 => f.write_str("Keypad ."),
+            0x65 => f.write_str("Menu"),
+            0x68..=0x73 => write!(f, "F{}", usage - 0x68 + 13),
+            _ => match character(usage, false) {
+                Some(c) => write!(f, "{}", c.to_uppercase()),
+                None => write!(f, "key {usage:02X}"),
+            },
+        }
+    })
 }
-fn keyboard(b: [u8; 8]) -> Decoded {
+fn keyboard(b: [u8; 8], out: &mut Decoded) {
     const MODIFIERS: [&str; 8] = ["Ctrl", "Shift", "Alt", "GUI", "Right Ctrl", "Right Shift", "Right Alt", "Right GUI"];
     let r = BootKeyboardReport::parse(b);
     if r.keys.iter().all(|&k| k == 1) {
-        return Decoded::new("Keyboard: too many keys");
+        return out.say("Keyboard: too many keys");
     }
-    let mut held: Vec<String> = MODIFIERS.iter().enumerate().filter(|(i, _)| r.modifiers & 1 << i != 0).map(|(_, n)| n.to_string()).collect();
-    let keys: Vec<u8> = r.keys.into_iter().filter(|&k| k > 3).collect();
-    held.extend(keys.iter().map(|&k| usage_name(k)));
-    if held.is_empty() {
-        return Decoded::new("Keyboard: all keys up");
+    let modifiers = MODIFIERS.into_iter().enumerate().filter(|(i, _)| r.modifiers & 1 << i != 0).map(|(_, name)| name);
+    let keys = r.keys.into_iter().filter(|&k| k > 3);
+    if modifiers.clone().next().is_none() && keys.clone().next().is_none() {
+        return out.say("Keyboard: all keys up");
     }
-    let usages: String = keys.iter().map(|k| format!(" {k:02X}")).collect();
-    Decoded { text: format!("Keyboard: {}", held.join(" + ")), facts: vec![format!("modifiers {:02X}, usages{usages}", r.modifiers)] }
+    let plus = if modifiers.clone().next().is_some() && keys.clone().next().is_some() { " + " } else { "" };
+    out.say(format_args!("Keyboard: {}{plus}{}", list(modifiers, " + ", ""), list(keys.clone().map(usage_name), " + ", "")));
+    out.fact(format_args!("modifiers {:02X}, usages{}", r.modifiers, fmt::from_fn(|f| keys.clone().try_for_each(|k| write!(f, " {k:02X}")))));
 }
-fn mouse(buttons: u8, dx: i8, dy: i8, wheel: i8) -> Decoded {
-    let down: Vec<_> = [(1, "Left"), (2, "Right"), (4, "Middle")].iter().filter(|b| buttons & b.0 != 0).map(|b| b.1).collect();
-    let mut text = format!("Mouse: {} dx {dx:+} dy {dy:+}", if down.is_empty() { "no button".into() } else { down.join(" + ") });
+fn mouse(buttons: u8, dx: i8, dy: i8, wheel: i8, out: &mut Decoded) {
+    let down = [(1, "Left"), (2, "Right"), (4, "Middle")].into_iter().filter(|b| buttons & b.0 != 0).map(|b| b.1);
+    out.say(format_args!("Mouse: {} dx {dx:+} dy {dy:+}", list(down, " + ", "no button")));
     if wheel != 0 {
-        text += &format!(" wheel {wheel:+}");
+        let _ = write!(out.text, " wheel {wheel:+}");
     }
-    Decoded::new(text)
 }
 
 // ---- serial and MIDI ------------------------------------------------------------------------------
 
-pub fn line_coding(c: CdcLineCoding) -> String {
+pub fn line_coding(c: CdcLineCoding) -> impl Display {
     let parity = ["N", "O", "E", "M", "S"][usize::from(c.parity.min(4))];
     let stops = ["1", "1.5", "2"][usize::from(c.stop_bits.min(2))];
-    format!("{} {}{parity}{stops}", c.baud, c.data_bits)
+    fmt::from_fn(move |f| write!(f, "{} {}{parity}{stops}", c.baud, c.data_bits))
 }
-fn notification(b: &[u8]) -> Decoded {
+fn notification(b: &[u8], out: &mut Decoded) {
     match b {
         [0xa1, 0x20, _, _, _, _, _, _, bits, ..] => {
-            let on: Vec<_> = ["DCD", "DSR", "break", "RI", "framing error", "parity error", "overrun"].iter().enumerate()
-                .filter(|(i, _)| bits & 1 << i != 0).map(|(_, n)| *n).collect();
-            Decoded::new(format!("Serial state: {}", if on.is_empty() { "idle".into() } else { on.join(", ") }))
+            let on = ["DCD", "DSR", "break", "RI", "framing error", "parity error", "overrun"].into_iter().enumerate()
+                .filter(|(i, _)| bits & 1 << i != 0).map(|(_, n)| n);
+            out.say(format_args!("Serial state: {}", list(on, ", ", "idle")));
         }
-        [0xa1, 0x00, on, ..] => Decoded::new(if *on != 0 { "Network connected" } else { "Network disconnected" }),
-        _ => Decoded::new(format!("Notification  {}", hex(b, 10))),
+        [0xa1, 0x00, on, ..] => out.say(if *on != 0 { "Network connected" } else { "Network disconnected" }),
+        _ => out.say(format_args!("Notification  {}", hex(b, 10))),
     }
 }
-fn midi(b: &[u8]) -> Decoded {
-    let events: Vec<_> = b.chunks_exact(4).filter(|c| c.iter().any(|&v| v != 0)).map(|c| describe_midi(MidiEventPacket([c[0], c[1], c[2], c[3]]))).collect();
-    match events.as_slice() {
-        [] => Decoded::new("MIDI, empty"),
-        [one] => Decoded::new(one.clone()),
-        [first, ..] => Decoded { text: format!("{first}, {} more", events.len() - 1), facts: events },
+fn midi(b: &[u8], out: &mut Decoded) {
+    let mut events = b.chunks_exact(4).filter(|c| c.iter().any(|&v| v != 0)).map(|c| describe_midi(MidiEventPacket([c[0], c[1], c[2], c[3]])));
+    let Some(first) = events.next() else { return out.say("MIDI, empty") };
+    let mut more = 0;
+    for event in events {
+        if more == 0 { out.fact(&first); }
+        out.fact(event);
+        more += 1;
     }
+    if more == 0 { out.say(first) } else { out.say(format_args!("{first}, {more} more")) }
 }
 
 // ---- storage --------------------------------------------------------------------------------------
@@ -526,34 +541,51 @@ impl std::fmt::Display for Scsi {
 
 // ---- bytes as text --------------------------------------------------------------------------------
 
-pub fn hex(b: &[u8], most: usize) -> String {
-    let mut s: String = b.iter().take(most).map(|v| format!("{v:02X} ")).collect();
-    if b.len() > most {
-        s.push('…');
-    }
-    s.trim_end().into()
+/// The items with `between` them, or `none`.
+pub fn list<T: Display>(items: impl Iterator<Item = T> + Clone, between: &'static str, none: &'static str) -> impl Display {
+    fmt::from_fn(move |f| {
+        let mut items = items.clone();
+        let Some(first) = items.next() else { return f.write_str(none) };
+        write!(f, "{first}")?;
+        items.try_for_each(|item| write!(f, "{between}{item}"))
+    })
+}
+pub fn hex(b: &[u8], most: usize) -> impl Display + '_ {
+    fmt::from_fn(move |f| {
+        for (i, v) in b.iter().take(most).enumerate() {
+            if i > 0 { f.write_char(' ')?; }
+            write!(f, "{v:02X}")?;
+        }
+        if b.len() > most { f.write_str(" …") } else { Ok(()) }
+    })
 }
 /// Printable text as it is, line ends as their escapes and other bytes as dots.
-pub fn ascii(b: &[u8]) -> String {
-    let mut s = String::new();
-    for &v in b {
-        match v {
-            b'\r' => s.push_str("\\r"),
-            b'\n' => s.push_str("\\n"),
-            b'\t' => s.push_str("\\t"),
-            0x20..=0x7e => s.push(v.into()),
-            _ => s.push('.'),
-        }
+pub fn ascii(b: &[u8]) -> impl Display + '_ {
+    fmt::from_fn(move |f| b.iter().try_for_each(|&v| match v {
+        b'\r' => f.write_str("\\r"),
+        b'\n' => f.write_str("\\n"),
+        b'\t' => f.write_str("\\t"),
+        0x20..=0x7e => f.write_char(v.into()),
+        _ => f.write_char('.'),
+    }))
+}
+/// A fixed field without the spaces around its text.
+fn unpadded(b: &[u8]) -> &[u8] {
+    let text = |v: &u8| *v != b' ';
+    match (b.iter().position(text), b.iter().rposition(text)) {
+        (Some(from), Some(to)) => &b[from..=to],
+        _ => &[],
     }
-    s
 }
 /// Text where the bytes are text, otherwise the bytes and their characters.
-fn preview(b: &[u8]) -> String {
-    if !b.is_empty() && b.iter().all(|v| matches!(v, 0x20..=0x7e | b'\r' | b'\n' | b'\t')) {
-        return ascii(b);
-    }
-    let letters: String = b.iter().take(8).map(|&v| if v.is_ascii_graphic() { char::from(v) } else { '.' }).collect();
-    format!("{}  {letters}", hex(b, 8))
+fn preview(b: &[u8]) -> impl Display + '_ {
+    fmt::from_fn(move |f| {
+        if !b.is_empty() && b.iter().all(|v| matches!(v, 0x20..=0x7e | b'\r' | b'\n' | b'\t')) {
+            return write!(f, "{}", ascii(b));
+        }
+        write!(f, "{}  ", hex(b, 8))?;
+        b.iter().take(8).try_for_each(|&v| f.write_char(if v.is_ascii_graphic() { v.into() } else { '.' }))
+    })
 }
 
 #[cfg(test)]
@@ -569,15 +601,19 @@ pub(crate) fn test_event(seq: u32, t_ns: u64, dir: Direction, ep: u8, note: Note
 mod tests {
     use super::*;
 
-    struct Bus(Decoder);
+    struct Said { text: String, facts: Vec<String> }
+    #[derive(Default)]
+    struct Bus(Decoder, Decoded);
     impl Bus {
-        fn say(&mut self, dir: Direction, ep: u8, note: Note, data: &[u8]) -> Decoded {
-            self.0.decode(&test_event(1, 0, dir, ep, note, data))
+        fn say(&mut self, dir: Direction, ep: u8, note: Note, data: &[u8]) -> Said {
+            let Self(decoder, out) = self;
+            decoder.decode(&test_event(1, 0, dir, ep, note, data), out);
+            Said { text: out.text.clone(), facts: (0..out.facts.len()).map(|i| out.facts.get(i).to_owned()).collect() }
         }
         fn setup(&mut self, s: SetupPacket) -> String {
             self.say(Direction::Setup, 0, Note::Setup, &s.to_u64().to_le_bytes()).text
         }
-        fn answer(&mut self, data: &[u8]) -> Decoded {
+        fn answer(&mut self, data: &[u8]) -> Said {
             data.chunks(64).map(|part| self.say(Direction::In, 0, Note::ControlData, part)).last().unwrap()
         }
         fn data(&mut self, ep: u8, data: &[u8]) -> String {
@@ -593,7 +629,7 @@ mod tests {
                 config.extend([7, 5, 0x80 | n, 3, 64, 0, 4, 7, 5, n, 2, 64, 0, 0]);
             }
             config[2] = config.len() as u8;
-            let mut bus = Self(Decoder::default());
+            let mut bus = Self::default();
             bus.setup(SetupPacket::get_descriptor(DESC_CONFIG, 0, 255));
             bus.answer(&config);
             bus
@@ -602,7 +638,7 @@ mod tests {
 
     #[test]
     fn standard_requests_and_their_descriptors_are_named() {
-        let mut bus = Bus(Decoder::default());
+        let mut bus = Bus::default();
         assert_eq!(bus.setup(SetupPacket::get_descriptor(DESC_DEVICE, 0, 18)), "GET_DESCRIPTOR(Device)");
         let device = bus.answer(&[18, 1, 0, 2, 0xef, 2, 1, 64, 0x09, 0x12, 0x01, 0x00, 0, 1, 1, 2, 3, 1]);
         assert_eq!(device.text, "Device 1209:0001, Composite");
@@ -628,7 +664,7 @@ mod tests {
         assert_eq!(bus.data(0x81, &[2, 0, 4, 0, 0, 0, 0, 0]), "Keyboard: Shift + A", "a short read forgets nothing");
         assert_eq!(bus.data(2, b"ok\r\n"), "Serial  ok\\r\\n");
         assert_eq!(bus.data(5, &[0x55, 0xaa, 1, 2]), "Vendor  55 AA 01 02  U...");
-        let mut fresh = Bus(Decoder::default());
+        let mut fresh = Bus::default();
         fresh.setup(SetupPacket::get_descriptor(DESC_CONFIG, 0, 255));
         let config = fresh.answer(&[9, 2, 25, 0, 1, 1, 0, 0x80, 50, 9, 4, 0, 0, 1, 3, 1, 2, 0, 7, 5, 0x81, 3, 4, 0, 10]);
         assert_eq!(config.text, "Configuration 1, 1 interface(s): HID");
@@ -692,11 +728,33 @@ mod tests {
         inquiry[16..20].copy_from_slice(b"Disk");
         assert_eq!(bus.data(0x81, &inquiry), "INQUIRY data: ACME Disk");
         // A log that starts in the middle still knows the wrappers.
-        assert_eq!(Bus(Decoder::default()).data(1, &cbw(&[0x12], true)), "CBW INQUIRY");
+        assert_eq!(Bus::default().data(1, &cbw(&[0x12], true)), "CBW INQUIRY");
+    }
+    /// The packets of a device at work, whose texts take the storage of older ones.
+    #[test]
+    fn a_running_device_is_decoded_without_an_allocation() {
+        let Bus(mut decoder, _) = Bus::with(&[[3, 1, 1], [3, 1, 2], [10, 0, 0], [8, 6, 0x50], [0xff, 0, 0]]);
+        let mut cbw = [0; 31];
+        cbw[..4].copy_from_slice(CBW);
+        cbw[15..25].copy_from_slice(&[0x28, 0, 0, 1, 0, 0, 0, 0, 8, 0]);
+        let mut csw = [0; 13];
+        csw[..4].copy_from_slice(CSW);
+        let vendor = SetupPacket::new(0xc0, 1, 0x1234, 2, 4).to_u64().to_le_bytes();
+        let events = [
+            (Direction::Setup, 0, Note::Setup, &vendor[..]), (Direction::In, 0, Note::ControlData, &[0xde, 0xad, b'O', b'K']), (Direction::Out, 0, Note::Zero, &[]),
+            (Direction::In, 1, Note::Data, &[5, 0, key::DELETE, 0x1e, 0x46, 0, 0, 0]), (Direction::In, 2, Note::Data, &[1, 3, 0xfe, 1]),
+            (Direction::Out, 3, Note::Data, b"hello\r\n"), (Direction::Out, 4, Note::Data, &cbw), (Direction::In, 4, Note::Data, &[7; 64]),
+            (Direction::In, 4, Note::Data, &csw), (Direction::In, 5, Note::Data, &[0x55, 0xaa, 1, 2]), (Direction::Bus, 0x81, Note::Stall, &[]),
+        ].map(|(dir, ep, note, data)| test_event(1, 0, dir, ep, note, data));
+        let mut out = Decoded::default();
+        let mut run = || crate::test_alloc::measured(|| for event in &events { decoder.decode(event, &mut out); });
+        assert!(run() > 0, "premise: the first packets make the storage");
+        assert_eq!(run(), 0);
+        assert_eq!((out.text.as_str(), out.facts.len()), ("STALL on EP81, halted until the host clears it", 0));
     }
     #[test]
     fn vendor_requests_show_their_fields() {
-        let mut bus = Bus(Decoder::default());
+        let mut bus = Bus::default();
         let s = SetupPacket::new(0xc0, 1, 0x1234, 2, 4);
         assert_eq!(bus.setup(s), "Vendor IN request 01 (wValue 1234, wIndex 0002, 4 B)");
         assert_eq!(bus.answer(&[0xde, 0xad, b'O', b'K']).text, "4 B  DE AD 4F 4B  ..OK");

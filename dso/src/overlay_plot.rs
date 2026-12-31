@@ -1,6 +1,6 @@
 //! What lies over the traces of a pane: math, a spectrum and the digital lanes.
 use super::*;
-use crate::{capture::LogicSnapshot, logic_plot::{project, rail, DigitalColumn}, pane_overlays::PaneOverlay, spectrum::Spectrum};
+use crate::{capture::{LogicSnapshot, LogicTrace}, logic_plot::{project, rail, DigitalColumn}, pane_overlays::PaneOverlay, spectrum::Spectrum};
 
 /// Height of a digital lane, and the part of a pane that the lanes may cover.
 const LANE: f64 = 16.;
@@ -26,6 +26,26 @@ impl Legend {
     }
 }
 
+/// The digital record whose lanes a pane can show.
+fn shown_trace(logic: &LogicSnapshot) -> Option<&LogicTrace> {
+    logic.trace.as_deref().filter(|t| logic.enabled == Some(true) && logic.probe != Some(false) && !t.words.is_empty())
+}
+
+/// Names the digital lanes, or what keeps them away.
+fn logic_name(logic: Option<&LogicSnapshot>) -> impl Display + '_ {
+    fmt::from_fn(move |f| {
+        let Some(logic) = logic else { return f.write_str("LA unavailable") };
+        if shown_trace(logic).is_none() {
+            return if logic.enabled == Some(false) { f.write_str("LA off") } else if logic.status.is_empty() { f.write_str("LA waiting") } else { write!(f, "LA  {}", logic.status) };
+        }
+        match logic.lines.count_ones() {
+            0 => f.write_str("LA: no lines on"),
+            1 => write!(f, "LA  D{}", logic.lines.trailing_zeros()),
+            count => write!(f, "LA  {count} lines"),
+        }
+    })
+}
+
 impl DsoPlot {
     /// The math and digital inks, which no channel has.
     fn overlay_inks(&self) -> (Vec4f, Vec4f) {
@@ -43,8 +63,7 @@ impl DsoPlot {
         let fft = carrier(PaneOverlay::Fft).map(|_| self.fft_overlay(cx, plot, pixel, primary, data));
         if let Some(view) = carrier(PaneOverlay::Math) {
             let ink = self.overlay_inks().0;
-            let text = self.math_overlay(cx, plot, pixel, view, data.math[view], &data.frames, ink);
-            names.push(text, ink, None);
+            self.math_overlay(cx, plot, pixel, view, data.math[view], &data.frames, ink, names);
         }
         if let Some(name) = fft { names.push(name, fft_ink, None); }
         if carrier(PaneOverlay::Logic).is_some() {
@@ -54,13 +73,13 @@ impl DsoPlot {
             bottom = top;
         }
         let frame = data.frames[primary].as_deref();
-        let strip = frame.and_then(|f| cx.get_global_ref::<crate::Instrument>()?.usb_strip(Some(f), crate::usb_passthrough::window_of(f, self.wave_zoom)));
+        let strip = frame.and_then(|f| cx.get_global_ref::<crate::Instrument>()?.usb_strip(Some(f), crate::usb_passthrough::window_of(f, self.wave_zoom), &mut self.usb.marks));
         if let Some(strip) = strip {
             let skin = crate::usb_strip::Skin::new(self.applied_theme.unwrap_or_default());
             // Over the time scale, which stands at the end of the pane, or over the digital lanes.
             let below = if carrier(PaneOverlay::Logic).is_some() { 0. } else { pane.pos.y + pane.size.y - plot.pos.y - plot.size.y };
             let track = rectangle(plot.pos.x, bottom + below - crate::usb_strip::HEIGHT, plot.size.x, crate::usb_strip::HEIGHT);
-            crate::usb_strip::draw(cx, (&mut self.draw_rect, &mut self.draw_text), &skin, &strip, [pane, plot, track], pixel, &mut self.usb_targets);
+            crate::usb_strip::draw(cx, (&mut self.draw_rect, &mut self.draw_text), &skin, strip, [pane, plot, track], pixel, &mut self.usb);
             bottom = bottom.min(track.pos.y);
         }
         bottom
@@ -84,14 +103,10 @@ impl DsoPlot {
     }
 
     /// Lanes along the bottom of the pane. Every column shows the same time as the traces above it.
-    fn logic_overlay(&mut self, cx: &mut Cx2d, plot: Rect, pixel: f64, bottom: f64, primary: usize, data: &PlotReadings, ink: Vec4f) -> (String, f64) {
-        let Some(logic) = data.logic.as_deref() else { return ("LA unavailable".into(), bottom); };
-        let Some(trace) = logic.trace.as_ref().filter(|t| logic.enabled == Some(true) && logic.probe != Some(false) && !t.words.is_empty()) else {
-            return (if logic.enabled == Some(false) { "LA off".into() } else if logic.status.is_empty() { "LA waiting".into() } else { format!("LA  {}", logic.status) }, bottom);
-        };
-        let lines = logic.lines;
+    fn logic_overlay<'a>(&mut self, cx: &mut Cx2d, plot: Rect, pixel: f64, bottom: f64, primary: usize, data: &'a PlotReadings, ink: Vec4f) -> (impl Display + 'a, f64) {
+        let name = logic_name(data.logic.as_deref());
+        let Some((trace, lines)) = data.logic.as_deref().and_then(|l| Some((shown_trace(l)?, l.lines))).filter(|(_, lines)| *lines != 0) else { return (name, bottom) };
         let count = lines.count_ones();
-        if count == 0 { return ("LA: no lines on".into(), bottom); }
         let lane = (plot.size.y * LANES_SHARE / f64::from(count)).min(LANE);
         let height = lane * f64::from(count) + 6.;
         let plate = rectangle(plot.pos.x, bottom - height, plot.size.x, height);
@@ -102,7 +117,7 @@ impl DsoPlot {
         let key = (trace.hardware_frames, [trace.x_origin, trace.x_increment, center, div].map(f64::to_bits), trace.words.len(), width);
         let mut lanes = std::mem::take(&mut self.logic_lanes[primary]);
         if lanes.key != Some(key) {
-            lanes.columns = project(trace, center - 5. * div, 10. * div, width);
+            project(trace, center - 5. * div, 10. * div, width, &mut lanes.columns);
             lanes.key = Some(key);
         }
         let mut back = self.surface_color;
@@ -132,8 +147,7 @@ impl DsoPlot {
             }
             (self.draw_text.color, self.draw_text.font_scale) = old;
         }
-        let first = lines.trailing_zeros();
-        (if count == 1 { format!("LA  D{first}") } else { format!("LA  {count} lines") }, plate.pos.y)
+        (name, plate.pos.y)
     }
 
     /// Names in rows from `y` on, `step` apart and none above `top`. Returns the top of the last.
@@ -170,3 +184,21 @@ impl DsoPlot {
 
 pub(super) type SharedSpectra<'a> = [Option<(&'a Frame, &'a Spectrum)>; 4];
 pub(super) type SharedLogic = Option<Arc<LogicSnapshot>>;
+
+#[test]
+fn the_digital_name_tells_its_lines_or_what_keeps_them_away() {
+    let name = |logic: &LogicSnapshot| logic_name(Some(logic)).to_string();
+    assert_eq!(logic_name(None).to_string(), "LA unavailable");
+    let mut logic = LogicSnapshot { status: "Probe disconnected".into(), ..Default::default() };
+    assert_eq!(name(&logic), "LA  Probe disconnected");
+    logic.status.clear();
+    assert_eq!(name(&logic), "LA waiting");
+    logic.enabled = Some(false);
+    assert_eq!(name(&logic), "LA off");
+    logic.enabled = Some(true);
+    logic.trace = Some(Arc::new(LogicTrace { words: vec![0, 1], x_increment: 1., x_origin: 0., hardware_frames: 1 }));
+    for (lines, text) in [(0, "LA: no lines on"), (8, "LA  D3"), (9, "LA  2 lines")] {
+        logic.lines = lines;
+        assert_eq!(name(&logic), text);
+    }
+}

@@ -6,7 +6,7 @@ use std::fmt::{self, Display, Write};
 const HERTZ: &[(f64, &str)] = &[(1e9, "G"), (1e6, "M"), (1e3, "k"), (1., "")];
 
 /// A value with its digits, metric prefix and unit; a dash when it is not finite.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Quantity<'a> {
     value: f64,
     precision: usize,

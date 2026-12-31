@@ -1,8 +1,8 @@
 //! What the daemons and the screen pass each other: plain copies, without locks or allocations.
-use crate::link::{CameraFrame, SkillRequest, TofFrame, TOF_ZONES};
+use crate::link::{CameraFrame, SkillRequest, Telemetry, TofFrame, TOF_ZONES};
 use fab_microduck::behavior::{DuckMode, StopCause};
 use fab_microduck::cad::DEFAULT_POSE;
-use fab_microduck::dynamixel::{BusStats, ServoHealth};
+use fab_microduck::dynamixel::{xl330, BusStats, ServoHealth};
 use fab_microduck::imu::ImuSample;
 use fab_microduck::policy_set::JointAxisMap;
 use fab_microduck::sim::{FootContact, LinkPose, LINK_POSES};
@@ -11,6 +11,11 @@ use std::time::Instant;
 
 /// A duck that heard no drive command for this long stops walking.
 pub const DEADMAN_MS: u64 = 500;
+/// The joints in the order of [`DuckSnapshot::servo_health`], the beak last.
+pub const JOINT_NAMES: [&str; SERVOS] = [
+    "L hip yaw", "L hip roll", "L hip pitch", "L knee", "L ankle", "R hip yaw", "R hip roll", "R hip pitch", "R knee", "R ankle",
+    "Neck pitch", "Head pitch", "Head yaw", "Head roll", "Beak",
+];
 /// Control steps shown in the sparklines: 2.56 s of them.
 pub const HISTORY: usize = 128;
 pub const EMOTIONS: usize = 8;
@@ -61,19 +66,17 @@ impl FallRecoveryBadge {
     }
 }
 
-/// What is said in a policy's place where there is none.
-pub const NO_POLICY: &str = "Procedural (no models dir)";
+/// The mode and the model of the built-in gait, which has no policy.
+pub const NO_POLICY: [&str; 2] = ["procedural", "none (procedural)"];
 
-/// The simulated robot's trained policies.
+/// The simulated robot's trained policies. Which one runs is in its [`Telemetry`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PolicyStatus {
-    /// The file whose policy runs, without its ending. `None` on the built-in gait.
-    pub active: Option<&'static str>,
     /// Files in the models folder that hold a policy for this robot, and those that are broken or for
     /// something else.
     pub loaded: u8,
     pub refused: u8,
-    /// How long the policy last thought, in us.
+    /// How long the policy thinks, in us, over the last steps.
     pub eval_us: f32,
 }
 
@@ -152,6 +155,12 @@ pub struct DuckSnapshot {
     pub foot_loads: [f64; 2],
     pub com_world: [f64; 3],
     pub servo_health: [ServoHealth; SERVOS],
+    /// The servos' currents in mA: measured on a robot, from the torque in the simulator.
+    pub current_ma: [f32; SERVOS],
+    /// What it runs, how it is driven and how it fares.
+    pub telemetry: Telemetry,
+    /// It is the stock robot's body, whose knees bend backwards, and not the drawn duck's.
+    pub is_stock_body: bool,
     pub bus_stats: BusStats,
     pub body_imu: ImuSample,
     pub head_imu: ImuSample,
@@ -179,6 +188,10 @@ pub struct DuckSnapshot {
     /// 0 closed to 1 open, as measured.
     pub beak_open: f32,
     pub flashlight_rgb: [u8; 3],
+    /// How loud the microphone hears it and how loud the voice is here, RMS from 0 to 1. The screen fills
+    /// these in; `None` while no microphone is open.
+    pub mic_rms: Option<f32>,
+    pub spk_rms: f32,
     pub emotion_weights: [f32; EMOTIONS],
     /// The body's lean, rad, and how far the joints' goals are from the resting pose, rad RMS.
     pub obs_ring: [f32; HISTORY],
@@ -203,6 +216,9 @@ impl DuckSnapshot {
             foot_loads: [0.; 2],
             com_world: [0.; 3],
             servo_health: [ServoHealth::default(); SERVOS],
+            current_ma: [0.; SERVOS],
+            telemetry: Telemetry::default(),
+            is_stock_body: source == DuckSource::LiveLink,
             bus_stats: BusStats::default(),
             body_imu: ImuSample::default(),
             head_imu: ImuSample::default(),
@@ -226,6 +242,8 @@ impl DuckSnapshot {
             missed_ticks: 0,
             beak_open: 0.,
             flashlight_rgb: [0; 3],
+            mic_rms: None,
+            spk_rms: 0.,
             emotion_weights: [0.; EMOTIONS],
             obs_ring: [0.; HISTORY],
             action_ring: [0.; HISTORY],
@@ -241,20 +259,20 @@ impl DuckSnapshot {
         (self.tof_dist_mm, self.tof_status) = (frame.dist_mm, frame.status);
     }
 
-    /// It is the stock robot's body, whose knees bend backwards, and not the drawn duck's.
-    pub fn is_stock_body(&self) -> bool {
-        self.policy.active.is_some()
-    }
-
     /// Adds a control step to the sparklines.
     pub fn remember(&mut self, lean_rad: f32) {
-        let rest = if self.is_stock_body() { JointAxisMap::real_hardware().standing_pose() } else { DEFAULT_POSE };
+        let rest = if self.is_stock_body { JointAxisMap::real_hardware().standing_pose() } else { DEFAULT_POSE };
         let goals = self.servo_health[..JOINTS].iter().zip(rest);
         let square = goals.map(|(servo, rest)| (servo.goal_rad - rest).powi(2)).sum::<f32>();
         let at = usize::from(self.ring_start);
         (self.obs_ring[at], self.action_ring[at]) = (lean_rad, (square / JOINTS as f32).sqrt());
         self.ring_start = ((at + 1) % HISTORY) as u16;
     }
+}
+
+/// A servo's current for its torque, in mA.
+pub fn milliamps(torque_nm: f32) -> f32 {
+    torque_nm / xl330::TORQUE_PER_AMP as f32 * 1e3
 }
 
 /// The depth sensor's codes for a valid range and for nothing in sight.

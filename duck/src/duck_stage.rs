@@ -379,7 +379,7 @@ impl Stage {
 
     /// Moves everything to where it is now.
     pub fn pose(&mut self, poses: &[LinkPose; LINK_POSES], snapshot: &DuckSnapshot) {
-        let (stock, sim) = (snapshot.is_stock_body(), snapshot.source == DuckSource::Sim);
+        let (stock, sim) = (snapshot.is_stock_body, snapshot.source == DuckSource::Sim);
         let parts = &self.bodies[usize::from(stock)];
         let things = if sim { &self.things[..] } else { &[] };
         let layout = Some((self.news, stock, sim));

@@ -10,8 +10,8 @@
 use super::Ends;
 use crate::link::{hear, kind, FrameReader, Heard, LinkError, Message, Outbox, RobotState, WireMode};
 use crate::types::{DuckSnapshot, DuckSource, FallRecoveryBadge, Feed, Notice, OperatorStop, Stick, UiCmd, DEADMAN_MS};
+use fab_microduck::alpha;
 use fab_microduck::behavior::{DuckMode, StopCause};
-use fab_microduck::cad::DuckDimensions;
 use fab_microduck::dynamixel::{xl330, ServoHealth};
 use fab_microduck::imu::{normalized, tilt};
 use fab_microduck::sim::{Physics, Simulator};
@@ -22,6 +22,8 @@ use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// A robot that cannot do what it was asked for says so in this time: the bridge gives up after 5 s.
+const REFUSED_WITHIN: Duration = Duration::from_secs(6);
 /// How long the thread rests when there is nothing to do.
 const REST: Duration = Duration::from_millis(2);
 /// A robot that tells no state for this long is gone, whatever else still comes from it.
@@ -54,14 +56,14 @@ fn message(command: UiCmd) -> Option<Message> {
     })
 }
 
-/// Puts the drawn duck where the robot says it is. The simulator's tree gives the links' places;
-/// its physics never runs.
+/// Puts the stock robot's body where the robot says it is. Its joints' axes and zeros are the robot's
+/// own, so the angles pass as they come. The simulator's tree gives the links' places; its physics never
+/// runs.
 struct Twin(Simulator, f64);
 
 impl Twin {
     fn new() -> Self {
-        let duck = DuckDimensions::default().build().expect("the default duck can be built");
-        Self(Simulator::new(&duck, Physics::default()), duck.beak.max_rad)
+        Self(alpha::init_sim(Physics::default()), alpha::body().beak.max_rad)
     }
 
     fn place(&self, out: &mut DuckSnapshot) {
@@ -97,6 +99,7 @@ fn take_state(state: &RobotState, now_us: u64, twin: &mut Twin, out: &mut DuckSn
     (out.body_imu.quat_wxyz, out.body_imu.gyro_rad_s) = (state.quat_wxyz, state.gyro_rad_s);
     let has_attitude = normalized(state.quat_wxyz).is_some();
     (out.body_imu.orientation_us, out.body_imu.gyro_us) = (has_attitude.then_some(now_us), Some(now_us));
+    (out.telemetry, out.current_ma) = (state.telemetry, state.currents_ma);
     (out.battery_v, out.cpu_temp_c, out.loop_hz, out.missed_ticks) = (state.battery_v, state.cpu_temp_c, state.loop_hz, state.missed_ticks);
     for (i, servo) in out.servo_health.iter_mut().enumerate() {
         let torque_nm = state.currents_ma[i] * 1e-3 * xl330::TORQUE_PER_AMP as f32;
@@ -222,11 +225,14 @@ struct Link {
     inits: u32,
     /// When the robot last told its state on this connection.
     state_at: Option<Instant>,
+    /// For each lamp command that the robot may still refuse, oldest first: the colour before it, and
+    /// when it was asked for. A refusal does not say which one it means, so it counts for the newest.
+    lamps: Vec<([u8; 3], Instant)>,
 }
 
 impl Link {
     fn new(ends: Ends) -> Self {
-        Self { ends, twin: Twin::new(), snapshot: DuckSnapshot::new(DuckSource::LiveLink), began: Instant::now(), stop: Stop::None, inits: 0, state_at: None }
+        Self { ends, twin: Twin::new(), snapshot: DuckSnapshot::new(DuckSource::LiveLink), began: Instant::now(), stop: Stop::None, inits: 0, state_at: None, lamps: Vec::new() }
     }
 
     fn publish(&mut self) {
@@ -299,7 +305,8 @@ impl Link {
         let message = message(command)?;
         self.snapshot.notice = Notice::None;
         if let UiCmd::Flashlight(rgb) = command {
-            self.snapshot.flashlight_rgb = rgb;
+            self.lamps.retain(|(_, at)| at.elapsed() <= REFUSED_WITHIN);
+            self.lamps.push((std::mem::replace(&mut self.snapshot.flashlight_rgb, rgb), Instant::now()));
         }
         Some(message)
     }
@@ -386,6 +393,8 @@ impl Link {
     fn session(&mut self, mut stream: TcpStream) -> Notice {
         self.ends.forget_commands();
         (self.state_at, self.inits) = (None, 0);
+        // What an earlier connection was asked for is not refused on this one.
+        self.lamps.clear();
         let mut reader = FrameReader::default();
         let mut input = vec![0; 64 * 1024];
         let mut going = Going::default();
@@ -499,6 +508,9 @@ impl Link {
                 Message::Mic16k(pcm) => _ = self.ends.feed.push(Feed::Mic(pcm)),
                 Message::Refused(refused) => {
                     self.snapshot.notice = Notice::Refused(refused);
+                    if let Some((before, _)) = self.lamps.pop_if(|_| refused == kind::FLASHLIGHT) {
+                        self.snapshot.flashlight_rgb = before;
+                    }
                     if refused == kind::INIT && self.inits > 0 {
                         self.inits -= 1;
                         // Another one may still take the stop back.
@@ -685,7 +697,10 @@ mod tests {
         });
 
         let mut state = RobotState { battery_v: 7.2, ..standing() };
-        state.joints_rad[..JOINTS].copy_from_slice(&fab_microduck::cad::DEFAULT_POSE);
+        state.joints_rad[..JOINTS].copy_from_slice(&fab_microduck::policy_set::JointAxisMap::real_hardware().standing_pose());
+        (state.velocities_rad_s[4], state.telemetry.impact_guard[7]) = (0.5, 2);
+        state.telemetry.policy_mode.set("held");
+        state.telemetry.policy_model.set("velstand.onnx");
         state.currents_ma = [100.; SERVOS];
         robot.say(Message::State(state));
         robot.say(Message::Refused(kind::HEAD));
@@ -694,6 +709,8 @@ mod tests {
         assert_eq!((shown.operator_stop, shown.stop), (OperatorStop::None, None));
         assert!(shown.body_imu.orientation_us.is_some() && shown.head_imu.orientation_us.is_none(), "the horizon shows what is measured");
         assert!((shown.servo_health[3].torque_nm - 0.0354).abs() < 1e-4);
+        assert_eq!((shown.telemetry, shown.current_ma, shown.servo_health[4].vel_rad_s), (state.telemetry, state.currents_ma, 0.5));
+        assert!(shown.is_stock_body);
         let sole = shown.foot_contacts.iter().map(|foot| foot.point[2]).fold(f64::MAX, f64::min);
         assert!(sole.abs() < 1e-6 && shown.link_poses[0].pos[2] > 0.08, "it stands on the floor");
 
@@ -729,6 +746,22 @@ mod tests {
         drop(robot);
         thread.join().unwrap();
         assert!(asked.elapsed() < Duration::from_secs(1));
+    }
+
+    /// Link places in the torso's frame and the joint angles they belong to, as a robot told them.
+    #[test]
+    fn the_twin_has_the_robots_own_joints() {
+        // Left leg, right leg, neck and head, beak.
+        let joints_rad = [0.179476, -0.213223, -1.431204, 0.339010, -1.267068, -1.293146, -0.377359, 0.184078, -1.550855, -0.648874, 0.855961, 0.423379, -2.176719, 0.033748, 0.];
+        let told = [(5, [69.466, 46.887, -57.038]), (10, [59.463, -23.688, -19.812]), (14, [-16.313, 13.052, 99.342])];
+        let (mut twin, mut out) = (Twin::new(), DuckSnapshot::new(DuckSource::LiveLink));
+        twin.show(&RobotState { joints_rad, ..standing() }, &mut out);
+        for (link, at_mm) in told {
+            let (torso, pos) = (out.link_poses[0].pos, out.link_poses[link].pos);
+            for axis in 0..3 {
+                assert!(((pos[axis] - torso[axis]) * 1e3 - at_mm[axis]).abs() < 0.05, "link {link}: {pos:?}");
+            }
+        }
     }
 
     #[test]
@@ -1272,6 +1305,33 @@ mod tests {
         link.send(&mut going, &mut socket).unwrap();
         tell(&mut link, Message::Refused(kind::INIT));
         assert_eq!(link.stop, Stop::None);
+    }
+
+    #[test]
+    fn a_lamp_that_the_robot_refused_is_not_shown_as_lit() {
+        let (mut worker, mut link, mut going, mut socket) = held();
+        let mut ask = |link: &mut Link, rgb: [u8; 3]| {
+            worker.send(UiCmd::Flashlight(rgb));
+            link.send(&mut going, &mut socket).unwrap();
+            assert_eq!(link.snapshot.flashlight_rgb, rgb);
+        };
+        // Two in a row, neither of which it can do.
+        (ask(&mut link, [255; 3]), ask(&mut link, [9; 3]));
+        // A third refusal has no command left that it could mean.
+        for shown in [[255; 3], [0; 3], [0; 3]] {
+            tell(&mut link, Message::Refused(kind::FLASHLIGHT));
+            assert_eq!(link.snapshot.flashlight_rgb, shown);
+        }
+        // White it can do, and blue, asked for right after or long after, it cannot.
+        for since in [Duration::ZERO, REFUSED_WITHIN * 2] {
+            ask(&mut link, [255; 3]);
+            link.lamps[0].1 -= since;
+            ask(&mut link, [0, 0, 255]);
+            assert_eq!(link.lamps.len(), if since.is_zero() { 2 } else { 1 });
+            tell(&mut link, Message::Refused(kind::FLASHLIGHT));
+            assert_eq!(link.snapshot.flashlight_rgb, [255; 3]);
+            link.lamps.clear();
+        }
     }
 
     #[test]

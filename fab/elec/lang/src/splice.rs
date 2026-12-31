@@ -621,12 +621,13 @@ fn percent_literal(percent: f64, written: Option<&str>) -> Result<String, String
     let units = circuit_units();
     let entry = units.entry(units.lookup(suffix).expect("tolerance suffix is registered"));
     let number = if ppm { percent * 1e4 } else { percent };
+    let mut scratch = String::new();
     for places in 0..=17 {
         let mut digits = format!("{number:.places$}");
         if digits.contains('.') {
             digits.truncate(digits.trim_end_matches('0').trim_end_matches('.').len());
         }
-        if tolerance_percent(entry.literal(&digits)) == percent {
+        if tolerance_percent(entry.literal(&digits, &mut scratch)) == percent {
             return Ok(format!("{digits}{suffix}"));
         }
     }

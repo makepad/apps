@@ -59,7 +59,7 @@ const CALLS: [(&str, Call); 4] = [("quack", Call::Quack), ("chirp", Call::Chirp)
 
 /// Name, description, and the parameters' JSON schema: its properties and which are required.
 const TOOLS: [(&str, &str, &str, &str); 12] = [
-    ("duck_status", "How the duck is now: mode, E-STOP, battery, servo temperatures, tilt, and the nearest obstacle ahead.", "", ""),
+    ("duck_status", "How the duck is now: mode, the policy model it runs, E-STOP, battery, servo temperatures, tilt, and the nearest obstacle ahead.", "", ""),
     ("look_camera", "Takes a picture with the camera in the duck's head and shows it to you.", "", ""),
     ("walk", "Walks at a steady speed for a while, then stops by itself; answers when it has stopped. Speeds left out are 0. A real robot goes slower: at most 0.15, 0.08 and 0.8; the answer tells the speeds used.",
         r#""vx":{"type":"number","description":"forward, m/s, -0.45 to 0.45"},"vy":{"type":"number","description":"to the left, m/s, -0.25 to 0.25"},"yaw_rate":{"type":"number","description":"turning left, rad/s, -1.2 to 1.2"},"duration_s":{"type":"number","description":"seconds, at most 4"}"#, r#""duration_s""#),
@@ -256,6 +256,7 @@ fn status(now: &Now) -> Reply {
     let nearest = duck.tof_dist_mm.iter().zip(duck.tof_status).filter(|(_, status)| tof_is_usable(*status)).map(|(mm, _)| *mm).min();
     let gravity = if live && duck.body_imu.orientation_us.is_none() { f32::NAN } else { projected_gravity(duck.body_imu.quat_wxyz)[2] };
     let feeling = Emotion::ALL.into_iter().max_by(|a, b| duck.emotion_weights[*a as usize].total_cmp(&duck.emotion_weights[*b as usize]));
+    let known = |text: &str| if text.is_empty() { Value::Null } else { s(text) };
     facts.extend([
         ("connected", Value::Bool(true)),
         ("mode", s(duck.mode.name())),
@@ -265,8 +266,10 @@ fn status(now: &Now) -> Reply {
         ("gravity_z", number(gravity)),
         ("battery_v", if duck.battery_v > 0. { number(duck.battery_v) } else { Value::Null }),
         ("servo_temp_c", numbers(&[low, high])),
-        // A robot does not say what drives it, nor how it feels.
-        ("policy", if live { Value::Null } else { s(duck.policy.active.unwrap_or("built-in gait")) }),
+        ("policy_model", known(duck.telemetry.policy_model.as_str())),
+        // `held` and `limp`: the model is loaded and does not drive.
+        ("policy_mode", known(duck.telemetry.policy_mode.as_str())),
+        // A robot does not say how it feels.
         ("emotion", if live { Value::Null } else { feeling.map_or(Value::Null, |emotion| s(emotion.name())) }),
         ("skill", duck.skill.map_or(Value::Null, |skill| s(crate::skill_name(skill)))),
         ("nearest_obstacle_m", nearest.map_or(Value::Null, |mm| number(f32::from(mm) * 1e-3))),
@@ -862,9 +865,15 @@ mod tests {
         for (name, value) in [("source", s("sim")), ("e_stop", Value::Bool(false)), ("battery_v", Value::F64(7.4)), ("gravity_z", Value::F64(1.)), ("nearest_obstacle_m", Value::F64(0.42)), ("servo_temp_c", Value::Arr(vec![Value::F64(41.); 2]))] {
             assert_eq!(reply.get(name), Some(&value), "{name}");
         }
-        assert_eq!(reply.get("policy"), Some(&s("built-in gait")));
-        duck.policy.active = Some("velstand");
-        assert_eq!(parse(status(&now(0., &duck)).0.as_bytes()).unwrap().get("policy"), Some(&s("velstand")));
+        assert_eq!((reply.get("policy_model"), reply.get("policy_mode")), (Some(&Value::Null), Some(&Value::Null)));
+        duck.telemetry.policy_model.set("velstand.onnx");
+        duck.telemetry.policy_mode.set("held");
+        // Of a real robot too.
+        for source in [DuckSource::Sim, DuckSource::LiveLink] {
+            (duck.source, duck.connected) = (source, true);
+            let reply = parse(status(&now(0., &duck)).0.as_bytes()).unwrap();
+            assert_eq!((reply.get("policy_model"), reply.get("policy_mode")), (Some(&s("velstand.onnx")), Some(&s("held"))), "{source:?}");
+        }
         let gone = DuckSnapshot::new(DuckSource::LiveLink);
         let reply = parse(status(&now(0., &gone)).0.as_bytes()).unwrap();
         assert_eq!((reply.get("connected"), reply.get("mode")), (Some(&Value::Bool(false)), None));

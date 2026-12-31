@@ -3,8 +3,8 @@
 //!
 //! The policies are files on this machine and no part of the repository. Loading allocates; a control
 //! step does not.
-use super::{Body, Power, State, Wish};
-use crate::link::SkillRequest;
+use super::{Body, Power, Runs, State, Wish};
+use crate::link::{PolicySlotInfo, ShortStr, SkillRequest};
 use crate::types::{FallRecoveryBadge, Notice, PolicyStatus};
 use fab_microduck::alpha;
 use fab_microduck::behavior::{DuckMode, StopCause};
@@ -24,7 +24,9 @@ use std::time::Instant;
 /// The robot's servos are taken to hang on its battery, at 7.4 V; the simulated ones turn as on 5 V, so
 /// they need this much more gain to push alike.
 const SUPPLY: f32 = 7.4 / 5.;
-const ENABLE_GAIN: u16 = (200. * SUPPLY) as u16;
+/// The gain that the robot enables its servos with.
+const GAIN: u16 = 200;
+const ENABLE_GAIN: u16 = (GAIN as f32 * SUPPLY) as u16;
 /// How fast the joints go to the resting pose before the policy has them, rad/s, and the gain there.
 const IDLE_RAD_S: f32 = 1.2;
 const IDLE_GAIN: u16 = 160;
@@ -54,8 +56,10 @@ const OTHERS: [(&str, Option<PolicySlot>); 10] = [
 ];
 
 /// The file whose policy runs in a slot.
-fn file_of(slot: PolicySlot) -> &'static str {
-    OTHERS.iter().find(|(_, of)| *of == Some(slot)).map_or(WALK, |(name, _)| name)
+fn file_of<const N: usize>(slot: PolicySlot) -> ShortStr<N> {
+    let mut file = ShortStr::of(OTHERS.iter().find(|(_, of)| *of == Some(slot)).map_or(WALK, |(name, _)| name));
+    file.push(".onnx");
+    file
 }
 
 /// The policies of a folder.
@@ -64,6 +68,8 @@ pub struct Loaded {
     /// Files that hold a policy for this robot, and those that do not.
     fit: u8,
     refused: u8,
+    /// The files in the set's slots.
+    files: [PolicySlotInfo; PolicySlot::COUNT],
 }
 
 /// Why a file gives no policy.
@@ -101,14 +107,20 @@ impl Loaded {
                 return None;
             }
         };
-        let mut loaded = Self { set, fit: 1, refused: 0 };
+        let mut loaded = Self { set, fit: 1, refused: 0, files: Default::default() };
+        loaded.files[PolicySlot::Walk as usize].model = file_of(PolicySlot::Walk);
         for (name, slot) in OTHERS {
             let taken = read(folder, name).and_then(|policy| match slot {
                 Some(slot) => loaded.set.load(slot, policy).map_err(not_for_us),
                 None => Alpha61Policy::new(PolicySlot::Walk, policy).map(|_| ()).map_err(not_for_us),
             });
             match taken {
-                Ok(()) => loaded.fit += 1,
+                Ok(()) => {
+                    loaded.fit += 1;
+                    if let Some(slot) = slot {
+                        loaded.files[slot as usize].model = file_of(slot);
+                    }
+                }
                 Err(Refusal::Read(error)) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(why) => {
                     refuse(name, &why);
@@ -135,6 +147,12 @@ pub struct PolicyDuck {
     /// The joints' last readings.
     joints: [JointReading; JOINTS],
     walks: bool,
+    /// A policy gave this step's goals, and which one. A skill's last step hands back to walking.
+    thinks: bool,
+    thinker: PolicySlot,
+    /// The speeds it was given, and the gain sent with its goals.
+    applied: [f32; 3],
+    gain: u16,
     eval_us: f32,
 }
 
@@ -150,6 +168,10 @@ impl PolicyDuck {
             asked_up: false,
             stop: None,
             walks: false,
+            thinks: false,
+            thinker: PolicySlot::Walk,
+            applied: [0.; 3],
+            gain: GAIN,
             eval_us: 0.,
         })
     }
@@ -199,9 +221,12 @@ impl PolicyDuck {
     /// The running policy's goals.
     fn think(&mut self, command: &PolicyCommand) -> Option<PolicyGoals> {
         let imu = self.simulator.imu();
+        self.thinker = self.loaded.set.active();
         let began = Instant::now();
         let goals = self.loaded.set.tick(command, &imu, &self.joints, None);
-        self.eval_us = began.elapsed().as_secs_f32() * 1e6;
+        let took = began.elapsed().as_secs_f32() * 1e6;
+        self.eval_us += (took - self.eval_us) * if self.eval_us == 0. { 1. } else { 0.05 };
+        self.thinks = goals.is_ok();
         if goals.is_err() {
             self.stop = Some(StopCause::PolicyFailed);
         }
@@ -225,7 +250,7 @@ impl PolicyDuck {
         let safety = self.safety(&readings, servo_fault, wish.e_stop);
         let measured = self.joints.map(|joint| joint.position_rad);
         let mut notice = Notice::None;
-        self.walks = false;
+        (self.walks, self.thinks, self.applied) = (false, false, [0.; 3]);
         if std::mem::take(&mut self.asked_up) {
             if self.fall.stand_up(safety, &measured) {
                 (self.power, self.stop) = (Power::Stand, None);
@@ -253,6 +278,9 @@ impl PolicyDuck {
                         }
                         let command = if standing_up { PolicyCommand::default() } else { command(wish) };
                         self.walks = !standing_up && command.twist != [0.; 3] && self.loaded.set.active() == PolicySlot::Walk;
+                        if self.walks {
+                            self.applied = command.twist;
+                        }
                         self.think(&command)
                     }
                 }
@@ -268,14 +296,14 @@ impl PolicyDuck {
 
     /// The servos stop pushing now, whatever becomes of the packet that tells them.
     fn cut_torque(&mut self) {
-        self.torque = false;
+        (self.torque, self.thinks, self.applied, self.gain) = (false, false, [0.; 3], 0);
         self.bus.transport.cut_torque();
     }
 
     fn send(&mut self, goals: Option<PolicyGoals>, beak: f32) -> Result<(), DxlError> {
         let Some(PolicyGoals { goals, gain }) = goals else {
             // Every step: nothing confirms it.
-            self.torque = false;
+            (self.torque, self.gain) = (false, 0);
             return self.bus.release();
         };
         if !self.torque {
@@ -286,6 +314,7 @@ impl PolicyDuck {
             }
             self.torque = true;
         }
+        self.gain = gain;
         // Every step too: going limp must not hang on one packet.
         self.bus.write_gains((f32::from(gain) * SUPPLY) as u16)?;
         self.bus.move_joints(&goals, CONTROL_PERIOD)?;
@@ -367,8 +396,8 @@ impl Body for PolicyDuck {
 
     fn stand_anew(&mut self) -> Result<(), DxlError> {
         (self.simulator, self.bus) = Self::fresh()?;
-        (self.power, self.torque, self.asked_up, self.stop) = (Power::Stand, true, false, None);
-        (self.joints, self.walks) = (found(&self.simulator), false);
+        (self.power, self.torque, self.gain, self.asked_up, self.stop) = (Power::Stand, true, GAIN, false, None);
+        (self.joints, self.walks, self.thinks, self.applied) = (found(&self.simulator), false, false, [0.; 3]);
         self.fall = watching();
         self.loaded.set.restart();
         Ok(())
@@ -457,8 +486,24 @@ impl Body for PolicyDuck {
             FallRecoveryState::Disarmed => FallRecoveryBadge::Disarmed,
             FallRecoveryState::Armed => FallRecoveryBadge::Armed,
         };
-        let active = self.loaded.set.active();
-        let policy = PolicyStatus { active: Some(file_of(active)), loaded: self.loaded.fit, refused: self.loaded.refused, eval_us: self.eval_us };
-        State { mode, stop: self.stop, recovery, skill: skill_of(active), policy }
+        let next = self.loaded.set.active();
+        let active = if self.thinks { self.thinker } else { next };
+        let policy = PolicyStatus { loaded: self.loaded.fit, refused: self.loaded.refused, eval_us: self.eval_us };
+        let mut slots = self.loaded.files;
+        slots[active as usize].active = self.thinks;
+        let runs = Runs {
+            mode: match (self.thinks, self.torque) {
+                (true, _) => active.name(),
+                (_, true) => "held",
+                _ => "limp",
+            },
+            model: file_of(active),
+            slots,
+            applied: self.applied,
+            // It has its speeds at once.
+            ramps: false,
+            gain: self.gain,
+        };
+        State { mode, stop: self.stop, recovery, skill: skill_of(next).or(skill_of(active)), policy, runs }
     }
 }

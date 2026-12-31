@@ -2,6 +2,7 @@
 //!
 //! Each duck runs on a thread of its own ([`daemon`]). The screen takes the newest snapshot every
 //! frame and hands over commands; it waits for neither.
+#![cfg_attr(not(test), forbid(unsafe_code))]
 pub use makepad_widgets;
 use makepad_widgets::makepad_platform::thread::{Class, TaskHandle};
 use makepad_widgets::*;
@@ -21,13 +22,13 @@ mod types;
 mod ui;
 
 use audio::{Call, Voice};
-use daemon::{live, sim::SimTransport, Worker};
+use daemon::{live, sim::{models_dir, SimTransport}, Worker};
 use fab_microduck::behavior::{DuckMode, StopCause};
 use fab_microduck::sim::{FootContact, LinkPose, LINK_POSES};
 use gauges::{DuckGauges, GaugesAction, Page};
 use link::{kind, SkillRequest};
 use scene::{DuckScene, DuckSceneAction, Picture, View3d};
-use types::{DuckSnapshot, DuckSource, Emotion, Feed, Notice, OperatorStop, SimSpeed, Stick, UiCmd};
+use types::{DuckSnapshot, DuckSource, Emotion, FallRecoveryBadge, Feed, Notice, OperatorStop, PolicyStatus, SimSpeed, Stick, UiCmd};
 
 app_main!(App);
 
@@ -35,9 +36,11 @@ app_main!(App);
 const DRIVE_EVERY: f64 = 0.05;
 /// How often the numbers change, s: faster could not be read.
 const NUMBERS_EVERY: f64 = 0.08;
-const FORWARD_M_S: f32 = 0.1;
-const SIDEWAYS_M_S: f32 = 0.05;
-const TURN_RAD_S: f32 = 0.8;
+/// The robot's walking policy stands still when asked for less than about 0.25 m/s forward, 0.36 back,
+/// 0.3 to the side or 1.2 rad/s on the spot. All three together, any faster, and it falls.
+const FORWARD_M_S: f32 = 0.4;
+const SIDEWAYS_M_S: f32 = 0.3;
+const TURN_RAD_S: f32 = 1.2;
 
 /// The drive pad's keys: button, key, and which way it drives.
 const DRIVE: [(&[LiveId], KeyCode, [f32; 3]); 6] = [
@@ -153,7 +156,9 @@ impl Hands {
 fn notice_text(notice: Notice, out: &mut String) {
     let _ = match notice {
         Notice::None => Ok(()),
-        Notice::NeedsPolicy(skill) => write!(out, "The simulator cannot do the {} yet: it needs a trained policy.", skill_name(skill)),
+        Notice::NeedsPolicy(skill) => write!(out, "There is no policy for the {} in the models folder.", skill_name(skill)),
+        Notice::NoPolicies => write!(out, "No velstand.onnx in {}: the built-in gait walks.", models_dir().display()),
+        Notice::Busy(skill) => write!(out, "It is still busy: {}.", skill_name(skill)),
         Notice::Stopped => write!(out, "The duck is stopped and does not move. Press Init first."),
         Notice::MustStand => write!(out, "The duck must stand for that. Press Init, then Enable."),
         Notice::CannotGetUp => write!(out, "It could not get up by itself. Press Reset to put it on its feet."),
@@ -195,6 +200,9 @@ fn state_word(s: &DuckSnapshot, linked: bool) -> (&'static str, Vec4f) {
             None | Some(StopCause::Requested) => "E-STOP",
             Some(_) => "Fault",
         }, BAD),
+        _ if s.recovery == FallRecoveryBadge::Falling => ("Falling", BAD),
+        _ if s.recovery.is_getting_up() => ("Getting up", BUSY),
+        _ if s.recovery == FallRecoveryBadge::Limp => ("Limp", BUSY),
         _ if s.fallen => ("Fallen", BAD),
         DuckMode::Limp => ("Limp", BUSY),
         DuckMode::Walk => ("Walk", GOOD),
@@ -225,7 +233,7 @@ pub struct App {
     #[rust] source: DuckSource,
     #[rust(DuckSnapshot::new(DuckSource::Sim))] shown: DuckSnapshot,
     /// The simulated duck as it stood at first.
-    #[rust] standing: Option<([LinkPose; LINK_POSES], [FootContact; 8])>,
+    #[rust] standing: Option<([LinkPose; LINK_POSES], [FootContact; 8], PolicyStatus)>,
     #[rust] voice: Option<Voice>,
     #[rust] hands: Hands,
     #[rust] host: String,
@@ -252,7 +260,7 @@ impl App {
         let level = voice.level.clone();
         self.voice = Some(voice);
         cx.audio_output(0, move |info, out| synth.fill(info.sample_rate as f32, out));
-        let sim = Worker::spawn(&cx.thread_spawner(), "duck-sim", DuckSource::Sim, move |ends| match SimTransport::new(level) {
+        let sim = Worker::spawn(&cx.thread_spawner(), "duck-sim", DuckSource::Sim, move |ends| match SimTransport::new(level, models_dir()) {
             Ok(sim) => sim.run(ends),
             Err(e) => error!("the simulated duck cannot start: {e:?}"),
         });
@@ -425,12 +433,13 @@ impl App {
             // duck before it last did.
             None => {
                 self.shown = DuckSnapshot::new(self.source);
-                if let Some((poses, contacts)) = self.standing {
-                    (self.shown.link_poses, self.shown.foot_contacts) = (poses, contacts);
+                if let Some((poses, contacts, policy)) = self.standing {
+                    // The policy goes with them: it tells whose poses they are.
+                    (self.shown.link_poses, self.shown.foot_contacts, self.shown.policy) = (poses, contacts, policy);
                 }
             }
             Some(snapshot) => {
-                self.standing.get_or_insert((snapshot.link_poses, snapshot.foot_contacts));
+                self.standing.get_or_insert((snapshot.link_poses, snapshot.foot_contacts, snapshot.policy));
                 self.shown = snapshot;
             }
         }
@@ -532,6 +541,13 @@ impl App {
             });
         }
         self.ui.label(cx, ids!(notice)).set_text(cx, &words);
+        words.clear();
+        let _ = match (shown.policy.loaded, shown.policy.refused) {
+            (0, _) => write!(words, "No trained policies"),
+            (loaded, 0) => write!(words, "{loaded} trained policies"),
+            (loaded, refused) => write!(words, "{loaded} trained policies, {refused} refused"),
+        };
+        self.ui.label(cx, ids!(policies)).set_text(cx, &words);
         self.words = words;
 
         self.ui.button(cx, ids!(connect)).set_text(cx, if self.link.is_some() { "Disconnect" } else { "Connect" });
@@ -540,6 +556,7 @@ impl App {
             self.ui.button(cx, id).set_visible(cx, sim);
         }
         self.ui.view(cx, ids!(pose)).set_visible(cx, self.page == Page::State);
+        self.ui.view(cx, ids!(policy_tools)).set_visible(cx, sim && self.page == Page::State);
         self.ui.view(cx, ids!(sensor_tools)).set_visible(cx, self.page == Page::Sensors);
         self.ui.widget(cx, ids!(drop_rate)).set_visible(cx, sim && self.page == Page::Servos);
         let can = sim || shown.connected;
@@ -593,6 +610,9 @@ impl MatchEvent for App {
             if let (Some(voice), Some(call)) = (&mut self.voice, call) {
                 voice.say(call);
             }
+        } else if clicked(cx, ids!(load_models)) {
+            self.send(UiCmd::LoadModels);
+            self.centre(cx);
         } else if clicked(cx, ids!(quack)) {
             self.send(UiCmd::Quack);
             if let Some(voice) = self.voice.as_mut().filter(|_| self.source == DuckSource::Sim) {

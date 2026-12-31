@@ -1,8 +1,10 @@
 //! What the daemons and the screen pass each other: plain copies, without locks or allocations.
 use crate::link::{CameraFrame, SkillRequest, TofFrame, TOF_ZONES};
 use fab_microduck::behavior::{DuckMode, StopCause};
+use fab_microduck::cad::DEFAULT_POSE;
 use fab_microduck::dynamixel::{BusStats, ServoHealth};
 use fab_microduck::imu::ImuSample;
+use fab_microduck::policy_set::JointAxisMap;
 use fab_microduck::sim::{FootContact, LinkPose, LINK_POSES};
 use fab_microduck::{JOINTS, SERVOS};
 use std::time::Instant;
@@ -26,6 +28,8 @@ pub enum FallRecoveryBadge {
     /// Standing, or ready to; the fall guard watches.
     #[default]
     Armed,
+    /// On its way down, its joints already soft.
+    Falling,
     Limp,
     /// Moving slowly to the resting pose.
     PoseRamp,
@@ -33,6 +37,41 @@ pub enum FallRecoveryBadge {
     StandUpRetry(u8),
     /// Gave up getting up, and waits to be put on its feet.
     Parked,
+    /// Something failed: torque off until it is asked for again.
+    Stopped,
+}
+
+impl FallRecoveryBadge {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Armed => "standing",
+            Self::Falling => "falling",
+            Self::Limp => "limp",
+            Self::PoseRamp | Self::StandUpRetry(_) => "getting up",
+            Self::Parked => "waits for a hand",
+            Self::Stopped => "stopped",
+        }
+    }
+
+    pub fn is_getting_up(self) -> bool {
+        matches!(self, Self::PoseRamp | Self::StandUpRetry(_))
+    }
+}
+
+/// What is said in a policy's place where there is none.
+pub const NO_POLICY: &str = "Procedural (no models dir)";
+
+/// The simulated robot's trained policies.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PolicyStatus {
+    /// The file whose policy runs, without its ending. `None` on the built-in gait.
+    pub active: Option<&'static str>,
+    /// Files in the models folder that hold a policy for this robot, and those that are broken or for
+    /// something else.
+    pub loaded: u8,
+    pub refused: u8,
+    /// How long the policy last thought, in us.
+    pub eval_us: f32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -62,8 +101,12 @@ impl Emotion {
 pub enum Notice {
     #[default]
     None,
-    /// The skill needs a trained policy, which the simulator does not have.
+    /// The skill needs a trained policy that was not found.
     NeedsPolicy(SkillRequest),
+    /// The models folder has no policies to walk with.
+    NoPolicies,
+    /// This skill is still under way.
+    Busy(SkillRequest),
     /// The operator's stop holds: nothing moves before Init.
     Stopped,
     /// The duck must stand for this skill.
@@ -124,6 +167,7 @@ pub struct DuckSnapshot {
     pub operator_stop: OperatorStop,
     pub recovery: FallRecoveryBadge,
     pub skill: Option<SkillRequest>,
+    pub policy: PolicyStatus,
     pub notice: Notice,
     pub loop_hz: f32,
     /// How late the last control step began, in us.
@@ -172,6 +216,7 @@ impl DuckSnapshot {
             operator_stop: OperatorStop::None,
             recovery: FallRecoveryBadge::Armed,
             skill: None,
+            policy: PolicyStatus::default(),
             notice: Notice::None,
             loop_hz: 0.,
             jitter_us: 0.,
@@ -193,9 +238,15 @@ impl DuckSnapshot {
         (self.tof_dist_mm, self.tof_status) = (frame.dist_mm, frame.status);
     }
 
+    /// It is the stock robot's body, whose knees bend backwards, and not the drawn duck's.
+    pub fn is_stock_body(&self) -> bool {
+        self.policy.active.is_some()
+    }
+
     /// Adds a control step to the sparklines.
     pub fn remember(&mut self, lean_rad: f32) {
-        let goals = self.servo_health[..JOINTS].iter().zip(fab_microduck::cad::DEFAULT_POSE);
+        let rest = if self.is_stock_body() { JointAxisMap::real_hardware().standing_pose() } else { DEFAULT_POSE };
+        let goals = self.servo_health[..JOINTS].iter().zip(rest);
         let square = goals.map(|(servo, rest)| (servo.goal_rad - rest).powi(2)).sum::<f32>();
         let at = usize::from(self.ring_start);
         (self.obs_ring[at], self.action_ring[at]) = (lean_rad, (square / JOINTS as f32).sqrt());
@@ -245,6 +296,8 @@ pub enum UiCmd {
     DropFront,
     DropBack,
     Reset,
+    /// Reads the policies anew, and stands the duck up with what is found.
+    LoadModels,
     Speed(SimSpeed),
     DropPerMille(u16),
     /// Pulls the servo's cable, or plugs it in again.

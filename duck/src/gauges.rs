@@ -4,7 +4,7 @@
 //! snapshot for it. The numbers are written into one string that is used again.
 use crate::daemon::world::PADS;
 use crate::link::TOF_ZONES;
-use crate::types::{tof_is_usable, DuckSnapshot, DuckSource, Emotion, FallRecoveryBadge, OperatorStop, HISTORY};
+use crate::types::{tof_is_usable, DuckSnapshot, DuckSource, Emotion, FallRecoveryBadge, OperatorStop, HISTORY, NO_POLICY};
 use fab_microduck::behavior::{DuckMode, StopCause};
 use fab_microduck::dynamixel::{hardware_error, ServoHealth};
 use fab_microduck::SERVOS;
@@ -204,15 +204,18 @@ impl DuckGauges {
         at = self.fact(cx, at, "Stopped", format_args!("{}", stop_words(&s)));
         at = match s.recovery {
             FallRecoveryBadge::Armed => self.fact(cx, at, "Fall guard", format_args!("armed")),
+            FallRecoveryBadge::Falling => self.fact(cx, at, "Fall guard", format_args!("falling, joints soft")),
+            FallRecoveryBadge::Stopped => self.fact(cx, at, "Fall guard", format_args!("stopped")),
             FallRecoveryBadge::Limp => self.fact(cx, at, "Fall guard", format_args!("limp")),
             FallRecoveryBadge::PoseRamp => self.fact(cx, at, "Fall guard", format_args!("moving to the resting pose")),
             FallRecoveryBadge::StandUpRetry(n) => self.fact(cx, at, "Fall guard", format_args!("getting up, try {n}")),
             FallRecoveryBadge::Parked => self.fact(cx, at, "Fall guard", format_args!("parked, needs a hand")),
         };
-        at = self.fact(cx, at, "Policy", format_args!("{}", match s.source {
-            DuckSource::Sim => "built-in gait, no trained policy",
-            DuckSource::LiveLink => "the robot's own",
-        }));
+        at = match (s.source, s.policy.active) {
+            (DuckSource::LiveLink, _) => self.fact(cx, at, "Policy", format_args!("the robot's own")),
+            (_, Some(file)) => self.fact(cx, at, "Policy", format_args!("{file}, {:.0} µs", s.policy.eval_us)),
+            (_, None) => self.fact(cx, at, "Policy", format_args!("{NO_POLICY}")),
+        };
         at = match s.skill {
             Some(skill) => self.fact(cx, at, "Skill", format_args!("{}", crate::skill_name(skill))),
             None => self.fact(cx, at, "Skill", format_args!("none")),
@@ -257,7 +260,7 @@ impl DuckGauges {
             } else if known {
                 // Rounded first, so that nothing reads as -0.00.
                 let torque = (servo.torque_nm * 100.).round() / 100. + 0.;
-                self.text(cx, at + dvec2(120., 0.), QUIET, format_args!("{torque:.2} Nm"));
+                self.text(cx, at + dvec2(114., 0.), QUIET, format_args!("{torque:.2} Nm"));
                 // Zero is a servo that was not measured.
                 match servo.temp_c {
                     0. => self.text(cx, at + dvec2(178., 0.), QUIET, format_args!("--")),

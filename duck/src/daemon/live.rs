@@ -136,7 +136,7 @@ fn connector(host: String) -> std::io::Result<(Sender<()>, Receiver<Option<TcpSt
 
 /// Whether a message of this kind makes the robot move or push.
 fn is_motion(of: u8) -> bool {
-    matches!(of, kind::ENABLE | kind::DRIVE | kind::HEAD | kind::BODY_POSE | kind::BEAK | kind::SKILL)
+    matches!(of, kind::INIT | kind::ENABLE | kind::DRIVE | kind::HEAD | kind::BODY_POSE | kind::BEAK | kind::SKILL)
 }
 
 impl Outbox {
@@ -180,8 +180,8 @@ struct Going {
     /// Since when the stick is held, and when a picture was asked for.
     stick: Option<Instant>,
     asked: Option<Instant>,
-    /// An Init that takes the stop back waits in `out`.
-    init: bool,
+    /// How many Inits that count for [`Link::inits`] wait in `out`.
+    inits: u32,
     /// The stop waits in `out`, or the rest of it.
     estop: bool,
 }
@@ -191,7 +191,7 @@ impl Going {
     fn push_stop(&mut self) {
         if !self.estop {
             self.out.push_urgent(&Message::EStop);
-            (self.stick, self.init, self.estop) = (None, false, true);
+            (self.stick, self.inits, self.estop) = (None, 0, true);
         }
     }
 }
@@ -215,8 +215,8 @@ struct Link {
     snapshot: DuckSnapshot,
     began: Instant,
     stop: Stop,
-    /// The Inits sent to take the stop back that the robot may still refuse, also after it looked
-    /// as if it had left the stop.
+    /// The Inits sent since the last stop that the robot did not refuse, also after it looked as if
+    /// it had left the stop. When it has refused them all, the stop is back.
     inits: u32,
     /// When the robot last told its state on this connection.
     state_at: Option<Instant>,
@@ -318,9 +318,9 @@ impl Link {
                 _ => {}
             }
             if let Some(message) = self.command(command) {
-                going.init |= message == Message::Init && matches!(self.stop, Stop::Holds | Stop::Leaving);
-                if message == Message::Init && self.stop == Stop::None {
-                    self.inits = 0;
+                // One that had no stop to take back brings none when it is refused.
+                if message == Message::Init && (self.stop != Stop::None || self.inits > 0) {
+                    going.inits += 1;
                 }
                 if message.kind() == kind::DRIVE {
                     going.out.withdraw(|of| of == kind::DRIVE);
@@ -341,13 +341,11 @@ impl Link {
         // Only what has left whole can be answered.
         if going.out.is_empty() {
             going.estop = false;
-            let init = std::mem::take(&mut going.init);
+            let inits = std::mem::take(&mut going.inits);
+            self.inits += inits;
             match self.stop {
                 Stop::Owed => self.set_stop(Stop::Told),
-                Stop::Holds | Stop::Leaving if init => {
-                    self.inits += 1;
-                    self.set_stop(Stop::Leaving);
-                }
+                Stop::Holds if inits > 0 => self.set_stop(Stop::Leaving),
                 _ => {}
             }
         }
@@ -1017,12 +1015,23 @@ mod tests {
         assert_eq!(took(&mut socket), [Message::Quack, Message::Drive([0.; 3])]);
     }
 
-    #[test]
-    fn nothing_that_waits_moves_the_robot_at_the_end() {
+    /// What the robot still hears when the link ends with `going` on its way.
+    fn last_words(link: &mut Link, going: Going) -> Vec<Message> {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         stream.set_nonblocking(true).unwrap();
         let mut robot = Robot::meet(&listener);
+        let robot = std::thread::spawn(move || {
+            let mut all = Vec::new();
+            robot.stream.read_to_end(&mut all).unwrap();
+            all
+        });
+        link.farewell(stream, going);
+        took(&mut Narrow { room: 0, got: robot.join().unwrap() })
+    }
+
+    #[test]
+    fn nothing_that_waits_moves_the_robot_at_the_end() {
         let (mut worker, mut link, mut going, mut socket) = linked(0);
         // One waits for the socket, the others in their ring.
         worker.send(UiCmd::Enable);
@@ -1030,15 +1039,20 @@ mod tests {
         let held = stick(&mut worker);
         [held, UiCmd::Skill(crate::link::SkillRequest::StandUp)].into_iter().for_each(|command| worker.send(command));
         drop(worker);
-        let robot = std::thread::spawn(move || {
-            let mut all = Vec::new();
-            robot.stream.read_to_end(&mut all).unwrap();
-            all
-        });
         assert!(link.ends.must_quit());
-        link.farewell(stream, going);
-        let mut said = Narrow { room: 0, got: robot.join().unwrap() };
-        assert_eq!(took(&mut said), [Message::Drive([0.; 3])]);
+        assert_eq!(last_words(&mut link, going), [Message::Drive([0.; 3])]);
+    }
+
+    #[test]
+    fn an_init_that_waits_does_not_take_the_stop_back_at_the_end() {
+        let (mut worker, mut link, mut going, mut socket) = held();
+        socket.room = 0;
+        worker.send(UiCmd::Init);
+        link.send(&mut going, &mut socket).unwrap();
+        assert_eq!((going.inits, going.out.is_empty()), (1, false));
+        drop(worker);
+        assert_eq!(last_words(&mut link, going), [Message::Drive([0.; 3])]);
+        assert_eq!(link.stop, Stop::Holds);
     }
 
     #[test]
@@ -1078,6 +1092,30 @@ mod tests {
         link.send(&mut going, &mut socket).unwrap();
         tell(&mut link, Message::Refused(kind::INIT));
         assert_eq!(link.stop, Stop::None);
+    }
+
+    #[test]
+    fn a_second_init_does_not_hide_that_the_first_was_refused() {
+        // The second one still waits when the first is refused, or has left.
+        for room in [0, usize::MAX] {
+            let (mut worker, mut link, mut going, mut socket) = held();
+            worker.send(UiCmd::Init);
+            link.send(&mut going, &mut socket).unwrap();
+            tell(&mut link, Message::State(standing()));
+            assert_eq!((took(&mut socket), link.stop), (vec![Message::Init], Stop::None));
+            socket.room = room;
+            worker.send(UiCmd::Init);
+            link.send(&mut going, &mut socket).unwrap();
+            tell(&mut link, Message::Refused(kind::INIT));
+            if room > 0 {
+                assert_eq!((took(&mut socket), link.stop), (vec![Message::Init], Stop::None), "the second may still count");
+                tell(&mut link, Message::Refused(kind::INIT));
+            }
+            assert_eq!(link.stop, Stop::Owed);
+            socket.room = usize::MAX;
+            link.send(&mut going, &mut socket).unwrap();
+            assert_eq!((took(&mut socket), link.stop), (vec![Message::EStop], Stop::Told));
+        }
     }
 
     #[test]

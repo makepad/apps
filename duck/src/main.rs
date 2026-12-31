@@ -339,8 +339,10 @@ impl App {
         }
     }
 
+    /// A robot can be away between a click and its thread, so a movement is for the session on the screen.
     fn send(&mut self, command: UiCmd) {
         self.own_notice.clear();
+        let command = if self.source == DuckSource::LiveLink { command.scoped(self.shown.session) } else { command };
         if let Some(worker) = self.worker() {
             worker.send(command);
         }

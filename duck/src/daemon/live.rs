@@ -278,14 +278,14 @@ impl Link {
         self.state_at.is_some_and(|at| at.elapsed() < FRESH)
     }
 
-    /// Whether what was asked for in that session may move the robot now.
-    fn may_move(&self, session: u32) -> bool {
-        session == self.snapshot.session && self.snapshot.connected && self.is_fresh() && self.stop == Stop::None
+    /// Whether the robot was never away since that session began.
+    fn is_current(&self, session: u32) -> bool {
+        session == self.snapshot.session && self.snapshot.connected && self.is_fresh()
     }
 
     /// Whether the stick may drive the robot now.
     fn drives(&self, stick: &Stick) -> bool {
-        self.may_move(stick.session) && stick.at.elapsed() < STICK
+        self.is_current(stick.session) && self.stop == Stop::None && stick.at.elapsed() < STICK
     }
 
     /// What goes out for a command, if anything does.
@@ -314,13 +314,22 @@ impl Link {
         // While the socket is full commands wait in their ring, where a drive grows old and a stop
         // can still overtake them. But a drive that waits here must hear that the stick was let go, and
         // what was asked of a robot that has gone silent must not wait there until it is back.
-        // One that is back already was silent too: a new session begins with nothing that moves it.
-        let fresh = self.is_fresh() && going.session == self.snapshot.session;
-        going.session = self.snapshot.session;
-        if !fresh && self.stop == Stop::None && going.out.has_cut_motion() {
+        // One that is back already was silent too: of what came before its new session nothing moves it.
+        let same = self.is_fresh() && going.session == self.snapshot.session;
+        if !same && self.stop == Stop::None && going.out.has_cut_motion() {
             return Err(ErrorKind::TimedOut.into());
         }
-        while going.out.is_empty() || going.stick.is_some() || !fresh {
+        if !same || self.stop != Stop::None {
+            if going.stick.take().is_some() {
+                going.out.push_still(|of| of == kind::DRIVE);
+            }
+            // Of the drives only the word to stand still is left. Init moves nothing by itself, and is counted.
+            going.out.withdraw(|of| is_motion(of) && !matches!(of, kind::DRIVE | kind::INIT));
+        }
+        if self.is_fresh() {
+            going.session = self.snapshot.session;
+        }
+        while going.out.is_empty() || going.stick.is_some() || !same {
             let Some(command) = self.ends.commands.pop() else { break };
             match command {
                 UiCmd::Drive(held) if command.moves() => {
@@ -330,8 +339,11 @@ impl Link {
                     going.stick = Some(held.at);
                 }
                 UiCmd::Drive(_) => going.stick = None,
-                UiCmd::Scoped(session, _) if !self.may_move(session) => continue,
-                _ if command.moves() && !fresh => continue,
+                // During a stop one of this session is refused below, where the operator is told why.
+                UiCmd::Scoped(session, _) if self.is_current(session) => {}
+                UiCmd::Scoped(..) => continue,
+                // One without a session may be from before.
+                _ if command.moves() && !same => continue,
                 _ => {}
             }
             if let Some(message) = self.command(command) {
@@ -345,14 +357,10 @@ impl Link {
                 going.out.push(&message);
             }
         }
-        if going.stick.is_some_and(|since| since.elapsed() > STICK || !fresh || self.stop != Stop::None) {
+        if going.stick.is_some_and(|since| since.elapsed() > STICK) {
             going.stick = None;
             // A skill or a pose that waits was asked for with a click of its own, and stays.
             going.out.push_still(|of| of == kind::DRIVE);
-        }
-        if !fresh || self.stop != Stop::None {
-            // Of the drives only the word to stand still is left. Init moves nothing by itself, and is counted.
-            going.out.withdraw(|of| is_motion(of) && !matches!(of, kind::DRIVE | kind::INIT));
         }
         if self.snapshot.connected && going.out.is_empty() && going.asked.is_none_or(|at| at.elapsed() > PICTURE) {
             going.asked = Some(Instant::now());
@@ -1012,7 +1020,7 @@ mod tests {
         }
     }
 
-    const MOTIONS: [Motion; 4] = [Motion::Head([0.1; 4]), Motion::BodyPose([0.; 3]), Motion::Beak(1.), Motion::Skill(SkillRequest::StandUp)];
+    const MOTIONS: [Motion; 5] = [Motion::Head([0.1; 4]), Motion::BodyPose([0.; 3]), Motion::Beak(1.), Motion::Skill(SkillRequest::StandUp), Motion::Enable];
 
     #[test]
     fn a_movement_is_only_for_the_session_it_was_asked_for_in() {
@@ -1024,7 +1032,7 @@ mod tests {
             MOTIONS.iter().for_each(|_| _ = link.send(&mut going, &mut socket).unwrap());
             took(&mut socket)
         };
-        assert_eq!(hears(&mut link, session), [Message::Head([0.1; 4]), Message::BodyPose([0.; 3]), Message::Beak(1.), Message::Skill(SkillRequest::StandUp)]);
+        assert_eq!(hears(&mut link, session), [Message::Head([0.1; 4]), Message::BodyPose([0.; 3]), Message::Beak(1.), Message::Skill(SkillRequest::StandUp), Message::Enable]);
         link.tell(Notice::NoState);
         assert_eq!(hears(&mut link, session), [], "it is away");
         tell(&mut link, Message::State(standing()));
@@ -1033,12 +1041,56 @@ mod tests {
         assert_eq!(hears(&mut link, session + 1).len(), MOTIONS.len());
         link.set_stop(Stop::Holds);
         assert_eq!(hears(&mut link, session + 1), []);
+        assert_eq!(link.snapshot.notice, Notice::Stopped, "the operator is told why");
+        for motion in MOTIONS {
+            let scoped = UiCmd::Scoped(7, motion);
+            assert_eq!((scoped.unscoped().scoped(7), scoped.scoped(8)), (scoped, scoped));
+        }
+        assert_eq!([UiCmd::Init, UiCmd::Relax, UiCmd::Quack].map(|command| command.scoped(7)), [UiCmd::Init, UiCmd::Relax, UiCmd::Quack]);
+    }
+
+    #[test]
+    fn a_click_that_found_the_ring_full_does_not_move_the_robot_that_came_back() {
+        let (mut worker, mut link, mut going, mut socket) = linked(usize::MAX);
+        while worker.waiting.is_empty() {
+            worker.send(UiCmd::Quack);
+        }
+        [UiCmd::Enable, UiCmd::Skill(SkillRequest::StandUp)].into_iter().for_each(|command| worker.send(command.scoped(1)));
+        assert_eq!(worker.waiting.len(), 3);
+        link.state_at = link.state_at.map(|at| at - FRESH);
+        tell(&mut link, Message::State(standing()));
+        // The link has emptied the ring for the new session before the next click fills it with what waited.
+        link.send(&mut going, &mut socket).unwrap();
+        assert_eq!((going.session, took(&mut socket).len()), (2, 64));
+        [UiCmd::Quack, UiCmd::Enable.scoped(2)].into_iter().for_each(|command| worker.send(command));
+        assert!(worker.waiting.is_empty());
+        (0..3).for_each(|_| _ = link.send(&mut going, &mut socket).unwrap());
+        assert_eq!(took(&mut socket), [Message::Quack, Message::Quack, Message::Enable]);
+    }
+
+    #[test]
+    fn what_is_asked_for_as_a_new_session_begins_counts_at_once() {
+        let (mut worker, mut link, mut going, mut socket) = linked(0);
+        // One waits for the socket, the other in the ring.
+        worker.send(UiCmd::Enable.scoped(1));
+        link.send(&mut going, &mut socket).unwrap();
+        assert!(!going.out.is_empty());
+        worker.send(UiCmd::Scoped(1, MOTIONS[0]));
+        link.state_at = link.state_at.map(|at| at - FRESH);
+        tell(&mut link, Message::State(standing()));
+        let pressed = stick(&mut worker);
+        [UiCmd::Skill(SkillRequest::StandUp).scoped(2), pressed].into_iter().for_each(|command| worker.send(command));
+        // The socket is still full in the pass that sees the new session.
+        link.send(&mut going, &mut socket).unwrap();
+        socket.room = usize::MAX;
+        link.send(&mut going, &mut socket).unwrap();
+        assert_eq!(took(&mut socket), [Message::Skill(SkillRequest::StandUp), Message::Drive([0.1, 0., 0.])]);
     }
 
     #[test]
     fn no_movement_waits_for_a_silent_robot_to_come_back() {
         for motion in MOTIONS {
-            for command in [UiCmd::Scoped(1, motion), UiCmd::Scoped(1, motion).unscoped(), UiCmd::Enable] {
+            for command in [UiCmd::Scoped(1, motion), UiCmd::Scoped(1, motion).unscoped()] {
                 let (mut worker, mut link, mut going, mut socket) = linked(0);
                 assert_eq!(link.snapshot.session, 1);
                 // One waits for the socket, the others in their ring.
@@ -1085,7 +1137,7 @@ mod tests {
 
     #[test]
     fn a_cut_movement_is_never_completed_after_a_silence() {
-        for mut motion in MOTIONS.map(|motion| UiCmd::Scoped(1, motion)).into_iter().chain([UiCmd::Enable, UiCmd::Drive(Stick::now([0.1, 0., 0.], 1))]) {
+        for mut motion in MOTIONS.map(|motion| UiCmd::Scoped(1, motion)).into_iter().chain([UiCmd::Drive(Stick::now([0.1, 0., 0.], 1))]) {
             // Still silent, back already, and stopped by the operator meanwhile.
             for (back, stops) in [(false, false), (true, false), (false, true), (true, true)] {
                 let (mut worker, mut link, mut going, mut socket) = linked(1);

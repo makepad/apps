@@ -313,6 +313,7 @@ pub enum UiCmd {
 /// A movement asked for once, unlike the stick, which is held.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Motion {
+    Enable,
     Head([f32; 4]),
     BodyPose([f32; 3]),
     Beak(f32),
@@ -320,9 +321,23 @@ pub enum Motion {
 }
 
 impl UiCmd {
+    /// A movement asked for once, for that session alone; any other command as it is.
+    pub fn scoped(self, session: u32) -> Self {
+        let motion = match self {
+            Self::Enable => Motion::Enable,
+            Self::Head(head) => Motion::Head(head),
+            Self::BodyPose(pose) => Motion::BodyPose(pose),
+            Self::Beak(open) => Motion::Beak(open),
+            Self::Skill(skill) => Motion::Skill(skill),
+            command => return command,
+        };
+        Self::Scoped(session, motion)
+    }
+
     /// The command itself, whichever session it is for.
     pub fn unscoped(self) -> Self {
         match self {
+            Self::Scoped(_, Motion::Enable) => Self::Enable,
             Self::Scoped(_, Motion::Head(head)) => Self::Head(head),
             Self::Scoped(_, Motion::BodyPose(pose)) => Self::BodyPose(pose),
             Self::Scoped(_, Motion::Beak(open)) => Self::Beak(open),

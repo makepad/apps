@@ -1,0 +1,878 @@
+//! Where the duck can walk, and how it gets there. The grid is read off the voxels' columns; nothing is kept
+//! here that is not in the map. Whoever walks by it never steps where no floor was seen: it looks first.
+use super::entities::{EntityKind, Label, WorldEntity};
+use super::voxel_map::{ChunkKey, SparseVoxelMap, CELLS, CHUNK_M, DROP_M, FLOOR_M, SIDE};
+use super::{wrap, DuckWorldMap, Stance};
+use crate::link::SkillRequest;
+use crate::types::DuckSource;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
+pub const CELL_M: f32 = 0.04;
+/// Cells along a chunk's side, and chunks and cells along the grid's.
+const PER_CHUNK: usize = 8;
+const CHUNKS: usize = 26;
+pub const ACROSS: usize = CHUNKS * PER_CHUNK;
+/// What is higher than this does not touch the duck, m.
+const OVERHEAD_M: f32 = 0.3;
+/// How far down a drop is looked for, in chunks.
+const DEEPEST: i16 = -4;
+/// How far the duck's middle keeps from things, and from drops, m.
+const OBSTACLE_KEEP: f32 = 0.09;
+const CLIFF_KEEP: f32 = 0.12;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Ground {
+    #[default]
+    Unknown,
+    Floor,
+    Obstacle,
+    Cliff,
+}
+
+/// 8 m of the room around the duck.
+pub struct Costmap {
+    ground: Vec<Ground>,
+    /// How far the duck's middle may still go towards the nearest hazard, m; below zero it is too near.
+    room: Vec<f32>,
+    /// The first cell's chunk.
+    origin: Option<[i16; 2]>,
+    /// The voxels' clock at the last refresh.
+    seen: u32,
+    /// Counts the changes.
+    pub revision: u32,
+    columns: Vec<[i16; 2]>,
+}
+
+impl Default for Costmap {
+    fn default() -> Self {
+        Self { ground: vec![Ground::Unknown; ACROSS * ACROSS], room: vec![1.; ACROSS * ACROSS], origin: None, seen: 0, revision: 0, columns: Vec::new() }
+    }
+}
+
+impl Costmap {
+    fn cell(&self, at: [f32; 2]) -> Option<usize> {
+        let origin = self.origin?;
+        let [x, y] = [0, 1].map(|i| ((at[i] - f32::from(origin[i]) * CHUNK_M) / CELL_M).floor());
+        let inside = |v: f32| (0. ..ACROSS as f32).contains(&v);
+        (inside(x) && inside(y)).then(|| y as usize * ACROSS + x as usize)
+    }
+
+    /// The middle of a cell.
+    pub fn place(&self, cell: usize) -> [f32; 2] {
+        let origin = self.origin.unwrap_or_default();
+        let at = [cell % ACROSS, cell / ACROSS];
+        [0, 1].map(|i| f32::from(origin[i]) * CHUNK_M + (at[i] as f32 + 0.5) * CELL_M)
+    }
+
+    pub fn ground(&self, at: [f32; 2]) -> Ground {
+        self.cell(at).map_or(Ground::Unknown, |cell| self.ground[cell])
+    }
+
+    pub fn grounds(&self) -> &[Ground] {
+        &self.ground
+    }
+
+    /// How much room there is to the nearest hazard, m; below zero the duck should not be there.
+    pub fn room(&self, at: [f32; 2]) -> f32 {
+        self.cell(at).map_or(0., |cell| self.room[cell])
+    }
+
+    /// Catches up with the voxels. It costs nothing where nothing changed.
+    pub fn refresh(&mut self, voxels: &SparseVoxelMap, at: [f32; 2]) {
+        let middle = at.map(|v| (v / CHUNK_M).floor().clamp(-30_000., 30_000.) as i16 - CHUNKS as i16 / 2);
+        let is_near = |origin: [i16; 2]| (0..2).all(|i| (origin[i] - middle[i]).abs() <= 4);
+        let has_moved = !self.origin.is_some_and(is_near);
+        if has_moved {
+            self.origin = Some(middle);
+            self.ground.fill(Ground::Unknown);
+        } else if self.seen == voxels.clock() {
+            return;
+        }
+        let origin = self.origin.unwrap_or(middle);
+        let mut columns = std::mem::take(&mut self.columns);
+        columns.clear();
+        for chunk in voxels.chunks().iter().filter(|chunk| has_moved || chunk.version > self.seen) {
+            let ChunkKey(x, y, z) = chunk.key;
+            let is_inside = (0..CHUNKS as i16).contains(&(x - origin[0])) && (0..CHUNKS as i16).contains(&(y - origin[1]));
+            if is_inside && (DEEPEST..=0).contains(&z) {
+                columns.push([x, y]);
+            }
+        }
+        columns.sort_unstable();
+        columns.dedup();
+        for column in &columns {
+            self.read_column(voxels, *column, origin);
+        }
+        self.columns = columns;
+        self.seen = voxels.clock();
+        self.measure_room();
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    fn read_column(&mut self, voxels: &SparseVoxelMap, [x, y]: [i16; 2], origin: [i16; 2]) {
+        #[derive(Clone, Copy, Default)]
+        struct Tally {
+            floor: u16,
+            obstacle: u16,
+            below: u16,
+            voids: u16,
+        }
+        let mut tallies = [Tally::default(); PER_CHUNK * PER_CHUNK];
+        for z in DEEPEST..=0 {
+            let Some(chunk) = voxels.chunk(ChunkKey(x, y, z)) else { continue };
+            for cell in 0..CELLS {
+                let voxel = &chunk.cells[cell];
+                if voxel.hits == 0 && voxel.voids == 0 {
+                    continue;
+                }
+                let tally = &mut tallies[cell / SIDE % SIDE / 2 * PER_CHUNK + cell % SIDE / 2];
+                tally.voids += u16::from(voxel.voids);
+                let hits = u16::from(voxel.hits);
+                match chunk.point(cell)[2] {
+                    height if height.abs() < FLOOR_M => tally.floor += hits,
+                    height if (FLOOR_M..OVERHEAD_M).contains(&height) => tally.obstacle += hits,
+                    height if height < DROP_M => tally.below += hits,
+                    _ => {}
+                }
+            }
+        }
+        let corner = [x - origin[0], y - origin[1]].map(|v| v as usize * PER_CHUNK);
+        for (i, tally) in tallies.iter().enumerate() {
+            let ground = if tally.obstacle >= 2 {
+                Ground::Obstacle
+            } else if tally.voids >= 2 && tally.voids > tally.floor || tally.floor == 0 && tally.below >= 2 {
+                Ground::Cliff
+            } else if tally.floor > 0 {
+                Ground::Floor
+            } else {
+                Ground::Unknown
+            };
+            self.ground[(corner[1] + i / PER_CHUNK) * ACROSS + corner[0] + i % PER_CHUNK] = ground;
+        }
+    }
+
+    /// The distance to the nearest hazard for every cell, in two passes.
+    fn measure_room(&mut self) {
+        for (room, ground) in self.room.iter_mut().zip(&self.ground) {
+            *room = match ground {
+                // From its edge, which is half a cell nearer than its middle.
+                Ground::Obstacle => -OBSTACLE_KEEP - CELL_M * 0.5,
+                Ground::Cliff => -CLIFF_KEEP - CELL_M * 0.5,
+                _ => 1.,
+            };
+        }
+        (0..ACROSS * ACROSS).for_each(|at| self.settle(at, true));
+        (0..ACROSS * ACROSS).rev().for_each(|at| self.settle(at, false));
+    }
+
+    fn settle(&mut self, at: usize, is_forward: bool) {
+        const DIAGONAL: f32 = CELL_M * std::f32::consts::SQRT_2;
+        let (x, y) = (at % ACROSS, at / ACROSS);
+        if x == 0 || y == 0 || x == ACROSS - 1 || y == ACROSS - 1 {
+            return;
+        }
+        let near = if is_forward { [at - 1, at - ACROSS, at - ACROSS - 1, at - ACROSS + 1] } else { [at + 1, at + ACROSS, at + ACROSS + 1, at + ACROSS - 1] };
+        let straight = self.room[near[0]].min(self.room[near[1]]) + CELL_M;
+        let across = self.room[near[2]].min(self.room[near[3]]) + DIAGONAL;
+        self.room[at] = self.room[at].min(straight).min(across);
+    }
+
+    /// The nearest cell of that ground within 1.5 m: how far, and which way from ahead.
+    pub fn nearest(&self, ground: Ground, stance: &Stance) -> Option<(f32, f32)> {
+        const REACH: isize = (1.5 / CELL_M) as isize;
+        let middle = self.cell(stance.at)?;
+        let (cx, cy) = ((middle % ACROSS) as isize, (middle / ACROSS) as isize);
+        let mut best: Option<(isize, usize)> = None;
+        for y in (cy - REACH).max(0)..=(cy + REACH).min(ACROSS as isize - 1) {
+            for x in (cx - REACH).max(0)..=(cx + REACH).min(ACROSS as isize - 1) {
+                let at = y as usize * ACROSS + x as usize;
+                let far = (x - cx).pow(2) + (y - cy).pow(2);
+                if self.ground[at] == ground && far <= REACH * REACH && best.is_none_or(|(near, _)| far < near) {
+                    best = Some((far, at));
+                }
+            }
+        }
+        best.map(|(_, at)| stance.to(self.place(at)))
+    }
+
+    /// Whether the straight way between two places is known floor with room to spare.
+    fn is_clear(&self, a: [f32; 2], b: [f32; 2]) -> bool {
+        let far = (b[0] - a[0]).hypot(b[1] - a[1]);
+        let steps = (far / (CELL_M * 0.5)).ceil().max(1.);
+        (0..=steps as usize).all(|i| {
+            let at = [0, 1].map(|axis| a[axis] + (b[axis] - a[axis]) * i as f32 / steps);
+            self.cell(at).is_some_and(|cell| self.ground[cell] == Ground::Floor && self.room[cell] >= 0.)
+        })
+    }
+}
+
+/// Where to go: any place within `within` of `at`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Goal {
+    pub at: [f32; 2],
+    pub within: f32,
+}
+
+/// A* over the grid's cells. Its tables are kept, so that a search allocates nothing once it was warm.
+pub struct Planner {
+    cost: Vec<u32>,
+    from: Vec<u32>,
+    /// The search that wrote a cell's cost: older ones do not count.
+    stamp: Vec<u32>,
+    search: u32,
+    open: BinaryHeap<Reverse<(u32, u32)>>,
+}
+
+impl Default for Planner {
+    fn default() -> Self {
+        let cells = ACROSS * ACROSS;
+        Self { cost: vec![0; cells], from: vec![0; cells], stamp: vec![0; cells], search: 0, open: BinaryHeap::with_capacity(cells) }
+    }
+}
+
+impl Planner {
+    /// The cheapest way there, from the start to the goal, or false if there is none.
+    pub fn plan(&mut self, map: &Costmap, start: [f32; 2], goal: Goal, path: &mut Vec<[f32; 2]>) -> bool {
+        path.clear();
+        let Some(start) = map.cell(start) else { return false };
+        self.search = self.search.wrapping_add(1);
+        if self.search == 0 {
+            self.stamp.fill(0);
+            self.search = 1;
+        }
+        self.open.clear();
+        let left = |cell: usize| {
+            let [x, y] = map.place(cell);
+            ((x - goal.at[0]).hypot(y - goal.at[1]) - goal.within).max(0.)
+        };
+        // Ten for a cell's side. A little less than the distance, as a diagonal counts 14.
+        let ahead = |cell: usize| (left(cell) / CELL_M * 9.8) as u32;
+        (self.cost[start], self.from[start], self.stamp[start]) = (0, start as u32, self.search);
+        self.open.push(Reverse((ahead(start), start as u32)));
+        while let Some(Reverse((rank, at))) = self.open.pop() {
+            let at = at as usize;
+            let cost = self.cost[at];
+            if rank > cost + ahead(at) {
+                continue;
+            }
+            if left(at) <= CELL_M * 0.71 {
+                let mut cell = at;
+                while cell != start {
+                    path.push(map.place(cell));
+                    cell = self.from[cell] as usize;
+                }
+                path.reverse();
+                return true;
+            }
+            let (x, y) = (at % ACROSS, at / ACROSS);
+            if x == 0 || y == 0 || x == ACROSS - 1 || y == ACROSS - 1 {
+                continue;
+            }
+            for (step, next) in [(10, at - 1), (10, at + 1), (10, at - ACROSS), (10, at + ACROSS), (14, at - ACROSS - 1), (14, at - ACROSS + 1), (14, at + ACROSS - 1), (14, at + ACROSS + 1)] {
+                let (ground, room) = (map.ground[next], map.room[next]);
+                // A duck that is too near something already may still walk away from it.
+                if matches!(ground, Ground::Obstacle | Ground::Cliff) || room < 0. && room <= map.room[at] {
+                    continue;
+                }
+                let weight = if ground == Ground::Unknown { 3 } else if room < 0.06 { 2 } else { 1 };
+                let new = cost + step * weight;
+                if self.stamp[next] != self.search || new < self.cost[next] {
+                    (self.cost[next], self.from[next], self.stamp[next]) = (new, at as u32, self.search);
+                    self.open.push(Reverse((new + ahead(next), next as u32)));
+                }
+            }
+        }
+        false
+    }
+}
+
+/// How fast the duck is asked to walk. A policy stands still when it is asked for less than it learned.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Gait {
+    /// Forward, m/s, and turning on the spot, rad/s.
+    pub walk: f32,
+    pub turn: f32,
+    /// How far before its middle the ball lies when it kicks, m.
+    pub strike: f32,
+}
+
+impl Gait {
+    pub fn of(source: DuckSource) -> Self {
+        match source {
+            DuckSource::Sim => Self { walk: 0.3, turn: 1.2, strike: 0.085 },
+            // The most that a real one is asked for elsewhere too. It kicks from where it lined up: how far
+            // its kick reaches was not measured yet.
+            DuckSource::LiveLink => Self { walk: 0.15, turn: 0.8, strike: STAGE_M },
+        }
+    }
+}
+
+/// What the duck was asked to do by itself.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Errand {
+    /// "Come over": to a person, face to face.
+    ApproachPerson,
+    /// "Follow me": as long as nobody says otherwise.
+    FollowPerson,
+    /// "Kick the ball": the one that the words fit.
+    AlignAndKickBall(Label),
+    /// Beside a thing.
+    GoTo(Label),
+    /// Turns until the thing is seen.
+    Find(Label),
+    /// Once around, looking at the floor and up.
+    Scan,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Phase {
+    #[default]
+    Idle,
+    Walk,
+    /// Stands and looks at the floor that it does not know.
+    Peek,
+    /// Stands and turns towards what it came for.
+    Face,
+    /// Looks around for what it lost.
+    Seek,
+    /// Near who it follows.
+    Rest,
+    LineUp,
+    Kick,
+}
+
+/// How an errand ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Arrived,
+    Found,
+    Scanned,
+    Kicked(SkillRequest),
+    /// It was not found, or not again.
+    Lost,
+    /// There is no way there.
+    Blocked,
+    /// The floor before the feet could not be seen.
+    NoFloor,
+    /// It never stood right for a kick.
+    Misaligned,
+}
+
+/// What the duck is to do now.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Steering {
+    /// Forward, left (m/s), turning left (rad/s).
+    pub drive: [f32; 3],
+    /// Neck, pitch, yaw, roll, rad, as in [`crate::types::UiCmd::Head`].
+    pub head: Option<[f32; 4]>,
+    /// Once.
+    pub skill: Option<SkillRequest>,
+    pub phase: Phase,
+    pub outcome: Option<Outcome>,
+}
+
+/// How near it comes to a person, how near it follows one, and between what distances it then rests, m.
+pub const STANDOFF_M: f32 = 0.65;
+pub const FOLLOW_M: f32 = 0.75;
+const FOLLOW_BAND: [f32; 2] = [0.65, 0.85];
+/// Where it lines up for a kick: behind the ball, and beside the line of the kick, m.
+pub const STAGE_M: f32 = 0.16;
+pub const FOOT_M: f32 = 0.045;
+/// How true it must stand to kick: rad and m.
+pub const KICK_TRUE: (f32, f32) = (12. * std::f32::consts::PI / 180., 0.025);
+/// The run-up before the stage, m.
+const RUN_UP_M: f32 = 0.2;
+/// The most that the head turns: down or up, and to a side.
+const NOD: f32 = 0.5;
+const LOOK: f32 = 0.85;
+/// The floor so near is taken for granted: the duck stands on it. The camera cannot see it either.
+const UNDERFOOT_M: f32 = 0.16;
+/// After so long without a sight, s, it looks for a person, for a ball. Near a ball it cannot see it.
+const PERSON_LOST: f64 = 2.5;
+const BALL_LOST: f64 = 12.;
+/// How long it looks for what it cannot find, how long at a floor that it cannot see, and how long it
+/// waits for a way to open, s.
+const SEEK: f64 = 18.;
+const PEEK: f64 = 6.;
+const WAIT: f64 = 5.;
+/// Without news of the duck for so long, s, it stands still.
+const STALE: f64 = 0.3;
+/// The steps of a look around, and how long each is, s.
+const STOPS: u32 = 8;
+const DWELL: f64 = 1.2;
+
+/// How the duck will meet the ball.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Strike {
+    skill: SkillRequest,
+    ball: [f32; 2],
+    heading: f32,
+    /// Where its middle passes beside the ball: this far to the left of the line.
+    beside: f32,
+    is_lined_up: bool,
+}
+
+impl Strike {
+    /// The place on its line that is `behind` the ball.
+    fn place(&self, behind: f32) -> [f32; 2] {
+        let (sin, cos) = self.heading.sin_cos();
+        [self.ball[0] - behind * cos - self.beside * sin, self.ball[1] - behind * sin + self.beside * cos]
+    }
+
+    /// How far behind the ball a place is, and how far to the left of the line.
+    fn measure(&self, at: [f32; 2]) -> (f32, f32) {
+        let (sin, cos) = self.heading.sin_cos();
+        let [dx, dy] = [at[0] - self.ball[0], at[1] - self.ball[1]];
+        (-(dx * cos + dy * sin), dy * cos - dx * sin - self.beside)
+    }
+}
+
+/// Since when something goes on; it is forgotten when it stops.
+#[derive(Default)]
+struct Since(Option<f64>);
+
+impl Since {
+    fn lasts(&mut self, now: f64) -> f64 {
+        now - *self.0.get_or_insert(now)
+    }
+}
+
+/// Carries out one errand at a time: where to, along which way, and what the legs and the head do now.
+pub struct Navigator {
+    pub limits: Gait,
+    /// The last step's answer. It keeps the outcome when the errand is over.
+    pub last: Steering,
+    errand: Option<Errand>,
+    began: f64,
+    planner: Planner,
+    path: Vec<[f32; 2]>,
+    /// When the path was made, from which grid, and for which goal.
+    planned: Option<(f64, u32, Goal)>,
+    is_turning: bool,
+    is_resting: bool,
+    peeking: Since,
+    seeking: Since,
+    waiting: Since,
+    settling: Since,
+    strike: Option<Strike>,
+    tries: u32,
+    /// Which stop of a look around it is, and where it looked at the first.
+    stop: u32,
+    first_yaw: Option<f32>,
+}
+
+impl Default for Navigator {
+    fn default() -> Self {
+        Self {
+            limits: Gait::of(DuckSource::LiveLink),
+            last: Steering::default(),
+            errand: None,
+            began: 0.,
+            planner: Planner::default(),
+            path: Vec::with_capacity(ACROSS * 2),
+            planned: None,
+            is_turning: false,
+            is_resting: false,
+            peeking: Since::default(),
+            seeking: Since::default(),
+            waiting: Since::default(),
+            settling: Since::default(),
+            strike: None,
+            tries: 0,
+            stop: 0,
+            first_yaw: None,
+        }
+    }
+}
+
+/// Head pitch and yaw towards a point, as far as the neck goes.
+fn gaze(stance: &Stance, at: [f32; 2], height: f32) -> [f32; 4] {
+    let (far, bearing) = stance.to(at);
+    // Positive looks down.
+    let pitch = (stance.eye_height - height).atan2(far.max(0.05));
+    [0., pitch.clamp(-NOD, NOD), bearing.clamp(-LOOK, LOOK), 0.]
+}
+
+impl Navigator {
+    pub fn begin(&mut self, errand: Errand, now: f64) {
+        self.halt();
+        (self.errand, self.began, self.last) = (Some(errand), now, Steering { phase: Phase::Seek, ..Steering::default() });
+    }
+
+    pub fn halt(&mut self) {
+        self.path.clear();
+        (self.errand, self.planned, self.strike, self.first_yaw, self.last) = (None, None, None, None, Steering::default());
+        (self.is_turning, self.is_resting, self.tries, self.stop) = (false, false, 0, 0);
+        (self.peeking, self.seeking, self.waiting, self.settling) = Default::default();
+    }
+
+    pub fn path(&self) -> &[[f32; 2]] {
+        &self.path
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.errand.is_some()
+    }
+
+    /// What the errand needs to see.
+    pub fn query(&self) -> Option<Label> {
+        match self.errand? {
+            Errand::ApproachPerson | Errand::FollowPerson => Some(Label::of("person")),
+            Errand::AlignAndKickBall(label) | Errand::GoTo(label) | Errand::Find(label) => Some(label),
+            Errand::Scan => None,
+        }
+    }
+
+    /// One step. It allocates nothing once a way was found before.
+    pub fn step(&mut self, map: &DuckWorldMap, now: f64) -> Steering {
+        let Some(errand) = self.errand else { return self.last };
+        if now - map.at > STALE {
+            // Nobody walks blind: it goes on when the duck is heard again.
+            self.last = Steering { drive: [0.; 3], ..self.last };
+            return self.last;
+        }
+        let steering = match errand {
+            Errand::ApproachPerson => self.approach_person(map, now),
+            Errand::FollowPerson => self.follow_person(map, now),
+            Errand::AlignAndKickBall(label) => self.align_and_kick(map, label, now),
+            Errand::GoTo(label) => self.go_to(map, label, now),
+            Errand::Find(label) => match map.entities.best(None, label.as_str()) {
+                Some(found) if found.last_seen_s >= self.began => self.ended(Outcome::Found),
+                known => self.seek(known.map(|known| map.stance.to(known.floor()).1), now),
+            },
+            Errand::Scan => self.scan(&map.stance, now),
+        };
+        self.last = steering;
+        if steering.outcome.is_some() {
+            self.halt();
+            self.last = steering;
+        }
+        steering
+    }
+
+    fn ended(&self, outcome: Outcome) -> Steering {
+        Steering { outcome: Some(outcome), ..Steering::default() }
+    }
+
+    fn approach_person(&mut self, map: &DuckWorldMap, now: f64) -> Steering {
+        let Some(person) = map.entities.best(Some(EntityKind::Person), "") else { return self.seek(None, now) };
+        let (far, bearing) = map.stance.to(person.floor());
+        if far > STANDOFF_M + 0.02 {
+            self.seeking.0 = None;
+            return self.walk(map, Goal { at: person.floor(), within: STANDOFF_M }, now);
+        }
+        // They may have left while it walked to where they were.
+        if now - person.last_seen_s > PERSON_LOST {
+            return self.seek(Some(bearing), now);
+        }
+        self.meet(&map.stance, person).unwrap_or_else(|| Steering { head: Some(face(&map.stance, person)), ..self.ended(Outcome::Arrived) })
+    }
+
+    fn follow_person(&mut self, map: &DuckWorldMap, now: f64) -> Steering {
+        let person = map.entities.best(Some(EntityKind::Person), "");
+        let Some(person) = person.filter(|person| now - person.last_seen_s <= PERSON_LOST) else {
+            self.is_resting = false;
+            return self.seek(person.map(|person| map.stance.to(person.floor()).1), now);
+        };
+        self.seeking.0 = None;
+        let (far, _) = map.stance.to(person.floor());
+        if far <= if self.is_resting { FOLLOW_BAND[1] } else { FOLLOW_M } {
+            self.is_resting = true;
+            (self.waiting.0, self.planned) = (None, None);
+            return self.meet(&map.stance, person).unwrap_or_else(|| Steering { head: Some(face(&map.stance, person)), phase: Phase::Rest, ..Steering::default() });
+        }
+        self.is_resting = false;
+        let steering = self.walk(map, Goal { at: person.floor(), within: FOLLOW_M }, now);
+        // A person who stands where it cannot go comes out again.
+        if steering.outcome == Some(Outcome::Blocked) { Steering { outcome: None, ..steering } } else { steering }
+    }
+
+    /// Turns towards a person, or `None` when it faces them.
+    fn meet(&mut self, stance: &Stance, person: &WorldEntity) -> Option<Steering> {
+        let (_, bearing) = stance.to(person.floor());
+        self.turn_to(bearing, 0.2, 0.1).map(|drive| Steering { drive, head: Some(face(stance, person)), phase: Phase::Face, ..Steering::default() })
+    }
+
+    fn go_to(&mut self, map: &DuckWorldMap, label: Label, now: f64) -> Steering {
+        let Some(thing) = map.entities.best(None, label.as_str()) else { return self.seek(None, now) };
+        self.seeking.0 = None;
+        let within = if thing.kind == EntityKind::Person { STANDOFF_M } else { 0.2 + thing.reach().min(1.) };
+        let (far, bearing) = map.stance.to(thing.floor());
+        if far > within + 0.02 {
+            return self.walk(map, Goal { at: thing.floor(), within }, now);
+        }
+        let head = Some(gaze(&map.stance, thing.floor(), thing.center[2]));
+        match self.turn_to(bearing, 0.2, 0.1) {
+            Some(drive) => Steering { drive, head, phase: Phase::Face, ..Steering::default() },
+            None => Steering { head, ..self.ended(Outcome::Arrived) },
+        }
+    }
+
+    fn align_and_kick(&mut self, map: &DuckWorldMap, label: Label, now: f64) -> Steering {
+        let stance = &map.stance;
+        let ball = map.entities.best(Some(EntityKind::Ball), label.as_str());
+        let Some(ball) = ball.filter(|ball| now - ball.last_seen_s <= BALL_LOST) else {
+            self.strike = None;
+            return self.seek(ball.map(|ball| stance.to(ball.floor()).1), now);
+        };
+        self.seeking.0 = None;
+        let at = ball.floor();
+        let head = Some(gaze(stance, at, ball.center[2]));
+        let is_stale = |strike: Strike| (strike.ball[0] - at[0]).hypot(strike.ball[1] - at[1]) > 0.03;
+        let Some(mut strike) = self.strike.filter(|strike| !is_stale(*strike)) else {
+            self.settling.0 = None;
+            self.strike = self.choose_strike(map, at);
+            return match self.strike {
+                Some(_) => Steering { head, phase: Phase::LineUp, ..Steering::default() },
+                None if self.waiting.lasts(now) > WAIT => self.ended(Outcome::Blocked),
+                None => Steering { head, phase: Phase::LineUp, ..Steering::default() },
+            };
+        };
+        if !strike.is_lined_up {
+            let run_up = strike.place(STAGE_M + RUN_UP_M);
+            let (far, _) = stance.to(run_up);
+            if far > 0.05 {
+                return self.walk(map, Goal { at: run_up, within: 0. }, now);
+            }
+            if let Some(drive) = self.turn_to(wrap(strike.heading - stance.yaw), 0.15, 0.08) {
+                return Steering { drive, head, phase: Phase::LineUp, ..Steering::default() };
+            }
+            strike.is_lined_up = true;
+            (self.strike, self.waiting.0) = (Some(strike), None);
+            self.path.clear();
+        }
+        let (behind, aside) = strike.measure(stance.at);
+        let off = wrap(strike.heading - stance.yaw);
+        let is_true = off.abs() <= KICK_TRUE.0 && aside.abs() <= KICK_TRUE.1;
+        if behind <= self.limits.strike {
+            // It stands still first: a kick begins from standing.
+            if self.settling.lasts(now) < 0.4 {
+                return Steering { head, phase: Phase::LineUp, ..Steering::default() };
+            }
+            if is_true {
+                return Steering { head, skill: Some(strike.skill), phase: Phase::Kick, outcome: Some(Outcome::Kicked(strike.skill)), ..Steering::default() };
+            }
+        }
+        // Too far off to the side to be true at the ball: once more from behind.
+        if behind <= STAGE_M && !is_true {
+            self.tries += 1;
+            (self.strike, self.settling.0) = (None, None);
+            return if self.tries > 4 { self.ended(Outcome::Misaligned) } else { Steering { head, phase: Phase::LineUp, ..Steering::default() } };
+        }
+        if let Some(refused) = self.guard(map, now, Some((at, ball.reach().max(0.02) + OBSTACLE_KEEP + 2. * CELL_M))) {
+            return refused;
+        }
+        // Back onto the line without swinging over it, however fast it walks.
+        let turn = (2.5 * off - 1.5 / self.limits.walk * aside).clamp(-self.limits.turn, self.limits.turn);
+        Steering { drive: [self.limits.walk, 0., turn], head, phase: Phase::LineUp, ..Steering::default() }
+    }
+
+    /// The easiest of the ways to meet the ball: from any side, with either foot.
+    fn choose_strike(&mut self, map: &DuckWorldMap, ball: [f32; 2]) -> Option<Strike> {
+        const WAYS: usize = 16;
+        let stance = &map.stance;
+        let ahead = (ball[1] - stance.at[1]).atan2(ball[0] - stance.at[0]);
+        let mut ways = [(f32::INFINITY, None); WAYS * 2];
+        for (i, way) in ways.iter_mut().enumerate() {
+            let heading = wrap(ahead + (i / 2) as f32 * std::f32::consts::TAU / WAYS as f32);
+            // The ball lies to the left of a duck that kicks with its left foot.
+            let (skill, beside) = if i % 2 == 0 { (SkillRequest::KickLeft, -FOOT_M) } else { (SkillRequest::KickRight, FOOT_M) };
+            let strike = Strike { skill, ball, heading, beside, is_lined_up: false };
+            let [run_up, stage] = [STAGE_M + RUN_UP_M, STAGE_M].map(|behind| strike.place(behind));
+            let is_free = |at| map.costmap.room(at) >= 0. && !matches!(map.costmap.ground(at), Ground::Cliff | Ground::Obstacle);
+            if is_free(run_up) && is_free(stage) {
+                let (far, bearing) = stance.to(run_up);
+                let turns = if far > 0.05 { bearing.abs() + wrap(heading - stance.yaw - bearing).abs() } else { wrap(heading - stance.yaw).abs() };
+                *way = (far + 0.15 * turns, Some(strike));
+            }
+        }
+        ways.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        for strike in ways.iter().filter_map(|(_, strike)| *strike).take(6) {
+            if self.planner.plan(&map.costmap, stance.at, Goal { at: strike.place(STAGE_M + RUN_UP_M), within: 0. }, &mut self.path) {
+                self.planned = None;
+                return Some(strike);
+            }
+        }
+        None
+    }
+
+    /// Walks towards the goal along the cheapest way, as long as the floor before the feet is known.
+    fn walk(&mut self, map: &DuckWorldMap, goal: Goal, now: f64) -> Steering {
+        let is_old = self.planned.is_none_or(|(at, revision, old)| {
+            let has_moved = (old.at[0] - goal.at[0]).hypot(old.at[1] - goal.at[1]) > 0.05 || old.within != goal.within;
+            now - at > 0.2 && (has_moved || revision != map.costmap.revision) || now - at > 1.
+        });
+        if is_old {
+            let found = self.planner.plan(&map.costmap, map.stance.at, goal, &mut self.path);
+            self.planned = found.then_some((now, map.costmap.revision, goal));
+        }
+        if self.planned.is_none() {
+            return if self.waiting.lasts(now) > WAIT { self.ended(Outcome::Blocked) } else { Steering { phase: Phase::Walk, ..Steering::default() } };
+        }
+        // The farthest place on the way that it can walk to straight, not too far ahead.
+        let at = map.stance.at;
+        let reach = |to: &[f32; 2]| (to[0] - at[0]).hypot(to[1] - at[1]);
+        let nearest = (0..self.path.len()).min_by(|a, b| reach(&self.path[*a]).total_cmp(&reach(&self.path[*b]))).unwrap_or(0);
+        let mut aim = goal.at;
+        for (i, place) in self.path.iter().enumerate().skip(nearest) {
+            if i > nearest + 1 && (reach(place) > 0.5 || !map.costmap.is_clear(at, *place)) {
+                break;
+            }
+            aim = *place;
+        }
+        let (_, bearing) = map.stance.to(aim);
+        let head = Some([0., 0.15, map.stance.to(goal.at).1.clamp(-0.5, 0.5), 0.]);
+        if let Some(drive) = self.turn_to(bearing, 0.55, 0.15) {
+            return Steering { drive, head, phase: Phase::Walk, ..Steering::default() };
+        }
+        if let Some(refused) = self.guard(map, now, None) {
+            return refused;
+        }
+        self.waiting.0 = None;
+        Steering { drive: [self.limits.walk, 0., (2.5 * bearing).clamp(-self.limits.turn, self.limits.turn)], head, phase: Phase::Walk, ..Steering::default() }
+    }
+
+    /// Looks at the next steps: nothing to stop for, or what to do instead of walking. What is `spared`, a
+    /// place and how far around it, is no obstacle.
+    fn guard(&mut self, map: &DuckWorldMap, now: f64, spared: Option<([f32; 2], f32)>) -> Option<Steering> {
+        let (at, ahead) = (map.stance.at, map.stance.ahead());
+        let here = map.costmap.room(at);
+        // Once it peeks, it wants to know a little more than the next step.
+        let reach = if self.peeking.0.is_some() { 0.36 } else { 0.24 };
+        let mut is_dark = false;
+        for i in 1..=(reach / CELL_M * 2.) as usize {
+            let far = i as f32 * CELL_M * 0.5;
+            let next = [0, 1].map(|axis| at[axis] + ahead[axis] * far);
+            let ground = map.costmap.ground(next);
+            let is_spared = ground != Ground::Cliff && spared.is_some_and(|(place, around)| (place[0] - next[0]).hypot(place[1] - next[1]) < around);
+            let room = map.costmap.room(next);
+            if far <= 0.12 && !is_spared && room < 0. && room < here - 0.005 {
+                self.planned = None;
+                let is_over = self.waiting.lasts(now) > WAIT;
+                return Some(if is_over { self.ended(Outcome::Blocked) } else { Steering { phase: Phase::Walk, ..Steering::default() } });
+            }
+            is_dark |= far > UNDERFOOT_M && !is_spared && ground == Ground::Unknown;
+        }
+        if !is_dark {
+            self.peeking.0 = None;
+            return None;
+        }
+        let passed = self.peeking.lasts(now);
+        if passed > PEEK {
+            return Some(self.ended(Outcome::NoFloor));
+        }
+        // The next step first, then with the neck too: right before the feet.
+        let neck = if passed % 2.4 > 1.2 { NOD } else { 0. };
+        Some(Steering { head: Some([neck, NOD, 0., 0.]), phase: Phase::Peek, ..Steering::default() })
+    }
+
+    /// Turns on the spot when it is `from` off or more, until it is less than `to`; `None` when there is no need.
+    fn turn_to(&mut self, bearing: f32, from: f32, to: f32) -> Option<[f32; 3]> {
+        self.is_turning = bearing.abs() > if self.is_turning { to } else { from };
+        self.is_turning.then(|| [0., 0., self.limits.turn.copysign(bearing)])
+    }
+
+    /// Looks to both sides, and turns a little every few seconds: first to where it was last.
+    fn seek(&mut self, bearing: Option<f32>, now: f64) -> Steering {
+        let passed = self.seeking.lasts(now);
+        if passed > SEEK {
+            return Steering { head: Some([0.; 4]), ..self.ended(Outcome::Lost) };
+        }
+        // A face is up there, and things are on the floor.
+        let is_person = self.query().is_some_and(|label| EntityKind::of(label.as_str()) == EntityKind::Person);
+        let nod = if is_person { -0.1 } else { 0.2 };
+        let sweep = LOOK * (1.6 * passed as f32).sin();
+        // Two seconds of looking, one of turning. Where it was last is looked at a little longer.
+        let turns = passed % 3. > 2. && (passed > 5. || bearing.is_none_or(|bearing| bearing.abs() > 0.3));
+        let way = bearing.filter(|bearing| bearing.abs() > 0.3).unwrap_or(1.);
+        Steering { drive: [0., 0., if turns { self.limits.turn.copysign(way) } else { 0. }], head: Some([0., nod, sweep, 0.]), phase: Phase::Seek, ..Steering::default() }
+    }
+
+    fn scan(&mut self, stance: &Stance, now: f64) -> Steering {
+        let first = *self.first_yaw.get_or_insert(stance.yaw);
+        let wanted = first + self.stop as f32 * std::f32::consts::TAU / STOPS as f32;
+        if let Some(drive) = self.turn_to(wrap(wanted - stance.yaw), 0.15, 0.08) {
+            self.settling.0 = None;
+            return Steering { drive, head: Some([0., 0.3, 0., 0.]), phase: Phase::Seek, ..Steering::default() };
+        }
+        let passed = self.settling.lasts(now);
+        if passed > DWELL {
+            (self.stop, self.settling.0) = (self.stop + 1, None);
+            if self.stop == STOPS {
+                return Steering { head: Some([0.; 4]), ..self.ended(Outcome::Scanned) };
+            }
+        }
+        // The floor first, then what stands on it.
+        Steering { head: Some([0., if passed < DWELL * 0.5 { 0.45 } else { -0.05 }, 0., 0.]), phase: Phase::Seek, ..Steering::default() }
+    }
+}
+
+/// Up to a person's face, whose height is guessed where only their middle is known.
+fn face(stance: &Stance, person: &WorldEntity) -> [f32; 4] {
+    let [x, y, z] = person.head.unwrap_or([person.center[0], person.center[1], person.high[2]]);
+    gaze(stance, [x, y], z)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::voxel_map::VOXEL_M;
+    use super::super::{Beam, Pose};
+    use super::*;
+
+    /// Voxels at these heights, measured from right above each of them.
+    fn room(height: impl Fn(f32, f32) -> Option<f32>) -> Costmap {
+        let mut voxels = SparseVoxelMap::default();
+        for _ in 0..3 {
+            for (x, y) in (-60..60).flat_map(|x| (-60..60).map(move |y| ((x as f32 + 0.5) * VOXEL_M, (y as f32 + 0.5) * VOXEL_M))) {
+                let Some(z) = height(x, y) else { continue };
+                let beam = Beam { from: [x, y, 0.5], along: [0., 0., -1.], far: 0.5 - z };
+                voxels.fuse_beams(&Pose::IDENTITY, &[beam], 0);
+            }
+        }
+        let mut map = Costmap::default();
+        map.refresh(&voxels, [0.; 2]);
+        map
+    }
+
+    #[test]
+    fn columns_are_floor_obstacle_or_cliff() {
+        let map = room(|x, y| match (x, y) {
+            _ if x > 0.8 => Some(-0.6),
+            _ if x < -0.8 => None,
+            _ if y > 0.4 && y < 0.6 && x.abs() < 0.2 => Some(0.12),
+            _ if y < -0.8 => Some(0.02),
+            _ => Some(0.004),
+        });
+        for (at, ground) in [([0., 0.], Ground::Floor), ([0., 0.5], Ground::Obstacle), ([1., 0.], Ground::Cliff), ([-1., 0.], Ground::Unknown), ([0., -1.], Ground::Floor), ([90., 0.], Ground::Unknown)] {
+            assert_eq!(map.ground(at), ground, "{at:?}");
+        }
+        assert!(map.room([0.7, 0.]) < 0. && map.room([0.6, 0.]) > 0., "the drop is kept away from");
+        assert!(map.room([0., 0.35]) < 0. && map.room([0., 0.28]) > 0.);
+        // An exact distance along the rows, and nearly so across them.
+        assert!((map.room([0.02, 0.02]) - (0.38 - OBSTACLE_KEEP)).abs() < 0.05, "{}", map.room([0.02, 0.02]));
+        let stance = Stance { at: [0., 0.], yaw: 0., eye_height: 0.2 };
+        let (far, bearing) = map.nearest(Ground::Cliff, &stance).unwrap();
+        assert!((far - 0.82).abs() < 0.05 && bearing.abs() < 0.1, "{far} {bearing}");
+        assert!(map.nearest(Ground::Obstacle, &stance).unwrap().1 > 1.);
+    }
+
+    #[test]
+    fn the_way_leads_around_a_wall_and_there_is_none_out_of_a_ring() {
+        let wall = room(|x, y| Some(if x.abs() < 0.05 && y > -0.6 { 0.2 } else { 0. }));
+        let (mut planner, mut path) = (Planner::default(), Vec::new());
+        let goal = Goal { at: [0.6, 0.4], within: 0. };
+        assert!(planner.plan(&wall, [-0.6, 0.4], goal, &mut path));
+        assert!(path.iter().all(|at| wall.room(*at) >= 0.), "{path:?}");
+        assert!(path.iter().any(|at| at[1] < -0.65));
+        let end = path[path.len() - 1];
+        assert!((end[0] - 0.6).hypot(end[1] - 0.4) < 0.04);
+        // Anywhere near enough will do.
+        assert!(planner.plan(&wall, [0.2, -0.4], Goal { at: [0.6, 0.4], within: 0.5 }, &mut path));
+        let end = path[path.len() - 1];
+        assert!(((end[0] - 0.6).hypot(end[1] - 0.4) - 0.5).abs() < 0.05, "{end:?}");
+        let ring = room(|x, y| Some(if (0.4..0.5).contains(&x.hypot(y)) { -0.4 } else { 0. }));
+        assert!(!planner.plan(&ring, [0., 0.], goal, &mut path) && path.is_empty());
+    }
+}

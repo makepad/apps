@@ -21,6 +21,8 @@ mod scene;
 mod test_alloc;
 mod types;
 mod ui;
+#[cfg_attr(not(test), expect(dead_code, reason = "the World page that uses it comes with the next change"))]
+pub mod world;
 
 use ai::tools::{Act, Now};
 use ai::voice::Mic;

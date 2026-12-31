@@ -316,7 +316,7 @@ pub fn tubes_of(scan: &TubeScan, stop: &(dyn Fn() -> bool + Sync)) -> Option<Vec
     if tubes.is_empty() {
         tubes.extend(whole_part_tube(scan, (lo, hi), &stopping)?);
     }
-    tubes.sort_by(|a, b| b.risk.total_cmp(&a.risk));
+    tubes.sort_by(riskiest_first);
     Some(tubes)
 }
 
@@ -526,7 +526,7 @@ impl TubesJob {
         for scan in &self.scans {
             all.extend(tubes_of(scan, stop).ok_or("cancelled")?);
         }
-        all.sort_by(|a, b| b.risk.total_cmp(&a.risk));
+        all.sort_by(riskiest_first);
         for (i, tube) in all.iter_mut().enumerate() {
             tube.id = format!("tube{}", i + 1);
         }
@@ -1199,3 +1199,7 @@ impl PartialEq for TubesJob {
 #[cfg(test)]
 #[path = "tubes_tests.rs"]
 mod tests;
+
+fn riskiest_first(a: &Tube, b: &Tube) -> std::cmp::Ordering {
+    b.risk.total_cmp(&a.risk)
+}

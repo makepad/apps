@@ -274,11 +274,11 @@ pub fn analyze_clearance(
     mark_topology_defect_triangles(tri, &mut degrees, stop)?;
 
     // Cluster/limit narrow_gap & small_hole issues so complex lattices stay readable.
-    narrow_found.sort_by(|a, b| a.0.total_cmp(&b.0));
+    narrow_found.sort_by(narrowest_first);
     for (_, issue) in narrow_found.into_iter().take(6) {
         issues.push(issue);
     }
-    hole_found.sort_by(|a, b| a.0.total_cmp(&b.0));
+    hole_found.sort_by(narrowest_first);
     for (_, issue) in hole_found.into_iter().take(4) {
         issues.push(issue);
     }
@@ -377,4 +377,9 @@ fn is_horizontal_bore(comp: &[usize], normals: &[Vec3d], areas: &[f64], total_ar
     }
     let z_weight: f64 = comp.iter().map(|&ti| normals[ti].z.abs() * areas[ti]).sum::<f64>() / total_area;
     z_weight > 0.30
+}
+
+/// `(gap, issue)`, the narrowest first.
+fn narrowest_first(a: &(f64, Issue), b: &(f64, Issue)) -> std::cmp::Ordering {
+    a.0.total_cmp(&b.0)
 }

@@ -793,7 +793,7 @@ pub fn combine_plate<'a>(machine: &Machine, plate: &Plate, materials: &Materials
         report.clearance.push(a.clearance.clone());
         report.all_risk.push(a.all_risk.clone());
     }
-    report.thin_patches.sort_by(|a, b| a.min_mm.total_cmp(&b.min_mm).then(b.area_mm2.total_cmp(&a.area_mm2)));
+    report.thin_patches.sort_by(crate::thickness::thinnest_first);
     merge_objects(&mut report);
     report.sort();
     report

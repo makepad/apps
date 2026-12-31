@@ -133,7 +133,7 @@ fn raycast_mesh_all(mesh: &PartMesh, orig: [f64; 3], dir: [f64; 3]) -> Vec<f64> 
             hits.push(t);
         }
     }
-    hits.sort_by(|a, b| a.total_cmp(b));
+    hits.sort_by(f64::total_cmp);
     // Collapse duplicate edge/vertex hits within 1e-3 mm.
     let mut clean: Vec<f64> = Vec::with_capacity(hits.len());
     for t in hits {

@@ -579,7 +579,7 @@ impl Field {
         let pts: Vec<V> = surface.iter().step_by(stride).map(|i| { let (l, u) = f.brick_box(*i); mul(add(l, u), 0.5) }).collect();
         let (v, grad) = f.gradient(&pts);
         let mut g: Vec<f64> = v.iter().zip(&grad).filter(|(v, _)| (*v * f.step).abs() < cell * 2.0).map(|(_, g)| len(*g) * f.step).collect();
-        g.sort_by(|a, b| a.total_cmp(b));
+        g.sort_by(f64::total_cmp);
         f.slope = if g.is_empty() { 1.0 } else { g[g.len() / 2].clamp(0.05, 1.0) };
         Some(f)
     }

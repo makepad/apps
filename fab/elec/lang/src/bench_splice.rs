@@ -1757,11 +1757,12 @@ fn number_text(value: f64, written: &str) -> Option<String> {
             value.to_string()
         });
     };
+    let mut scratch = String::new();
     if let Some((unit, _, _)) = qty_of(&entry.suffix) {
         let candidate = literal_for(&Quantity { si: value, unit }, &written);
         if candidate
             .strip_suffix(entry.suffix.as_str())
-            .is_some_and(|digits| digits.parse::<f64>().is_ok() && entry.literal(digits) == value)
+            .is_some_and(|digits| digits.parse::<f64>().is_ok() && entry.literal(digits, &mut scratch) == value)
         {
             return Some(candidate);
         }
@@ -1778,7 +1779,7 @@ fn number_text(value: f64, written: &str) -> Option<String> {
         }
         _ => (value / entry.mul * entry.div).to_string(),
     };
-    (entry.literal(&digits) == value).then(|| format!("{digits}{}", entry.suffix))
+    (entry.literal(&digits, &mut scratch) == value).then(|| format!("{digits}{}", entry.suffix))
 }
 
 fn unrepresentable(doc: &Doc, node: &Node, what: &str) -> Diag {

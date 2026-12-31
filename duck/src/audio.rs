@@ -86,6 +86,8 @@ pub struct Voice {
     speech: Producer<f32>,
     /// Speech samples handed over so far.
     spoken: u64,
+    /// When the last of them was, on the tap's clock.
+    spoken_ms: u64,
     marks: Arc<SpeechMarks>,
     /// How far the voice opens the beak now, f32 bits from 0 to 1.
     pub level: Arc<AtomicU32>,
@@ -112,7 +114,7 @@ impl Voice {
         let tap = VoiceTap::default();
         let speaking = Speech { ring: said, marks: marks.clone(), popped: 0, resampler: Resampler::default() };
         let synth = Synth { calls: called, mic: heard, speech: speaking, level: level.clone(), meter: meter.clone(), tap: tap.clone(), beak: BeakEnvelope::default(), echo: Echo::default(), mic_gain: 1., call: None, phase: 0., body: [Resonance::default(); 2], mic_at: 0., mic_now: 0., mic_next: 0., sum: 0., summed: 0 };
-        (Self { calls, mic, speech, spoken: 0, marks, level, meter, tap }, synth)
+        (Self { calls, mic, speech, spoken: 0, spoken_ms: 0, marks, level, meter, tap }, synth)
     }
 
     /// Eight calls wait at most: a ninth in that second is not missed.
@@ -130,6 +132,9 @@ impl Voice {
     pub fn speak_pcm(&mut self, pcm: &[f32]) -> usize {
         let took = self.speech.push_slice(pcm);
         self.spoken += took as u64;
+        if took > 0 {
+            self.spoken_ms = self.tap.now_ms();
+        }
         took
     }
 
@@ -139,9 +144,14 @@ impl Voice {
     }
 
     /// It has something to say, says it, or the room still rings with it: what a microphone hears now
-    /// may be the duck itself.
+    /// may be the duck itself. What waits for a loudspeaker that is gone is not heard, and does not count.
     pub fn is_speaking(&self) -> bool {
-        self.tap.rings() || self.marks.hushed.load(Ordering::Relaxed).max(self.marks.played.load(Ordering::Acquire)) < self.spoken
+        self.is_speaking_at(self.tap.now_ms())
+    }
+
+    fn is_speaking_at(&self, now_ms: u64) -> bool {
+        let plays = self.tap.plays_at(now_ms) || now_ms.saturating_sub(self.spoken_ms) < VoiceTap::HOLDS_MS;
+        self.tap.rings_at(now_ms) || plays && self.marks.hushed.load(Ordering::Relaxed).max(self.marks.played.load(Ordering::Acquire)) < self.spoken
     }
 }
 
@@ -270,7 +280,7 @@ impl Synth {
         // A device that is going away may tell no rate.
         if !(rate > 0. && rate.is_finite()) {
             self.echo = Echo::Quiet;
-            self.tap.tell(self.echo, &self.beak);
+            self.tap.end();
             return out.zero();
         }
         self.speech.heed_hush();
@@ -430,6 +440,14 @@ mod tests {
         assert!(voice.is_speaking());
         synth.fill(0., &mut out);
         assert!(!voice.is_speaking());
+        // Or it goes without a word, with speech still to play. When it is back, so is the speech.
+        voice.speak_pcm(&[0.1; 24_000]);
+        synth.fill(48_000., &mut out);
+        (0..2).for_each(|_| synth.fill(48_000., &mut out));
+        let gone = voice.tap.now_ms();
+        assert!(voice.is_speaking_at(gone) && !voice.is_speaking_at(gone + VoiceTap::HOLDS_MS));
+        (0..2).for_each(|_| synth.fill(48_000., &mut out));
+        assert!(voice.is_speaking());
     }
 
     #[test]

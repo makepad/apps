@@ -116,17 +116,23 @@ impl FrameRouter {
     }
 }
 
+/// Whoever still looks sees no picture of a duck that is gone, however its pictures ended.
+impl Drop for FrameRouter {
+    fn drop(&mut self) {
+        self.forget();
+    }
+}
+
 fn decode(jpeg: &[u8], (width, height): (usize, usize), rgb: &mut Vec<u8>) -> Result<(), FrameError> {
-    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB);
+    // Strict: broken bits and a file that breaks off are an error, not a picture with a grey rest.
+    let options = DecoderOptions::default().set_strict_mode(true).jpeg_set_out_colorspace(ColorSpace::RGB);
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(jpeg), options);
     decoder.decode_headers().map_err(|e| FrameError::Jpeg(format!("{e:?}")))?;
     if decoder.dimensions() != Some((width, height)) {
         return Err(FrameError::WrongSize);
     }
-    if width * height > MOST_PIXELS {
-        return Err(FrameError::TooLarge);
-    }
-    rgb.resize(width * height * 3, 0);
+    let pixels = width.checked_mul(height).filter(|pixels| *pixels <= MOST_PIXELS).ok_or(FrameError::TooLarge)?;
+    rgb.resize(pixels * 3, 0);
     decoder.decode_into(rgb).map_err(|e| FrameError::Jpeg(format!("{e:?}")))
 }
 
@@ -159,17 +165,24 @@ pub enum Arrived {
 }
 
 /// Decodes until the other end is dropped, and calls `published` after each picture. Of what came
-/// while it was busy only the last counts.
+/// while it was busy only the last picture counts, and none from before the duck was gone.
 pub fn run(mut router: FrameRouter, arrivals: Receiver<Arrived>, published: impl Fn()) {
     let mut fails = false;
     while let Ok(first) = arrivals.recv() {
-        let result = match arrivals.try_iter().last().unwrap_or(first) {
-            Arrived::Video(video) => router.publish_video(&video),
-            Arrived::Raw(frame, stamp) => router.publish_raw(&frame, stamp),
-            Arrived::Gone => {
-                router.forget();
-                Ok(())
-            }
+        let mut newest = None;
+        for arrived in std::iter::once(first).chain(arrivals.try_iter()) {
+            newest = match arrived {
+                Arrived::Gone => {
+                    router.forget();
+                    None
+                }
+                picture => Some(picture),
+            };
+        }
+        let result = match newest {
+            Some(Arrived::Video(video)) => router.publish_video(&video),
+            Some(Arrived::Raw(frame, stamp)) => router.publish_raw(&frame, stamp),
+            Some(Arrived::Gone) | None => Ok(()),
         };
         match &result {
             Ok(()) => published(),
@@ -315,6 +328,58 @@ mod tests {
         send.send(Arrived::Gone).unwrap();
         told.recv().unwrap();
         assert!(screen.take().is_none());
+        drop(send);
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn a_picture_with_broken_bits_is_no_picture() {
+        let mut router = FrameRouter::default();
+        let mut screen = router.subscribe();
+        let video = |jpeg: Vec<u8>| VideoFrame { width: 16, height: 16, stamp: at(1), jpeg };
+        router.publish_video(&video(grey())).unwrap();
+        let good = screen.take().unwrap();
+        // The bits of the picture are the one byte before the end marker. Ones are a code that no table has.
+        let (whole, bits) = (grey(), grey().len() - 3);
+        let mut wrong = whole.clone();
+        wrong.splice(bits..=bits, [0x7f, 0xfe, 0x7f, 0xfe]);
+        for broken in [wrong, whole[..bits].to_vec(), whole[..=bits].to_vec()] {
+            assert!(matches!(router.publish_video(&video(broken.clone())), Err(FrameError::Jpeg(_))), "{broken:x?}");
+            assert!(screen.take().is_none() && router.subscribe().take().unwrap() == good);
+        }
+    }
+
+    #[test]
+    fn a_duck_that_is_gone_is_not_seen_any_more() {
+        let gone_then = |last: Option<Arrived>| {
+            let mut router = FrameRouter::default();
+            let screen = router.subscribe();
+            router.publish_raw(&raw(1), at(1)).unwrap();
+            // All of it waits before the first is looked at.
+            let (send, arrivals) = sync_channel(3);
+            [Some(Arrived::Raw(raw(2), at(2))), Some(Arrived::Gone), last].into_iter().flatten().for_each(|arrived| send.send(arrived).unwrap());
+            drop(send);
+            let seen = std::cell::RefCell::new(Vec::new());
+            run(router, arrivals, || seen.borrow_mut().push(screen.clone().take().map(|frame| frame.stamp.timestamp_ms)));
+            assert!(screen.clone().take().is_none(), "nor after the end");
+            seen.into_inner()
+        };
+        assert_eq!(gone_then(None), [None]);
+        assert_eq!(gone_then(Some(Arrived::Raw(raw(3), at(3)))), [Some(3)]);
+        // A broken picture right behind it: nothing is published, and the old one is gone all the same.
+        let mut router = FrameRouter::default();
+        let mut screen = router.subscribe();
+        router.publish_raw(&raw(1), at(1)).unwrap();
+        let (send, arrivals) = sync_channel(3);
+        send.send(Arrived::Gone).unwrap();
+        send.send(Arrived::Raw(CameraFrame { width: 2, height: 2, rgb: Vec::new() }, at(2))).unwrap();
+        let thread = std::thread::spawn(move || run(router, arrivals, || {}));
+        let since = std::time::Instant::now();
+        while screen.newest.frame.lock().unwrap().is_some() {
+            assert!(since.elapsed().as_secs() < 5);
+            std::thread::yield_now();
+        }
+        assert!(!thread.is_finished() && screen.take().is_none());
         drop(send);
         thread.join().unwrap();
     }

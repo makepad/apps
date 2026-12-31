@@ -4,7 +4,7 @@
 //! frame and hands over commands; it waits for neither.
 #![cfg_attr(not(test), forbid(unsafe_code))]
 pub use makepad_widgets;
-use makepad_widgets::makepad_platform::thread::{Class, TaskHandle};
+use makepad_widgets::makepad_platform::thread::{Class, TaskHandle, ThreadOptions};
 use makepad_widgets::*;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
@@ -35,6 +35,7 @@ use fab_microduck::behavior::{DuckMode, StopCause};
 use fab_microduck::sim::{FootContact, LinkPose, LINK_POSES};
 use gauges::{DuckGauges, GaugesAction, Page};
 use link::{kind, SkillRequest};
+use stream::video_router::{self, FrameRouter, FrameSubscription};
 use scene::{DuckScene, DuckSceneAction, Picture, View3d};
 use types::{DuckSnapshot, DuckSource, Emotion, FallRecoveryBadge, Feed, Motion, Notice, OperatorStop, SimSpeed, Stick, UiCmd};
 
@@ -251,7 +252,7 @@ fn notice_text(notice: Notice, models: &Path, out: &mut String) {
             kind::SKILL => "this skill",
             kind::FLASHLIGHT => "its lamp",
             kind::QUACK => "quacking",
-            kind::REQUEST_CAMERA => "sending pictures",
+            kind::REQUEST_CAMERA | kind::REQUEST_VIDEO => "sending pictures",
             _ => "this command",
         }),
         Notice::Connecting => write!(out, "Connecting…"),
@@ -308,6 +309,8 @@ pub struct App {
     #[live] ui: WidgetRef,
     #[rust] sim: Option<Worker>,
     #[rust] link: Option<Worker>,
+    /// What the robot sees. A clone of it serves anybody else who looks.
+    #[rust] eye: Option<FrameSubscription>,
     /// Links that were left and still stop their robots.
     #[rust] leaving: Vec<Worker>,
     #[rust] source: DuckSource,
@@ -628,7 +631,16 @@ impl App {
         self.disconnect(cx);
         self.own_notice.clear();
         self.host.clone_from(&host);
-        match Worker::spawn(&cx.thread_spawner(), "duck-link", DuckSource::LiveLink, move |ends| live::run(host, ends)) {
+        let router = FrameRouter::default();
+        self.eye = Some(router.subscribe());
+        // Two pictures are on their way at most; the thread ends with the link.
+        let (video, arrivals) = std::sync::mpsc::sync_channel(2);
+        let options = ThreadOptions { name: Some("duck-video".into()), ..Default::default() };
+        match cx.thread_spawner().spawn_worker(options, move || video_router::run(router, arrivals, || {})) {
+            Ok(thread) => thread.detach(),
+            Err(e) => self.own_notice = format!("The robot's pictures cannot be shown: {e}"),
+        }
+        match Worker::spawn(&cx.thread_spawner(), "duck-link", DuckSource::LiveLink, move |ends| live::run(host, ends, video)) {
             Ok(mut link) => {
                 // Leaving a stopped robot does not take the stop back.
                 if self.left_stopped.take_if(|(host, _)| *host == self.host).is_some() {
@@ -658,6 +670,7 @@ impl App {
             link.quit();
             self.leaving.push(link);
         }
+        self.eye = None;
         self.scene(cx, |cx, scene| scene.forget_picture(cx));
     }
 
@@ -726,11 +739,9 @@ impl App {
             worker.flush();
         }
         let (live, session) = self.link.as_mut().map_or((false, 0), |link| (link.latest().connected, link.latest().session));
-        let mut picture = None;
+        let picture = self.eye.as_mut().filter(|_| live).and_then(FrameSubscription::take);
         while let Some(feed) = self.link.as_mut().and_then(Worker::take_feed) {
             match feed {
-                // Only the newest is worth its upload.
-                Feed::Camera(frame) if live && frame.is_whole() => picture = Some(frame),
                 Feed::Mic(pcm) if live => {
                     self.robot_mic.hear(&pcm, session, self.clock.elapsed().as_secs_f64());
                     if let Some(voice) = self.voice.as_mut().filter(|_| self.listens && self.source == DuckSource::LiveLink) {

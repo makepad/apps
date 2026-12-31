@@ -1,12 +1,18 @@
 //! Speaking and listening at the same time: how far the voice opens the beak, when a microphone would
 //! hear the duck itself, and when somebody begins to talk to it. Plain numbers, stepped by whoever has
 //! the samples; nothing here allocates or waits.
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 /// How much a value nears its goal in `dt`, when it covers two thirds of the way in `time`.
 fn nearing(dt: f32, time: f32) -> f32 {
     1. - (-dt / time).exp()
+}
+
+/// Whether time went on by that much. By a step that is none nothing changes.
+fn is_step(dt: f32) -> bool {
+    dt > 0. && dt.is_finite()
 }
 
 /// How far the voice opens the beak, from its loudness. It opens fast and closes a little slower, and
@@ -36,6 +42,9 @@ impl BeakEnvelope {
 
     /// Takes the loudness of the last `dt` seconds, and returns how open the beak is, 0 to 1.
     pub fn step(&mut self, rms: f32, dt: f32) -> f32 {
+        if !is_step(dt) {
+            return self.open;
+        }
         // A number that is none is silence.
         let rms = if rms > Self::SILENCE { rms.min(1.) } else { 0. };
         self.peak = (self.peak * (-dt / Self::PEAK_S).exp()).max(rms).max(Self::QUIET_VOICE);
@@ -77,9 +86,12 @@ impl Echo {
     pub fn step(self, voice_rms: f32, dt: f32) -> Self {
         match self {
             _ if voice_rms > Self::HEARD => Self::Voice,
+            _ if !is_step(dt) => self,
             Self::Quiet => Self::Quiet,
-            Self::Voice => Self::Ringing(Self::RINGS_S),
-            Self::Ringing(left) if left > dt => Self::Ringing(left - dt),
+            // These `dt` seconds were the first of the silence.
+            Self::Voice => Self::Ringing(Self::RINGS_S).step(0., dt),
+            // What rounding leaves over is no step of its own.
+            Self::Ringing(left) if left > dt * 1.001 => Self::Ringing(left - dt),
             Self::Ringing(_) => Self::Quiet,
         }
     }
@@ -95,24 +107,62 @@ impl Echo {
     }
 }
 
-/// What the audio thread tells of the voice 50 times a second. Any thread may read it.
-#[derive(Clone, Default)]
-pub struct VoiceTap(Arc<(AtomicBool, AtomicU32)>);
+/// What the audio thread tells of the voice 50 times a second. Any thread may read it. A loudspeaker that
+/// is unplugged says no goodbye, so what was told holds only for [`Self::HOLDS_MS`].
+#[derive(Clone)]
+pub struct VoiceTap(Arc<Told>);
+
+struct Told {
+    began: Instant,
+    rings: AtomicBool,
+    accent: AtomicU32,
+    /// When, in ms since it began.
+    at_ms: AtomicU64,
+}
+
+impl Default for VoiceTap {
+    fn default() -> Self {
+        Self(Arc::new(Told { began: Instant::now(), rings: AtomicBool::new(false), accent: AtomicU32::new(0), at_ms: AtomicU64::new(0) }))
+    }
+}
 
 impl VoiceTap {
+    /// Longer than any loudspeaker takes between two buffers.
+    pub const HOLDS_MS: u64 = 1000;
+
+    pub fn now_ms(&self) -> u64 {
+        self.0.began.elapsed().as_millis() as u64
+    }
+
     pub fn tell(&self, echo: Echo, beak: &BeakEnvelope) {
-        self.0.0.store(echo.rings(), Ordering::Relaxed);
-        self.0.1.store(beak.accent().to_bits(), Ordering::Relaxed);
+        self.0.rings.store(echo.rings(), Ordering::Relaxed);
+        self.0.accent.store(beak.accent().to_bits(), Ordering::Relaxed);
+        self.0.at_ms.store(self.now_ms(), Ordering::Relaxed);
+    }
+
+    /// Nothing sounds, and nothing will until the next [`Self::tell`].
+    pub fn end(&self) {
+        self.0.rings.store(false, Ordering::Relaxed);
+        self.0.accent.store(0, Ordering::Relaxed);
+    }
+
+    /// Whether the loudspeaker still played shortly before `now_ms`.
+    pub fn plays_at(&self, now_ms: u64) -> bool {
+        now_ms.saturating_sub(self.0.at_ms.load(Ordering::Relaxed)) < Self::HOLDS_MS
+    }
+
+    pub fn rings_at(&self, now_ms: u64) -> bool {
+        self.0.rings.load(Ordering::Relaxed) && self.plays_at(now_ms)
     }
 
     /// See [`Echo::rings`].
     pub fn rings(&self) -> bool {
-        self.0.0.load(Ordering::Relaxed)
+        self.rings_at(self.now_ms())
     }
 
     /// See [`BeakEnvelope::accent`].
     pub fn accent(&self) -> f32 {
-        f32::from_bits(self.0.1.load(Ordering::Relaxed))
+        if self.plays_at(self.now_ms()) { f32::from_bits(self.0.accent.load(Ordering::Relaxed)) } else { 0. }
     }
 }
 
@@ -142,6 +192,8 @@ pub enum Heard {
 pub struct Ear {
     block: [f32; BLOCK],
     filled: usize,
+    /// The duck sounded in a part of the block.
+    own_voice: bool,
     /// How loud the room is by itself, RMS.
     room: f32,
     talks: bool,
@@ -151,7 +203,7 @@ pub struct Ear {
 
 impl Default for Ear {
     fn default() -> Self {
-        Self { block: [0.; BLOCK], filled: 0, room: Self::STILL, talks: false, against: 0 }
+        Self { block: [0.; BLOCK], filled: 0, own_voice: false, room: Self::STILL, talks: false, against: 0 }
     }
 }
 
@@ -168,9 +220,10 @@ impl Ear {
         for sample in samples {
             self.block[self.filled] = if sample.is_finite() { sample } else { 0. };
             self.filled += 1;
+            self.own_voice |= own_voice;
             if self.filled == BLOCK {
                 self.filled = 0;
-                let heard = if own_voice { self.ignore() } else { self.judge() };
+                let heard = if std::mem::take(&mut self.own_voice) { self.ignore() } else { self.judge() };
                 tell(heard, &self.block);
             }
         }
@@ -239,6 +292,10 @@ mod tests {
         for rms in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1., 1e9] {
             assert!((0. ..=1.).contains(&beak.step(rms, DT)) && (0. ..=1.).contains(&beak.accent()), "{rms}");
         }
+        let before = beak;
+        for dt in [0., -1., f32::NAN, f32::INFINITY] {
+            assert_eq!((beak.step(0.3, dt), beak), (before.open, before), "{dt}");
+        }
     }
 
     #[test]
@@ -265,13 +322,25 @@ mod tests {
         }
         echo = echo.step(0.2, DT);
         assert_eq!(echo, Echo::Voice);
-        let steps = (1..).find(|_| { echo = echo.step(0., DT); !echo.rings() }).unwrap();
-        let rang = (steps - 1) as f32 * DT;
-        assert!((Echo::RINGS_S..Echo::RINGS_S + 2. * DT).contains(&rang), "{rang} s");
-        assert_eq!(echo.step(f32::NAN, DT), Echo::Quiet);
+        // To the first step that ends no earlier than the ringing, the first silent one counted.
+        for (dt, want) in [(DT, 13), (0.05, 5), (0.3, 1)] {
+            let mut echo = Echo::Voice;
+            let steps = (1..).find(|_| { echo = echo.step(0., dt); !echo.rings() }).unwrap();
+            assert_eq!(steps, want, "steps of {dt} s");
+        }
+        assert_eq!(Echo::Quiet.step(f32::NAN, DT), Echo::Quiet);
+        for dt in [0., -1., f32::NAN, f32::INFINITY] {
+            assert_eq!([Echo::Quiet, Echo::Voice, Echo::Ringing(0.1)].map(|echo| echo.step(0., dt)), [Echo::Quiet, Echo::Voice, Echo::Ringing(0.1)], "{dt}");
+            assert_eq!(Echo::Quiet.step(0.2, dt), Echo::Voice);
+        }
         let tap = VoiceTap::default();
         tap.clone().tell(Echo::Voice, &BeakEnvelope { accent: 0.5, ..Default::default() });
         assert_eq!((tap.rings(), tap.accent()), (true, 0.5));
+        // The loudspeaker is gone and tells nothing more.
+        let told = tap.0.at_ms.load(Ordering::Relaxed);
+        assert!(tap.rings_at(told + VoiceTap::HOLDS_MS - 1) && !tap.rings_at(told + VoiceTap::HOLDS_MS));
+        tap.end();
+        assert_eq!((tap.rings(), tap.accent()), (false, 0.));
     }
 
     /// What the ear says to `blocks` blocks of a hum at that level, handed over in uneven pieces.
@@ -303,6 +372,12 @@ mod tests {
         let mut ear = Ear::default();
         hear(&mut ear, 0.05, 5, false);
         assert_eq!(hear(&mut ear, 0.5, 100, true), [Heard::OwnVoice; 100]);
+        // It falls silent, or begins, within a block: all of that block is its own.
+        let mut said = Vec::new();
+        for (samples, own) in [(BLOCK / 2, true), (BLOCK, false), (BLOCK / 2 + 1, true), (BLOCK - 1, false)] {
+            ear.hear(vec![0.5; samples], own, |heard, _| said.push(heard));
+        }
+        assert_eq!(said, [Heard::OwnVoice, Heard::OwnVoice, Heard::OwnVoice]);
         // Its own loud voice taught it nothing about the room.
         assert_eq!(hear(&mut ear, 0.02, 3, false), [Heard::Quiet, Heard::Quiet, Heard::Onset]);
     }

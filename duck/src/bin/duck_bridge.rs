@@ -424,20 +424,25 @@ fn turned([aw, ax, ay, az]: [f32; 4], [bw, bx, by, bz]: [f32; 4]) -> [f32; 4] {
     ]
 }
 
+/// The same turn as a quaternion of length one. `None` for one that is no turn.
+fn unit(quat: [f32; 4]) -> Option<[f32; 4]> {
+    let length = quat.iter().map(|v| v * v).sum::<f32>().sqrt();
+    (length > 0.5 && length.is_finite()).then(|| quat.map(|v| v / length))
+}
+
 /// Where the camera is while the robot is in `state`, which came from the same line. The line has it as the
 /// torso sees it, and the torso by odometry. `None` where it tells only one of them.
 fn read_pose(line: &str, state: &RobotState) -> Option<PoseSample> {
     let told = field(line, "params")?;
     let camera = field(told, "frames").and_then(|frames| field(frames, "camera"))?;
-    field(told, "odom").and_then(|odom| field(odom, "position"))?;
-    let (at, turn) = (numbers::<3>(field(camera, "pos"))?, numbers::<4>(field(camera, "quat"))?);
-    let torso @ [w, x, y, z] = state.quat_wxyz;
+    let position = field(told, "odom").and_then(|odom| numbers::<3>(field(odom, "position")))?;
+    let (at, turn) = (numbers::<3>(field(camera, "pos"))?, numbers(field(camera, "quat")).and_then(unit)?);
+    let torso @ [w, x, y, z] = unit(state.quat_wxyz)?;
     let [_, ahead, left, up] = turned(turned(torso, [0., at[0], at[1], at[2]]), [w, -x, -y, -z]);
-    let quat = turned(torso, turn);
-    let length = quat.iter().map(|v| v * v).sum::<f32>().sqrt();
-    let position = state.position_m;
-    (length > 0.5).then(|| PoseSample {
-        camera: CameraPose { position_m: [position[0] + ahead, position[1] + left, position[2] + up], quat_wxyz: quat.map(|v| v / length) },
+    let position_m = [position[0] + ahead, position[1] + left, position[2] + up];
+    // A driver takes a number that is none for the end of the link.
+    position_m.iter().all(|v| v.is_finite()).then(|| PoseSample {
+        camera: CameraPose { position_m, quat_wxyz: turned(torso, turn) },
         // Behind both legs in the wire's order.
         head_rad: std::array::from_fn(|i| state.joints_rad[10 + i]),
     })
@@ -598,9 +603,11 @@ impl Plane {
         self.bytes.reserve(self.width * height.next_multiple_of(side));
     }
 
-    /// Adds the row whose pixels are these sums, each to be multiplied by `scale` / 65536.
-    fn push_row(&mut self, sums: &[u32], scale: u32, tone: &[u8; 256]) {
-        self.bytes.extend(sums.iter().map(|sum| tone[(sum * scale + 0x8000 >> 16) as usize]));
+    /// Adds the row whose pixels are the means of `count` bytes each, given as their sums.
+    fn push_row(&mut self, sums: &[u64], count: usize, tone: &[u8; 256]) {
+        // One division a row. With 48 bits behind the point a sum of bytes never fills 64.
+        let scale = (1 << 48) / count as u64;
+        self.bytes.extend(sums.iter().map(|sum| tone[(sum * scale + (1 << 47) >> 48) as usize]));
         let last = self.bytes[self.bytes.len() - 1];
         self.bytes.resize(self.bytes.len().next_multiple_of(self.width), last);
     }
@@ -635,7 +642,7 @@ struct Jpeg {
     /// The camera's light goes from 16 to 235 and its colours from 16 to 240, a JPEG's from 0 to 255.
     tones: [[u8; 256]; 2],
     planes: [Plane; 3],
-    sums: [Vec<u32>; 2],
+    sums: [Vec<u64>; 2],
 }
 
 impl Jpeg {
@@ -704,10 +711,10 @@ impl Jpeg {
             light.resize(to_width, 0);
             for from in 0..by {
                 for (sum, pixels) in light.iter_mut().zip(row(y * by + from).chunks_exact(by * 2)) {
-                    *sum += pixels.as_chunks::<2>().0.iter().map(|[_, y]| u32::from(*y)).sum::<u32>();
+                    *sum += u64::from(pixels.as_chunks::<2>().0.iter().map(|[_, y]| u32::from(*y)).sum::<u32>());
                 }
             }
-            y_plane.push_row(light, 65536 / (by * by) as u32, &self.tones[0]);
+            y_plane.push_row(light, by * by, &self.tones[0]);
         }
         y_plane.finish(16);
         // Each colour is that of two by two pixels, of which the camera has one for every two in a row.
@@ -722,14 +729,13 @@ impl Jpeg {
             for from in 0..by * 2 {
                 for ((u, v), pixels) in u_sums.iter_mut().zip(&mut *v_sums).zip(row(y * by * 2 + from).chunks_exact(by * 4)) {
                     for pair in pixels.as_chunks::<4>().0 {
-                        *u += u32::from(pair[0]);
-                        *v += u32::from(pair[2]);
+                        *u += u64::from(pair[0]);
+                        *v += u64::from(pair[2]);
                     }
                 }
             }
-            let scale = 65536 / (by * by * 2) as u32;
-            u_plane.push_row(u_sums, scale, &self.tones[1]);
-            v_plane.push_row(v_sums, scale, &self.tones[1]);
+            u_plane.push_row(u_sums, by * by * 2, &self.tones[1]);
+            v_plane.push_row(v_sums, by * by * 2, &self.tones[1]);
         }
         u_plane.finish(8);
         v_plane.finish(8);
@@ -988,15 +994,19 @@ impl Commands {
 /// Where Linux keeps files in memory alone. 55 MB of pictures a second would wear out a robot's flash.
 const MEMORY: &str = "/dev/shm";
 
-/// A folder of its own for the pictures: nobody else can have put a file or a link there. It goes
-/// with the driver.
+/// A folder of its own for the pictures: nobody else can have put a file or a link there, or look at what
+/// the robot sees. It goes with the driver.
 struct Folder(PathBuf);
 
 impl Folder {
     fn new(name: &str) -> std::io::Result<Self> {
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         let create = |parent: PathBuf| {
             let path = parent.join(name);
-            std::fs::create_dir(&path).map(|()| Self(path))
+            builder.create(&path).map(|()| Self(path))
         };
         create(MEMORY.into()).or_else(|_| create(std::env::temp_dir()))
     }
@@ -1207,6 +1217,18 @@ fn serve(commands: &mut Commands, folder: &str, stream: TcpStream) -> std::io::R
     result
 }
 
+/// Sends the message. For a picture that is too large to send the driver gets a refusal, as it waits for
+/// an answer.
+fn answer(out: &mut Outbox, message: &Message) {
+    if !message.encode_into(&mut out.bytes) {
+        match message {
+            Message::Video(_) => out.push(&Message::Refused(kind::REQUEST_VIDEO)),
+            Message::Camera(_) => out.push(&Message::Refused(kind::REQUEST_CAMERA)),
+            _ => {}
+        }
+    }
+}
+
 fn talk(commands: &mut Commands, mut stream: TcpStream, messages: Receiver<Message>, ask: SyncSender<Want>, ended: &AtomicBool) -> std::io::Result<()> {
     let (mut reader, mut input, mut out) = (FrameReader::default(), vec![0; 64 * 1024], Outbox::default());
     let mut taken = Instant::now();
@@ -1229,7 +1251,7 @@ fn talk(commands: &mut Commands, mut stream: TcpStream, messages: Receiver<Messa
             if let Message::State(state) = &mut message {
                 state.mode = commands.check(state);
             }
-            out.push(&message);
+            answer(&mut out, &message);
         }
         let wrote = out.flush(&mut stream, |_| {})?;
         if wrote || out.is_empty() {
@@ -1471,6 +1493,9 @@ camera    29.9 fps, 1280x720 UYVY, 11 dropped — no viewer
             assert!(jpeg.starts_with(&[0xff, 0xd8]) && jpeg.ends_with(&[0xff, 0xd9]));
             decoded(&jpeg, want);
         }
+        // Shrunk by thousands, white is still white.
+        encoder.encode(&[128, 235].repeat(60_000), (60_000, 1), 2, &mut jpeg).unwrap();
+        assert!(decoded(&jpeg, (2, 1)).iter().all(|v| *v > 250));
         // One colour is that colour to the last corner.
         let red = [90, 82, 240, 82].repeat(9 * 35);
         encoder.encode(&red, (18, 35), 640, &mut jpeg).unwrap();
@@ -1492,8 +1517,14 @@ camera    29.9 fps, 1280x720 UYVY, 11 dropped — no viewer
         assert!(near(&pose.camera.position_m, &[0.9, 2., 0.05]), "{pose:?}");
         assert!(near(&pose.camera.quat_wxyz, &state.quat_wxyz));
         assert_eq!(pose.head_rad, [10., 11., 12., 13.]);
-        for broken in ["{}", &line.replace("camera", "eye"), &line.replace("odom", "o"), &line.replace("[1,0,0,0]", "[0,0,0,0]")] {
-            assert_eq!(read_pose(broken, &state), None);
+        for broken in ["{}", &line.replace("camera", "eye"), &line.replace("odom", "o"), &line.replace("[1,0,0,0]", "[0,0,0,0]"), &line.replace("[1,2,0.05]", "[1,null,0.05]"), &line.replace("[1,2,0.05]", "[1,2]"), &line.replace("0.1]", "3e38]").replace("[1,2,0.05]", "[-3e38,2,3e38]")] {
+            assert_eq!(read_pose(broken, &state), None, "{broken}");
+        }
+        // An orientation that is not quite one turns the camera's place no further; one that is none places nothing.
+        let long = read_pose(line, &RobotState { quat_wxyz: state.quat_wxyz.map(|v| v * 1.5), ..state }).unwrap();
+        assert!(near(&long.camera.position_m, &[0.9, 2., 0.05]) && near(&long.camera.quat_wxyz, &state.quat_wxyz), "{long:?}");
+        for quat_wxyz in [[0.; 4], [0.5, 0., 0., 0.], [1e30; 4]] {
+            assert_eq!(read_pose(line, &RobotState { quat_wxyz, ..state }), None, "{quat_wxyz:?}");
         }
     }
 
@@ -1526,6 +1557,26 @@ camera    29.9 fps, 1280x720 UYVY, 11 dropped — no viewer
         assert_eq!((track.at(3500), track.at(4000)), (None, Some(sample(0., 0.))));
         track.push(10, sample(1., 0.));
         assert_eq!((track.at(4000), track.at(10)), (None, Some(sample(1., 0.))));
+    }
+
+    #[test]
+    fn a_picture_too_large_to_send_is_refused() {
+        let jpeg = [vec![0xff, 0xd8], vec![0; link::MAX_PAYLOAD], vec![0xff, 0xd9]].concat();
+        let large = Message::Video(VideoFrame { width: 2, height: 1, stamp: FrameStamp::default(), jpeg });
+        let (mut out, mut reader) = (Outbox::default(), FrameReader::default());
+        answer(&mut out, &large);
+        answer(&mut out, &Message::Camera(CameraFrame { width: 1024, height: 1024, rgb: vec![0; 3 << 20] }));
+        reader.push(&out.bytes);
+        let mut next = || reader.next().unwrap();
+        assert_eq!([next(), next(), next()], [Some(Message::Refused(kind::REQUEST_VIDEO)), Some(Message::Refused(kind::REQUEST_CAMERA)), None]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nobody_else_may_look_into_the_pictures_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = Folder::new(&format!("duck-bridge-test-{}-private", std::process::id())).unwrap();
+        assert_eq!(std::fs::metadata(&folder.0).unwrap().permissions().mode() & 0o777, 0o700);
     }
 
     #[test]

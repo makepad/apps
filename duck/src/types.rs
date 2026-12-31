@@ -1,5 +1,5 @@
 //! What the daemons and the screen pass each other: plain copies, without locks or allocations.
-use crate::link::{CameraFrame, SkillRequest, Telemetry, TofFrame, TOF_ZONES};
+use crate::link::{SkillRequest, Telemetry, TofFrame, TOF_ZONES};
 use fab_microduck::behavior::{DuckMode, StopCause};
 use fab_microduck::cad::DEFAULT_POSE;
 use fab_microduck::dynamixel::{xl330, BusStats, ServoHealth};
@@ -392,6 +392,5 @@ impl Stick {
 
 /// What a worker hands over besides snapshots.
 pub enum Feed {
-    Camera(CameraFrame),
     Mic(Vec<i16>),
 }

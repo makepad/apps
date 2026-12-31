@@ -253,7 +253,7 @@ impl Display {
                 continue;
             }
             let at = ((v.len() - 1) as f64 * 0.995) as usize;
-            let (_, top, _) = v.select_nth_unstable_by(at, |a, b| a.total_cmp(b));
+            let (_, top, _) = v.select_nth_unstable_by(at, f32::total_cmp);
             d.scale[k] = if *top > 0.0 { *top } else { 1.0 };
         }
         d

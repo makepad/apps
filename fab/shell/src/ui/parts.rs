@@ -1601,6 +1601,415 @@ impl FabPartsPanel {
             }
         }
     }
+
+    /// The rows this frame lists, and the feature trees open under them. A row to reveal is unfolded
+    /// to, and a filter that hides it is cleared.
+    fn list_items(&mut self, cx: &mut Cx, state: &AppState, reveal_target: Option<&RevealTarget>) {
+        if let Some(target) = reveal_target {
+            let mut anc = self.tree[target.tree_idx].parent;
+            while let Some(k) = anc {
+                self.collapsed.remove(&k);
+                anc = row_of(&self.tree, k).and_then(|r| r.parent);
+            }
+            if target.feature.is_some() {
+                let key = self.tree[target.tree_idx].key;
+                self.closed_trees.remove(&key);
+                self.reveal.remove(&key);
+            }
+            self.focused = Some(self.tree[target.tree_idx].key);
+        }
+        self.order.clear();
+        if self.filter.trim().is_empty() {
+            self.order.extend(self.tree.iter().enumerate().filter(|(_, r)| !folded(&self.tree, &self.collapsed, r)).map(|(i, _)| i));
+        } else {
+            self.order.extend_from_slice(self.row_filter.rows(&self.tree, &self.filter));
+            if let Some(target) = reveal_target {
+                if !self.order.contains(&target.tree_idx) {
+                    self.filter.clear();
+                    if self.is_sidebar {
+                        self.filter_cleared = true;
+                        cx.redraw_all();
+                    } else {
+                        self.view.text_input(cx, ids!(tools.filter.row.input)).set_text(cx, "");
+                    }
+                    self.order.clear();
+                    self.order.extend(self.tree.iter().enumerate().filter(|(_, r)| !folded(&self.tree, &self.collapsed, r)).map(|(i, _)| i));
+                }
+            }
+        }
+        self.sync_feature_trees(state);
+        self.reveal.retain(|key, _| self.tree_of.contains_key(key));
+        self.items.clear();
+        for &i in &self.order {
+            self.items.push((i, false));
+            let key = self.tree[i].key;
+            let open = self.tree_of.contains_key(&key) && !self.closed_trees.contains(&key);
+            if open || self.reveal.get(&key).is_some_and(|(now, _)| *now > 0.0) { self.items.push((i, true)); }
+        }
+    }
+
+    /// What each row shows, read again when the plate or the print changed. O(rows).
+    fn sync_rows(&mut self, cx: &mut Cx, state: &AppState) {
+        let parts = &state.plate.parts;
+        let show_issues = state.print_mode();
+        let revision = ((state.plate.revision, state.field_loop_marks, show_issues), state.print.revision);
+        if self.display_revision.is_none_or(|r| r.0 != revision.0) {
+            self.rows = self.tree.iter().map(|row| {
+                if !row.is_part() {
+                    return RowDisplay {
+                        size: row.detail.clone(),
+                        selected: row.annotation_selected(state),
+                        ..Default::default()
+                    };
+                }
+                let p = &parts[row.rename];
+                let [r, g, b] = crate::ui::popover::display_rgb([p.color[0], p.color[1], p.color[2]]);
+                let mixed = row.parts.iter().any(|i| parts[*i].engine != p.engine);
+                // Clay that lost its face is said on its part's row, like a part that cannot print.
+                let reanchor = row.parts.iter().any(|i| parts[*i].needs_reanchor());
+                let unprintable = row.parts.iter().any(|i| parts[*i].blocking || !parts[*i].issues.is_empty());
+                RowDisplay {
+                    size: row.detail_text(&state.plate),
+                    selected: false,
+                    // Printability issues hide while modelling; clay that lost its face shows in every mode.
+                    issue: (show_issues && unprintable) || reanchor,
+                    warn_tip: if reanchor { PlatePart::REANCHOR_NOTICE } else { "Has printability issues" },
+                    excluded: row.excluded(&state.plate),
+                    eye: row.eye_state(&state.plate),
+                    color: [r, g, b, 1.0],
+                    slot: String::new(),
+                    tip: String::new(),
+                    engine: if mixed { "Mixed" } else { p.engine.label() },
+                    engine_tip: if mixed { "Its bodies are built by different engines: each body's pill names its own" } else { p.engine.tip() },
+                    rect: None,
+                    area: Area::Empty,
+                }
+            }).collect();
+            self.view.view(cx, ids!(empty)).set_visible(cx, self.tree.is_empty());
+            let issues = parts.iter().filter(|p| (show_issues && (p.blocking || !p.issues.is_empty())) || p.needs_reanchor()).count();
+            let mut totals = format!("{} part{}", parts.len(), if parts.len() == 1 { "" } else { "s" });
+            if issues > 0 { totals.push_str(&format!(" · {issues} with issues")); }
+            if !state.plate.machine.is_empty() { totals.push_str(&format!(" · {}", state.plate.machine)); }
+            self.view.label(cx, ids!(footer.totals)).set_text(cx, &totals);
+        }
+        if self.display_revision != Some(revision) {
+            self.display_revision = Some(revision);
+            for (row, shown) in self.tree.iter().zip(&mut self.rows) {
+                if !row.is_part() { continue; }
+                let p = &parts[row.rename];
+                let slot = if row.parts.iter().all(|i| parts[*i].print_color == p.print_color) {
+                    state.print.colors.row(&p.print_color).and_then(|r| r.pos).map_or_else(String::new, |pos| crate::print::colours::head_mark(&state.print.colors.layout.heads[pos.head]))
+                } else { "-".into() };
+                if shown.slot != slot {
+                    shown.slot.clear();
+                    shown.slot.push_str(&slot);
+                }
+                shown.tip = if slot == "-" {
+                    "Its bodies print in more than one colour: see each in the Part panel's Colours".to_string()
+                } else {
+                    // its colour, then the nozzle and tray it prints from
+                    colour_tip(state, &p.print_color)
+                };
+            }
+        }
+        // A feature picked in a part's open tree is what is selected: its part's row does not show
+        // it too (folded, the part's row is all that can show it).
+        let feature_picked = state.source.selected.is_some();
+        for (row, shown) in self.tree.iter().zip(&mut self.rows) {
+            shown.selected = if row.is_part() {
+                let in_tree = feature_picked && !self.closed_trees.contains(&row.key) && self.tree_of.get(&row.key).is_some_and(|i| *i == state.source.instance);
+                !in_tree && row.parts.iter().all(|i| parts[*i].element.is_some_and(|e| state.scene_state.selection.contains(e)))
+            } else {
+                row.annotation_selected(state)
+            };
+            shown.rect = None;
+            shown.area = Area::Empty;
+        }
+    }
+
+    /// Where each listed item starts and how tall it is. Returns the height of them all.
+    fn measure_items(&mut self, cx: &mut Cx, state: &AppState, snap_tree_idx: Option<usize>) -> f64 {
+        let (mut item_y, mut item_h) = (std::mem::take(&mut self.item_y), std::mem::take(&mut self.item_h));
+        item_y.clear();
+        item_h.clear();
+        let list = self.view.portal_list(cx, ids!(list));
+        let mut h = 0.0;
+        for (pos, &(i, is_tree)) in self.items.iter().enumerate() {
+            item_y.push(h);
+            let ih = if is_tree {
+                let key = self.tree[i].key;
+                let open = self.reveal.get(&key).map_or(if self.closed_trees.contains(&key) { 0.0 } else { 1.0 }, |(now, _)| *now);
+                if let Some(instance) = self.tree_of.get(&key) {
+                    if snap_tree_idx == Some(i) {
+                        if let Some((_, item)) = list.get_item(pos) {
+                            if let Some(mut t) = item.borrow_mut::<crate::ui::code::FabFeatureTree>() {
+                                t.snap_folds();
+                            }
+                        }
+                        crate::ui::code::feature_tree_height(state, instance, open)
+                    } else {
+                        let live = list.get_item(pos)
+                            .and_then(|(_, item)| item.borrow::<crate::ui::code::FabFeatureTree>().filter(|t| t.instance.as_deref() == Some(instance.as_str())).map(|t| t.current_height(state, instance, open)));
+                        live.unwrap_or_else(|| crate::ui::code::feature_tree_height(state, instance, open))
+                    }
+                } else {
+                    0.0
+                }
+            } else {
+                34.0
+            };
+            item_h.push(ih);
+            h += ih;
+        }
+        (self.item_y, self.item_h) = (item_y, item_h);
+        h
+    }
+
+    /// The item to reveal, its top and height in the list, and its indent.
+    fn reveal_place(&self, state: &AppState, target: &RevealTarget) -> Option<(usize, f64, f64, f64)> {
+        if let Some((inst, feat_id)) = &target.feature {
+            if let (Some(pos), Some((feat_y, feat_indent, feat_h))) = (
+                self.items.iter().position(|&(i, is_tree)| i == target.tree_idx && is_tree),
+                crate::ui::code::feature_row_layout(state, inst, feat_id),
+            ) {
+                let part_indent = 10.0 + TREE_STEP * depth(&self.tree, &self.tree[target.tree_idx]) as f64 + 14.0;
+                return Some((pos, self.item_y[pos] + feat_y, feat_h, 4.0 + 6.0 + part_indent + feat_indent));
+            }
+        }
+        let pos = self.items.iter().position(|&(i, is_tree)| i == target.tree_idx && !is_tree)?;
+        let indent_x = 6.0 + TREE_STEP * depth(&self.tree, &self.tree[target.tree_idx]) as f64;
+        Some((pos, self.item_y[pos], self.item_h[pos], indent_x))
+    }
+
+    /// Fit the sidebar's card to its list, or on its way as it folds or opens. Returns the height it
+    /// is heading for.
+    fn fold_sidebar(&mut self, cx: &mut Cx2d, minimized: bool, total_h: f64) -> f64 {
+        if self.sidebar_minimized.is_some_and(|m| m != minimized) {
+            self.sidebar_fold = Some((std::time::Instant::now(), !minimized));
+        }
+        self.sidebar_minimized = Some(minimized);
+        let desired_h = total_h;
+        const LIST_PAD_V: f64 = crate::ui::widgets::PANEL_TOP + 4.0;
+        let max_h = (if self.sidebar_max_h > 0.0 { self.sidebar_max_h } else { 320.0 } - 48.0).max(68.0);
+        let target_h = if self.tree.is_empty() { 0.0 } else { (desired_h + LIST_PAD_V).clamp(34.0 + LIST_PAD_V, max_h).round() };
+        let (show_empty, show_list, list_h) = match self.sidebar_fold {
+            Some((since, opening)) => {
+                let f = (since.elapsed().as_secs_f64() / FOLD_TIME).clamp(0.0, 1.0);
+                let eased = f * f * (3.0 - 2.0 * f);
+                let k = if opening { eased } else { 1.0 - eased };
+                let base = if opening { target_h } else { self.sidebar_last_h.max(target_h) };
+                if f >= 1.0 {
+                    self.sidebar_fold = None;
+                    (!minimized && self.tree.is_empty(), !minimized && !self.tree.is_empty(), target_h)
+                } else {
+                    self.sidebar_next_frame = cx.new_next_frame();
+                    (false, !self.tree.is_empty(), (base * k).round().max(0.0))
+                }
+            }
+            None => (!minimized && self.tree.is_empty(), !minimized && !self.tree.is_empty(), target_h),
+        };
+        if !minimized && self.sidebar_fold.is_none() {
+            self.sidebar_last_h = target_h;
+        }
+        self.view.view(cx, ids!(empty)).set_visible(cx, show_empty);
+        let list_wrap = self.view.view(cx, ids!(list_wrap));
+        list_wrap.set_visible(cx, show_list);
+        if let Some(mut lw) = list_wrap.borrow_mut() {
+            lw.walk.height = Size::Fixed(list_h);
+        }
+        self.view.view(cx, ids!(footer)).set_visible(cx, false);
+        target_h
+    }
+
+    /// Scroll the list to an item to reveal it: glided to when it is not in place yet, at once in a
+    /// list not drawn before.
+    fn scroll_to(&mut self, cx: &mut Cx2d, list_ref: &PortalListRef, (target_pos, target_top, target_h, indent_x): (usize, f64, f64, f64), effective_vh: f64, max_scroll_y: f64) {
+        let lead = ((effective_vh - target_h) * 0.30).max(0.0);
+        let to_y = (target_top - lead).clamp(0.0, max_scroll_y);
+        let cur_first = list_ref.first_id();
+        let cur_scroll = list_ref.scroll_position();
+        let from_y = (self.item_y.get(cur_first).copied().unwrap_or(0.0) - cur_scroll).clamp(0.0, max_scroll_y);
+        self.pending_reveal_x = Some((target_pos, indent_x));
+        if (to_y - from_y).abs() <= 0.5 || !self.had_drawn_list {
+            self.reveal_scroll = None;
+            self.pending_scroll_y = Some(to_y);
+        } else {
+            self.reveal_scroll = Some(RevealScroll {
+                from_y,
+                to_y,
+                x: None,
+                elapsed: 0.0,
+                last_time: None,
+            });
+            self.reveal_scroll_frame = cx.new_next_frame();
+        }
+    }
+
+    /// A part's feature tree, under its text. Returns its width.
+    fn draw_feature_tree(&mut self, cx: &mut Cx2d, scope: &mut Scope, item: &WidgetRef, i: usize, snap: bool) -> f64 {
+        // under its part's text: the row's indent, past the swatch
+        let indent = 10.0 + TREE_STEP * depth(&self.tree, &self.tree[i]) as f64 + 14.0;
+        let key = self.tree[i].key;
+        let open = self.reveal.get(&key).map_or(if self.closed_trees.contains(&key) { 0.0 } else { 1.0 }, |(now, _)| *now);
+        if let (Some(instance), Some(mut t)) = (self.tree_of.get(&key), item.borrow_mut::<crate::ui::code::FabFeatureTree>()) {
+            t.show_instance(instance, indent, open);
+            if snap {
+                t.snap_folds();
+            }
+            t.set_scroll_x(self.scroll_x);
+        }
+        item.draw_all(cx, scope);
+        if let Some(t) = item.borrow::<crate::ui::code::FabFeatureTree>() {
+            let w = t.max_content_width();
+            self.item_widths.insert((key, true), w);
+            return w;
+        }
+        0.0
+    }
+
+    /// A row. Returns the width its text needs.
+    fn draw_row(&mut self, cx: &mut Cx2d, item: &WidgetRef, i: usize) -> f64 {
+                let (row, shown) = (&self.tree[i], &mut self.rows[i]);
+                        let sel = if shown.selected { 1.0 } else { 0.0 };
+                let indent = 6.0 + TREE_STEP * depth(&self.tree, row) as f64;
+                if let Some(mut view) = item.as_view().borrow_mut() {
+                    view.draw_bg.set_dyn_instance(cx, id!(selected), &[sel]);
+                }
+                if let Some(mut clip) = item.view(cx, ids!(content_clip)).borrow_mut() {
+                    clip.layout.padding.left = indent;
+                    clip.layout.scroll = dvec2(self.scroll_x, 0.0);
+                }
+                let open = if row.is_branch() { Some(!self.collapsed.contains(&row.key)) } else if self.tree_of.contains_key(&row.key) { Some(!self.closed_trees.contains(&row.key)) } else { None };
+                item.widget(cx, ids!(branch)).set_visible(cx, open == Some(false));
+                item.widget(cx, ids!(branch_open)).set_visible(cx, open == Some(true));
+                item.view(cx, ids!(linked)).set_visible(cx, row.is_part() && linked(&self.tree, row));
+                let [r, g, b, _] = shown.color;
+                let sw = item.view(cx, ids!(swatch));
+                sw.set_visible(cx, row.is_part());
+                if let Some(mut sw) = sw.borrow_mut() {
+                    sw.draw_bg.set_dyn_instance(cx, id!(color), &[r, g, b, 1.0]);
+                }
+                item.label(cx, ids!(swatch.slot)).set_text(cx, &shown.slot);
+                let engine_tip_w = item.widget(cx, ids!(text.title.title_row.engine_tip));
+                engine_tip_w.set_visible(cx, row.is_part() && !shown.engine.is_empty());
+                item.label(cx, ids!(text.title.title_row.engine_tip.engine)).set_text(cx, shown.engine);
+                if let Some(mut tip) = engine_tip_w.borrow_mut::<makepad_widgets_core::tip::Tip>() {
+                    if tip.text != shown.engine_tip { tip.text = shown.engine_tip.to_string(); }
+                }
+                if let Some(mut tip) = item.widget(cx, ids!(swatch_tip)).borrow_mut::<makepad_widgets_core::tip::Tip>() {
+                    tip.text.clone_from(&shown.tip);
+                }
+                let alpha = if shown.excluded { 0.4 } else { 1.0 };
+                for path in [
+            ids!(text.title.title_row.name).as_slice(),
+            ids!(text.title.title_row.engine_tip.engine).as_slice(),
+            ids!(text.size).as_slice(),
+        ] {
+                    if let Some(mut label) = item.label(cx, path).borrow_mut() {
+                        label.draw_text.set_dyn_instance(cx, id!(row_alpha), &[alpha]);
+                    }
+                }
+                item.label(cx, ids!(text.title.title_row.name)).set_text(cx, &row.name);
+                item.label(cx, ids!(text.size)).set_text(cx, &shown.size);
+                let warn_tip_w = item.widget(cx, ids!(warn_tip));
+                warn_tip_w.set_visible(cx, shown.issue);
+                if let Some(mut tip) = warn_tip_w.borrow_mut::<makepad_widgets_core::tip::Tip>() {
+                    if tip.text != shown.warn_tip { tip.text = shown.warn_tip.to_string(); }
+                }
+                item.widget(cx, ids!(eye)).set_visible(cx, shown.eye == Some(true));
+                item.widget(cx, ids!(eye_off)).set_visible(cx, shown.eye == Some(false));
+                let renaming = self.rename.as_ref().is_some_and(|(key, _, _)| *key == row.key);
+                item.widget(cx, ids!(text.title.title_row)).set_visible(cx, !renaming);
+                if renaming {
+                    let input = item.widget(cx, ids!(text.rename));
+                    crate::ui::print_settings::name_control(cx, &input, row.rename_label(), "text_field");
+                }
+                item.widget(cx, ids!(text.rename)).set_visible(cx, renaming);
+                let focus = renaming && self.rename_focus;
+                if focus {
+                    let input = item.text_input(cx, ids!(text.rename));
+                    input.set_text(cx, &self.rename.as_ref().unwrap().2);
+                }
+                item.draw_all(cx, &mut Scope::empty());
+                if focus {
+                    let input = item.text_input(cx, ids!(text.rename));
+                    input.set_key_focus(cx);
+                    if let Some(mut input) = input.borrow_mut() { input.select_all(cx); }
+                    self.rename_focus = false;
+                }
+                let row_rect = item.area().rect(cx);
+                let clip_rect = item.view(cx, ids!(content_clip)).area().rect(cx);
+                let text_rect = item.view(cx, ids!(content_clip.text)).area().rect(cx);
+                let mut needed_w = 0.0;
+        if row_rect.size.x > 0.0 && text_rect.size.x > 0.0 {
+                    let right_reserved = ((row_rect.pos.x + row_rect.size.x) - (clip_rect.pos.x + clip_rect.size.x)).max(0.0);
+                    let raw_end = (text_rect.pos.x + text_rect.size.x + self.scroll_x) - row_rect.pos.x;
+                    needed_w = raw_end + right_reserved + 8.0;
+                    self.item_widths.insert((row.key, false), needed_w);
+                        }
+                shown.rect = Some(row_rect);
+                shown.area = item.area();
+        needed_w
+    }
+
+    /// The list scrolled down: a shadow along its top, under the toolbar; and when content
+    /// overflows horizontally, an overlay scrollbar along its bottom edge.
+    fn draw_scroll_edges(&mut self, cx: &mut Cx2d, content_w: f64, total_h: f64) {
+        let list = self.view.portal_list(cx, ids!(list));
+        let list_rect = list.area().rect(cx);
+        let (first_id, first_scroll) = (list.first_id(), list.scroll_position());
+        crate::ui::widgets::draw_scroll_shade(cx, &mut self.draw_shade, list_rect, first_id, first_scroll);
+        self.can_scroll_y = total_h > list_rect.size.y + 0.5 || first_id > 0 || first_scroll > 0.5;
+        if list_rect.size.x > 0.0 && list_rect.size.y > 0.0 {
+            let before_x = self.scroll_x_bar.get_scroll_pos();
+            cx.begin_turtle(Walk::abs_rect(list_rect), Layout::default());
+            let clamped_x = self.scroll_x_bar.draw_scroll_bar(
+                cx,
+                ScrollAxis::Horizontal,
+                list_rect,
+                dvec2(content_w, if self.can_scroll_y { total_h.max(list_rect.size.y + 1.0) } else { list_rect.size.y }),
+            );
+            cx.end_turtle();
+            if content_w <= list_rect.size.x + 0.5 {
+                if self.scroll_x != 0.0 {
+                    self.scroll_x = 0.0;
+                    self.view.redraw(cx);
+                }
+            } else if (clamped_x - before_x).abs() > 0.01 {
+                self.scroll_x = clamped_x;
+                self.view.redraw(cx);
+            }
+            if let Some((target_pos, indent_x)) = self.pending_reveal_x {
+                if self.visible_rows.contains(&target_pos) || self.reveal_scroll.is_none() {
+                    self.pending_reveal_x = None;
+                    let max_x = (content_w - list_rect.size.x).max(0.0);
+                    let visible_text_w = (list_rect.size.x - 64.0).max(40.0);
+                    let target_x = if indent_x < self.scroll_x + 8.0 {
+                        Some((indent_x - 8.0).clamp(0.0, max_x))
+                    } else if indent_x + 96.0 > self.scroll_x + visible_text_w {
+                        Some((indent_x - 20.0).clamp(0.0, max_x))
+                    } else {
+                        None
+                    };
+                    if let Some(tx) = target_x.filter(|tx| (*tx - self.scroll_x).abs() > 0.5) {
+                        if let Some(anim) = &mut self.reveal_scroll {
+                            anim.x = Some((self.scroll_x, tx));
+                        } else {
+                            let cur_y = self.item_y.get(first_id).copied().unwrap_or(0.0) - first_scroll;
+                            self.reveal_scroll = Some(RevealScroll {
+                                from_y: cur_y,
+                                to_y: cur_y,
+                                x: Some((self.scroll_x, tx)),
+                                elapsed: 0.0,
+                                last_time: None,
+                            });
+                            self.reveal_scroll_frame = cx.new_next_frame();
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl ScriptHook for FabPartsPanel {
@@ -1993,210 +2402,12 @@ impl Widget for FabPartsPanel {
         } else {
             None
         };
-        if let Some(target) = &reveal_target {
-            let mut anc = self.tree[target.tree_idx].parent;
-            while let Some(k) = anc {
-                self.collapsed.remove(&k);
-                anc = row_of(&self.tree, k).and_then(|r| r.parent);
-            }
-            if target.feature.is_some() {
-                let key = self.tree[target.tree_idx].key;
-                self.closed_trees.remove(&key);
-                self.reveal.remove(&key);
-            }
-            self.focused = Some(self.tree[target.tree_idx].key);
-        }
-        self.order.clear();
-        if self.filter.trim().is_empty() {
-            self.order.extend(self.tree.iter().enumerate().filter(|(_, r)| !folded(&self.tree, &self.collapsed, r)).map(|(i, _)| i));
-        } else {
-            self.order.extend_from_slice(self.row_filter.rows(&self.tree, &self.filter));
-            if let Some(target) = &reveal_target {
-                if !self.order.contains(&target.tree_idx) {
-                    self.filter.clear();
-                    if self.is_sidebar {
-                        self.filter_cleared = true;
-                        cx.redraw_all();
-                    } else {
-                        self.view.text_input(cx, ids!(tools.filter.row.input)).set_text(cx, "");
-                    }
-                    self.order.clear();
-                    self.order.extend(self.tree.iter().enumerate().filter(|(_, r)| !folded(&self.tree, &self.collapsed, r)).map(|(i, _)| i));
-                }
-            }
-        }
-        self.sync_feature_trees(state);
-        self.reveal.retain(|key, _| self.tree_of.contains_key(key));
-        self.items.clear();
-        for &i in &self.order {
-            self.items.push((i, false));
-            let key = self.tree[i].key;
-            let open = self.tree_of.contains_key(&key) && !self.closed_trees.contains(&key);
-            if open || self.reveal.get(&key).is_some_and(|(now, _)| *now > 0.0) { self.items.push((i, true)); }
-        }
-        let parts = &state.plate.parts;
-        let show_issues = state.print_mode();
-        let revision = ((state.plate.revision, state.field_loop_marks, show_issues), state.print.revision);
-        if self.display_revision.is_none_or(|r| r.0 != revision.0) {
-            self.rows = self.tree.iter().map(|row| {
-                if !row.is_part() {
-                    return RowDisplay {
-                        size: row.detail.clone(),
-                        selected: row.annotation_selected(state),
-                        ..Default::default()
-                    };
-                }
-                let p = &parts[row.rename];
-                let [r, g, b] = crate::ui::popover::display_rgb([p.color[0], p.color[1], p.color[2]]);
-                let mixed = row.parts.iter().any(|i| parts[*i].engine != p.engine);
-                // Clay that lost its face is said on its part's row, like a part that cannot print.
-                let reanchor = row.parts.iter().any(|i| parts[*i].needs_reanchor());
-                let unprintable = row.parts.iter().any(|i| parts[*i].blocking || !parts[*i].issues.is_empty());
-                RowDisplay {
-                    size: row.detail_text(&state.plate),
-                    selected: false,
-                    // Printability issues hide while modelling; clay that lost its face shows in every mode.
-                    issue: (show_issues && unprintable) || reanchor,
-                    warn_tip: if reanchor { PlatePart::REANCHOR_NOTICE } else { "Has printability issues" },
-                    excluded: row.excluded(&state.plate),
-                    eye: row.eye_state(&state.plate),
-                    color: [r, g, b, 1.0],
-                    slot: String::new(),
-                    tip: String::new(),
-                    engine: if mixed { "Mixed" } else { p.engine.label() },
-                    engine_tip: if mixed { "Its bodies are built by different engines: each body's pill names its own" } else { p.engine.tip() },
-                    rect: None,
-                    area: Area::Empty,
-                }
-            }).collect();
-            self.view.view(cx, ids!(empty)).set_visible(cx, self.tree.is_empty());
-            let issues = parts.iter().filter(|p| (show_issues && (p.blocking || !p.issues.is_empty())) || p.needs_reanchor()).count();
-            let mut totals = format!("{} part{}", parts.len(), if parts.len() == 1 { "" } else { "s" });
-            if issues > 0 { totals.push_str(&format!(" · {issues} with issues")); }
-            if !state.plate.machine.is_empty() { totals.push_str(&format!(" · {}", state.plate.machine)); }
-            self.view.label(cx, ids!(footer.totals)).set_text(cx, &totals);
-        }
-        if self.display_revision != Some(revision) {
-            self.display_revision = Some(revision);
-            for (row, shown) in self.tree.iter().zip(&mut self.rows) {
-                if !row.is_part() { continue; }
-                let p = &parts[row.rename];
-                let slot = if row.parts.iter().all(|i| parts[*i].print_color == p.print_color) {
-                    state.print.colors.row(&p.print_color).and_then(|r| r.pos).map_or_else(String::new, |pos| crate::print::colours::head_mark(&state.print.colors.layout.heads[pos.head]))
-                } else { "-".into() };
-                if shown.slot != slot {
-                    shown.slot.clear();
-                    shown.slot.push_str(&slot);
-                }
-                shown.tip = if slot == "-" {
-                    "Its bodies print in more than one colour: see each in the Part panel's Colours".to_string()
-                } else {
-                    // its colour, then the nozzle and tray it prints from
-                    colour_tip(state, &p.print_color)
-                };
-            }
-        }
-        // A feature picked in a part's open tree is what is selected: its part's row does not show
-        // it too (folded, the part's row is all that can show it).
-        let feature_picked = state.source.selected.is_some();
-        for (row, shown) in self.tree.iter().zip(&mut self.rows) {
-            shown.selected = if row.is_part() {
-                let in_tree = feature_picked && !self.closed_trees.contains(&row.key) && self.tree_of.get(&row.key).is_some_and(|i| *i == state.source.instance);
-                !in_tree && row.parts.iter().all(|i| parts[*i].element.is_some_and(|e| state.scene_state.selection.contains(e)))
-            } else {
-                row.annotation_selected(state)
-            };
-            shown.rect = None;
-            shown.area = Area::Empty;
-        }
+        self.list_items(cx, state, reveal_target.as_ref());
+        self.sync_rows(cx, state);
         let snap_tree_idx = reveal_target.as_ref().filter(|t| t.feature.is_some()).map(|t| t.tree_idx);
-        let (mut item_y, mut item_h) = (std::mem::take(&mut self.item_y), std::mem::take(&mut self.item_h));
-        item_y.clear();
-        item_h.clear();
-        let total_h = {
-            let list = self.view.portal_list(cx, ids!(list));
-            let mut h = 0.0;
-            for (pos, &(i, is_tree)) in self.items.iter().enumerate() {
-                item_y.push(h);
-                let ih = if is_tree {
-                    let key = self.tree[i].key;
-                    let open = self.reveal.get(&key).map_or(if self.closed_trees.contains(&key) { 0.0 } else { 1.0 }, |(now, _)| *now);
-                    if let Some(instance) = self.tree_of.get(&key) {
-                        if snap_tree_idx == Some(i) {
-                            if let Some((_, item)) = list.get_item(pos) {
-                                if let Some(mut t) = item.borrow_mut::<crate::ui::code::FabFeatureTree>() {
-                                    t.snap_folds();
-                                }
-                            }
-                            crate::ui::code::feature_tree_height(state, instance, open)
-                        } else {
-                            let live = list.get_item(pos)
-                                .and_then(|(_, item)| item.borrow::<crate::ui::code::FabFeatureTree>().filter(|t| t.instance.as_deref() == Some(instance.as_str())).map(|t| t.current_height(state, instance, open)));
-                            live.unwrap_or_else(|| crate::ui::code::feature_tree_height(state, instance, open))
-                        }
-                    } else {
-                        0.0
-                    }
-                } else {
-                    34.0
-                };
-                item_h.push(ih);
-                h += ih;
-            }
-            h
-        };
-        let reveal_geom: Option<(usize, f64, f64, f64)> = reveal_target.as_ref().and_then(|target| {
-            if let Some((inst, feat_id)) = &target.feature {
-                if let (Some(pos), Some((feat_y, feat_indent, feat_h))) = (
-                    self.items.iter().position(|&(i, is_tree)| i == target.tree_idx && is_tree),
-                    crate::ui::code::feature_row_layout(state, inst, feat_id),
-                ) {
-                    let part_indent = 10.0 + TREE_STEP * depth(&self.tree, &self.tree[target.tree_idx]) as f64 + 14.0;
-                    return Some((pos, item_y[pos] + feat_y, feat_h, 4.0 + 6.0 + part_indent + feat_indent));
-                }
-            }
-            let pos = self.items.iter().position(|&(i, is_tree)| i == target.tree_idx && !is_tree)?;
-            let indent_x = 6.0 + TREE_STEP * depth(&self.tree, &self.tree[target.tree_idx]) as f64;
-            Some((pos, item_y[pos], item_h[pos], indent_x))
-        });
-        let mut sidebar_target_h = 0.0_f64;
-        if self.is_sidebar {
-            if self.sidebar_minimized.is_some_and(|m| m != minimized) {
-                self.sidebar_fold = Some((std::time::Instant::now(), !minimized));
-            }
-            self.sidebar_minimized = Some(minimized);
-            let desired_h = total_h;
-            const LIST_PAD_V: f64 = crate::ui::widgets::PANEL_TOP + 4.0;
-            let max_h = (if self.sidebar_max_h > 0.0 { self.sidebar_max_h } else { 320.0 } - 48.0).max(68.0);
-            let target_h = if self.tree.is_empty() { 0.0 } else { (desired_h + LIST_PAD_V).clamp(34.0 + LIST_PAD_V, max_h).round() };
-            sidebar_target_h = target_h;
-            let (show_empty, show_list, list_h) = match self.sidebar_fold {
-                Some((since, opening)) => {
-                    let f = (since.elapsed().as_secs_f64() / FOLD_TIME).clamp(0.0, 1.0);
-                    let eased = f * f * (3.0 - 2.0 * f);
-                    let k = if opening { eased } else { 1.0 - eased };
-                    let base = if opening { target_h } else { self.sidebar_last_h.max(target_h) };
-                    if f >= 1.0 {
-                        self.sidebar_fold = None;
-                        (!minimized && self.tree.is_empty(), !minimized && !self.tree.is_empty(), target_h)
-                    } else {
-                        self.sidebar_next_frame = cx.new_next_frame();
-                        (false, !self.tree.is_empty(), (base * k).round().max(0.0))
-                    }
-                }
-                None => (!minimized && self.tree.is_empty(), !minimized && !self.tree.is_empty(), target_h),
-            };
-            if !minimized && self.sidebar_fold.is_none() {
-                self.sidebar_last_h = target_h;
-            }
-            self.view.view(cx, ids!(empty)).set_visible(cx, show_empty);
-            let list_wrap = self.view.view(cx, ids!(list_wrap));
-            list_wrap.set_visible(cx, show_list);
-            if let Some(mut lw) = list_wrap.borrow_mut() {
-                lw.walk.height = Size::Fixed(list_h);
-            }
-            self.view.view(cx, ids!(footer)).set_visible(cx, false);
-        }
+        let total_h = self.measure_items(cx, state, snap_tree_idx);
+        let reveal_place = reveal_target.as_ref().and_then(|target| self.reveal_place(state, target));
+        let sidebar_target_h = if self.is_sidebar { self.fold_sidebar(cx, minimized, total_h) } else { 0.0 };
         self.visible_rows.clear();
         let old_area = self.view.area();
         let mut frame_max_w = 0.0_f64;
@@ -2209,27 +2420,8 @@ impl Widget for FabPartsPanel {
                 viewport_h.max(34.0)
             };
             let max_scroll_y = (total_h - effective_vh).max(0.0);
-            let was_drawn = self.had_drawn_list;
-            if let Some((target_pos, target_top, target_h, indent_x)) = reveal_geom {
-                let lead = ((effective_vh - target_h) * 0.30).max(0.0);
-                let to_y = (target_top - lead).clamp(0.0, max_scroll_y);
-                let cur_first = list_ref.first_id();
-                let cur_scroll = list_ref.scroll_position();
-                let from_y = (item_y.get(cur_first).copied().unwrap_or(0.0) - cur_scroll).clamp(0.0, max_scroll_y);
-                self.pending_reveal_x = Some((target_pos, indent_x));
-                if (to_y - from_y).abs() <= 0.5 || !was_drawn {
-                    self.reveal_scroll = None;
-                    self.pending_scroll_y = Some(to_y);
-                } else {
-                    self.reveal_scroll = Some(RevealScroll {
-                        from_y,
-                        to_y,
-                        x: None,
-                        elapsed: 0.0,
-                        last_time: None,
-                    });
-                    self.reveal_scroll_frame = cx.new_next_frame();
-                }
+            if let Some(place) = reveal_place {
+                self.scroll_to(cx, &list_ref, place, effective_vh, max_scroll_y);
             }
             let apply_y = self.pending_scroll_y.take();
             if apply_y.is_some() || self.reveal_scroll.is_some() {
@@ -2239,115 +2431,21 @@ impl Widget for FabPartsPanel {
             list.set_item_range(cx, 0, self.items.len());
             if let Some(y) = apply_y {
                 let y = y.clamp(0.0, max_scroll_y);
-                let (first_id, first_scroll) = scroll_y_to_portal_list(y, &item_y, &item_h);
+                let (first_id, first_scroll) = scroll_y_to_portal_list(y, &self.item_y, &self.item_h);
                 list.set_first_id_and_scroll(first_id, first_scroll);
             }
             self.had_drawn_list = true;
             while let Some(pos) = list.next_visible_item(cx) {
                 let Some(&(i, tree)) = self.items.get(pos) else { continue };
                 self.visible_rows.push(pos);
-                if tree {
-                    // under its part's text: the row's indent, past the swatch
-                    let indent = 10.0 + TREE_STEP * depth(&self.tree, &self.tree[i]) as f64 + 14.0;
+                let width = if tree {
                     let item = list.item(cx, pos, id!(Features));
-                    let key = self.tree[i].key;
-                    let open = self.reveal.get(&key).map_or(if self.closed_trees.contains(&key) { 0.0 } else { 1.0 }, |(now, _)| *now);
-                    if let (Some(instance), Some(mut t)) = (self.tree_of.get(&key), item.borrow_mut::<crate::ui::code::FabFeatureTree>()) {
-                        t.show_instance(instance, indent, open);
-                        if snap_tree_idx == Some(i) {
-                            t.snap_folds();
-                        }
-                        t.set_scroll_x(self.scroll_x);
-                    }
-                    item.draw_all(cx, scope);
-                    if let Some(t) = item.borrow::<crate::ui::code::FabFeatureTree>() {
-                        let w = t.max_content_width();
-                        self.item_widths.insert((key, true), w);
-                        frame_max_w = frame_max_w.max(w);
-                    }
-                    continue;
-                }
-                let (row, shown) = (&self.tree[i], &mut self.rows[i]);
-                let item = list.item(cx, pos, id!(Row));
-                let sel = if shown.selected { 1.0 } else { 0.0 };
-                let indent = 6.0 + TREE_STEP * depth(&self.tree, row) as f64;
-                if let Some(mut view) = item.as_view().borrow_mut() {
-                    view.draw_bg.set_dyn_instance(cx, id!(selected), &[sel]);
-                }
-                if let Some(mut clip) = item.view(cx, ids!(content_clip)).borrow_mut() {
-                    clip.layout.padding.left = indent;
-                    clip.layout.scroll = dvec2(self.scroll_x, 0.0);
-                }
-                let open = if row.is_branch() { Some(!self.collapsed.contains(&row.key)) } else if self.tree_of.contains_key(&row.key) { Some(!self.closed_trees.contains(&row.key)) } else { None };
-                item.widget(cx, ids!(branch)).set_visible(cx, open == Some(false));
-                item.widget(cx, ids!(branch_open)).set_visible(cx, open == Some(true));
-                item.view(cx, ids!(linked)).set_visible(cx, row.is_part() && linked(&self.tree, row));
-                let [r, g, b, _] = shown.color;
-                let sw = item.view(cx, ids!(swatch));
-                sw.set_visible(cx, row.is_part());
-                if let Some(mut sw) = sw.borrow_mut() {
-                    sw.draw_bg.set_dyn_instance(cx, id!(color), &[r, g, b, 1.0]);
-                }
-                item.label(cx, ids!(swatch.slot)).set_text(cx, &shown.slot);
-                let engine_tip_w = item.widget(cx, ids!(text.title.title_row.engine_tip));
-                engine_tip_w.set_visible(cx, row.is_part() && !shown.engine.is_empty());
-                item.label(cx, ids!(text.title.title_row.engine_tip.engine)).set_text(cx, shown.engine);
-                if let Some(mut tip) = engine_tip_w.borrow_mut::<makepad_widgets_core::tip::Tip>() {
-                    if tip.text != shown.engine_tip { tip.text = shown.engine_tip.to_string(); }
-                }
-                if let Some(mut tip) = item.widget(cx, ids!(swatch_tip)).borrow_mut::<makepad_widgets_core::tip::Tip>() {
-                    tip.text.clone_from(&shown.tip);
-                }
-                let alpha = if shown.excluded { 0.4 } else { 1.0 };
-                for path in [
-            ids!(text.title.title_row.name).as_slice(),
-            ids!(text.title.title_row.engine_tip.engine).as_slice(),
-            ids!(text.size).as_slice(),
-        ] {
-                    if let Some(mut label) = item.label(cx, path).borrow_mut() {
-                        label.draw_text.set_dyn_instance(cx, id!(row_alpha), &[alpha]);
-                    }
-                }
-                item.label(cx, ids!(text.title.title_row.name)).set_text(cx, &row.name);
-                item.label(cx, ids!(text.size)).set_text(cx, &shown.size);
-                let warn_tip_w = item.widget(cx, ids!(warn_tip));
-                warn_tip_w.set_visible(cx, shown.issue);
-                if let Some(mut tip) = warn_tip_w.borrow_mut::<makepad_widgets_core::tip::Tip>() {
-                    if tip.text != shown.warn_tip { tip.text = shown.warn_tip.to_string(); }
-                }
-                item.widget(cx, ids!(eye)).set_visible(cx, shown.eye == Some(true));
-                item.widget(cx, ids!(eye_off)).set_visible(cx, shown.eye == Some(false));
-                let renaming = self.rename.as_ref().is_some_and(|(key, _, _)| *key == row.key);
-                item.widget(cx, ids!(text.title.title_row)).set_visible(cx, !renaming);
-                if renaming {
-                    let input = item.widget(cx, ids!(text.rename));
-                    crate::ui::print_settings::name_control(cx, &input, row.rename_label(), "text_field");
-                }
-                item.widget(cx, ids!(text.rename)).set_visible(cx, renaming);
-                let focus = renaming && self.rename_focus;
-                if focus {
-                    let input = item.text_input(cx, ids!(text.rename));
-                    input.set_text(cx, &self.rename.as_ref().unwrap().2);
-                }
-                item.draw_all(cx, &mut Scope::empty());
-                if focus {
-                    let input = item.text_input(cx, ids!(text.rename));
-                    input.set_key_focus(cx);
-                    if let Some(mut input) = input.borrow_mut() { input.select_all(cx); }
-                    self.rename_focus = false;
-                }
-                let row_rect = item.area().rect(cx);
-                let clip_rect = item.view(cx, ids!(content_clip)).area().rect(cx);
-                let text_rect = item.view(cx, ids!(content_clip.text)).area().rect(cx);
-                if row_rect.size.x > 0.0 && text_rect.size.x > 0.0 {
-                    let right_reserved = ((row_rect.pos.x + row_rect.size.x) - (clip_rect.pos.x + clip_rect.size.x)).max(0.0);
-                    let raw_end = (text_rect.pos.x + text_rect.size.x + self.scroll_x) - row_rect.pos.x;
-                    let needed_w = raw_end + right_reserved + 8.0;
-                    self.item_widths.insert((row.key, false), needed_w);
-                    frame_max_w = frame_max_w.max(needed_w);
-                }
-                shown.rect = Some(row_rect);
-                shown.area = item.area();
+                    self.draw_feature_tree(cx, scope, &item, i, snap_tree_idx == Some(i))
+                } else {
+                    let item = list.item(cx, pos, id!(Row));
+                    self.draw_row(cx, &item, i)
+                };
+                frame_max_w = frame_max_w.max(width);
             }
         }
         self.live_items.clear();
@@ -2357,66 +2455,9 @@ impl Widget for FabPartsPanel {
         if let Some(state) = scope.data.get_mut::<AppState>() {
             state.ui.refresh_plate_keys(old_area, self.view.area());
         }
-        // the list scrolled down: a shadow along its top, under the toolbar; and when content
-        // overflows horizontally, an overlay scrollbar along its bottom edge.
         if !minimized && (!self.is_sidebar || !self.tree.is_empty()) {
-            let list = self.view.portal_list(cx, ids!(list));
-            let list_rect = list.area().rect(cx);
-            let (first_id, first_scroll) = (list.first_id(), list.scroll_position());
-            crate::ui::widgets::draw_scroll_shade(cx, &mut self.draw_shade, list_rect, first_id, first_scroll);
-            self.can_scroll_y = total_h > list_rect.size.y + 0.5 || first_id > 0 || first_scroll > 0.5;
-            if list_rect.size.x > 0.0 && list_rect.size.y > 0.0 {
-                let before_x = self.scroll_x_bar.get_scroll_pos();
-                cx.begin_turtle(Walk::abs_rect(list_rect), Layout::default());
-                let clamped_x = self.scroll_x_bar.draw_scroll_bar(
-                    cx,
-                    ScrollAxis::Horizontal,
-                    list_rect,
-                    dvec2(content_w, if self.can_scroll_y { total_h.max(list_rect.size.y + 1.0) } else { list_rect.size.y }),
-                );
-                cx.end_turtle();
-                if content_w <= list_rect.size.x + 0.5 {
-                    if self.scroll_x != 0.0 {
-                        self.scroll_x = 0.0;
-                        self.view.redraw(cx);
-                    }
-                } else if (clamped_x - before_x).abs() > 0.01 {
-                    self.scroll_x = clamped_x;
-                    self.view.redraw(cx);
-                }
-                if let Some((target_pos, indent_x)) = self.pending_reveal_x {
-                    if self.visible_rows.contains(&target_pos) || self.reveal_scroll.is_none() {
-                        self.pending_reveal_x = None;
-                        let max_x = (content_w - list_rect.size.x).max(0.0);
-                        let visible_text_w = (list_rect.size.x - 64.0).max(40.0);
-                        let target_x = if indent_x < self.scroll_x + 8.0 {
-                            Some((indent_x - 8.0).clamp(0.0, max_x))
-                        } else if indent_x + 96.0 > self.scroll_x + visible_text_w {
-                            Some((indent_x - 20.0).clamp(0.0, max_x))
-                        } else {
-                            None
-                        };
-                        if let Some(tx) = target_x.filter(|tx| (*tx - self.scroll_x).abs() > 0.5) {
-                            if let Some(anim) = &mut self.reveal_scroll {
-                                anim.x = Some((self.scroll_x, tx));
-                            } else {
-                                let cur_y = item_y.get(first_id).copied().unwrap_or(0.0) - first_scroll;
-                                self.reveal_scroll = Some(RevealScroll {
-                                    from_y: cur_y,
-                                    to_y: cur_y,
-                                    x: Some((self.scroll_x, tx)),
-                                    elapsed: 0.0,
-                                    last_time: None,
-                                });
-                                self.reveal_scroll_frame = cx.new_next_frame();
-                            }
-                        }
-                    }
-                }
-            }
+            self.draw_scroll_edges(cx, content_w, total_h);
         }
-        self.item_y = item_y;
-        self.item_h = item_h;
         DrawStep::done()
     }
 }
@@ -4037,6 +4078,44 @@ mod tree_tests {
         // 5. Mouse wheel (ScrollPhase::None) passes straight through with no buffering.
         assert_eq!(snap.filter(ScrollPhase::None, dvec2(12.0, 0.0), true, true), dvec2(12.0, 0.0));
         assert_eq!(snap.filter(ScrollPhase::None, dvec2(0.0, 18.0), true, true), dvec2(0.0, 18.0));
+    }
+
+    #[test]
+    fn a_frame_with_nothing_new_allocates_nothing() {
+        use crate::ui::code::FeatureRow;
+        use crate::ui::shell::tests::PartTest;
+
+        let mut test = PartTest::new(|vm| {
+            crate::ui::script_mod_kit(vm);
+            crate::print::trays::script_mod(vm);
+            crate::ui::code::script_mod(vm);
+            script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabPartsPanel{ width: 220 height: 320 } });
+            WidgetRef::script_from_value(vm, value)
+        });
+        {
+            let mut s = test.state.borrow_mut();
+            s.ui.screen = 1u64 << crate::ui::editors::Editor::Parts as u64;
+            for i in 0..40 {
+                let mut p = part(&format!("p{i}"), 0, &format!("Bracket {i}"));
+                p.object = format!("bracket_{i}/body");
+                s.plate.parts.push(p);
+            }
+            s.source.instance = "bracket_3".into();
+            s.source.install_features(vec![FeatureRow { id: "box".into(), named: true, verb: "Place".into(), ..Default::default() }]);
+        }
+        test.draw();
+        test.draw();
+        let state = test.state.borrow();
+        let mut panel = test.root.borrow_mut::<FabPartsPanel>().unwrap();
+        let mut listed = 0;
+        let n = crate::test_alloc::measured(|| {
+            panel.sync_tree(&mut test.cx, &state);
+            panel.list_items(&mut test.cx, &state, None);
+            panel.sync_rows(&mut test.cx, &state);
+            listed = panel.items.len();
+        });
+        assert_eq!((listed, n), (41, 0), "40 rows and a feature tree, and the allocations to list them again");
     }
 
     #[test]

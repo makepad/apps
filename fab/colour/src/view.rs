@@ -149,7 +149,7 @@ pub fn spread(d: &[f32]) -> (f32, f32) {
         return (0.0, 0.0);
     }
     let mut s = d.to_vec();
-    s.sort_by(|a, b| a.total_cmp(b));
+    s.sort_by(f32::total_cmp);
     (s.iter().sum::<f32>() / s.len() as f32, s[((s.len() - 1) as f64 * 0.95).round() as usize])
 }
 

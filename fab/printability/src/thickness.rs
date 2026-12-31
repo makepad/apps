@@ -232,7 +232,7 @@ fn patches(part: usize, mesh: &TriMesh, faces: &[(Vec3d, Vec3d, f64)], mm: &[f64
         patch.center = [centre.x, centre.y, centre.z];
         out.push(patch);
     }
-    out.sort_by(|a, b| a.min_mm.total_cmp(&b.min_mm).then(b.area_mm2.total_cmp(&a.area_mm2)));
+    out.sort_by(thinnest_first);
     Some(out)
 }
 
@@ -255,6 +255,11 @@ pub(crate) fn render_thickness_map(rm: &fab_plate::RenderMesh, cfg: ThicknessCon
         return ThicknessMap { degrees: Vec::new(), mm: Vec::new(), min_mm: None, min_at: None, patches: Vec::new() };
     }
     analyze_stoppable(0, &mesh, &Bvh::build(&mesh), cfg, false, &|| false).expect("nothing stops it")
+}
+
+/// The thinnest patch first, the larger of two as thin.
+pub(crate) fn thinnest_first(a: &ThinPatch, b: &ThinPatch) -> std::cmp::Ordering {
+    a.min_mm.total_cmp(&b.min_mm).then(b.area_mm2.total_cmp(&a.area_mm2))
 }
 
 #[cfg(test)]

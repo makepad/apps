@@ -462,7 +462,7 @@ impl Supports {
                     .map(|&o| (plan(heads[o].junction, j), o))
                     .filter(|&(d, o)| d <= s.share_plan && norm(sub(heads[o].junction, j)) <= s.share_reach)
                     .collect();
-                near.sort_by(|a, b| a.0.total_cmp(&b.0));
+                near.sort_by(nearest_first);
                 for (_, o) in near.into_iter().take(s.bridges - group.len()) {
                     taken[o] = true;
                     group.push(o);
@@ -586,7 +586,7 @@ impl Supports {
                     .map(|k| (plan(pillars[k].top, j), k))
                     .filter(|&(d, k)| d <= s.share_reach && norm(sub(pillars[k].top, j)) <= s.share_reach && width(&pillars[k], hang(&pillars[k]) + shares[h].0) <= s.base_radius)
                     .collect();
-                near.sort_by(|a, b| a.0.total_cmp(&b.0));
+                near.sort_by(nearest_first);
                 for &(_, k) in near.iter().take(4) {
                     if let Some(at) = landing(j, pillars[k].top, s) {
                         tries.push((i, h, k, at));
@@ -833,7 +833,7 @@ fn bridge_nearest(from: &[usize], heads: &[Head], pillars: &mut [Pillar], parts:
     for &h in from {
         let j = heads[h].junction;
         let mut near: Vec<(f64, usize)> = pillars.iter().enumerate().map(|(k, p)| (plan(p.top, j), k)).filter(|&(d, k)| d <= s.share_reach && norm(sub(pillars[k].top, j)) <= s.share_reach).collect();
-        near.sort_by(|a, b| a.0.total_cmp(&b.0));
+        near.sort_by(nearest_first);
         for &(_, k) in near.iter().take(4) {
             if let Some(at) = landing(j, pillars[k].top, s) {
                 tries.push((h, k, at));
@@ -1143,4 +1143,9 @@ impl Section for SupportSection {
             *o = self.distance(*q);
         }
     }
+}
+
+/// `(distance, index)`, the nearest first.
+fn nearest_first(a: &(f64, usize), b: &(f64, usize)) -> std::cmp::Ordering {
+    a.0.total_cmp(&b.0)
 }

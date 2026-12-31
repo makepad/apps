@@ -490,7 +490,7 @@ pub fn parse(text: &str) -> Result<Project, Vec<Diag>> {
             }),
             "settings" => setting_values(root, None).map(|v| {
                 project.settings.extend(v);
-                project.settings.sort_by(|a, b| a.0.cmp(&b.0));
+                project.settings.sort_by(by_key);
                 project.settings.dedup_by(|b, a| {
                     if a.0 == b.0 {
                         a.1 = b.1.clone();
@@ -569,7 +569,7 @@ fn setting_values(root: &lang::Root, field: Option<&str>) -> Result<Vec<(String,
         out.retain(|(key, _)| key != k);
         out.push((k.clone(), text));
     }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out.sort_by(by_key);
     Ok(out)
 }
 
@@ -773,7 +773,7 @@ fn placement(root: &lang::Root) -> Result<Placement, Diag> {
     if value(root, "settings").is_some() {
         p.settings = setting_values(root, Some("settings"))?;
     }
-    p.settings.sort_by(|a, b| a.0.cmp(&b.0));
+    p.settings.sort_by(by_key);
     p.drop = flag("drop", true)?;
     p.print = flag("print", true)?;
     p.show = flag("show", true)?;
@@ -1840,6 +1840,11 @@ pub fn same_setting(a: &str, b: &str) -> bool {
         (Some(x), Some(y)) => (x - y).abs() < 1e-9 && a.trim().ends_with('%') == b.trim().ends_with('%'),
         _ => false,
     }
+}
+
+/// Settings in order of their key.
+pub(crate) fn by_key(a: &(String, String), b: &(String, String)) -> std::cmp::Ordering {
+    a.0.cmp(&b.0)
 }
 
 #[cfg(test)]

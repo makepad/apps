@@ -309,7 +309,7 @@ pub fn evaluate_from(prev: Option<&Evaluated>, sources: &Sources, libs: &Libs, c
     let circuits = present.iter().copied().filter(|d| d.kind == DocKind::Circuit);
     let parts: Vec<&Doc> = present.iter().copied().filter(|d| d.kind == DocKind::Part).collect();
     let mut blocks: Vec<&Doc> = present.iter().copied().filter(|d| d.kind == DocKind::Blocks).collect();
-    blocks.sort_by(|a, b| a.name.cmp(&b.name));
+    blocks.sort_by(crate::source::by_name);
     let assets = sources.mesh_assets();
     for doc in circuits {
         if cancel.load(Ordering::Relaxed) {

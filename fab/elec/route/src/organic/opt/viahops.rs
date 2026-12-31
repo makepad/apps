@@ -2718,7 +2718,7 @@ pub fn run(board: &mut OBoard, opt: &ViaHopOptions, stats: &mut ViaHopStats, gua
                 ids.push(st.b.traces[t].id);
             }
         }
-        ids.sort_unstable_by(|a, b| a.cmp(b));
+        ids.sort_unstable();
         if round == 0 {
             st.s.candidates = ids.len() as i32;
             for &id in &ids {
@@ -2904,7 +2904,7 @@ pub fn run(board: &mut OBoard, opt: &ViaHopOptions, stats: &mut ViaHopStats, gua
                 ids.push(st.b.traces[t].id);
             }
         }
-        ids.sort_unstable_by(|a, b| a.cmp(b));
+        ids.sort_unstable();
         st.s.plane_tap_candidates = ids.len() as i32;
         for id in ids {
             st.rebuild();
@@ -2982,7 +2982,7 @@ pub fn run(board: &mut OBoard, opt: &ViaHopOptions, stats: &mut ViaHopStats, gua
                 ids.push(st.b.traces[t].id);
             }
         }
-        ids.sort_unstable_by(|a, b| a.cmp(b));
+        ids.sort_unstable();
         st.s.spike_candidates = ids.len() as i32;
         for id in ids {
             let Some(&idx) = st.id_to_idx.get(&id) else {

@@ -245,7 +245,7 @@ impl<'a> Model<'a> {
         if tr.points[n - 1].terminal_pad >= 0 { items[n - 2].push(-2); }
         for it in &mut items {
             // ADAPTED cpp:205: integer comparator; equal item ids tie, then unique.
-            it.sort_unstable_by(|a, b| a.cmp(b));
+            it.sort_unstable();
             it.dedup();
         }
         // ADAPTED cpp:208-209: the net's class sizes, resolved by the adapter.
@@ -263,7 +263,7 @@ impl<'a> Model<'a> {
             let add_range = |to: &mut Vec<i32>, lo: usize, hi: usize| {
                 for k in lo..hi { to.extend_from_slice(&items[k]); }
                 // ADAPTED cpp:225: integer comparator, equal ids tie, then unique.
-                to.sort_unstable_by(|a, b| a.cmp(b));
+                to.sort_unstable();
                 to.dedup();
             };
             add_range(&mut acc, from, legal[i]);
@@ -698,7 +698,7 @@ impl<'a> Model<'a> {
         let mut layers = Vec::new();
         for &u in &self.vias[v].units { if !layers.contains(&self.cur[u]) { layers.push(self.cur[u]); } }
         // ADAPTED cpp:697: same integer comparator, distinct layer indices (no ties).
-        layers.sort_unstable_by(|a, b| a.cmp(b));
+        layers.sort_unstable();
         path.push(v);
         for layer in layers {
             if self.work > self.work_stop { break; }
@@ -848,7 +848,7 @@ fn apply_layers(b: &mut OBoard, m: &Model<'_>, dead: &mut Vec<bool>) {
     for (t, mut list) in pieces {
         // ADAPTED cpp:876: same lexicographic (first node, layer) comparator;
         // distinct piece starts, no ties.
-        list.sort_unstable_by(|a, b| a.cmp(b));
+        list.sort_unstable();
         let layer_at = |node: usize| {
             let mut l = list[0].1;
             for &(lo, layer) in &list { if lo <= node { l = layer; } }
@@ -860,7 +860,7 @@ fn apply_layers(b: &mut OBoard, m: &Model<'_>, dead: &mut Vec<bool>) {
         };
         let mut nodes = cut.clone();
         // ADAPTED cpp:890: same integer comparator; each site is unique, no ties.
-        nodes.sort_unstable_by(|a, b| a.cmp(b));
+        nodes.sort_unstable();
         let proto = b.traces[t].clone();
         let pts = &proto.points;
         let mut remap = vec![(0, proto.id)];

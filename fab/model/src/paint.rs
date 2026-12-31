@@ -547,7 +547,7 @@ fn region_settings(root: &Root) -> Result<RegionSettings, String> {
     if out.is_empty() {
         return Err(format!("give it a setting ({}): {SETTINGS_HOW}", keys()));
     }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out.sort_by(crate::project::by_key);
     Ok(out)
 }
 

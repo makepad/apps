@@ -4043,7 +4043,7 @@ impl Sketch {
                         .iter()
                         .map(|s| Self::loft_section_in_plane(s, base_plane).1)
                         .collect();
-                    heights.sort_by(|a, b| a.total_cmp(b));
+                    heights.sort_by(f64::total_cmp);
                     let coplanar_open = all_open && of.len() == 2 && (heights[0] - heights[1]).abs() < 1e-4;
                     if !coplanar_open && heights.windows(2).any(|w| (w[0] - w[1]).abs() < 1e-4) {
                         return Err("Loft: move one spline to a different height along the plane normal (or select two open splines to span a flat sheet)".into());
@@ -4918,265 +4918,16 @@ impl Sketch {
         out.push_str("// The plate view draws the splines; the sketch tool writes this script.\n");
         out.push_str(HELPERS);
         for s in &self.splines {
-            if let Some(shape) = &s.shape {
-                out.push_str(&format!("// shape {}: {}\n", s.name, shape));
-            }
-            if let Some(plane) = s.plane {
-                out.push_str(&format!("// plane {}: {}\n", s.name, plane.to_text()));
-            }
-            if let Some(proj) = &s.project {
-                out.push_str(&format!("// project {}: {}\n", s.name, proj.to_text()));
-            }
-            if has_custom_handles(&s.handles, s.smooth) {
-                let hs: Vec<String> = (0..s.points.len())
-                    .map(|i| {
-                        let [turn, scale] = vertex_handle(&s.handles, i, s.smooth);
-                        let t = (turn * 10.0).round() / 10.0;
-                        let sc = (scale * 1000.0).round() / 1000.0;
-                        let t = if t.abs() < 1e-9 { 0.0 } else { t };
-                        let sc = if sc.abs() < 1e-9 { 0.0 } else { sc };
-                        format!("{t},{sc}")
-                    })
-                    .collect();
-                out.push_str(&format!("// handles {}: {}\n", s.name, hs.join(" ")));
-            }
-            out.push_str(&format!("let {} = {{points: [{}] z: {} smooth: {} closed: {}}}\n", s.name, pts(&s.points), mm(s.z), s.smooth, s.closed));
+            push_spline(&mut out, s);
         }
         for solid in &self.solids {
-            let n = &solid.name;
-            let tag = match &solid.make {
-                Make::Loft { .. } => "loft".to_string(),
-                Make::Extrude { .. } => "extrude".to_string(),
-                Make::ExtrudeRegion { .. } => "region".to_string(),
-                Make::Lathe { .. } => "lathe".to_string(),
-                Make::Sweep { .. } => "sweep".to_string(),
-                Make::Wall { .. } => "wall".to_string(),
-            };
-            let of = match &solid.make {
-                Make::ExtrudeRegion { z, .. } => mm(*z),
-                _ => solid.make.splines().join(" "),
-            };
-            let bevel_style = |top_chamfer: bool, bottom_chamfer: bool| match (top_chamfer, bottom_chamfer) {
-                (false, false) => "round",
-                (true, true) => "chamfer",
-                (true, false) => "chamfer/round",
-                (false, true) => "round/chamfer",
-            };
-            let extra = match &solid.make {
-                Make::Loft { top_chamfer, bottom_chamfer, wall, .. } => {
-                    let mut s = format!(" {}", bevel_style(*top_chamfer, *bottom_chamfer));
-                    if let Some(w) = wall {
-                        s.push_str(&format!(
-                            " wall {} {} {}",
-                            mm(w.thickness),
-                            if w.outward { "out" } else { "in" },
-                            if w.sheet { "sheet" } else { "solid" },
-                        ));
-                    }
-                    s
-                }
-                Make::Extrude { top_chamfer, bottom_chamfer, taper, twist, .. }
-                | Make::ExtrudeRegion { top_chamfer, bottom_chamfer, taper, twist, .. } => {
-                    let style = bevel_style(*top_chamfer, *bottom_chamfer);
-                    let tp = format_taper_token(*taper);
-                    if twist.abs() > 1e-6 {
-                        let tw = (twist * 1000.0).round() / 1000.0;
-                        format!(" {style} {tp} {tw}")
-                    } else {
-                        format!(" {style} {tp}")
-                    }
-                }
-                Make::Lathe { wall, .. } if wall.abs() >= 1e-4 => format!(" {}", mm(*wall)),
-                Make::Sweep { .. } => " profile-path".to_string(),
-                Make::Wall { height, thickness, outward, sheet, taper, .. } => format!(" {} {} {} {} {}", mm(*height), mm(*thickness), if *outward { "out" } else { "in" }, if *sheet { "sheet" } else { "solid" }, format_taper_token(*taper)),
-                _ => String::new(),
-            };
-            if let Make::Sweep { path_3d, .. } = &solid.make {
-                if !path_3d.is_empty() {
-                    let pts_str: Vec<String> = path_3d
-                        .iter()
-                        .map(|p| {
-                            let r = |v: f64| {
-                                let x = (v * 1000.0).round() / 1000.0;
-                                if x.abs() < 1e-9 { 0.0 } else { x }
-                            };
-                            format!("{},{},{}", r(p[0]), r(p[1]), r(p[2]))
-                        })
-                        .collect();
-                    out.push_str(&format!("// sweep_path {n}: {}\n", pts_str.join(" ")));
-                }
-            }
-            out.push_str(&format!("// {tag}: {of}{extra} => {n}\n"));
-            if let Make::Loft { of, top, bottom, top_chamfer, bottom_chamfer, wall: None } = &solid.make {
-                let raw_secs: Vec<&Spline> = of.iter().filter_map(|s| self.spline(s)).collect();
-                let parallel = Self::loft_sections_parallel(&raw_secs);
-                let base_plane = self.solid_plane(&solid.make);
-                let span_of = |sp: &Spline| {
-                    let (lo, hi) = sp.points.iter().fold(([f64::MAX; 2], [f64::MIN; 2]), |(lo, hi), p| {
-                        ([lo[0].min(p[0]), lo[1].min(p[1])], [hi[0].max(p[0]), hi[1].max(p[1])])
-                    });
-                    (hi[0] - lo[0]).min(hi[1] - lo[1]).max(0.2)
-                };
-                let (lo_sp, hi_sp, height) = if parallel {
-                    let mut secs: Vec<(&Spline, f64)> = raw_secs
-                        .iter()
-                        .map(|&sp| (sp, Self::loft_section_in_plane(sp, base_plane).1))
-                        .collect();
-                    secs.sort_by(|a, b| a.1.total_cmp(&b.1));
-                    let (lo, hi) = (secs.first().copied(), secs.last().copied());
-                    let h = match (lo, hi) {
-                        (Some((_, za)), Some((_, zb))) => (zb - za).abs().max(0.2),
-                        _ => 10.0,
-                    };
-                    (lo.map(|(s, _)| s), hi.map(|(s, _)| s), h)
-                } else {
-                    let lo = raw_secs.first().copied();
-                    let hi = raw_secs.last().copied();
-                    let h = match (lo, hi) {
-                        (Some(a), Some(b)) => dist3_sq(a.point_3d(a.centre(), 0.0), b.point_3d(b.centre(), 0.0)).sqrt().max(0.2),
-                        _ => 10.0,
-                    };
-                    (lo, hi, h)
-                };
-                let most_top = (height * 0.4).min(hi_sp.map_or(10.0, span_of) * 0.4).max(0.1);
-                let most_bottom = (height * 0.4).min(lo_sp.map_or(10.0, span_of) * 0.4).max(0.1);
-                let (top_v, bot_v) = (top.min(most_top), bottom.min(most_bottom));
-                let signed = |v: f64, ch: bool| if ch && v > 0.0 { -v } else { v };
-                let len = |v: f64| if mm(v) == "0" { "0mm".to_string() } else { mm(v) };
-                out.push_str(&format!("let {n}_top = param({}, min: -{}, max: {}, label: \"Top bevel\", group: \"{n}\")\n", len(signed(top_v, *top_chamfer)), len(most_top), len(most_top)));
-                out.push_str(&format!("let {n}_bottom = param({}, min: -{}, max: {}, label: \"Bottom bevel\", group: \"{n}\")\n", len(signed(bot_v, *bottom_chamfer)), len(most_bottom), len(most_bottom)));
-                out.push_str(&format!("let {n}_body = {}\n", self.builder(&solid.make)));
-                out.push_str(&format!("let {n}_up = if {n}_top > 0 {{ m.brep.fillet({n}_body, {n}_top, {{edges: {{top: true}}}}) }} else {{ if {n}_top < 0 {{ m.brep.chamfer({n}_body, 0mm - {n}_top, {{edges: {{top: true}}}}) }} else {{ {n}_body }} }}\n"));
-                let post = self.post_ops_for(n);
-                let done_lhs = post.map_or_else(|| format!("{n}_done"), |(b, _)| b.to_string());
-                if let Some(pl) = base_plane {
-                    out.push_str(&format!("let {n}_bot = if {n}_bottom > 0 {{ m.brep.fillet({n}_up, {n}_bottom, {{edges: {{bottom: true}}}}) }} else {{ if {n}_bottom < 0 {{ m.brep.chamfer({n}_up, 0mm - {n}_bottom, {{edges: {{bottom: true}}}}) }} else {{ {n}_up }} }}\n"));
-                    out.push_str(&format!("let {done_lhs} = {}\n", place_on_plane(&format!("{n}_bot"), pl)));
-                } else {
-                    out.push_str(&format!("let {done_lhs} = if {n}_bottom > 0 {{ m.brep.fillet({n}_up, {n}_bottom, {{edges: {{bottom: true}}}}) }} else {{ if {n}_bottom < 0 {{ m.brep.chamfer({n}_up, 0mm - {n}_bottom, {{edges: {{bottom: true}}}}) }} else {{ m.brep.place({n}_up, {{}}) }} }}\n"));
-                }
-                if let Some((_, body)) = post {
-                    out.push_str(body);
-                    if !body.ends_with('\n') {
-                        out.push('\n');
-                    }
-                }
-                out.push_str(&format!("object({n}_done, name: \"{n}\")\n"));
-                continue;
-            }
-            if let Make::ExtrudeRegion { z, outer, holes, height, top, bottom, top_chamfer, bottom_chamfer, taper, .. } = &solid.make {
-                out.push_str(&format!("// region_outer {n}: {}\n", pts(outer)));
-                for h in holes {
-                    out.push_str(&format!("// region_hole {n}: {}\n", pts(h)));
-                }
-                let c = points_centre(outer);
-                let edge = outer.iter().copied().fold([f64::MIN, 0.0], |a, p| if p[0] > a[0] { p } else { a });
-                let (lo, hi) = outer.iter().fold(([f64::MAX; 2], [f64::MIN; 2]), |(lo, hi), p| ([lo[0].min(p[0]), lo[1].min(p[1])], [hi[0].max(p[0]), hi[1].max(p[1])]));
-                let min_span = (hi[0] - lo[0]).min(hi[1] - lo[1]);
-                let h_abs = height.abs();
-                let most_top = (h_abs * 0.4).min(min_span * taper[0].min(taper[1]) * 0.4).max(0.1);
-                let most_bottom = (h_abs * 0.4).min(min_span * 0.4).max(0.1);
-                let (top, bottom) = (top.min(most_top), bottom.min(most_bottom));
-                let signed = |v: f64, ch: bool| if ch && v > 0.0 { -v } else { v };
-                let len = |v: f64| if mm(v) == "0" { "0mm".to_string() } else { mm(v) };
-                let z_s = len(*z);
-                out.push_str(&format!("let {n}_height = param({}, min: -400mm, max: 400mm, label: \"Height\", group: \"{n}\")\n", mm(*height)));
-                out.push_str(&format!("let {n}_h = if {n}_height < 0 {{ 0mm - {n}_height }} else {{ {n}_height }}\n"));
-                out.push_str(&format!("let {n}_z0 = if {n}_height < 0 {{ {z_s} + {n}_height }} else {{ {z_s} }}\n"));
-                out.push_str(&format!("let {n}_top = param({}, min: -{}, max: {}, label: \"Top bevel\", group: \"{n}\")\n", len(signed(top, *top_chamfer)), len(most_top), len(most_top)));
-                out.push_str(&format!("let {n}_bottom = param({}, min: -{}, max: {}, label: \"Bottom bevel\", group: \"{n}\")\n", len(signed(bottom, *bottom_chamfer)), len(most_bottom), len(most_bottom)));
-                out.push_str(&format!("let {n}_body = {}\n", self.builder(&solid.make).replace("ABS_HEIGHT", &format!("{n}_h")).replace("BASE_Z", &format!("{n}_z0"))));
-                out.push_str(&format!("let {n}_up = if {n}_top > 0 {{ m.brep.fillet({n}_body, {n}_top, {{edges: {{top: true}}}}) }} else {{ if {n}_top < 0 {{ m.brep.chamfer({n}_body, 0mm - {n}_top, {{edges: {{top: true}}}}) }} else {{ {n}_body }} }}\n"));
-                let post = self.post_ops_for(n);
-                let done_lhs = post.map_or_else(|| format!("{n}_done"), |(b, _)| b.to_string());
-                out.push_str(&format!("let {done_lhs} = if {n}_bottom > 0 {{ m.brep.fillet({n}_up, {n}_bottom, {{edges: {{bottom: true}}}}) }} else {{ if {n}_bottom < 0 {{ m.brep.chamfer({n}_up, 0mm - {n}_bottom, {{edges: {{bottom: true}}}}) }} else {{ m.brep.place({n}_up, {{}}) }} }}\n"));
-                if let Some((_, body)) = post {
-                    out.push_str(body);
-                    if !body.ends_with('\n') {
-                        out.push('\n');
-                    }
-                }
-                let (cx, cy, ex, ey) = (mm(c[0]), mm(-c[1]), mm(edge[0]), mm(-edge[1]));
-                out.push_str(&format!("handle({n}_height, Arrow{{from: [{cx}, {z_s}, {cy}] to: [{cx}, {z_s} + {n}_height, {cy}]}})\n"));
-                out.push_str(&format!("let {n}_top_from = if {n}_top < 0 {{ {n}_z0 + {n}_h - {n}_top + 1mm }} else {{ {n}_z0 + {n}_h + 1mm }}\n"));
-                out.push_str(&format!("let {n}_bottom_from = if {n}_bottom < 0 {{ {n}_z0 + {n}_bottom - 1mm }} else {{ {n}_z0 - 1mm }}\n"));
-                out.push_str(&format!("handle({n}_top, Arrow{{from: [{ex}, {n}_top_from, {ey}] to: [{ex}, {n}_z0 + {n}_h - {n}_top, {ey}]}})\n"));
-                out.push_str(&format!("handle({n}_bottom, Arrow{{from: [{ex}, {n}_bottom_from, {ey}] to: [{ex}, {n}_z0 + {n}_bottom, {ey}]}})\n"));
-                out.push_str(&format!("object({n}_done, name: \"{n}\")\n"));
-                continue;
-            }
+            push_solid_note(&mut out, solid);
             match (&solid.make, solid.make.splines().first().and_then(|s| self.spline(s))) {
-                // an extrusion: its height and bevels as params, each with a handle (from its
-                // middle along signed height; down from the top and up from the bottom at its rightmost point)
-                (Make::Extrude { of: s, height, top, bottom, top_chamfer, bottom_chamfer, taper, .. }, Some(sp)) => {
-                    let c = sp.centre();
-                    let edge = sp.points.iter().copied().fold([f64::MIN, 0.0], |a, p| if p[0] > a[0] { p } else { a });
-                    let (lo, hi) = sp.points.iter().fold(([f64::MAX; 2], [f64::MIN; 2]), |(lo, hi), p| ([lo[0].min(p[0]), lo[1].min(p[1])], [hi[0].max(p[0]), hi[1].max(p[1])]));
-                    let span_cap = |scale: [f64; 2]| -> f64 {
-                        if let Some(t) = sp.shape.as_deref().and_then(parse_text_shape) {
-                            (t.size.abs() * 0.12).max(0.2)
-                        } else if let Some(cap) = sp.shape.as_deref().and_then(|text| {
-                            let mut w = text.split_whitespace();
-                            let kind = w.next()?;
-                            let nums: Vec<f64> = w.map(|v| v.parse().ok()).collect::<Option<_>>()?;
-                            let [_cx, _cy, sx, sy, ..] = nums[..] else { return None };
-                            match kind {
-                                "circle" => {
-                                    let rx = sx.abs() * scale[0];
-                                    let ry = (if sy > 1e-6 { sy.abs() } else { sx.abs() }) * scale[1];
-                                    Some(ellipse_bevel_limit(rx, ry))
-                                }
-                                "rect" => Some((sx.abs() * scale[0]).min(sy.abs() * scale[1]) * 0.4),
-                                _ => None,
-                            }
-                        }) {
-                            cap
-                        } else {
-                            (hi[0] - lo[0]).min(hi[1] - lo[1]) * scale[0].min(scale[1]) * 0.4
-                        }
-                    };
-                    let h_abs = height.abs();
-                    let most_top = (h_abs * 0.4).min(span_cap(*taper)).max(0.1);
-                    let most_bottom = (h_abs * 0.4).min(span_cap([1.0, 1.0])).max(0.1);
-                    let (top, bottom) = (&top.min(most_top), &bottom.min(most_bottom));
-                    let signed = |v: f64, ch: bool| if ch && v > 0.0 { -v } else { v };
-                    out.push_str(&format!("let {n}_height = param({}, min: -400mm, max: 400mm, label: \"Height\", group: \"{n}\")\n", mm(*height)));
-                    out.push_str(&format!("let {n}_h = if {n}_height < 0 {{ 0mm - {n}_height }} else {{ {n}_height }}\n"));
-                    out.push_str(&format!("let {n}_z0 = if {n}_height < 0 {{ {s}.z + {n}_height }} else {{ {s}.z }}\n"));
-                    let len = |v: f64| if mm(v) == "0" { "0mm".to_string() } else { mm(v) };
-                    out.push_str(&format!("let {n}_top = param({}, min: -{}, max: {}, label: \"Top bevel\", group: \"{n}\")\n", len(signed(*top, *top_chamfer)), len(most_top), len(most_top)));
-                    out.push_str(&format!("let {n}_bottom = param({}, min: -{}, max: {}, label: \"Bottom bevel\", group: \"{n}\")\n", len(signed(*bottom, *bottom_chamfer)), len(most_bottom), len(most_bottom)));
-                    out.push_str(&format!("let {n}_body = {}\n", self.builder(&solid.make).replace("ABS_HEIGHT", &format!("{n}_h")).replace("BASE_Z", &format!("{n}_z0"))));
-                    out.push_str(&format!("let {n}_up = if {n}_top > 0 {{ m.brep.fillet({n}_body, {n}_top, {{edges: {{top: true}}}}) }} else {{ if {n}_top < 0 {{ m.brep.chamfer({n}_body, 0mm - {n}_top, {{edges: {{top: true}}}}) }} else {{ {n}_body }} }}\n"));
-                    let post = self.post_ops_for(n);
-                    let done_lhs = post.map_or_else(|| format!("{n}_done"), |(b, _)| b.to_string());
-                    if let Some(pl) = sp.plane {
-                        out.push_str(&format!("let {n}_bot = if {n}_bottom > 0 {{ m.brep.fillet({n}_up, {n}_bottom, {{edges: {{bottom: true}}}}) }} else {{ if {n}_bottom < 0 {{ m.brep.chamfer({n}_up, 0mm - {n}_bottom, {{edges: {{bottom: true}}}}) }} else {{ {n}_up }} }}\n"));
-                        out.push_str(&format!("let {done_lhs} = {}\n", place_on_plane(&format!("{n}_bot"), pl)));
-                        if let Some((_, body)) = post {
-                            out.push_str(body);
-                            if !body.ends_with('\n') {
-                                out.push('\n');
-                            }
-                        }
-                    } else {
-                        out.push_str(&format!("let {done_lhs} = if {n}_bottom > 0 {{ m.brep.fillet({n}_up, {n}_bottom, {{edges: {{bottom: true}}}}) }} else {{ if {n}_bottom < 0 {{ m.brep.chamfer({n}_up, 0mm - {n}_bottom, {{edges: {{bottom: true}}}}) }} else {{ m.brep.place({n}_up, {{}}) }} }}\n"));
-                        if let Some((_, body)) = post {
-                            out.push_str(body);
-                            if !body.ends_with('\n') {
-                                out.push('\n');
-                            }
-                        }
-                        let (cx, cy, ex, ey) = (mm(c[0]), mm(-c[1]), mm(edge[0]), mm(-edge[1]));
-                        out.push_str(&format!("handle({n}_height, Arrow{{from: [{cx}, {s}.z, {cy}] to: [{cx}, {s}.z + {n}_height, {cy}]}})\n"));
-                        out.push_str(&format!("let {n}_top_from = if {n}_top < 0 {{ {n}_z0 + {n}_h - {n}_top + 1mm }} else {{ {n}_z0 + {n}_h + 1mm }}\n"));
-                        out.push_str(&format!("let {n}_bottom_from = if {n}_bottom < 0 {{ {n}_z0 + {n}_bottom - 1mm }} else {{ {n}_z0 - 1mm }}\n"));
-                        out.push_str(&format!("handle({n}_top, Arrow{{from: [{ex}, {n}_top_from, {ey}] to: [{ex}, {n}_z0 + {n}_h - {n}_top, {ey}]}})\n"));
-                        out.push_str(&format!("handle({n}_bottom, Arrow{{from: [{ex}, {n}_bottom_from, {ey}] to: [{ex}, {n}_z0 + {n}_bottom, {ey}]}})\n"));
-                    }
-                    out.push_str(&format!("object({n}_done, name: \"{n}\")\n"));
-                }
+                (Make::Loft { wall: None, .. }, _) => self.push_loft(&mut out, solid),
+                (Make::ExtrudeRegion { .. }, _) => self.push_region(&mut out, solid),
+                (Make::Extrude { .. }, Some(sp)) => self.push_extrusion(&mut out, solid, sp),
                 _ => {
+                    let n = &solid.name;
                     let built = self.builder(&solid.make);
                     let placed = match self.solid_plane(&solid.make) {
                         Some(pl) => place_on_plane(&built, pl),
@@ -5186,25 +4937,150 @@ impl Sketch {
                     let lhs = post.map_or(n.as_str(), |(b, _)| b);
                     out.push_str(&format!("let {lhs} = {placed}\n"));
                     if let Some((_, body)) = post {
-                        out.push_str(body);
-                        if !body.ends_with('\n') {
-                            out.push('\n');
-                        }
+                        push_ended(&mut out, body);
                     }
                     out.push_str(&format!("object({n})\n"));
                 }
             }
         }
         for stmt in &self.tail {
-            if decode_post_ops(stmt).is_some() {
-                continue;
-            }
-            out.push_str(stmt);
-            if !stmt.ends_with('\n') {
-                out.push('\n');
+            if decode_post_ops(stmt).is_none() {
+                push_ended(&mut out, stmt);
             }
         }
         out
+    }
+
+    /// A loft's params, body and bevels.
+    fn push_loft(&self, out: &mut String, solid: &Solid) {
+        let n = &solid.name;
+        let Make::Loft { of, top, bottom, top_chamfer, bottom_chamfer, .. } = &solid.make else { return };
+        let raw_secs: Vec<&Spline> = of.iter().filter_map(|s| self.spline(s)).collect();
+        let parallel = Self::loft_sections_parallel(&raw_secs);
+        let base_plane = self.solid_plane(&solid.make);
+        let span_of = |sp: &Spline| {
+            let (lo, hi) = sp.points.iter().fold(([f64::MAX; 2], [f64::MIN; 2]), |(lo, hi), p| {
+                ([lo[0].min(p[0]), lo[1].min(p[1])], [hi[0].max(p[0]), hi[1].max(p[1])])
+            });
+            (hi[0] - lo[0]).min(hi[1] - lo[1]).max(0.2)
+        };
+        let (lo_sp, hi_sp, height) = if parallel {
+            let mut secs: Vec<(&Spline, f64)> = raw_secs
+                .iter()
+                .map(|&sp| (sp, Self::loft_section_in_plane(sp, base_plane).1))
+                .collect();
+            secs.sort_by(|a, b| a.1.total_cmp(&b.1));
+            let (lo, hi) = (secs.first().copied(), secs.last().copied());
+            let h = match (lo, hi) {
+                (Some((_, za)), Some((_, zb))) => (zb - za).abs().max(0.2),
+                _ => 10.0,
+            };
+            (lo.map(|(s, _)| s), hi.map(|(s, _)| s), h)
+        } else {
+            let lo = raw_secs.first().copied();
+            let hi = raw_secs.last().copied();
+            let h = match (lo, hi) {
+                (Some(a), Some(b)) => dist3_sq(a.point_3d(a.centre(), 0.0), b.point_3d(b.centre(), 0.0)).sqrt().max(0.2),
+                _ => 10.0,
+            };
+            (lo, hi, h)
+        };
+        let most_top = (height * 0.4).min(hi_sp.map_or(10.0, span_of) * 0.4).max(0.1);
+        let most_bottom = (height * 0.4).min(lo_sp.map_or(10.0, span_of) * 0.4).max(0.1);
+        let (top_v, bot_v) = (top.min(most_top), bottom.min(most_bottom));
+        push_bevel_params(out, n, (top_v, *top_chamfer, most_top), (bot_v, *bottom_chamfer, most_bottom));
+        out.push_str(&format!("let {n}_body = {}\n", self.builder(&solid.make)));
+        self.push_beveled(out, n, base_plane);
+        out.push_str(&format!("object({n}_done, name: \"{n}\")\n"));
+    }
+
+    /// A region's extrusion: its outlines, its height and bevels as params with their handles.
+    fn push_region(&self, out: &mut String, solid: &Solid) {
+        let n = &solid.name;
+        let Make::ExtrudeRegion { z, outer, holes, height, top, bottom, top_chamfer, bottom_chamfer, taper, .. } = &solid.make else { return };
+        out.push_str(&format!("// region_outer {n}: {}\n", pts(outer)));
+        for h in holes {
+            out.push_str(&format!("// region_hole {n}: {}\n", pts(h)));
+        }
+        let c = points_centre(outer);
+        let edge = outer.iter().copied().fold([f64::MIN, 0.0], |a, p| if p[0] > a[0] { p } else { a });
+        let (lo, hi) = outer.iter().fold(([f64::MAX; 2], [f64::MIN; 2]), |(lo, hi), p| ([lo[0].min(p[0]), lo[1].min(p[1])], [hi[0].max(p[0]), hi[1].max(p[1])]));
+        let min_span = (hi[0] - lo[0]).min(hi[1] - lo[1]);
+        let h_abs = height.abs();
+        let most_top = (h_abs * 0.4).min(min_span * taper[0].min(taper[1]) * 0.4).max(0.1);
+        let most_bottom = (h_abs * 0.4).min(min_span * 0.4).max(0.1);
+        let (top, bottom) = (top.min(most_top), bottom.min(most_bottom));
+        let z_s = mm_len(*z);
+        push_height_param(out, n, *height, &z_s);
+        push_bevel_params(out, n, (top, *top_chamfer, most_top), (bottom, *bottom_chamfer, most_bottom));
+        out.push_str(&format!("let {n}_body = {}\n", self.builder(&solid.make).replace("ABS_HEIGHT", &format!("{n}_h")).replace("BASE_Z", &format!("{n}_z0"))));
+        self.push_beveled(out, n, None);
+        push_extrusion_handles(out, n, &z_s, c, edge);
+        out.push_str(&format!("object({n}_done, name: \"{n}\")\n"));
+    }
+
+    /// An extrusion of the spline `sp`: its height and bevels as params, each with a handle (from
+    /// its middle along signed height; down from the top and up from the bottom at its rightmost
+    /// point) unless it stands on a plane of its own.
+    fn push_extrusion(&self, out: &mut String, solid: &Solid, sp: &Spline) {
+        let n = &solid.name;
+        let Make::Extrude { of: s, height, top, bottom, top_chamfer, bottom_chamfer, taper, .. } = &solid.make else { return };
+        let c = sp.centre();
+        let edge = sp.points.iter().copied().fold([f64::MIN, 0.0], |a, p| if p[0] > a[0] { p } else { a });
+        let (lo, hi) = sp.points.iter().fold(([f64::MAX; 2], [f64::MIN; 2]), |(lo, hi), p| ([lo[0].min(p[0]), lo[1].min(p[1])], [hi[0].max(p[0]), hi[1].max(p[1])]));
+        let span_cap = |scale: [f64; 2]| -> f64 {
+            if let Some(t) = sp.shape.as_deref().and_then(parse_text_shape) {
+                (t.size.abs() * 0.12).max(0.2)
+            } else if let Some(cap) = sp.shape.as_deref().and_then(|text| {
+                let mut w = text.split_whitespace();
+                let kind = w.next()?;
+                let nums: Vec<f64> = w.map(|v| v.parse().ok()).collect::<Option<_>>()?;
+                let [_cx, _cy, sx, sy, ..] = nums[..] else { return None };
+                match kind {
+                    "circle" => {
+                        let rx = sx.abs() * scale[0];
+                        let ry = (if sy > 1e-6 { sy.abs() } else { sx.abs() }) * scale[1];
+                        Some(ellipse_bevel_limit(rx, ry))
+                    }
+                    "rect" => Some((sx.abs() * scale[0]).min(sy.abs() * scale[1]) * 0.4),
+                    _ => None,
+                }
+            }) {
+                cap
+            } else {
+                (hi[0] - lo[0]).min(hi[1] - lo[1]) * scale[0].min(scale[1]) * 0.4
+            }
+        };
+        let h_abs = height.abs();
+        let most_top = (h_abs * 0.4).min(span_cap(*taper)).max(0.1);
+        let most_bottom = (h_abs * 0.4).min(span_cap([1.0, 1.0])).max(0.1);
+        let (top, bottom) = (top.min(most_top), bottom.min(most_bottom));
+        let z_s = format!("{s}.z");
+        push_height_param(out, n, *height, &z_s);
+        push_bevel_params(out, n, (top, *top_chamfer, most_top), (bottom, *bottom_chamfer, most_bottom));
+        out.push_str(&format!("let {n}_body = {}\n", self.builder(&solid.make).replace("ABS_HEIGHT", &format!("{n}_h")).replace("BASE_Z", &format!("{n}_z0"))));
+        self.push_beveled(out, n, sp.plane);
+        if sp.plane.is_none() {
+            push_extrusion_handles(out, n, &z_s, c, edge);
+        }
+        out.push_str(&format!("object({n}_done, name: \"{n}\")\n"));
+    }
+
+    /// `n`'s body with its top and bottom bevels, put on `plane` when it has one, and the steps
+    /// kept after them.
+    fn push_beveled(&self, out: &mut String, n: &str, plane: Option<SketchPlane>) {
+        out.push_str(&format!("let {n}_up = if {n}_top > 0 {{ m.brep.fillet({n}_body, {n}_top, {{edges: {{top: true}}}}) }} else {{ if {n}_top < 0 {{ m.brep.chamfer({n}_body, 0mm - {n}_top, {{edges: {{top: true}}}}) }} else {{ {n}_body }} }}\n"));
+        let post = self.post_ops_for(n);
+        let done_lhs = post.map_or_else(|| format!("{n}_done"), |(b, _)| b.to_string());
+        if let Some(pl) = plane {
+            out.push_str(&format!("let {n}_bot = if {n}_bottom > 0 {{ m.brep.fillet({n}_up, {n}_bottom, {{edges: {{bottom: true}}}}) }} else {{ if {n}_bottom < 0 {{ m.brep.chamfer({n}_up, 0mm - {n}_bottom, {{edges: {{bottom: true}}}}) }} else {{ {n}_up }} }}\n"));
+            out.push_str(&format!("let {done_lhs} = {}\n", place_on_plane(&format!("{n}_bot"), pl)));
+        } else {
+            out.push_str(&format!("let {done_lhs} = if {n}_bottom > 0 {{ m.brep.fillet({n}_up, {n}_bottom, {{edges: {{bottom: true}}}}) }} else {{ if {n}_bottom < 0 {{ m.brep.chamfer({n}_up, 0mm - {n}_bottom, {{edges: {{bottom: true}}}}) }} else {{ m.brep.place({n}_up, {{}}) }} }}\n"));
+        }
+        if let Some((_, body)) = post {
+            push_ended(out, body);
+        }
     }
 
     /// The sketch `source` holds, if it is one the tool wrote (else None: the tool leaves it).
@@ -5224,22 +5100,11 @@ impl Sketch {
         let mut sweep_paths: std::collections::HashMap<String, Vec<[f64; 3]>> = std::collections::HashMap::new();
         // params the script declares (an extrusion's height and bevels): by name
         let mut params: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
-        let mut lines = source.lines().peekable();
+        let mut lines = source.lines();
         while let Some(raw) = lines.next() {
             let line = raw.trim();
             if is_preserved_stmt(line) {
-                let mut stmt = raw.trim_end().to_string();
-                let mut depth = brace_paren_delta(line);
-                while depth > 0 {
-                    if let Some(next_raw) = lines.next() {
-                        stmt.push('\n');
-                        stmt.push_str(next_raw.trim_end());
-                        depth += brace_paren_delta(next_raw);
-                    } else {
-                        break;
-                    }
-                }
-                sketch.tail.push(stmt);
+                sketch.tail.push(whole_stmt(raw, &mut lines));
                 continue;
             }
             // a shape's parameters: the line before its spline
@@ -5261,14 +5126,7 @@ impl Sketch {
             }
             // per-vertex shaping handles `[turn_deg, scale]`: the line before its spline
             if let Some((name, body)) = line.strip_prefix("// handles ").and_then(|l| l.split_once(": ")) {
-                let parsed: Option<Vec<[f64; 2]>> = body
-                    .split_whitespace()
-                    .map(|pair| {
-                        let (t, s) = pair.split_once(',')?;
-                        Some([t.parse::<f64>().ok()?, s.parse::<f64>().ok()?])
-                    })
-                    .collect();
-                if let Some(hs) = parsed {
+                if let Some(hs) = parse_handles(body) {
                     handles_note = Some((name.trim().to_string(), hs));
                 }
                 continue;
@@ -5286,111 +5144,19 @@ impl Sketch {
                 continue;
             }
             if let Some((name, body)) = line.strip_prefix("// sweep_path ").and_then(|l| l.split_once(": ")) {
-                let parsed: Option<Vec<[f64; 3]>> = body
-                    .split_whitespace()
-                    .map(|tok| {
-                        let mut it = tok.split(',');
-                        let x = it.next()?.parse::<f64>().ok()?;
-                        let y = it.next()?.parse::<f64>().ok()?;
-                        let z = it.next()?.parse::<f64>().ok()?;
-                        (x.is_finite() && y.is_finite() && z.is_finite()).then_some([x, y, z])
-                    })
-                    .collect();
-                if let Some(pts3) = parsed.filter(|v| v.len() >= 2) {
+                if let Some(pts3) = parse_way_3d(body) {
                     sweep_paths.insert(name.trim().to_string(), pts3);
                 }
                 continue;
             }
             // a solid's note: what it is made of, the line before it
             // (`=> name`: the solid it is of, written after its params; without, the next `let`)
-            if let Some(note) = line.strip_prefix("// ").and_then(|n| n.split_once(": ")) {
-                let (made, named) = match note.1.split_once(" => ") {
+            if let Some((kind, note)) = line.strip_prefix("// ").and_then(|n| n.split_once(": ")) {
+                let (made, named) = match note.split_once(" => ") {
                     Some((m, n)) => (m, Some(n.trim().to_string())),
-                    None => (note.1, None),
+                    None => (note, None),
                 };
-                let words: Vec<&str> = made.split_whitespace().collect();
-                let parse_style = |s: &str| match s {
-                    "chamfer" => Some((true, true)),
-                    "chamfer/round" => Some((true, false)),
-                    "round/chamfer" => Some((false, true)),
-                    "round" => Some((false, false)),
-                    _ => None,
-                };
-                let make = match (note.0, words.as_slice()) {
-                    ("loft", of) if !of.is_empty() => {
-                        let (rest, wall) = if of.len() >= 6 && of[of.len() - 4] == "wall" {
-                            if let (Some(thickness), true, true) = (
-                                num(of[of.len() - 3]),
-                                matches!(of[of.len() - 2], "out" | "in"),
-                                matches!(of[of.len() - 1], "sheet" | "solid"),
-                            ) {
-                                (
-                                    &of[..of.len() - 4],
-                                    Some(LoftWall {
-                                        thickness,
-                                        outward: of[of.len() - 2] == "out",
-                                        sheet: of[of.len() - 1] == "sheet",
-                                    }),
-                                )
-                            } else {
-                                (of, None)
-                            }
-                        } else {
-                            (of, None)
-                        };
-                        let (splines, (top_chamfer, bottom_chamfer)) = if rest.len() >= 2 {
-                            if let Some(st) = parse_style(rest[rest.len() - 1]) {
-                                (&rest[..rest.len() - 1], st)
-                            } else {
-                                (rest, (false, false))
-                            }
-                        } else {
-                            (rest, (false, false))
-                        };
-                        Some(Make::Loft {
-                            of: splines.iter().map(|s| s.to_string()).collect(),
-                            top: 0.0,
-                            bottom: 0.0,
-                            top_chamfer,
-                            bottom_chamfer,
-                            wall,
-                        })
-                    }
-                    ("extrude", [s, style, rest @ ..]) => {
-                        let (top_chamfer, bottom_chamfer) = parse_style(style).unwrap_or((false, false));
-                        Some(Make::Extrude {
-                            of: s.to_string(),
-                            height: num(style).unwrap_or(10.0),
-                            top: 0.0,
-                            bottom: 0.0,
-                            top_chamfer,
-                            bottom_chamfer,
-                            taper: rest.first().and_then(|t| parse_taper_token(t)).unwrap_or([1.0, 1.0]),
-                            twist: rest.get(1).and_then(|t| t.parse().ok()).unwrap_or(0.0),
-                        })
-                    }
-                    ("region", [z, style, rest @ ..]) => {
-                        let (top_chamfer, bottom_chamfer) = parse_style(style).unwrap_or((false, false));
-                        Some(Make::ExtrudeRegion {
-                            z: num(z)?,
-                            outer: Vec::new(),
-                            holes: Vec::new(),
-                            height: 10.0,
-                            top: 0.0,
-                            bottom: 0.0,
-                            top_chamfer,
-                            bottom_chamfer,
-                            taper: rest.first().and_then(|t| parse_taper_token(t)).unwrap_or([1.0, 1.0]),
-                            twist: rest.get(1).and_then(|t| t.parse().ok()).unwrap_or(0.0),
-                        })
-                    }
-                    ("lathe", [s]) => Some(Make::Lathe { of: s.to_string(), wall: 0.0 }),
-                    ("lathe", [s, w]) => Some(Make::Lathe { of: s.to_string(), wall: num(w)? }),
-                    ("wall", [of, rim, h, t, way, kind, rest @ ..]) => Some(Make::Wall { of: of.to_string(), rim: rim.to_string(), height: num(h)?, thickness: num(t)?, outward: *way == "out", sheet: *kind == "sheet", taper: rest.first().and_then(|t| parse_taper_token(t)).unwrap_or([1.0, 1.0]) }),
-                    ("sweep", [profile, path, "profile-path"]) => Some(Make::Sweep { profile: profile.to_string(), path: path.to_string(), path_3d: Vec::new() }),
-                    _ => None,
-                };
-                pending = make.map(|m| (m, named));
+                pending = parse_solid_note(kind, made)?.map(|m| (m, named));
                 pending_post = None;
                 continue;
             }
@@ -5398,23 +5164,13 @@ impl Sketch {
             if let Some(named) = line.strip_prefix("object(").and_then(|l| l.split_once("name: \"")).and_then(|(_, n)| n.split_once('"')).map(|(n, _)| n) {
                 if pending.as_ref().is_some_and(|(_, n)| n.as_deref() == Some(named)) {
                     let (mut make, _) = pending.take()?;
-                    let p = |k: &str| params.get(&format!("{named}_{k}")).copied();
                     match &mut make {
                         Make::Extrude { height, top, bottom, top_chamfer, bottom_chamfer, .. }
                         | Make::ExtrudeRegion { height, top, bottom, top_chamfer, bottom_chamfer, .. } => {
-                            *height = p("height").unwrap_or(*height);
-                            let (tv, bv) = (p("top").unwrap_or(0.0), p("bottom").unwrap_or(0.0));
-                            *top = tv.abs();
-                            *bottom = bv.abs();
-                            if tv < 0.0 { *top_chamfer = true; } else if tv > 0.0 { *top_chamfer = false; }
-                            if bv < 0.0 { *bottom_chamfer = true; } else if bv > 0.0 { *bottom_chamfer = false; }
+                            read_extrusion_params(&params, named, height, top, bottom, top_chamfer, bottom_chamfer);
                         }
                         Make::Loft { top, bottom, top_chamfer, bottom_chamfer, .. } => {
-                            let (tv, bv) = (p("top").unwrap_or(0.0), p("bottom").unwrap_or(0.0));
-                            *top = tv.abs();
-                            *bottom = bv.abs();
-                            if tv < 0.0 { *top_chamfer = true; } else if tv > 0.0 { *top_chamfer = false; }
-                            if bv < 0.0 { *bottom_chamfer = true; } else if bv > 0.0 { *bottom_chamfer = false; }
+                            read_bevel_params(&params, named, top, bottom, top_chamfer, bottom_chamfer);
                         }
                         _ => {}
                     }
@@ -5439,17 +5195,7 @@ impl Sketch {
                 continue;
             }
             let Some(rest) = line.strip_prefix("let ") else { continue };
-            let mut full_let = raw.trim_end().to_string();
-            let mut depth = brace_paren_delta(line);
-            while depth > 0 {
-                if let Some(next_raw) = lines.next() {
-                    full_let.push('\n');
-                    full_let.push_str(next_raw.trim_end());
-                    depth += brace_paren_delta(next_raw);
-                } else {
-                    break;
-                }
-            }
+            let full_let = whole_stmt(raw, &mut lines);
             let Some((name, value)) = rest.split_once(" = ") else { continue };
             let name = name.trim();
             if let Some(v) = value.strip_prefix("param(").and_then(|v| v.split(',').next()) {
@@ -5462,11 +5208,7 @@ impl Sketch {
                 let (pts, tail) = body.rsplit_once("] z: ")?;
                 let (z, flags) = tail.split_once(" smooth: ")?;
                 let (smooth, closed) = flags.split_once(" closed: ").unwrap_or((flags, "true"));
-                let points = pts.split("] [").map(|p| {
-                    let p = p.trim_matches(|c| c == '[' || c == ']');
-                    let (x, y) = p.split_once(',')?;
-                    Some([num(x)?, num(y)?])
-                }).collect::<Option<Vec<_>>>()?;
+                let points = parse_spline_points(pts)?;
                 let shape = shape.take().filter(|(n, _)| n == name).map(|(_, p)| p);
                 let plane = plane_note.take().filter(|(n, _)| n == name).map(|(_, pl)| pl);
                 let project = project_note.take().filter(|(n, _)| n == name).map(|(_, pr)| pr);
@@ -5514,21 +5256,7 @@ impl Sketch {
                     }
                     // an extrusion's height and bevels are its params' (a handle's drag sets them)
                     if let Make::Extrude { height, top, bottom, top_chamfer, bottom_chamfer, .. } = &mut make {
-                        let p = |k: &str| params.get(&format!("{name}_{k}")).copied();
-                        *height = p("height").unwrap_or(*height);
-                        let (tv, bv) = (p("top").unwrap_or(0.0), p("bottom").unwrap_or(0.0));
-                        *top = tv.abs();
-                        *bottom = bv.abs();
-                        if tv < 0.0 {
-                            *top_chamfer = true;
-                        } else if tv > 0.0 {
-                            *top_chamfer = false;
-                        }
-                        if bv < 0.0 {
-                            *bottom_chamfer = true;
-                        } else if bv > 0.0 {
-                            *bottom_chamfer = false;
-                        }
+                        read_extrusion_params(&params, name, height, top, bottom, top_chamfer, bottom_chamfer);
                     }
                     if let Make::Sweep { path_3d, .. } = &mut make {
                         *path_3d = sweep_paths.remove(name).unwrap_or_default();
@@ -5543,21 +5271,7 @@ impl Sketch {
                 }
                 // an extrusion's height and bevels are its params' (a handle's drag sets them)
                 if let Make::Extrude { height, top, bottom, top_chamfer, bottom_chamfer, .. } = &mut make {
-                    let p = |k: &str| params.get(&format!("{name}_{k}")).copied();
-                    *height = p("height").unwrap_or(*height);
-                    let (tv, bv) = (p("top").unwrap_or(0.0), p("bottom").unwrap_or(0.0));
-                    *top = tv.abs();
-                    *bottom = bv.abs();
-                    if tv < 0.0 {
-                        *top_chamfer = true;
-                    } else if tv > 0.0 {
-                        *top_chamfer = false;
-                    }
-                    if bv < 0.0 {
-                        *bottom_chamfer = true;
-                    } else if bv > 0.0 {
-                        *bottom_chamfer = false;
-                    }
+                    read_extrusion_params(&params, name, height, top, bottom, top_chamfer, bottom_chamfer);
                 }
                 sketch.solids.push(Solid { name: name.into(), make });
             }
@@ -5770,6 +5484,300 @@ impl Sketch {
             _ => Err(format!("'{solid_name}' is not an extrusion.")),
         }
     }
+}
+
+/// `text` appended with its line ended.
+fn push_ended(out: &mut String, text: &str) {
+    out.push_str(text);
+    if !text.ends_with('\n') {
+        out.push('\n');
+    }
+}
+
+/// A length in mm, with its unit even when it is zero.
+fn mm_len(v: f64) -> String {
+    let text = mm(v);
+    if text == "0" { "0mm".to_string() } else { text }
+}
+
+/// A spline's notes and its `let`.
+fn push_spline(out: &mut String, s: &Spline) {
+    if let Some(shape) = &s.shape {
+        out.push_str(&format!("// shape {}: {}\n", s.name, shape));
+    }
+    if let Some(plane) = s.plane {
+        out.push_str(&format!("// plane {}: {}\n", s.name, plane.to_text()));
+    }
+    if let Some(proj) = &s.project {
+        out.push_str(&format!("// project {}: {}\n", s.name, proj.to_text()));
+    }
+    if has_custom_handles(&s.handles, s.smooth) {
+        let hs: Vec<String> = (0..s.points.len())
+            .map(|i| {
+                let [turn, scale] = vertex_handle(&s.handles, i, s.smooth);
+                let t = (turn * 10.0).round() / 10.0;
+                let sc = (scale * 1000.0).round() / 1000.0;
+                let t = if t.abs() < 1e-9 { 0.0 } else { t };
+                let sc = if sc.abs() < 1e-9 { 0.0 } else { sc };
+                format!("{t},{sc}")
+            })
+            .collect();
+        out.push_str(&format!("// handles {}: {}\n", s.name, hs.join(" ")));
+    }
+    out.push_str(&format!("let {} = {{points: [{}] z: {} smooth: {} closed: {}}}\n", s.name, pts(&s.points), mm(s.z), s.smooth, s.closed));
+}
+
+/// A solid's sweep path, if any, and the note of what it is made of.
+fn push_solid_note(out: &mut String, solid: &Solid) {
+    let n = &solid.name;
+    let tag = match &solid.make {
+        Make::Loft { .. } => "loft".to_string(),
+        Make::Extrude { .. } => "extrude".to_string(),
+        Make::ExtrudeRegion { .. } => "region".to_string(),
+        Make::Lathe { .. } => "lathe".to_string(),
+        Make::Sweep { .. } => "sweep".to_string(),
+        Make::Wall { .. } => "wall".to_string(),
+    };
+    let of = match &solid.make {
+        Make::ExtrudeRegion { z, .. } => mm(*z),
+        _ => solid.make.splines().join(" "),
+    };
+    let bevel_style = |top_chamfer: bool, bottom_chamfer: bool| match (top_chamfer, bottom_chamfer) {
+        (false, false) => "round",
+        (true, true) => "chamfer",
+        (true, false) => "chamfer/round",
+        (false, true) => "round/chamfer",
+    };
+    let extra = match &solid.make {
+        Make::Loft { top_chamfer, bottom_chamfer, wall, .. } => {
+            let mut s = format!(" {}", bevel_style(*top_chamfer, *bottom_chamfer));
+            if let Some(w) = wall {
+                s.push_str(&format!(
+                    " wall {} {} {}",
+                    mm(w.thickness),
+                    if w.outward { "out" } else { "in" },
+                    if w.sheet { "sheet" } else { "solid" },
+                ));
+            }
+            s
+        }
+        Make::Extrude { top_chamfer, bottom_chamfer, taper, twist, .. }
+        | Make::ExtrudeRegion { top_chamfer, bottom_chamfer, taper, twist, .. } => {
+            let style = bevel_style(*top_chamfer, *bottom_chamfer);
+            let tp = format_taper_token(*taper);
+            if twist.abs() > 1e-6 {
+                let tw = (twist * 1000.0).round() / 1000.0;
+                format!(" {style} {tp} {tw}")
+            } else {
+                format!(" {style} {tp}")
+            }
+        }
+        Make::Lathe { wall, .. } if wall.abs() >= 1e-4 => format!(" {}", mm(*wall)),
+        Make::Sweep { .. } => " profile-path".to_string(),
+        Make::Wall { height, thickness, outward, sheet, taper, .. } => format!(" {} {} {} {} {}", mm(*height), mm(*thickness), if *outward { "out" } else { "in" }, if *sheet { "sheet" } else { "solid" }, format_taper_token(*taper)),
+        _ => String::new(),
+    };
+    if let Make::Sweep { path_3d, .. } = &solid.make {
+        if !path_3d.is_empty() {
+            let pts_str: Vec<String> = path_3d
+                .iter()
+                .map(|p| {
+                    let r = |v: f64| {
+                        let x = (v * 1000.0).round() / 1000.0;
+                        if x.abs() < 1e-9 { 0.0 } else { x }
+                    };
+                    format!("{},{},{}", r(p[0]), r(p[1]), r(p[2]))
+                })
+                .collect();
+            out.push_str(&format!("// sweep_path {n}: {}\n", pts_str.join(" ")));
+        }
+    }
+    out.push_str(&format!("// {tag}: {of}{extra} => {n}\n"));
+}
+
+/// Extrusion `n`'s signed height as a param, its size `n_h` and its lowest level `n_z0`, from the
+/// level `z`.
+fn push_height_param(out: &mut String, n: &str, height: f64, z: &str) {
+    out.push_str(&format!("let {n}_height = param({}, min: -400mm, max: 400mm, label: \"Height\", group: \"{n}\")\n", mm(height)));
+    out.push_str(&format!("let {n}_h = if {n}_height < 0 {{ 0mm - {n}_height }} else {{ {n}_height }}\n"));
+    out.push_str(&format!("let {n}_z0 = if {n}_height < 0 {{ {z} + {n}_height }} else {{ {z} }}\n"));
+}
+
+/// `n`'s top and bottom bevels as params: each `(size, is chamfer, the most it may be)`; a chamfer
+/// is written negative.
+fn push_bevel_params(out: &mut String, n: &str, top: (f64, bool, f64), bottom: (f64, bool, f64)) {
+    for (key, title, (v, chamfer, most)) in [("top", "Top", top), ("bottom", "Bottom", bottom)] {
+        let v = mm_len(if chamfer && v > 0.0 { -v } else { v });
+        let most = mm_len(most);
+        out.push_str(&format!("let {n}_{key} = param({v}, min: -{most}, max: {most}, label: \"{title} bevel\", group: \"{n}\")\n"));
+    }
+}
+
+/// Extrusion `n`'s handles: its height from `centre` at the level `z`, its bevels at `edge`.
+fn push_extrusion_handles(out: &mut String, n: &str, z: &str, centre: [f64; 2], edge: [f64; 2]) {
+    let (cx, cy, ex, ey) = (mm(centre[0]), mm(-centre[1]), mm(edge[0]), mm(-edge[1]));
+    out.push_str(&format!("handle({n}_height, Arrow{{from: [{cx}, {z}, {cy}] to: [{cx}, {z} + {n}_height, {cy}]}})\n"));
+    out.push_str(&format!("let {n}_top_from = if {n}_top < 0 {{ {n}_z0 + {n}_h - {n}_top + 1mm }} else {{ {n}_z0 + {n}_h + 1mm }}\n"));
+    out.push_str(&format!("let {n}_bottom_from = if {n}_bottom < 0 {{ {n}_z0 + {n}_bottom - 1mm }} else {{ {n}_z0 - 1mm }}\n"));
+    out.push_str(&format!("handle({n}_top, Arrow{{from: [{ex}, {n}_top_from, {ey}] to: [{ex}, {n}_z0 + {n}_h - {n}_top, {ey}]}})\n"));
+    out.push_str(&format!("handle({n}_bottom, Arrow{{from: [{ex}, {n}_bottom_from, {ey}] to: [{ex}, {n}_z0 + {n}_bottom, {ey}]}})\n"));
+}
+
+/// `raw` and the lines after it that its open brackets take in.
+fn whole_stmt(raw: &str, lines: &mut std::str::Lines) -> String {
+    let mut stmt = raw.trim_end().to_string();
+    let mut depth = brace_paren_delta(raw.trim());
+    while depth > 0 {
+        let Some(next) = lines.next() else { break };
+        stmt.push('\n');
+        stmt.push_str(next.trim_end());
+        depth += brace_paren_delta(next);
+    }
+    stmt
+}
+
+/// A `// handles` note's `turn,scale` pairs.
+fn parse_handles(body: &str) -> Option<Vec<[f64; 2]>> {
+    body
+        .split_whitespace()
+        .map(|pair| {
+            let (t, s) = pair.split_once(',')?;
+            Some([t.parse::<f64>().ok()?, s.parse::<f64>().ok()?])
+        })
+        .collect()
+}
+
+/// A `// sweep_path` note's `x,y,z` points, two or more.
+fn parse_way_3d(body: &str) -> Option<Vec<[f64; 3]>> {
+    let parsed: Option<Vec<[f64; 3]>> = body
+        .split_whitespace()
+        .map(|tok| {
+            let mut it = tok.split(',');
+            let x = it.next()?.parse::<f64>().ok()?;
+            let y = it.next()?.parse::<f64>().ok()?;
+            let z = it.next()?.parse::<f64>().ok()?;
+            (x.is_finite() && y.is_finite() && z.is_finite()).then_some([x, y, z])
+        })
+        .collect();
+    parsed.filter(|v| v.len() >= 2)
+}
+
+/// The `[x, y] [x, y]` points of a spline's `let`.
+fn parse_spline_points(pts: &str) -> Option<Vec<[f64; 2]>> {
+    pts.split("] [").map(|p| {
+        let p = p.trim_matches(|c| c == '[' || c == ']');
+        let (x, y) = p.split_once(',')?;
+        Some([num(x)?, num(y)?])
+    }).collect()
+}
+
+/// What the note `// kind: made` says the solid after it is made of. The outer None: a number it
+/// needs does not read, so the script is not one the tool wrote; the inner one: no solid's note.
+fn parse_solid_note(kind: &str, made: &str) -> Option<Option<Make>> {
+    let words: Vec<&str> = made.split_whitespace().collect();
+    let parse_style = |s: &str| match s {
+        "chamfer" => Some((true, true)),
+        "chamfer/round" => Some((true, false)),
+        "round/chamfer" => Some((false, true)),
+        "round" => Some((false, false)),
+        _ => None,
+    };
+    Some(match (kind, words.as_slice()) {
+        ("loft", of) if !of.is_empty() => {
+            let (rest, wall) = if of.len() >= 6 && of[of.len() - 4] == "wall" {
+                if let (Some(thickness), true, true) = (
+                    num(of[of.len() - 3]),
+                    matches!(of[of.len() - 2], "out" | "in"),
+                    matches!(of[of.len() - 1], "sheet" | "solid"),
+                ) {
+                    (
+                        &of[..of.len() - 4],
+                        Some(LoftWall {
+                            thickness,
+                            outward: of[of.len() - 2] == "out",
+                            sheet: of[of.len() - 1] == "sheet",
+                        }),
+                    )
+                } else {
+                    (of, None)
+                }
+            } else {
+                (of, None)
+            };
+            let (splines, (top_chamfer, bottom_chamfer)) = if rest.len() >= 2 {
+                if let Some(st) = parse_style(rest[rest.len() - 1]) {
+                    (&rest[..rest.len() - 1], st)
+                } else {
+                    (rest, (false, false))
+                }
+            } else {
+                (rest, (false, false))
+            };
+            Some(Make::Loft {
+                of: splines.iter().map(|s| s.to_string()).collect(),
+                top: 0.0,
+                bottom: 0.0,
+                top_chamfer,
+                bottom_chamfer,
+                wall,
+            })
+        }
+        ("extrude", [s, style, rest @ ..]) => {
+            let (top_chamfer, bottom_chamfer) = parse_style(style).unwrap_or((false, false));
+            Some(Make::Extrude {
+                of: s.to_string(),
+                height: num(style).unwrap_or(10.0),
+                top: 0.0,
+                bottom: 0.0,
+                top_chamfer,
+                bottom_chamfer,
+                taper: rest.first().and_then(|t| parse_taper_token(t)).unwrap_or([1.0, 1.0]),
+                twist: rest.get(1).and_then(|t| t.parse().ok()).unwrap_or(0.0),
+            })
+        }
+        ("region", [z, style, rest @ ..]) => {
+            let (top_chamfer, bottom_chamfer) = parse_style(style).unwrap_or((false, false));
+            Some(Make::ExtrudeRegion {
+                z: num(z)?,
+                outer: Vec::new(),
+                holes: Vec::new(),
+                height: 10.0,
+                top: 0.0,
+                bottom: 0.0,
+                top_chamfer,
+                bottom_chamfer,
+                taper: rest.first().and_then(|t| parse_taper_token(t)).unwrap_or([1.0, 1.0]),
+                twist: rest.get(1).and_then(|t| t.parse().ok()).unwrap_or(0.0),
+            })
+        }
+        ("lathe", [s]) => Some(Make::Lathe { of: s.to_string(), wall: 0.0 }),
+        ("lathe", [s, w]) => Some(Make::Lathe { of: s.to_string(), wall: num(w)? }),
+        ("wall", [of, rim, h, t, way, kind, rest @ ..]) => Some(Make::Wall { of: of.to_string(), rim: rim.to_string(), height: num(h)?, thickness: num(t)?, outward: *way == "out", sheet: *kind == "sheet", taper: rest.first().and_then(|t| parse_taper_token(t)).unwrap_or([1.0, 1.0]) }),
+        ("sweep", [profile, path, "profile-path"]) => Some(Make::Sweep { profile: profile.to_string(), path: path.to_string(), path_3d: Vec::new() }),
+        _ => None,
+    })
+}
+
+/// `name`'s bevels from its params: a negative one is a chamfer, a positive one round, and none
+/// keeps the style its note gave.
+fn read_bevel_params(params: &std::collections::HashMap<String, f64>, name: &str, top: &mut f64, bottom: &mut f64, top_chamfer: &mut bool, bottom_chamfer: &mut bool) {
+    for (key, size, chamfer) in [("top", top, top_chamfer), ("bottom", bottom, bottom_chamfer)] {
+        let v = params.get(&format!("{name}_{key}")).copied().unwrap_or(0.0);
+        *size = v.abs();
+        if v < 0.0 {
+            *chamfer = true;
+        } else if v > 0.0 {
+            *chamfer = false;
+        }
+    }
+}
+
+/// An extrusion's height and bevels are its params' (a handle's drag sets them).
+fn read_extrusion_params(params: &std::collections::HashMap<String, f64>, name: &str, height: &mut f64, top: &mut f64, bottom: &mut f64, top_chamfer: &mut bool, bottom_chamfer: &mut bool) {
+    if let Some(v) = params.get(&format!("{name}_height")) {
+        *height = *v;
+    }
+    read_bevel_params(params, name, top, bottom, top_chamfer, bottom_chamfer);
 }
 
 /// Direction of a box-modeling edge loop cut (`Ctrl+R`) on an extruded or lofted sketch solid.

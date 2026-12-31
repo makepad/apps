@@ -449,12 +449,18 @@ struct Row {
     of: Vec<usize>,
 }
 
+/// Order patches (indices into `found`) by the area still unsupported, then by area, the most first.
+fn worst_first(of: &mut [usize], found: &[&Found]) {
+    let left = |f: &Found| f.left_mm2.unwrap_or(f.area());
+    of.sort_by(|&a, &b| left(found[b]).total_cmp(&left(found[a])).then(found[b].area().total_cmp(&found[a].area())).then(found[a].id.cmp(&found[b].id)));
+}
+
 /// Rows covering all of `found`: the largest still-unsupported patches on their own, the rest as
 /// clusters of neighbours, split where the most area lies until the rows are used.
 fn rows_of(found: &[&Found], limit: usize) -> Vec<Row> {
     let left = |f: &Found| f.left_mm2.unwrap_or(f.area());
     let mut order: Vec<usize> = (0..found.len()).collect();
-    order.sort_by(|&a, &b| left(found[b]).total_cmp(&left(found[a])).then(found[b].area().total_cmp(&found[a].area())).then(found[a].id.cmp(&found[b].id)));
+    worst_first(&mut order, found);
     if found.len() <= limit {
         return order.into_iter().map(|i| Row { of: vec![i] }).collect();
     }
@@ -536,9 +542,8 @@ fn members_of(row: &Row, found: &[&Found], ev: &Evaluated) -> Vec<OverhangLine> 
     if row.of.len() < 2 {
         return Vec::new();
     }
-    let left = |f: &Found| f.left_mm2.unwrap_or(f.area());
     let mut of = row.of.clone();
-    of.sort_by(|&a, &b| left(found[b]).total_cmp(&left(found[a])).then(found[b].area().total_cmp(&found[a].area())).then(found[a].id.cmp(&found[b].id)));
+    worst_first(&mut of, found);
     of.into_iter().map(|i| line_of(&Row { of: vec![i] }, found, ev)).collect()
 }
 

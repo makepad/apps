@@ -535,8 +535,8 @@ pub(crate) fn load_project_docs<'a>(
             _ => {}
         }
     }
-    parts.sort_by(|a, b| a.name.cmp(&b.name));
-    blocks.sort_by(|a, b| a.name.cmp(&b.name));
+    parts.sort_by(crate::source::by_name);
+    blocks.sort_by(crate::source::by_name);
     {
         let mut c = ctx.borrow_mut();
         // A part's mesh names one of the project's assets or the part library's models, in either VM.

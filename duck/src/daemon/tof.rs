@@ -9,8 +9,8 @@ use fab_microduck::sim::LinkPose;
 pub const HEAD_LINK: usize = Joint::HeadRoll as usize + 1;
 /// Where the sensor sits in the drawn duck's head, in m: in the forehead, over the beak.
 const SENSOR_M: [f64; 3] = [0.036, 0., 0.03];
-/// And in the stock robot's: in its face's window, beside the camera.
-pub const STOCK_SENSOR_M: [f64; 3] = [0.0545, 0.0155, 0.0122];
+/// And in the stock robot's: in its face's window, as far from the camera as its ring takes to stay out of view.
+pub const STOCK_SENSOR_M: [f64; 3] = [0.05475, 0.018, 0.0097];
 const FIELD_RAD: f64 = std::f64::consts::FRAC_PI_4;
 const RANGE_M: f64 = 4.;
 

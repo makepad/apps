@@ -13,10 +13,13 @@ mod ai;
 mod audio;
 mod companion;
 mod daemon;
+mod duck_model;
+mod duck_stage;
 mod gauges;
 mod link;
 mod mesh_upload;
 mod scene;
+mod stl_override;
 #[cfg(test)]
 #[path = "../../../../platform/src/test_alloc.rs"]
 mod test_alloc;
@@ -971,6 +974,8 @@ impl MatchEvent for App {
             self.send(UiCmd::Speed(SPEEDS[self.speed]));
         } else if let Some(i) = tab(cx, ids!(camera)) {
             self.scene(cx, |cx, scene| scene.set_view(cx, View3d::ALL[i.min(4)]));
+        } else if let Some(i) = tab(cx, ids!(colors)) {
+            self.scene(cx, |cx, scene| scene.set_colors(cx, duck_model::Colorway::ALL[i.min(4)]));
         } else if let Some(i) = tab(cx, ids!(pages)) {
             self.ai_page = i == Page::ALL.len();
             self.ai_scrolls = 3;
@@ -1007,6 +1012,7 @@ impl MatchEvent for App {
 impl AppMain for App {
     fn script_mod(vm: &mut ScriptVm) -> ScriptValue {
         makepad_widgets::script_mod(vm);
+        makepad_render::script_mod(vm);
         scene::script_mod(vm);
         gauges::script_mod(vm);
         ui::script_mod(vm)

@@ -1,4 +1,4 @@
-//! The stock robot's looks: its shells, servos, bill and feet, sculpted as distance fields and meshed
+//! The stock robot's looks: its printed shells, bare servos, slab of a beak and shoes, sculpted as distance fields and meshed
 //! once, on the task pool. Everything is in mm in its link's frame, Z up, with all joints at zero;
 //! where the joints are is [`alpha::body`]'s word, and the parts are built around them.
 //!
@@ -16,36 +16,42 @@ use std::sync::{Arc, Mutex};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Role {
-    /// The printed body.
+    /// The printed hood, body and thigh plates.
     Shell,
     /// The brackets between the servos.
     Accent,
-    /// The bill and the feet.
+    /// The beak and the shoes.
     Beak,
-    /// Servo housings and the chassis.
+    /// Servo housings, the chassis and bolts.
     Servo,
-    /// Horns, bolts and the camera's bezel.
+    /// Horns.
     Metal,
-    /// The face's dark window.
+    /// Dark insets.
     Visor,
     Glass,
     Rubber,
+    /// The plate that the camera looks out of.
+    Face,
+    /// The camera's ring and the soles.
+    Gold,
 }
 
 impl Role {
-    pub const ALL: [Self; 8] = [Self::Shell, Self::Accent, Self::Beak, Self::Servo, Self::Metal, Self::Visor, Self::Glass, Self::Rubber];
+    pub const ALL: [Self; 10] = [Self::Shell, Self::Accent, Self::Beak, Self::Servo, Self::Metal, Self::Visor, Self::Glass, Self::Rubber, Self::Face, Self::Gold];
 
     /// Roughness and metalness.
     pub fn surface(self) -> (f32, f32) {
         match self {
-            Self::Shell => (0.40, 0.),
-            Self::Accent => (0.42, 0.10),
-            Self::Beak => (0.34, 0.),
+            Self::Shell => (0.52, 0.),
+            Self::Accent => (0.42, 0.55),
+            Self::Beak => (0.46, 0.),
             Self::Servo => (0.62, 0.06),
-            Self::Metal => (0.24, 0.88),
+            Self::Metal => (0.28, 0.88),
             Self::Visor => (0.22, 0.10),
             Self::Glass => (0.04, 0.02),
             Self::Rubber => (0.90, 0.),
+            Self::Face => (0.72, 0.),
+            Self::Gold => (0.50, 0.),
         }
     }
 }
@@ -65,22 +71,24 @@ impl Colorway {
     pub const ALL: [Self; 5] = [Self::Cream, Self::Yellow, Self::Graphite, Self::Lavender, Self::Sky];
 
     pub fn color(self, role: Role) -> Vec4f {
-        let [shell, beak, servo, accent] = match self {
-            Self::Cream => [0xf2efe9, 0xef6a1a, 0x23262b, 0xd5d8de],
-            Self::Yellow => [0xf6be2e, 0xee6316, 0x23262b, 0xece6d8],
-            Self::Graphite => [0x30353e, 0xf26419, 0x1b1d21, 0xb9bec7],
-            Self::Lavender => [0xc9bce8, 0xf07c38, 0x23262b, 0xefe8dc],
-            Self::Sky => [0x9bc7e6, 0xf26c1d, 0x23262b, 0xefe8dc],
+        let [shell, beak, servo] = match self {
+            Self::Cream => [0xf1e8d9, 0xe2591c, 0x1f2124],
+            Self::Yellow => [0xf6be2e, 0xe2591c, 0x1f2124],
+            Self::Graphite => [0x30353e, 0xe8601c, 0x1b1d21],
+            Self::Lavender => [0xc9bce8, 0xe2591c, 0x1f2124],
+            Self::Sky => [0x93cde6, 0xe2591c, 0x1f2124],
         };
         rgb(match role {
             Role::Shell => shell,
-            Role::Accent => accent,
+            Role::Accent => 0x9a9ea3,
             Role::Beak => beak,
             Role::Servo => servo,
             Role::Metal => 0xc9ccd1,
             Role::Visor => 0x101318,
             Role::Glass => 0x05080f,
             Role::Rubber => 0x17181a,
+            Role::Face => 0xc8ccd1,
+            Role::Gold => 0xeca024,
         })
     }
 }
@@ -103,9 +111,18 @@ pub struct Mesh {
     pub indices: Vec<u32>,
 }
 
+/// Rounded to what a mesh holds, `k` times as large.
+fn narrow(v: Vec3d, k: f64) -> [f32; 3] {
+    [(v.x * k) as f32, (v.y * k) as f32, (v.z * k) as f32]
+}
+
+/// Twice a triangle's area.
+fn doubled_area([a, b, c]: [[f32; 3]; 3]) -> f32 {
+    Vec3f::cross(vec(b) - vec(a), vec(c) - vec(a)).length()
+}
+
 impl Mesh {
     fn corner(&mut self, p: Vec3d, n: Vec3d, open: f64) -> u32 {
-        let narrow = |v: Vec3d, k: f64| [(v.x * k) as f32, (v.y * k) as f32, (v.z * k) as f32];
         self.positions.push(narrow(p, 1e-3));
         self.normals.push(narrow(n, 1.));
         self.open.push(open as f32);
@@ -192,30 +209,8 @@ fn func(f: impl Fn(Vec3d) -> f64 + Send + Sync + 'static) -> Form {
     form(Func(f))
 }
 
-fn ball(middle: Vec3d, radii: Vec3d) -> Form {
-    let least = radii.x.min(radii.y).min(radii.z);
-    func(move |p| {
-        let d = p - middle;
-        let near = v(d.x / radii.x, d.y / radii.y, d.z / radii.z);
-        let k = near.length();
-        // Close to the surface its distance, to the first order; around the middle, where that has no
-        // value, something well inside.
-        if k < 0.3 { (k - 1.) * least } else { k * (k - 1.) / v(near.x / radii.x, near.y / radii.y, near.z / radii.z).length() }
-    })
-}
-
 fn block(low: Vec3d, high: Vec3d, round: f64) -> Form {
     form(SdfRoundedBox::new((low + high) * 0.5, high - low, round))
-}
-
-fn cone(a: Vec3d, b: Vec3d, ra: f64, rb: f64) -> Form {
-    form(SdfRoundedCone::new(a, b, ra, rb))
-}
-
-/// What is under the plane through `at` with that normal.
-fn under(at: Vec3d, normal: Vec3d) -> Form {
-    let normal = normal.normalize();
-    func(move |p| (p - at).dot(normal))
 }
 
 impl Form {
@@ -228,22 +223,9 @@ impl Form {
         form(SdfSmoothDifference::new(self, other, k))
     }
 
-    fn within(self, other: Form, k: f64) -> Form {
-        form(SdfSmoothIntersection::new(self, other, k))
-    }
-
     /// The same on the other side of the middle plane as well.
     fn both(self) -> Form {
         func(move |p| self.distance(v(p.x, p.y.abs(), p.z)))
-    }
-
-    /// Nose up by `rad` about the line through `about` along y.
-    fn tilted(self, about: Vec3d, rad: f64) -> Form {
-        let (s, c) = rad.sin_cos();
-        func(move |p| {
-            let d = p - about;
-            self.distance(about + v(d.x * c + d.z * s, d.y, d.z * c - d.x * s))
-        })
     }
 
     /// A round groove `wide` and `deep` where `line` is 0: the seam between two printed halves.
@@ -278,10 +260,37 @@ fn arm(a: [f64; 2], b: [f64; 2], ra: f64, rb: f64, waist: f64) -> impl Fn(f64, f
     }
 }
 
-/// A slot along the middle of an arm, from `from` to `to` of its length.
-fn slot(a: [f64; 2], b: [f64; 2], from: f64, to: f64, radius: f64) -> impl Fn(f64, f64) -> f64 + Send + Sync + Copy {
-    let at = move |t: f64| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
-    arm(at(from), at(to), radius, radius, 0.)
+/// The distance to a convex shape with rounded corners in a plane: `corners` are the middles of its rounds.
+fn rounded_corners<const N: usize>(corners: [[f64; 2]; N], round: f64) -> impl Fn(f64, f64) -> f64 + Send + Sync + Copy {
+    move |x, z| {
+        let (mut near, mut inside) = (f64::MAX, false);
+        for (i, &[ax, az]) in corners.iter().enumerate() {
+            let [bx, bz] = corners[(i + 1) % N];
+            let (dx, dz, px, pz) = (bx - ax, bz - az, x - ax, z - az);
+            let t = ((px * dx + pz * dz) / (dx * dx + dz * dz)).clamp(0., 1.);
+            near = near.min((px - dx * t).hypot(pz - dz * t));
+            if (az > z) != (bz > z) && x < ax + dx * (z - az) / dz {
+                inside = !inside;
+            }
+        }
+        if inside { -near - round } else { near - round }
+    }
+}
+
+/// An upright rectangle's distance in x and z, its corners rounded.
+fn panel(low: [f64; 2], high: [f64; 2], round: f64) -> impl Fn(f64, f64) -> f64 + Send + Sync + Copy {
+    move |x, z| {
+        let [a, b] = [(x, 0), (z, 1)].map(|(at, i)| (at - (low[i] + high[i]) * 0.5).abs() - (high[i] - low[i]) * 0.5);
+        rounded(a, b, round)
+    }
+}
+
+/// How deep a bolt's hole is, and how wide.
+const HOLE: [f64; 2] = [1.3, 2.3];
+
+/// Holes for bolts along y at those places in x and z, in a surface at `face` on either side.
+fn holes<const N: usize>(at: [[f64; 2]; N], face: f64) -> Form {
+    func(move |p| (at.iter().map(|[x, z]| (p.x - x).hypot(p.z - z)).fold(f64::MAX, f64::min) - HOLE[1]).max(face - HOLE[0] - p.y.abs()))
 }
 
 /// One solid to be meshed.
@@ -351,7 +360,8 @@ impl Cast {
         for t in &solid.triangles {
             let [a, b, c] = t.map(|i| solid.vertices[i as usize]);
             let area = (b - a).cross(c - a);
-            if area.length() < 1e-6 {
+            // Some slivers lose what area they have when their corners are rounded.
+            if area.length() < 1e-6 || doubled_area([a, b, c].map(|p| narrow(p, 1e-3))) <= 0. {
                 continue;
             }
             let (face, middle) = (area.normalize(), (a + b + c) * (1. / 3.));
@@ -413,11 +423,30 @@ fn lathe(profile: &[[f64; 2]]) -> Mesh {
 
 /// The camera's place in the head's frame, mm: `scene::STOCK_EYE_M`.
 const EYE: [f64; 3] = [57., 0., 12.];
-/// The lamp in the face and the red light beside the camera, in the head's frame, mm.
-pub const LAMP: [f64; 3] = [54.2, -15.5, 8.5];
-pub const RECORDING: [f64; 3] = [54.0, -15.5, 18.5];
-/// The middle of the jaw's root, in the head's frame, mm: from beside the hinge to the bill.
-const JAW_ROOT: [Vec3d; 2] = [Vec3d { x: 18., y: 0., z: -2. }, Vec3d { x: 46., y: 0., z: -12.8 }];
+/// The lamp in the face and the red light in the range sensor's window, in the head's frame, mm.
+pub const LAMP: [f64; 3] = [56.4, -19., 5.];
+pub const RECORDING: [f64; 3] = [54.2, 21.8, 6.4];
+/// The hood's ends along x, and where it stands on the beak's slab.
+const HOOD: [f64; 2] = [-20., 62.5];
+const CHIN: f64 = -8.;
+/// The face and the hood's rim lean back by this much for each mm up.
+const LEAN: f64 = 0.10;
+/// The beak's hinge in the head's frame, in x and z, and its bolts.
+const HINGE: [f64; 2] = [16., 3.2];
+const HINGE_BOLTS: [[f64; 2]; 3] = [HINGE, [11.6, 9.4], [20.4, 9.4]];
+/// The outside of the hinge's tabs.
+const TAB: f64 = 41.2;
+/// The thigh's plate: its outside, and its bolts at the hip and the knee.
+const FAIRING: f64 = 21.;
+const FAIRING_BOLTS: [[f64; 2]; 2] = [[0., 0.], [-35.77, -22.]];
+/// The outside of a shoe's ankle, and its bolts.
+const CUFF: f64 = 17.6;
+const CUFF_BOLTS: [[f64; 2]; 3] = [[0., 2.], [-8.5, -8.], [8., -8.]];
+/// Bolts in the body's sides, and that side.
+const BODY_BOLTS: [[f64; 2]; 4] = [[36., 11.], [-31., 13.], [-31., 31.], [5., 31.]];
+const BODY_SIDE: f64 = 30.;
+/// How far the hip is turned as the robot stands, rad.
+const STANDING_HIP: f64 = -0.45;
 /// Half of a servo's depth along its axis.
 const DEEP: f64 = 11.;
 
@@ -431,25 +460,55 @@ fn place(middle: Vec3d, z: Vec3d, y: Vec3d) -> Mat4f {
     Mat4f { v: [a, b, c, 0., d, e, f, 0., g, h, i, 0., p, q, r, 1.] }
 }
 
-/// A foot without its pad: three toes with a web between them, a heel, and the two ears that hold the
-/// ankle's servo.
-fn foot() -> Form {
-    let toe = |tip: Vec3d| cone(v(-4., 0., -14.), tip, 7., 4.8);
-    let ears = plate(11.4, 14.8, 1., arm([0., 0.], [1., -16.], 8.6, 11., 0.)).and(plate(-15.6, -12.4, 1., arm([0., 0.], [1., -16.], 8.6, 11., 0.)), 0.);
-    toe(v(42., 0., -17.)).and(toe(v(33.5, 18.5, -17.)).both(), 3.)
-        .and(ball(v(14., 0., -19.), v(23., 17.5, 3.6)), 4.)
-        .and(ball(v(-14., 0., -15.5), v(15., 14.5, 7.5)), 7.)
-        .and(ears, 5.)
+/// Half the head's width there.
+fn head_half(x: f64) -> f64 {
+    40. - 4. * ((HOOD[1] - x) / (HOOD[1] - HOOD[0])).clamp(0., 1.)
 }
 
-/// The face's window: a bar towards x from `from` on, its outline a rounded rectangle, `half` wide to
-/// either side.
-fn window(half: f64, from: f64) -> Form {
-    const ROUND: f64 = 11.;
-    func(move |p| {
-        let (y, z) = (p.y.abs() - half + ROUND, (p.z - 13.).abs() - (half - 9.6) + ROUND);
-        (y.max(z).min(0.) + y.max(0.).hypot(z.max(0.)) - ROUND).max(from - p.x)
-    })
+/// The hood across x, `inset` mm inside its surface: upright sides and a broad arch, lower towards the back.
+fn arch(p: Vec3d, inset: f64) -> f64 {
+    const ROUND: f64 = 25.;
+    let back = ((HOOD[1] - p.x) / (HOOD[1] - HOOD[0])).clamp(0., 1.);
+    let top = 35.5 - 15. * back.powf(1.4);
+    rounded(p.y.abs() - head_half(p.x), p.z - top, ROUND) + inset
+}
+
+/// How far a point is before the leaning plane that crosses the camera's height at `x`.
+fn before(p: Vec3d, x: f64) -> f64 {
+    p.x - x + (p.z - EYE[2]) * LEAN
+}
+
+/// The whole flat slab under the hood.
+fn slab(p: Vec3d) -> f64 {
+    let sides = rounded(p.y.abs() - head_half(p.x) + 0.3, HOOD[0] - p.x, 11.);
+    rounded(rounded(sides, p.x - 66.5, 4.), (p.z - CHIN + 5.2).abs() - 5.2, 1.5)
+}
+
+/// The slab's part that opens: all before the hinge but the middle, where the neck comes in. It ends
+/// behind the hinge on a circle about it, so it turns past the rest. `ahead` is `p.x` for the part itself,
+/// and [`comes_from`] for all that it passes through.
+fn opens(p: Vec3d, ahead: f64) -> f64 {
+    let round_hinge = (HINGE[0] - p.x).min((p.x - HINGE[0]).hypot(p.z - HINGE[1]) - 23.);
+    let neck = rounded(p.y.abs() - 21.5, ahead - 33., 5.);
+    round_hinge.max(-neck)
+}
+
+/// The furthest ahead that the opening part's points which pass through `p` come from: it is turned back
+/// all the way, or until it is at the slab's top.
+fn comes_from(p: Vec3d, (s, c): (f64, f64)) -> f64 {
+    let (x, z, top) = (p.x - HINGE[0], p.z - HINGE[1], CHIN - HINGE[1]);
+    HINGE[0] + if z * c + x * s < top { x * c - z * s } else { (x * x + z * z - top * top).max(0.).sqrt().max(x) }
+}
+
+/// The dark slot for the range sensor beside the camera: a pill that slants down and outwards.
+fn pill(p: Vec3d, radius: f64) -> f64 {
+    arm([16.4, 11.], [22.2, 6.2], radius, radius, 0.)(p.y, p.z)
+}
+
+/// A shoe from above, `grow` mm wider.
+fn footprint(p: Vec3d, grow: f64) -> f64 {
+    let toe = rounded(p.y.abs() - 19., p.x - 41., 13.);
+    rounded(toe, -30. - p.x, 9.) - grow
 }
 
 /// All solids but the turned ones. The lathe's are in [`turned`].
@@ -459,98 +518,114 @@ fn casts() -> Vec<Cast> {
         out.push(Cast { name, role, form: Arc::new(form), low: v(low[0], low[1], low[2]), high: v(high[0], high[1], high[2]), cell });
     };
 
-    // The body: a pear lying down, its breast forward and its tail up. Round the hips it gives way to
-    // the thighs, and on top to the neck's servo.
-    let hips = func(|p| ((p.x - 4.).hypot(p.z + 14.) - 26.).max(25.5 - p.y.abs()));
-    let torso = ball(v(-8., 0., 21.), v(50., 40., 31.))
-        .and(ball(v(22., 0., 17.), v(35., 36., 32.)), 16.)
-        .and(ball(v(-54., 0., 43.), v(27., 16., 7.5)).tilted(v(-54., 0., 43.), -0.62), 17.)
-        .less(hips, 5.)
-        .less(block(v(-17., -29., -60.), v(37., 29., -5.5), 4.), 3.)
-        .less(block(v(8.5, -19., 17.), v(44., 19., 90.), 14.), 3.)
-        .less(block(v(-70., -5.6, 12.4), v(-52., 5.6, 17.6), 2.), 0.6)
-        .seam(3.2, 0.9, |p| p.z - 13. + p.x * 0.10);
-    cast("torso", Role::Shell, [-86., -44., -18.], [60., 44., 70.], 0.7, torso);
-    let chassis = block(v(-15., -25., -7.), v(35., 25., 16.), 3.5).less(block(v(-3., -40., -9.), v(12., 40., -4.5), 1.), 0.5);
-    cast("chassis", Role::Servo, [-16., -26., -8.], [36., 26., 17.], 1.3, chassis);
-    cast("charge_port", Role::Visor, [-58., -6., 11.], [-50., 6., 19.], 0.4, block(v(-57., -4.6, 13.4), v(-51., 4.6, 16.6), 1.5).less(block(v(-60., -3.6, 14.2), v(-55., 3.6, 15.8), 0.7), 0.));
+    // The body: a rounded box over the hips, with a low step before the neck, whose servo stands bare.
+    let step = |x: f64, z: f64| {
+        let (a, b) = (panel([-41., 3.5], [14., 41.], 9.)(x, z), panel([-41., 3.5], [45., 18.5], 6.)(x, z));
+        let blend = (0.5 + 0.5 * (b - a) / 4.).clamp(0., 1.);
+        b + (a - b) * blend - 4. * blend * (1. - blend)
+    };
+    let torso = func(move |p| rounded(step(p.x, p.z), p.y.abs() - BODY_SIDE, 8.))
+        .less(holes(BODY_BOLTS, BODY_SIDE), 0.)
+        // Round pockets in its sides.
+        .less(func(|p| ((p.x + 13.).hypot(p.z - 22.) - 9.5).max(BODY_SIDE - 1.2 - p.y.abs())), 0.6)
+        .less(block(v(-60., -5.6, 14.4), v(-39., 5.6, 19.6), 2.), 0.6)
+        .less(func(|p| (p.y.hypot(p.z - 26.) - 2.2).max(p.x + 39.5)), 0.);
+    cast("torso", Role::Shell, [-43., -32., 1.], [47., 32., 43.], 0.7, torso);
+    let chassis = block(v(-27., -25., -8.), v(37., 25., 12.), 2.5)
+        .seam(1.8, 0.8, |p| p.z + 2.)
+        .less(func(|p| ((p.x / 8. - (p.x / 8.).round()).abs() * 8. - 1.2).max(23.8 - p.y.abs()).max((p.z + 4.5).abs() - 1.6)), 0.);
+    cast("chassis", Role::Servo, [-28., -26., -9.], [38., 26., 13.], 0.9, chassis);
+    cast("charge_port", Role::Visor, [-41., -6., 13.], [-33., 6., 21.], 0.4, block(v(-40., -4.6, 15.4), v(-34., 4.6, 18.6), 1.5).less(block(v(-43., -3.6, 16.2), v(-38., 3.6, 17.8), 0.7), 0.));
 
     // The hip's bracket hangs the roll servo under the yaw axis.
-    let hanger = block(v(-9., -11.5, -3.6), v(15.4, 11.5, -0.6), 1.2).and(block(v(-11.6, -9., -24.), v(-8.4, 9., -0.6), 1.2), 2.5);
+    let hanger = block(v(-9., -11.5, -3.6), v(15.4, 11.5, -0.6), 1.2).and(block(v(-11.6, -9., -23.), v(-8.4, 9., -0.6), 1.2), 2.5);
     cast("left_hip_hanger", Role::Accent, [-13., -13., -26.], [17., 13., 1.], 0.9, hanger);
     // From the roll horn round the corner into the side of the hip's servo.
     let corner = func(|p| {
         let (x, y) = ((p.x - 1.7).abs() - 1.7, (p.y - 11.).abs() - 21.);
-        let z = p.z.hypot((p.y.min(0.)) * 1.) - (9.4 - 0.13 * p.y.max(0.));
+        let z = p.z.hypot(p.y.min(0.)) - (9.4 - 0.13 * p.y.max(0.));
         rounded(rounded(y, z, 1.4), x, 1.4)
     });
-    let corner = corner.and(block(v(-10.5, 16., -4.6), v(3.2, 30.6, 4.6), 1.6), 3.);
+    let corner = corner.and(block(v(-10.5, 16., -4.6), v(3.2, 30.6, 4.6), 1.6), 3.)
+        .less(func(|p| ((p.y - 22.).hypot(p.z) - 2.).max(2.2 - p.x)), 0.);
     cast("left_hip_corner", Role::Accent, [-13., -13., -12.], [5., 34., 12.], 0.7, corner);
-    // The thigh: a cheek on either side, from the hip to the knee.
-    let (hip, knee) = ([0., 0.], [-35.77, -22.]);
-    let cheek = |low, high| plate(low, high, 1.1, arm(hip, knee, 11.5, 11., 3.5)).less(plate(low - 9., high + 9., 0., slot(hip, knee, 0.36, 0.64, 3.4)), 0.8);
-    cast("left_thigh", Role::Accent, [-49., -16., -35.], [13., 16., 13.], 0.95, cheek(11.3, 14.4).and(cheek(-14.4, -11.3), 0.));
-    // The shin: slim beside the knee, a sculpted calf round the ankle's servo.
-    let (top, ankle) = ([0., 0.], [0., -42.]);
-    let shin = plate(14.7, 18.2, 1.2, arm(top, ankle, 11., 11., 3.)).less(plate(0., 40., 0., slot(top, ankle, 0.34, 0.50, 2.8)), 0.8)
-        .and(plate(15., 38.6, 2.4, |x, z| rounded(x.abs() - 12.4, (z + 25.5).abs() - 4., 2.)), 3.);
-    cast("left_shin", Role::Accent, [-15., 13., -55.], [15., 41., 13.], 0.75, shin);
 
-    // The feet stand on their pads, whose lower side is the robot's sole.
-    let nail = under(v(0., 0., -20.3), v(0., 0., -1.));
-    cast("left_foot", Role::Beak, [-33., -27., -21.], [50., 27., 11.], 0.9, foot().within(nail, 0.8));
-    let print = foot();
-    let pad = func(move |p| rounded(print.distance(v(p.x, p.y, -18.4)) + 1.5, (p.z + 20.9).abs() - 1.1, 0.4));
-    // Three grooves across it.
-    let pad = func(move |p| pad.distance(p).max(1.1 - [-8., 8., 24.].map(|x| (p.x - x).hypot(p.z + 22.)).into_iter().fold(f64::MAX, f64::min)));
-    cast("left_sole", Role::Rubber, [-33., -27., -23.], [50., 27., -19.], 1.0, pad);
+    // The thigh: a bracket on its inside from the hip to the knee, and outside the plate that everyone
+    // knows this robot by. Its corners are given as it stands, about the hip.
+    let (hip, knee) = (FAIRING_BOLTS[0], FAIRING_BOLTS[1]);
+    cast("left_thigh", Role::Accent, [-49., -16., -35.], [13., -10., 13.], 0.8, plate(-14.4, -11.3, 1., arm(hip, knee, 10., 9.5, 2.5)));
+    let (s, c) = STANDING_HIP.sin_cos();
+    let outline = rounded_corners([[2., 1.5], [-33., -1.], [-34., -7.], [-27.5, -36.5], [-19.5, -37.5]].map(|[x, z]| [x * c - z * s, z * c + x * s]), 8.2);
+    let boss = |p: Vec3d| rounded((p.x + 19.7).hypot(p.z + 12.1) - 4.5, (p.y - 13.).abs() - 4., 0.5);
+    let fairing = plate(15.6, FAIRING, 1.8, outline).and(func(boss), 0.).less(holes(FAIRING_BOLTS, FAIRING), 0.);
+    cast("left_fairing", Role::Shell, [-54., 8., -36.], [13., 22.5, 26.], 0.6, fairing);
+    // The shin: a flat strip beside the knee and a bridge over the ankle's servo.
+    let strip = plate(11.6, 14.6, 1., arm([0., 0.], [0., -28.], 9.5, 9.5, 1.))
+        .and(block(v(-9.5, 11.6, -17.2), v(9.5, 37., -14.2), 1.), 1.5);
+    cast("left_shin", Role::Accent, [-11., 10., -39.], [11., 42., 11.], 0.75, strip);
 
-    // The neck: cheeks from the chest's servo to the head's, in a slim sleeve of the shell's colour.
-    let (low, high) = ([0., 0.], [0., 50.02]);
-    let neck = |a: f64, b: f64| plate(a - 14.5, b - 14.5, 1., arm(low, high, 10.5, 10.5, 1.));
-    cast("neck_cheeks", Role::Accent, [-13., -31., -12.], [13., 2., 63.], 0.7, neck(11.3, 14.2).and(neck(-14.2, -11.3), 0.));
-    let sleeve = func(|p| {
-        // Widest at the shoulders, slim at the throat.
-        let slim = 1.16 - 0.20 * ((p.z - 4.) / 26.).clamp(0., 1.).powi(2) * (3. - 2. * ((p.z - 4.) / 26.).clamp(0., 1.));
-        let (x, y) = (p.x / (14.5 * slim), (p.y + 14.5) / (17.4 * slim));
-        let round = ((x.abs().powf(2.7) + y.abs().powf(2.7)).powf(1. / 2.7) - 1.) * 14.5;
-        rounded(round, (p.z - 19.).abs() - 20., 3.)
+    // The shoes stand on thick soles, whose lower side is the robot's. A shoe's cuff holds the ankle.
+    let cuff = plate(11.8, CUFF, 1.4, rounded_corners([[-2.5, 1.5], [2.5, 1.5], [13., -13.], [-19., -13.]], 8.)).both();
+    let upper = func(|p| {
+        let top = if p.x > 0. { -3. - 4. * (p.x / 41.).clamp(0., 1.).powi(2) } else { -3. };
+        rounded(footprint(p, 0.), (p.z - top).max(-18. - p.z), 4.)
     });
-    cast("neck_sleeve", Role::Shell, [-19., -37., -3.], [19., 8., 41.], 1.0, sleeve);
-    let yoke = |a: f64, b: f64| plate(a - 14.5, b - 14.5, 1., arm(low, [0., 12.], 9., 9., 0.));
+    let ankle = func(|p| rounded(p.x.hypot(p.z) - 14.4, p.y.abs() - 11.8, 0.6));
+    let shoe = upper.and(cuff, 2.5).less(ankle, 0.6).less(holes(CUFF_BOLTS, CUFF), 0.);
+    let shoe = func(move |p| shoe.distance(p).max(-14.8 - p.z));
+    cast("left_foot", Role::Beak, [-32., -21., -18.], [43., 21., 12.], 0.65, shoe);
+    let sole = func(|p| rounded(footprint(p, 1.4), (p.z + 18.2).abs() - 3.8, 2.)).seam(1.4, 0.5, |p| p.z + 16.4);
+    // Three grooves across it.
+    let sole = func(move |p| sole.distance(p).max(1.1 - [-10., 6., 22.].map(|x| (p.x - x).hypot(p.z + 22.)).into_iter().fold(f64::MAX, f64::min)));
+    cast("left_sole", Role::Gold, [-33., -22., -23.], [44., 22., -13.], 0.7, sole);
+
+    // The neck: bare servos, two black cheeks and a ribbed block between them.
+    let cheeks = |a: f64, b: f64| plate(a - 14.5, b - 14.5, 1., arm([0., 0.], [0., 50.02], 10., 10., 2.5));
+    cast("neck_cheeks", Role::Servo, [-12., -31., -12.], [12., 2., 63.], 0.7, cheeks(11.3, 14.2).and(cheeks(-14.2, -11.3), 0.));
+    let spine = block(v(-9.6, -25.4, 10.), v(9.6, -3.6, 25.), 1.2)
+        .less(func(|p| ((p.z / 3.6 - (p.z / 3.6).round()).abs() * 3.6 - 0.8).max(8.6 - p.x.abs()).max((p.z - 18.).abs() - 5.)), 0.);
+    cast("neck_spine", Role::Servo, [-11., -27., 9.], [11., -2., 26.], 0.5, spine);
+    // The servos' leads hang in a loop behind it.
+    let leads = func(|p| {
+        (0..3).map(|i| {
+            let (y, out) = (-18.5 + 4. * f64::from(i), 12. + 2.6 * f64::from(i));
+            let at = |k: i32| { let (s, c) = (f64::from(k) * TAU / 32.).sin_cos(); v(-8. - out * s, y, 37. - 19. * c) };
+            (0..16).map(|k| {
+                let (a, b) = (at(k), at(k + 1));
+                let (along, d) = (b - a, p - a);
+                (d - along * (d.dot(along) / along.dot(along)).clamp(0., 1.)).length()
+            }).fold(f64::MAX, f64::min)
+        }).fold(f64::MAX, f64::min) - 1.1
+    });
+    cast("neck_leads", Role::Rubber, [-28., -21., 16.], [-6., -8., 58.], 0.5, leads);
+    let yoke = |a: f64, b: f64| plate(a - 14.5, b - 14.5, 1., arm([0., 0.], [0., 12.], 9., 9., 0.));
     let yoke = yoke(14.6, 17.4).and(yoke(-17.4, -14.6), 0.).and(block(v(-9., -31.9, 12.6), v(9., 2.9, 16.4), 1.2), 2.);
-    cast("head_yoke", Role::Accent, [-11., -34., -11.], [11., 5., 23.], 0.7, yoke.within(under(v(0., 0., 16.2), v(0., 0., 1.)), 1.5));
+    let yoke = func(move |p| rounded(yoke.distance(p), p.z - 16.2, 0.8));
+    cast("head_yoke", Role::Accent, [-11., -34., -11.], [11., 5., 18.], 0.7, yoke);
 
-    // The head: a round skull over full cheeks, a little crest, and a flat face with a window in it.
-    let skull = ball(v(17., 0., 13.), v(41., 38., 30.))
-        .and(ball(v(27., 0., 1.), v(34., 40., 20.)), 13.)
-        .and(cone(v(-4., 0., 38.), v(-23., 0., 45.), 7., 2.6), 11.)
-        .within(under(v(57.5, 0., 12.), v(1., 0., 0.10)), 9.)
-        .within(under(v(0., 0., -16.5), v(0., 0., -1.)), 7.)
-        .less(window(24.8, 52.5), 2.4)
-        .less(func(|p| v(p.x - 31., (p.y.abs() - 41.) * 1., p.z - 17.).length() - 11.2), 1.2)
-        .seam(2.4, 1.0, |p| p.x + 3. + p.z * 0.25);
-    cast("head", Role::Shell, [-30., -44., -20.], [62., 44., 52.], 0.8, skull);
-    let pane = window(24.4, 48.5);
-    let visor = func(move |p| rounded(pane.distance(p), p.x - 53.9, 1.6));
-    cast("visor", Role::Visor, [48., -26., -4.], [55., 26., 30.], 0.6, visor);
-    cast("range_window", Role::Glass, [52., 9., 5.], [56., 21., 20.], 0.6, block(v(52., 11.3, 8.), v(54.5, 19.7, 16.4), 1.2));
+    // The head: a hood like an old camera's over a flat face, on a slab that is the beak.
+    let hood = func(|p| rounded(rounded(rounded(arch(p, 0.), HOOD[0] - p.x, 11.), before(p, HOOD[1]), 1.2), CHIN - p.z, 0.7))
+        .less(func(|p| arch(p, 3.4).max(-before(p, 52.))), 0.8)
+        .less(block(v(-40., -5.6, -2.), v(HOOD[0] + 1.8, 5.6, 3.2), 1.6), 0.4);
+    cast("head", Role::Shell, [-22., -42., -9.], [68., 42., 38.], 0.7, hood);
+    cast("head_port", Role::Visor, [-20., -6., -3.], [-12., 6., 5.], 0.4, block(v(-19., -4.6, -1.), v(-13., 4.6, 2.2), 1.5).less(block(v(-22., -3.6, -0.2), v(-17., 3.6, 1.4), 0.7), 0.));
+    let face = func(|p| rounded(arch(p, 3.6), before(p, 56.), 0.5).max(-before(p, 51.)).max(CHIN + 0.1 - p.z))
+        .less(func(|p| pill(p, 3.2).max(-before(p, 53.))), 0.4);
+    cast("face", Role::Face, [48., -38., -9.], [59., 38., 34.], 0.7, face);
+    let [x, _, z] = crate::daemon::tof::STOCK_SENSOR_M.map(|m| m * 1e3);
+    cast("range_window", Role::Glass, [51., 11., 1.], [57., 27., 16.], 0.45, func(move |p| pill(p, 3.4).max(p.x - x + (p.z - z) * LEAN).max(52. - p.x)));
 
-    // The bill: broad and flat at its end, a ridge down its middle, and hollow underneath.
-    let bill = ball(v(49., 0., -7.5), v(17., 24., 9.))
-        .and(ball(v(70., 0., -8.8), v(18.5, 23., 5.4)), 10.)
-        .and(cone(v(50., 0., -5.), v(75., 0., -7.6), 7.5, 3.4), 9.)
-        .less(ball(v(59.5, 6.5, 0.2), v(3.4, 1.5, 2.)).both(), 1.)
-        .within(under(v(60., 0., -11.), v(-0.04, 0., -1.)), 1.6)
-        .less(ball(v(64., 0., -12.6), v(19., 17., 3.4)), 1.);
-    cast("beak_upper", Role::Beak, [30., -27., -14.], [91., 27., 6.], 0.75, bill);
-    let jaw = ball(v(50., 0., -13.2), v(15., 19.5, 5.2)).and(ball(v(67., 0., -12.8), v(17., 20.5, 4.4)), 8.)
-        .within(under(v(60., 0., -11.7), v(0.03, 0., 1.)), 2.4)
-        .less(ball(v(62., 0., -10.6), v(17., 14.5, 3.2)), 1.);
-    // Its root reaches back to the hinge, inside the head, and shows as a throat when the bill opens.
-    let root = cone(JAW_ROOT[0], JAW_ROOT[1], 6.5, 4.6);
-    let jaw = jaw.and(func(move |p| root.distance(v(p.x, p.y * 0.6, p.z))), 2.);
-    cast("beak_lower", Role::Beak, [9., -23., -20.], [87., 23., 6.], 0.6, jaw);
+    // The beak: the slab with a tab on either side for the hinge. What is about the neck stays put.
+    let tabs = plate(33., TAB, 1.2, rounded_corners([[13., 7.5], [19., 7.5], [21., -12.], [11., -12.]], 5.5)).both();
+    // Behind the hinge it is slimmer, as it goes up into the hood there, which narrows.
+    let slim = |p: Vec3d| p.y.abs() - head_half(p.x) + 1.8 * ((22. - p.x) / 4.).clamp(0., 1.);
+    let jaw = func(move |p| rounded(slab(p).max(slim(p)), opens(p, p.x), 0.8))
+        .less(block(v(37., -32., CHIN - 2.4), v(61., 32., 10.), 2.), 0.6)
+        .and(tabs, 0.8)
+        .less(holes(HINGE_BOLTS, TAB), 0.);
+    cast("beak_lower", Role::Beak, [-9., -43., -20.], [70., 43., 15.], 0.7, jaw);
+    let widest = alpha::body().beak.max_rad.sin_cos();
+    cast("beak_base", Role::Beak, [-22., -42., -20.], [36., 42., -7.], 0.8, func(move |p| rounded(slab(p), 0.4 - opens(p, comes_from(p, widest)), 0.8)));
 
     // An XL330, about: 20 x 34 x 26 mm, its horn towards z and the axis near its end.
     let housing = block(v(-10., -24.5, -DEEP), v(10., 9.5, DEEP), 1.4)
@@ -559,23 +634,33 @@ fn casts() -> Vec<Cast> {
         .less(func(|p| ((p.x.abs() - 10.4).abs() - 1.1).max(((p.y + 12.) / 4. - ((p.y + 12.) / 4.).round()).abs() * 4. - 1.).max((p.y + 12.).abs() - 9.).max((p.z + 1.6).abs() - 3.2)), 0.8)
         .less(func(|p| (((p.x.abs() - 7.4).hypot(p.y + 21.8) - 1.5).min((p.x.abs() - 7.4).hypot(p.y - 6.8) - 1.5)).max(DEEP - 1.4 - p.z.abs())), 0.);
     cast("servo", Role::Servo, [-11., -26., -12.], [11., 11., 12.], 0.5, housing);
+    // From the servo's face: a disc with six bolts round a seventh.
+    let horn = func(|p| {
+        let r = p.x.hypot(p.y);
+        let step = TAU / 6.;
+        let turn = p.y.atan2(p.x);
+        let turn = turn - (turn / step).round() * step;
+        let bolt = (r * turn.cos() - 5.9).hypot(r * turn.sin()) - 1.15;
+        rounded(r - 8.8, (p.z - 2.1).abs() - 2.1, 0.5).max(-bolt.max(3.1 - p.z)).max(-(r - 2.6).max(3.3 - p.z))
+    });
+    cast("horn", Role::Metal, [-10., -10., -1.], [10., 10., 5.], 0.4, horn);
     out
 }
 
 /// The turned parts, their axis z.
 fn turned() -> Vec<NamedMesh> {
-    let dome = |r: f64, bottom: f64, tall: f64| (0..=10).map(move |i| (i as f64 * TAU / 40.).sin_cos()).map(move |(s, c)| [r * c, bottom + tall * s]);
+    let dome = |r: f64, bottom: f64, tall: f64| (0..10).map(move |i| (i as f64 * TAU / 40.).sin_cos()).map(move |(s, c)| [r * c, bottom + tall * s]).chain([[0., bottom + tall]]);
     let with = |start: &[[f64; 2]], round: &mut dyn Iterator<Item = [f64; 2]>| start.iter().copied().chain(round).collect::<Vec<_>>();
     let part = |name: &str, role, profile: &[[f64; 2]]| NamedMesh { name: String::from(name), role, mesh: lathe(profile) };
     vec![
-        // From the servo's face: a splined disc with a bolt in its middle.
-        part("horn", Role::Metal, &[[8.2, 0.], [8.2, 3.6], [7.5, 4.3], [5.2, 4.3], [4.8, 3.7], [3.3, 3.7], [3.3, 4.9], [2.9, 5.3], [1.5, 5.3], [1.5, 4.3], [0., 4.3]]),
-        // Round the camera, its middle at the eye.
-        part("bezel", Role::Metal, &[[11.4, -5.], [11.4, -0.4], [10.5, 0.5], [9.3, 0.5], [8.4, -0.4], [7.4, -2.6]]),
-        part("lens", Role::Glass, &with(&[], &mut dome(8., -3.2, 3.1))),
-        part("eye", Role::Glass, &with(&[[8.6, -5.]], &mut dome(8.6, -1., 5.2))),
-        part("eye_rim", Role::Metal, &[[10.9, -6.], [10.9, 0.], [10.3, 0.7], [9.5, 0.7], [8.5, -0.4]]),
-        part("lamp_rim", Role::Metal, &[[4.9, -2.], [4.9, 0.3], [4.4, 0.8], [3.8, 0.8], [3.4, 0.2]]),
+        // Round the camera, its middle at the eye: a thick ring, the barrel in it and the lens.
+        part("eye_ring", Role::Gold, &[[13.8, -4.], [13.8, 3.6], [13.4, 4.6], [12.4, 5.2], [8.8, 5.2], [8.2, 4.9], [6.4, 1.8], [6.4, -2.]]),
+        part("barrel", Role::Visor, &[[6.5, -2.], [6.5, 2.2], [6., 2.5], [5.4, 2.5], [4.6, 0.4]]),
+        part("lens", Role::Glass, &with(&[], &mut dome(5., -0.8, 2.6))),
+        part("lamp_rim", Role::Visor, &[[2.6, -2.], [2.6, 0.2], [2.2, 0.4], [1.8, 0.2], [0., 0.]]),
+        // A bolt's black head, from the bottom of its hole.
+        part("bolt", Role::Rubber, &[[2., -0.4], [2., 0.4], [1.7, 0.7], [1., 0.7], [0.9, 0.1], [0., 0.1]]),
+        part("status_light", Role::Gold, &with(&[[1.6, -1.]], &mut dome(1.6, 0., 0.8))),
         part("collar", Role::Servo, &[[12.5, -1.5], [13.5, -0.5], [13.5, 6.], [0., 6.]]),
     ]
 }
@@ -619,6 +704,7 @@ fn right_name(left: &str) -> Option<&'static str> {
         "left_hip_hanger" => "right_hip_hanger",
         "left_hip_corner" => "right_hip_corner",
         "left_thigh" => "right_thigh",
+        "left_fairing" => "right_fairing",
         "left_shin" => "right_shin",
         "left_foot" => "right_foot",
         "left_sole" => "right_sole",
@@ -638,8 +724,8 @@ pub fn places(names: &[&str]) -> Option<Vec<Placed>> {
     let head = pose(Joint::HeadRoll);
     let still_ones = [
         ("torso", 0), ("chassis", 0), ("charge_port", 0),
-        ("neck_cheeks", pose(Joint::NeckPitch)), ("neck_sleeve", pose(Joint::NeckPitch)), ("head_yoke", pose(Joint::HeadPitch)),
-        ("head", head), ("visor", head), ("range_window", head), ("beak_upper", head), ("beak_lower", BEAK_LINK),
+        ("neck_cheeks", pose(Joint::NeckPitch)), ("neck_spine", pose(Joint::NeckPitch)), ("neck_leads", pose(Joint::NeckPitch)), ("head_yoke", pose(Joint::HeadPitch)),
+        ("head", head), ("head_port", head), ("face", head), ("range_window", head), ("beak_base", head), ("beak_lower", BEAK_LINK),
     ];
     still_ones.into_iter().for_each(|(name, pose)| put(name, pose, still));
 
@@ -647,30 +733,40 @@ pub fn places(names: &[&str]) -> Option<Vec<Placed>> {
     let next = |joint: Joint| { let [x, y, z] = body.joints[joint as usize + 1].origin_m; v(x, y, z) * 1e3 };
     for (first, side) in [(Joint::LeftHipYaw, 1.), (Joint::RightHipYaw, -1.)] {
         let [yaw, roll, pitch, knee, ankle] = std::array::from_fn(|i| Joint::ALL[first as usize + i]);
-        for (left, joint) in [("left_hip_hanger", yaw), ("left_hip_corner", roll), ("left_thigh", pitch), ("left_shin", knee), ("left_foot", ankle), ("left_sole", ankle)] {
+        for (left, joint) in [("left_hip_hanger", yaw), ("left_hip_corner", roll), ("left_thigh", pitch), ("left_fairing", pitch), ("left_shin", knee), ("left_foot", ankle), ("left_sole", ankle)] {
             put(if side > 0. { left } else { right_name(left).unwrap_or(left) }, pose(joint), still);
         }
         let out = y * side;
         // The yaw horn under the chassis; the roll servo, its horn to the front.
         put("horn", pose(yaw), place(v(0., 0., 2.4), z * -1., x));
-        put("servo", pose(yaw), place(next(yaw) - x * (DEEP + 3.5), x, z));
+        put("servo", pose(yaw), place(next(yaw) - x * (DEEP + 3.5), x, z * -1.));
         put("horn", pose(roll), place(v(-4.2, 0., 0.), x, z));
         put("horn", pose(roll), place(v(1.6, 0., 0.), x, z));
-        // The hip's servo stands up into the body's arch, the knee's lies along the thigh and the ankle's
-        // stands in the shin.
+        // The hip's servo stands beside the body, the knee's lies along the thigh and the ankle's stands in
+        // the shin.
         put("servo", pose(roll), place(next(roll), out, z * -1.));
         put("servo", pose(pitch), place(next(pitch), out, next(pitch)));
         put("servo", pose(knee), place(next(knee), out, z * -1.));
-        // The horns show on the outside of what they turn, their idlers inside.
-        put("horn", pose(pitch), place(out * 12., out, z));
-        put("horn", pose(pitch), place(out * -12., out * -1., z));
-        put("horn", pose(pitch), place(next(pitch) - out * 12., out * -1., z));
-        put("horn", pose(knee), place(out * 15.8, out, z));
-        put("horn", pose(ankle), place(out * 12.4, out, z));
-        put("horn", pose(ankle), place(out * -13.2, out * -1., z));
-        let (eye, tilt) = (v(31., 34.2 * side, 17.), v(0.30, side, 0.10));
-        put("eye", head, place(eye, tilt, z));
-        put("eye_rim", head, place(eye, tilt, z));
+        // The horns, and their idlers on the inside.
+        put("horn", pose(pitch), place(out * 11.4, out, z));
+        put("horn", pose(pitch), place(out * -11.4, out * -1., z));
+        put("horn", pose(pitch), place(next(pitch) - out * 11.4, out * -1., z));
+        put("horn", pose(knee), place(out * 11.2, out, z));
+        put("horn", pose(ankle), place(out * 11.2, out, z));
+        put("horn", pose(ankle), place(out * -11.2, out * -1., z));
+        for [at_x, at_z] in FAIRING_BOLTS {
+            put("bolt", pose(pitch), place(v(at_x, (FAIRING - HOLE[0]) * side, at_z), out, z));
+        }
+        for [at_x, at_z] in CUFF_BOLTS {
+            [out, out * -1.].into_iter().for_each(|to| put("bolt", pose(ankle), place(v(at_x, 0., at_z) + to * (CUFF - HOLE[0]), to, z)));
+        }
+        for [at_x, at_z] in HINGE_BOLTS {
+            put("bolt", BEAK_LINK, place(v(at_x, (TAB - HOLE[0]) * side, at_z), out, z));
+        }
+        for [at_x, at_z] in BODY_BOLTS {
+            put("bolt", 0, place(v(at_x, (BODY_SIDE - HOLE[0]) * side, at_z), out, z));
+        }
+        put("horn", 0, place(v(-13., (BODY_SIDE - 3.4) * side, 22.), out, z));
     }
     let middle = v(0., body.joints[Joint::NeckPitch as usize].origin_m[1] * -1e3, 0.);
     let [neck_x, neck_y, neck_z] = body.joints[Joint::NeckPitch as usize].origin_m;
@@ -678,20 +774,22 @@ pub fn places(names: &[&str]) -> Option<Vec<Placed>> {
     put("servo", pose(Joint::NeckPitch), place(next(Joint::NeckPitch) + middle, y, z));
     for side in [1., -1.] {
         let out = y * side;
-        put("horn", pose(Joint::NeckPitch), place(middle + out * 11.9, out, z));
+        put("horn", pose(Joint::NeckPitch), place(middle + out * 13., out, z));
         put("horn", pose(Joint::HeadPitch), place(middle + out * 15., out, z));
     }
     put("collar", pose(Joint::HeadYaw), still);
-    let eye = v(EYE[0], EYE[1], EYE[2]);
-    put("bezel", head, place(eye, x, z));
-    put("lens", head, place(eye, x, z));
-    put("lamp_rim", head, place(v(LAMP[0], LAMP[1], LAMP[2]), x, z));
+    let (eye, ahead) = (v(EYE[0], EYE[1], EYE[2]), v(1., 0., LEAN));
+    ["eye_ring", "barrel", "lens"].into_iter().for_each(|name| put(name, head, place(eye, ahead, z)));
+    put("lamp_rim", head, place(v(LAMP[0], LAMP[1], LAMP[2]), ahead, z));
+    put("status_light", 0, place(v(-39.6, 0., 26.), x * -1., z));
     whole.then_some(placed)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::tof::{direction, HEAD_LINK};
+    use crate::link::TOF_ZONES;
     use std::sync::OnceLock;
 
     struct Sculpture {
@@ -741,6 +839,16 @@ mod tests {
         for (name, least) in [("torso", 120e3), ("head", 90e3), ("left_foot", 10e3), ("right_foot", 10e3), ("servo", 13e3)] {
             let part = coarse().meshes.iter().find(|part| part.name == name).unwrap();
             assert!(volume_mm3(&part.mesh) > least, "{name}: {} mm^3", volume_mm3(&part.mesh));
+        }
+    }
+
+    #[test]
+    fn every_triangle_has_an_area() {
+        let things = [("pad", &tag_pad(40.)), ("ball", &play_ball(30.))];
+        for (name, mesh) in coarse().meshes.iter().map(|part| (part.name.as_str(), &part.mesh)).chain(things) {
+            assert!(mesh.positions.iter().chain(&mesh.normals).flatten().all(|x| x.is_finite()), "{name}");
+            let flat = mesh.indices.as_chunks::<3>().0.iter().filter(|t| doubled_area(t.map(|i| mesh.positions[i as usize])) <= 0.).count();
+            assert_eq!(flat, 0, "{name}");
         }
     }
 
@@ -812,20 +920,30 @@ mod tests {
     fn jaw_and_hips_hold_together_in_every_pose() {
         let (casts, sculpture, body) = (casts(), coarse(), alpha::body());
         let solid = |name: &str| casts.iter().find(|cast| cast.name == name).unwrap();
-        let (head, jaw, hinge) = (solid("head"), solid("beak_lower"), body.beak);
-        let axis = v(hinge.origin_m[0], hinge.origin_m[1], hinge.origin_m[2]) * 1e3;
+        let (head, hinge) = (solid("head"), body.beak);
+        assert!((hinge.origin_m[0] * 1e3 - HINGE[0]).hypot(hinge.origin_m[2] * 1e3 - HINGE[1]) < 1e-6);
+        // The tabs reach into the hood where they turn, so they hold it in every pose.
+        for side in [1., -1.] {
+            let at = v(HINGE[0], 35. * side, HINGE[1]);
+            assert!(head.form.distance(at) < -1. && solid("beak_lower").form.distance(at) < -1., "a tab is off the hood");
+        }
+        // Whatever of the beak goes up behind the hinge goes into the hood, and none of it into the slab's fixed part.
+        let points = |name: &str| sculpture.meshes.iter().find(|part| part.name == name).unwrap().mesh.positions.iter().map(|p| v(f64::from(p[0]), f64::from(p[1]), f64::from(p[2])) * 1e3);
+        let (jaw, base) = (solid("beak_lower"), solid("beak_base"));
         for i in 0..=20 {
             let (s, c) = (hinge.max_rad * f64::from(i) / 20.).sin_cos();
-            let d = JAW_ROOT[0] - axis;
-            let turned = axis + v(d.x * c + d.z * s, d.y, d.z * c - d.x * s);
-            assert!(head.form.distance(turned) < -5., "the jaw leaves the head at step {i}");
-            let along = JAW_ROOT[0] + (JAW_ROOT[1] - JAW_ROOT[0]) * (f64::from(i) / 20.);
-            assert!(jaw.form.distance(along) < -2., "the jaw's root is thin at step {i}");
-        }
-        // Closed, no root shows under the head.
-        let jaw = &sculpture.meshes.iter().find(|part| part.name == "beak_lower").unwrap().mesh;
-        for p in jaw.positions.iter().map(|p| v(f64::from(p[0]), f64::from(p[1]), f64::from(p[2])) * 1e3).filter(|p| p.x < 31.) {
-            assert!(head.form.distance(p) < 0., "the jaw's root shows at {p:?}");
+            for p in points("beak_lower") {
+                let on_tab = p.y.abs() > 33. && (5. ..27.).contains(&p.x);
+                let d = v(p.x - HINGE[0], 0., p.z - HINGE[1]);
+                let p = v(HINGE[0] + d.x * c + d.z * s, p.y, HINGE[1] + d.z * c - d.x * s);
+                assert!(p.z < CHIN + 0.1 || on_tab || head.form.distance(p) < 0.3, "step {i}: the beak shows at {p:?}");
+                assert!(base.form.distance(p) > 0.2, "step {i}: the beak is {} mm from its base at {p:?}", base.form.distance(p));
+            }
+            for p in points("beak_base") {
+                let d = v(p.x - HINGE[0], 0., p.z - HINGE[1]);
+                let shut = v(HINGE[0] + d.x * c - d.z * s, p.y, HINGE[1] + d.z * c + d.x * s);
+                assert!(jaw.form.distance(shut) > 0.2, "step {i}: the base is {} mm from the beak at {p:?}", jaw.form.distance(shut));
+            }
         }
         // The hip's bracket and servo are on one link; a corner of the bracket is inside the servo.
         let servo = sculpture.meshes.iter().position(|part| part.name == "servo").unwrap();
@@ -846,6 +964,32 @@ mod tests {
         let [x, y, z] = crate::daemon::tof::STOCK_SENSOR_M.map(|m| m * 1e3);
         let window = casts().into_iter().find(|cast| cast.name == "range_window").unwrap();
         assert!(window.form.distance(v(x, y, z)).abs() < 1e-6);
+        // Nothing of the head but that window's glass is in any zone's way.
+        let (sculpture, from) = (coarse(), v(x, y, z));
+        let rays: [Vec3d; TOF_ZONES] = std::array::from_fn(|zone| { let [x, y, z] = direction(zone); v(x, y, z) });
+        for placed in sculpture.placed.iter().filter(|placed| matches!(placed.pose, HEAD_LINK | BEAK_LINK)) {
+            let NamedMesh { name, mesh, .. } = &sculpture.meshes[placed.mesh];
+            if name == "range_window" {
+                continue;
+            }
+            let points: Vec<Vec3d> = mesh.positions.iter().map(|p| {
+                let p = placed.at.transform_vec4(vec4(p[0], p[1], p[2], 1.));
+                v(f64::from(p.x), f64::from(p.y), f64::from(p.z)) * 1e3 - from
+            }).collect();
+            for t in mesh.indices.as_chunks::<3>().0 {
+                let [a, b, c] = t.map(|i| points[i as usize]);
+                if a.x.max(b.x).max(c.x) < 0. {
+                    continue;
+                }
+                let sides = [a.cross(b), b.cross(c), c.cross(a)];
+                for (zone, ray) in rays.iter().enumerate() {
+                    // The ray's line is on the same side of all three edges; then the plane is before the sensor or behind it.
+                    let [p, q, r] = sides.map(|side| side.dot(*ray));
+                    let hit = (p >= 0. && q >= 0. && r >= 0. || p <= 0. && q <= 0. && r <= 0.) && (a * q + b * r + c * p).dot(*ray) * (p + q + r) > 0.;
+                    assert!(!hit, "zone {zone} looks at {name}, at {:?}", a + from);
+                }
+            }
+        }
     }
 
     #[test]
@@ -854,6 +998,6 @@ mod tests {
         for (i, a) in shells.iter().enumerate() {
             assert!(shells[..i].iter().all(|b| a != b));
         }
-        assert_eq!(Colorway::default().color(Role::Shell), rgb(0xf2efe9));
+        assert_eq!(Colorway::default().color(Role::Shell), rgb(0xf1e8d9));
     }
 }

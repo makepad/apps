@@ -1,4 +1,5 @@
-//! A small walking duck: fourteen XL330 servos, a BNO085, a Radxa Zero 3W and a printed body.
+//! A small walking duck: fourteen XL330 servos that walk and look about, a fifteenth in the beak, an
+//! IMU in the body and one in the head, a Radxa Zero 3W and a printed body.
 //!
 //! One crate for Fab and for the robot, with no dependencies. [`cad`] makes the printable parts and
 //! the kinematic tree from one set of dimensions, and [`sim`] walks that tree under [`control`],
@@ -19,5 +20,10 @@ mod math;
 pub mod policy;
 pub mod sim;
 
-/// The number of joints.
+/// The number of joints a policy sees and moves: legs, neck and head.
 pub const JOINTS: usize = 14;
+/// The beak's servo on the bus. It opens the lower jaw and is no joint of the policies.
+pub const BEAK_SERVO_ID: u8 = 15;
+/// Every servo on the bus: the joints' in their order, then the beak's.
+pub const SERVOS: usize = 15;
+const _: () = assert!(SERVOS == JOINTS + 1 && BEAK_SERVO_ID as usize == SERVOS);

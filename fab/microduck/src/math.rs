@@ -64,12 +64,23 @@ pub fn quat_matrix([w, x, y, z]: [f64; 4]) -> Mat3 {
     ]
 }
 
+/// The rotation `b`, then `a`.
+pub fn quat_multiply([c, a, b, d]: [f64; 4], [w, x, y, z]: [f64; 4]) -> [f64; 4] {
+    [c * w - a * x - b * y - d * z, c * x + a * w + b * z - d * y, c * y - a * z + b * w + d * x, c * z + a * y - b * x + d * w]
+}
+
+/// The rotation by `angle` about the unit vector `axis`.
+pub fn axis_quat(axis: Vec3, angle: f64) -> [f64; 4] {
+    let (s, c) = (angle / 2.).sin_cos();
+    [c, s * axis[0], s * axis[1], s * axis[2]]
+}
+
 /// `quat` turned further by the world-frame rotation vector `turn`.
-pub fn quat_turn([w, x, y, z]: [f64; 4], turn: Vec3) -> [f64; 4] {
+pub fn quat_turn(quat: [f64; 4], turn: Vec3) -> [f64; 4] {
     let angle = norm(turn);
     let (s, c) = (angle / 2.).sin_cos();
     let [a, b, d] = scale(turn, if angle > 1e-12 { s / angle } else { 0.5 });
-    let q = [c * w - a * x - b * y - d * z, c * x + a * w + b * z - d * y, c * y - a * z + b * w + d * x, c * z + a * y - b * x + d * w];
+    let q = quat_multiply([c, a, b, d], quat);
     let length = q.iter().map(|v| v * v).sum::<f64>().sqrt();
     q.map(|v| v / length)
 }

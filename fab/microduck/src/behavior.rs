@@ -5,7 +5,7 @@
 //! [`DuckTelemetry::channels`]), so a script binds to them without this crate knowing of scripts.
 
 use crate::dynamixel::JointReading;
-use crate::imu::{roll_pitch_yaw, tilt, ImuSample};
+use crate::imu::{roll_pitch_yaw, tilt, ImuSample, FRESH_US};
 use crate::JOINTS;
 use std::fmt;
 
@@ -188,7 +188,7 @@ pub struct DuckBrain {
 
 impl Default for DuckBrain {
     fn default() -> Self {
-        Self { wanted: DuckCommand::default(), wanted_at_us: None, applied: DuckCommand::default(), stop: None, command_timeout_us: 500_000, imu_timeout_us: 40_000 }
+        Self { wanted: DuckCommand::default(), wanted_at_us: None, applied: DuckCommand::default(), stop: None, command_timeout_us: 500_000, imu_timeout_us: FRESH_US }
     }
 }
 

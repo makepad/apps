@@ -33,6 +33,8 @@ pub enum PolicyError {
     NonFinite(String),
     /// The compiled weights are larger than the file: one tensor used over and over.
     Amplified,
+    /// This field of the metadata is there, but does not read as what it should be.
+    Metadata(&'static str),
     /// `eval` was given a slice or scratch of the wrong size.
     BufferSize { expected: usize, got: usize },
     /// An observation or an output is NaN or infinite; the action must not be used.
@@ -53,6 +55,7 @@ impl fmt::Display for PolicyError {
             Self::UnknownWidth => write!(f, "nothing in the graph says how wide its input is"),
             Self::NonFinite(name) => write!(f, "{name} holds a NaN or infinite value"),
             Self::Amplified => write!(f, "the graph reuses its tensors into more weights than the file holds"),
+            Self::Metadata(field) => write!(f, "the ONNX file's {field} cannot be read"),
             Self::BufferSize { expected, got } => write!(f, "buffer of {got} values where {expected} are needed"),
             Self::NonFiniteValue { output, index } => write!(f, "{} {index} is not finite", if *output { "output" } else { "observation" }),
         }
@@ -409,11 +412,70 @@ enum Layer {
     Clip { low: f32, high: f32 },
 }
 
-/// The two vectors `eval` alternates between, sized once by [`MlpPolicy::scratch`].
+/// What the exporter wrote about the policy beside its graph. A field the file does not have, or has
+/// nothing in, is empty: whoever needs it checks it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PolicyMetadata {
+    /// The joints in the order of the policy's actions and joint observations.
+    pub joint_names: Vec<String>,
+    /// The pose its actions and joint positions are relative to, in the same order, in rad.
+    pub default_joint_pos: Vec<f32>,
+    pub observation_names: Vec<String>,
+    pub command_names: Vec<String>,
+    pub action_scale: Option<f32>,
+}
+
+/// The most entries one metadata list may have: many times what a duck has joints. A name of one byte
+/// takes over twenty in memory.
+const MOST_LISTED: usize = 64;
+
+impl PolicyMetadata {
+    /// Reads `ModelProto.metadata_props` (14): messages of a key (1) and a value (2).
+    fn read(model: &[u8]) -> Result<Self, PolicyError> {
+        let mut out = Self::default();
+        let mut wire = Wire::new(model);
+        while let Some((number, field)) = wire.next()? {
+            let (14, Field::Bytes(entry)) = (number, field) else { continue };
+            const FIELDS: [&str; 5] = ["joint_names", "default_joint_pos", "observation_names", "command_names", "action_scale"];
+            let key = last_message(entry, 1)?.unwrap_or_default();
+            // Exporters write much else, which is none of a policy's business.
+            let Some(field) = FIELDS.into_iter().find(|field| field.as_bytes() == key) else { continue };
+            let malformed = || PolicyError::Metadata(field);
+            let value = std::str::from_utf8(last_message(entry, 2)?.unwrap_or_default()).map_err(|_| malformed())?.trim();
+            let list = || value.split(',').filter(|_| !value.is_empty());
+            if value.bytes().filter(|&byte| byte == b',').count() >= MOST_LISTED {
+                return Err(malformed());
+            }
+            let names = || list().map(|name| Some(name.trim()).filter(|name| !name.is_empty()).map(str::to_owned)).collect::<Option<Vec<_>>>().ok_or_else(malformed);
+            let number = |text: &str| text.trim().parse().ok().filter(|v: &f32| v.is_finite());
+            match field {
+                "joint_names" => out.joint_names = names()?,
+                "observation_names" => out.observation_names = names()?,
+                "command_names" => out.command_names = names()?,
+                "default_joint_pos" => out.default_joint_pos = list().map(number).collect::<Option<_>>().ok_or_else(malformed)?,
+                "action_scale" => out.action_scale = Some(number(value).ok_or_else(malformed)?),
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// The two vectors `eval` alternates between, sized by [`MlpPolicy::scratch`]. One made for a wider
+/// policy serves a narrower one too.
 #[derive(Clone, Debug)]
 pub struct PolicyScratch {
     current: Vec<f32>,
     next: Vec<f32>,
+}
+
+impl PolicyScratch {
+    /// Makes room for this policy as well.
+    pub fn fit(&mut self, policy: &MlpPolicy) {
+        for buffer in [&mut self.current, &mut self.next] {
+            buffer.resize(buffer.len().max(policy.widest), 0.);
+        }
+    }
 }
 
 /// A compiled policy: a layer list over one contiguous weight array.
@@ -424,6 +486,7 @@ pub struct MlpPolicy {
     input_size: usize,
     output_size: usize,
     widest: usize,
+    metadata: PolicyMetadata,
 }
 
 /// A layer list being built; `width` is the chain's current vector size, unknown until the input
@@ -635,7 +698,8 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
 
 impl MlpPolicy {
     /// Reads and compiles an ONNX file. The bytes are untrusted: every size is checked against the
-    /// data it describes, and the policy takes no more than four times the file's memory.
+    /// data it describes, and the policy takes no more than four times the file's memory, and a few KB for
+    /// its metadata's lists.
     pub fn from_onnx(bytes: &[u8]) -> Result<Self, PolicyError> {
         let graph = Graph::read(bytes)?;
         let ([input], [output]) = (graph.inputs.as_slice(), graph.outputs.as_slice()) else {
@@ -668,7 +732,7 @@ impl MlpPolicy {
         if let Some(declared) = output.width.filter(|&width| width != output_size) {
             return Err(PolicyError::Shape { node: output.name.clone(), expected: declared, got: output_size });
         }
-        Ok(Self { layers: compiler.layers, weights: compiler.weights, input_size, output_size, widest: compiler.widest })
+        Ok(Self { layers: compiler.layers, weights: compiler.weights, input_size, output_size, widest: compiler.widest, metadata: PolicyMetadata::read(bytes)? })
     }
 
     pub fn input_size(&self) -> usize {
@@ -679,6 +743,10 @@ impl MlpPolicy {
         self.output_size
     }
 
+    pub fn metadata(&self) -> &PolicyMetadata {
+        &self.metadata
+    }
+
     /// The buffers [`Self::eval`] works in, for this policy.
     pub fn scratch(&self) -> PolicyScratch {
         PolicyScratch { current: vec![0.; self.widest], next: vec![0.; self.widest] }
@@ -686,10 +754,14 @@ impl MlpPolicy {
 
     /// Evaluates the policy without allocating. On an error `out` holds no usable action.
     pub fn eval(&self, obs: &[f32], out: &mut [f32], scratch: &mut PolicyScratch) -> Result<(), PolicyError> {
-        for (expected, got) in [(self.input_size, obs.len()), (self.output_size, out.len()), (self.widest, scratch.current.len()), (self.widest, scratch.next.len())] {
+        for (expected, got) in [(self.input_size, obs.len()), (self.output_size, out.len())] {
             if expected != got {
                 return Err(PolicyError::BufferSize { expected, got });
             }
+        }
+        let room = scratch.current.len().min(scratch.next.len());
+        if room < self.widest {
+            return Err(PolicyError::BufferSize { expected: self.widest, got: room });
         }
         if let Some(index) = obs.iter().position(|v| !v.is_finite()) {
             return Err(PolicyError::NonFiniteValue { output: false, index });
@@ -845,6 +917,17 @@ pub(crate) mod onnx_writer {
         out
     }
 
+    /// The model with entries of `metadata_props` behind it.
+    pub fn with_metadata(mut model: Vec<u8>, entries: &[(&str, &str)]) -> Vec<u8> {
+        for (key, value) in entries {
+            let mut entry = Vec::new();
+            bytes(1, key.as_bytes(), &mut entry);
+            bytes(2, value.as_bytes(), &mut entry);
+            bytes(14, &entry, &mut model);
+        }
+        model
+    }
+
     /// Repeatable weights in `-scale..scale`.
     pub fn weights(count: usize, seed: u32, scale: f32) -> Vec<f32> {
         let mut state = seed | 1;
@@ -975,6 +1058,54 @@ mod tests {
         names[399] = "act".into();
         let nodes: Vec<_> = names.windows(2).map(|n| node("MatMul", &[&n[0], "w"], &n[1], &[])).collect();
         assert_eq!(load(&nodes, &[w(&[40, 40], &weights(1600, 1, 0.1))], None), Err(PolicyError::Amplified));
+    }
+
+    #[test]
+    fn metadata_is_read_or_refused() {
+        let plain = elu_network(&[4, 6, 2], 1.);
+        assert_eq!(MlpPolicy::from_onnx(&plain).unwrap().metadata(), &PolicyMetadata::default());
+        let entries = [("joint_names", "left_knee, neck_pitch"), ("default_joint_pos", "-0.087,0.349"), ("observation_names", "base_ang_vel,actions"), ("command_names", "twist"), ("action_scale", "0.9"), ("run_path", "None")];
+        let policy = MlpPolicy::from_onnx(&with_metadata(plain.clone(), &entries)).unwrap();
+        let names = |list: &[&str]| list.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+        let expected = PolicyMetadata {
+            joint_names: names(&["left_knee", "neck_pitch"]),
+            default_joint_pos: vec![-0.087, 0.349],
+            observation_names: names(&["base_ang_vel", "actions"]),
+            command_names: names(&["twist"]),
+            action_scale: Some(0.9),
+        };
+        assert_eq!(policy.metadata(), &expected);
+        let load = |entries: &[(&str, &str)]| MlpPolicy::from_onnx(&with_metadata(plain.clone(), entries)).map(|policy| policy.metadata().clone());
+        // What is not there is empty, as are fields with nothing in them; others' fields may say anything.
+        assert_eq!(load(&[("joint_names", ""), ("default_joint_pos", " "), ("notes", "a,,NaN")]), Ok(PolicyMetadata::default()));
+        // What is there and makes no sense is not taken for what is not there.
+        let long = "a,".repeat(5000);
+        for (field, value) in [("default_joint_pos", "0.1,NaN"), ("default_joint_pos", "0.1,"), ("action_scale", "big"), ("action_scale", ""), ("joint_names", "a,,b"), ("command_names", &long)] {
+            assert_eq!(load(&[(field, value)]), Err(PolicyError::Metadata(field)), "{field}: {value:.9}");
+        }
+        let full = vec!["a"; MOST_LISTED].join(",");
+        assert_eq!(load(&[("observation_names", &full)]).unwrap().observation_names.len(), MOST_LISTED);
+        assert_eq!(load(&[("observation_names", &(full + ",a"))]), Err(PolicyError::Metadata("observation_names")));
+        let broken = |entry: &[u8]| {
+            let mut model = plain.clone();
+            bytes(14, entry, &mut model);
+            MlpPolicy::from_onnx(&model).map(|_| ())
+        };
+        assert_eq!(broken(&[0x0a, 0x01, 0xff, 0x12, 0x00]), Ok(()), "another's key, in no known letters");
+        assert!(matches!(broken(&[0x0a, 0x7f]), Err(PolicyError::Wire { .. })));
+        assert_eq!(broken(&[&[0x0a, 12][..], b"action_scale", &[0x12, 1, 0xff]].concat()), Err(PolicyError::Metadata("action_scale")));
+    }
+
+    #[test]
+    fn one_scratch_serves_policies_of_different_widths() {
+        let [wide, narrow] = [[4, 9, 2], [4, 5, 2]].map(|sizes| MlpPolicy::from_onnx(&elu_network(&sizes, 1.)).unwrap());
+        let (mut own, mut alone, mut out) = (narrow.scratch(), [0.; 2], [0.; 2]);
+        narrow.eval(&[0.5; 4], &mut alone, &mut own).unwrap();
+        assert_eq!(wide.eval(&[0.5; 4], &mut out, &mut own), Err(PolicyError::BufferSize { expected: 9, got: 5 }));
+        own.fit(&wide);
+        wide.eval(&[0.5; 4], &mut out, &mut own).unwrap();
+        narrow.eval(&[0.5; 4], &mut out, &mut own).unwrap();
+        assert_eq!(out, alone);
     }
 
     /// Every cut and many byte flips of a real file: an answer or an error, never a panic.

@@ -25,14 +25,14 @@ mod ui;
 use ai::tools::{Act, Now};
 use ai::voice::Mic;
 use ai::Brain;
-use audio::{Call, Voice};
+use audio::{Call, Meter, Voice};
 use daemon::{live, sim::{models_dir, SimTransport}, Worker};
 use fab_microduck::behavior::{DuckMode, StopCause};
 use fab_microduck::sim::{FootContact, LinkPose, LINK_POSES};
 use gauges::{DuckGauges, GaugesAction, Page};
 use link::{kind, SkillRequest};
 use scene::{DuckScene, DuckSceneAction, Picture, View3d};
-use types::{DuckSnapshot, DuckSource, Emotion, FallRecoveryBadge, Feed, Motion, Notice, OperatorStop, PolicyStatus, SimSpeed, Stick, UiCmd};
+use types::{DuckSnapshot, DuckSource, Emotion, FallRecoveryBadge, Feed, Motion, Notice, OperatorStop, SimSpeed, Stick, UiCmd};
 
 app_main!(App);
 
@@ -79,6 +79,9 @@ const SIM_COMMANDS: [(&[LiveId], UiCmd); 4] =
     [(ids!(shove), UiCmd::Shove), (ids!(drop_front), UiCmd::DropFront), (ids!(drop_back), UiCmd::DropBack), (ids!(reset), UiCmd::Reset)];
 const POWER: [(&[LiveId], UiCmd); 3] = [(ids!(init), UiCmd::Init), (ids!(enable), UiCmd::Enable), (ids!(relax), UiCmd::Relax)];
 const LAMP: [[u8; 3]; 4] = [[0; 3], [255, 255, 255], [255, 150, 20], [40, 90, 255]];
+pub const LAMP_NAMES: [&str; 4] = ["Off", "White", "Amber", "Blue"];
+/// Without sound from the robot's microphone for this long, it is not open, s.
+const ROBOT_QUIET: f64 = 0.5;
 const SPEEDS: [SimSpeed; 3] = [SimSpeed::Paused, SimSpeed::Quarter, SimSpeed::Full];
 /// The pose sliders: four for the head, three for the body, the beak.
 const POSE: [&[LiveId]; 8] = [ids!(neck), ids!(nod), ids!(look), ids!(tip), ids!(lift), ids!(bank), ids!(bow), ids!(beak)];
@@ -88,6 +91,11 @@ const POSE: [&[LiveId]; 8] = [ids!(neck), ids!(nod), ids!(look), ids!(tip), ids!
 fn lamp_index(rgb: [u8; 3]) -> usize {
     let far = |i: &usize| LAMP[*i].iter().zip(rgb).map(|(a, b)| u32::from(a.abs_diff(b)).pow(2)).sum::<u32>();
     if rgb == LAMP[0] { 0 } else { (1..LAMP.len()).min_by_key(far).unwrap_or(0) }
+}
+
+/// The name of one of the switch's own colours.
+pub fn lamp_name(rgb: [u8; 3]) -> Option<&'static str> {
+    LAMP.iter().position(|lamp| *lamp == rgb).map(|i| LAMP_NAMES[i])
 }
 
 pub fn skill_name(skill: SkillRequest) -> &'static str {
@@ -197,6 +205,30 @@ impl BeakSync {
     }
 }
 
+/// The robot's microphone, as far as it tells.
+#[derive(Default)]
+struct RobotMic {
+    meter: Meter,
+    /// When it last told, and in which session of the robot.
+    heard: Option<(f64, u32)>,
+}
+
+impl RobotMic {
+    /// Sound from before a pause or of another session does not count any more.
+    fn hear(&mut self, pcm: &[i16], session: u32, now: f64) {
+        if self.rms(now).is_none() || self.heard.is_some_and(|(_, of)| of != session) {
+            self.meter.clear();
+        }
+        self.heard = Some((now, session));
+        self.meter.hear(audio::rms(pcm.iter().map(|v| f32::from(*v) / 32768.)), pcm.len() as f32 / audio::MIC_RATE);
+    }
+
+    /// How loud it is; `None` while it is not open.
+    fn rms(&self, now: f64) -> Option<f32> {
+        self.heard.filter(|(at, _)| now - at < ROBOT_QUIET).map(|_| self.meter.rms())
+    }
+}
+
 fn notice_text(notice: Notice, models: &Path, out: &mut String) {
     let _ = match notice {
         Notice::None => Ok(()),
@@ -206,7 +238,7 @@ fn notice_text(notice: Notice, models: &Path, out: &mut String) {
         Notice::Stopped => write!(out, "The duck is stopped and does not move. Press Init first."),
         Notice::MustStand => write!(out, "The duck must stand for that. Press Init, then Enable."),
         Notice::CannotGetUp => write!(out, "It could not get up by itself. Press Reset to put it on its feet."),
-        Notice::ServoFault => write!(out, "A servo stopped working, see Servos. Press Init to go on."),
+        Notice::ServoFault => write!(out, "A servo stopped working, see Status. Press Init to go on."),
         Notice::Refused(of) => write!(out, "The robot cannot do that: {}.", match of {
             kind::DRIVE => "driving",
             kind::HEAD => "moving its head",
@@ -277,7 +309,7 @@ pub struct App {
     #[rust] source: DuckSource,
     #[rust(DuckSnapshot::new(DuckSource::Sim))] shown: DuckSnapshot,
     /// The simulated duck as it stood at first.
-    #[rust] standing: Option<([LinkPose; LINK_POSES], [FootContact; 8], PolicyStatus)>,
+    #[rust] standing: Option<([LinkPose; LINK_POSES], [FootContact; 8], bool)>,
     /// Where the policies are looked for.
     #[rust(models_dir())] models: PathBuf,
     #[rust] voice: Option<Voice>,
@@ -305,6 +337,7 @@ pub struct App {
     #[rust(true)] balance: bool,
     #[rust] rays: bool,
     #[rust] listens: bool,
+    #[rust] robot_mic: RobotMic,
     #[rust] frame: NextFrame,
     #[rust] saving: Option<TaskHandle<Result<String, String>>>,
     /// What the screen itself has to say, before the duck's own notice.
@@ -389,13 +422,12 @@ impl App {
             // duck before it last did.
             None => {
                 self.shown = DuckSnapshot::new(self.source);
-                if let Some((poses, contacts, policy)) = self.standing {
-                    // The policy goes with them: it tells whose poses they are.
-                    (self.shown.link_poses, self.shown.foot_contacts, self.shown.policy) = (poses, contacts, policy);
+                if let Some((poses, contacts, is_stock_body)) = self.standing {
+                    (self.shown.link_poses, self.shown.foot_contacts, self.shown.is_stock_body) = (poses, contacts, is_stock_body);
                 }
             }
             Some(snapshot) => {
-                self.standing.get_or_insert((snapshot.link_poses, snapshot.foot_contacts, snapshot.policy));
+                self.standing.get_or_insert((snapshot.link_poses, snapshot.foot_contacts, snapshot.is_stock_body));
                 self.shown = snapshot;
             }
         }
@@ -613,6 +645,7 @@ impl App {
         self.release_keys();
         self.hands.change_robot();
         self.beak = BeakSync::default();
+        self.robot_mic = RobotMic::default();
         // Its thread stops the robot and ends by itself.
         if let Some(mut link) = self.link.take() {
             if link.is_stopped() {
@@ -688,14 +721,15 @@ impl App {
         for worker in [&mut self.sim, &mut self.link].into_iter().flatten() {
             worker.flush();
         }
-        let live = self.link.as_mut().is_some_and(|link| link.latest().connected);
+        let (live, session) = self.link.as_mut().map_or((false, 0), |link| (link.latest().connected, link.latest().session));
         let mut picture = None;
         while let Some(feed) = self.link.as_mut().and_then(Worker::take_feed) {
             match feed {
                 // Only the newest is worth its upload.
                 Feed::Camera(frame) if live && frame.is_whole() => picture = Some(frame),
-                Feed::Mic(pcm) if self.listens && self.source == DuckSource::LiveLink => {
-                    if let Some(voice) = &mut self.voice {
+                Feed::Mic(pcm) if live => {
+                    self.robot_mic.hear(&pcm, session, self.clock.elapsed().as_secs_f64());
+                    if let Some(voice) = self.voice.as_mut().filter(|_| self.listens && self.source == DuckSource::LiveLink) {
                         voice.hear(&pcm);
                     }
                 }
@@ -725,9 +759,15 @@ impl App {
         }
     }
 
+    /// How loud the duck's ear hears it: the robot's own microphone, or the computer's.
+    fn mic_rms(&self) -> Option<f32> {
+        let now = self.clock.elapsed().as_secs_f64();
+        self.robot_mic.rms(now).filter(|_| self.source == DuckSource::LiveLink).or_else(|| self.ai.ears.loudness())
+    }
+
     /// Puts the state on screen. Every setter skips a value it already shows.
     fn show(&mut self, cx: &mut Cx) {
-        let shown = self.shown;
+        let shown = DuckSnapshot { mic_rms: self.mic_rms(), spk_rms: self.voice.as_ref().map_or(0., |voice| voice.meter.rms()), ..self.shown };
         let sim = self.source == DuckSource::Sim;
         let (word, color) = state_word(&shown, self.link.is_some());
         let state = self.ui.label(cx, ids!(state));
@@ -765,7 +805,7 @@ impl App {
             words.push_str(match shown.stop {
                 Some(StopCause::Fell) => "It fell and lies limp. Press Get Up, or Init when it is on its feet.",
                 None | Some(StopCause::Requested) => "Stopped, torque off. Press Init to go on.",
-                Some(_) => "It stopped because something failed, see State and Servos. Press Init to go on.",
+                Some(_) => "It stopped because something failed, see Status. Press Init to go on.",
             });
         }
         if words.is_empty() {
@@ -777,12 +817,25 @@ impl App {
         }
         self.ui.label(cx, ids!(notice)).set_text(cx, &words);
         words.clear();
-        let _ = match (shown.policy.loaded, shown.policy.refused) {
-            (0, _) => write!(words, "No trained policies"),
-            (loaded, 0) => write!(words, "{loaded} trained policies"),
-            (loaded, refused) => write!(words, "{loaded} trained policies, {refused} refused"),
-        };
-        self.ui.label(cx, ids!(policies)).set_text(cx, &words);
+        let known = sim || shown.connected;
+        let model = shown.telemetry.policy_model.as_str();
+        self.ui.label(cx, ids!(policy_model)).set_text(cx, match model {
+            _ if !known => "No robot",
+            "" => "Model not told",
+            model => model,
+        });
+        if known {
+            let _ = write!(words, "{}", shown.telemetry.policy_mode.as_str());
+            if !sim {
+                words.push_str("  ·  live");
+            } else if shown.policy.loaded > 0 {
+                let _ = write!(words, "  ·  {:.0} µs  ·  {} files", shown.policy.eval_us, shown.policy.loaded);
+            }
+            if shown.policy.refused > 0 {
+                let _ = write!(words, ", {} refused", shown.policy.refused);
+            }
+        }
+        self.ui.label(cx, ids!(policy_state)).set_text(cx, &words);
         self.words = words;
 
         self.ui.button(cx, ids!(connect)).set_text(cx, if self.link.is_some() { "Disconnect" } else { "Connect" });
@@ -790,10 +843,11 @@ impl App {
         for (id, _) in SIM_COMMANDS {
             self.ui.button(cx, id).set_visible(cx, sim);
         }
-        self.ui.view(cx, ids!(pose)).set_visible(cx, self.page == Page::State);
-        self.ui.view(cx, ids!(policy_tools)).set_visible(cx, sim && self.page == Page::State);
+        self.ui.view(cx, ids!(pose)).set_visible(cx, self.page == Page::Pose);
+        self.ui.view(cx, ids!(policy_tools)).set_visible(cx, !self.ai_page && self.page == Page::Status);
+        self.ui.button(cx, ids!(load_models)).set_visible(cx, sim);
         self.ui.view(cx, ids!(sensor_tools)).set_visible(cx, self.page == Page::Sensors);
-        self.ui.widget(cx, ids!(drop_rate)).set_visible(cx, sim && self.page == Page::Servos);
+        self.ui.widget(cx, ids!(drop_rate)).set_visible(cx, sim);
         let can = sim || shown.connected;
         for id in POWER.map(|(id, _)| id).into_iter().chain(SKILLS.map(|(id, _)| id)).chain(DRIVE.map(|(id, _, _)| id)).chain([ids!(quack) as &[LiveId]]) {
             self.ui.button(cx, id).set_enabled(cx, can);
@@ -811,7 +865,9 @@ impl App {
         self.ui.button(cx, ids!(picture)).set_enabled(cx, self.saving.is_none());
         self.show_ai_page(cx);
         if let Some(mut gauges) = self.ui.widget(cx, ids!(gauges)).borrow_mut::<DuckGauges>() {
-            gauges.show(cx, self.page, &shown);
+            // The status fills the page's height, whatever that is, so that all of it is seen at once.
+            let room = self.ui.view(cx, ids!(inspector)).area().rect(cx).size.y;
+            gauges.show(cx, self.page, room, &shown);
         }
     }
 }
@@ -1077,7 +1133,22 @@ mod tests {
     #[test]
     fn a_lamp_that_shines_is_never_shown_as_off() {
         LAMP.into_iter().enumerate().for_each(|(i, rgb)| assert_eq!(lamp_index(rgb), i));
+        assert_eq!([[0; 3], [255, 150, 20], [1, 0, 0]].map(lamp_name), [Some("Off"), Some("Amber"), None]);
         assert_eq!([[1, 0, 0], [240, 250, 230], [200, 120, 0], [0, 0, 200]].map(lamp_index), [3, 1, 2, 3]);
+    }
+
+    #[test]
+    fn a_silent_robot_never_brings_an_old_loudness_back() {
+        let (loud, silent) = ([16384i16; 160], [0i16; 160]);
+        // The same session goes on, falls quiet for too long, or is another one.
+        for (session, at, is_old) in [(1, 0.1, false), (1, ROBOT_QUIET, true), (2, 0.1, true)] {
+            let mut mic = RobotMic::default();
+            assert_eq!(mic.rms(0.), None);
+            mic.hear(&loud, 1, 0.);
+            assert_eq!((mic.rms(0.1), mic.rms(ROBOT_QUIET)), (Some(0.5), None));
+            mic.hear(&silent, session, at);
+            assert_eq!(mic.rms(at) == Some(0.), is_old, "session {session} at {at} s");
+        }
     }
 
     #[test]

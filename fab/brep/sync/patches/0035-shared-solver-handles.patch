@@ -1,0 +1,2612 @@
+Solidsync-Patch: 0035 shared-solver-handles
+Crate: upstream/kernel-core
+What: The curve, surface and point solvers take one plain handle, `ObjRef` (an object's kind and number), in place of a handle type per caller. A composite curve's piece number is checked before it is packed, and too many curves are an error.
+Refreshed-At: 0db854caa3cfd1ff76abb815bbcfdec08e13965e
+Why: Every handle type compiled its own copy of the solvers, a large part of Fab's cold build.
+Guard: makepad-csg-brep-kernel-core/lib::piece_ids_are_distinct_or_refused; makepad-csg-brep-model/corpus::a_rounded_box_shells_open_with_walls_that_follow_its_rounds
+Upstreamable: yes: no change in results
+Files: src/blend/hcr.rs base=86464cf12f1e0b981df883f26b04d1df8799efb037fe8c8d86ce3c3b6bfb7610 result=9cd0f3f5429efa1e7a821fb9f1bdd9800a9d965410b297a172505602c8a1effa
+Files: src/blend/round_room.rs base=0cfcf1ab29a8336b884520798be4544548426a0e6a291a66abd292b87527d1d8 result=97d42959a67a0cf1041696e445c9100e4de3e00c85b930727cc55b5de00c9efe
+Files: src/curve/composite_curve/p1.rs base=79caadde784a1e06b6702586927e9a1fd89a0673897356d699c3dbf7f3bde224 result=9aa727ff1aa4f822372c965c89cd7bdccd6fe39ef9984db10305cbd8c5fbcf78
+Files: src/curve/composite_curve/p2.rs base=77de94ed0818251fa1b00b775f1c3de714e2aacfaab42fbb463df42195d6b38f result=86b8da945b0cbe6f2819511876e0728a1f6c0bf5545c006d3d0fa758329c8b84
+Files: src/curve/curve/p4.rs base=03c9dcbc324fbb9ece0f2be84217f0256c4028432e4601233b614f9e2a0f4a6e result=bbbdb10da629920355f756ebeb95aa6ed1974c9f2c583c8244915dd6f6189827
+Files: src/curve/curve/p6.rs base=e4d3c3358e46322b4a653a120ebf498fae241b0086a6c4b5279bcc067a4e408c result=a3a943ef384c4d0aae429a7b62bb8b83cbb539ae8b16bc968b2fe1c578ba8fe2
+Files: src/curve/curve/p9.rs base=08af463b8159a02bed048dd29771578b1359e6016f8271236e7a839e74c73950 result=88c3c03556483375015700edcfd6fd9ce5c2721408389f9de150496453acf38a
+Files: src/curve/ellipse/p1.rs base=9740d46ba8c8492dd0f95fc5e648b2add7516725f2b56f154a5f90802866e0fc result=85e6548239e92568cd120cce27173cfa73e84770cc8422f8eb5c9442efeb7f8d
+Files: src/curve/ellipse/p2.rs base=8ef6aee4f0ea39f5df88dbcaf709571276fd511ea3009d23498968aa96de31c6 result=44b8c78cc164a993421a0315c73c6764e8d05782bad1410203c1bd16b2577c45
+Files: src/curve/hyperbola.rs base=2be8c669a72820abe03c63bf8d1c80fe6b9e164cb3e14a92ebbed814859f2dbb result=c60c08a869a7559540648403230c3e9052f23378ca068164aac190abcd86818b
+Files: src/curve/parabola.rs base=20c8b63d09a0f3f0c42183ca7e8dd48d79e47ada929fccce8196cf40e9e7e8bb result=a52013c6f4ec5d48b3d7500731d10ebf3cb84a8822c731fcb81bc60e8f951db5
+Files: src/geom/solution_array.rs base=45d01aee0ed495b1f311f114c58fcd81456cb7caef048076074e9664be206e3e result=245ea68731ce666af5d8ae8358c1905996900f15764432cf40cc3ef59094f823
+Files: src/intersect/adv_surface_intersector.rs base=0aba22485c3348cfd8c08171ac86a2bf500b10ceeb35568c47bf15d4c0363fcf result=e9eb90051d6bae729847246886586ab270dbf0b2ab4f595df537f4117622a9f6
+Files: src/intersect/api_intersectors.rs base=7018122494a3242b3d25c9499ab8ff229ad4ca1ec43ffe19dda7d7da2d717a18 result=191de3e09f89f122540c1d2a398df79eff5286748c00ab6f4f3fe7b9f6d8529a
+Files: src/intersect/curve_class/p4.rs base=79ee4e6fdb9d759cdac8c5211dd99d7c2f0186e069a1cadd9e48167c71f55ef0 result=1ed66a3aaac6b42778ddc84b6038e0fc2a063aa7a8f3150427f9ee6b4eca4097
+Files: src/intersect/curve_class/p7.rs base=3c15b005b8d8e1ddab7b32d655b2e2d9b4981c35e8fac1b6561063e9fcdbc2b3 result=5b90273fb7f6d1007fda4a7392da58a4e262dad860926298abb2a864031e4e50
+Files: src/intersect/curve_class/p8.rs base=fe82425d0ae148e318147dd2581b06857b2cb7a302a1db916a40a1da908d54ee result=518d8c932427045071364558c67dce528bf87ac0b5123241010d0068eee45369
+Files: src/intersect/curve_class/p9.rs base=40882f31c7564af2ae535971e79ebc914687ed6b226b20ed62c73a7e71a7d96a result=d52284641f377f59232f29dbd0a9f1332bf2b3aa150747ef93e097889fcf832c
+Files: src/intersect/point_class.rs base=743c800633e1558e59b93d72b86e0b1eed8ce190ab43d33c9a7f1467d4e85aa9 result=45dd6405cfe268a627996cb8fa15db279d3f2efa85936255e75cf54cf84d0cea
+Files: src/intersect/surface_drop_lib/p1.rs base=5c974ad065bd68f51719a03f19cdfd4a35d71ee9129b5719d8133e0280b01133 result=b068dfdfe11aa5f3236640a983228369c073300538f279372525f1f1552b7aae
+Files: src/intersect/surface_intersector/p2.rs base=43ea42c44bd5387f75e96b1cb1f29bf8077886f0d303512a582158cca89a3e5d result=c0b7dc3cdf65377a53241616ee5d7ce3172338f8ce5a70c1f51c6e31df571a50
+Files: src/intersect/surface_intersector/p3.rs base=80367fb69c96672541e478bbfdbfdbd6720a6fb0e7b1ca10267a9872b2ba0dd1 result=cc8b8cf011c8c3d8223ddffe523f3c6c915934b14e59957d163e9769f415f158
+Files: src/intersect/surface_intersector/p4.rs base=25a14b2f7fd99b2fc6a3ca4539411a058c096487c4ece867380ece68c90adfb4 result=c1c3f63f3c76279c61903651de11172d75737a620b5bab504af57488a9311be7
+Files: src/intersect/surface_silhouette.rs base=ad8528d9f0c0d3d1b9b7a2ac2dacb8ee0a20f1fd8d3c234a7d4d4bf72d0a5b67 result=58299e2a7f62e3d668f7ed21c9ad6a35b8326934bbb1007e1dc5a2219ac825a8
+Files: src/nurbs/b_spline_curve/p3.rs base=9d2159e92a073c79b5f61f7e5e5d11b6ec7b8bad2d95721bdd32d4956e88a8e0 result=089bb55ab0e16f7cb13b99abd9e922e5c11bb6a769c67d84afdc60e38acbf420
+Files: src/primitive/primitive_creation/p1/primitives.rs base=a866dfedc6ce371a524073a8316c17e3c5fffd1dcf8800869c798f877fbbbf64 result=df3748e21fa3edb5a0996866a66d27f5a3d7a2efdd09537e808edb2e52505d62
+Files: src/primitive/primitive_creation/p2/planar_path.rs base=06079f8abc2353b1d46481cdba1526547e45219afcbd12eff56b51f506d5f404 result=c388b427ca442322b4b435e62f585d287fa3f135dafe80659681d8f8455e0931
+Files: src/primitive/primitive_creation/p3/construct.rs base=690432782f5e521f3564fcc38ccbf8ba245a396d7a54b79d7268c5e52716164f result=09c33f0f1b94c65d8b87f52abfa1b518da99204858b53db7d693fe8caa4bc995
+Files: src/primitive/primitive_creation/p3/geometry.rs base=9730d5d792ce7def89109d9c35b9c87a69a9968f093a6f11673e010a1415ccb3 result=8e4d1f657ca629f73fad56956f498cc812a9a336608fde00f4335e72abec4c99
+Files: src/query/api_queries.rs base=f900bb2f6d1c2a03554355585ad3e118c6729ba90c1fd4bd6875f78099c85a6b result=0e602a3c91df4ea92782fa1b5877ad98d40b6652b0348dda47b8d1fcbdd8c4b1
+Files: src/query/curve.rs base=3795cc86325ab866bde385e734361aeb493debc7af99e8e8c62e58a9def6ddac result=f5ee591936b264e11ad01dc6c5c1507c6561fb6a561fa7ba9969f3794f1f1887
+Files: src/query/edge.rs base=635ee35457b4fc16166d43eb34178914441ad4b8df734dbc3d9bbd6f1525f1a1 result=682308097355c07f1212689e929dcb7cc5cc3fa9ed95f3e95f254c8d8f932e36
+Files: src/query/face_surface.rs base=b854818ba5ab76be21d965c38e2f34db9bd41970d34eed2bf65a0690ed02f743 result=b9f04578e1cb3af6b976633bdaa2f69a872cc041b0efc0fd4033f99c5c56a40a
+Files: src/surface/plane/p1.rs base=e807d13750403c21b077105398052711a75079508061bd8751f665cd5dcef20d result=d74eb8a3eb06778c231f3335aed0238a536f28b032306f3528b653ae95a5e99e
+Files: src/surface/plane/p2.rs base=45cf77b8f771407db72eda0b92b343e83ae3b07ddea6dd867b65e3c4e5a52ce9 result=b0c9f20f8d5c503ffd0ecd36d428633a09e1977ff941e1dde8572a58a8c222a9
+Files: src/surface/surf_of_extrusion/p1.rs base=e5900a6e73e4f523f884c46409f0765b1fd78694bf369737a00bbf34122d5b29 result=4f69989fd4580853063ac14195efc88e0ee8267ef378ac07f7d9f8bee32b6263
+Files: src/surface/surf_of_extrusion/p2.rs base=40c8f578057d556a727b343fd31db8f5b368aecb291e2d4c0bd2d8412ce2bef7 result=79ac0a341465574fffdb9653d290baaa41c90d49742cf46d166635aab05fcb44
+Files: src/surface/surf_of_revolution/p1.rs base=4cbc66d71f52e970cd2a63045d97839f2d2358b16524e95ac0944ea6ab7d5291 result=f31fb81d464200696de6109fbb0ea5b9eae541c2158678a3f384e3b1966f732b
+Files: src/surface/surf_of_revolution/p2.rs base=16566f29b8b79a6953d8a88ab64ce2b36e66c41bd617503b0876e24eea38f559 result=abd2659e3a1acb8b9e1dca86c0d8134fe8ff811301cfa62591eb7ef0398c4153
+Files: src/surface/surf_of_revolution/p3.rs base=563140e848d08e90e1c83f7cb3b8ea0cf0a5bed975f2bc4a03f4900540524fa9 result=ba4f4766ece8be8979aab2d0dc824b729ee3d89dcd61d909f9c432fbdf176a7e
+Files: src/surface/surface/p1.rs base=06a335ecbb3bcb8707e356fe6d60113d98f060e928d4316c44db0fdf9ea29f0a result=cebd256448c372a5395448fc491f9a59e177b9a96e0b98c4075fa571ffbbe1c8
+Files: src/surface/surface/p11.rs base=9f790c735d80b262ccf06ec4e43a7b97b35d02263c16cb16acbcd24ccee53640 result=ee3a893f2a9cbdb093f8bfb8a578cd2dbb6e12875c4ecb32458c40acc232b8c2
+Files: src/surface/surface/p4.rs base=e92080f7fe9c5695ef4662482e024e738f716503006fec5dc967422fa7e89851 result=0ff0e00301af94f97389cf5116199614e208995d9d7b015bfe3a1494307cb199
+Files: src/surface/volume/p2.rs base=91934a5bfe4860d496285e6d7a5c957cfcc2cc456380046b731dc6ec88c7fe51 result=4e7e8fd049f7752e2a20f5d2982b5885a4f6e7ca59aa61a0756f382a7a257bcb
+Files: src/sweep/rotational_sweep_geometry.rs base=3079158c07066d6d8e3e4e359ede66f56e2afaad6e67e21ad80fbbf8686e1a73 result=c7f53daeb01ef70a45837b52fa38bd96494b95af6a7da00931d17706dd85abdc
+Files: src/topology/brep/p5.rs base=28f14bf9ccaf08c1cd35ffb2a157cc37dff8b3861c86866fc982fcc39cb0c533 result=6c62fe1b4c08e68d850ba28ada87922ff9c122a91936acf6b8ca57543de7024b
+Files: src/topology/face/p3.rs base=e57308b3407c047beb1a8b8494c30c51ff5fbff9aaedbc879d2475b677b40107 result=27676ec9c6fc4d9dd92a789ba40309e115325b912348beb8b45f4a5d397b6834
+Files: src/topology/proto_topology/p1/proto.rs base=d07b9d2d0a128905b5a0b7d34e63edcdc2c527231291d0a5f2ad01ad281ad9b7 result=4682cf3e5504edfb8a751e7818876d6f790b3d30b3aa5703f15fbdbbe7f30634
+Files: src/topology/proto_topology/p2.rs base=507ec34106a3cf25f406f5e9b8d4537ede9999fb986cddd3d517989ed2a11d3b result=c2422853055b1e6309d8ec72b90fc46ffce78d6ae5406ad47bec11d273f529fd
+Files: src/topology/proto_topology/p3.rs base=3017dffdaa2b9f2afcc6e7766be843b94d5da652c54ed39cc061dccd188a1c9b result=eb17df5250c5f424acc948609dbcc260811ee4ee8374fd93e7bdbe97d7dca2cd
+Files: src/topology/topology_traverser.rs base=792eded0f6bee7190d8aa092715fe6668ba1df6ae10e157942a811932814f78e result=4d9f37a4f2a7f221422a3d435e374a71d13920ec8d65293234b6c53b34ac403a
+---
+diff --git a/src/blend/hcr.rs b/src/blend/hcr.rs
+index 8906b62..d4075e1 100644
+--- a/src/blend/hcr.rs
++++ b/src/blend/hcr.rs
+@@ -97,7 +97,7 @@ use crate::geom::extent3d::Extent3d;
+ use crate::geom::global_solver::{SolutionRequested, SolverOperation};
+ use crate::geom::grid::Grid;
+ use crate::geom::object::ObjectRef;
+-use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
++use crate::geom::solution_array::{ObjectKind, SolutionType};
+ use crate::geom::tol::{are_same, xsect_tol_3d_from_zones, zone_tol3d, UNINIT_TOL};
+ use crate::geom::tree::{NodeGeomType, Tree};
+ use crate::intersect::curve_class::p1::CurveClassification;
+@@ -228,17 +228,7 @@ impl ClassGeometry<HcrObject> for Geometry<'_> {
+ }
+ 
+ /// The solution handle of the unit's curve solves.
+-#[derive(Debug, Clone, Copy, PartialEq)]
+-struct CurveHandle(Extent1d);
+-
+-impl SolutionObject for CurveHandle {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Curve
+-    }
+-    fn natural_interval(&self) -> Option<Extent1d> {
+-        Some(self.0)
+-    }
+-}
++use crate::geom::solution_array::ObjRef as CurveHandle;
+ 
+ // ---- callees -------------------------------------------------------------------------------
+ 
+@@ -636,15 +626,8 @@ fn face_surface_cache(
+ }
+ 
+ /// The handle a silhouette trace's surface cache names the scene's entities by (the
+-/// [`entity_handles`] index); its solves keep no objects.
+-#[derive(Debug, Clone, Copy, PartialEq)]
+-struct SilhouetteHandle(usize);
+-
+-impl SolutionObject for SilhouetteHandle {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Surface
+-    }
+-}
++/// [`entity_handles`] index above [`ENTITY_HANDLE_BASE`]); its solves keep no objects.
++use crate::geom::solution_array::ObjRef as SilhouetteHandle;
+ 
+ /// `smsurf_GetSurfaceCache` of `surface`, the surface of scene face `f` (an evaluation
+ /// copy), built through that face with its tree (`GetTree`, through the face), for
+@@ -663,15 +646,17 @@ fn silhouette_cache(
+ ) -> Result<Option<SurfaceCache<SilhouetteHandle>>> {
+     let (to_handle, to_entity) = entity_handles(scene);
+     let handle_of = |e| {
+-        to_handle
++        let index = to_handle
+             .get(&e)
+-            .copied()
+-            .map(SilhouetteHandle)
+-            .ok_or(undefined("cache entity"))
++            .and_then(|i: &usize| i.checked_sub(ENTITY_HANDLE_BASE))
++            .ok_or(undefined("cache entity"))?;
++        u32::try_from(index)
++            .map(|i| SilhouetteHandle::plain(ObjectKind::Surface, i))
++            .map_err(|_| undefined("too many scene entities for a handle"))
+     };
+     let entity_of = |h: SilhouetteHandle| {
+-        h.0.checked_sub(ENTITY_HANDLE_BASE)
+-            .and_then(|i| to_entity.get(i))
++        to_entity
++            .get(h.id() as usize)
+             .copied()
+             .ok_or(undefined("cache handle"))
+     };
+@@ -1933,7 +1918,7 @@ impl Hcr {
+             .ok_or(undefined("classification curve not resolved"))?;
+         let curve_zone = cc.src_zone_tol_3d();
+         let ivl = cc.interval();
+-        let handle = CurveHandle(curve.natural_interval());
++        let handle = CurveHandle::curve(0, curve.natural_interval());
+ 
+         // build bounding box for curve big enough to include all projected geometry
+         let req = BoundingBoxRequest {
+@@ -2040,7 +2025,7 @@ impl Hcr {
+             let opts = crate::curve::curve::p9::CurveSolveOptions {
+                 target_distance: None,
+                 opt_vectors: Some(&view),
+-                handles: [Some(handle), Some(CurveHandle(other.natural_interval()))],
++                handles: [Some(handle), Some(CurveHandle::curve(0, other.natural_interval()))],
+             };
+             let sols = curve.global_curve_solve(
+                 k,
+diff --git a/src/blend/round_room.rs b/src/blend/round_room.rs
+index d023ab8..4b3561b 100644
+--- a/src/blend/round_room.rs
++++ b/src/blend/round_room.rs
+@@ -13,8 +13,6 @@ use solidcore_failure::ErrorKind;
+ 
+ use crate::error::blend::BlendFailure;
+ use crate::error::{EntityRef, SolidError, SM_ERR};
+-use crate::geom::extent1d::Extent1d;
+-use crate::geom::solution_array::{ObjectKind, SolutionObject};
+ use crate::math::Point3;
+ use crate::surface::surface::{Surface, SurfaceKind};
+ use crate::topology::{edge, face, EdgeId, FaceId, VertexId};
+@@ -96,17 +94,7 @@ pub fn refused(operation: &'static str, refusal: RoundRefusal) -> SolidError {
+ }
+ 
+ /// The curve objects of the intersections' solutions: their natural intervals.
+-#[derive(Debug, Clone, Copy, PartialEq)]
+-struct CurveHandle(Extent1d);
+-
+-impl SolutionObject for CurveHandle {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Curve
+-    }
+-    fn natural_interval(&self) -> Option<Extent1d> {
+-        Some(self.0)
+-    }
+-}
++use crate::geom::solution_array::ObjRef as CurveHandle;
+ 
+ /// The points where the boundary of the planar face `f` meets itself other than at a vertex
+ /// its two edges share: every pair of the face's edges (of all its loops) intersected by the
+diff --git a/src/curve/composite_curve/p1.rs b/src/curve/composite_curve/p1.rs
+index 41c83b9..22c7bee 100644
+--- a/src/curve/composite_curve/p1.rs
++++ b/src/curve/composite_curve/p1.rs
+@@ -140,7 +140,6 @@ use crate::geom::global_solver::{SolutionRequested, SolverOperation};
+ use crate::geom::object::{self, ObjectRef};
+ use crate::geom::polar_box::PolarBox;
+ use crate::geom::pseudo_box::PseudoBox;
+-use crate::geom::solution_array::{ObjectKind, SolutionObject};
+ use crate::geom::tol::{are_same, is_zero};
+ use crate::geom::vector2d::{Point2, Vec2};
+ use crate::geom::vector3d::{Point3, Vec3};
+@@ -1713,18 +1712,7 @@ pub struct CornerCurves {
+ }
+ 
+ /// The two curves of a chamfer intersection, named by their solutions.
+-#[derive(Debug, Clone, Copy, PartialEq)]
+-struct CornerHandle(u8, Extent1d);
+-
+-impl SolutionObject for CornerHandle {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Curve
+-    }
+-
+-    fn natural_interval(&self) -> Option<Extent1d> {
+-        Some(self.1)
+-    }
+-}
++use crate::geom::solution_array::ObjRef as CornerHandle;
+ 
+ /// The parameters (this curve's, the other's) of the first intersection of `a`
+ /// with `b` (`GlobalCurveIntersect`, status ignored).
+@@ -1732,8 +1720,8 @@ fn first_intersection(k: &Kernel, a: &Curve, b: &Curve, tol: f64) -> Result<(f64
+     let ra = a.natural_interval();
+     let rb = b.natural_interval();
+     let opts = CurveIntersectOptions {
+-        handles: [Some(CornerHandle(0, ra)), Some(CornerHandle(1, rb))],
+-        analytic_handles: [Some(CornerHandle(2, ra)), Some(CornerHandle(3, rb))],
++        handles: [Some(CornerHandle::curve(0, ra)), Some(CornerHandle::curve(1, rb))],
++        analytic_handles: [Some(CornerHandle::curve(2, ra)), Some(CornerHandle::curve(3, rb))],
+         ..CurveIntersectOptions::default()
+     };
+     let sols = ignored(a.global_curve_intersect(k, &ra, b, &rb, tol, &opts))?;
+@@ -1927,18 +1915,7 @@ pub fn create_corner(
+ }
+ 
+ /// The curve handle of [`curve_classify`]'s point solves.
+-#[derive(Debug, Clone, Copy, PartialEq)]
+-struct OrigHandle(Extent1d);
+-
+-impl SolutionObject for OrigHandle {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Curve
+-    }
+-
+-    fn natural_interval(&self) -> Option<Extent1d> {
+-        Some(self.0)
+-    }
+-}
++use crate::geom::solution_array::ObjRef as OrigHandle;
+ 
+ /// `sm_CurveClassify`: whether to keep the trimmed offset curve `trimmed_offset`.
+ /// With its `originator` (the offset map attribute's original curve), a curve whose
+@@ -2026,7 +2003,7 @@ pub(crate) fn curve_classify_cached(
+             let oi = orig.natural_interval();
+             let opts = GlobalPointSolveOptions {
+                 target_distance: Some(min_dist),
+-                handle: Some(OrigHandle(oi)),
++                handle: Some(OrigHandle::curve(0, oi)),
+                 ..GlobalPointSolveOptions::default()
+             };
+             let sols = orig.global_point_solve_cached(
+diff --git a/src/curve/composite_curve/p2.rs b/src/curve/composite_curve/p2.rs
+index 9e88118..6fe8368 100644
+--- a/src/curve/composite_curve/p2.rs
++++ b/src/curve/composite_curve/p2.rs
+@@ -94,7 +94,7 @@ use crate::geom::geom_utility::p1::line_line_closest_point;
+ use crate::geom::geom_utility::p2::ContinuityType;
+ use crate::geom::global_solver::{ran_past_branch_limit, SolutionRequested, SolverOperation};
+ use crate::geom::object::ObjectRef;
+-use crate::geom::solution_array::{ObjectKind, SolutionArray, SolutionObject, SolutionType};
++use crate::geom::solution_array::{SolutionArray, SolutionType};
+ use crate::geom::vector3d::{Point3, Vec3};
+ use crate::kernel::Kernel;
+ use crate::math::{EFF_ZERO, EFF_ZERO_SQ, EFF_ZERO_SQRT, PI};
+@@ -112,6 +112,7 @@ use super::p1::{
+ const OP_SEG_READ: &str = "curve::composite_curve::p2::CompositeCurveSegment::read_from_db";
+ const OP_READ: &str = "curve::composite_curve::p2::CompositeCurve::read_from_db";
+ const OP_BOW: &str = "curve::composite_curve::p2::check_bow_ties";
++const OP_PIECE: &str = "curve::composite_curve::p2::piece";
+ const OP_OFFSETS: &str =
+     "curve::composite_curve::p2::CompositeCurve::create_offsets_of_many_curves";
+ const OP_TRIM: &str = "curve::composite_curve::p2::CompositeCurve::intersect_and_trim_offsets";
+@@ -293,17 +294,19 @@ impl OffsetMapAttribute {
+ /// The handle of a curve named by the offsetters' solutions: its index among the
+ /// curves of the call, whether it is the cache's analytic replacement, and its
+ /// natural interval at the time of the call.
+-#[derive(Debug, Clone, Copy, PartialEq)]
+-struct PieceHandle(usize, bool, Extent1d);
+-
+-impl SolutionObject for PieceHandle {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Curve
+-    }
++use crate::geom::solution_array::ObjRef as PieceHandle;
+ 
+-    fn natural_interval(&self) -> Option<Extent1d> {
+-        Some(self.2)
+-    }
++/// The handle of offset `index` over `ivl`; `analytic` marks the replacement (odd ids).
++///
++/// # Errors
++///
++/// [`SolidError::InvalidInput`] for an `index` whose ids do not fit a handle.
++fn piece(index: usize, analytic: bool, ivl: Extent1d) -> Result<PieceHandle> {
++    u32::try_from(index)
++        .ok()
++        .and_then(|i| i.checked_mul(2))
++        .map(|id| PieceHandle::curve(id | u32::from(analytic), ivl))
++        .ok_or(SolidError::invalid_input(OP_PIECE, "too many curves for a handle"))
+ }
+ 
+ /// The cache of offset `index` from `caches` when it was built for `handle` (a
+@@ -313,7 +316,7 @@ fn take_cache(
+     index: usize,
+     handle: Option<PieceHandle>,
+ ) -> Option<CurveCache<PieceHandle>> {
+-    let slot = 2 * index + handle.map_or(0, |h| usize::from(h.1));
++    let slot = 2 * index + handle.map_or(0, |h| (h.id() & 1) as usize);
+     let (built_for, cache) = caches.get_mut(slot)?.take()?;
+     (Some(built_for) == handle).then_some(cache)
+ }
+@@ -326,7 +329,7 @@ fn put_cache(
+     cache: Option<CurveCache<PieceHandle>>,
+ ) {
+     if let (Some(h), Some(c)) = (handle, cache) {
+-        let slot = 2 * index + usize::from(h.1);
++        let slot = 2 * index + (h.id() & 1) as usize;
+         if let Some(s) = caches.get_mut(slot) {
+             *s = Some((h, c));
+         }
+@@ -346,8 +349,8 @@ fn closest_distance(
+ ) -> Result<Option<f64>> {
+     let oi = orig.natural_interval();
+     let opts = GlobalPointSolveOptions {
+-        handle: Some(PieceHandle(index, false, oi)),
+-        analytic_handle: Some(PieceHandle(index, true, oi)),
++        handle: Some(piece(index, false, oi)?),
++        analytic_handle: Some(piece(index, true, oi)?),
+         ..GlobalPointSolveOptions::default()
+     };
+     let sols = orig.global_point_solve(
+@@ -478,7 +481,7 @@ pub fn fix_bow_tie(
+             property_value: Some(offset_distance),
+             opt_vectors: &vectors,
+             want_comb: false,
+-            handle: Some(PieceHandle(0, false, ivl)),
++            handle: Some(piece(0, false, ivl)?),
+         };
+         let sols = ignored(offset_curve.global_property_analysis(
+             k,
+@@ -1352,12 +1355,12 @@ impl CompositeCurve {
+                 let other_ivl = other.curve.natural_interval();
+                 let opts = CurveIntersectOptions {
+                     handles: [
+-                        Some(PieceHandle(ii, false, curr_ivl)),
+-                        Some(PieceHandle(jj, false, other_ivl)),
++                        Some(piece(ii, false, curr_ivl)?),
++                        Some(piece(jj, false, other_ivl)?),
+                     ],
+                     analytic_handles: [
+-                        Some(PieceHandle(ii, true, curr_ivl)),
+-                        Some(PieceHandle(jj, true, other_ivl)),
++                        Some(piece(ii, true, curr_ivl)?),
++                        Some(piece(jj, true, other_ivl)?),
+                     ],
+                     ..CurveIntersectOptions::default()
+                 };
+@@ -1791,4 +1794,15 @@ mod tests {
+             Err(e) => assert!(e.is_unported()),
+         }
+     }
++
++    #[test]
++    fn piece_ids_are_distinct_or_refused() {
++        let ivl = Extent1d::from_min_max(0.0, 1.0);
++        let last = (u32::MAX / 2) as usize;
++        assert_eq!(piece(1, false, ivl).unwrap().id(), 2);
++        assert_eq!(piece(last, true, ivl).unwrap().id(), u32::MAX);
++        for analytic in [false, true] {
++            assert!(piece(last + 1, analytic, ivl).is_err());
++        }
++    }
+ }
+diff --git a/src/curve/curve/p4.rs b/src/curve/curve/p4.rs
+index 1b0d56a..25a68ce 100644
+--- a/src/curve/curve/p4.rs
++++ b/src/curve/curve/p4.rs
+@@ -95,7 +95,6 @@ use crate::error::{ignored, Result, SolidError};
+ use crate::geom::a_object;
+ use crate::geom::assert_array::{labels, AssertArray, AssertReport, ObjectKey, ReportSpec};
+ use crate::geom::extent1d::{Extent1d, ExtentNd};
+-use crate::geom::extent2d::Extent2d;
+ use crate::geom::geom_utility::p1::line_line_closest_point;
+ use crate::geom::geom_utility::p2::ContinuityType;
+ use crate::geom::global_solver::SolverOperation;
+@@ -105,7 +104,7 @@ use crate::geom::matrix::Matrix;
+ use crate::geom::object::ObjectRef;
+ use crate::geom::polar_box::PolarBox;
+ use crate::geom::solution_array::{
+-    ObjectKind, Solution, SolutionEnd, SolutionObject, SolutionType,
++    Solution, SolutionEnd, SolutionType,
+ };
+ use crate::geom::tol::{are_same, is_zero, tol3d};
+ use crate::geom::vector3d::{sqrt, Point3, Vec3};
+@@ -1027,34 +1026,7 @@ pub fn has_plane_crossings(k: &Kernel, curve: &Curve, planes: &[Plane]) -> Resul
+ /// their natural interval and UV domain (upstream's objects are the curve and the
+ /// plane, whose parameter intervals `IdenticalSolutions` reads; nothing else reads
+ /// them).
+-#[derive(Debug, Clone, Copy, PartialEq)]
+-enum PlaneHandle {
+-    Curve(Extent1d),
+-    Plane(Extent2d),
+-}
+-
+-impl SolutionObject for PlaneHandle {
+-    fn kind(&self) -> ObjectKind {
+-        match self {
+-            Self::Curve(_) => ObjectKind::Curve,
+-            Self::Plane(_) => ObjectKind::Surface,
+-        }
+-    }
+-
+-    fn natural_interval(&self) -> Option<Extent1d> {
+-        match self {
+-            Self::Curve(ivl) => Some(*ivl),
+-            Self::Plane(_) => None,
+-        }
+-    }
+-
+-    fn natural_uv_domain(&self) -> Option<Extent2d> {
+-        match self {
+-            Self::Curve(_) => None,
+-            Self::Plane(domain) => Some(*domain),
+-        }
+-    }
+-}
++use crate::geom::solution_array::OperandObject as PlaneHandle;
+ 
+ /// `pPlane->GlobalCurveIntersect(pPlane->GetNaturalUVDomain(), curve, ivl, tol)`:
+ /// the solutions' types, starts and ends.
+@@ -1069,8 +1041,8 @@ pub(crate) fn plane_global_curve_intersect(
+     let sols = surface.global_curve_intersect::<PlaneHandle>(
+         k,
+         [
+-            PlaneHandle::Curve(curve.natural_interval()),
+-            PlaneHandle::Plane(surface.natural_uv_domain_with_nurb(k)?),
++            PlaneHandle::Curve(0, curve.natural_interval()),
++            PlaneHandle::Surface(0, surface.natural_uv_domain_with_nurb(k)?),
+         ],
+         &surface.natural_uv_domain_with_nurb(k)?,
+         curve,
+diff --git a/src/curve/curve/p6.rs b/src/curve/curve/p6.rs
+index e306e01..29cb5c1 100644
+--- a/src/curve/curve/p6.rs
++++ b/src/curve/curve/p6.rs
+@@ -118,7 +118,7 @@ use crate::geom::object::ObjectRef;
+ use crate::geom::polar_box::{PolarBox, PolarBoxState};
+ use crate::geom::pseudo_box::{Planar, PseudoBox};
+ use crate::geom::solution_array::{
+-    ObjectKind, ParameterDomains, Solution, SolutionArray, SolutionObject, SolutionType, SortKey,
++    ParameterDomains, Solution, SolutionArray, SolutionObject, SolutionType, SortKey,
+ };
+ use crate::geom::tol::{approx_tol_3d, are_same, is_zero, SmallTopoType, ZONE_TOL_3D};
+ use crate::geom::vector3d::{Point3, Vec3};
+@@ -151,18 +151,7 @@ const NUM_SPANS: u64 = 12;
+ 
+ /// The handle of a curve inside this unit's own solves (upstream `this`): a curve with
+ /// its natural interval.
+-#[derive(Debug, Clone, Copy, PartialEq)]
+-pub(crate) struct CurveHandle(Extent1d);
+-
+-impl SolutionObject for CurveHandle {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Curve
+-    }
+-
+-    fn natural_interval(&self) -> Option<Extent1d> {
+-        Some(self.0)
+-    }
+-}
++pub(crate) use crate::geom::solution_array::ObjRef as CurveHandle;
+ 
+ /// The two curves of [`Curve::global_coincidence_checker`] as its merged solutions name
+ /// them (upstream's `this` and `crOtherCurve`): each handle's natural interval is its
+@@ -1014,7 +1003,7 @@ impl Curve {
+             || (op == SolverOperation::Intersect && solution.start.solution_value > xsect_tol)
+         {
+             let opts = GlobalPointSolveOptions {
+-                handle: Some(CurveHandle(self.natural_interval())),
++                handle: Some(CurveHandle::curve(0, self.natural_interval())),
+                 ..GlobalPointSolveOptions::default()
+             };
+             let solutions = self.global_point_solve_cached(
+@@ -1350,7 +1339,7 @@ impl Curve {
+                     // look for ThisCurve nearest Point to sOtherCurvePoint using GlobalPoint solution
+                     let opts = GlobalPointSolveOptions {
+                         target_distance: max_needed,
+-                        handle: Some(CurveHandle(self.natural_interval())),
++                        handle: Some(CurveHandle::curve(0, self.natural_interval())),
+                         ..GlobalPointSolveOptions::default()
+                     };
+                     let solutions = self.global_point_solve(
+diff --git a/src/curve/curve/p9.rs b/src/curve/curve/p9.rs
+index 2907d30..32b176e 100644
+--- a/src/curve/curve/p9.rs
++++ b/src/curve/curve/p9.rs
+@@ -142,7 +142,7 @@ use crate::geom::global_solver::{
+ };
+ use crate::geom::pseudo_box::{Projection, PseudoBox};
+ use crate::geom::solution_array::{
+-    ObjectKind, Solution, SolutionArray, SolutionEnd, SolutionObject, SolutionType, SortKey,
++    Solution, SolutionArray, SolutionEnd, SolutionObject, SolutionType, SortKey,
+ };
+ use crate::geom::tol::are_same;
+ use crate::geom::tree::{NodeData, Tree};
+@@ -163,18 +163,7 @@ const NUM_PARAM_GUESS: usize = 40;
+ 
+ /// The handle of a curve inside this unit's own solves (upstream `this`): a curve with
+ /// its natural interval.
+-#[derive(Debug, Clone, Copy, PartialEq)]
+-struct CurveHandle(Extent1d);
+-
+-impl SolutionObject for CurveHandle {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Curve
+-    }
+-
+-    fn natural_interval(&self) -> Option<Extent1d> {
+-        Some(self.0)
+-    }
+-}
++use crate::geom::solution_array::ObjRef as CurveHandle;
+ 
+ /// The ordinal of a continuity (`SmContinuityType` compares as an integer).
+ const fn ord(c: ContinuityType) -> i32 {
+@@ -1756,7 +1745,7 @@ impl Curve {
+             property_value: None,
+             opt_vectors: &dirs,
+             want_comb: false,
+-            handle: Some(CurveHandle(self.natural_interval())),
++            handle: Some(CurveHandle::curve(0, self.natural_interval())),
+         };
+         let sols = self
+             .global_property_analysis(
+@@ -2010,7 +1999,7 @@ impl Curve {
+                 property_value: Some(d),
+                 opt_vectors: &normals,
+                 want_comb: false,
+-                handle: Some(CurveHandle(ivl)),
++                handle: Some(CurveHandle::curve(0, ivl)),
+             };
+             // (status ignored upstream; as the fork a curve that cannot be classified is
+             // not shown on the positive side, tangency-labs/smlib 8311f8e)
+@@ -2170,8 +2159,8 @@ mod tests {
+ 
+     fn handles(c1: &Curve, c2: &Curve) -> [Option<CurveHandle>; 2] {
+         [
+-            Some(CurveHandle(c1.natural_interval())),
+-            Some(CurveHandle(c2.natural_interval())),
++            Some(CurveHandle::curve(0, c1.natural_interval())),
++            Some(CurveHandle::curve(0, c2.natural_interval())),
+         ]
+     }
+ 
+diff --git a/src/curve/ellipse/p1.rs b/src/curve/ellipse/p1.rs
+index 8c74a98..f00d55c 100644
+--- a/src/curve/ellipse/p1.rs
++++ b/src/curve/ellipse/p1.rs
+@@ -134,7 +134,7 @@ use crate::geom::geom_utility::p1::circle_from_3_points;
+ use crate::geom::global_solver::{SolutionRequested, SolverOperation};
+ use crate::geom::object::{NotifyOperation, ObjectRef};
+ use crate::geom::polynomial::solve_quadratic;
+-use crate::geom::solution_array::{ObjectKind, Solution, SolutionObject};
++use crate::geom::solution_array::Solution;
+ use crate::geom::tol::{are_same, are_same_to_tol, is_zero_to_tol, tol3d};
+ use crate::geom::vector3d::{Point3, Vec3};
+ use crate::kernel::Kernel;
+@@ -185,18 +185,7 @@ pub const CIRCLE_CLASS_TYPE: i64 = CIRCLE_TYPE;
+ /// The handle of the ellipse in its own global solve: a curve with the given natural
+ /// interval (the solver's duplicate test reads it). The solutions returned name no
+ /// object.
+-#[derive(Debug, Clone, Copy, PartialEq)]
+-struct SelfHandle(Extent1d);
+-
+-impl SolutionObject for SelfHandle {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Curve
+-    }
+-
+-    fn natural_interval(&self) -> Option<Extent1d> {
+-        Some(self.0)
+-    }
+-}
++use crate::geom::solution_array::ObjRef as SelfHandle;
+ 
+ /// The `SM_ASSERT_*_REPORT` macros (`SM_LEVEL_0` tests: the predicate always runs):
+ /// `true` when `passed`; otherwise, with a list, a report for test `test_index` of
+@@ -2394,7 +2383,7 @@ impl Ellipse {
+         let curve = Curve::from(self.clone());
+         let opts = GlobalPointSolveOptions {
+             target_distance,
+-            handle: Some(SelfHandle(nurb_ivl)),
++            handle: Some(SelfHandle::curve(0, nurb_ivl)),
+             ..GlobalPointSolveOptions::default()
+         };
+         let sols = curve.global_point_solve(
+diff --git a/src/curve/ellipse/p2.rs b/src/curve/ellipse/p2.rs
+index 96bac6b..437b5b5 100644
+--- a/src/curve/ellipse/p2.rs
++++ b/src/curve/ellipse/p2.rs
+@@ -159,7 +159,7 @@ use crate::geom::geom_utility::p1::{
+ };
+ use crate::geom::geom_utility::p2::{intersect_two_planes, PlanesIntersection};
+ use crate::geom::global_solver::{SolutionRequested, SolverOperation};
+-use crate::geom::solution_array::{ObjectKind, Solution, SolutionObject, SolutionType};
++use crate::geom::solution_array::{Solution, SolutionType};
+ use crate::geom::tol::{
+     are_same, are_same_to_tol, context_zone_tol_3d, is_zero, is_zero_to_tol, SmallTopoType,
+ };
+@@ -284,7 +284,7 @@ fn ellipse_global_point_solve<O: Copy>(
+ ) -> Result<Vec<Solution<O>>> {
+     let c = curve_base::Curve::from(curve.clone_exact_bounded());
+     let opts = GlobalPointSolveOptions {
+-        handle: Some(ParamHandle(curve.base.natural_interval())),
++        handle: Some(ParamHandle::curve(0, curve.base.natural_interval())),
+         ..GlobalPointSolveOptions::default()
+     };
+     let sols = c.global_point_solve(
+@@ -314,18 +314,7 @@ fn ellipse_global_point_solve<O: Copy>(
+ 
+ /// The handle of an ellipse in its own global solve: a curve with the given natural
+ /// interval (the solver's duplicate test reads it).
+-#[derive(Debug, Clone, Copy, PartialEq)]
+-struct ParamHandle(Extent1d);
+-
+-impl SolutionObject for ParamHandle {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Curve
+-    }
+-
+-    fn natural_interval(&self) -> Option<Extent1d> {
+-        Some(self.0)
+-    }
+-}
++use crate::geom::solution_array::ObjRef as ParamHandle;
+ 
+ /// `SmCurve::GlobalPointSolve(Interval, SM_SO_INTERSECT, Point, dTol, NULL, NULL,
+ /// SM_SR_ALL, rSolutions)` of the line `line`: for `SM_SO_INTERSECT` the solve
+@@ -413,12 +402,12 @@ fn global_coincidence_checker<O: Copy>(
+     let a = curve_base::Curve::from(curve.clone_exact_bounded());
+     let b = curve_base::Curve::from(other.clone_exact_bounded());
+     let handles = [
+-        Some(IndexHandle(0, curve.base.natural_interval())),
+-        Some(IndexHandle(1, other.base.natural_interval())),
++        Some(IndexHandle::curve(0, curve.base.natural_interval())),
++        Some(IndexHandle::curve(1, other.base.natural_interval())),
+     ];
+     let r = a.global_coincidence_checker(k, interval, &b, other_interval, tol, false, handles)?;
+     let name =
+-        |h: Option<IndexHandle>| h.and_then(|IndexHandle(i, _)| objects.get(i).copied().flatten());
++        |h: Option<IndexHandle>| h.and_then(|h| objects.get(h.id() as usize).copied().flatten());
+     let sols = r
+         .solutions
+         .iter()
+@@ -441,18 +430,7 @@ fn global_coincidence_checker<O: Copy>(
+ 
+ /// A curve of a two-curve solve: its index (`0` this, `1` the other) and natural
+ /// interval (the solvers' duplicate tests read it).
+-#[derive(Debug, Clone, Copy, PartialEq)]
+-struct IndexHandle(usize, Extent1d);
+-
+-impl SolutionObject for IndexHandle {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Curve
+-    }
+-
+-    fn natural_interval(&self) -> Option<Extent1d> {
+-        Some(self.1)
+-    }
+-}
++use crate::geom::solution_array::ObjRef as IndexHandle;
+ 
+ // ---- the polar conversion table -------------------------------------------------------
+ 
+diff --git a/src/curve/hyperbola.rs b/src/curve/hyperbola.rs
+index 3527d82..1c9fc62 100644
+--- a/src/curve/hyperbola.rs
++++ b/src/curve/hyperbola.rs
+@@ -76,7 +76,7 @@ use crate::geom::extent1d::Extent1d;
+ use crate::geom::geom_utility::p1::{line_line_closest_point, point_project_to_plane};
+ use crate::geom::global_solver::{SolutionRequested, SolverOperation};
+ use crate::geom::object::ObjectRef;
+-use crate::geom::solution_array::{ObjectKind, Solution, SolutionObject};
++use crate::geom::solution_array::Solution;
+ use crate::geom::tol::{are_same, is_zero};
+ use crate::geom::vector3d::{sqrt, Point3, Vec3};
+ use crate::kernel::Kernel;
+@@ -130,18 +130,7 @@ impl From<Hyperbola> for Curve {
+ /// The handle of the hyperbola in its own global solve: a curve with the given
+ /// natural interval (the solver's duplicate test reads it). The solutions returned
+ /// name no object.
+-#[derive(Debug, Clone, Copy, PartialEq)]
+-struct SelfHandle(Extent1d);
+-
+-impl SolutionObject for SelfHandle {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Curve
+-    }
+-
+-    fn natural_interval(&self) -> Option<Extent1d> {
+-        Some(self.0)
+-    }
+-}
++use crate::geom::solution_array::ObjRef as SelfHandle;
+ 
+ impl Hyperbola {
+     /// `SmHyperbola_TYPE` (`CURV_BASE_TYPE + 24`).
+@@ -464,7 +453,7 @@ impl Hyperbola {
+         let ivl = curve.natural_interval();
+         let opts = GlobalPointSolveOptions {
+             target_distance,
+-            handle: Some(SelfHandle(ivl)),
++            handle: Some(SelfHandle::curve(0, ivl)),
+             ..GlobalPointSolveOptions::default()
+         };
+         let sols = curve.global_point_solve(
+diff --git a/src/curve/parabola.rs b/src/curve/parabola.rs
+index 9347e0c..793dcda 100644
+--- a/src/curve/parabola.rs
++++ b/src/curve/parabola.rs
+@@ -77,7 +77,7 @@ use crate::geom::extent1d::Extent1d;
+ use crate::geom::geom_utility::p1::{line_line_closest_point, point_project_to_plane};
+ use crate::geom::global_solver::{SolutionRequested, SolverOperation};
+ use crate::geom::object::ObjectRef;
+-use crate::geom::solution_array::{ObjectKind, Solution, SolutionObject};
++use crate::geom::solution_array::Solution;
+ use crate::geom::tol::{are_same, is_zero};
+ use crate::geom::vector3d::{Point3, Vec3};
+ use crate::kernel::Kernel;
+@@ -190,18 +190,7 @@ fn ignore_status<T>(r: Result<T>) -> Result<()> {
+ /// The handle of the parabola in its own global solve: a curve with the given
+ /// natural interval (the solver's duplicate test reads it). The solutions returned
+ /// name no object.
+-#[derive(Debug, Clone, Copy, PartialEq)]
+-struct SelfHandle(Extent1d);
+-
+-impl SolutionObject for SelfHandle {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Curve
+-    }
+-
+-    fn natural_interval(&self) -> Option<Extent1d> {
+-        Some(self.0)
+-    }
+-}
++use crate::geom::solution_array::ObjRef as SelfHandle;
+ 
+ impl Parabola {
+     /// `SmParabola_TYPE` (`CURV_BASE_TYPE + 23`).
+@@ -503,7 +492,7 @@ impl Parabola {
+         let ivl = curve.natural_interval();
+         let opts = GlobalPointSolveOptions {
+             target_distance,
+-            handle: Some(SelfHandle(ivl)),
++            handle: Some(SelfHandle::curve(0, ivl)),
+             ..GlobalPointSolveOptions::default()
+         };
+         let sols =
+diff --git a/src/geom/solution_array.rs b/src/geom/solution_array.rs
+index 9859660..98403dc 100644
+--- a/src/geom/solution_array.rs
++++ b/src/geom/solution_array.rs
+@@ -118,7 +118,7 @@ use crate::blend::fillet_section::interval::{round_down, round_up};
+ use crate::error::{Result, SolidError};
+ use crate::geom::extent1d::Extent1d;
+ use crate::geom::object;
+-use crate::geom::tree::NodeId;
++use crate::geom::tree::{NodeId, TreeNode};
+ use crate::limits::try_reserve_total;
+ use crate::math::{max3, Point3, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQRT};
+ 
+@@ -545,6 +545,63 @@ pub struct OwnDomains;
+ 
+ impl<O: SolutionObject> ParameterDomains<O> for OwnDomains {}
+ 
++/// The handle of an object a solve only tells apart from its other operands: its kind,
++/// a number, and a curve's natural interval. One type for every private solve, so the
++/// generic solvers are compiled once for all of them.
++#[derive(Debug, Clone, Copy, PartialEq)]
++pub struct ObjRef {
++    interval: Extent1d,
++    id: u32,
++    kind: ObjectKind,
++    has_interval: bool,
++}
++
++const _: () = assert!(size_of::<ObjRef>() <= 24);
++// A solution carries MAX_TREES handles and a tree node one: a solve that names nothing
++// takes the zero-sized `surface::surface::p4::NoObject`, whose records are asserted there.
++const _: () = assert!(size_of::<Solution<ObjRef>>() <= 448);
++const _: () = assert!(size_of::<TreeNode<ObjRef>>() <= 176);
++
++impl ObjRef {
++    /// Curve `id` with its natural interval.
++    #[must_use]
++    pub const fn curve(id: u32, interval: Extent1d) -> Self {
++        Self {
++            interval,
++            id,
++            kind: ObjectKind::Curve,
++            has_interval: true,
++        }
++    }
++
++    /// Object `id` of `kind`, whose parameter range the solve cannot read.
++    #[must_use]
++    pub const fn plain(kind: ObjectKind, id: u32) -> Self {
++        Self {
++            interval: Extent1d::from_raw(0.0, 0.0),
++            id,
++            kind,
++            has_interval: false,
++        }
++    }
++
++    /// The number the solve gave the object.
++    #[must_use]
++    pub const fn id(&self) -> u32 {
++        self.id
++    }
++}
++
++impl SolutionObject for ObjRef {
++    fn kind(&self) -> ObjectKind {
++        self.kind
++    }
++
++    fn natural_interval(&self) -> Option<Extent1d> {
++        self.has_interval.then_some(self.interval)
++    }
++}
++
+ /// The solution object a solve names internally when its caller gives no handle
+ /// (`None`): upstream's solutions always name the solve's operands (`this` curve or
+ /// surface, the other curve, ...), and `IdenticalSolutions` / `IsEqual` merge
+@@ -554,7 +611,7 @@ impl<O: SolutionObject> ParameterDomains<O> for OwnDomains {}
+ /// caller gets the solutions back without objects
+ /// ([`SolutionArray::without_objects`]).
+ #[derive(Debug, Clone, Copy, PartialEq)]
+-pub(crate) enum OperandObject {
++pub enum OperandObject {
+     /// A curve operand and its natural interval.
+     Curve(u8, Extent1d),
+     /// A surface operand and its natural UV domain.
+@@ -1827,6 +1884,33 @@ impl<O: SolutionObject> SolutionArray<O> {
+         out
+     }
+ 
++    /// The solutions with every object replaced by `name` of it.
++    pub(crate) fn map_objects<P: SolutionObject>(
++        self,
++        name: impl Fn(O) -> P,
++    ) -> SolutionArray<P> {
++        SolutionArray {
++            data: self
++                .data
++                .into_iter()
++                .map(|s| Solution {
++                    solution_type: s.solution_type,
++                    num_variables: s.num_variables,
++                    start: s.start,
++                    end: s.end,
++                    num_objects: s.num_objects,
++                    objects: s.objects.map(|o| o.map(&name)),
++                    nodes: s.nodes,
++                    contact: s.contact,
++                    unique: s.unique,
++                    shared_contact: s.shared_contact,
++                    limit_root: s.limit_root,
++                })
++                .collect(),
++            side_record: self.side_record,
++        }
++    }
++
+     /// Appends `solution`; returns its index (`Add`).
+     pub fn add(&mut self, solution: &Solution<O>) -> usize {
+         let index = self.data.len();
+diff --git a/src/intersect/adv_surface_intersector.rs b/src/intersect/adv_surface_intersector.rs
+index 1500cf8..1ef9c3c 100644
+--- a/src/intersect/adv_surface_intersector.rs
++++ b/src/intersect/adv_surface_intersector.rs
+@@ -194,14 +194,7 @@ pub struct Dupin {
+ 
+ /// The surface handle of an intersector built without surface caches (its solver
+ /// never runs over trees).
+-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+-pub struct NoSurfaceHandle;
+-
+-impl SolutionObject for NoSurfaceHandle {
+-    fn kind(&self) -> crate::geom::solution_array::ObjectKind {
+-        crate::geom::solution_array::ObjectKind::Surface
+-    }
+-}
++pub use crate::surface::surface::p4::NoObject as NoSurfaceHandle;
+ 
+ /// The outputs [`AdvSurfaceIntersector::find_interior_curves`] appends to.
+ #[derive(Debug, Clone, Default)]
+diff --git a/src/intersect/api_intersectors.rs b/src/intersect/api_intersectors.rs
+index 7fa0d07..19a9ec4 100644
+--- a/src/intersect/api_intersectors.rs
++++ b/src/intersect/api_intersectors.rs
+@@ -112,14 +112,7 @@ const ANGLE_TOLERANCE_DEG: f64 = 20.0;
+ 
+ /// The solution object of the unnamed curve solves here (their solutions name no
+ /// object).
+-#[derive(Debug, Clone, Copy, PartialEq)]
+-struct Unnamed;
+-
+-impl SolutionObject for Unnamed {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Other
+-    }
+-}
++use crate::surface::surface::p4::NoObject as Unnamed;
+ 
+ /// The outputs of [`intersect_curves`], one entry per solution.
+ #[derive(Debug, Clone, Default, PartialEq)]
+diff --git a/src/intersect/curve_class/p4.rs b/src/intersect/curve_class/p4.rs
+index 0d18d63..a27cb09 100644
+--- a/src/intersect/curve_class/p4.rs
++++ b/src/intersect/curve_class/p4.rs
+@@ -93,7 +93,6 @@ use crate::geom::extent1d::{Extent1d, ExtentPointType};
+ use crate::geom::extent2d::{Extent2d, SS_NONE, SS_UMAX, SS_UMIN, SS_VMAX, SS_VMIN};
+ use crate::geom::global_solver::SolverOperation;
+ use crate::geom::periodic_extent1d::PeriodicExtent1d;
+-use crate::geom::solution_array::{ObjectKind, SolutionObject};
+ use crate::geom::tol::{
+     are_same, eff_zero, is_degenerate_vec3, scaled_zero2, scaled_zero_of_curve,
+     xsect_tol_3d_from_zones, zone_tol_3d, SmallTopoType, ANG_TOL_DEG,
+@@ -249,14 +248,7 @@ struct UvSectorIo<O> {
+ }
+ 
+ /// The handle of the face surface inside this unit's point drops.
+-#[derive(Debug, Clone, Copy, PartialEq)]
+-struct SurfHandle;
+-
+-impl SolutionObject for SurfHandle {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Surface
+-    }
+-}
++use crate::surface::surface::p4::NoObject as SurfHandle;
+ 
+ // ---- part 2 callees -------------------------------------------------------------------
+ 
+diff --git a/src/intersect/curve_class/p7.rs b/src/intersect/curve_class/p7.rs
+index 7c153ac..531e8dd 100644
+--- a/src/intersect/curve_class/p7.rs
++++ b/src/intersect/curve_class/p7.rs
+@@ -138,7 +138,7 @@ use crate::error::{ignored, EntityRef, Result, SolidError};
+ use crate::geom::expansion;
+ use crate::geom::extent1d::Extent1d;
+ use crate::geom::global_solver::SolverOperation;
+-use crate::geom::solution_array::{ObjectKind, Solution, SolutionObject, SolutionType};
++use crate::geom::solution_array::{Solution, SolutionType};
+ use crate::geom::tol::{eff_zero_ang_rad, scaled_zero, xsect_tol_3d_from_zones, ScaledZero};
+ use crate::intersect::curve_class::p3::{curve_is_degenerate, straight_run_on_line};
+ use crate::intersect::curve_class::p5::ClassGeometryMut;
+@@ -232,14 +232,7 @@ pub struct PartialCoincidence {
+ }
+ 
+ /// A solution object naming nothing (the coincidence checks here pass no objects).
+-#[derive(Debug, Clone, Copy, PartialEq)]
+-pub(super) struct NoObject;
+-
+-impl SolutionObject for NoObject {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Curve
+-    }
+-}
++pub(super) use crate::surface::surface::p4::NoObject;
+ 
+ impl<O: ClassObject> CurveClassification<O> {
+     /// The point classification at interval boundary `index` (`0 ..= size()`) and its
+diff --git a/src/intersect/curve_class/p8.rs b/src/intersect/curve_class/p8.rs
+index 469bfdf..1c60253 100644
+--- a/src/intersect/curve_class/p8.rs
++++ b/src/intersect/curve_class/p8.rs
+@@ -49,7 +49,6 @@ use crate::error::{ignore_status, ignored, Result, SolidError};
+ use crate::geom::extent1d::Extent1d;
+ use crate::geom::extent2d::Extent2d;
+ use crate::geom::global_solver::SolverOperation;
+-use crate::geom::solution_array::{ObjectKind, SolutionObject};
+ use crate::geom::solution_array::{Solution, SolutionType};
+ use crate::geom::tol::{
+     are_parallel, are_perpendicular, eff_zero_param, xsect_tol_3d_from_zones, zone_tol_3d,
+@@ -75,34 +74,7 @@ use crate::surface::volume::{Discontinuities3d, Volume};
+ /// plane; with the natural interval of the curve or the natural UV domain of the
+ /// plane (upstream's objects are the curves and the plane, whose parameter intervals
+ /// `IdenticalSolutions` reads).
+-#[derive(Clone, Copy, PartialEq)]
+-struct BoundaryObject(u8, Extent1d, Extent2d);
+-impl BoundaryObject {
+-    /// Curve `tag` with natural interval `ivl`.
+-    fn curve(tag: u8, ivl: Extent1d) -> Self {
+-        Self(tag, ivl, Extent2d::new())
+-    }
+-
+-    /// The boundary plane with natural UV domain `domain`.
+-    fn plane(domain: Extent2d) -> Self {
+-        Self(PLANE_TAG, Extent1d::new(), domain)
+-    }
+-}
+-impl SolutionObject for BoundaryObject {
+-    fn kind(&self) -> ObjectKind {
+-        if self.0 == PLANE_TAG {
+-            ObjectKind::Surface
+-        } else {
+-            ObjectKind::Curve
+-        }
+-    }
+-    fn natural_interval(&self) -> Option<Extent1d> {
+-        (self.0 != PLANE_TAG).then_some(self.1)
+-    }
+-    fn natural_uv_domain(&self) -> Option<Extent2d> {
+-        (self.0 == PLANE_TAG).then_some(self.2)
+-    }
+-}
++use crate::geom::solution_array::OperandObject as BoundaryObject;
+ 
+ const PLANE_TAG: u8 = 4;
+ 
+@@ -214,7 +186,8 @@ fn insert_solutions<O: ClassObject>(
+             num_objects: s.num_objects,
+             objects: s.objects.map(|o| {
+                 o.and_then(|b| {
+-                    if b.0 == 0 || b.0 == 2 {
++                    let (BoundaryObject::Curve(tag, _) | BoundaryObject::Surface(tag, _)) = b;
++                    if tag == 0 || tag == 2 {
+                         curve
+                     } else {
+                         Some(target)
+@@ -251,8 +224,8 @@ fn plane_intersections(
+         .global_curve_intersect(
+             k,
+             [
+-                BoundaryObject::curve(0, natural),
+-                BoundaryObject::plane(plane.natural_uv_domain_with_nurb(k)?),
++                BoundaryObject::Curve(0, natural),
++                BoundaryObject::Surface(PLANE_TAG, plane.natural_uv_domain_with_nurb(k)?),
+             ],
+             &plane.natural_uv_domain_with_nurb(k)?,
+             curve,
+@@ -323,8 +296,9 @@ fn intersections(
+     tol: f64,
+     fast: bool,
+ ) -> Result<Vec<Solution<BoundaryObject>>> {
+-    let this = BoundaryObject::curve(0, curve.natural_interval());
+-    let other = BoundaryObject::curve(1, boundary.natural_interval());
++    let (this_ivl, other_ivl) = (curve.natural_interval(), boundary.natural_interval());
++    let this = BoundaryObject::Curve(0, this_ivl);
++    let other = BoundaryObject::Curve(1, other_ivl);
+     if fast {
+         if let CurveKind::Line(line) = boundary.kind() {
+             let r =
+@@ -360,8 +334,8 @@ fn intersections(
+             &CurveIntersectOptions {
+                 handles: [Some(this), Some(other)],
+                 analytic_handles: [
+-                    Some(BoundaryObject::curve(2, this.1)),
+-                    Some(BoundaryObject::curve(3, other.1)),
++                    Some(BoundaryObject::Curve(2, this_ivl)),
++                    Some(BoundaryObject::Curve(3, other_ivl)),
+                 ],
+                 ..Default::default()
+             },
+diff --git a/src/intersect/curve_class/p9.rs b/src/intersect/curve_class/p9.rs
+index 89de65b..ff8a1e3 100644
+--- a/src/intersect/curve_class/p9.rs
++++ b/src/intersect/curve_class/p9.rs
+@@ -53,7 +53,7 @@ use crate::geom::extent2d::Extent2d;
+ use crate::geom::global_solver::SolverOperation;
+ use crate::geom::object::ObjectRef;
+ use crate::geom::solution_array::{
+-    ObjectKind, Solution, SolutionEnd, SolutionObject, SolutionType,
++    Solution, SolutionEnd, SolutionType,
+ };
+ use crate::geom::tol::{
+     coincidence_tol_3d, contact_tol_3d, within_coincidence_tol, xsect_tol3d,
+@@ -200,22 +200,9 @@ impl Default for IntersectEdgesOptions {
+ /// The source and target curves of a curve/curve intersection here, with their
+ /// natural intervals (upstream's objects are the curves, whose natural intervals
+ /// `IdenticalSolutions` reads).
+-#[derive(Clone, Copy, PartialEq)]
+-enum Side {
+-    Source(Extent1d),
+-    Target(Extent1d),
+-}
+-impl SolutionObject for Side {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Curve
+-    }
+-    fn natural_interval(&self) -> Option<Extent1d> {
+-        match self {
+-            Self::Source(ivl) | Self::Target(ivl) => Some(*ivl),
+-        }
+-    }
+-}
+-
++use crate::geom::solution_array::ObjRef as Side;
++const SOURCE: u32 = 0;
++const TARGET: u32 = 1;
+ fn curve<O: ClassObject>(g: &impl ClassGeometry<O>, handle: O) -> Result<&Curve> {
+     g.curve(handle)
+         .ok_or_else(|| SolidError::intersect(OP, IntersectFailure::CurveHandleUnresolved))
+@@ -259,10 +246,7 @@ fn named<O: Copy>(s: &Solution<Side>, source: O, target: O) -> Solution<O> {
+     out.end = s.end;
+     out.nodes = s.nodes;
+     for (to, from) in out.objects.iter_mut().zip(s.objects) {
+-        *to = from.map(|x| match x {
+-            Side::Source(_) => source,
+-            Side::Target(_) => target,
+-        });
++        *to = from.map(|x| if x.id() == SOURCE { source } else { target });
+     }
+     out
+ }
+@@ -1123,8 +1107,8 @@ impl<O: ClassObject> CurveClassification<O> {
+                     within,
+                     &CurveIntersectOptions {
+                         handles: [
+-                            Some(Side::Source(working.natural_interval())),
+-                            Some(Side::Target(target.natural_interval())),
++                            Some(Side::curve(SOURCE, working.natural_interval())),
++                            Some(Side::curve(TARGET, target.natural_interval())),
+                         ],
+                         ..CurveIntersectOptions::default()
+                     },
+@@ -1362,7 +1346,7 @@ impl<O: ClassObject> CurveClassification<O> {
+         let cache = match make_curve_cache::<Side>(
+             k,
+             source,
+-            Some(Side::Source(source.natural_interval())),
++            Some(Side::curve(SOURCE, source.natural_interval())),
+         ) {
+             Ok(c) => c,
+             Err(e) if e.is_unported_or_cancelled() => return Err(e),
+@@ -1721,8 +1705,8 @@ impl<O: ClassObject> CurveClassification<O> {
+             tol2d,
+             &CurveIntersectOptions {
+                 handles: [
+-                    Some(Side::Source(source.natural_interval())),
+-                    Some(Side::Target(trim.natural_interval())),
++                    Some(Side::curve(SOURCE, source.natural_interval())),
++                    Some(Side::curve(TARGET, trim.natural_interval())),
+                 ],
+                 ..CurveIntersectOptions::default()
+             },
+diff --git a/src/intersect/point_class.rs b/src/intersect/point_class.rs
+index 4def384..a61a69f 100644
+--- a/src/intersect/point_class.rs
++++ b/src/intersect/point_class.rs
+@@ -206,7 +206,7 @@ use crate::geom::extent2d::Extent2d;
+ use crate::geom::extent3d::Extent3d;
+ use crate::geom::global_solver::{SolutionRequested, SolverOperation};
+ use crate::geom::object::{self, ObjectRef};
+-use crate::geom::solution_array::{ObjectKind, SolutionEnd, SolutionObject};
++use crate::geom::solution_array::SolutionEnd;
+ use crate::geom::tol::{
+     xsect_tol3d, xsect_tol_3d_from_zones, zone_tol3d, zone_tol_3d, SmallTopoType, UNINIT_TOL,
+     ZONE_TOL_3D,
+@@ -2760,14 +2760,7 @@ fn face_point_test_on(b: &Brep, f: FaceId, surface: &Surface) -> Result<bool> {
+ 
+ /// The solution handle of the volume point solve, whose solutions never leave
+ /// [`volume_global_point_solve`].
+-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+-struct VolumeHandle;
+-
+-impl SolutionObject for VolumeHandle {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Volume
+-    }
+-}
++use crate::surface::volume::p2::NoHandle as VolumeHandle;
+ 
+ /// `SmVolume::GlobalPointSolve(point, bFoundAnswer, solutions, &domain)` (compounding,
+ /// the default): the start of the first solution when one was found. A found answer
+diff --git a/src/intersect/surface_drop_lib/p1.rs b/src/intersect/surface_drop_lib/p1.rs
+index c50b809..d97e42e 100644
+--- a/src/intersect/surface_drop_lib/p1.rs
++++ b/src/intersect/surface_drop_lib/p1.rs
+@@ -98,7 +98,7 @@ use crate::geom::extent1d::Extent1d;
+ use crate::geom::extent2d::Extent2d;
+ use crate::geom::geom_utility::p1::line_point_distance;
+ use crate::geom::point_set::PointContainment;
+-use crate::geom::solution_array::{ObjectKind, SolutionArray, SolutionObject};
++use crate::geom::solution_array::{SolutionArray, SolutionObject};
+ use crate::geom::tol::{are_same, are_same_to_tol};
+ use crate::geom::vector2d::{Point2, Vec2};
+ use crate::geom::vector3d::{Point3, Vec3};
+@@ -1225,14 +1225,7 @@ pub struct DropAndTrim {
+ 
+ /// The object handle of the surface cache `DoTrace` runs on (its solves keep no
+ /// objects).
+-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+-struct TraceCacheObj;
+-
+-impl SolutionObject for TraceCacheObj {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Surface
+-    }
+-}
++use crate::surface::surface::p4::NoObject as TraceCacheObj;
+ 
+ /// The outputs of `SmSurfaceDropCurve::DoTrace` used by `DropAndTrimCurve`.
+ struct Trace {
+diff --git a/src/intersect/surface_intersector/p2.rs b/src/intersect/surface_intersector/p2.rs
+index e5df3fe..2609725 100644
+--- a/src/intersect/surface_intersector/p2.rs
++++ b/src/intersect/surface_intersector/p2.rs
+@@ -87,7 +87,7 @@ use crate::geom::extent2d::Extent2d;
+ use crate::geom::extent3d::Extent3d;
+ use crate::geom::global_solver::SolverOperation;
+ use crate::geom::matrix::Matrix;
+-use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
++use crate::geom::solution_array::{ObjectKind, SolutionType};
+ use crate::geom::tol::are_same;
+ use crate::geom::vector2d::{Point2, Vec2};
+ use crate::geom::vector3d::{Point3, Vec3};
+@@ -373,10 +373,10 @@ impl SurfaceIntersector<'_> {
+                 let opts = CurveIntersectOptions {
+                     skip_global_coincidence_check: false,
+                     handles: [
+-                        Some(BoundaryCurve(0, Some(ivl1))),
+-                        Some(BoundaryCurve(1, Some(ivl2))),
++                        Some(BoundaryCurve::curve(0, ivl1)),
++                        Some(BoundaryCurve::curve(1, ivl2)),
+                     ],
+-                    analytic_handles: [Some(BoundaryCurve(2, None)), Some(BoundaryCurve(3, None))],
++                    analytic_handles: [Some(BoundaryCurve::plain(ObjectKind::Curve, 2)), Some(BoundaryCurve::plain(ObjectKind::Curve, 3))],
+                 };
+                 let solutions =
+                     crv1.global_curve_intersect(k, &ivl1, &crv2, &ivl2, distance_tol, &opts)?;
+@@ -2265,18 +2265,7 @@ const LEFT_UPPER_EXACT: EvaluateFlags = EvaluateFlags {
+ /// intersection solutions (`0`: the first curve, `1`: the second, `2` / `3`: their
+ /// analytic replacements) with its natural interval (`None` for the analytic
+ /// replacements, which the handle cannot reach).
+-#[derive(Debug, Clone, Copy, PartialEq)]
+-struct BoundaryCurve(u8, Option<Extent1d>);
+-
+-impl SolutionObject for BoundaryCurve {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Curve
+-    }
+-
+-    fn natural_interval(&self) -> Option<Extent1d> {
+-        self.1
+-    }
+-}
++use crate::geom::solution_array::ObjRef as BoundaryCurve;
+ 
+ // ---- unported callees --------------------------------------------------------------------------
+ 
+diff --git a/src/intersect/surface_intersector/p3.rs b/src/intersect/surface_intersector/p3.rs
+index 87a1cf4..ebf7155 100644
+--- a/src/intersect/surface_intersector/p3.rs
++++ b/src/intersect/surface_intersector/p3.rs
+@@ -116,7 +116,7 @@ use crate::geom::extent3d::Extent3d;
+ use crate::geom::geom_utility::p1::line_closest_point;
+ use crate::geom::global_solver::SolverOperation;
+ use crate::geom::solution_array::{
+-    ObjectKind, Solution, SolutionEnd, SolutionObject, SolutionType,
++    Solution, SolutionEnd, SolutionType,
+ };
+ use crate::geom::tol::{is_zero, ZONE_TOL_3D};
+ use crate::geom::vector2d::{Point2, Vec2};
+@@ -4872,34 +4872,7 @@ fn surface_is_singularity(k: &Kernel, surface: &Surface, uv: Point2) -> Result<b
+ /// and the surface, carrying the natural interval / domain that the solver's
+ /// identical-solution test reads through upstream's object pointers
+ /// (`GetNaturalInterval`, `GetNaturalUVDomain`). The solutions returned name no objects.
+-#[derive(Debug, Clone, Copy, PartialEq)]
+-enum SolveObject {
+-    Curve(Extent1d),
+-    Surface(Extent2d),
+-}
+-
+-impl SolutionObject for SolveObject {
+-    fn kind(&self) -> ObjectKind {
+-        match self {
+-            Self::Curve(_) => ObjectKind::Curve,
+-            Self::Surface(_) => ObjectKind::Surface,
+-        }
+-    }
+-
+-    fn natural_interval(&self) -> Option<Extent1d> {
+-        match self {
+-            Self::Curve(ivl) => Some(*ivl),
+-            Self::Surface(_) => None,
+-        }
+-    }
+-
+-    fn natural_uv_domain(&self) -> Option<Extent2d> {
+-        match self {
+-            Self::Curve(_) => None,
+-            Self::Surface(domain) => Some(*domain),
+-        }
+-    }
+-}
++use crate::geom::solution_array::OperandObject as SolveObject;
+ 
+ /// The owning-face service of a trimmed cache for [`surface_global_curve_intersect`]'s
+ /// solve, on its [`SolveObject`] handles: the cache (the surface's, renamed) and the
+@@ -5035,8 +5008,8 @@ fn surface_global_curve_intersect<O: Copy + PartialEq>(
+     lent: &mut Option<Arc<SurfaceCache<SolveObject>>>,
+ ) -> Result<Vec<Solution<()>>> {
+     let cache = reader.cache();
+-    let surface_object = SolveObject::Surface(surface.natural_uv_domain_with_nurb(k)?);
+-    let curve_object = SolveObject::Curve(curve.natural_interval());
++    let surface_object = SolveObject::Surface(0, surface.natural_uv_domain_with_nurb(k)?);
++    let curve_object = SolveObject::Curve(0, curve.natural_interval());
+     let copy = || -> Result<SurfaceCache<SolveObject>> {
+         k.work_counters.add_boundary_solve_cache_copy();
+         reader.map_handles(|_| Ok(surface_object))
+@@ -5162,7 +5135,7 @@ fn surface_drop_and_trim_curve<O: Copy + PartialEq>(
+ ) -> Result<DropAndTrim> {
+     let r = match cache {
+         Some(c) if c.cache().surface_handle().is_some() => {
+-            let surface_object = SolveObject::Surface(surface.natural_uv_domain_with_nurb(k)?);
++            let surface_object = SolveObject::Surface(0, surface.natural_uv_domain_with_nurb(k)?);
+             let mut trace_cache = c.map_handles(|_| Ok(surface_object))?;
+             surface.drop_and_trim_curve_in::<ObjectHandle, SolveObject>(
+                 k,
+diff --git a/src/intersect/surface_intersector/p4.rs b/src/intersect/surface_intersector/p4.rs
+index 2fcb2d3..5c5ebaf 100644
+--- a/src/intersect/surface_intersector/p4.rs
++++ b/src/intersect/surface_intersector/p4.rs
+@@ -135,7 +135,7 @@ use crate::geom::extent1d::Extent1d;
+ use crate::geom::extent2d::Extent2d;
+ use crate::geom::extent3d::Extent3d;
+ use crate::geom::global_solver::{SolutionRequested, SolverOperation};
+-use crate::geom::solution_array::{ObjectKind, SolutionObject};
++use crate::geom::solution_array::ObjectKind;
+ use crate::geom::vector2d::Point2;
+ use crate::geom::vector3d::{sqrt, Point3, Vec3};
+ use crate::kernel::Kernel;
+@@ -280,14 +280,7 @@ pub struct InteriorNodePair {
+ }
+ 
+ /// The two surfaces as objects of the global surface solve.
+-#[derive(Debug, Clone, Copy, PartialEq)]
+-struct SolveSurface(u8);
+-
+-impl SolutionObject for SolveSurface {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Surface
+-    }
+-}
++use crate::geom::solution_array::ObjRef as SolveSurface;
+ 
+ /// The `SmSurfaceIntersector` virtuals that `DoPointIntersection` and
+ /// `DoLawIntersection` reach: their own `ComputePointValues`, `FlushCurve` and
+@@ -830,7 +823,7 @@ impl SurfaceIntersector<'_> {
+                 None,
+                 &[],
+                 SolutionRequested::Nodes,
+-                [Some(SolveSurface(0)), Some(SolveSurface(1))],
++                [Some(SolveSurface::plain(ObjectKind::Surface, 0)), Some(SolveSurface::plain(ObjectKind::Surface, 1))],
+             )?;
+ 
+         // each solution's two tree nodes: their boxes and Bezier patch UV domains
+diff --git a/src/intersect/surface_silhouette.rs b/src/intersect/surface_silhouette.rs
+index 99d886e..fdf6c5b 100644
+--- a/src/intersect/surface_silhouette.rs
++++ b/src/intersect/surface_silhouette.rs
+@@ -69,7 +69,7 @@ use crate::geom::global_solver::{Branch, GlobalSolver};
+ use crate::geom::local_solve1d::{EvalFunction, FunctionValue, LocalSolve1d};
+ use crate::geom::polar_box::PolarBox;
+ use crate::geom::pseudo_box::PseudoBox;
+-use crate::geom::solution_array::{SolutionArray, SolutionObject};
++use crate::geom::solution_array::{ObjRef, SolutionArray, SolutionObject};
+ use crate::geom::tol::are_same;
+ use crate::geom::tree::{AuxDataType, NodeData, SurfaceAux};
+ use crate::geom::vector2d::{Point2, Vec2};
+@@ -356,9 +356,7 @@ impl<'s> SurfaceSilhouette<'s> {
+         };
+         let curve = boundary;
+         // the solutions name the curve (its cache tree's owner)
+-        opts.handle = Some(BoundaryCurve {
+-            natural_interval: Some(curve.natural_interval()),
+-        });
++        opts.handle = Some(ObjRef::curve(0, curve.natural_interval()));
+         let analysis = curve.global_property_analysis(
+             k,
+             interval,
+@@ -366,7 +364,9 @@ impl<'s> SurfaceSilhouette<'s> {
+             self.base.approx_tol_3d,
+             &opts,
+         )?;
+-        Ok(analysis.solutions)
++        Ok(analysis.solutions.map_objects(|curve| BoundaryCurve {
++            natural_interval: curve.natural_interval(),
++        }))
+     }
+ 
+     /// `ComputePointValues`: fills `pnt` with the surface point and derivatives at
+diff --git a/src/nurbs/b_spline_curve/p3.rs b/src/nurbs/b_spline_curve/p3.rs
+index eb20c38..e2996ad 100644
+--- a/src/nurbs/b_spline_curve/p3.rs
++++ b/src/nurbs/b_spline_curve/p3.rs
+@@ -144,7 +144,7 @@ use crate::geom::geom_utility::p1::{
+     segment_point_distance,
+ };
+ use crate::geom::geom_utility::p2::ContinuityType;
+-use crate::geom::solution_array::{ObjectKind, SolutionEnd, SolutionObject, SolutionType};
++use crate::geom::solution_array::{SolutionEnd, SolutionType};
+ use crate::geom::tol::{
+     is_zero_to_tol, tol3d, xsect_tol_3d_from_zones, zone_tol_3d, SmallTopoType, ZONE_TOL_3D,
+ };
+@@ -232,18 +232,7 @@ fn approximate_length(
+ /// the second, `2` / `3`: their analytic replacements) and the natural interval of
+ /// the curve (upstream's objects are the curves, whose natural intervals
+ /// `IdenticalSolutions` reads).
+-#[derive(Debug, Clone, Copy, PartialEq)]
+-struct GapCurve(u8, Extent1d);
+-
+-impl SolutionObject for GapCurve {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Curve
+-    }
+-
+-    fn natural_interval(&self) -> Option<Extent1d> {
+-        Some(self.1)
+-    }
+-}
++use crate::geom::solution_array::ObjRef as GapCurve;
+ 
+ /// `SmCurve::GlobalCurveIntersect` of `curve0` over `ivl0` with `curve1` over `ivl1`
+ /// at tolerance `tol`: the solutions' types, start ends and end ends. The status is ignored
+@@ -262,12 +251,12 @@ fn global_curve_intersect(
+     let opts = CurveIntersectOptions {
+         skip_global_coincidence_check: false,
+         handles: [
+-            Some(GapCurve(0, c0.natural_interval())),
+-            Some(GapCurve(1, c1.natural_interval())),
++            Some(GapCurve::curve(0, c0.natural_interval())),
++            Some(GapCurve::curve(1, c1.natural_interval())),
+         ],
+         analytic_handles: [
+-            Some(GapCurve(2, c0.natural_interval())),
+-            Some(GapCurve(3, c1.natural_interval())),
++            Some(GapCurve::curve(2, c0.natural_interval())),
++            Some(GapCurve::curve(3, c1.natural_interval())),
+         ],
+     };
+     let found = ignored(c0.global_curve_intersect(k, ivl0, &c1, ivl1, tol, &opts))?;
+@@ -354,14 +343,7 @@ enum SmallRadius {
+ const SHARP_END_CUTS: usize = 53;
+ 
+ /// The analysed curve in the solutions of [`global_property_analysis`] (unread).
+-#[derive(Debug, Clone, Copy, PartialEq)]
+-struct SelfCurve;
+-
+-impl SolutionObject for SelfCurve {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Curve
+-    }
+-}
++use crate::surface::surface::p4::NoObject as SelfCurve;
+ 
+ /// `SmCurve::GlobalPropertyAnalysis` of `curve` over `domain` (no extra arguments) with
+ /// minimum separation `min_sep`: whether the call returned `SM_SUCCESS` and the
+diff --git a/src/primitive/primitive_creation/p1/primitives.rs b/src/primitive/primitive_creation/p1/primitives.rs
+index 9af67df..fb83bc5 100644
+--- a/src/primitive/primitive_creation/p1/primitives.rs
++++ b/src/primitive/primitive_creation/p1/primitives.rs
+@@ -91,23 +91,14 @@ use crate::surface::torus::{Torus, TorusOptions};
+ use crate::topology::edge::NotifyEnv;
+ use crate::topology::{Brep, FaceId, FaceuseId, RegionId};
+ 
+-#[derive(Debug, Clone, Copy, PartialEq)]
+-struct SweepCurve(u8, crate::geom::extent1d::Extent1d);
+-impl crate::geom::solution_array::SolutionObject for SweepCurve {
+-    fn kind(&self) -> crate::geom::solution_array::ObjectKind {
+-        crate::geom::solution_array::ObjectKind::Curve
+-    }
+-    fn natural_interval(&self) -> Option<crate::geom::extent1d::Extent1d> {
+-        Some(self.1)
+-    }
+-}
++use crate::geom::solution_array::ObjRef as SweepCurve;
+ fn intersection_options(
+     a: crate::geom::extent1d::Extent1d,
+     b: crate::geom::extent1d::Extent1d,
+ ) -> crate::curve::curve::p8::CurveIntersectOptions<SweepCurve> {
+     crate::curve::curve::p8::CurveIntersectOptions {
+-        handles: [Some(SweepCurve(0, a)), Some(SweepCurve(1, b))],
+-        analytic_handles: [Some(SweepCurve(2, a)), Some(SweepCurve(3, b))],
++        handles: [Some(SweepCurve::curve(0, a)), Some(SweepCurve::curve(1, b))],
++        analytic_handles: [Some(SweepCurve::curve(2, a)), Some(SweepCurve::curve(3, b))],
+         ..Default::default()
+     }
+ }
+diff --git a/src/primitive/primitive_creation/p2/planar_path.rs b/src/primitive/primitive_creation/p2/planar_path.rs
+index 43f51d8..b18129d 100644
+--- a/src/primitive/primitive_creation/p2/planar_path.rs
++++ b/src/primitive/primitive_creation/p2/planar_path.rs
+@@ -31,11 +31,9 @@ use crate::curve::curve::p9::CurveSolveOptions;
+ use crate::curve::curve::Curve;
+ use crate::error::primitive::PrimitiveFailure;
+ use crate::error::{Failure, Result, SolidError, SM_ERR_NULL_POINTER};
+-use crate::geom::extent1d::Extent1d;
+ use crate::geom::extent3d::Extent3d;
+ use crate::geom::geom_utility::p2::ContinuityType;
+ use crate::geom::global_solver::{SolutionRequested, SolverOperation};
+-use crate::geom::solution_array::{ObjectKind, SolutionObject};
+ use crate::kernel::Kernel;
+ use crate::math::{rad_to_deg, Vec3, BIG_DOUBLE};
+ use crate::nurbs::b_spline_curve::p1::BSplineCurve;
+@@ -51,17 +49,7 @@ use crate::topology::BrepId;
+ const OP: &str = "primitive::primitive_creation::p2::planar_path";
+ 
+ /// The solver handles of the cutting curve (0) and an intersection curve (1).
+-#[derive(Debug, Clone, Copy, PartialEq)]
+-struct PathCurve(u8, Extent1d);
+-impl SolutionObject for PathCurve {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Curve
+-    }
+-    fn natural_interval(&self) -> Option<Extent1d> {
+-        Some(self.1)
+-    }
+-}
+-
++use crate::geom::solution_array::ObjRef as PathCurve;
+ /// `Evaluate(t, 1, from_left, out)` (non-zero tangents); its status is returned (not
+ /// upstream, #483).
+ fn evaluate_into(
+@@ -484,8 +472,8 @@ impl PrimitiveCreation {
+                                 target_distance: None,
+                                 opt_vectors: None,
+                                 handles: [
+-                                    Some(PathCurve(0, temp.natural_interval())),
+-                                    Some(PathCurve(1, intersection.natural_interval())),
++                                    Some(PathCurve::curve(0, temp.natural_interval())),
++                                    Some(PathCurve::curve(1, intersection.natural_interval())),
+                                 ],
+                             };
+                             // fork c8f6a31: SER(pTempCuttingCrv->GlobalCurveSolve(..)).
+diff --git a/src/primitive/primitive_creation/p3/construct.rs b/src/primitive/primitive_creation/p3/construct.rs
+index d13eb5f..8ccec2f 100644
+--- a/src/primitive/primitive_creation/p3/construct.rs
++++ b/src/primitive/primitive_creation/p3/construct.rs
+@@ -878,7 +878,7 @@ fn swung_curve_scale(
+         &PropertyAnalysisOptions {
+             property_value: Some(d),
+             opt_vectors: &[normal],
+-            handle: Some(GeometryHandle(path.natural_interval())),
++            handle: Some(GeometryHandle::curve(0, path.natural_interval())),
+             ..Default::default()
+         },
+     )?;
+diff --git a/src/primitive/primitive_creation/p3/geometry.rs b/src/primitive/primitive_creation/p3/geometry.rs
+index 6d18d03..3f7d2f7 100644
+--- a/src/primitive/primitive_creation/p3/geometry.rs
++++ b/src/primitive/primitive_creation/p3/geometry.rs
+@@ -25,11 +25,9 @@ use crate::curve::curve::{Curve, CurveKind};
+ use crate::error::primitive::PrimitiveFailure;
+ use crate::error::{ignore_status, Result, SolidError};
+ use crate::geom::axis2_placement::Axis2Placement;
+-use crate::geom::extent1d::Extent1d;
+ use crate::geom::extent3d::Extent3d;
+ use crate::geom::geom_utility::p2::ContinuityType;
+ use crate::geom::global_solver::{SolutionRequested, SolverOperation};
+-use crate::geom::solution_array::{ObjectKind, SolutionObject};
+ use crate::geom::tol::ZONE_TOL_3D;
+ use crate::kernel::Kernel;
+ use crate::math::{Vec3, EFF_ZERO_SQRT};
+@@ -103,17 +101,7 @@ pub(in crate::primitive::primitive_creation) fn bspline_with_nurb(
+     }))
+ }
+ 
+-#[derive(Debug, Clone, Copy, PartialEq)]
+-pub(super) struct GeometryHandle(pub Extent1d);
+-impl SolutionObject for GeometryHandle {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Curve
+-    }
+-    fn natural_interval(&self) -> Option<Extent1d> {
+-        Some(self.0)
+-    }
+-}
+-
++pub(super) use crate::geom::solution_array::ObjRef as GeometryHandle;
+ /// The copied curves and inverse placements consumed by sweep construction.
+ #[derive(Debug)]
+ pub struct PreparedCurveSweep {
+@@ -180,8 +168,8 @@ fn scaling(
+     // Keep its virtual natural interval, point solve and point evaluation.
+     let ri = reference.natural_interval();
+     let options = GlobalPointSolveOptions {
+-        handle: Some(GeometryHandle(ri)),
+-        analytic_handle: Some(GeometryHandle(ri)),
++        handle: Some(GeometryHandle::curve(0, ri)),
++        analytic_handle: Some(GeometryHandle::curve(0, ri)),
+         ..Default::default()
+     };
+     let distance = |point: Vec3| -> Result<f64> {
+@@ -392,6 +380,7 @@ pub fn prepare_curve_sweep(
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use crate::geom::extent1d::Extent1d;
+ 
+     /// A sweep without profiles is the caller's input: refused by name, of class
+     /// `InvalidInput`, with the `SM_ERR` it replaced.
+diff --git a/src/query/api_queries.rs b/src/query/api_queries.rs
+index 35fd7e1..df55cb7 100644
+--- a/src/query/api_queries.rs
++++ b/src/query/api_queries.rs
+@@ -125,17 +125,7 @@ pub struct SurfaceClosestPoint {
+     pub uvs: Vec<Point2>,
+ }
+ 
+-#[derive(Clone, Copy, PartialEq)]
+-struct CurveHandle(u8, Option<Extent1d>);
+-impl SolutionObject for CurveHandle {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Curve
+-    }
+-    fn natural_interval(&self) -> Option<Extent1d> {
+-        self.1
+-    }
+-}
+-
++use crate::geom::solution_array::ObjRef as CurveHandle;
+ fn curve_solutions(
+     k: &Kernel,
+     curve: &Curve,
+@@ -150,8 +140,8 @@ fn curve_solutions(
+         crate::geom::tol::ZONE_TOL_3D,
+         requested,
+         &GlobalPointSolveOptions {
+-            handle: Some(CurveHandle(0, Some(curve.natural_interval()))),
+-            analytic_handle: Some(CurveHandle(1, None)),
++            handle: Some(CurveHandle::curve(0, curve.natural_interval())),
++            analytic_handle: Some(CurveHandle::plain(ObjectKind::Curve, 1)),
+             ..GlobalPointSolveOptions::default()
+         },
+     )
+diff --git a/src/query/curve.rs b/src/query/curve.rs
+index 8725495..569eba2 100644
+--- a/src/query/curve.rs
++++ b/src/query/curve.rs
+@@ -93,14 +93,8 @@ pub fn closest_point_to_ray(
+     let ray_interval = ray.natural_interval();
+     let opts = CurveSolveOptions {
+         handles: [
+-            Some(CurveHandle {
+-                id: 0,
+-                ivl: curve.natural_interval(),
+-            }),
+-            Some(CurveHandle {
+-                id: 1,
+-                ivl: ray_interval,
+-            }),
++            Some(CurveHandle::curve(0, curve.natural_interval())),
++            Some(CurveHandle::curve(1, ray_interval)),
+         ],
+         ..CurveSolveOptions::default()
+     };
+diff --git a/src/query/edge.rs b/src/query/edge.rs
+index 68def73..e0e917c 100644
+--- a/src/query/edge.rs
++++ b/src/query/edge.rs
+@@ -86,7 +86,6 @@ use crate::geom::extent3d::Extent3d;
+ use crate::geom::global_solver::{SolutionRequested, SolverOperation};
+ use crate::geom::polar_box::PolarBox;
+ use crate::geom::pseudo_box::PseudoBox;
+-use crate::geom::solution_array::{ObjectKind, SolutionObject};
+ use crate::kernel::Kernel;
+ use crate::math::{Point3, Vec3, EFF_ZERO, EFF_ZERO_SQ, EFF_ZERO_SQRT, PI};
+ use crate::nurbs::b_spline_curve::{BoundingBoxRequest, BoundingBoxes};
+@@ -126,21 +125,7 @@ fn curve_of<'b>(brep: &'b Brep, edge: EdgeId, operation: &'static str) -> Result
+ 
+ /// The handle naming an edge's curve (`id` 0) or its cache's analytic replacement
+ /// (`id` 1) in point solutions.
+-#[derive(Debug, Clone, Copy, PartialEq)]
+-pub(super) struct CurveHandle {
+-    pub(super) id: u8,
+-    pub(super) ivl: Extent1d,
+-}
+-
+-impl SolutionObject for CurveHandle {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Curve
+-    }
+-
+-    fn natural_interval(&self) -> Option<Extent1d> {
+-        Some(self.ivl)
+-    }
+-}
++pub(super) use crate::geom::solution_array::ObjRef as CurveHandle;
+ 
+ // ---- co-ported from topology.edge -------------------------------------------------------
+ 
+@@ -395,8 +380,8 @@ pub fn closest_point(
+     let e = brep.edge(edge)?;
+     let ivl = curve.natural_interval();
+     let opts = GlobalPointSolveOptions {
+-        handle: Some(CurveHandle { id: 0, ivl }),
+-        analytic_handle: Some(CurveHandle { id: 1, ivl }),
++        handle: Some(CurveHandle::curve(0, ivl)),
++        analytic_handle: Some(CurveHandle::curve(1, ivl)),
+         ..GlobalPointSolveOptions::default()
+     };
+ 
+diff --git a/src/query/face_surface.rs b/src/query/face_surface.rs
+index d8ce6d2..33f4fd9 100644
+--- a/src/query/face_surface.rs
++++ b/src/query/face_surface.rs
+@@ -16,7 +16,7 @@
+ use crate::error::query::QueryFailure;
+ use crate::geom::extent2d::Extent2d;
+ use crate::geom::global_solver::{SolutionRequested, SolverOperation};
+-use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
++use crate::geom::solution_array::SolutionType;
+ use crate::nurbs::knots::Side;
+ use crate::query::brep::BrepFaceServices;
+ use crate::surface::extend::Continuity;
+@@ -86,17 +86,7 @@ pub struct FaceLineHit {
+ 
+ /// The face surface a line solve names ([`face_line_hits`]): its natural (u, v) domain, the one
+ /// thing the solve reads of it.
+-#[derive(Clone, Copy, Debug, PartialEq)]
+-struct LineSurface(Extent2d);
+-
+-impl SolutionObject for LineSurface {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Surface
+-    }
+-    fn natural_uv_domain(&self) -> Option<Extent2d> {
+-        Some(self.0)
+-    }
+-}
++use crate::geom::solution_array::OperandObject as LineSurface;
+ 
+ /// Where the whole line through `through` along `direction` (both ways, any length but not
+ /// none) meets face `id` within its trim, ordered along the line: the face's line intersection
+@@ -123,7 +113,7 @@ pub fn face_line_hits(
+     let (o, d) = (line.origin(), line.direction());
+     let surface = face::surface(brep, id)?
+         .ok_or_else(|| SolidError::invalid_input(OP, "a face without a surface"))?;
+-    let handle = LineSurface(surface.natural_uv_domain_with_nurb(k)?);
++    let handle = LineSurface::Surface(0, surface.natural_uv_domain_with_nurb(k)?);
+     let domain = face::uv_domain(brep, id)?;
+     let tolerance = face::tolerance(brep, id)?;
+     let solutions = face::p4::global_line_intersect(
+diff --git a/src/surface/plane/p1.rs b/src/surface/plane/p1.rs
+index 6db8489..146f674 100644
+--- a/src/surface/plane/p1.rs
++++ b/src/surface/plane/p1.rs
+@@ -119,7 +119,7 @@ use crate::geom::geom_utility::p2::ContinuityType;
+ use crate::geom::global_solver::SolverOperation;
+ use crate::geom::object::ObjectRef;
+ use crate::geom::solution_array::{
+-    ObjectKind, Solution, SolutionArray, SolutionObject, SolutionType,
++    Solution, SolutionArray, SolutionObject, SolutionType,
+ };
+ use crate::geom::tol::{are_same, scaled_zero, tol3d};
+ use crate::geom::vector2d::{Point2, Vec2};
+@@ -2463,14 +2463,7 @@ pub fn is_grazing_intersection(
+ 
+ /// A solution handle naming nothing (the curve/curve solutions of
+ /// `CoincidenceCheck` only use their parameters).
+-#[derive(Debug, Clone, Copy, PartialEq)]
+-struct NoObject;
+-
+-impl SolutionObject for NoObject {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Curve
+-    }
+-}
++use crate::surface::surface::p4::NoObject;
+ 
+ /// The uv of parameter `t` on boundary `index` of `domain` (0: v min, 1: u max,
+ /// 2: v max, 3: u min) and the inward binormal of that boundary.
+@@ -2641,6 +2634,7 @@ impl crate::geom::content::Content for Plane {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use crate::surface::surface::p4::NoObject;
+     use crate::error::SM_ERR_INVALID_INPUT;
+ 
+     fn unit_plane() -> Plane {
+@@ -2753,7 +2747,6 @@ mod tests {
+     /// `SER(SM_ERR_INVALID_INPUT)` for a zero line vector, the exact status.
+     #[test]
+     fn zero_line_vector_is_sm_err_invalid_input() {
+-        use crate::surface::surface::p4::NoObject;
+         let p = unit_plane();
+         let r = p.global_line_intersect::<NoObject>(
+             &Kernel::default(),
+@@ -2825,7 +2818,6 @@ mod tests {
+     #[test]
+     fn a_crossing_too_small_to_solve_and_an_operation_not_taken_are_named() {
+         use crate::geom::global_solver::SolverOperation;
+-        use crate::surface::surface::p4::NoObject;
+         let tiny = Plane::new(
+             Point3::new(0.0, 0.0, 0.0),
+             Vec3::new(1.0, 0.0, 0.0),
+diff --git a/src/surface/plane/p2.rs b/src/surface/plane/p2.rs
+index 3a1032e..afbe16f 100644
+--- a/src/surface/plane/p2.rs
++++ b/src/surface/plane/p2.rs
+@@ -103,7 +103,7 @@ use crate::geom::global_solver::{GlobalSolve, GlobalSolver, SolverOperation};
+ use crate::geom::matrix::Matrix;
+ use crate::geom::pseudo_box::PseudoBox;
+ use crate::geom::solution_array::{
+-    ObjectKind, SolutionArray, SolutionObject, SolutionType, SortKey,
++    SolutionArray, SolutionObject, SolutionType, SortKey,
+ };
+ use crate::geom::tol::{are_same, is_zero, is_zero_to_tol, within_contact_tol, ZONE_TOL_3D};
+ use crate::geom::vector2d::{Point2, Vec2};
+@@ -201,18 +201,7 @@ pub fn stop_on_warning(
+ /// `1..=4` the boundary lines, `10 +` those for their analytic replacements) and the
+ /// curve's natural interval (what upstream reads through the curve pointer). Distinct
+ /// curves have distinct handles, as upstream's pointers.
+-#[derive(Debug, Clone, Copy, PartialEq)]
+-struct CurveHandle(u8, Extent1d);
+-
+-impl SolutionObject for CurveHandle {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Curve
+-    }
+-
+-    fn natural_interval(&self) -> Option<Extent1d> {
+-        Some(self.1)
+-    }
+-}
++use crate::geom::solution_array::ObjRef as CurveHandle;
+ 
+ /// Whether a plane has a face (`SmSurface::GetFace`), and that face's tolerance as its
+ /// B-rep cached it on the [`Surface`] ([`Surface::owner_zone_tol_3d`]).
+@@ -1209,7 +1198,7 @@ impl Plane {
+         ];
+ 
+         // for every boundary line
+-        for (line_id, line) in (1u8..).zip(&lines) {
++        for (line_id, line) in (1u32..).zip(&lines) {
+             // A section needs every boundary solve. Ordinary trimming keeps the upstream status policy.
+             let line_curve = Curve::from(line.clone());
+             let boundary_hits = curve.global_curve_intersect(
+@@ -1221,12 +1210,12 @@ impl Plane {
+                 &CurveIntersectOptions {
+                     skip_global_coincidence_check: false,
+                     handles: [
+-                        Some(CurveHandle(0, ivl)),
+-                        Some(CurveHandle(line_id, line.natural_interval())),
++                        Some(CurveHandle::curve(0, ivl)),
++                        Some(CurveHandle::curve(line_id, line.natural_interval())),
+                     ],
+                     analytic_handles: [
+-                        Some(CurveHandle(10, ivl)),
+-                        Some(CurveHandle(10 + line_id, line.natural_interval())),
++                        Some(CurveHandle::curve(10, ivl)),
++                        Some(CurveHandle::curve(10 + line_id, line.natural_interval())),
+                     ],
+                 },
+             );
+diff --git a/src/surface/surf_of_extrusion/p1.rs b/src/surface/surf_of_extrusion/p1.rs
+index e4362ed..37cb07a 100644
+--- a/src/surface/surf_of_extrusion/p1.rs
++++ b/src/surface/surf_of_extrusion/p1.rs
+@@ -137,7 +137,7 @@ use crate::geom::geom_utility::p1::{
+ };
+ use crate::geom::global_solver::{SolutionRequested, SolverOperation};
+ use crate::geom::solution_array::{
+-    ObjectKind, Solution, SolutionArray, SolutionObject, SolutionType,
++    Solution, SolutionArray, SolutionObject, SolutionType,
+ };
+ use crate::geom::tol::{are_same, is_zero, is_zero_to_tol};
+ use crate::geom::vector2d::Point2;
+@@ -270,28 +270,12 @@ fn first(v: &[Vec3]) -> Result<Vec3> {
+ /// A handle naming a curve in the curve solves' solutions (upstream's curve
+ /// pointer): `id` tells the objects apart (the generator, its cache's analytic
+ /// replacement, the directrix line), `ivl` answers `GetNaturalInterval`.
+-#[derive(Debug, Clone, Copy, PartialEq)]
+-struct CurveHandle {
+-    id: u8,
+-    ivl: Extent1d,
+-}
+-
+-impl CurveHandle {
+-    /// The generator `c` (`id` 0) and its cache's analytic replacement (`id` 1).
+-    fn gen_pair(c: &Curve) -> (Self, Self) {
+-        let ivl = c.natural_interval();
+-        (Self { id: 0, ivl }, Self { id: 1, ivl })
+-    }
+-}
+-
+-impl SolutionObject for CurveHandle {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Curve
+-    }
++use crate::geom::solution_array::ObjRef as CurveHandle;
+ 
+-    fn natural_interval(&self) -> Option<Extent1d> {
+-        Some(self.ivl)
+-    }
++/// The generator `c` (`id` 0) and its cache's analytic replacement (`id` 1).
++fn gen_pair(c: &Curve) -> (CurveHandle, CurveHandle) {
++    let ivl = c.natural_interval();
++    (CurveHandle::curve(0, ivl), CurveHandle::curve(1, ivl))
+ }
+ 
+ // ---- results ---------------------------------------------------------------------------
+@@ -1505,7 +1489,7 @@ impl SurfOfExtrusion {
+         if matches!(gen.kind(), CurveKind::Hyperbola(_) | CurveKind::Parabola(_)) {
+             adjust_generator_interval(k, &mut gen, &ivl, self.owner_ivl())?;
+         }
+-        let (this, analytic) = CurveHandle::gen_pair(&gen);
++        let (this, analytic) = gen_pair(&gen);
+         let solutions = gen.global_point_solve_step::<CurveHandle>(
+             k,
+             &ivl,
+@@ -1642,7 +1626,7 @@ impl SurfOfExtrusion {
+         let point_in_plane = test_point + point_in_plane_param * line_vec;
+ 
+         // Now solve the problem for TestPoint projected to GenCurvePlane
+-        let (gen_handle, analytic_handle) = CurveHandle::gen_pair(gen);
++        let (gen_handle, analytic_handle) = gen_pair(gen);
+         let solutions = gen.global_point_solve::<CurveHandle>(
+             k,
+             &ivl,
+@@ -1794,16 +1778,10 @@ impl SurfOfExtrusion {
+ 
+                 if needs_more || params.is_empty() {
+                     let line_curve = Curve::from(line);
+-                    let (gen_handle, gen_analytic) = CurveHandle::gen_pair(gen);
++                    let (gen_handle, gen_analytic) = gen_pair(gen);
+                     let line_ivl = line_curve.natural_interval();
+-                    let line_handle = CurveHandle {
+-                        id: 2,
+-                        ivl: line_ivl,
+-                    };
+-                    let line_analytic = CurveHandle {
+-                        id: 3,
+-                        ivl: line_ivl,
+-                    };
++                    let line_handle = CurveHandle::curve(2, line_ivl);
++                    let line_analytic = CurveHandle::curve(3, line_ivl);
+                     params = match gen.global_curve_intersect::<CurveHandle>(
+                         k,
+                         &curve_domain,
+@@ -2028,11 +2006,8 @@ fn global_curve_solve_projected(
+     tol: f64,
+     unit_vec: Vec3,
+ ) -> Result<SolutionArray<CurveHandle>> {
+-    let (gen_handle, _) = CurveHandle::gen_pair(gen);
+-    let other_handle = CurveHandle {
+-        id: 4,
+-        ivl: other.natural_interval(),
+-    };
++    let (gen_handle, _) = gen_pair(gen);
++    let other_handle = CurveHandle::curve(4, other.natural_interval());
+     let vecs = [unit_vec];
+     gen.global_curve_solve::<CurveHandle>(
+         k,
+diff --git a/src/surface/surf_of_extrusion/p2.rs b/src/surface/surf_of_extrusion/p2.rs
+index 1413a1a..ea6f582 100644
+--- a/src/surface/surf_of_extrusion/p2.rs
++++ b/src/surface/surf_of_extrusion/p2.rs
+@@ -96,7 +96,7 @@ use crate::geom::axis2_placement::Axis2Placement;
+ use crate::geom::extent1d::Extent1d;
+ use crate::geom::extent2d::Extent2d;
+ use crate::geom::geom_utility::p1::line_closest_point;
+-use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
++use crate::geom::solution_array::{SolutionObject, SolutionType};
+ use crate::geom::tol::{approx_tol3d, is_zero};
+ use crate::geom::vector2d::Point2;
+ use crate::geom::vector3d::{Point3, Vec3};
+@@ -210,20 +210,7 @@ pub enum IntersectTarget<'a> {
+ 
+ /// The generator's handle in its plane intersection solutions (upstream's curve
+ /// pointer): the solver's duplicate test reads its natural interval.
+-#[derive(Debug, Clone, Copy, PartialEq)]
+-struct GenHandle {
+-    ivl: Extent1d,
+-}
+-
+-impl SolutionObject for GenHandle {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Curve
+-    }
+-
+-    fn natural_interval(&self) -> Option<Extent1d> {
+-        Some(self.ivl)
+-    }
+-}
++use crate::geom::solution_array::ObjRef as GenHandle;
+ 
+ /// `TO_EUCLID(from, to)` (`SmNurbsCrv.h`): divides by the weight unless non-rational;
+ /// a missing `z` becomes `0`.
+@@ -1077,9 +1064,7 @@ impl SurfOfExtrusion {
+                 property_value: Some(d),
+                 opt_vectors: &vecs,
+                 want_comb: false,
+-                handle: Some(GenHandle {
+-                    ivl: gen.natural_interval(),
+-                }),
++                handle: Some(GenHandle::curve(0, gen.natural_interval())),
+             };
+             let solutions = gen
+                 .global_property_analysis(
+diff --git a/src/surface/surf_of_revolution/p1.rs b/src/surface/surf_of_revolution/p1.rs
+index ae72e0b..69abab7 100644
+--- a/src/surface/surf_of_revolution/p1.rs
++++ b/src/surface/surf_of_revolution/p1.rs
+@@ -134,7 +134,7 @@ use crate::geom::geom_utility::p1::{
+ };
+ use crate::geom::geom_utility::p2::{intersect_two_planes, PlanesIntersection};
+ use crate::geom::pseudo_box::PseudoBox;
+-use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
++use crate::geom::solution_array::SolutionType;
+ use crate::geom::tol::{are_same, is_zero, ZONE_TOL_3D};
+ use crate::geom::vector2d::Point2;
+ use crate::geom::vector3d::{sqrt, Point3, Vec3};
+@@ -163,18 +163,7 @@ const OP_XPLANE: &str = "surface::surf_of_revolution::p1::SurfOfRevolution::inte
+ 
+ /// The generator's handle in `IntersectWithPlane`'s property analysis: its natural
+ /// interval (what upstream reads through the curve pointer).
+-#[derive(Debug, Clone, Copy, PartialEq)]
+-struct GenHandle(Extent1d);
+-
+-impl SolutionObject for GenHandle {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Curve
+-    }
+-
+-    fn natural_interval(&self) -> Option<Extent1d> {
+-        Some(self.0)
+-    }
+-}
++use crate::geom::solution_array::ObjRef as GenHandle;
+ 
+ /// `ANALYTIC_TOL_SCALE` (`SmConfig.h`).
+ const ANALYTIC_TOL_SCALE: f64 = 100.0;
+@@ -2104,7 +2093,7 @@ impl SurfOfRevolution {
+                         property_value: Some(d),
+                         opt_vectors: &normals,
+                         want_comb: false,
+-                        handle: Some(GenHandle(gen_ivl)),
++                        handle: Some(GenHandle::curve(0, gen_ivl)),
+                     },
+                 )?
+                 .solutions;
+diff --git a/src/surface/surf_of_revolution/p2.rs b/src/surface/surf_of_revolution/p2.rs
+index 8f377b3..c12defa 100644
+--- a/src/surface/surf_of_revolution/p2.rs
++++ b/src/surface/surf_of_revolution/p2.rs
+@@ -56,7 +56,7 @@ use crate::geom::extent1d::Extent1d;
+ use crate::geom::extent2d::Extent2d;
+ use crate::geom::geom_utility::p1::{line_point_distance, StartPlanePoint};
+ use crate::geom::global_solver::{SolutionRequested, SolverOperation};
+-use crate::geom::solution_array::{ObjectKind, Solution, SolutionObject, SolutionType};
++use crate::geom::solution_array::{Solution, SolutionObject, SolutionType};
+ use crate::geom::vector2d::Point2;
+ use crate::geom::vector3d::Point3;
+ use crate::kernel::Kernel;
+@@ -106,14 +106,7 @@ pub(crate) fn not_within_tolerance(operation: &'static str) -> SolidError {
+ }
+ 
+ /// The solution object of solves whose solutions name no object.
+-#[derive(Debug, Clone, Copy, PartialEq)]
+-struct NoHandle;
+-
+-impl SolutionObject for NoHandle {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Curve
+-    }
+-}
++use crate::surface::surface::p4::NoObject as NoHandle;
+ 
+ /// The outputs of [`SurfOfRevolution::step_inversion_with_outputs`].
+ #[derive(Debug, Clone, Copy, PartialEq)]
+@@ -128,18 +121,7 @@ pub(crate) struct StepInversionOutputs {
+ 
+ /// A curve named by the solutions of a curve intersection: its natural interval (the
+ /// solvers' duplicate tests read it through the object, as upstream does).
+-#[derive(Debug, Clone, Copy, PartialEq)]
+-struct CurveHandle(Extent1d);
+-
+-impl SolutionObject for CurveHandle {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Curve
+-    }
+-
+-    fn natural_interval(&self) -> Option<Extent1d> {
+-        Some(self.0)
+-    }
+-}
++use crate::geom::solution_array::ObjRef as CurveHandle;
+ 
+ /// Not upstream (solidcraft#28696): the stretch of an offset generator `curve` over
+ /// `domain` to keep where it meets the axis more than once (`crossings`, its
+@@ -983,7 +965,7 @@ impl SurfOfRevolution {
+         let axis_line = Curve::from(Line::create_line_segment(3, axis_start, axis_end, None)?);
+         let axis_ivl = axis_line.natural_interval();
+         let opts = CurveIntersectOptions {
+-            handles: [Some(CurveHandle(domain)), Some(CurveHandle(axis_ivl))],
++            handles: [Some(CurveHandle::curve(0, domain)), Some(CurveHandle::curve(0, axis_ivl))],
+             ..CurveIntersectOptions::default()
+         };
+         let solutions = ignored(off_curve.global_curve_intersect::<CurveHandle>(
+diff --git a/src/surface/surf_of_revolution/p3.rs b/src/surface/surf_of_revolution/p3.rs
+index 9ae0529..d237d87 100644
+--- a/src/surface/surf_of_revolution/p3.rs
++++ b/src/surface/surf_of_revolution/p3.rs
+@@ -94,7 +94,7 @@ use crate::geom::global_solver::{
+     GlobalSolve, GlobalSolver, OperationCategory, SolutionRequested, SolverOperation,
+ };
+ use crate::geom::solution_array::{
+-    ObjectKind, Solution, SolutionArray, SolutionObject, SolutionType, SortKey,
++    Solution, SolutionArray, SolutionObject, SolutionType, SortKey,
+ };
+ use crate::geom::tol::{are_same, contact_tol_3d, is_degenerate_curve};
+ use crate::geom::vector2d::Point2;
+@@ -180,18 +180,7 @@ impl Revolved for SurfOfRevolution {
+ /// A curve named by the solutions of the generator solves: which generator (`0`, `1`;
+ /// `2`, `3` for the analytic replacements their caches make) and its natural
+ /// interval (the solvers' duplicate tests read it).
+-#[derive(Debug, Clone, Copy, PartialEq)]
+-struct GenHandle(u8, Extent1d);
+-
+-impl SolutionObject for GenHandle {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Curve
+-    }
+-
+-    fn natural_interval(&self) -> Option<Extent1d> {
+-        Some(self.1)
+-    }
+-}
++use crate::geom::solution_array::ObjRef as GenHandle;
+ 
+ /// `SmSurface::LocalPointSolve(domain, operation, point, guess, ..)`: whether an answer
+ /// was found and the solution.
+@@ -769,12 +758,13 @@ impl SurfOfRevolution {
+         };
+ 
+         // drop the rotated point to the generator curve
+-        let gen_handle = GenHandle(0, gen.natural_interval());
++        let gen_ivl = gen.natural_interval();
++        let gen_handle = GenHandle::curve(0, gen_ivl);
+         let opts = GlobalPointSolveOptions {
+             target_distance,
+             opt_vectors: None,
+             handle: Some(gen_handle),
+-            analytic_handle: Some(GenHandle(2, gen_handle.1)),
++            analytic_handle: Some(GenHandle::curve(2, gen_ivl)),
+             zone_tol_3d: None,
+         };
+         let gen_solutions = gen.global_point_solve(
+@@ -1686,8 +1676,8 @@ pub(crate) fn intersect_revolved_into<T: Revolved + ?Sized, R: Revolved + ?Sized
+     let other_ivl = other_gen.natural_interval();
+     let opts = CurveIntersectOptions {
+         skip_global_coincidence_check: false,
+-        handles: [Some(GenHandle(0, this_ivl)), Some(GenHandle(1, other_ivl))],
+-        analytic_handles: [Some(GenHandle(2, this_ivl)), Some(GenHandle(3, other_ivl))],
++        handles: [Some(GenHandle::curve(0, this_ivl)), Some(GenHandle::curve(1, other_ivl))],
++        analytic_handles: [Some(GenHandle::curve(2, this_ivl)), Some(GenHandle::curve(3, other_ivl))],
+     };
+     let solutions = this_gen.global_curve_intersect_in_contact(
+         k,
+@@ -1849,6 +1839,7 @@ mod tests {
+     use super::*;
+     use crate::curve::curve::CurveKind;
+     use crate::curve::line::Line;
++    use crate::geom::solution_array::ObjectKind;
+ 
+     fn k() -> Kernel {
+         Kernel::default()
+diff --git a/src/surface/surface/p1.rs b/src/surface/surface/p1.rs
+index b994218..034e277 100644
+--- a/src/surface/surface/p1.rs
++++ b/src/surface/surface/p1.rs
+@@ -175,7 +175,7 @@ use crate::geom::local_solve1d::{EvalFunction, FunctionValue};
+ use crate::geom::object::ObjectRef;
+ use crate::geom::polar_box::PolarBox;
+ use crate::geom::pseudo_box::PseudoBox;
+-use crate::geom::solution_array::{ObjectKind, SolutionObject};
++use crate::geom::solution_array::SolutionObject;
+ use crate::geom::tol::{
+     is_zero_to_tol, scaled_zero2, tol3d, zone_tol_3d as kernel_zone_tol_3d, ScaledZero,
+     SmallTopoType, ANG_TOL_RAD,
+@@ -1384,32 +1384,12 @@ pub struct SurfaceBoxes {
+ 
+ /// The solution object of [`Surface::create_silhouette_curves`]'s surface cache (its
+ /// trace solves keep no objects).
+-#[derive(Debug, Clone, Copy, PartialEq)]
+-struct SilhouetteObject;
+-
+-impl SolutionObject for SilhouetteObject {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Surface
+-    }
+-}
++use crate::surface::surface::p4::NoObject as SilhouetteObject;
+ 
+ /// The traced curve named by the solutions of [`Surface::create_silhouette_curves`]'s
+ /// `GlobalPropertyAnalysis` (upstream's `pCurve`): its natural interval, which
+ /// `IdenticalSolutions` scales its merge tolerance by.
+-#[derive(Debug, Clone, Copy, PartialEq)]
+-struct SilhouetteCurve {
+-    natural_interval: Extent1d,
+-}
+-
+-impl SolutionObject for SilhouetteCurve {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Curve
+-    }
+-
+-    fn natural_interval(&self) -> Option<Extent1d> {
+-        Some(self.natural_interval)
+-    }
+-}
++use crate::geom::solution_array::ObjRef as SilhouetteCurve;
+ 
+ // ---- the SmSurface members of this unit ---------------------------------------------------
+ 
+@@ -3155,9 +3135,7 @@ impl Surface {
+                     property_value: None,
+                     opt_vectors: &vectors,
+                     want_comb: false,
+-                    handle: Some(SilhouetteCurve {
+-                        natural_interval: ivl,
+-                    }),
++                    handle: Some(SilhouetteCurve::curve(0, ivl)),
+                 };
+                 let solutions = curve
+                     .global_property_analysis(
+diff --git a/src/surface/surface/p11.rs b/src/surface/surface/p11.rs
+index 2347523..cd5d85f 100644
+--- a/src/surface/surface/p11.rs
++++ b/src/surface/surface/p11.rs
+@@ -90,7 +90,7 @@ use crate::geom::global_solver::{
+ use crate::geom::local_solve_nd::{BoundaryHandler, LocalSolveNd, TerminationReason};
+ use crate::geom::pseudo_box::{Projection, PseudoBox};
+ use crate::geom::solution_array::{
+-    ObjectKind, Solution, SolutionArray, SolutionObject, SolutionType, SortKey,
++    Solution, SolutionArray, SolutionObject, SolutionType, SortKey,
+ };
+ use crate::geom::tol::are_same;
+ use crate::geom::tree::{NodeData, NodeId, Tree};
+@@ -1734,18 +1734,7 @@ pub struct BoundaryIntersections {
+ }
+ 
+ /// The handles of the boundary curves in their curve/curve intersection.
+-#[derive(Debug, Clone, Copy, PartialEq)]
+-struct BoundaryCurveHandle(u8, Extent1d);
+-
+-impl SolutionObject for BoundaryCurveHandle {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Curve
+-    }
+-
+-    fn natural_interval(&self) -> Option<Extent1d> {
+-        Some(self.1)
+-    }
+-}
++use crate::geom::solution_array::ObjRef as BoundaryCurveHandle;
+ 
+ /// `CreateIsoBoundaries` in `U` and `V`: the boundary curves `[u min, v min, u max,
+ /// v max]` (`pCrv0, pCrv1, pCrv2, pCrv3`) and the list of those used, skipping the
+@@ -1826,12 +1815,12 @@ impl Surface {
+                 let opts = CurveIntersectOptions {
+                     skip_global_coincidence_check: true,
+                     handles: [
+-                        Some(BoundaryCurveHandle(0, domain0)),
+-                        Some(BoundaryCurveHandle(1, domain1)),
++                        Some(BoundaryCurveHandle::curve(0, domain0)),
++                        Some(BoundaryCurveHandle::curve(1, domain1)),
+                     ],
+                     analytic_handles: [
+-                        Some(BoundaryCurveHandle(2, domain0)),
+-                        Some(BoundaryCurveHandle(3, domain1)),
++                        Some(BoundaryCurveHandle::curve(2, domain0)),
++                        Some(BoundaryCurveHandle::curve(3, domain1)),
+                     ],
+                 };
+                 // (SE: status ignored; a failed intersection adds no parameters)
+@@ -2122,7 +2111,7 @@ impl Surface {
+ 
+                 // the solutions of sm_IntersectAndSplit name crUVCurveToLift (the
+                 // curve tree's owner), whose natural interval IdenticalSolutions reads
+-                let lift_handle = BoundaryCurveHandle(0, uv_curve.natural_interval());
++                let lift_handle = BoundaryCurveHandle::curve(0, uv_curve.natural_interval());
+ 
+                 // for every U knot (SER: checked)
+                 let (knots, _) = self.knots_with_nurb(k, SurfParamType::U, None)?;
+diff --git a/src/surface/surface/p4.rs b/src/surface/surface/p4.rs
+index 8282b8f..1f3a0f2 100644
+--- a/src/surface/surface/p4.rs
++++ b/src/surface/surface/p4.rs
+@@ -2704,10 +2704,15 @@ pub fn classify_curve_surface_xsect_point_with(
+ }
+ 
+ /// A solution handle naming nothing: the solutions of a global point solve only use
+-/// their parameters.
+-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++/// their parameters. Every unnamed solve takes this one type; its records stay a quarter
++/// smaller than with a named handle.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+ pub struct NoObject;
+ 
++const _: () = assert!(size_of::<NoObject>() == 0);
++const _: () = assert!(size_of::<Solution<NoObject>>() <= 328);
++const _: () = assert!(size_of::<crate::geom::tree::TreeNode<NoObject>>() <= 128);
++
+ impl SolutionObject for NoObject {
+     fn kind(&self) -> ObjectKind {
+         ObjectKind::Surface
+diff --git a/src/surface/volume/p2.rs b/src/surface/volume/p2.rs
+index f5a7840..c6001ad 100644
+--- a/src/surface/volume/p2.rs
++++ b/src/surface/volume/p2.rs
+@@ -145,9 +145,9 @@ pub struct InvPoints {
+     pub gaps: Vec<f64>,
+ }
+ 
+-/// The solution handle of the inverse point maps, whose solutions never leave them.
++/// The solution handle of the volume point solves whose solutions never leave their caller.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+-struct NoHandle;
++pub(crate) struct NoHandle;
+ 
+ impl SolutionObject for NoHandle {
+     fn kind(&self) -> ObjectKind {
+diff --git a/src/sweep/rotational_sweep_geometry.rs b/src/sweep/rotational_sweep_geometry.rs
+index fd985ab..29d43ce 100644
+--- a/src/sweep/rotational_sweep_geometry.rs
++++ b/src/sweep/rotational_sweep_geometry.rs
+@@ -88,7 +88,7 @@ use crate::geom::axis2_placement::Axis2Placement;
+ use crate::geom::certified::distance;
+ use crate::geom::extent1d::Extent1d;
+ use crate::geom::geom_utility::p1::{line_closest_point, line_point_distance};
+-use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
++use crate::geom::solution_array::SolutionType;
+ use crate::geom::tol::{size_estimate_to_zone_tol_3d, zone_tol3d, TOL_GAP_GAIN};
+ use crate::geom::vector3d::{Point3, Vec3};
+ use crate::kernel::Kernel;
+@@ -160,18 +160,7 @@ const fn bspline_curve_of(curve: &Curve) -> Option<&BSplineCurve> {
+ 
+ /// A curve named by the solutions of a curve intersection (upstream's curve
+ /// pointer): the solvers' duplicate tests read its natural interval.
+-#[derive(Debug, Clone, Copy, PartialEq)]
+-struct CurveHandle(u8, Extent1d);
+-
+-impl SolutionObject for CurveHandle {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Curve
+-    }
+-
+-    fn natural_interval(&self) -> Option<Extent1d> {
+-        Some(self.1)
+-    }
+-}
++use crate::geom::solution_array::ObjRef as CurveHandle;
+ 
+ /// [`SweepFailure::EdgeWithoutCurve`] for the caller's edge `e`, with the `SM_ERR` of
+ /// upstream's `return SE(SM_ERR)` there.
+@@ -622,12 +611,12 @@ fn check_edge_on_axis(
+     let opts = CurveIntersectOptions {
+         skip_global_coincidence_check: false,
+         handles: [
+-            Some(CurveHandle(0, this_ivl)),
+-            Some(CurveHandle(1, other_ivl)),
++            Some(CurveHandle::curve(0, this_ivl)),
++            Some(CurveHandle::curve(1, other_ivl)),
+         ],
+         analytic_handles: [
+-            Some(CurveHandle(2, this_ivl)),
+-            Some(CurveHandle(3, other_ivl)),
++            Some(CurveHandle::curve(2, this_ivl)),
++            Some(CurveHandle::curve(3, other_ivl)),
+         ],
+     };
+     let solutions = curve.global_curve_intersect(
+diff --git a/src/topology/brep/p5.rs b/src/topology/brep/p5.rs
+index ff26efe..faf8fc1 100644
+--- a/src/topology/brep/p5.rs
++++ b/src/topology/brep/p5.rs
+@@ -1063,8 +1063,8 @@ fn prepare_vertex_join(
+             0.001,
+             true,
+             [
+-                Some(JoinCurve::Deleted(deleted_range)),
+-                Some(JoinCurve::Survivor(survivor_range)),
++                Some(JoinCurve::curve(0, deleted_range)),
++                Some(JoinCurve::curve(1, survivor_range)),
+             ],
+         )?;
+         if let [solution] = coincidence.solutions.as_slice() {
+@@ -1549,21 +1549,7 @@ fn edge_curve_with_tolerance(b: &Brep, edge: EdgeId) -> Result<Curve> {
+ /// The two curves of `DeleteTopologicalVertex`'s coincidence check as its solutions
+ /// name them (upstream's `pDeleteCurve`, `pSurviveCurve`), with the natural interval
+ /// `IdenticalSolutions` reads through them (`SmCurve::GetNaturalInterval`).
+-#[derive(Clone, Copy, PartialEq)]
+-enum JoinCurve {
+-    Deleted(Extent1d),
+-    Survivor(Extent1d),
+-}
+-impl crate::geom::solution_array::SolutionObject for JoinCurve {
+-    fn kind(&self) -> crate::geom::solution_array::ObjectKind {
+-        crate::geom::solution_array::ObjectKind::Curve
+-    }
+-    fn natural_interval(&self) -> Option<Extent1d> {
+-        match self {
+-            Self::Deleted(range) | Self::Survivor(range) => Some(*range),
+-        }
+-    }
+-}
++use crate::geom::solution_array::ObjRef as JoinCurve;
+ /// Whether the edge's curve is straight, as [`vertex::is_topological_vertex`] tells a line.
+ fn is_straight(k: &Kernel, b: &Brep, e: EdgeId) -> Result<bool> {
+     let tolerance = b.edge(e)?.tolerance;
+diff --git a/src/topology/face/p3.rs b/src/topology/face/p3.rs
+index 6de4bc8..34cbf9e 100644
+--- a/src/topology/face/p3.rs
++++ b/src/topology/face/p3.rs
+@@ -119,7 +119,7 @@ use crate::geom::extent1d::{Extent1d, ExtentPointType};
+ use crate::geom::extent2d::{Extent2d, SS_UMAX, SS_UMIN, SS_VMAX, SS_VMIN};
+ use crate::geom::extent3d::Extent3d;
+ use crate::geom::object::{NotifyOperation, ObjectRef};
+-use crate::geom::solution_array::{ObjectKind, Solution, SolutionObject, MAX_TREES};
++use crate::geom::solution_array::{Solution, MAX_TREES};
+ use crate::geom::tol::{xsect_tol3d, xsect_tol_3d_from_zones};
+ use crate::geom::vector2d::{Point2, Vec2};
+ use crate::geom::vector3d::sqrt as sm_sqrt;
+@@ -2297,17 +2297,7 @@ impl ClassGeometry<EntityRef> for EdgeGeometry<'_> {
+ 
+ /// The curve objects of [`is_degenerate`]'s coincidence solutions (upstream passes the
+ /// edge curves): their natural intervals.
+-#[derive(Debug, Clone, Copy, PartialEq)]
+-struct CurveHandle(Extent1d);
+-
+-impl SolutionObject for CurveHandle {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Curve
+-    }
+-    fn natural_interval(&self) -> Option<Extent1d> {
+-        Some(self.0)
+-    }
+-}
++use crate::geom::solution_array::ObjRef as CurveHandle;
+ 
+ /// `IsClosedSurfaceWithVertexLoops`: whether the face is a whole closed surface whose
+ /// only boundaries are isolated vertex loops (closed in U and V, or closed in one
+@@ -2538,8 +2528,8 @@ pub fn is_degenerate(
+                 xsect_tol,
+                 false,
+                 [
+-                    Some(CurveHandle(curve1.natural_interval())),
+-                    Some(CurveHandle(curve2.natural_interval())),
++                    Some(CurveHandle::curve(0, curve1.natural_interval())),
++                    Some(CurveHandle::curve(0, curve2.natural_interval())),
+                 ],
+             );
+ 
+diff --git a/src/topology/proto_topology/p1/proto.rs b/src/topology/proto_topology/p1/proto.rs
+index 2425039..351b985 100644
+--- a/src/topology/proto_topology/p1/proto.rs
++++ b/src/topology/proto_topology/p1/proto.rs
+@@ -14,7 +14,6 @@ use crate::geom::attribute::ObjectKey;
+ use crate::geom::certified::next_up;
+ use crate::geom::extent1d::Extent1d;
+ use crate::geom::global_solver::{SolutionRequested, SolverOperation};
+-use crate::geom::solution_array::{ObjectKind, SolutionObject};
+ use crate::geom::tol::{within_coincidence_tol, xsect_tol3d, zone_tol3d, GAP_REMEASURE_ULPS};
+ use crate::intersect::curve_class::{src_zone_tol_3d_of, CurveClassification, CurveInterval};
+ use crate::intersect::point_class::{
+@@ -291,18 +290,7 @@ impl ProtoTopology<EntityRef> for Brep {
+ }
+ 
+ /// The handle the curve point solves name (only the solution count is used).
+-#[derive(Debug, Clone, Copy, PartialEq)]
+-struct CurveHandle(Extent1d);
+-
+-impl SolutionObject for CurveHandle {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Curve
+-    }
+-
+-    fn natural_interval(&self) -> Option<Extent1d> {
+-        Some(self.0)
+-    }
+-}
++use crate::geom::solution_array::ObjRef as CurveHandle;
+ 
+ /// A dereference of a null pointer or a deleted object upstream (undefined
+ /// behaviour).
+@@ -6870,7 +6858,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
+ 
+         // XSect ProtoEdgeCurve/ProtoVertexPosition
+         let opts = GlobalPointSolveOptions {
+-            handle: Some(CurveHandle(crv.natural_interval())),
++            handle: Some(CurveHandle::curve(0, crv.natural_interval())),
+             ..GlobalPointSolveOptions::default()
+         };
+         k.work_counters.add_proto_vertex_point_solve();
+diff --git a/src/topology/proto_topology/p2.rs b/src/topology/proto_topology/p2.rs
+index 7e831c6..7c62c9d 100644
+--- a/src/topology/proto_topology/p2.rs
++++ b/src/topology/proto_topology/p2.rs
+@@ -168,7 +168,6 @@ use crate::error::{Result, SolidError};
+ use crate::geom::extent1d::Extent1d;
+ use crate::geom::extent2d::Extent2d;
+ use crate::geom::global_solver::{SolutionRequested, SolverOperation};
+-use crate::geom::solution_array::{ObjectKind, SolutionObject};
+ use crate::geom::tol::{xsect_tol3d, zone_tol3d, ScaledZero};
+ use crate::intersect::curve_class::p3::curve_runs_along;
+ use crate::intersect::curve_class::p6::MergeContext;
+@@ -569,18 +568,7 @@ pub trait ProtoBrep<O>: ProtoGeometry<O> + ProtoTopology<O> {
+ 
+ /// The handle the curve point solves name (only the solution count and values are
+ /// used).
+-#[derive(Debug, Clone, Copy, PartialEq)]
+-struct CurveHandle(Extent1d);
+-
+-impl SolutionObject for CurveHandle {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Curve
+-    }
+-
+-    fn natural_interval(&self) -> Option<Extent1d> {
+-        Some(self.0)
+-    }
+-}
++use crate::geom::solution_array::ObjRef as CurveHandle;
+ 
+ /// A dereference of a null pointer or a deleted object upstream, or a read of an
+ /// uninitialised value (undefined behaviour).
+@@ -876,7 +864,7 @@ fn edge_point_solve<O: ClassObject>(
+     let crv = curve_of(brep, Some(curve))?;
+     let opts = GlobalPointSolveOptions {
+         target_distance: Some(tol),
+-        handle: Some(CurveHandle(crv.natural_interval())),
++        handle: Some(CurveHandle::curve(0, crv.natural_interval())),
+         ..GlobalPointSolveOptions::default()
+     };
+     let sols = ignore_soft(crv.global_point_solve(
+diff --git a/src/topology/proto_topology/p3.rs b/src/topology/proto_topology/p3.rs
+index e51265a..51549fa 100644
+--- a/src/topology/proto_topology/p3.rs
++++ b/src/topology/proto_topology/p3.rs
+@@ -158,7 +158,7 @@ use crate::geom::extent1d::Extent1d;
+ use crate::geom::extent3d::Extent3d;
+ use crate::geom::geom_utility::p1::{circle_coplanar_circle_intersect_in_contact, CircleCircle};
+ use crate::geom::global_solver::SolverOperation;
+-use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
++use crate::geom::solution_array::SolutionType;
+ use crate::geom::tol::{
+     coincidence_reach_3d, contact_tol_3d, xsect_tol3d, xsect_tol_3d_from_zones, zone_tol3d,
+     USE_DEFAULT,
+@@ -204,18 +204,7 @@ const OP_ED_SPLIT: &str = "topology::proto_topology::p3::edge_definition_split";
+ const OP_SPLIT_INT: &str = "topology::proto_topology::p3::split_intersecting_proto_edges";
+ 
+ /// The handle the curve intersections name (only the solution values are used).
+-#[derive(Debug, Clone, Copy, PartialEq)]
+-struct CurveHandle(Extent1d);
+-
+-impl SolutionObject for CurveHandle {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Curve
+-    }
+-
+-    fn natural_interval(&self) -> Option<Extent1d> {
+-        Some(self.0)
+-    }
+-}
++use crate::geom::solution_array::ObjRef as CurveHandle;
+ 
+ /// A dereference of a null pointer or a deleted object upstream (undefined behaviour).
+ const fn dangling(reason: &'static str) -> SolidError {
+diff --git a/src/topology/topology_traverser.rs b/src/topology/topology_traverser.rs
+index 7fb8764..bda25ec 100644
+--- a/src/topology/topology_traverser.rs
++++ b/src/topology/topology_traverser.rs
+@@ -1396,17 +1396,7 @@ fn shell_walk(
+ 
+ /// The surface of a ray's target face as the solutions' object (upstream's surface
+ /// pointer), answering its natural domain.
+-#[derive(Debug, Clone, Copy, PartialEq)]
+-struct RaySurface(crate::geom::extent2d::Extent2d);
+-
+-impl crate::geom::solution_array::SolutionObject for RaySurface {
+-    fn kind(&self) -> crate::geom::solution_array::ObjectKind {
+-        crate::geom::solution_array::ObjectKind::Surface
+-    }
+-    fn natural_uv_domain(&self) -> Option<crate::geom::extent2d::Extent2d> {
+-        Some(self.0)
+-    }
+-}
++use crate::geom::solution_array::OperandObject as RaySurface;
+ 
+ /// `pTargetFace->GlobalLineIntersect(GetUVDomain(), origin, direction, NULL, FALSE,
+ /// GetTolerance(), sols)`: the line parameter of each solution, with whether it is a limit
+@@ -1423,7 +1413,8 @@ fn line_parameters(
+ ) -> Result<Vec<(f64, bool)>> {
+     let face = b.face(f)?;
+     let (uv_domain, tol) = (face.uv_domain, face.tolerance);
+-    let surface = RaySurface(
++    let surface = RaySurface::Surface(
++        0,
+         face.surface
+             .as_ref()
+             .ok_or_else(|| SolidError::invalid_input(OP, "ray target face without surface"))?

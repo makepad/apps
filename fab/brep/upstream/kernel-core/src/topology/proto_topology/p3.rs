@@ -158,7 +158,7 @@ use crate::geom::extent1d::Extent1d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::geom_utility::p1::{circle_coplanar_circle_intersect_in_contact, CircleCircle};
 use crate::geom::global_solver::SolverOperation;
-use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
+use crate::geom::solution_array::SolutionType;
 use crate::geom::tol::{
     coincidence_reach_3d, contact_tol_3d, xsect_tol3d, xsect_tol_3d_from_zones, zone_tol3d,
     USE_DEFAULT,
@@ -204,18 +204,7 @@ const OP_ED_SPLIT: &str = "topology::proto_topology::p3::edge_definition_split";
 const OP_SPLIT_INT: &str = "topology::proto_topology::p3::split_intersecting_proto_edges";
 
 /// The handle the curve intersections name (only the solution values are used).
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct CurveHandle(Extent1d);
-
-impl SolutionObject for CurveHandle {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Curve
-    }
-
-    fn natural_interval(&self) -> Option<Extent1d> {
-        Some(self.0)
-    }
-}
+use crate::geom::solution_array::ObjRef as CurveHandle;
 
 /// A dereference of a null pointer or a deleted object upstream (undefined behaviour).
 const fn dangling(reason: &'static str) -> SolidError {
@@ -4313,4 +4302,4 @@ fn stretch_within_circle(
 #[cfg(test)]
 #[path = "p3_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, T1.

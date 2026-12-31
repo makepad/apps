@@ -94,7 +94,7 @@ use crate::geom::geom_utility::p1::line_line_closest_point;
 use crate::geom::geom_utility::p2::ContinuityType;
 use crate::geom::global_solver::{ran_past_branch_limit, SolutionRequested, SolverOperation};
 use crate::geom::object::ObjectRef;
-use crate::geom::solution_array::{ObjectKind, SolutionArray, SolutionObject, SolutionType};
+use crate::geom::solution_array::{SolutionArray, SolutionType};
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::{EFF_ZERO, EFF_ZERO_SQ, EFF_ZERO_SQRT, PI};
@@ -112,6 +112,7 @@ use super::p1::{
 const OP_SEG_READ: &str = "curve::composite_curve::p2::CompositeCurveSegment::read_from_db";
 const OP_READ: &str = "curve::composite_curve::p2::CompositeCurve::read_from_db";
 const OP_BOW: &str = "curve::composite_curve::p2::check_bow_ties";
+const OP_PIECE: &str = "curve::composite_curve::p2::piece";
 const OP_OFFSETS: &str =
     "curve::composite_curve::p2::CompositeCurve::create_offsets_of_many_curves";
 const OP_TRIM: &str = "curve::composite_curve::p2::CompositeCurve::intersect_and_trim_offsets";
@@ -293,17 +294,19 @@ impl OffsetMapAttribute {
 /// The handle of a curve named by the offsetters' solutions: its index among the
 /// curves of the call, whether it is the cache's analytic replacement, and its
 /// natural interval at the time of the call.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct PieceHandle(usize, bool, Extent1d);
+use crate::geom::solution_array::ObjRef as PieceHandle;
 
-impl SolutionObject for PieceHandle {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Curve
-    }
-
-    fn natural_interval(&self) -> Option<Extent1d> {
-        Some(self.2)
-    }
+/// The handle of offset `index` over `ivl`; `analytic` marks the replacement (odd ids).
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for an `index` whose ids do not fit a handle.
+fn piece(index: usize, analytic: bool, ivl: Extent1d) -> Result<PieceHandle> {
+    u32::try_from(index)
+        .ok()
+        .and_then(|i| i.checked_mul(2))
+        .map(|id| PieceHandle::curve(id | u32::from(analytic), ivl))
+        .ok_or(SolidError::invalid_input(OP_PIECE, "too many curves for a handle"))
 }
 
 /// The cache of offset `index` from `caches` when it was built for `handle` (a
@@ -313,7 +316,7 @@ fn take_cache(
     index: usize,
     handle: Option<PieceHandle>,
 ) -> Option<CurveCache<PieceHandle>> {
-    let slot = 2 * index + handle.map_or(0, |h| usize::from(h.1));
+    let slot = 2 * index + handle.map_or(0, |h| (h.id() & 1) as usize);
     let (built_for, cache) = caches.get_mut(slot)?.take()?;
     (Some(built_for) == handle).then_some(cache)
 }
@@ -326,7 +329,7 @@ fn put_cache(
     cache: Option<CurveCache<PieceHandle>>,
 ) {
     if let (Some(h), Some(c)) = (handle, cache) {
-        let slot = 2 * index + usize::from(h.1);
+        let slot = 2 * index + (h.id() & 1) as usize;
         if let Some(s) = caches.get_mut(slot) {
             *s = Some((h, c));
         }
@@ -346,8 +349,8 @@ fn closest_distance(
 ) -> Result<Option<f64>> {
     let oi = orig.natural_interval();
     let opts = GlobalPointSolveOptions {
-        handle: Some(PieceHandle(index, false, oi)),
-        analytic_handle: Some(PieceHandle(index, true, oi)),
+        handle: Some(piece(index, false, oi)?),
+        analytic_handle: Some(piece(index, true, oi)?),
         ..GlobalPointSolveOptions::default()
     };
     let sols = orig.global_point_solve(
@@ -478,7 +481,7 @@ pub fn fix_bow_tie(
             property_value: Some(offset_distance),
             opt_vectors: &vectors,
             want_comb: false,
-            handle: Some(PieceHandle(0, false, ivl)),
+            handle: Some(piece(0, false, ivl)?),
         };
         let sols = ignored(offset_curve.global_property_analysis(
             k,
@@ -1352,12 +1355,12 @@ impl CompositeCurve {
                 let other_ivl = other.curve.natural_interval();
                 let opts = CurveIntersectOptions {
                     handles: [
-                        Some(PieceHandle(ii, false, curr_ivl)),
-                        Some(PieceHandle(jj, false, other_ivl)),
+                        Some(piece(ii, false, curr_ivl)?),
+                        Some(piece(jj, false, other_ivl)?),
                     ],
                     analytic_handles: [
-                        Some(PieceHandle(ii, true, curr_ivl)),
-                        Some(PieceHandle(jj, true, other_ivl)),
+                        Some(piece(ii, true, curr_ivl)?),
+                        Some(piece(jj, true, other_ivl)?),
                     ],
                     ..CurveIntersectOptions::default()
                 };
@@ -1554,4 +1557,4 @@ impl CompositeCurve {
 #[cfg(test)]
 #[path = "p2_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, T1.

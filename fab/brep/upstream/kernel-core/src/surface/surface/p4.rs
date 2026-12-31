@@ -2704,9 +2704,14 @@ pub fn classify_curve_surface_xsect_point_with(
 }
 
 /// A solution handle naming nothing: the solutions of a global point solve only use
-/// their parameters.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// their parameters. Every unnamed solve takes this one type; its records stay a quarter
+/// smaller than with a named handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct NoObject;
+
+const _: () = assert!(size_of::<NoObject>() == 0);
+const _: () = assert!(size_of::<Solution<NoObject>>() <= 328);
+const _: () = assert!(size_of::<crate::geom::tree::TreeNode<NoObject>>() <= 128);
 
 impl SolutionObject for NoObject {
     fn kind(&self) -> ObjectKind {
@@ -2745,4 +2750,4 @@ pub fn global_point_solve_starts(
 #[cfg(test)]
 #[path = "p4_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, T1.

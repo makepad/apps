@@ -1,5 +1,6 @@
 
     use super::*;
+    use crate::surface::surface::p4::NoObject;
     use crate::error::SM_ERR_INVALID_INPUT;
 
     fn unit_plane() -> Plane {
@@ -112,7 +113,6 @@
     /// `SER(SM_ERR_INVALID_INPUT)` for a zero line vector, the exact status.
     #[test]
     fn zero_line_vector_is_sm_err_invalid_input() {
-        use crate::surface::surface::p4::NoObject;
         let p = unit_plane();
         let r = p.global_line_intersect::<NoObject>(
             &Kernel::default(),
@@ -184,7 +184,6 @@
     #[test]
     fn a_crossing_too_small_to_solve_and_an_operation_not_taken_are_named() {
         use crate::geom::global_solver::SolverOperation;
-        use crate::surface::surface::p4::NoObject;
         let tiny = Plane::new(
             Point3::new(0.0, 0.0, 0.0),
             Vec3::new(1.0, 0.0, 0.0),

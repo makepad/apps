@@ -2818,6 +2818,640 @@ pub(crate) fn valid_spring_lifts(faces: &[Face], lifts: &[f64]) -> bool {
             }))
 }
 
+/// The rounds in order round the corner, face to face: each one's index, the face before it
+/// and whether it runs the other way. `face_at` is the face each round's ends lie on.
+#[inline(never)]
+fn face_cycle(
+    n: usize,
+    face_at: &[Vec<usize>; 2],
+) -> core::result::Result<(Vec<usize>, Vec<usize>, Vec<bool>), Refusal> {
+    let mut cycle_round: Vec<usize> = Vec::with_capacity(n);
+    let mut cycle_face: Vec<usize> = Vec::with_capacity(n);
+    let mut cycle_rev: Vec<bool> = Vec::with_capacity(n);
+    let not_closed = || {
+        Refusal::invalid(
+            "SmBlendSetback: the rounds do not close round the vertex face to face",
+        )
+    };
+    let [at0, at1] = face_at;
+    let mut used = vec![false; n];
+    let mut r = 0;
+    let mut rev = false;
+    cycle_face.push(el(at0, 0)?);
+    for m in 0..n {
+        *el_mut(&mut used, r)? = true;
+        cycle_round.push(r);
+        cycle_rev.push(rev);
+        let next = if rev { el(at0, r)? } else { el(at1, r)? };
+        if m + 1 == n {
+            if next != el(&cycle_face, 0)? {
+                return Err(not_closed());
+            }
+            break;
+        }
+        cycle_face.push(next);
+        let mut found = n;
+        for o in 0..n {
+            if !el(&used, o)? && (el(at0, o)? == next || el(at1, o)? == next) {
+                if found != n {
+                    return Err(Refusal::invalid(
+                        "SmBlendSetback: a face lies between more than two of the rounds",
+                    ));
+                }
+                found = o;
+            }
+        }
+        if found == n {
+            return Err(not_closed());
+        }
+        rev = el(at1, found)? == next;
+        r = found;
+    }
+    let mut face_used = vec![false; n];
+    for &f in &cycle_face {
+        let slot = el_mut(&mut face_used, f)?;
+        if *slot {
+            return Err(not_closed());
+        }
+        *slot = true;
+    }
+    Ok((cycle_round, cycle_face, cycle_rev))
+}
+
+/// A corner of planar faces for its G2 fill: its cycle, orders and domain.
+#[derive(Clone, Copy)]
+struct PlaneCorner<'a> {
+    /// The cycle's length.
+    n: usize,
+    /// The order at the rounds, and at the faces.
+    k: usize,
+    kf: usize,
+    /// The setback patches' degree across the hole.
+    big_n: usize,
+    faces: &'a [Face],
+    /// Each round's degree along its end row.
+    qs: &'a [usize],
+    cycle_round: &'a [usize],
+    cycle_face: &'a [usize],
+    /// The domain's corners, and the field across its edges there.
+    bs: &'a [Point2],
+    sigma: &'a [Vec2],
+}
+
+impl<'a> PlaneCorner<'a> {
+    /// The face at cycle place `m`.
+    fn face_of(&self, m: usize) -> Result<&'a Face> {
+        el_ref(self.faces, el(self.cycle_face, m % self.n)?)
+    }
+}
+
+/// The setback patches' first `k + 1` rows, from the rounds: `[m][i][j]`, `i = 0 ..= k`.
+#[inline(never)]
+fn setback_rows(
+    corner: &PlaneCorner<'_>,
+    rounds: &[Round<'_>],
+    jets: &[Vec<Vec<Hom>>],
+    cycle_rev: &[bool],
+    tol: f64,
+) -> core::result::Result<Vec<Vec<Vec<Hom>>>, Refusal> {
+    let PlaneCorner {
+        n,
+        k,
+        kf,
+        big_n,
+        qs,
+        cycle_round,
+        ..
+    } = *corner;
+    let nf = n as f64;
+    let mut round_rows: Vec<Vec<Vec<Hom>>> = Vec::with_capacity(n);
+    let mut mids: Vec<Point3> = Vec::with_capacity(n);
+    let mut centre = Vec3::ZERO;
+    let mut speeds: Vec<f64> = Vec::with_capacity(n);
+    for &r in cycle_round {
+        // the end section's middle and its speed along there on the rows the patch takes:
+        // by s in the section's standard form, or `geometric_rows`' beside circles of a fill
+        // G1 to its faces; the middle of the geometry's parameter across, not of the round's
+        // own (tangency-labs/solidcore#2697)
+        let jets_r = el_ref(jets, r)?;
+        let m0 = row_middle(el_ref(jets_r, 0)?)?;
+        let m1 = row_middle(el_ref(jets_r, 1)?)?;
+        let point = euclid(&m0);
+        let speed = (xyz(&m1) - point * m1[3]) / m0[3];
+        mids.push(point);
+        speeds.push(speed.length());
+        centre += point * (1.0 / nf);
+    }
+    for m in 0..n {
+        let r = el(cycle_round, m)?;
+        let round = el_ref(rounds, r)?;
+        let speed = el(&speeds, m)?;
+        if !(speed > 0.0) {
+            return Err(Refusal::invalid(
+                "SmBlendSetback: a round does not move along its rails at its end",
+            ));
+        }
+        let mut lambda = (el(&mids, m)? - centre).length() / speed;
+        if !round.corner_above {
+            lambda = -lambda;
+        }
+        let q = el(qs, r)?;
+        let rev = el(cycle_rev, m)?;
+        let jets_r = el_ref(jets, r)?;
+        let mut hs = vec![vec![HOM_ZERO; q + 1]; k + 1];
+        let mut scale = 1.0;
+        for (j, hj) in hs.iter_mut().enumerate() {
+            let jet = el_ref(jets_r, j)?;
+            for (c, hjc) in hj.iter_mut().enumerate() {
+                let cc = if rev { q - c } else { c };
+                *hjc = el(jet, cc)?;
+                for x in hjc.iter_mut() {
+                    *x *= scale;
+                }
+            }
+            scale *= lambda;
+        }
+        let mut rows = vec![vec![HOM_ZERO; q + 1]; k + 1];
+        for c in 0..=q {
+            let r0 = el(el_ref(&hs, 0)?, c)?;
+            *el_mut(el_mut(&mut rows, 0)?, c)? = r0;
+            if k >= 1 {
+                let r1 = axpy(&r0, 1.0 / big_n as f64, el_ref(el_ref(&hs, 1)?, c)?);
+                *el_mut(el_mut(&mut rows, 1)?, c)? = r1;
+                if k >= 2 {
+                    let mut h = axpy(&HOM_ZERO, 2.0, &r1);
+                    h = axpy(&h, -1.0, &r0);
+                    let r2 = axpy(
+                        &h,
+                        1.0 / (big_n * (big_n - 1)) as f64,
+                        el_ref(el_ref(&hs, 2)?, c)?,
+                    );
+                    *el_mut(el_mut(&mut rows, 2)?, c)? = r2;
+                }
+            }
+        }
+        // they must meet the faces to the faces' order kf: their first and last kf + 1
+        // columns on the faces' planes
+        for row in &rows {
+            for c in 0..=kf {
+                for e in 0..2 {
+                    let col = if e == 0 {
+                        c
+                    } else {
+                        q.checked_sub(c).ok_or_else(past_table)?
+                    };
+                    let h = el_ref(row, col)?;
+                    let face = corner.face_of(m + e)?;
+                    if !(h[3] > 0.0) {
+                        return Err(Refusal::invalid(
+                            "SmBlendSetback: a round's weights must be positive",
+                        ));
+                    }
+                    if (euclid(h) - face.point).dot(face.normal).abs() > tol {
+                        return Err(Refusal::invalid(
+                            "SmBlendSetback: a round does not meet its faces to the fill's order at its end (a G1 round is eased first for a G2 fill)",
+                        ));
+                    }
+                }
+            }
+        }
+        round_rows.push(rows);
+    }
+    Ok(round_rows)
+}
+
+/// Each edge's rows from the interior map per monomial: D0, D1, D2 (degree `d` across).
+#[inline(never)]
+fn edge_rows(
+    corner: &PlaneCorner<'_>,
+    mono: &[(usize, usize)],
+    d: usize,
+) -> Result<Vec<Vec<Vec<Bern>>>> {
+    let PlaneCorner {
+        n, k, bs, sigma, ..
+    } = *corner;
+    let mc = mono.len();
+    let mut edge_basis: Vec<Vec<Vec<Bern>>> = vec![vec![vec![Vec::new(); mc]; k + 1]; n];
+    for (m, eb) in edge_basis.iter_mut().enumerate() {
+        let b0 = el(bs, m)?;
+        let b1 = el(bs, (m + 1) % n)?;
+        let x = [b0.x, b1.x];
+        let y = [b0.y, b1.y];
+        let d0 = el(sigma, m)?;
+        let d1 = -el(sigma, (m + 1) % n)?;
+        let dx = [d0.x, d1.x];
+        let dy = [d0.y, d1.y];
+        let dxx = bern_mul(&dx, &dx)?;
+        let dxy = bern_mul(&dx, &dy)?;
+        let dyy = bern_mul(&dy, &dy)?;
+        for (j, &(a, b)) in mono.iter().enumerate() {
+            *el_mut(el_mut(eb, 0)?, j)? = along_line(a, b, &x, &y, d)?;
+            // D1: x^a y^b differentiated along the field: a x^(a-1) y^b dx + b x^a
+            // y^(b-1) dy
+            let mut s1 = vec![0.0; d + 1];
+            if a >= 1 {
+                let t =
+                    bern_elevate(&bern_mul(&along_line(a - 1, b, &x, &y, d - 1)?, &dx)?, d)?;
+                for (si, &ti) in s1.iter_mut().zip(&t) {
+                    *si += a as f64 * ti;
+                }
+            }
+            if b >= 1 {
+                let t =
+                    bern_elevate(&bern_mul(&along_line(a, b - 1, &x, &y, d - 1)?, &dy)?, d)?;
+                for (si, &ti) in s1.iter_mut().zip(&t) {
+                    *si += b as f64 * ti;
+                }
+            }
+            *el_mut(el_mut(eb, 1)?, j)? = s1;
+            if k >= 2 {
+                let mut s2 = vec![0.0; d + 1];
+                if a >= 2 {
+                    let t = bern_elevate(
+                        &bern_mul(&along_line(a - 2, b, &x, &y, d - 2)?, &dxx)?,
+                        d,
+                    )?;
+                    for (si, &ti) in s2.iter_mut().zip(&t) {
+                        *si += (a * (a - 1)) as f64 * ti;
+                    }
+                }
+                if a >= 1 && b >= 1 {
+                    let t = bern_elevate(
+                        &bern_mul(&along_line(a - 1, b - 1, &x, &y, d - 2)?, &dxy)?,
+                        d,
+                    )?;
+                    for (si, &ti) in s2.iter_mut().zip(&t) {
+                        *si += 2.0 * a as f64 * b as f64 * ti;
+                    }
+                }
+                if b >= 2 {
+                    let t = bern_elevate(
+                        &bern_mul(&along_line(a, b - 2, &x, &y, d - 2)?, &dyy)?,
+                        d,
+                    )?;
+                    for (si, &ti) in s2.iter_mut().zip(&t) {
+                        *si += (b * (b - 1)) as f64 * ti;
+                    }
+                }
+                *el_mut(el_mut(eb, 2)?, j)? = s2;
+            }
+        }
+    }
+    Ok(edge_basis)
+}
+
+/// Each interior part's net per monomial, degree `(d, d)`.
+#[inline(never)]
+fn interior_parts(
+    corner: &PlaneCorner<'_>,
+    mono: &[(usize, usize)],
+    d: usize,
+) -> Result<Vec<Vec<Tensor>>> {
+    let PlaneCorner { n, bs, .. } = *corner;
+    let mc = mono.len();
+    let mut part_basis: Vec<Vec<Tensor>> = Vec::with_capacity(n);
+    for q in 0..n {
+        let c = Point2::new(0.0, 0.0);
+        let bq = el(bs, q)?;
+        let bn = el(bs, (q + 1) % n)?;
+        let bp = el(bs, (q + n - 1) % n)?;
+        let mq = Point2::new((bq.x + bn.x) * 0.5, (bq.y + bn.y) * 0.5);
+        let mp = Point2::new((bq.x + bp.x) * 0.5, (bq.y + bp.y) * 0.5);
+        let tx = Tensor {
+            p: 1,
+            q: 1,
+            c: vec![c.x, mp.x, mq.x, bq.x],
+        };
+        let ty = Tensor {
+            p: 1,
+            q: 1,
+            c: vec![c.y, mp.y, mq.y, bq.y],
+        };
+        let mut parts = Vec::with_capacity(mc);
+        for &(a, b) in mono {
+            parts.push(over_patch(a, b, &tx, &ty, d)?);
+        }
+        part_basis.push(parts);
+    }
+    Ok(part_basis)
+}
+
+/// The interior map of degree `d` with the patches it gives, affine in its coefficients
+/// `x[c M + j]`.
+struct InteriorMap<'a> {
+    corner: PlaneCorner<'a>,
+    d: usize,
+    /// The number of monomials (`M`).
+    mc: usize,
+    round_rows: &'a [Vec<Vec<Hom>>],
+    edge_basis: &'a [Vec<Vec<Bern>>],
+    part_basis: &'a [Vec<Tensor>],
+}
+
+impl InteriorMap<'_> {
+    /// The nets for a given vector of the map's coefficients.
+    #[inline(never)]
+    fn nets(&self, xs: &[f64]) -> Result<Vec<Net>> {
+        let PlaneCorner {
+            n,
+            k,
+            big_n,
+            qs,
+            cycle_round,
+            ..
+        } = self.corner;
+        let Self {
+            d,
+            mc,
+            round_rows,
+            edge_basis,
+            part_basis,
+            ..
+        } = *self;
+        let mut out: Vec<Net> = Vec::with_capacity(2 * n);
+        for m in 0..n {
+            let qv = el(qs, el(cycle_round, m)?)?.max(d);
+            let mut net = Net {
+                p: big_n,
+                q: qv,
+                pts: vec![HOM_ZERO; (big_n + 1) * (qv + 1)],
+            };
+            // the round's rows, raised across to qv
+            let rows_m = el_ref(round_rows, m)?;
+            for i in 0..=k {
+                let row = el_ref(rows_m, i)?;
+                for c in 0..4 {
+                    let mut s: Bern = Vec::with_capacity(row.len());
+                    for h in row {
+                        s.push(el(h, c)?);
+                    }
+                    let s = bern_elevate(&s, qv)?;
+                    for j in 0..=qv {
+                        *el_mut(el_mut(&mut net.pts, i * (qv + 1) + j)?, c)? = el(&s, j)?;
+                    }
+                }
+            }
+            // F's: E0 = D0, E1 = -D1, E2 = D2 at u = 1
+            let eb = el_ref(edge_basis, m)?;
+            let mut es = vec![vec![HOM_ZERO; qv + 1]; k + 1];
+            for (l, el_row) in es.iter_mut().enumerate() {
+                let ebl = el_ref(eb, l)?;
+                for c in 0..3 {
+                    let mut s = vec![0.0; d + 1];
+                    for j in 0..mc {
+                        let x = el(xs, c * mc + j)?;
+                        if x == 0.0 {
+                            continue;
+                        }
+                        let ebj = el_ref(ebl, j)?;
+                        for (i, si) in s.iter_mut().enumerate() {
+                            *si += x * el(ebj, i)?;
+                        }
+                    }
+                    let s = bern_elevate(&s, qv)?;
+                    let sign = if l == 1 { -1.0 } else { 1.0 };
+                    for (j, h) in el_row.iter_mut().enumerate() {
+                        *el_mut(h, c)? = sign * el(&s, j)?;
+                    }
+                }
+            }
+            for j in 0..=qv {
+                let mut pn = el(el_ref(&es, 0)?, j)?;
+                pn[3] = 1.0;
+                *el_mut(&mut net.pts, big_n * (qv + 1) + j)? = pn;
+                let pn1 = axpy(&pn, -1.0 / big_n as f64, el_ref(el_ref(&es, 1)?, j)?);
+                *el_mut(&mut net.pts, (big_n - 1) * (qv + 1) + j)? = pn1;
+                if k >= 2 {
+                    let mut h = axpy(&HOM_ZERO, 2.0, &pn1);
+                    h = axpy(&h, -1.0, &pn);
+                    *el_mut(&mut net.pts, (big_n - 2) * (qv + 1) + j)? = axpy(
+                        &h,
+                        1.0 / (big_n * (big_n - 1)) as f64,
+                        el_ref(el_ref(&es, 2)?, j)?,
+                    );
+                }
+            }
+            out.push(net);
+        }
+        for parts in part_basis {
+            let mut net = Net {
+                p: d,
+                q: d,
+                pts: vec![[0.0, 0.0, 0.0, 1.0]; (d + 1) * (d + 1)],
+            };
+            for c in 0..3 {
+                for (j, part) in parts.iter().enumerate() {
+                    let x = el(xs, c * mc + j)?;
+                    if x == 0.0 {
+                        continue;
+                    }
+                    for (h, &pc) in net.pts.iter_mut().zip(&part.c) {
+                        *el_mut(h, c)? += x * pc;
+                    }
+                }
+            }
+            out.push(net);
+        }
+        Ok(out)
+    }
+
+    /// The conditions: the map's rows of each setback patch, their first `kf + 1` columns
+    /// on face m's plane and their last `kf + 1` on face m + 1's.
+    #[inline(never)]
+    fn conditions(&self, nets: &[Net]) -> Result<Vec<f64>> {
+        let PlaneCorner {
+            n, k, kf, big_n, ..
+        } = self.corner;
+        let mut out = Vec::new();
+        for m in 0..n {
+            let net = el_ref(nets, m)?;
+            for i in big_n - k..=big_n {
+                for c in 0..=kf {
+                    for e in 0..2 {
+                        let col = if e == 0 {
+                            c
+                        } else {
+                            net.q.checked_sub(c).ok_or_else(past_table)?
+                        };
+                        let h = el_ref(&net.pts, i * (net.q + 1) + col)?;
+                        let face = self.corner.face_of(m + e)?;
+                        let nrm = face.normal;
+                        out.push(
+                            nrm.x * h[0] + nrm.y * h[1] + nrm.z * h[2]
+                                - nrm.dot(face.point) * h[3],
+                        );
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// The bending energy's terms, each squared and summed.
+#[inline(never)]
+fn bending_terms(nets: &[Net]) -> Result<Vec<f64>> {
+    let mut out = Vec::new();
+    for net in nets {
+        for (&gx1, &gw1) in GX.iter().zip(&GW) {
+            for (&gx2, &gw2) in GX.iter().zip(&GW) {
+                let [ruu, ruv, rvv] = second(net, gx1, gx2)?;
+                let w = sqrt(gw1 * gw2);
+                for (uu, (uv, vv)) in [ruu.x, ruu.y, ruu.z]
+                    .into_iter()
+                    .zip([ruv.x, ruv.y, ruv.z].into_iter().zip([rvv.x, rvv.y, rvv.z]))
+                {
+                    out.push(w * uu);
+                    out.push(w * sqrt(2.0) * uv);
+                    out.push(w * vv);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The conditions and the energy's terms at zero coefficients, and their matrices over the
+/// coefficients: `(c0, e0, ac, ae)`.
+#[inline(never)]
+#[allow(clippy::type_complexity)]
+fn affine_system(
+    map: &InteriorMap<'_>,
+    unknowns: usize,
+) -> core::result::Result<(Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>), Refusal> {
+    let mut bases = GaussBases::default();
+    let x0 = vec![0.0; unknowns];
+    let nets0 = map.nets(&x0)?;
+    let c0 = map.conditions(&nets0)?;
+    let e0 = bending_terms(&nets0)?;
+    let (lc, le) = (c0.len(), e0.len());
+    let mut ac = vec![0.0; lc * unknowns];
+    let mut ae = vec![0.0; le * unknowns];
+    // the energy's change per unknown by each net's map (EnergyMap: the unknowns move
+    // only coordinates, never a weight), not the energy worked out again at every unknown
+    let maps = nets0
+        .iter()
+        .map(|net| EnergyMap::of(net, &mut bases))
+        .collect::<Result<Vec<_>>>()?;
+    let per_net = GX.len() * GX.len() * 9;
+    if le != per_net * nets0.len() {
+        return Err(past_table().into());
+    }
+    let mut col = vec![0.0; le];
+    for u in 0..unknowns {
+        let mut xs = vec![0.0; unknowns];
+        *el_mut(&mut xs, u)? = 1.0;
+        let nets_u = map.nets(&xs)?;
+        let cu = map.conditions(&nets_u)?;
+        for i in 0..lc {
+            *el_mut(&mut ac, i * unknowns + u)? = el(&cu, i)? - el(&c0, i)?;
+        }
+        for (p, ((map, from), to)) in maps.iter().zip(&nets0).zip(&nets_u).enumerate() {
+            let out = col
+                .get_mut(p * per_net..(p + 1) * per_net)
+                .ok_or_else(past_table)?;
+            if map.change(from, to, out)?.is_none() {
+                // a weight moved (none does): the energy's difference, as worked out at both
+                let (e_to, e_from) = (
+                    bending_terms(core::slice::from_ref(to))?,
+                    bending_terms(core::slice::from_ref(from))?,
+                );
+                for ((o, &a), &b) in out.iter_mut().zip(&e_to).zip(&e_from) {
+                    *o = a - b;
+                }
+            }
+        }
+        for (i, &x) in col.iter().enumerate() {
+            *el_mut(&mut ae, i * unknowns + u)? = x;
+        }
+    }
+    Ok((c0, e0, ac, ae))
+}
+
+/// Refuses a G2 fill that may fold or whose setback patches do not meet its interior.
+#[inline(never)]
+fn certify_no_fold(
+    corner: &PlaneCorner<'_>,
+    fill_nets: &[Net],
+    tol: f64,
+) -> core::result::Result<(), Refusal> {
+    let n = corner.n;
+    let mut outward = Vec3::ZERO;
+    for m in 0..n {
+        outward += corner.face_of(m)?.normal;
+    }
+    let outward = outward.unitize()?;
+    let mut facing = 0.0;
+    for (i, net) in fill_nets.iter().enumerate() {
+        let d = if i < n {
+            (corner.face_of(i)?.normal + corner.face_of(i + 1)?.normal).unitize()?
+        } else {
+            outward
+        };
+        let side = saddle::certified_side(net, d)?;
+        if side == 0.0 || (facing != 0.0 && side != facing) {
+            return Err(Refusal::unbuildable(
+                CornerStep::SetbackFillMayFold,
+                "SmBlendSetback: the fill's normal is not certified regular and to one side of its rounds' (the fill may fold)",
+            ));
+        }
+        facing = side;
+    }
+    for m in 0..n {
+        let (sp, _, _) = first(el_ref(fill_nets, m)?, 1.0, 0.25)?;
+        let (qp, _, _) = first(el_ref(fill_nets, n + m)?, 1.0, 0.5)?;
+        if !((sp - qp).length() <= tol) {
+            return Err(Refusal::unbuildable(
+                CornerStep::SetbackPatchMissesInterior,
+                "SmBlendSetback: a setback patch does not meet the interior",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The one-span surface of each net.
+#[inline(never)]
+fn surfaces_of(fill_nets: &[Net]) -> core::result::Result<Vec<BSplineSurface>, Refusal> {
+    let mut patches = Vec::with_capacity(fill_nets.len());
+    for net in fill_nets {
+        let mut pts = Vec::with_capacity(net.pts.len());
+        let mut ws = Vec::with_capacity(net.pts.len());
+        let mut rational = false;
+        for h in &net.pts {
+            if !(h[3] > 0.0) {
+                return Err(SolidError::blend(
+                    OP,
+                    BlendFailure::CornerUnbuildable(CornerStep::SetbackPatchWeightNotPositive),
+                )
+                .into());
+            }
+            pts.push(euclid(h));
+            ws.push(h[3]);
+            if h[3] != 1.0 {
+                rational = true;
+            }
+        }
+        let um = [net.p + 1, net.p + 1];
+        let vm = [net.q + 1, net.q + 1];
+        let knots = [0.0, 1.0];
+        patches.push(BSplineSurface::create_canonical(&CanonicalSurfaceData {
+            u_degree: net.p,
+            v_degree: net.q,
+            control_points: &pts,
+            form: BSplineSurfaceForm::Unspecified,
+            u_multiplicities: &um,
+            v_multiplicities: &vm,
+            u_knots: &knots,
+            v_knots: &knots,
+            knot_type: KnotType::Unspecified,
+            weights: if rational { Some(ws.as_slice()) } else { None },
+            uv_domain: None,
+        })?);
+    }
+    Ok(patches)
+}
+
 /// `sm_SbFillHole`: [`fill_hole`] with the probe and the statistics.
 #[allow(clippy::too_many_arguments)]
 fn fill_hole_with(
@@ -2898,58 +3532,7 @@ fn fill_hole_with(
         qs.push(q);
     }
     // the cycle, face to face
-    let mut cycle_round: Vec<usize> = Vec::with_capacity(n);
-    let mut cycle_face: Vec<usize> = Vec::with_capacity(n);
-    let mut cycle_rev: Vec<bool> = Vec::with_capacity(n);
-    {
-        let not_closed = || {
-            Refusal::invalid(
-                "SmBlendSetback: the rounds do not close round the vertex face to face",
-            )
-        };
-        let [at0, at1] = &face_at;
-        let mut used = vec![false; n];
-        let mut r = 0;
-        let mut rev = false;
-        cycle_face.push(el(at0, 0)?);
-        for m in 0..n {
-            *el_mut(&mut used, r)? = true;
-            cycle_round.push(r);
-            cycle_rev.push(rev);
-            let next = if rev { el(at0, r)? } else { el(at1, r)? };
-            if m + 1 == n {
-                if next != el(&cycle_face, 0)? {
-                    return Err(not_closed());
-                }
-                break;
-            }
-            cycle_face.push(next);
-            let mut found = n;
-            for o in 0..n {
-                if !el(&used, o)? && (el(at0, o)? == next || el(at1, o)? == next) {
-                    if found != n {
-                        return Err(Refusal::invalid(
-                            "SmBlendSetback: a face lies between more than two of the rounds",
-                        ));
-                    }
-                    found = o;
-                }
-            }
-            if found == n {
-                return Err(not_closed());
-            }
-            rev = el(at1, found)? == next;
-            r = found;
-        }
-        let mut face_used = vec![false; n];
-        for &f in &cycle_face {
-            let slot = el_mut(&mut face_used, f)?;
-            if *slot {
-                return Err(not_closed());
-            }
-            *slot = true;
-        }
-    }
+    let (cycle_round, cycle_face, cycle_rev) = face_cycle(n, &face_at)?;
     if any_curved {
         if k != 1 || probe.as_ref().is_some_and(|p| !p.fill) {
             return Err(Refusal::invalid(
@@ -2991,7 +3574,6 @@ fn fill_hole_with(
             probe,
         );
     }
-    let face_of = |m: usize| -> Result<&Face> { el_ref(faces, el(&cycle_face, m % n)?) };
 
     // the domain
     let nf = n as f64;
@@ -3018,101 +3600,19 @@ fn fill_hole_with(
     // sections' middles). Half that left saddles in the box corner's setback patches
     // (Gaussian curvature down to -0.82 at r 2, against the corner ball's 0.25); the whole
     // spoke, -0.25
-    let mut round_rows: Vec<Vec<Vec<Hom>>> = Vec::with_capacity(n); // [m][i][j], i = 0 ..= k
-    {
-        let mut mids: Vec<Point3> = Vec::with_capacity(n);
-        let mut centre = Vec3::ZERO;
-        let mut speeds: Vec<f64> = Vec::with_capacity(n);
-        for &r in &cycle_round {
-            // the end section's middle and its speed along there on the rows the patch takes:
-            // by s in the section's standard form, or `geometric_rows`' beside circles of a fill
-            // G1 to its faces; the middle of the geometry's parameter across, not of the round's
-            // own (tangency-labs/solidcore#2697)
-            let jets_r = el_ref(&jets, r)?;
-            let m0 = row_middle(el_ref(jets_r, 0)?)?;
-            let m1 = row_middle(el_ref(jets_r, 1)?)?;
-            let point = euclid(&m0);
-            let speed = (xyz(&m1) - point * m1[3]) / m0[3];
-            mids.push(point);
-            speeds.push(speed.length());
-            centre += point * (1.0 / nf);
-        }
-        for m in 0..n {
-            let r = el(&cycle_round, m)?;
-            let round = el_ref(rounds, r)?;
-            let speed = el(&speeds, m)?;
-            if !(speed > 0.0) {
-                return Err(Refusal::invalid(
-                    "SmBlendSetback: a round does not move along its rails at its end",
-                ));
-            }
-            let mut lambda = (el(&mids, m)? - centre).length() / speed;
-            if !round.corner_above {
-                lambda = -lambda;
-            }
-            let q = el(&qs, r)?;
-            let rev = el(&cycle_rev, m)?;
-            let jets_r = el_ref(&jets, r)?;
-            let mut hs = vec![vec![HOM_ZERO; q + 1]; k + 1];
-            let mut scale = 1.0;
-            for (j, hj) in hs.iter_mut().enumerate() {
-                let jet = el_ref(jets_r, j)?;
-                for (c, hjc) in hj.iter_mut().enumerate() {
-                    let cc = if rev { q - c } else { c };
-                    *hjc = el(jet, cc)?;
-                    for x in hjc.iter_mut() {
-                        *x *= scale;
-                    }
-                }
-                scale *= lambda;
-            }
-            let mut rows = vec![vec![HOM_ZERO; q + 1]; k + 1];
-            for c in 0..=q {
-                let r0 = el(el_ref(&hs, 0)?, c)?;
-                *el_mut(el_mut(&mut rows, 0)?, c)? = r0;
-                if k >= 1 {
-                    let r1 = axpy(&r0, 1.0 / big_n as f64, el_ref(el_ref(&hs, 1)?, c)?);
-                    *el_mut(el_mut(&mut rows, 1)?, c)? = r1;
-                    if k >= 2 {
-                        let mut h = axpy(&HOM_ZERO, 2.0, &r1);
-                        h = axpy(&h, -1.0, &r0);
-                        let r2 = axpy(
-                            &h,
-                            1.0 / (big_n * (big_n - 1)) as f64,
-                            el_ref(el_ref(&hs, 2)?, c)?,
-                        );
-                        *el_mut(el_mut(&mut rows, 2)?, c)? = r2;
-                    }
-                }
-            }
-            // they must meet the faces to the faces' order kf: their first and last kf + 1
-            // columns on the faces' planes
-            for row in &rows {
-                for c in 0..=kf {
-                    for e in 0..2 {
-                        let col = if e == 0 {
-                            c
-                        } else {
-                            q.checked_sub(c).ok_or_else(past_table)?
-                        };
-                        let h = el_ref(row, col)?;
-                        let face = face_of(m + e)?;
-                        if !(h[3] > 0.0) {
-                            return Err(Refusal::invalid(
-                                "SmBlendSetback: a round's weights must be positive",
-                            ));
-                        }
-                        if (euclid(h) - face.point).dot(face.normal).abs() > tol {
-                            return Err(Refusal::invalid(
-                                "SmBlendSetback: a round does not meet its faces to the fill's order at its end (a G1 round is eased first for a G2 fill)",
-                            ));
-                        }
-                    }
-                }
-            }
-            round_rows.push(rows);
-        }
-    }
+    let corner = PlaneCorner {
+        n,
+        k,
+        kf,
+        big_n,
+        faces,
+        qs: &qs,
+        cycle_round: &cycle_round,
+        cycle_face: &cycle_face,
+        bs: &bs,
+        sigma: &sigma,
+    };
+    let round_rows = setback_rows(&corner, rounds, &jets, &cycle_rev, tol)?;
 
     // the corner's convexity and the certificate's axis e (the graph fill's rule): each
     // round's section midpoint against its faces, e into the material at a convex corner
@@ -3121,7 +3621,7 @@ fn fill_hole_with(
     let mut sum_axis = Vec3::ZERO;
     let mut convex = 0i32;
     for m in 0..n {
-        let face = face_of(m)?;
+        let face = corner.face_of(m)?;
         sum_axis += face.normal;
         let rows_m = el_ref(&round_rows, m)?;
         let h0 = el_ref(rows_m, 0)?;
@@ -3157,283 +3657,21 @@ fn fill_hole_with(
         let unknowns = 3 * mc;
 
         // each edge's rows from F per monomial: D0, D1, D2 (degree d across)
-        let mut edge_basis: Vec<Vec<Vec<Bern>>> = vec![vec![vec![Vec::new(); mc]; k + 1]; n];
-        for (m, eb) in edge_basis.iter_mut().enumerate() {
-            let b0 = el(&bs, m)?;
-            let b1 = el(&bs, (m + 1) % n)?;
-            let x = [b0.x, b1.x];
-            let y = [b0.y, b1.y];
-            let d0 = el(&sigma, m)?;
-            let d1 = -el(&sigma, (m + 1) % n)?;
-            let dx = [d0.x, d1.x];
-            let dy = [d0.y, d1.y];
-            let dxx = bern_mul(&dx, &dx)?;
-            let dxy = bern_mul(&dx, &dy)?;
-            let dyy = bern_mul(&dy, &dy)?;
-            for (j, &(a, b)) in mono.iter().enumerate() {
-                *el_mut(el_mut(eb, 0)?, j)? = along_line(a, b, &x, &y, d)?;
-                // D1: x^a y^b differentiated along the field: a x^(a-1) y^b dx + b x^a
-                // y^(b-1) dy
-                let mut s1 = vec![0.0; d + 1];
-                if a >= 1 {
-                    let t =
-                        bern_elevate(&bern_mul(&along_line(a - 1, b, &x, &y, d - 1)?, &dx)?, d)?;
-                    for (si, &ti) in s1.iter_mut().zip(&t) {
-                        *si += a as f64 * ti;
-                    }
-                }
-                if b >= 1 {
-                    let t =
-                        bern_elevate(&bern_mul(&along_line(a, b - 1, &x, &y, d - 1)?, &dy)?, d)?;
-                    for (si, &ti) in s1.iter_mut().zip(&t) {
-                        *si += b as f64 * ti;
-                    }
-                }
-                *el_mut(el_mut(eb, 1)?, j)? = s1;
-                if k >= 2 {
-                    let mut s2 = vec![0.0; d + 1];
-                    if a >= 2 {
-                        let t = bern_elevate(
-                            &bern_mul(&along_line(a - 2, b, &x, &y, d - 2)?, &dxx)?,
-                            d,
-                        )?;
-                        for (si, &ti) in s2.iter_mut().zip(&t) {
-                            *si += (a * (a - 1)) as f64 * ti;
-                        }
-                    }
-                    if a >= 1 && b >= 1 {
-                        let t = bern_elevate(
-                            &bern_mul(&along_line(a - 1, b - 1, &x, &y, d - 2)?, &dxy)?,
-                            d,
-                        )?;
-                        for (si, &ti) in s2.iter_mut().zip(&t) {
-                            *si += 2.0 * a as f64 * b as f64 * ti;
-                        }
-                    }
-                    if b >= 2 {
-                        let t = bern_elevate(
-                            &bern_mul(&along_line(a, b - 2, &x, &y, d - 2)?, &dyy)?,
-                            d,
-                        )?;
-                        for (si, &ti) in s2.iter_mut().zip(&t) {
-                            *si += (b * (b - 1)) as f64 * ti;
-                        }
-                    }
-                    *el_mut(el_mut(eb, 2)?, j)? = s2;
-                }
-            }
-        }
+        let edge_basis = edge_rows(&corner, &mono, d)?;
         // each interior part's net per monomial, degree (d, d): corners (0, 0) the centre,
         // (1, 0) the middle of edge q, (1, 1) B_q, (0, 1) the middle of edge q - 1
-        let mut part_basis: Vec<Vec<Tensor>> = Vec::with_capacity(n);
-        for q in 0..n {
-            let c = Point2::new(0.0, 0.0);
-            let bq = el(&bs, q)?;
-            let bn = el(&bs, (q + 1) % n)?;
-            let bp = el(&bs, (q + n - 1) % n)?;
-            let mq = Point2::new((bq.x + bn.x) * 0.5, (bq.y + bn.y) * 0.5);
-            let mp = Point2::new((bq.x + bp.x) * 0.5, (bq.y + bp.y) * 0.5);
-            let tx = Tensor {
-                p: 1,
-                q: 1,
-                c: vec![c.x, mp.x, mq.x, bq.x],
-            };
-            let ty = Tensor {
-                p: 1,
-                q: 1,
-                c: vec![c.y, mp.y, mq.y, bq.y],
-            };
-            let mut parts = Vec::with_capacity(mc);
-            for &(a, b) in &mono {
-                parts.push(over_patch(a, b, &tx, &ty, d)?);
-            }
-            part_basis.push(parts);
-        }
-
-        // the nets for a given vector of F's coefficients x[c M + j]
-        let nets = |xs: &[f64]| -> Result<Vec<Net>> {
-            let mut out: Vec<Net> = Vec::with_capacity(2 * n);
-            for m in 0..n {
-                let qv = el(&qs, el(&cycle_round, m)?)?.max(d);
-                let mut net = Net {
-                    p: big_n,
-                    q: qv,
-                    pts: vec![HOM_ZERO; (big_n + 1) * (qv + 1)],
-                };
-                // the round's rows, raised across to qv
-                let rows_m = el_ref(&round_rows, m)?;
-                for i in 0..=k {
-                    let row = el_ref(rows_m, i)?;
-                    for c in 0..4 {
-                        let mut s: Bern = Vec::with_capacity(row.len());
-                        for h in row {
-                            s.push(el(h, c)?);
-                        }
-                        let s = bern_elevate(&s, qv)?;
-                        for j in 0..=qv {
-                            *el_mut(el_mut(&mut net.pts, i * (qv + 1) + j)?, c)? = el(&s, j)?;
-                        }
-                    }
-                }
-                // F's: E0 = D0, E1 = -D1, E2 = D2 at u = 1
-                let eb = el_ref(&edge_basis, m)?;
-                let mut es = vec![vec![HOM_ZERO; qv + 1]; k + 1];
-                for (l, el_row) in es.iter_mut().enumerate() {
-                    let ebl = el_ref(eb, l)?;
-                    for c in 0..3 {
-                        let mut s = vec![0.0; d + 1];
-                        for j in 0..mc {
-                            let x = el(xs, c * mc + j)?;
-                            if x == 0.0 {
-                                continue;
-                            }
-                            let ebj = el_ref(ebl, j)?;
-                            for (i, si) in s.iter_mut().enumerate() {
-                                *si += x * el(ebj, i)?;
-                            }
-                        }
-                        let s = bern_elevate(&s, qv)?;
-                        let sign = if l == 1 { -1.0 } else { 1.0 };
-                        for (j, h) in el_row.iter_mut().enumerate() {
-                            *el_mut(h, c)? = sign * el(&s, j)?;
-                        }
-                    }
-                }
-                for j in 0..=qv {
-                    let mut pn = el(el_ref(&es, 0)?, j)?;
-                    pn[3] = 1.0;
-                    *el_mut(&mut net.pts, big_n * (qv + 1) + j)? = pn;
-                    let pn1 = axpy(&pn, -1.0 / big_n as f64, el_ref(el_ref(&es, 1)?, j)?);
-                    *el_mut(&mut net.pts, (big_n - 1) * (qv + 1) + j)? = pn1;
-                    if k >= 2 {
-                        let mut h = axpy(&HOM_ZERO, 2.0, &pn1);
-                        h = axpy(&h, -1.0, &pn);
-                        *el_mut(&mut net.pts, (big_n - 2) * (qv + 1) + j)? = axpy(
-                            &h,
-                            1.0 / (big_n * (big_n - 1)) as f64,
-                            el_ref(el_ref(&es, 2)?, j)?,
-                        );
-                    }
-                }
-                out.push(net);
-            }
-            for parts in &part_basis {
-                let mut net = Net {
-                    p: d,
-                    q: d,
-                    pts: vec![[0.0, 0.0, 0.0, 1.0]; (d + 1) * (d + 1)],
-                };
-                for c in 0..3 {
-                    for (j, part) in parts.iter().enumerate() {
-                        let x = el(xs, c * mc + j)?;
-                        if x == 0.0 {
-                            continue;
-                        }
-                        for (h, &pc) in net.pts.iter_mut().zip(&part.c) {
-                            *el_mut(h, c)? += x * pc;
-                        }
-                    }
-                }
-                out.push(net);
-            }
-            Ok(out)
+        let part_basis = interior_parts(&corner, &mono, d)?;
+        let map = InteriorMap {
+            corner,
+            d,
+            mc,
+            round_rows: &round_rows,
+            edge_basis: &edge_basis,
+            part_basis: &part_basis,
         };
-        // the conditions: F's rows of each setback patch, their first kf + 1 columns on face
-        // m's plane and their last kf + 1 on face m + 1's
-        let conditions = |nets: &[Net]| -> Result<Vec<f64>> {
-            let mut out = Vec::new();
-            for m in 0..n {
-                let net = el_ref(nets, m)?;
-                for i in big_n - k..=big_n {
-                    for c in 0..=kf {
-                        for e in 0..2 {
-                            let col = if e == 0 {
-                                c
-                            } else {
-                                net.q.checked_sub(c).ok_or_else(past_table)?
-                            };
-                            let h = el_ref(&net.pts, i * (net.q + 1) + col)?;
-                            let face = face_of(m + e)?;
-                            let nrm = face.normal;
-                            out.push(
-                                nrm.x * h[0] + nrm.y * h[1] + nrm.z * h[2]
-                                    - nrm.dot(face.point) * h[3],
-                            );
-                        }
-                    }
-                }
-            }
-            Ok(out)
-        };
-        // the bending energy's terms, each squared and summed
-        let energy = |nets: &[Net]| -> Result<Vec<f64>> {
-            let mut out = Vec::new();
-            for net in nets {
-                for (&gx1, &gw1) in GX.iter().zip(&GW) {
-                    for (&gx2, &gw2) in GX.iter().zip(&GW) {
-                        let [ruu, ruv, rvv] = second(net, gx1, gx2)?;
-                        let w = sqrt(gw1 * gw2);
-                        for (uu, (uv, vv)) in [ruu.x, ruu.y, ruu.z]
-                            .into_iter()
-                            .zip([ruv.x, ruv.y, ruv.z].into_iter().zip([rvv.x, rvv.y, rvv.z]))
-                        {
-                            out.push(w * uu);
-                            out.push(w * sqrt(2.0) * uv);
-                            out.push(w * vv);
-                        }
-                    }
-                }
-            }
-            Ok(out)
-        };
-
         // both affine in x: their matrices column by column
-        let mut bases = GaussBases::default();
-        let x0 = vec![0.0; unknowns];
-        let nets0 = nets(&x0)?;
-        let c0 = conditions(&nets0)?;
-        let e0 = energy(&nets0)?;
+        let (c0, e0, ac, ae) = affine_system(&map, unknowns)?;
         let (lc, le) = (c0.len(), e0.len());
-        let mut ac = vec![0.0; lc * unknowns];
-        let mut ae = vec![0.0; le * unknowns];
-        // the energy's change per unknown by each net's map (EnergyMap: the unknowns move
-        // only coordinates, never a weight), not the energy worked out again at every unknown
-        let maps = nets0
-            .iter()
-            .map(|net| EnergyMap::of(net, &mut bases))
-            .collect::<Result<Vec<_>>>()?;
-        let per_net = GX.len() * GX.len() * 9;
-        if le != per_net * nets0.len() {
-            return Err(past_table().into());
-        }
-        let mut col = vec![0.0; le];
-        for u in 0..unknowns {
-            let mut xs = vec![0.0; unknowns];
-            *el_mut(&mut xs, u)? = 1.0;
-            let nets_u = nets(&xs)?;
-            let cu = conditions(&nets_u)?;
-            for i in 0..lc {
-                *el_mut(&mut ac, i * unknowns + u)? = el(&cu, i)? - el(&c0, i)?;
-            }
-            for (p, ((map, from), to)) in maps.iter().zip(&nets0).zip(&nets_u).enumerate() {
-                let out = col
-                    .get_mut(p * per_net..(p + 1) * per_net)
-                    .ok_or_else(past_table)?;
-                if map.change(from, to, out)?.is_none() {
-                    // a weight moved (none does): the energy's difference, as worked out at both
-                    let (e_to, e_from) = (
-                        energy(core::slice::from_ref(to))?,
-                        energy(core::slice::from_ref(from))?,
-                    );
-                    for ((o, &a), &b) in out.iter_mut().zip(&e_to).zip(&e_from) {
-                        *o = a - b;
-                    }
-                }
-            }
-            for (i, &x) in col.iter().enumerate() {
-                *el_mut(&mut ae, i * unknowns + u)? = x;
-            }
-        }
         let mut rhs = vec![0.0; lc];
         let mut size = 0.0;
         for (ri, &ci) in rhs.iter_mut().zip(&c0) {
@@ -3460,8 +3698,8 @@ fn fill_hole_with(
                 *xu += zu * yf;
             }
         }
-        let fill_nets = nets(&xs)?;
-        let cs = conditions(&fill_nets)?;
+        let fill_nets = map.nets(&xs)?;
+        let cs = map.conditions(&fill_nets)?;
         let mut worst = 0.0;
         for &c in &cs {
             worst = smax(worst, c.abs());
@@ -3475,37 +3713,7 @@ fn fill_hole_with(
         // the round's at its section's middle, the bisector of its faces' outward normals)
         // or of the corner (an interior part: the faces' outward normals summed), and of one
         // sign over the whole fill, so that its parts face one way (saddle::certified_side)
-        let mut outward = Vec3::ZERO;
-        for m in 0..n {
-            outward += face_of(m)?.normal;
-        }
-        let outward = outward.unitize()?;
-        let mut facing = 0.0;
-        for (i, net) in fill_nets.iter().enumerate() {
-            let d = if i < n {
-                (face_of(i)?.normal + face_of(i + 1)?.normal).unitize()?
-            } else {
-                outward
-            };
-            let side = saddle::certified_side(net, d)?;
-            if side == 0.0 || (facing != 0.0 && side != facing) {
-                return Err(Refusal::unbuildable(
-                    CornerStep::SetbackFillMayFold,
-                    "SmBlendSetback: the fill's normal is not certified regular and to one side of its rounds' (the fill may fold)",
-                ));
-            }
-            facing = side;
-        }
-        for m in 0..n {
-            let (sp, _, _) = first(el_ref(&fill_nets, m)?, 1.0, 0.25)?;
-            let (qp, _, _) = first(el_ref(&fill_nets, n + m)?, 1.0, 0.5)?;
-            if !((sp - qp).length() <= tol) {
-                return Err(Refusal::unbuildable(
-                    CornerStep::SetbackPatchMissesInterior,
-                    "SmBlendSetback: a setback patch does not meet the interior",
-                ));
-            }
-        }
+        certify_no_fold(&corner, &fill_nets, tol)?;
 
         // the fill's convexity certified (the issue's ask), as the G1 fill's is: every
         // patch's curvature forms positive semidefinite to the certificate's tolerance.
@@ -3523,42 +3731,7 @@ fn fill_hole_with(
         }
 
         // the surfaces
-        let mut patches = Vec::with_capacity(2 * n);
-        for net in &fill_nets {
-            let mut pts = Vec::with_capacity(net.pts.len());
-            let mut ws = Vec::with_capacity(net.pts.len());
-            let mut rational = false;
-            for h in &net.pts {
-                if !(h[3] > 0.0) {
-                    return Err(SolidError::blend(
-                        OP,
-                        BlendFailure::CornerUnbuildable(CornerStep::SetbackPatchWeightNotPositive),
-                    )
-                    .into());
-                }
-                pts.push(euclid(h));
-                ws.push(h[3]);
-                if h[3] != 1.0 {
-                    rational = true;
-                }
-            }
-            let um = [net.p + 1, net.p + 1];
-            let vm = [net.q + 1, net.q + 1];
-            let knots = [0.0, 1.0];
-            patches.push(BSplineSurface::create_canonical(&CanonicalSurfaceData {
-                u_degree: net.p,
-                v_degree: net.q,
-                control_points: &pts,
-                form: BSplineSurfaceForm::Unspecified,
-                u_multiplicities: &um,
-                v_multiplicities: &vm,
-                u_knots: &knots,
-                v_knots: &knots,
-                knot_type: KnotType::Unspecified,
-                weights: if rational { Some(ws.as_slice()) } else { None },
-                uv_domain: None,
-            })?);
-        }
+        let patches = surfaces_of(&fill_nets)?;
         // a patch whose control net turns back is not taken (#16408): `check_brep` refuses
         // the body it makes (its `SmBSplineSurface` test #5), so the next degree is tried, as
         // the G1 fill beside a curved face holds its nets to the same test
@@ -3834,4 +4007,4 @@ fn plane_bound(
 #[cfg(test)]
 #[path = "blend_setback_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0037, T1.

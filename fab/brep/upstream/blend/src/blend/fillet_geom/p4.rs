@@ -129,7 +129,7 @@ use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_P
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
-use crate::geom::solution_array::{ObjectKind, SolutionArray, SolutionObject};
+use crate::geom::solution_array::{ObjRef, SolutionArray, SolutionObject};
 use crate::geom::tol::zone_tol3d;
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::kernel::Kernel;
@@ -316,18 +316,7 @@ const fn p3(uv: Point2) -> Point3 {
 /// `SmSolution::GetParameterInterval` reads back from it:
 /// `SmGlobalSolver::IdenticalSolutions` (SmGlobalSolver.cpp:1910-1931) merges two
 /// solutions whose parameters differ by less than `1e-4` of that domain's sides.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct UvSurfaceHandle(Extent2d);
-
-impl SolutionObject for UvSurfaceHandle {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Surface
-    }
-
-    fn natural_uv_domain(&self) -> Option<Extent2d> {
-        Some(self.0)
-    }
-}
+use crate::geom::solution_array::OperandObject as UvSurfaceHandle;
 
 /// The UV parameters (`m_vStart[0]`, `m_vStart[1]`) of solution `i`.
 fn solution_uv<O: SolutionObject>(
@@ -998,7 +987,7 @@ pub fn create_uv_curve_on_face(
     let param_tol = (uv_domain.size().max_dimension() + 1.0) * EFF_ZERO;
 
     // the solutions name pSurface (SmFilletGeom.cpp:4461-4504), see UvSurfaceHandle
-    let handle = UvSurfaceHandle(surface.natural_uv_domain_with_nurb(k)?);
+    let handle = UvSurfaceHandle::Surface(0, surface.natural_uv_domain_with_nurb(k)?);
     let mut solve = |pnt: Point3, op: SolverOperation, tol: f64, req: SolutionRequested| {
         if let Some((b, f)) = on_face.as_mut() {
             let f = *f;
@@ -1856,7 +1845,7 @@ impl FilletBrep {
         // replacements, as upstream's do: `IdenticalSolutions` merges near-duplicates
         // within `1e-4` of the curve's interval before the `!= 1` count below
         let (ivl1, ivl2) = (c1.natural_interval(), c2.natural_interval());
-        let handle = |id: u8, ivl| Some(CurveObjectHandle { id, ivl });
+        let handle = |id: u8, ivl| Some(ObjRef::from(CurveObjectHandle { id, ivl }));
         let solutions = c1.global_curve_intersect(
             k,
             &ivl1,
@@ -3441,4 +3430,4 @@ const CORNER_BLEND_EMPTY: &str = "the corner blend returned no surface and no er
 #[cfg(test)]
 #[path = "p4_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0038, T1.

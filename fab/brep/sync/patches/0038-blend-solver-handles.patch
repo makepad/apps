@@ -1,0 +1,469 @@
+Solidsync-Patch: 0038 blend-solver-handles
+Crate: upstream/blend
+What: The blend solves use the kernel's `ObjRef` handle. The public `CurveObjectHandle` stays and converts to it.
+Refreshed-At: 0db854caa3cfd1ff76abb815bbcfdec08e13965e
+Why: Follows patch 0035: the blend's own handle types each compiled the solvers again.
+Guard: makepad-csg-brep-blend/lib::a_curve_object_handle_keeps_its_name_in_a_solve
+Upstreamable: yes: with 0035
+Files: src/blend/blend_corner/mixed.rs base=8793cda72a3bea897fca96fa14e211fd1574f8084cd4d8198e80b6c278ef7a6a result=98e6014fac4c66deec0539637e894f16b82a256fc68df7593ad733b9416f0594
+Files: src/blend/fillet_corner/topology/end_smooth.rs base=33885b79129e837233847d1ec6823e934695ec0748a7eec8878701fa19b974e1 result=f1738d95acfa6902588fc07add06fea7739dee93eca758474149135339812f67
+Files: src/blend/fillet_executive/session/band_cuts.rs base=17451b01c341cda1d4776556a155c5587495782b4fa224f90b3db7df18c8c4c7 result=afcb35bf9631206178493b4d38ddf66cbf8ef1774d67e08b97ce6a3f4d111151
+Files: src/blend/fillet_geom/p1.rs base=c052ba607b0919337f8cb59a508c70478b71de632651aad951d59f499766b683 result=eeed4d0a8fbe5154f413c32c3cd20f5eb6d55d318ca35eaf3615fa66c173c75b
+Files: src/blend/fillet_geom/p4.rs base=1769aff7101419fd77916280e13f7d0abc4befb8c9bb1b142cd694eb94ca34e4 result=5ada5a043b81be6b312cf6d5698ab0c71c4752d4a4281d1d8f02c1c3dac3d3d0
+Files: src/blend/fillet_geom/p5.rs base=19e1bd22400824a24a26a68453a111b3eada55c2f1ed915ef9e73fdf387a9f25 result=d9265dec8ad4dd2fd489c322d6fc9b903abafbd5038dd1c86d7fc8279477b05c
+Files: src/blend/fillet_solver/curve_blend_sih.rs base=10ce3ef56348bcb80d2a1d8dbbabde41a92d58dfaf21c1e7ccb6c2c99a0d624a result=d8bd1db4272248fe3c1cec56f962d76a532eefe55476b6eea4eed10aa8d8b2bc
+Files: src/blend/fillet_solver/p2.rs base=309ee40af5d31a3c0811b893a67f53ff369659ef757337b2c504775ab3eb906c result=617a4259871740c8f988c9957b6c6e23f9e0abffb336725e4b77c3f1abc36fe0
+Files: src/blend/fillet_solver/p5/end_sections_fit.rs base=8809b3681e6028c8ab866c7ac0fd62a164a1daf1baf757d1499421db041896a4 result=c467bd7c0ae558bcfd1fe25231832a25728d9f668e11e13a24995e70248c5c74
+---
+diff --git a/src/blend/blend_corner/mixed.rs b/src/blend/blend_corner/mixed.rs
+index 29cdc15..4d41b0b 100644
+--- a/src/blend/blend_corner/mixed.rs
++++ b/src/blend/blend_corner/mixed.rs
+@@ -61,11 +61,9 @@ use crate::error::blend::{
+ };
+ use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
+ use crate::geom::axis2_placement::Axis2Placement;
+-use crate::geom::extent1d::Extent1d;
+ use crate::geom::extent2d::Extent2d;
+ use crate::geom::geom_utility::p2::ContinuityType;
+ use crate::geom::global_solver::{SolutionRequested, SolverOperation};
+-use crate::geom::solution_array::{ObjectKind, SolutionObject};
+ use crate::kernel::Kernel;
+ use crate::math::{Point2, Point3, Vec3, BIG_DOUBLE, EFF_ZERO};
+ use crate::nurbs::b_spline_curve::BSplineCurve;
+@@ -647,32 +645,7 @@ fn bspline_surface(s: &Surface) -> Option<&BSplineSurface> {
+ 
+ /// The objects the Mixed corner's solves name (upstream's `SmObject*`): the curve and
+ /// the surface of one solve, with their natural intervals and domains.
+-#[derive(Debug, Clone, Copy, PartialEq)]
+-enum MxObject {
+-    Curve(u8, Extent1d),
+-    Surface(Extent2d),
+-}
+-
+-impl SolutionObject for MxObject {
+-    fn kind(&self) -> ObjectKind {
+-        match self {
+-            Self::Curve(..) => ObjectKind::Curve,
+-            Self::Surface(_) => ObjectKind::Surface,
+-        }
+-    }
+-    fn natural_interval(&self) -> Option<Extent1d> {
+-        match self {
+-            Self::Curve(_, ivl) => Some(*ivl),
+-            Self::Surface(_) => None,
+-        }
+-    }
+-    fn natural_uv_domain(&self) -> Option<Extent2d> {
+-        match self {
+-            Self::Curve(..) => None,
+-            Self::Surface(d) => Some(*d),
+-        }
+-    }
+-}
++use crate::geom::solution_array::OperandObject as MxObject;
+ 
+ /// `sm_MixedLeaving`: the unit tangent of an edge leaving a vertex.
+ ///
+@@ -752,7 +725,7 @@ fn curve_surface(
+     let ivl = curve.natural_interval();
+     let sols = surface.global_curve_intersect::<MxObject>(
+         k,
+-        [MxObject::Curve(0, ivl), MxObject::Surface(dom)],
++        [MxObject::Curve(0, ivl), MxObject::Surface(0, dom)],
+         &dom,
+         curve,
+         &ivl,
+@@ -1077,7 +1050,7 @@ fn normal_at(
+     };
+     let sols = surface.global_point_solve_face_tested::<MxObject>(
+         k,
+-        Some(MxObject::Surface(dom)),
++        Some(MxObject::Surface(0, dom)),
+         &dom,
+         SolverOperation::Minimize,
+         pnt,
+@@ -1940,6 +1913,7 @@ pub fn create_mixed_patches(
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use crate::geom::extent1d::Extent1d;
+     use crate::nurbs::nurbs_crv::allocate_nurb_curve;
+ 
+     /// Solvers the Mixed entry points below never reach: they refuse the corner first.
+diff --git a/src/blend/fillet_corner/topology/end_smooth.rs b/src/blend/fillet_corner/topology/end_smooth.rs
+index 99370c1..8c8eadf 100644
+--- a/src/blend/fillet_corner/topology/end_smooth.rs
++++ b/src/blend/fillet_corner/topology/end_smooth.rs
+@@ -31,7 +31,6 @@ use crate::error::{EntityRef, Result};
+ use crate::geom::extent1d::Extent1d;
+ use crate::geom::extent2d::Extent2d;
+ use crate::geom::global_solver::SolverOperation;
+-use crate::geom::solution_array::{ObjectKind, SolutionObject};
+ use crate::intersect::point_class::PointClassType;
+ use crate::kernel::Kernel;
+ use crate::math::{det, Point2, Point3, Vec2, Vec3};
+@@ -628,15 +627,6 @@ impl FilletCorner {
+     }
+ }
+ 
+-#[derive(Debug, Clone, Copy, PartialEq)]
+-struct StepEdgeHit;
+-
+-impl SolutionObject for StepEdgeHit {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Other
+-    }
+-}
+-
+ struct StepWallCrossing {
+     cap_edge_index: usize,
+     side_cap_edge: EdgeId,
+@@ -748,7 +738,7 @@ fn find_step_wall_crossing(
+             } else {
+                 continue;
+             };
+-            let solutions = rib_curve.global_curve_intersect::<StepEdgeHit>(
++            let solutions = rib_curve.global_curve_intersect::<NoObject>(
+                 k,
+                 rib_ivl,
+                 &wall_b_spline,
+diff --git a/src/blend/fillet_executive/session/band_cuts.rs b/src/blend/fillet_executive/session/band_cuts.rs
+index 5def0d1..c8bf788 100644
+--- a/src/blend/fillet_executive/session/band_cuts.rs
++++ b/src/blend/fillet_executive/session/band_cuts.rs
+@@ -44,7 +44,7 @@ use crate::geom::axis2_placement::Axis2Placement;
+ use crate::geom::extent1d::Extent1d;
+ use crate::geom::extent2d::Extent2d;
+ use crate::geom::extent3d::Extent3d;
+-use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
++use crate::geom::solution_array::SolutionType;
+ use crate::geom::tol::{brep_zone_tol_3d, SmallTopoType};
+ use crate::intersect::point_class::{PointClassType, PointClassification};
+ use crate::intersect::surface_intersector::p1::{SrfIndex, TsectPnt};
+@@ -224,36 +224,7 @@ impl BandCutCache {
+ 
+ /// The operands of the plane's intersections: an edge's curve and the plane, named as
+ /// upstream's solutions name them (the caches they build own their trees).
+-#[derive(Debug, Clone, Copy, PartialEq)]
+-enum Operand {
+-    /// The edge's curve, with its natural interval.
+-    Curve(Extent1d),
+-    /// The plane, with its natural domain.
+-    Plane(Extent2d),
+-}
+-
+-impl SolutionObject for Operand {
+-    fn kind(&self) -> ObjectKind {
+-        match self {
+-            Self::Curve(_) => ObjectKind::Curve,
+-            Self::Plane(_) => ObjectKind::Surface,
+-        }
+-    }
+-
+-    fn natural_interval(&self) -> Option<Extent1d> {
+-        match self {
+-            Self::Curve(ivl) => Some(*ivl),
+-            Self::Plane(_) => None,
+-        }
+-    }
+-
+-    fn natural_uv_domain(&self) -> Option<Extent2d> {
+-        match self {
+-            Self::Plane(domain) => Some(*domain),
+-            Self::Curve(_) => None,
+-        }
+-    }
+-}
++use crate::geom::solution_array::OperandObject as Operand;
+ 
+ /// `sm_EdgesCrossingPlane`: the points where `body`'s edges cross the plane through
+ /// `origin` square to the unit `normal`, each edge's curve intersected with the plane; an
+@@ -287,8 +258,8 @@ fn edges_crossing_plane(
+         let solutions = plane.global_curve_intersect(
+             k,
+             [
+-                Operand::Curve(edge.natural_interval),
+-                Operand::Plane(domain),
++                Operand::Curve(0, edge.natural_interval),
++                Operand::Surface(0, domain),
+             ],
+             &domain,
+             &edge.curve,
+diff --git a/src/blend/fillet_geom/p1.rs b/src/blend/fillet_geom/p1.rs
+index 4bb24f3..8fb1cfe 100644
+--- a/src/blend/fillet_geom/p1.rs
++++ b/src/blend/fillet_geom/p1.rs
+@@ -238,7 +238,7 @@ use crate::geom::extent2d::Extent2d;
+ use crate::geom::extent3d::Extent3d;
+ use crate::geom::geom_utility::p1::line_line_closest_point;
+ use crate::geom::global_solver::{SolutionRequested, SolverOperation};
+-use crate::geom::solution_array::{ObjectKind, SolutionArray, SolutionObject};
++use crate::geom::solution_array::{ObjRef, ObjectKind, SolutionArray, SolutionObject};
+ use crate::geom::tol::{approx_tol3d, zone_tol3d, USE_DEFAULT};
+ use crate::geom::vector2d::{Point2, Vec2};
+ use crate::intersect::curve_class::p1::CurveClassification;
+@@ -2844,6 +2844,9 @@ impl SolutionObject for SurfaceHandle<'_> {
+ /// curve (`ivl` of the handle for it is the curve's own). That holds only if the curve
+ /// cache's analytic replacement keeps the B-spline's parameterisation; upstream reads the
+ /// replacement's own `GetNaturalInterval()`.
++///
++/// The solves here name their curves by its [`ObjRef`], the handle type the other private
++/// solves share, so that no solver is compiled for this one alone.
+ #[derive(Debug, Clone, Copy, PartialEq)]
+ pub struct CurveObjectHandle {
+     /// Which object of the solve this is.
+@@ -2862,6 +2865,12 @@ impl SolutionObject for CurveObjectHandle {
+     }
+ }
+ 
++impl From<CurveObjectHandle> for ObjRef {
++    fn from(handle: CurveObjectHandle) -> Self {
++        Self::curve(u32::from(handle.id), handle.ivl)
++    }
++}
++
+ // ---- static helpers ---------------------------------------------------------------------
+ 
+ /// The UV point of a surface point-solve solution.
+@@ -6122,4 +6131,13 @@ mod tests {
+         let (edges, first, _) = found(crossing);
+         assert_eq!(edges, vec![first], "a crossing curve is not taken");
+     }
++
++    #[test]
++    fn a_curve_object_handle_keeps_its_name_in_a_solve() {
++        let ivl = Extent1d::from_min_max(2.0, 5.0);
++        let handle = CurveObjectHandle { id: 3, ivl };
++        let named = ObjRef::from(handle);
++        assert_eq!((named.id(), named.kind()), (3, handle.kind()));
++        assert_eq!(named.natural_interval(), handle.natural_interval());
++    }
+ }
+diff --git a/src/blend/fillet_geom/p4.rs b/src/blend/fillet_geom/p4.rs
+index 78d8222..a612122 100644
+--- a/src/blend/fillet_geom/p4.rs
++++ b/src/blend/fillet_geom/p4.rs
+@@ -129,7 +129,7 @@ use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_P
+ use crate::geom::extent1d::Extent1d;
+ use crate::geom::extent2d::Extent2d;
+ use crate::geom::global_solver::{SolutionRequested, SolverOperation};
+-use crate::geom::solution_array::{ObjectKind, SolutionArray, SolutionObject};
++use crate::geom::solution_array::{ObjRef, SolutionArray, SolutionObject};
+ use crate::geom::tol::zone_tol3d;
+ use crate::geom::vector2d::{Point2, Vec2};
+ use crate::kernel::Kernel;
+@@ -316,18 +316,7 @@ const fn p3(uv: Point2) -> Point3 {
+ /// `SmSolution::GetParameterInterval` reads back from it:
+ /// `SmGlobalSolver::IdenticalSolutions` (SmGlobalSolver.cpp:1910-1931) merges two
+ /// solutions whose parameters differ by less than `1e-4` of that domain's sides.
+-#[derive(Debug, Clone, Copy, PartialEq)]
+-struct UvSurfaceHandle(Extent2d);
+-
+-impl SolutionObject for UvSurfaceHandle {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Surface
+-    }
+-
+-    fn natural_uv_domain(&self) -> Option<Extent2d> {
+-        Some(self.0)
+-    }
+-}
++use crate::geom::solution_array::OperandObject as UvSurfaceHandle;
+ 
+ /// The UV parameters (`m_vStart[0]`, `m_vStart[1]`) of solution `i`.
+ fn solution_uv<O: SolutionObject>(
+@@ -998,7 +987,7 @@ pub fn create_uv_curve_on_face(
+     let param_tol = (uv_domain.size().max_dimension() + 1.0) * EFF_ZERO;
+ 
+     // the solutions name pSurface (SmFilletGeom.cpp:4461-4504), see UvSurfaceHandle
+-    let handle = UvSurfaceHandle(surface.natural_uv_domain_with_nurb(k)?);
++    let handle = UvSurfaceHandle::Surface(0, surface.natural_uv_domain_with_nurb(k)?);
+     let mut solve = |pnt: Point3, op: SolverOperation, tol: f64, req: SolutionRequested| {
+         if let Some((b, f)) = on_face.as_mut() {
+             let f = *f;
+@@ -1856,7 +1845,7 @@ impl FilletBrep {
+         // replacements, as upstream's do: `IdenticalSolutions` merges near-duplicates
+         // within `1e-4` of the curve's interval before the `!= 1` count below
+         let (ivl1, ivl2) = (c1.natural_interval(), c2.natural_interval());
+-        let handle = |id: u8, ivl| Some(CurveObjectHandle { id, ivl });
++        let handle = |id: u8, ivl| Some(ObjRef::from(CurveObjectHandle { id, ivl }));
+         let solutions = c1.global_curve_intersect(
+             k,
+             &ivl1,
+diff --git a/src/blend/fillet_geom/p5.rs b/src/blend/fillet_geom/p5.rs
+index 305a7d1..69b1579 100644
+--- a/src/blend/fillet_geom/p5.rs
++++ b/src/blend/fillet_geom/p5.rs
+@@ -158,6 +158,7 @@ use crate::geom::axis2_placement::Axis2Placement;
+ use crate::geom::extent1d::Extent1d;
+ use crate::geom::extent2d::Extent2d;
+ use crate::geom::global_solver::{SolutionRequested, SolverOperation};
++use crate::geom::solution_array::ObjRef;
+ use crate::geom::vector2d::{Point2, Vec2};
+ use crate::kernel::Kernel;
+ use crate::math::det;
+@@ -675,11 +676,11 @@ const OP_SPLIT: &str = "blend::fillet_geom::p5::FilletBrep::update_geom_split_fa
+ /// if the cache's analytic replacement keeps the B-spline's parameterisation (upstream
+ /// reads the replacement's own `GetNaturalInterval()`); the 300 generated cases agree
+ /// bit for bit under it.
+-fn rail_solve_options(curve: &Curve) -> GlobalPointSolveOptions<'static, CurveObjectHandle> {
++fn rail_solve_options(curve: &Curve) -> GlobalPointSolveOptions<'static, ObjRef> {
+     let ivl = curve.natural_interval();
+     GlobalPointSolveOptions {
+-        handle: Some(CurveObjectHandle { id: 0, ivl }),
+-        analytic_handle: Some(CurveObjectHandle { id: 1, ivl }),
++        handle: Some(CurveObjectHandle { id: 0, ivl }.into()),
++        analytic_handle: Some(CurveObjectHandle { id: 1, ivl }.into()),
+         ..GlobalPointSolveOptions::default()
+     }
+ }
+diff --git a/src/blend/fillet_solver/curve_blend_sih.rs b/src/blend/fillet_solver/curve_blend_sih.rs
+index cc83e43..14e42a2 100644
+--- a/src/blend/fillet_solver/curve_blend_sih.rs
++++ b/src/blend/fillet_solver/curve_blend_sih.rs
+@@ -46,7 +46,6 @@ use crate::error::{Result, SolidError};
+ use crate::geom::extent1d::Extent1d;
+ use crate::geom::extent2d::Extent2d;
+ use crate::geom::global_solver::{SolutionRequested, SolverOperation};
+-use crate::geom::solution_array::{ObjectKind, SolutionObject};
+ use crate::geom::tol::is_zero;
+ use crate::geom::vector2d::Point2;
+ use crate::intersect::surface_intersector::p1::TsectPnt;
+@@ -111,18 +110,7 @@ pub trait SmoothingSolver: IntersectorOps<FilletGeom = FilletGeomId> {
+ 
+ /// The handle of a curve in this handler's global solves (upstream `this` and the
+ /// other curve): a curve with its natural interval.
+-#[derive(Debug, Clone, Copy, PartialEq)]
+-struct SolveCurve(Extent1d);
+-
+-impl SolutionObject for SolveCurve {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Curve
+-    }
+-
+-    fn natural_interval(&self) -> Option<Extent1d> {
+-        Some(self.0)
+-    }
+-}
++use crate::geom::solution_array::ObjRef as SolveCurve;
+ 
+ /// Upstream dereferences `NULL` here (see the module deviations).
+ fn undefined(reason: &'static str) -> SolidError {
+diff --git a/src/blend/fillet_solver/p2.rs b/src/blend/fillet_solver/p2.rs
+index 6fe6995..f8f791f 100644
+--- a/src/blend/fillet_solver/p2.rs
++++ b/src/blend/fillet_solver/p2.rs
+@@ -128,7 +128,7 @@ use crate::geom::extent2d::Extent2d;
+ use crate::geom::global_solver::{SolutionRequested, SolverOperation};
+ use crate::geom::local_solve_nd::{BoundaryHandler, EvalNFunctions, LocalSolveNd};
+ use crate::geom::matrix::Matrix;
+-use crate::geom::solution_array::{ObjectKind, SolutionObject};
++use crate::geom::solution_array::ObjectKind;
+ use crate::geom::tol::ANG_TOL_RAD;
+ use crate::geom::vector2d::Point2;
+ use crate::intersect::curve_class::p1::CurveClassification;
+@@ -203,22 +203,7 @@ fn fillet_error_type(code: i64) -> Result<FilletErrorType> {
+ 
+ /// The curve and surface handles of `CreateCliffRollOverSideFG`'s
+ /// `GlobalCurveIntersect` (the cross-section curve and the side surface).
+-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+-enum CliffHandle {
+-    /// `*pCurve`.
+-    Curve,
+-    /// `pSideSurface`.
+-    Surface,
+-}
+-
+-impl SolutionObject for CliffHandle {
+-    fn kind(&self) -> ObjectKind {
+-        match self {
+-            Self::Curve => ObjectKind::Curve,
+-            Self::Surface => ObjectKind::Surface,
+-        }
+-    }
+-}
++use crate::geom::solution_array::ObjRef as CliffHandle;
+ 
+ fn invalid(reason: &'static str) -> SolidError {
+     SolidError::invalid_input(OP, reason)
+@@ -3571,7 +3556,7 @@ impl FilletSolver {
+                 .ok_or_else(|| invalid("no side surface"))?;
+             let solutions = side.global_curve_intersect(
+                 k,
+-                [CliffHandle::Curve, CliffHandle::Surface],
++                [CliffHandle::plain(ObjectKind::Curve, 0), CliffHandle::plain(ObjectKind::Surface, 0)],
+                 &side.natural_uv_domain_with_nurb(k)?,
+                 &cs_curve,
+                 &trim_ivl,
+diff --git a/src/blend/fillet_solver/p5/end_sections_fit.rs b/src/blend/fillet_solver/p5/end_sections_fit.rs
+index 69dcb30..016d4e2 100644
+--- a/src/blend/fillet_solver/p5/end_sections_fit.rs
++++ b/src/blend/fillet_solver/p5/end_sections_fit.rs
+@@ -33,9 +33,8 @@ use crate::error::blend::{BlendFailure, FilletSetUp, SolverFailure};
+ use crate::error::{EntityRef, Result, SolidError};
+ use crate::geom::axis2_placement::Axis2Placement;
+ use crate::geom::extent1d::Extent1d;
+-use crate::geom::extent2d::Extent2d;
+ use crate::geom::global_solver::SolverOperation;
+-use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
++use crate::geom::solution_array::SolutionType;
+ use crate::geom::tol::xsect_tol_3d_from_zones;
+ use crate::intersect::curve_class::p1::{CurveClassification, CurveInterval};
+ use crate::intersect::curve_class::p2::ResetOptions;
+@@ -75,36 +74,7 @@ fn smos_max(a: f64, b: f64) -> f64 {
+ 
+ /// The operands of a rail's intersection with the round's section plane at an end of its
+ /// edge, named as the solver's solutions name them.
+-#[derive(Debug, Clone, Copy, PartialEq)]
+-enum SectionOperand {
+-    /// The rail's curve, with its natural interval.
+-    Rail(Extent1d),
+-    /// The end face's plane or surface continued, with its natural domain.
+-    Surface(Extent2d),
+-}
+-
+-impl SolutionObject for SectionOperand {
+-    fn kind(&self) -> ObjectKind {
+-        match self {
+-            Self::Rail(_) => ObjectKind::Curve,
+-            Self::Surface(_) => ObjectKind::Surface,
+-        }
+-    }
+-
+-    fn natural_interval(&self) -> Option<Extent1d> {
+-        match self {
+-            Self::Rail(ivl) => Some(*ivl),
+-            Self::Surface(_) => None,
+-        }
+-    }
+-
+-    fn natural_uv_domain(&self) -> Option<Extent2d> {
+-        match self {
+-            Self::Surface(domain) => Some(*domain),
+-            Self::Rail(_) => None,
+-        }
+-    }
+-}
++use crate::geom::solution_array::OperandObject as SectionOperand;
+ 
+ /// Where rail `curve` meets the end face's plane, the plane through the edge's end `v_point`
+ /// (a vertex of the end face) with the end face's unit `normal`, taken unbounded: the
+@@ -137,7 +107,7 @@ fn rail_at_end_plane(
+     let domain = plane.natural_uv_domain_with_nurb(k)?;
+     let solutions = plane.global_curve_intersect(
+         k,
+-        [SectionOperand::Rail(ivl), SectionOperand::Surface(domain)],
++        [SectionOperand::Curve(0, ivl), SectionOperand::Surface(0, domain)],
+         &domain,
+         curve,
+         &ivl,
+@@ -194,7 +164,7 @@ fn rail_at_end_surface(
+     let domain = surface.natural_uv_domain_with_nurb(k)?;
+     let solutions = surface.global_curve_intersect(
+         k,
+-        [SectionOperand::Rail(ivl), SectionOperand::Surface(domain)],
++        [SectionOperand::Curve(0, ivl), SectionOperand::Surface(0, domain)],
+         &domain,
+         curve,
+         &ivl,

@@ -1,0 +1,2912 @@
+Solidsync-Patch: 0036 handle-free-solver-cores
+Crate: upstream/kernel-core
+What: The span cache, the edge-end search and the curve drop work on spans and indices alone. A small adapter puts the caller's handles on the results.
+Refreshed-At: 0db854caa3cfd1ff76abb815bbcfdec08e13965e
+Why: The cores were compiled once per handle type. They never read the handle.
+Guard: makepad-csg-brep-kernel-core/lib::edge_end_vertex_snap_lifts_2d_trim_curve_at_sphere_pole; makepad-csg-brep-kernel-core/lib::spans_cover_the_interval
+Upstreamable: yes: no change in results
+Files: src/curve/curve_cache.rs base=8bd020a9c3b601ed5eed0edb577eaed12cd051414bac05168add8cd77c4de6a7 result=1de1cf08db9a6f67ca1ffd563d805559c0a5b97aae3d39ae28510a7004716678
+Files: src/intersect/curve_class/p2.rs base=a3e3717020b6519df9bf89b0aab289eeac8347ef819c599164510bf50e7832db result=0eda9b53545627c666aecb6753e5e7199e359ec332827514248e604e3c5cc159
+Files: src/intersect/curve_class/p5.rs base=ad6965fcee037345cae9f69e2424578a7532660b271b507711c1b37f0b9ec3da result=a4b1deb54e4acc045088f83bc2ceff405948281fa12b6f8a7c1a009c49b7c291
+Files: src/intersect/surface_drop_curve.rs base=de9de2ca83c86ff51b398f37948f7fe31f90153a4e54393eb31a5268c6cc506f result=b6413a5a5d7de6fb3c1e3428458a7b6198b3373d2b4eca3b6eb8228e780caf87
+Files: src/intersect/surface_drop_lib/p3.rs base=5829fb56bae72df53c4a99639917c1cc83e266f7172bcafd3a7de1426dfc595b result=19b5978021e386d000f903631f21f338df4da0a1c9086b468126d0b5c06a6fdf
+Files: src/surface/surface/p10.rs base=057452aa8b38da4654831451a867dcbf116ea98b9a0df8836a06ac67b47d9b49 result=a514ea7d6b6a5667d5d0bbc59b67f722909b7bdae30a7bfd47943fec4e73e707
+---
+diff --git a/src/curve/curve_cache.rs b/src/curve/curve_cache.rs
+index 8f3c360..57e4fa7 100644
+--- a/src/curve/curve_cache.rs
++++ b/src/curve/curve_cache.rs
+@@ -219,9 +219,9 @@ fn query_nurb_partition(k: &Kernel, n: &Nurb, splitting: bool) -> Result<()> {
+     )
+ }
+ 
+-fn query_output_space<O: Copy + PartialEq>(
++fn query_output_space(
+     k: &Kernel,
+-    cache: &mut CurveCache<O>,
++    cache: &mut CurveSpans,
+     span_capacity: &mut usize,
+     leaves: &mut Vec<Nurb>,
+     leaf_capacity: &mut usize,
+@@ -379,14 +379,22 @@ impl Default for CurveCacheOptions {
+ /// object handle type of the decomposition [`Tree`].
+ #[derive(Debug, Clone)]
+ pub struct CurveCache<O> {
+-    /// `m_crCurve` (a copy, see the module deviations).
+-    curve: Curve,
++    /// The curve and its decomposition, which name no object.
++    spans: CurveSpans,
+     /// The curve's handle, reported as the tree's owner object.
+     curve_handle: Option<O>,
+-    /// `m_sInterval`: the interval covered by the tree.
+-    interval: Extent1d,
+     /// `m_pTree`.
+     tree: Option<Tree<O>>,
++}
++
++/// The handle-free part of a [`CurveCache`]: its curve, controls and leaf spans. The
++/// tessellation runs here, compiled once for every handle type.
++#[derive(Debug, Clone)]
++struct CurveSpans {
++    /// `m_crCurve` (a copy, see the module deviations).
++    curve: Curve,
++    /// `m_sInterval`: the interval covered by the tree.
++    interval: Extent1d,
+     /// `m_pContinuities`: continuity at every knot of the curve (full trees only).
+     continuities: Vec<ContinuityType>,
+     /// `m_bTriedToCreateAnalytical`.
+@@ -405,6 +413,72 @@ pub struct CurveCache<O> {
+     owner_zone_tol_3d: Option<f64>,
+ }
+ 
++/// The tree a curve decomposition builds, whatever its handle type.
++trait SpanTree {
++    /// Adds a node over `children`.
++    fn add_span_node(
++        &mut self,
++        children: Option<[NodeId; 2]>,
++        bbox: Extent3d,
++        data: Option<(AuxDataType, CurveSpanRef)>,
++        geom_type: NodeGeomType,
++    ) -> NodeId;
++    /// The box of node `id`.
++    fn node_box(&self, id: NodeId) -> Result<Extent3d>;
++    /// Makes `parent` the parent of node `id`.
++    fn set_parent(&mut self, id: NodeId, parent: NodeId) -> Result<()>;
++    /// The curve data node `id` points at.
++    fn span_ref(&self, id: NodeId) -> Result<CurveSpanRef>;
++    /// Makes node `id` a leaf.
++    fn cut_children(&mut self, id: NodeId) -> Result<()>;
++    /// Makes `top` the top node.
++    fn set_top(&mut self, top: Option<NodeId>);
++}
++
++impl<O: Copy + PartialEq> SpanTree for Tree<O> {
++    fn add_span_node(
++        &mut self,
++        children: Option<[NodeId; 2]>,
++        bbox: Extent3d,
++        data: Option<(AuxDataType, CurveSpanRef)>,
++        geom_type: NodeGeomType,
++    ) -> NodeId {
++        self.add_node(TreeNode {
++            parent: None,
++            child1: children.map(|c| c[0]),
++            child2: children.map(|c| c[1]),
++            bbox,
++            aux_type: data.map_or(AuxDataType::None, |d| d.0),
++            data: data.map_or(NodeData::None, |d| NodeData::Curve(d.1)),
++            geom_type,
++        })
++    }
++
++    fn node_box(&self, id: NodeId) -> Result<Extent3d> {
++        Ok(self.node(id)?.bbox)
++    }
++
++    fn set_parent(&mut self, id: NodeId, parent: NodeId) -> Result<()> {
++        self.node_mut(id)?.parent = Some(parent);
++        Ok(())
++    }
++
++    fn span_ref(&self, id: NodeId) -> Result<CurveSpanRef> {
++        curve_ref(self, id)
++    }
++
++    fn cut_children(&mut self, id: NodeId) -> Result<()> {
++        let node = self.node_mut(id)?;
++        node.child1 = None;
++        node.child2 = None;
++        Ok(())
++    }
++
++    fn set_top(&mut self, top: Option<NodeId>) {
++        self.set_top_node(top);
++    }
++}
++
+ /// Outputs of [`compute_constants`] (`sm_ComputeConstants`). When a tolerance is
+ /// exceeded the computation stops and only the value tested against it is set.
+ #[derive(Debug, Clone, Copy, PartialEq, Default)]
+@@ -431,20 +505,47 @@ impl<O: Copy + PartialEq> CurveCache<O> {
+     #[must_use]
+     pub fn new(curve: Curve, interval: Extent1d, opts: CurveCacheOptions) -> Self {
+         Self {
+-            curve,
++            spans: CurveSpans {
++                curve,
++                interval,
++                continuities: Vec::new(),
++                tried_analytic: false,
++                analytic: None,
++                spans: Vec::new(),
++                parents: Vec::new(),
++                opts,
++                owner_zone_tol_3d: None,
++            },
+             curve_handle: None,
+-            interval,
+             tree: None,
+-            continuities: Vec::new(),
+-            tried_analytic: false,
+-            analytic: None,
+-            spans: Vec::new(),
+-            parents: Vec::new(),
+-            opts,
+-            owner_zone_tol_3d: None,
+         }
+     }
+ 
++    /// Appends the next leaf span made from `bez` and its properties, returning the
++    /// Bezier for the leaf list (`OutputSegment`; `copy` is upstream's
++    /// `pSegmentBeziersMgr`: copy the Bezier out of scratch memory).
++    #[allow(clippy::too_many_arguments)] // upstream's signature
++    pub fn output_segment(
++        &mut self,
++        bez: &Nurb,
++        copy: bool,
++        max_length: f64,
++        max_chord_height_squared: f64,
++        max_turning_angle_deg: f64,
++        left_continuity: ContinuityType,
++        right_continuity: ContinuityType,
++    ) -> Nurb {
++        self.spans.output_segment(
++            bez,
++            copy,
++            max_length,
++            max_chord_height_squared,
++            max_turning_angle_deg,
++            left_continuity,
++            right_continuity,
++        )
++    }
++
+     /// This cache in another handle space, naming the curve `handle` (not upstream; see
+     /// [`crate::curve::curve::p5::make_curve_cache`]): what a build with `handle` gives,
+     /// since the handle is only stored. `None` when the tree names other objects.
+@@ -453,22 +554,10 @@ impl<O: Copy + PartialEq> CurveCache<O> {
+             Some(t) => Some(t.retag_curve_tree(handle)?),
+             None => None,
+         };
+-        let analytic = match &self.analytic {
+-            Some(a) => Some(a.clone_detached().ok()?),
+-            None => None,
+-        };
+         Some(CurveCache {
+-            curve: self.curve.clone_detached().ok()?,
++            spans: self.spans.detached()?,
+             curve_handle: handle,
+-            interval: self.interval,
+             tree,
+-            continuities: self.continuities.clone(),
+-            tried_analytic: self.tried_analytic,
+-            analytic,
+-            spans: self.spans.clone(),
+-            parents: self.parents.clone(),
+-            opts: self.opts,
+-            owner_zone_tol_3d: self.owner_zone_tol_3d,
+         })
+     }
+ 
+@@ -483,7 +572,7 @@ impl<O: Copy + PartialEq> CurveCache<O> {
+     /// B-rep): the tessellation's approximation tolerance is half of it. `None` (the
+     /// default) for a curve that defines no edge's shape.
+     pub fn set_owner_zone_tol_3d(&mut self, zone_tol_3d: Option<f64>) {
+-        self.owner_zone_tol_3d = zone_tol_3d;
++        self.spans.owner_zone_tol_3d = zone_tol_3d;
+     }
+ 
+     /// `SmCurveCache_TYPE` (`GetType`).
+@@ -507,19 +596,19 @@ impl<O: Copy + PartialEq> CurveCache<O> {
+     /// The cached curve (`GetCurve`).
+     #[must_use]
+     pub const fn curve(&self) -> &Curve {
+-        &self.curve
++        &self.spans.curve
+     }
+ 
+     /// The interval covered by the decomposition (`m_sInterval`).
+     #[must_use]
+     pub const fn interval(&self) -> &Extent1d {
+-        &self.interval
++        &self.spans.interval
+     }
+ 
+     /// The tessellation controls.
+     #[must_use]
+     pub const fn options(&self) -> &CurveCacheOptions {
+-        &self.opts
++        &self.spans.opts
+     }
+ 
+     /// The decomposition tree, once built (`GetTree`).
+@@ -532,15 +621,15 @@ impl<O: Copy + PartialEq> CurveCache<O> {
+     /// tessellations (`GetContinuitiesArray`).
+     #[must_use]
+     pub fn continuities(&self) -> &[ContinuityType] {
+-        &self.continuities
++        &self.spans.continuities
+     }
+ 
+     /// The leaf spans in curve order (`m_sBezMgr`).
+     #[must_use]
+     pub fn spans(&self) -> &[BezierSpan] {
+         match &self.tree {
+-            Some(t) if self.spans.is_empty() => t.curve_spans(),
+-            _ => &self.spans,
++            Some(t) if self.spans.spans.is_empty() => t.curve_spans(),
++            _ => &self.spans.spans,
+         }
+     }
+ 
+@@ -548,8 +637,8 @@ impl<O: Copy + PartialEq> CurveCache<O> {
+     #[must_use]
+     pub fn parents(&self) -> &[BezierAux1d] {
+         match &self.tree {
+-            Some(t) if self.parents.is_empty() => t.curve_parents(),
+-            _ => &self.parents,
++            Some(t) if self.spans.parents.is_empty() => t.curve_parents(),
++            _ => &self.spans.parents,
+         }
+     }
+ 
+@@ -589,15 +678,93 @@ impl<O: Copy + PartialEq> CurveCache<O> {
+     ///
+     /// [`SolidError::Unported`] from the analytic conversion.
+     pub fn analytic_curve(&mut self, k: &Kernel) -> Result<Option<&Curve>> {
+-        if self.curve.is_analytic() {
+-            return Ok(Some(&self.curve));
++        if self.spans.curve.is_analytic() {
++            return Ok(Some(&self.spans.curve));
+         }
+-        if self.analytic.is_none() && !self.tried_analytic {
++        if self.spans.analytic.is_none() && !self.spans.tried_analytic {
+             // See if the curve can be represented by a line or a circle
+-            self.analytic = ignored(self.curve.create_analytic_curve(k, &self.interval))?.flatten();
+-            self.tried_analytic = true;
++            self.spans.analytic = ignored(self.spans.curve.create_analytic_curve(k, &self.spans.interval))?.flatten();
++            self.spans.tried_analytic = true;
++        }
++        Ok(self.spans.analytic.as_ref())
++    }
++
++    /// Splits the curve into leaf spans that pass the tessellation tests and builds
++    /// the decomposition tree over them (`Tessellate`). Call once, right after
++    /// [`CurveCache::new`].
++    ///
++    /// # Errors
++    ///
++    /// `InvalidInput` when neither the chord height nor the angle tolerance is set
++    /// (`SM_ERR_INVALID_INPUT`) and past [`MAX_TESS_SPLITS`] split halves; `SM_ERR`
++    /// for a B-spline without NURB, a curve without spans, failing NLib splits and
++    /// trims or an empty decomposition; those of the control polygon, continuity and
++    /// evaluation queries;
++    /// [`SolidError::Unported`] for unported callees.
++    pub fn tessellate(&mut self, k: &Kernel) -> Result<()> {
++        let (leaf_beziers, exact) = self.spans.tessellate(k)?;
++
++        // combine the ordered leaf spans into a binary tree
++        self.build_tree(k, &leaf_beziers)?;
++        // (not upstream, #27545) the boxes of spans cut from the curve's own NURB hold the
++        // curve; those of the cubic Hermite fits of the other kinds hold the fit, which is
++        // only sampled against the curve (and not at all on a span too short to split)
++        if let Some(tree) = self.tree.as_mut() {
++            tree.set_boxes_hold_pieces(exact);
+         }
+-        Ok(self.analytic.as_ref())
++        Ok(())
++    }
++
++    /// Builds the decomposition tree over the leaf spans (`BuildTree`): one leaf
++    /// node per span, then parents over pairs of nodes, generation by generation;
++    /// with aux data the parents get their children's propagated properties and,
++    /// unless making a full tree, parents passing every test lose their children.
++    /// `leaf_beziers` are the spans' Beziers in span order.
++    ///
++    /// # Errors
++    ///
++    /// `SM_ERR` without spans (the empty tree is kept);
++    /// `InvalidInput` for fewer Beziers than spans; [`SolidError::Unported`] from
++    /// the box and evaluation callees.
++    pub fn build_tree(&mut self, k: &Kernel, leaf_beziers: &[Nurb]) -> Result<()> {
++        let mut tree: Tree<O> = Tree::new(Some(TreeOwner::CurveCache));
++        if !self.spans.build_tree(k, leaf_beziers, &mut tree)? {
++            self.tree = Some(tree);
++            return Err(SolidError::curve(OP_TREE, CurveFailure::NoSpans));
++        }
++        let spans = core::mem::take(&mut self.spans.spans);
++        let parents = core::mem::take(&mut self.spans.parents);
++        tree.set_curve_data(spans, parents, self.curve_handle);
++        self.tree = Some(tree);
++        Ok(())
++    }
++}
++
++impl CurveSpans {
++    /// A copy whose curves share nothing with these.
++    fn detached(&self) -> Option<Self> {
++        let analytic = match &self.analytic {
++            Some(a) => Some(a.clone_detached().ok()?),
++            None => None,
++        };
++        Some(Self {
++            curve: self.curve.clone_detached().ok()?,
++            interval: self.interval,
++            continuities: self.continuities.clone(),
++            tried_analytic: self.tried_analytic,
++            analytic,
++            spans: self.spans.clone(),
++            parents: self.parents.clone(),
++            opts: self.opts,
++            owner_zone_tol_3d: self.owner_zone_tol_3d,
++        })
++    }
++
++    /// Leaf span `index` during the build.
++    fn span(&self, index: usize) -> Result<&BezierSpan> {
++        self.spans
++            .get(index)
++            .ok_or_else(|| invalid(OP_SPAN, "span index out of range"))
+     }
+ 
+     /// The continuity of the knot `index` (`(*m_pContinuities)[index]`).
+@@ -608,10 +775,8 @@ impl<O: Copy + PartialEq> CurveCache<O> {
+             .ok_or_else(|| invalid(OP_TESS, "continuity index out of range"))
+     }
+ 
+-    /// Appends the next leaf span made from `bez` and its properties, returning the
+-    /// Bezier for the leaf list (`OutputSegment`; `copy` is upstream's
+-    /// `pSegmentBeziersMgr`: copy the Bezier out of scratch memory).
+-    pub fn output_segment(
++    /// [`CurveCache::output_segment`].
++    fn output_segment(
+         &mut self,
+         bez: &Nurb,
+         copy: bool,
+@@ -653,19 +818,9 @@ impl<O: Copy + PartialEq> CurveCache<O> {
+         }
+     }
+ 
+-    /// Splits the curve into leaf spans that pass the tessellation tests and builds
+-    /// the decomposition tree over them (`Tessellate`). Call once, right after
+-    /// [`CurveCache::new`].
+-    ///
+-    /// # Errors
+-    ///
+-    /// `InvalidInput` when neither the chord height nor the angle tolerance is set
+-    /// (`SM_ERR_INVALID_INPUT`) and past [`MAX_TESS_SPLITS`] split halves; `SM_ERR`
+-    /// for a B-spline without NURB, a curve without spans, failing NLib splits and
+-    /// trims or an empty decomposition; those of the control polygon, continuity and
+-    /// evaluation queries;
+-    /// [`SolidError::Unported`] for unported callees.
+-    pub fn tessellate(&mut self, k: &Kernel) -> Result<()> {
++    /// The leaf spans of [`CurveCache::tessellate`]: their Beziers in span order, and
++    /// whether they are exact pieces of the curve.
++    fn tessellate(&mut self, k: &Kernel) -> Result<(Vec<Nurb>, bool)> {
+         if let Some(work) = k.context.proof_work() {
+             // The finite proof requests a full native decomposition. No sampled
+             // approximation or simplified parent-polygon path is metered here.
+@@ -1006,15 +1161,7 @@ impl<O: Copy + PartialEq> CurveCache<O> {
+             }
+         }
+ 
+-        // combine the ordered leaf spans into a binary tree
+-        self.build_tree(k, &leaf_beziers)?;
+-        // (not upstream, #27545) the boxes of spans cut from the curve's own NURB hold the
+-        // curve; those of the cubic Hermite fits of the other kinds hold the fit, which is
+-        // only sampled against the curve (and not at all on a span too short to split)
+-        if let Some(tree) = self.tree.as_mut() {
+-            tree.set_boxes_hold_pieces(is_bspline);
+-        }
+-        Ok(())
++        Ok((leaf_beziers, is_bspline))
+     }
+ 
+     /// The largest leaf interval: the cache interval split into
+@@ -1056,18 +1203,13 @@ impl<O: Copy + PartialEq> CurveCache<O> {
+         .ok_or_else(|| invalid(OP_TREE, "span data index out of range"))
+     }
+ 
+-    /// Builds the decomposition tree over the leaf spans (`BuildTree`): one leaf
+-    /// node per span, then parents over pairs of nodes, generation by generation;
+-    /// with aux data the parents get their children's propagated properties and,
+-    /// unless making a full tree, parents passing every test lose their children.
+-    /// `leaf_beziers` are the spans' Beziers in span order.
+-    ///
+-    /// # Errors
+-    ///
+-    /// `SM_ERR` without spans (the empty tree is kept);
+-    /// `InvalidInput` for fewer Beziers than spans; [`SolidError::Unported`] from
+-    /// the box and evaluation callees.
+-    pub fn build_tree(&mut self, k: &Kernel, leaf_beziers: &[Nurb]) -> Result<()> {
++    /// The nodes of [`CurveCache::build_tree`] into the empty `tree`; false without spans.
++    fn build_tree(
++        &mut self,
++        k: &Kernel,
++        leaf_beziers: &[Nurb],
++        tree: &mut dyn SpanTree,
++    ) -> Result<bool> {
+         if k.context.proof_work().is_some() && !self.spans.is_empty() {
+             query_charge(
+                 k,
+@@ -1090,13 +1232,11 @@ impl<O: Copy + PartialEq> CurveCache<O> {
+                 })(),
+             )?;
+         }
+-        let mut tree: Tree<O> = Tree::new(Some(TreeOwner::CurveCache));
+         let dim = self.curve.dim();
+ 
+         let span_count = self.spans.len();
+         if span_count == 0 {
+-            self.tree = Some(tree);
+-            return Err(SolidError::curve(OP_TREE, CurveFailure::NoSpans));
++            return Ok(false);
+         }
+ 
+         // decomposition control parameters
+@@ -1147,15 +1287,12 @@ impl<O: Copy + PartialEq> CurveCache<O> {
+             if let (Some(p), Some(span)) = (pseudo, self.spans.get_mut(i)) {
+                 span.pseudo_box = p;
+             }
+-            let id = tree.add_node(TreeNode {
+-                parent: None,
+-                child1: None,
+-                child2: None,
+-                bbox: bbox.unwrap_or_else(|| Extent3d::from_bounds(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)),
+-                aux_type: AuxDataType::BezierCurve,
+-                data: NodeData::Curve(CurveSpanRef::Span(i)),
+-                geom_type: NodeGeomType::Default,
+-            });
++            let id = tree.add_span_node(
++                None,
++                bbox.unwrap_or_else(|| Extent3d::from_bounds(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)),
++                Some((AuxDataType::BezierCurve, CurveSpanRef::Span(i))),
++                NodeGeomType::Default,
++            );
+             curr.push(id);
+         }
+ 
+@@ -1174,31 +1311,22 @@ impl<O: Copy + PartialEq> CurveCache<O> {
+                 let (Some(&c1), Some(&c2)) = (curr.get(j), curr.get(j + 1)) else {
+                     break;
+                 };
+-                let bbox = tree.node(c1)?.bbox.union(&tree.node(c2)?.bbox);
+-                let id = tree.add_node(TreeNode {
+-                    parent: None,
+-                    child1: Some(c1),
+-                    child2: Some(c2),
+-                    bbox,
+-                    aux_type: AuxDataType::None,
+-                    data: NodeData::None,
+-                    geom_type: NodeGeomType::None,
+-                });
+-                tree.node_mut(c1)?.parent = Some(id);
+-                tree.node_mut(c2)?.parent = Some(id);
++                let bbox = tree.node_box(c1)?.union(&tree.node_box(c2)?);
++                let data = self
++                    .opts
++                    .compute_aux_tree_data
++                    .then_some((AuxDataType::CurveData, CurveSpanRef::Parent(aux_index)));
++                let id = tree.add_span_node(Some([c1, c2]), bbox, data, NodeGeomType::None);
++                tree.set_parent(c1, id)?;
++                tree.set_parent(c2, id)?;
+                 next.push(id);
+ 
+                 // When asked, build up parent node auxiliary data
+                 if self.opts.compute_aux_tree_data {
+                     let parent_index = aux_index;
+                     aux_index += 1;
+-                    {
+-                        let node = tree.node_mut(id)?;
+-                        node.aux_type = AuxDataType::CurveData;
+-                        node.data = NodeData::Curve(CurveSpanRef::Parent(parent_index));
+-                    }
+-                    let left_ref = curve_ref(&tree, c1)?;
+-                    let right_ref = curve_ref(&tree, c2)?;
++                    let left_ref = tree.span_ref(c1)?;
++                    let right_ref = tree.span_ref(c2)?;
+                     let left = self.aux_of(left_ref)?;
+                     let right = self.aux_of(right_ref)?;
+                     let mut parent = self
+@@ -1240,9 +1368,7 @@ impl<O: Copy + PartialEq> CurveCache<O> {
+                         }
+ 
+                         if pass {
+-                            let node = tree.node_mut(id)?;
+-                            node.child1 = None;
+-                            node.child2 = None;
++                            tree.cut_children(id)?;
+                         }
+                     }
+                 }
+@@ -1259,7 +1385,7 @@ impl<O: Copy + PartialEq> CurveCache<O> {
+         }
+ 
+         // store the root node
+-        tree.set_top_node(curr.first().copied());
++        tree.set_top(curr.first().copied());
+ 
+         // the end points GetEnds evaluates, for the tree's readers
+         for s in &mut self.spans {
+@@ -1271,11 +1397,7 @@ impl<O: Copy + PartialEq> CurveCache<O> {
+             p.ends = [a, b];
+         }
+ 
+-        let spans = core::mem::take(&mut self.spans);
+-        let parents = core::mem::take(&mut self.parents);
+-        tree.set_curve_data(spans, parents, self.curve_handle);
+-        self.tree = Some(tree);
+-        Ok(())
++        Ok(true)
+     }
+ 
+     /// Sets a parent's data from its children (`sm_ComputeParentData`): every
+diff --git a/src/intersect/curve_class/p2.rs b/src/intersect/curve_class/p2.rs
+index 2114460..33498f0 100644
+--- a/src/intersect/curve_class/p2.rs
++++ b/src/intersect/curve_class/p2.rs
+@@ -88,7 +88,7 @@ use crate::error::intersect::IntersectFailure;
+ use crate::error::{ignore_status, ignored, Failure, Result, SolidError, SM_ERR};
+ use crate::geom::extent1d::Extent1d;
+ use crate::geom::global_solver::SolverOperation;
+-use crate::geom::solution_array::{Solution, SolutionType};
++use crate::geom::solution_array::{Solution, SolutionEnd, SolutionType};
+ use crate::geom::tol::{
+     ang_tol_rad, are_parallel, are_perpendicular, are_same, eff_zero, scaled_zero_sq_of,
+     xsect_tol_3d_from_zones, zone_tol3d, ScaledZero, UNINIT_TOL, ZONE_TOL_3D,
+@@ -1024,16 +1024,31 @@ pub fn refine_cci_to_surfaces_mut<O: ClassObject, G: ClassGeometryMut<O>, S: Cop
+         sss_point,
+         recursion_count,
+     )?;
+-    let Some(large_gap) = large_gap else {
++    let Some((large_gap, emate)) = large_gap else {
+         return Ok(out);
+     };
+-    refine_large_gap(k, geometry, classification, solution, edge, out, large_gap)
++    // a Boolean mate in another B-rep would need both B-reps lent at once
++    if let Some(m) = emate {
++        let (eb, _) = super::p7::edge_of(&*geometry, edge, "SmEdge::GetCurve")?;
++        let (mb, _) = super::p7::edge_of(&*geometry, m, "SmEdge::GetCurve")?;
++        if !core::ptr::eq(eb, mb) {
++            return Err(mutable_gap("SmBrep mutable owning context (sm_RefineCCIToSurfaces, Boolean mate in another B-rep)"));
++        }
++    }
++    let mut site = GapSite {
++        geometry,
++        classification,
++        solution,
++        edge,
++        emate,
++    };
++    refine_large_gap(k, &mut site, out, large_gap)
+ }
+ 
+ /// The state `sm_RefineCCIToSurfaces` carries into its large-gap part, owned (the
+ /// surfaces and UV trim curves are copies, since the part edits the B-rep they live
+ /// in; `ids` tells the surfaces apart as upstream's `SmSurface*` comparisons do).
+-struct LargeGap<O> {
++struct LargeGap {
+     /// `pSrcCurvePt3d`, `sEdgeCurvePoint`.
+     src_curve_pt: Point3,
+     edge_curve_pt: Point3,
+@@ -1046,8 +1061,6 @@ struct LargeGap<O> {
+     edge_surface_gap: f64,
+     /// `sUVPoints`.
+     uv_points: Vec<Point2>,
+-    /// `pEMate`.
+-    emate: Option<O>,
+     /// `sSurfaces`, with the identity of each (the index of its first occurrence).
+     surfaces: Vec<Surface>,
+     ids: Vec<usize>,
+@@ -1058,7 +1071,8 @@ struct LargeGap<O> {
+ }
+ 
+ /// `sm_RefineCCIToSurfaces` up to its large-gap part: the output with nothing changed,
+-/// and the large-gap state when the gaps are large.
++/// and the large-gap state with the edge's Boolean mate (`pEMate`) when the gaps are
++/// large.
+ fn refine_head<O: ClassObject, S: Copy>(
+     k: &Kernel,
+     geometry: &impl ClassGeometry<O>,
+@@ -1067,7 +1081,7 @@ fn refine_head<O: ClassObject, S: Copy>(
+     edge: O,
+     sss_point: Point3,
+     recursion_count: u64,
+-) -> Result<(RefineCci, Option<LargeGap<O>>)> {
++) -> Result<(RefineCci, Option<(LargeGap, Option<O>)>)> {
+     // init outputs
+     let out = RefineCci {
+         sss_point_flag: false,
+@@ -1152,14 +1166,13 @@ fn refine_head<O: ClassObject, S: Copy>(
+         curve_surface_gap: gaps.curve_surface_gap,
+         edge_surface_gap: gaps.edge_surface_gap,
+         uv_points: gaps.uv_points,
+-        emate: cci.emate,
+         surfaces: cci.surfaces.iter().map(|s| (*s).clone()).collect(),
+         ids,
+         edgeuses: cci.edgeuses,
+         uv_curves: cci.uv_curves.iter().map(|c| c.cloned()).collect(),
+         edge_surface_count: cci.edge_surface_count,
+     };
+-    Ok((out, Some(large_gap)))
++    Ok((out, Some((large_gap, cci.emate))))
+ }
+ 
+ /// `SM_TOL_LINE double dTripleProdLim` of part 2a.
+@@ -1397,7 +1410,7 @@ fn tail_after_apply<O: ClassObject, G: ClassGeometryMut<O>>(
+     classification: &mut CurveClassification<O>,
+     edge: O,
+     modified: Modified,
+-    st: &mut LargeGap<O>,
++    st: &mut LargeGap,
+ ) -> Result<(Curve, Curve)> {
+     let src_curve = classification.curve_geometry(&*geometry)?.clone();
+     let edge_curve = tail_edge_curve(&*geometry, edge)?;
+@@ -1426,39 +1439,176 @@ fn tail_after_apply<O: ClassObject, G: ClassGeometryMut<O>>(
+     Ok((src_curve, edge_curve))
+ }
+ 
++/// What the large-gap part reads and edits of its caller: the edge, the classification,
++/// the solution and the B-rep behind them. [`refine_large_gap`] reaches them only through
++/// this, so it is compiled once and not again for every handle and adapter type.
++trait LargeGapSite {
++    /// The classification curve, copied.
++    fn src_curve(&self) -> Result<Curve>;
++    /// `pEdge->GetCurve()`, copied.
++    fn edge_curve(&self) -> Result<Curve>;
++    /// `pEdge->GetInterval()`.
++    fn edge_interval(&self) -> Result<Extent1d>;
++    /// The classification's interval.
++    fn class_interval(&self) -> Extent1d;
++    /// Whether `surface` is owned by a face of the edge.
++    fn on_face_of_edge(&self, surface: &Surface) -> Result<bool>;
++    /// The start of the solution.
++    fn start(&self) -> &SolutionEnd;
++    /// The start of the solution, for an edit.
++    fn start_mut(&mut self) -> &mut SolutionEnd;
++    /// [`tail_apply`] (with the edge and its mate when `with_edge`), then
++    /// [`tail_after_apply`]: the classification and edge curves after the edits.
++    fn apply(
++        &mut self,
++        k: &Kernel,
++        with_curve: bool,
++        with_edge: bool,
++        surfaces: [(&Surface, Point2); 4],
++        out: &mut RefineCci,
++        st: &mut LargeGap,
++    ) -> Result<(Curve, Curve)>;
++    /// `sm_GetCCISurfaceGaps` over the copied surfaces and the current UV curve list.
++    fn gaps(
++        &self,
++        k: &Kernel,
++        class_curve_point: Point3,
++        edge_curve_point: Point3,
++        surfaces: &[&Surface],
++        uv_curves: &[Option<&Curve>],
++        edge_surface_count: usize,
++    ) -> Result<super::p1::CciSurfaceGaps>;
++    /// `sm_RefineCCIToSurfaces` again, from `out`'s point and recursion count.
++    fn refine_again(&mut self, k: &Kernel, out: &RefineCci) -> Result<RefineCci>;
++}
++
++/// The caller of [`refine_large_gap`].
++struct GapSite<'a, O, G, S> {
++    geometry: &'a mut G,
++    classification: &'a mut CurveClassification<O>,
++    solution: &'a mut Solution<S>,
++    edge: O,
++    /// `pEMate`.
++    emate: Option<O>,
++}
++
++impl<O: ClassObject, G: ClassGeometryMut<O>, S: Copy> LargeGapSite for GapSite<'_, O, G, S> {
++    fn src_curve(&self) -> Result<Curve> {
++        Ok(self.classification.curve_geometry(&*self.geometry)?.clone())
++    }
++    fn edge_curve(&self) -> Result<Curve> {
++        tail_edge_curve(&*self.geometry, self.edge)
++    }
++    fn edge_interval(&self) -> Result<Extent1d> {
++        tail_edge_interval(&*self.geometry, self.edge)
++    }
++    fn class_interval(&self) -> Extent1d {
++        self.classification.interval()
++    }
++    fn on_face_of_edge(&self, surface: &Surface) -> Result<bool> {
++        let (eb, e) = super::p7::edge_of(&*self.geometry, self.edge, "SmEdge::GetFaces")?;
++        edge_face_owns(eb, e, surface)
++    }
++    fn start(&self) -> &SolutionEnd {
++        &self.solution.start
++    }
++    fn start_mut(&mut self) -> &mut SolutionEnd {
++        &mut self.solution.start
++    }
++    fn apply(
++        &mut self,
++        k: &Kernel,
++        with_curve: bool,
++        with_edge: bool,
++        surfaces: [(&Surface, Point2); 4],
++        out: &mut RefineCci,
++        st: &mut LargeGap,
++    ) -> Result<(Curve, Curve)> {
++        let modified = tail_apply(
++            k,
++            self.geometry,
++            self.classification,
++            with_curve,
++            with_edge.then_some(self.edge),
++            if with_edge { self.emate } else { None },
++            surfaces,
++            self.solution,
++            out,
++        )?;
++        tail_after_apply(self.geometry, self.classification, self.edge, modified, st)
++    }
++    fn gaps(
++        &self,
++        k: &Kernel,
++        class_curve_point: Point3,
++        edge_curve_point: Point3,
++        surfaces: &[&Surface],
++        uv_curves: &[Option<&Curve>],
++        edge_surface_count: usize,
++    ) -> Result<super::p1::CciSurfaceGaps> {
++        super::p1::get_cci_surface_gaps(
++            k,
++            class_curve_point,
++            edge_curve_point,
++            self.solution,
++            surfaces,
++            uv_curves,
++            edge_surface_count,
++        )
++    }
++    fn refine_again(&mut self, k: &Kernel, out: &RefineCci) -> Result<RefineCci> {
++        refine_cci_to_surfaces_mut(
++            k,
++            self.geometry,
++            self.classification,
++            self.solution,
++            self.edge,
++            out.sss_point,
++            out.recursion_count,
++        )
++    }
++}
++
++/// Whether a face of edge `e` of `b` owns `surface` ([`is_owned_by_face`]).
++fn edge_face_owns(b: &Brep, e: crate::topology::EdgeId, surface: &Surface) -> Result<bool> {
++    for f in crate::topology::edge::faces(b, e, None)? {
++        if is_owned_by_face(b, f, surface) {
++            return Ok(true);
++        }
++    }
++    Ok(false)
++}
++
+ /// `SER(pSrcCurve3d->LocalCurveIntersect(..))` and the solution update after it:
+ /// `false` for a failing status (upstream returns it; every caller ignores it).
+-#[allow(clippy::too_many_arguments)]
+-fn tail_curve_curve<O: ClassObject, S: Copy>(
++fn tail_curve_curve(
+     k: &Kernel,
+-    geometry: &impl ClassGeometry<O>,
+-    classification: &CurveClassification<O>,
+-    edge: O,
++    site: &mut dyn LargeGapSite,
+     src_curve: &Curve,
+     edge_curve: &Curve,
+     xsect_tol_3d: f64,
+-    solution: &mut Solution<S>,
+     out: &mut RefineCci,
+ ) -> Result<bool> {
+-    let edge_interval = tail_edge_interval(geometry, edge)?;
++    let edge_interval = site.edge_interval()?;
+     let r = ignored(crate::curve::curve::p3::local_curve_intersect(
+         k,
+         src_curve,
+-        &classification.interval(),
++        &site.class_interval(),
+         edge_curve,
+         &edge_interval,
+         xsect_tol_3d,
+-        solution.start.param(0)?,
+-        solution.start.param(1)?,
++        site.start().param(0)?,
++        site.start().param(1)?,
+     ))?;
+     let Some(r) = r else {
+         return Ok(false);
+     };
+     if let Some(ci) = r {
+         out.deviation = ci.deviation;
+-        solution.start.solution_value = ci.deviation;
+-        *solution.start.param_mut(0)? = ci.my_param;
+-        *solution.start.param_mut(1)? = ci.other_param;
++        let start = site.start_mut();
++        start.solution_value = ci.deviation;
++        *start.param_mut(0)? = ci.my_param;
++        *start.param_mut(1)? = ci.other_param;
+     }
+     // (else upstream only warns: refined curve/edge intersection failed)
+     Ok(true)
+@@ -1495,24 +1645,12 @@ fn mutable_gap(upstream: &'static str) -> SolidError {
+ 
+ /// Part 2 of `sm_RefineCCIToSurfaces` (Fix Large Gaps), over the mutable adapter.
+ #[allow(clippy::too_many_lines)]
+-fn refine_large_gap<O: ClassObject, G: ClassGeometryMut<O>, S: Copy>(
++fn refine_large_gap(
+     k: &Kernel,
+-    geometry: &mut G,
+-    classification: &mut CurveClassification<O>,
+-    solution: &mut Solution<S>,
+-    edge: O,
++    site: &mut dyn LargeGapSite,
+     mut out: RefineCci,
+-    mut st: LargeGap<O>,
++    mut st: LargeGap,
+ ) -> Result<RefineCci> {
+-    // a Boolean mate in another B-rep would need both B-reps lent at once
+-    if let Some(m) = st.emate {
+-        let (eb, _) = super::p7::edge_of(&*geometry, edge, "SmEdge::GetCurve")?;
+-        let (mb, _) = super::p7::edge_of(&*geometry, m, "SmEdge::GetCurve")?;
+-        if !core::ptr::eq(eb, mb) {
+-            return Err(mutable_gap("SmBrep mutable owning context (sm_RefineCCIToSurfaces, Boolean mate in another B-rep)"));
+-        }
+-    }
+-
+     // locals (OLDTOL: dThisAngTolRad = 6 * GetAngTolRad(), sScaledZero = GetEffZero())
+     let this_ang_tol_rad = 6.0 * ang_tol_rad();
+     let scaled_zero = eff_zero();
+@@ -1522,8 +1660,8 @@ fn refine_large_gap<O: ClassObject, G: ClassGeometryMut<O>, S: Copy>(
+     let edge_curve_pt = st.edge_curve_pt;
+     let (curve_edge_gap, curve_surface_gap, edge_surface_gap) =
+         (st.curve_edge_gap, st.curve_surface_gap, st.edge_surface_gap);
+-    let mut src_curve = classification.curve_geometry(&*geometry)?.clone();
+-    let mut edge_curve = tail_edge_curve(&*geometry, edge)?;
++    let mut src_curve = site.src_curve()?;
++    let mut edge_curve = site.edge_curve()?;
+     let mut new_class_curve_point = Vec3::UNDEF;
+     let mut new_edge_curve_point = Vec3::UNDEF;
+ 
+@@ -1653,23 +1791,19 @@ fn refine_large_gap<O: ClassObject, G: ClassGeometryMut<O>, S: Copy>(
+             } else {
+                 uv_point2
+             };
+-            let modified = tail_apply(
++            site.apply(
+                 k,
+-                geometry,
+-                classification,
+                 true,
+-                Some(edge),
+-                st.emate,
++                true,
+                 [
+                     (surface1, uv_point1),
+                     (surface2, uv_point2),
+                     (surf, uv_point3),
+                     (e_surface_shared, uv_point4),
+                 ],
+-                solution,
+                 &mut out,
++                &mut st,
+             )?;
+-            tail_after_apply(geometry, classification, edge, modified, &mut st)?;
+             return Ok(out);
+         }
+     }
+@@ -1683,7 +1817,7 @@ fn refine_large_gap<O: ClassObject, G: ClassGeometryMut<O>, S: Copy>(
+         let uv_unique = entry(&st.uv_points, e_surface_unique_ix)?;
+         let mut found: Option<(f64, Point2)> = None;
+         if defined(uv_unique) {
+-            let crv_pt_tan = crv_eval_1(k, &src_curve, solution.start.param(0)?, false)?;
++            let crv_pt_tan = crv_eval_1(k, &src_curve, site.start().param(0)?, false)?;
+             let tan = entry(&crv_pt_tan, 1)?.unitize_or_z();
+             let srf_norm = normal_or_undef(k, e_surface_unique, uv_unique)?;
+             if !are_perpendicular(tan, srf_norm, Some(this_ang_tol_rad)) {
+@@ -1694,7 +1828,7 @@ fn refine_large_gap<O: ClassObject, G: ClassGeometryMut<O>, S: Copy>(
+                     &src_curve.natural_interval(),
+                     xsect_tol_3d, /* was 1.0, too big [B254] */
+                     uv_unique,
+-                    solution.start.param(0)?,
++                    site.start().param(0)?,
+                 ))?
+                 .flatten()
+                 .map(|ci| (ci.t, ci.uv));
+@@ -1732,9 +1866,9 @@ fn refine_large_gap<O: ClassObject, G: ClassGeometryMut<O>, S: Copy>(
+             }
+             let gaps = new_gaps(
+                 k,
++                &*site,
+                 new_class_curve_point,
+                 new_edge_curve_point,
+-                solution,
+                 &surfaces,
+                 &st,
+             )?;
+@@ -1747,7 +1881,7 @@ fn refine_large_gap<O: ClassObject, G: ClassGeometryMut<O>, S: Copy>(
+                 let mut pt_was_refined = gaps.edge_surface_gap < EFF_ZERO;
+                 let mut move_dist = 0.0;
+                 if !pt_was_refined && id(e_surface_unique_ix)? != id(e_surface_shared_ix)? {
+-                    let pv = crv_eval_1(k, &edge_curve, solution.start.param(1)?, true)?;
++                    let pv = crv_eval_1(k, &edge_curve, site.start().param(1)?, true)?;
+                     let mut degenerate = false;
+                     let crv_tan = entry(&pv, 1)?.unitize_or_z();
+                     let uv_shared = entry(&st.uv_points, e_surface_shared_ix)?;
+@@ -1785,11 +1919,11 @@ fn refine_large_gap<O: ClassObject, G: ClassGeometryMut<O>, S: Copy>(
+                     if move_dist > 1.5 * edge_surface_gap {
+                         let drop = ignored(edge_curve.local_point_solve::<NoObject>(
+                             k,
+-                            &tail_edge_interval(&*geometry, edge)?,
++                            &site.edge_interval()?,
+                             SolverOperation::Minimize,
+                             new_edge_curve_point,
+                             &PointSolveOptions::default(),
+-                            solution.start.param(1)?,
++                            site.start().param(1)?,
+                         ))?;
+                         if let Some((true, sol)) = drop {
+                             move_dist = sol.start.solution_value;
+@@ -1804,30 +1938,15 @@ fn refine_large_gap<O: ClassObject, G: ClassGeometryMut<O>, S: Copy>(
+                         (e_surface_unique, uvp(e_surface_unique_ix)?),
+                         (e_surface_shared, uvp(e_surface_shared_ix)?),
+                     ];
+-                    let modified = tail_apply(
++                    let (src, edg) = site.apply(
+                         k,
+-                        geometry,
+-                        classification,
+                         false,
+-                        Some(edge),
+-                        st.emate,
++                        true,
+                         args,
+-                        solution,
+-                        &mut out,
+-                    )?;
+-                    let (src, edg) =
+-                        tail_after_apply(geometry, classification, edge, modified, &mut st)?;
+-                    tail_curve_curve(
+-                        k,
+-                        &*geometry,
+-                        classification,
+-                        edge,
+-                        &src,
+-                        &edg,
+-                        xsect_tol_3d,
+-                        solution,
+                         &mut out,
++                        &mut st,
+                     )?;
++                    tail_curve_curve(k, site, &src, &edg, xsect_tol_3d, &mut out)?;
+                     return Ok(out);
+                 }
+             }
+@@ -1841,21 +1960,12 @@ fn refine_large_gap<O: ClassObject, G: ClassGeometryMut<O>, S: Copy>(
+         let c_surface_shared_ix = 1 - c_surface_unique_ix;
+         let c_surface_unique = srf(c_surface_unique_ix)?;
+         let c_surface_shared = srf(c_surface_shared_ix)?;
+-        let mut is_edge_of_face = false;
+-        {
+-            let (eb, e) = super::p7::edge_of(&*geometry, edge, "SmEdge::GetFaces")?;
+-            for f in crate::topology::edge::faces(eb, e, None)? {
+-                if is_owned_by_face(eb, f, c_surface_unique) {
+-                    is_edge_of_face = true;
+-                    break;
+-                }
+-            }
+-        }
++        let is_edge_of_face = site.on_face_of_edge(c_surface_unique)?;
+         let mut found: Option<(f64, Point2)> = None;
+         if !is_edge_of_face {
+             let uv_unique = entry(&st.uv_points, c_surface_unique_ix)?;
+             if defined(uv_unique) {
+-                let crv_pt_tan = crv_eval_1(k, &edge_curve, solution.start.param(1)?, false)?;
++                let crv_pt_tan = crv_eval_1(k, &edge_curve, site.start().param(1)?, false)?;
+                 let tan = entry(&crv_pt_tan, 1)?.unitize_or_z();
+                 let srf_norm = normal_or_undef(k, c_surface_unique, uv_unique)?;
+                 if !are_perpendicular(tan, srf_norm, Some(this_ang_tol_rad)) {
+@@ -1866,7 +1976,7 @@ fn refine_large_gap<O: ClassObject, G: ClassGeometryMut<O>, S: Copy>(
+                         &edge_curve.natural_interval(),
+                         xsect_tol_3d, /* was 1.0 , which is too big [B254] */
+                         uv_unique,
+-                        solution.start.param(1)?,
++                        site.start().param(1)?,
+                     ))?
+                     .flatten()
+                     .map(|ci| (ci.t, ci.uv));
+@@ -1905,9 +2015,9 @@ fn refine_large_gap<O: ClassObject, G: ClassGeometryMut<O>, S: Copy>(
+             }
+             let gaps = new_gaps(
+                 k,
++                &*site,
+                 new_class_curve_point,
+                 new_edge_curve_point,
+-                solution,
+                 &surfaces,
+                 &st,
+             )?;
+@@ -1920,7 +2030,7 @@ fn refine_large_gap<O: ClassObject, G: ClassGeometryMut<O>, S: Copy>(
+                 let mut pt_was_refined = gaps.curve_surface_gap < EFF_ZERO;
+                 if !pt_was_refined {
+                     // (upstream evaluates the classification curve at the edge parameter)
+-                    let pv3d = crv_eval_1(k, &src_curve, solution.start.param(1)?, true)?;
++                    let pv3d = crv_eval_1(k, &src_curve, site.start().param(1)?, true)?;
+                     let uvs;
+                     (pt_was_refined, uvs) = refine_on_pair(
+                         k,
+@@ -1941,30 +2051,15 @@ fn refine_large_gap<O: ClassObject, G: ClassGeometryMut<O>, S: Copy>(
+                         (e_surface_unique, uvp(e_surface_unique_ix)?),
+                         (e_surface_shared, uvp(e_surface_shared_ix)?),
+                     ];
+-                    let modified = tail_apply(
++                    let (src, edg) = site.apply(
+                         k,
+-                        geometry,
+-                        classification,
+                         true,
+-                        None,
+-                        None,
++                        false,
+                         args,
+-                        solution,
+-                        &mut out,
+-                    )?;
+-                    let (src, edg) =
+-                        tail_after_apply(geometry, classification, edge, modified, &mut st)?;
+-                    tail_curve_curve(
+-                        k,
+-                        &*geometry,
+-                        classification,
+-                        edge,
+-                        &src,
+-                        &edg,
+-                        xsect_tol_3d,
+-                        solution,
+                         &mut out,
++                        &mut st,
+                     )?;
++                    tail_curve_curve(k, site, &src, &edg, xsect_tol_3d, &mut out)?;
+                     return Ok(out);
+                 }
+             }
+@@ -1972,8 +2067,8 @@ fn refine_large_gap<O: ClassObject, G: ClassGeometryMut<O>, S: Copy>(
+     }
+ 
+     // Part 2d - refine the point on both surface pairs
+-    let pv3d_1 = crv_eval_1(k, &src_curve, solution.start.param(0)?, true)?;
+-    let pv3d_2 = crv_eval_1(k, &edge_curve, solution.start.param(1)?, true)?;
++    let pv3d_1 = crv_eval_1(k, &src_curve, site.start().param(0)?, true)?;
++    let pv3d_2 = crv_eval_1(k, &edge_curve, site.start().param(1)?, true)?;
+     let mut pt_was_refined1 = false;
+     let mut pt_was_refined2 = false;
+     let mut uv1s = [Point2::UNDEF; 2];
+@@ -2046,42 +2141,28 @@ fn refine_large_gap<O: ClassObject, G: ClassGeometryMut<O>, S: Copy>(
+         }
+     }
+     if pt_was_refined1 || pt_was_refined2 {
+-        let modified = tail_apply(
++        let (src, edg) = site.apply(
+             k,
+-            geometry,
+-            classification,
+             pt_was_refined1,
+-            pt_was_refined2.then_some(edge),
+-            if pt_was_refined2 { st.emate } else { None },
++            pt_was_refined2,
+             [
+                 (surface1, uv1s[0]),
+                 (surface2, uv1s[1]),
+                 (e_surface_unique, uv2s[0]),
+                 (e_surface_shared, uv2s[1]),
+             ],
+-            solution,
+             &mut out,
++            &mut st,
+         )?;
+-        let (src, edg) = tail_after_apply(geometry, classification, edge, modified, &mut st)?;
+         src_curve = src;
+         edge_curve = edg;
+-        if !tail_curve_curve(
+-            k,
+-            &*geometry,
+-            classification,
+-            edge,
+-            &src_curve,
+-            &edge_curve,
+-            xsect_tol_3d,
+-            solution,
+-            &mut out,
+-        )? {
++        if !tail_curve_curve(k, site, &src_curve, &edge_curve, xsect_tol_3d, &mut out)? {
+             return Ok(out);
+         }
+-        if let Some(p) = ignored(src_curve.evaluate_point(k, solution.start.param(0)?))? {
++        if let Some(p) = ignored(src_curve.evaluate_point(k, site.start().param(0)?))? {
+             new_class_curve_point = p;
+         }
+-        if let Some(p) = ignored(edge_curve.evaluate_point(k, solution.start.param(1)?))? {
++        if let Some(p) = ignored(edge_curve.evaluate_point(k, site.start().param(1)?))? {
+             new_edge_curve_point = p;
+         }
+         let new_edge_curve_gap = new_edge_curve_point.distance_squared(edge_curve_pt);
+@@ -2093,9 +2174,9 @@ fn refine_large_gap<O: ClassObject, G: ClassGeometryMut<O>, S: Copy>(
+         }
+         let gaps = new_gaps(
+             k,
++            &*site,
+             new_class_curve_point,
+             new_edge_curve_point,
+-            solution,
+             &surfaces,
+             &st,
+         )?;
+@@ -2106,15 +2187,7 @@ fn refine_large_gap<O: ClassObject, G: ClassGeometryMut<O>, S: Copy>(
+         {
+             // the recursion resets bSSSPointFlag and dDeviation and shares the counter
+             // (input-bounded: at most MAX_REFINE_RECURSION levels)
+-            out = refine_cci_to_surfaces_mut(
+-                k,
+-                geometry,
+-                classification,
+-                solution,
+-                edge,
+-                out.sss_point,
+-                out.recursion_count,
+-            )?;
++            out = site.refine_again(k, &out)?;
+         }
+     }
+     Ok(out)
+@@ -2122,21 +2195,20 @@ fn refine_large_gap<O: ClassObject, G: ClassGeometryMut<O>, S: Copy>(
+ 
+ /// `sm_GetCCISurfaceGaps` of the large-gap part over its copied surfaces and its
+ /// current UV curve list.
+-fn new_gaps<O, S: Copy>(
++fn new_gaps(
+     k: &Kernel,
++    site: &dyn LargeGapSite,
+     class_curve_point: Point3,
+     edge_curve_point: Point3,
+-    solution: &Solution<S>,
+     surfaces: &[Surface],
+-    st: &LargeGap<O>,
++    st: &LargeGap,
+ ) -> Result<super::p1::CciSurfaceGaps> {
+     let srfs: Vec<&Surface> = surfaces.iter().collect();
+     let uvs: Vec<Option<&Curve>> = st.uv_curves.iter().map(Option::as_ref).collect();
+-    super::p1::get_cci_surface_gaps(
++    site.gaps(
+         k,
+         class_curve_point,
+         edge_curve_point,
+-        solution,
+         &srfs,
+         &uvs,
+         st.edge_surface_count,
+diff --git a/src/intersect/curve_class/p5.rs b/src/intersect/curve_class/p5.rs
+index 16cc2df..b627d70 100644
+--- a/src/intersect/curve_class/p5.rs
++++ b/src/intersect/curve_class/p5.rs
+@@ -57,7 +57,8 @@
+ //! The differential runner's face zone tolerance of zero is not compared against C++.
+ 
+ use super::p1::{
+-    missing_defect, out_of_bounds, set_xsect_curve_through_point, EDGE_NO_VERTEX, EVAL_1ST,
++    missing_defect, out_of_bounds, set_xsect_curve_through_point, SourceReach, EDGE_NO_VERTEX,
++    EVAL_1ST,
+ };
+ use super::p2::{refine_cci_to_surfaces_in, refine_cci_to_surfaces_mut, RefineCci};
+ use super::p6::{
+@@ -75,7 +76,7 @@ use crate::geom::extent1d::Extent1d;
+ use crate::geom::extent3d::Extent3d;
+ use crate::geom::global_solver::{SolutionRequested, SolverOperation};
+ use crate::geom::solution_array::{
+-    ObjectKind, Solution, SolutionArray, SolutionObject, SolutionType,
++    Solution, SolutionArray, SolutionEnd, SolutionType,
+ };
+ use crate::geom::tol::{
+     map_to_1d_on_curve, xsect_tol3d, xsect_tol_3d_from_zones, ANG_TOL_DEG, USE_DEFAULT,
+@@ -90,7 +91,7 @@ use crate::nurbs::b_spline_curve::BoundingBoxRequest;
+ use crate::nurbs::b_spline_curve_n_lib::TrimMode;
+ use crate::nurbs::math::NOW;
+ use crate::surface::surface::{Surface, SurfaceKind};
+-use crate::topology::Brep;
++use crate::topology::{Brep, VertexId};
+ use crate::EntityRef;
+ 
+ /// Mutable access to what classification handles name, for the edits upstream makes
+@@ -233,14 +234,7 @@ impl<O: ClassObject, G: ClassGeometryMut<O>> Access<O> for Mutable<'_, G> {
+     }
+ }
+ 
+-#[derive(Clone, Copy, PartialEq)]
+-struct NoObject;
+-impl SolutionObject for NoObject {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Curve
+-    }
+-}
+-
++use crate::surface::surface::p4::NoObject;
+ #[derive(Clone, Copy)]
+ enum PairLink {
+     Metadata,
+@@ -2127,14 +2121,197 @@ fn edge_end_vertex_snap<O: ClassObject>(
+     source_zone: f64,
+     xsect_tol: f64,
+ ) -> Result<bool> {
+-    let geometry = access.geometry();
+-    let edge_curve = super::p3::edge_curve(geometry, edge)?
+-        .ok_or(SolidError::invalid_input(OP, "edge without a curve"))?;
+-    let param = sol.start.param(1)?;
+-    let edge_dom = super::p3::edge_interval(geometry, edge)?;
+-    let (eb, e) = super::p7::edge_of(geometry, edge, "SmEdge::GetStartVertex")?;
+-    let start_vertex = crate::topology::edge::start_vertex(eb, e)?;
+-    let edge_zone = object_zone_tol_3d(k, geometry, Some(edge))?;
++    let mut site = SnapSite {
++        access,
++        classification,
++        edge,
++        vertex: None,
++    };
++    snap_to_edge_end(k, &mut site, &sol.start, source_zone, xsect_tol)
++}
++
++/// What the vertex check reads and edits of its caller: the edge, the classification and
++/// the vertex at the end being checked. [`snap_to_edge_end`] reaches them only through
++/// this, so it is compiled once and not again for every handle and adapter type.
++trait EdgeEndSite {
++    /// `pEdge->GetCurve()`.
++    fn edge_curve(&self) -> Result<&Curve>;
++    /// `pEdge->GetInterval()`.
++    fn edge_interval(&self) -> Result<Extent1d>;
++    /// The zone tolerance of the edge.
++    fn edge_zone(&self, k: &Kernel) -> Result<f64>;
++    /// `pEdge->GetStartVertex()`.
++    fn start_vertex(&self) -> Result<Option<VertexId>>;
++    /// Makes the edge's vertex at one end the vertex being checked: its zone tolerance.
++    /// The end is `start` (`pEdge->GetStartVertex()`), or with `other` the vertex across
++    /// from it (`pEdge->GetOtherVertex(start)`).
++    fn enter_vertex(&mut self, k: &Kernel, start: Option<VertexId>, other: bool) -> Result<f64>;
++    /// Raises the vertex's tolerance to `tol` when the classification allows it.
++    fn raise_vertex(&mut self, tol: f64) -> Result<()>;
++    /// The classification curve.
++    fn source(&self) -> Result<&Curve>;
++    /// The vertex's point.
++    fn vertex_point(&self) -> Result<Point3>;
++    /// Whether the vertex is a pole of the classification's face.
++    fn at_pole(&self) -> Result<bool>;
++    /// The surface of the classification's face.
++    fn face_surface(&self) -> Option<&Surface>;
++    /// [`CurveClassification::source_reach_at_point`].
++    fn source_reach(&self, k: &Kernel, working: &Curve, point: Point3) -> Result<SourceReach>;
++    /// Whether a native support excludes the vertex as a periodic trim's witness.
++    fn excluded(&self, k: &Kernel, source: &Curve, zones: [f64; 2]) -> Result<bool>;
++    /// Whether a point at `s0` would make a sub-tolerance interval of `source` with both
++    /// ends at the vertex.
++    fn closes_short_interval(&self, k: &Kernel, source: &Curve, s0: f64) -> Result<bool>;
++    /// Inserts the vertex classification of a solution at `param` with deviation `gap`.
++    fn insert_vertex(&mut self, k: &Kernel, param: f64, gap: f64, source_zone: f64) -> Result<()>;
++}
++
++/// The caller of [`snap_to_edge_end`].
++struct SnapSite<'a, O, A> {
++    access: &'a mut A,
++    classification: &'a mut CurveClassification<O>,
++    edge: O,
++    /// The vertex being checked, once entered.
++    vertex: Option<O>,
++}
++
++impl<O: ClassObject, A: Access<O>> SnapSite<'_, O, A> {
++    fn vertex(&self) -> Result<O> {
++        self.vertex
++            .ok_or(SolidError::invalid_input(OP, "vertex without handle"))
++    }
++}
++
++impl<O: ClassObject, A: Access<O>> EdgeEndSite for SnapSite<'_, O, A> {
++    fn edge_curve(&self) -> Result<&Curve> {
++        super::p3::edge_curve(self.access.geometry(), self.edge)?
++            .ok_or(SolidError::invalid_input(OP, "edge without a curve"))
++    }
++    fn edge_interval(&self) -> Result<Extent1d> {
++        super::p3::edge_interval(self.access.geometry(), self.edge)
++    }
++    fn edge_zone(&self, k: &Kernel) -> Result<f64> {
++        object_zone_tol_3d(k, self.access.geometry(), Some(self.edge))
++    }
++    fn start_vertex(&self) -> Result<Option<VertexId>> {
++        let geometry = self.access.geometry();
++        let (eb, e) = super::p7::edge_of(geometry, self.edge, "SmEdge::GetStartVertex")?;
++        crate::topology::edge::start_vertex(eb, e)
++    }
++    fn enter_vertex(&mut self, k: &Kernel, start: Option<VertexId>, other: bool) -> Result<f64> {
++        let geometry = self.access.geometry();
++        let (eb, e) = super::p7::edge_of(geometry, self.edge, "SmEdge::GetOtherVertex")?;
++        let vertex = if other {
++            crate::topology::edge::other_vertex(eb, e, start)?
++        } else {
++            start
++        };
++        let vertex = vertex.ok_or_else(|| missing_defect(OP, EDGE_NO_VERTEX))?;
++        let vtx = geometry
++            .topology_handle_in(eb, EntityRef::Vertex(vertex))
++            .ok_or(SolidError::invalid_input(OP, "vertex without handle"))?;
++        let zone = object_zone_tol_3d(k, geometry, Some(vtx))?;
++        self.vertex = Some(vtx);
++        Ok(zone)
++    }
++    fn raise_vertex(&mut self, tol: f64) -> Result<()> {
++        if self.classification.ok_to_set_tolerance() {
++            let vtx = self.vertex()?;
++            self.access.set_vertex_tolerance(vtx, tol)?;
++        }
++        Ok(())
++    }
++    fn source(&self) -> Result<&Curve> {
++        self.classification.curve_geometry(self.access.geometry())
++    }
++    fn vertex_point(&self) -> Result<Point3> {
++        super::p3::vertex_point(self.access.geometry(), self.vertex()?)
++    }
++    fn at_pole(&self) -> Result<bool> {
++        let face = self.classification.face();
++        Ok(!self.classification.face_known_seam_free()
++            && pole_of_face(self.access.geometry(), self.vertex()?, face)?)
++    }
++    fn face_surface(&self) -> Option<&Surface> {
++        let face = self.classification.face()?;
++        match self.access.geometry().topology_entity(face)? {
++            (fb, EntityRef::Face(face_id)) => fb.face(face_id).ok()?.surface.as_ref(),
++            _ => None,
++        }
++    }
++    fn source_reach(&self, k: &Kernel, working: &Curve, point: Point3) -> Result<SourceReach> {
++        self.classification
++            .source_reach_at_point(k, self.access.geometry(), working, point)
++    }
++    fn excluded(&self, k: &Kernel, source: &Curve, zones: [f64; 2]) -> Result<bool> {
++        let classification = &*self.classification;
++        if !classification.native_material_contacts() {
++            return Ok(false);
++        }
++        let Some(marker) = periodic_trim_witness(k, self.access.geometry(), self.vertex()?)?
++        else {
++            return Ok(false);
++        };
++        let [source_zone, vtx_zone] = zones;
++        Ok(
++            NativeSupport::curve(source, &classification.interval()).is_some_and(|support| {
++                marker.excluded_by(
++                    k,
++                    &support,
++                    source_zone,
++                    vtx_zone,
++                    classification.native_foreign_support(),
++                )
++            }),
++        )
++    }
++    fn closes_short_interval(&self, k: &Kernel, source: &Curve, s0: f64) -> Result<bool> {
++        let vtx = self.vertex()?;
++        let geometry = self.access.geometry();
++        let touches = self
++            .classification
++            .point_classifies_connected_to(geometry, &[vtx])?;
++        let vtx_zone = object_zone_tol_3d(k, geometry, Some(vtx))?;
++        let xsect_vtx_vtx = xsect_tol_3d_from_zones(k, vtx_zone, vtx_zone);
++        for touch in &touches {
++            let lo = if touch.param < s0 { touch.param } else { s0 };
++            let hi = if touch.param > s0 { touch.param } else { s0 };
++            if source
++                .approximate_length(k, &Extent1d::from_min_max(lo, hi), 3, false)?
++                .0
++                < xsect_vtx_vtx
++            {
++                return Ok(true);
++            }
++        }
++        Ok(false)
++    }
++    fn insert_vertex(&mut self, k: &Kernel, param: f64, gap: f64, source_zone: f64) -> Result<()> {
++        let mut pc = PointClassification::new(source_zone);
++        pc.set_class_object(PointClassType::Vertex, Some(self.vertex()?));
++        pc.set_gap_3d(gap);
++        pc.set_src_zone_tol_3d(source_zone);
++        pc.set_pre_snap_param(param);
++        self.classification
++            .insert_point_class(k, self.access.geometry(), &pc, param, BIG_DOUBLE, false)?;
++        Ok(())
++    }
++}
++
++/// [`edge_end_vertex_snap`] of the solution start `start` over its caller's `site`.
++fn snap_to_edge_end(
++    k: &Kernel,
++    site: &mut dyn EdgeEndSite,
++    start: &SolutionEnd,
++    source_zone: f64,
++    xsect_tol: f64,
++) -> Result<bool> {
++    let edge_curve = site.edge_curve()?;
++    let param = start.param(1)?;
++    let edge_dom = site.edge_interval()?;
++    let start_vertex = site.start_vertex()?;
++    let edge_zone = site.edge_zone(k)?;
+     let param_xsect_tol = map_to_1d_on_curve(k, xsect_tol, edge_dom.min(), edge_curve)?;
+ 
+     let near_start = (param - edge_dom.min()).abs() < param_xsect_tol
+@@ -2147,51 +2324,28 @@ fn edge_end_vertex_snap<O: ClassObject>(
+         if !near {
+             continue;
+         }
+-        let geometry = access.geometry();
+-        let (eb, e) = super::p7::edge_of(geometry, edge, "SmEdge::GetOtherVertex")?;
+-        let vertex = if at_end {
+-            crate::topology::edge::other_vertex(eb, e, start_vertex)?
+-        } else {
+-            start_vertex
+-        };
+-        let vertex = vertex.ok_or_else(|| missing_defect(OP, EDGE_NO_VERTEX))?;
+-        let vtx = geometry
+-            .topology_handle_in(eb, EntityRef::Vertex(vertex))
+-            .ok_or(SolidError::invalid_input(OP, "vertex without handle"))?;
+-        let mut vtx_zone = object_zone_tol_3d(k, geometry, Some(vtx))?;
++        let mut vtx_zone = site.enter_vertex(k, start_vertex, at_end)?;
+ 
+         if vtx_zone < edge_zone {
+-            if classification.ok_to_set_tolerance() {
+-                access.set_vertex_tolerance(vtx, edge_zone)?;
+-            }
++            site.raise_vertex(edge_zone)?;
+             vtx_zone = edge_zone;
+         }
+-        let geometry = access.geometry();
+-        let edge_curve = super::p3::edge_curve(geometry, edge)?
+-            .ok_or(SolidError::invalid_input(OP, "edge without a curve"))?;
+-        let source = classification.curve_geometry(geometry)?;
++        let edge_curve = site.edge_curve()?;
++        let source = site.source()?;
+ 
+         // (GetXSectTol3d(src, vtx) at the start, (vtx, src) at the end: the same sum)
+         let summed = xsect_tol_3d_from_zones(k, source_zone, vtx_zone);
+ 
+         // check the EdgeEnd/Vertex distance (EvaluatePoint's status is ignored)
+         let edge_end_pt = ignored(edge_curve.evaluate_point(k, param))?.unwrap_or(Point3::UNDEF);
+-        let vertex_point = super::p3::vertex_point(geometry, vtx)?;
++        let vertex_point = site.vertex_point()?;
+         let dist = edge_end_pt.distance(vertex_point);
+ 
+         // A pole vertex bounds no material: its tolerance adds nothing, so snap to it
+         // only within the curve's own local reach there (matching `intersect_vertices_in`).
+-        let pole = dist < summed
+-            && !classification.face_known_seam_free()
+-            && pole_of_face(geometry, vtx, classification.face())?;
++        let pole = dist < summed && site.at_pole()?;
+         let lifted_source = if pole && source.dim() == 2 {
+-            classification
+-                .face()
+-                .and_then(|f| geometry.topology_entity(f))
+-                .and_then(|(fb, ent)| match ent {
+-                    EntityRef::Face(face_id) => fb.face(face_id).ok()?.surface.as_ref(),
+-                    _ => None,
+-                })
++            site.face_surface()
+                 .map(|surf| super::p9::lifted(k, source, surf))
+                 .transpose()?
+         } else {
+@@ -2199,14 +2353,13 @@ fn edge_end_vertex_snap<O: ClassObject>(
+         };
+         let working_source = lifted_source.as_ref().unwrap_or(source);
+         let cc_vtx_xsect_tol = if pole {
+-            let reach =
+-                classification.source_reach_at_point(k, geometry, working_source, vertex_point)?;
++            let reach = site.source_reach(k, working_source, vertex_point)?;
+             reach.contact_tolerance(xsect_tol3d(k, source_zone), summed)
+         } else {
+             summed
+         };
+         let snap_dist = if pole && working_source.dim() == 3 {
+-            let src_pt = ignored(working_source.evaluate_point(k, sol.start.param(0)?))?
++            let src_pt = ignored(working_source.evaluate_point(k, start.param(0)?))?
+                 .unwrap_or(Point3::UNDEF);
+             dist.max(src_pt.distance(vertex_point))
+         } else {
+@@ -2215,48 +2368,18 @@ fn edge_end_vertex_snap<O: ClassObject>(
+ 
+         // if EdgeEnd/Vertex distance < XSectTol3d(Vtx,ClassCurve) - snap to vertex
+         if snap_dist < cc_vtx_xsect_tol {
+-            if classification.native_material_contacts() {
+-                if let Some(marker) = periodic_trim_witness(k, geometry, vtx)? {
+-                    if NativeSupport::curve(source, &classification.interval()).is_some_and(
+-                        |support| {
+-                            marker.excluded_by(
+-                                k,
+-                                &support,
+-                                source_zone,
+-                                vtx_zone,
+-                                classification.native_foreign_support(),
+-                            )
+-                        },
+-                    ) {
+-                        continue;
+-                    }
+-                }
++            if site.excluded(k, source, [source_zone, vtx_zone])? {
++                continue;
+             }
+             // Don't add this vertex as a PointClassification if it would make a
+             // sub-tolerant CurveInterval, where both ends are this vertex [B678]
+-            let touches = classification.point_classifies_connected_to(geometry, &[vtx])?;
+-            let vtx_vtx_zone = object_zone_tol_3d(k, geometry, Some(vtx))?;
+-            let xsect_vtx_vtx = xsect_tol_3d_from_zones(k, vtx_vtx_zone, vtx_vtx_zone);
+-            let s0 = sol.start.param(0)?;
+-            for touch in &touches {
+-                let lo = if touch.param < s0 { touch.param } else { s0 };
+-                let hi = if touch.param > s0 { touch.param } else { s0 };
+-                if source
+-                    .approximate_length(k, &Extent1d::from_min_max(lo, hi), 3, false)?
+-                    .0
+-                    < xsect_vtx_vtx
+-                {
+-                    return Ok(true);
+-                }
++            let s0 = start.param(0)?;
++            if site.closes_short_interval(k, source, s0)? {
++                return Ok(true);
+             }
+ 
+             // Insert a Vertex classification.
+-            let mut pc = PointClassification::new(source_zone);
+-            pc.set_class_object(PointClassType::Vertex, Some(vtx));
+-            pc.set_gap_3d(sol.start.solution_value);
+-            pc.set_src_zone_tol_3d(source_zone);
+-            pc.set_pre_snap_param(s0);
+-            classification.insert_point_class(k, geometry, &pc, s0, BIG_DOUBLE, false)?;
++            site.insert_vertex(k, s0, start.solution_value, source_zone)?;
+             return Ok(true);
+         }
+     }
+diff --git a/src/intersect/surface_drop_curve.rs b/src/intersect/surface_drop_curve.rs
+index 1601eaf..ec18c87 100644
+--- a/src/intersect/surface_drop_curve.rs
++++ b/src/intersect/surface_drop_curve.rs
+@@ -109,7 +109,9 @@ use crate::geom::extent2d::Extent2d;
+ use crate::geom::geom_utility::p1::line_closest_point;
+ use crate::geom::geom_utility::p2::ContinuityType;
+ use crate::geom::global_solver::{SolutionRequested, SolverOperation};
+-use crate::geom::solution_array::{ObjectKind, Solution, SolutionObject, SolutionType};
++use crate::geom::solution_array::{
++    ObjRef, ObjectKind, SolutionEnd, SolutionObject, SolutionType,
++};
+ use crate::geom::tol::is_zero;
+ use crate::geom::vector2d::{Point2, Vec2};
+ use crate::geom::vector3d::{Point3, Vec3};
+@@ -125,6 +127,7 @@ use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
+ use crate::nurbs::knots::Side;
+ use crate::surface::surface::p2::drop_vectors;
+ use crate::surface::surface::{Surface, SurfaceKind};
++use crate::surface::surface_cache::p1::IsoBoundaryCurves;
+ use crate::surface::surface_cache::SurfaceCache;
+ use crate::surface::surface_point_solve::p3::EmptyAnswer;
+ 
+@@ -139,6 +142,34 @@ const NUM_TEST_POINTS: usize = 5;
+ const OP_CPV: &str = "intersect::surface_drop_curve::SurfaceDropCurve::compute_point_values";
+ const OP_STEP: &str = "intersect::surface_drop_curve::SurfaceDropCurve::step_size";
+ const OP_BOUNDARY: &str = "intersect::surface_drop_curve::SurfaceDropCurve::boundary_start_points";
++
++/// What [`SurfaceDropCurve::boundary_start_points`] reads of its surface cache: neither
++/// answer names the cache's handle type.
++trait BoundaryCache {
++    /// [`SurfaceCache::iso_boundary_curves`].
++    fn iso_boundary_curves(
++        &mut self,
++        k: &Kernel,
++        uv_domain: &Extent2d,
++        approx_tol_3d: f64,
++    ) -> Result<IsoBoundaryCurves>;
++    /// [`SurfaceCache::surface`].
++    fn surface(&self) -> &Surface;
++}
++
++impl<O: SolutionObject> BoundaryCache for SurfaceCache<O> {
++    fn iso_boundary_curves(
++        &mut self,
++        k: &Kernel,
++        uv_domain: &Extent2d,
++        approx_tol_3d: f64,
++    ) -> Result<IsoBoundaryCurves> {
++        SurfaceCache::iso_boundary_curves(self, k, uv_domain, approx_tol_3d)
++    }
++    fn surface(&self) -> &Surface {
++        SurfaceCache::surface(self)
++    }
++}
+ const OP_TRACE2: &str = "intersect::surface_drop_curve::SurfaceDropCurve::trace_curve_2";
+ 
+ /// `SmSurfaceDropCurve::IsKindOf`: the drop curve type or a base type
+@@ -184,15 +215,11 @@ const fn side(from_left: bool) -> Side {
+     }
+ }
+ 
+-/// The objects of the curve solves (no solution keeps one).
+-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+-struct NoObject;
++/// The objects of the unnamed solves (no solution keeps one).
++use crate::surface::surface::p4::NoObject;
+ 
+-impl SolutionObject for NoObject {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Curve
+-    }
+-}
++/// The object the global point solves name: a curve, whose parameter range they cannot read.
++const SOLVE_OBJECT: ObjRef = ObjRef::plain(ObjectKind::Curve, 0);
+ 
+ // ---- callees that dispatch on the surface kind ------------------------------------------
+ 
+@@ -236,14 +263,14 @@ fn surface_local_point_solve(
+         point,
+         guess,
+     )?;
+-    Ok((r.found, start_uv(&r.solution)))
++    Ok((r.found, start_uv(&r.solution.start)))
+ }
+ 
+ /// The UV point of a surface solution's start parameters.
+-fn start_uv(s: &Solution<NoObject>) -> Point2 {
++fn start_uv(start: &SolutionEnd) -> Point2 {
+     Point2::new(
+-        s.start.parameters.first().copied().unwrap_or(0.0),
+-        s.start.parameters.get(1).copied().unwrap_or(0.0),
++        start.parameters.first().copied().unwrap_or(0.0),
++        start.parameters.get(1).copied().unwrap_or(0.0),
+     )
+ }
+ 
+@@ -262,9 +289,9 @@ fn surface_global_point_solve(
+     max_drop_dist: Option<f64>,
+     requested: SolutionRequested,
+ ) -> Result<Vec<Point2>> {
+-    let sols = surface.global_point_solve_point_test_off::<NoObject>(
++    let sols = surface.global_point_solve_point_test_off::<ObjRef>(
+         k,
+-        Some(NoObject),
++        Some(SOLVE_OBJECT),
+         uv_domain,
+         op,
+         point,
+@@ -272,7 +299,7 @@ fn surface_global_point_solve(
+         max_drop_dist,
+         requested,
+     )?;
+-    Ok(sols.as_slice().iter().map(start_uv).collect())
++    Ok(sols.as_slice().iter().map(|s| start_uv(&s.start)).collect())
+ }
+ 
+ /// [`surface_global_point_solve`] with why an empty answer is empty
+@@ -288,9 +315,9 @@ fn surface_global_point_solve_answer(
+     max_drop_dist: Option<f64>,
+     requested: SolutionRequested,
+ ) -> Result<(Vec<Point2>, EmptyAnswer)> {
+-    let (sols, answer) = surface.global_point_solve_point_test_off_answer::<NoObject>(
++    let (sols, answer) = surface.global_point_solve_point_test_off_answer::<ObjRef>(
+         k,
+-        Some(NoObject),
++        Some(SOLVE_OBJECT),
+         uv_domain,
+         op,
+         point,
+@@ -298,7 +325,7 @@ fn surface_global_point_solve_answer(
+         max_drop_dist,
+         requested,
+     )?;
+-    Ok((sols.as_slice().iter().map(start_uv).collect(), answer))
++    Ok((sols.as_slice().iter().map(|s| start_uv(&s.start)).collect(), answer))
+ }
+ 
+ /// The foot `FindBoundaryStartPoints` takes from the drop of the point just past a
+@@ -1188,12 +1215,22 @@ impl<'s> SurfaceDropCurve<'s> {
+     /// start at a singularity cannot be recovered (a bounded drop that proves no surface
+     /// point within its bound skips the start: the curve leaves the surface there);
+     /// those of the curve and surface queries, intersections, drops and point solves.
+-    #[allow(clippy::too_many_lines)] // one upstream function
+     pub fn boundary_start_points<O: SolutionObject>(
+         &mut self,
+         k: &Kernel,
+         cache: &mut SurfaceCache<O>,
+         out: &mut TraceOutput,
++    ) -> Result<()> {
++        self.boundary_start_points_over(k, cache, out)
++    }
++
++    /// [`SurfaceDropCurve::boundary_start_points`] over what it reads of the cache.
++    #[allow(clippy::too_many_lines)] // one upstream function
++    fn boundary_start_points_over(
++        &mut self,
++        k: &Kernel,
++        cache: &mut dyn BoundaryCache,
++        out: &mut TraceOutput,
+     ) -> Result<()> {
+         let surface = self.base.surface;
+         let curve = self.curve;
+diff --git a/src/intersect/surface_drop_lib/p3.rs b/src/intersect/surface_drop_lib/p3.rs
+index 8d8988c..a95e279 100644
+--- a/src/intersect/surface_drop_lib/p3.rs
++++ b/src/intersect/surface_drop_lib/p3.rs
+@@ -1395,41 +1395,6 @@ fn no_such_solution() -> SolidError {
+     )
+ }
+ 
+-/// The start UV of solution `i` (`sSolutions[i].m_vStart[0..2]`).
+-fn start_uv<O: SolutionObject>(sols: &SolutionArray<O>, i: usize) -> Result<Point2> {
+-    sols.get(i)
+-        .map(|s| Point2::new(s.start.parameters[0], s.start.parameters[1]))
+-        .ok_or_else(no_such_solution)
+-}
+-
+-/// Sets parameter `p` of solution `i`'s start.
+-fn set_start_param<O: SolutionObject>(
+-    sols: &mut SolutionArray<O>,
+-    i: usize,
+-    p: usize,
+-    value: f64,
+-) -> Result<()> {
+-    let s = sols.get_mut(i).ok_or_else(no_such_solution)?;
+-    let slot = s.start.parameters.get_mut(p).ok_or_else(|| {
+-        SolidError::intersect(
+-            OP,
+-            IntersectFailure::Defect {
+-                why: "a drop solution has no u or v start parameter, though a surface \
+-                      solution's start holds both",
+-            },
+-        )
+-    })?;
+-    *slot = value;
+-    Ok(())
+-}
+-
+-/// `sSolutions.Add(sSolutions[i])`: the index of the copy.
+-fn add_copy<O: SolutionObject>(sols: &mut SolutionArray<O>, i: usize) -> Result<usize> {
+-    let s = sols.get_at(i)?;
+-    sols.add(&s);
+-    Ok(sols.len() - 1)
+-}
+-
+ /// Not upstream (#32208): whether the surface point at `uv` lies within `tol_3d` of the
+ /// pole of one of the singular sides `singularities`, whose points are `poles`
+ /// ([`within_a_pole`]). A drop point the singularity test reads as singular by its
+@@ -1541,7 +1506,7 @@ fn meeting_end_entered(
+ }
+ 
+ /// The locals the `SM_SET*_DROP_CURVE_FAIL` macros record.
+-struct FailState<'a, O> {
++struct FailState<'a> {
+     uv_domain: Extent2d,
+     interval: Extent1d,
+     approx_tol_3d: f64,
+@@ -1557,34 +1522,193 @@ struct FailState<'a, O> {
+     pole_normals: Option<&'a [Vec3]>,
+     singularities: u64,
+     approx_singularities: u64,
+-    surface: Option<O>,
+-    curve: Option<O>,
+ }
+ 
+ /// The output values the macros record at the time of the call.
+-struct FailOut<'a, O> {
++struct FailOut<'a> {
+     rd_max_drop: f64,
+     rd_max_dev: f64,
+     max_drop: f64,
+-    solutions: Option<&'a SolutionArray<O>>,
++    /// Whether the start solutions are recorded.
++    solutions: bool,
+     ctrl_poly: Option<&'a [Point3]>,
+     knots: Option<&'a [f64]>,
+     uv_curves: Option<&'a [BSplineCurve]>,
+ }
+ 
+-impl<O: SolutionObject> FailState<'_, O> {
++/// The part of a drop that names its caller's objects: the start point's solutions and the
++/// failure record. [`Surface::drop_curve_base_of`] reaches both only through this, so the
++/// trace is compiled once and not again for every handle type.
++trait DropCaller {
++    /// Drops the start point `point` onto `this` over `domain` (`SM_SO_MINIMIZE`, all
++    /// solutions).
++    fn solve_start(
++        &mut self,
++        k: &Kernel,
++        this: &Surface,
++        domain: &Extent2d,
++        point: Point3,
++        distance_tolerance: f64,
++    ) -> Result<()>;
++    /// The number of start solutions.
++    fn len(&self) -> usize;
++    /// The start UV of solution `i` (`sSolutions[i].m_vStart[0..2]`).
++    fn start_uv(&self, i: usize) -> Result<Point2>;
++    /// Sets parameter `p` of solution `i`'s start.
++    fn set_start_param(&mut self, i: usize, p: usize, value: f64) -> Result<()>;
++    /// `sSolutions.Add(sSolutions[i])`: the index of the copy.
++    fn add_copy(&mut self, i: usize) -> Result<usize>;
++    /// [`remove_duplicate_drop_point_solutions`] of the start solutions.
++    fn remove_duplicates(&mut self, uv_tol_x: f64, uv_tol_y: f64);
++    /// Clears the record.
++    fn un_init(&mut self);
++    /// The current path type of the record (`pDropCurveFail->m_eCreatePathType`).
++    fn path(&self) -> CreateUvTrimCurvePathType;
++    /// Sets the record's path type when it is still unknown.
++    fn default_path(&mut self, path: CreateUvTrimCurvePathType);
+     /// `SM_SET<level>_DROP_CURVE_FAIL(status, path)`: level 1 records the inputs and the
+     /// degeneracy checks, level 2 adds the surface closure and poles, levels 3 and 4 add
+     /// the solutions and UV curves (level 3 also the growing polygon and knots).
+     fn set(
+-        &self,
+-        record: &mut Option<DropFailRecord<'_, O>>,
++        &mut self,
++        state: &FailState<'_>,
++        level: u8,
++        outcome: DropOutcome,
++        path: CreateUvTrimCurvePathType,
++        out: &FailOut<'_>,
++    );
++}
++
++/// [`DropCaller`] over the handles `O`.
++struct DropCall<'r, 'f, 'c, O: SolutionObject> {
++    record: Option<DropFailRecord<'r, O>>,
++    face_test: Option<FaceTest<'f>>,
++    context: Option<DropSolveContext<'c, O>>,
++    solutions: SolutionArray<O>,
++}
++
++impl<O: SolutionObject> DropCaller for DropCall<'_, '_, '_, O> {
++    fn solve_start(
++        &mut self,
++        k: &Kernel,
++        this: &Surface,
++        domain: &Extent2d,
++        point: Point3,
++        distance_tolerance: f64,
++    ) -> Result<()> {
++        // `this`'s handle when the caller gave a record (minimize ignores it)
++        let surface = self.record.as_ref().and_then(|r| r.surface);
++        if let Some(ctx) = self.context.take() {
++            return this.global_point_solve_into_with_context_point_test_off(
++                k,
++                ctx.handle,
++                None,
++                ctx.solver,
++                domain,
++                SolverOperation::Minimize,
++                point,
++                distance_tolerance,
++                None,
++                SolutionRequested::All,
++                &mut self.solutions,
++            );
++        }
++        self.solutions = if let Some(classify) = self.face_test.take() {
++            this.global_point_solve_face_tested(
++                k,
++                surface,
++                domain,
++                SolverOperation::Minimize,
++                point,
++                distance_tolerance,
++                None,
++                SolutionRequested::All,
++                classify,
++            )?
++        } else {
++            // the cache's point testing is off for the whole call (`sChange1`,
++            // SmSurfaceDropLib.cpp:4315): GlobalPointSolve keeps every solution
++            this.global_point_solve_point_test_off(
++                k,
++                surface,
++                domain,
++                SolverOperation::Minimize,
++                point,
++                distance_tolerance,
++                None,
++                SolutionRequested::All,
++            )?
++        };
++        Ok(())
++    }
++
++    fn len(&self) -> usize {
++        self.solutions.len()
++    }
++
++    fn start_uv(&self, i: usize) -> Result<Point2> {
++        self.solutions
++            .get(i)
++            .map(|s| Point2::new(s.start.parameters[0], s.start.parameters[1]))
++            .ok_or_else(no_such_solution)
++    }
++
++    fn set_start_param(&mut self, i: usize, p: usize, value: f64) -> Result<()> {
++        let s = self.solutions.get_mut(i).ok_or_else(no_such_solution)?;
++        let slot = s.start.parameters.get_mut(p).ok_or_else(|| {
++            SolidError::intersect(
++                OP,
++                IntersectFailure::Defect {
++                    why: "a drop solution has no u or v start parameter, though a surface \
++                          solution's start holds both",
++                },
++            )
++        })?;
++        *slot = value;
++        Ok(())
++    }
++
++    fn add_copy(&mut self, i: usize) -> Result<usize> {
++        let s = self.solutions.get_at(i)?;
++        self.solutions.add(&s);
++        Ok(self.solutions.len() - 1)
++    }
++
++    fn remove_duplicates(&mut self, uv_tol_x: f64, uv_tol_y: f64) {
++        remove_duplicate_drop_point_solutions(&mut self.solutions, uv_tol_x, uv_tol_y);
++    }
++
++    fn un_init(&mut self) {
++        if let Some(r) = self.record.as_mut() {
++            r.fail.un_init();
++        }
++    }
++
++    fn path(&self) -> CreateUvTrimCurvePathType {
++        self.record
++            .as_ref()
++            .map_or(CreateUvTrimCurvePathType::Unknown, |r| {
++                r.fail.create_path_type
++            })
++    }
++
++    fn default_path(&mut self, path: CreateUvTrimCurvePathType) {
++        if let Some(r) = self.record.as_mut() {
++            if r.fail.create_path_type == CreateUvTrimCurvePathType::Unknown {
++                r.fail.create_path_type = path;
++            }
++        }
++    }
++
++    fn set(
++        &mut self,
++        state: &FailState<'_>,
+         level: u8,
+         outcome: DropOutcome,
+         path: CreateUvTrimCurvePathType,
+-        out: &FailOut<'_, O>,
++        out: &FailOut<'_>,
+     ) {
+-        let Some(r) = record.as_mut() else {
++        let Some(r) = self.record.as_mut() else {
+             return;
+         };
+         let mut args = DropCurveFailArgs {
+@@ -1592,33 +1716,33 @@ impl<O: SolutionObject> FailState<'_, O> {
+             from_call: 1,
+             create_path_type: path,
+             has_context: true,
+-            uv_domain: self.uv_domain,
+-            surface: self.surface,
+-            curve: self.curve,
+-            interval: self.interval,
+-            approx_tol_3d: self.approx_tol_3d,
++            uv_domain: state.uv_domain,
++            surface: r.surface,
++            curve: r.curve,
++            interval: state.interval,
++            approx_tol_3d: state.approx_tol_3d,
+             max_drop_to_surf_arg: out.rd_max_drop,
+             max_approx_dev: out.rd_max_dev,
+             uv_curves_arg: None,
+-            keep_all_drop_curves: self.keep_all,
+-            degen_curve: self.degen_curve,
+-            degen_surf_u: self.degen_surf_u,
+-            degen_surf_v: self.degen_surf_v,
+-            drop_domain_is_contained: self.contained,
++            keep_all_drop_curves: state.keep_all,
++            degen_curve: state.degen_curve,
++            degen_surf_u: state.degen_surf_u,
++            degen_surf_v: state.degen_surf_v,
++            drop_domain_is_contained: state.contained,
+             max_drop_to_surf: out.max_drop,
+             ..DropCurveFailArgs::default()
+         };
+         if level >= 2 {
+-            args.closed_u = self.closed_u;
+-            args.closed_v = self.closed_v;
+-            args.srf_closure = self.closure;
+-            args.srf_pole_points = self.pole_points;
+-            args.srf_pole_normals = self.pole_normals;
+-            args.singularities = self.singularities;
+-            args.approx_singularities = self.approx_singularities;
++            args.closed_u = state.closed_u;
++            args.closed_v = state.closed_v;
++            args.srf_closure = state.closure;
++            args.srf_pole_points = state.pole_points;
++            args.srf_pole_normals = state.pole_normals;
++            args.singularities = state.singularities;
++            args.approx_singularities = state.approx_singularities;
+         }
+         if level >= 3 {
+-            args.solutions = out.solutions;
++            args.solutions = out.solutions.then_some(&self.solutions);
+             args.uv_curves = out.uv_curves;
+         }
+         if level == 3 {
+@@ -1629,22 +1753,6 @@ impl<O: SolutionObject> FailState<'_, O> {
+     }
+ }
+ 
+-/// The current path type of the record (`pDropCurveFail->m_eCreatePathType`).
+-fn path_of<O>(record: Option<&DropFailRecord<'_, O>>) -> CreateUvTrimCurvePathType {
+-    record.map_or(CreateUvTrimCurvePathType::Unknown, |r| {
+-        r.fail.create_path_type
+-    })
+-}
+-
+-/// Sets the record's path type when it is still unknown.
+-fn default_path<O>(record: &mut Option<DropFailRecord<'_, O>>, path: CreateUvTrimCurvePathType) {
+-    if let Some(r) = record.as_mut() {
+-        if r.fail.create_path_type == CreateUvTrimCurvePathType::Unknown {
+-            r.fail.create_path_type = path;
+-        }
+-    }
+-}
+-
+ /// `SmCrvOnSurf(*pBSC, *this, NULL, 0).SurfaceCurveMaxDistanceBetween(ivl, curve,
+ /// ivl.min, ivl.max, 20, tol, NULL, ..)` (status ignored: `0.0, 0.0` after a failure).
+ fn uv_curve_gap(
+@@ -2148,10 +2256,40 @@ impl Surface {
+         interval: &Extent1d,
+         approx_tol_3d: f64,
+         keep_all_drop_curves: bool,
+-        mut record: Option<DropFailRecord<'_, O>>,
++        record: Option<DropFailRecord<'_, O>>,
+         face_test: Option<FaceTest<'_>>,
+         context: Option<DropSolveContext<'_, O>>,
+         split_at_seams: bool,
++    ) -> Result<DropCurveOut> {
++        self.drop_curve_base_of(
++            k,
++            uv_domain,
++            curve,
++            interval,
++            approx_tol_3d,
++            keep_all_drop_curves,
++            &mut DropCall {
++                record,
++                face_test,
++                context,
++                solutions: SolutionArray::new(),
++            },
++            split_at_seams,
++        )
++    }
++
++    /// The trace of [`Surface::drop_curve_base_in`], for any caller.
++    #[allow(clippy::too_many_arguments)]
++    fn drop_curve_base_of(
++        &self,
++        k: &Kernel,
++        uv_domain: &Extent2d,
++        curve: &Curve,
++        interval: &Extent1d,
++        approx_tol_3d: f64,
++        keep_all_drop_curves: bool,
++        call: &mut dyn DropCaller,
++        split_at_seams: bool,
+     ) -> Result<DropCurveOut> {
+         // `SmApproxTol3d sApproxTol3d`: the constructor maps SM_USE_DEFAULT to zone/2
+         // and stores fabs (SmTol.cpp:109, SmTol.h:167-168), so upstream runs with |tol|.
+@@ -2163,9 +2301,7 @@ impl Surface {
+             max_approx_dev: 0.0,
+             uv_curves: Vec::new(),
+         };
+-        if let Some(r) = record.as_mut() {
+-            r.fail.un_init();
+-        }
++        call.un_init();
+ 
+         // locals
+         let s_interval = *interval;
+@@ -2188,7 +2324,7 @@ impl Surface {
+         let contained =
+             s_uv_domain.is_contained_by(&self.natural_uv_domain_with_nurb(k)?, EFF_ZERO);
+ 
+-        let mut fs: FailState<'_, O> = FailState {
++        let mut fs = FailState {
+             uv_domain: *uv_domain,
+             interval: *interval,
+             approx_tol_3d,
+@@ -2204,14 +2340,12 @@ impl Surface {
+             pole_normals: None,
+             singularities: 0,
+             approx_singularities: 0,
+-            surface: record.as_ref().and_then(|r| r.surface),
+-            curve: record.as_ref().and_then(|r| r.curve),
+         };
+         let early = FailOut {
+             rd_max_drop: 0.0,
+             rd_max_dev: 0.0,
+             max_drop: 0.0,
+-            solutions: None,
++            solutions: false,
+             ctrl_poly: None,
+             knots: None,
+             uv_curves: None,
+@@ -2219,8 +2353,8 @@ impl Surface {
+ 
+         // no work - degen surf domain
+         if degen_surf_u || degen_surf_v {
+-            fs.set(
+-                &mut record,
++            call.set(
++                &fs,
+                 1,
+                 DropOutcome::Stopped(DropStop::DegenerateSurface),
+                 CreateUvTrimCurvePathType::DegenSurfaceFail,
+@@ -2234,8 +2368,8 @@ impl Surface {
+ 
+         // check state - given UVDomain must fit within the Surface's Natural UVDomain
+         if !contained {
+-            fs.set(
+-                &mut record,
++            call.set(
++                &fs,
+                 1,
+                 DropOutcome::Stopped(DropStop::OutsideDomain),
+                 CreateUvTrimCurvePathType::DropDomainUncontainedFail,
+@@ -2335,9 +2469,9 @@ impl Surface {
+             out.max_drop_to_surf = drop_to_surf;
+             out.max_approx_dev = approx_dev;
+             out.uv_curves.push(uv_curve);
+-            let path = path_of(record.as_ref());
+-            fs.set(
+-                &mut record,
++            let path = call.path();
++            call.set(
++                &fs,
+                 4,
+                 DropOutcome::Dropped,
+                 path,
+@@ -2345,13 +2479,13 @@ impl Surface {
+                     rd_max_drop: out.max_drop_to_surf,
+                     rd_max_dev: out.max_approx_dev,
+                     max_drop: out.max_drop_to_surf,
+-                    solutions: None,
++                    solutions: false,
+                     ctrl_poly: None,
+                     knots: None,
+                     uv_curves: Some(&out.uv_curves),
+                 },
+             );
+-            default_path(&mut record, CreateUvTrimCurvePathType::DropCurveOkay);
++            call.default_path(CreateUvTrimCurvePathType::DropCurveOkay);
+             return Ok(out);
+         }
+ 
+@@ -2364,56 +2498,21 @@ impl Surface {
+         // Drop curve StartPoint to surface (SM_SO_MINIMIZE, all solutions; the cache's
+         // point testing is off for the whole call, `sChange1`, SmSurfaceDropLib.cpp:4315:
+         // the face's cache comes from the context, its trims are not tested)
+-        let mut solutions: SolutionArray<O> = if let Some(ctx) = context {
+-            let mut solutions = SolutionArray::new();
+-            this.global_point_solve_into_with_context_point_test_off(
+-                k,
+-                ctx.handle,
+-                None,
+-                ctx.solver,
+-                &s_uv_domain,
+-                SolverOperation::Minimize,
+-                start.crv_pd[0],
+-                max2(approx_tol_3d / 100.0, EFF_ZERO),
+-                None,
+-                SolutionRequested::All,
+-                &mut solutions,
+-            )?;
+-            solutions
+-        } else if let Some(classify) = face_test {
+-            this.global_point_solve_face_tested(
+-                k,
+-                fs.surface,
+-                &s_uv_domain,
+-                SolverOperation::Minimize,
+-                start.crv_pd[0],
+-                max2(approx_tol_3d / 100.0, EFF_ZERO),
+-                None,
+-                SolutionRequested::All,
+-                classify,
+-            )?
+-        } else {
+-            // the cache's point testing is off for the whole call (`sChange1`,
+-            // SmSurfaceDropLib.cpp:4315): GlobalPointSolve keeps every solution
+-            this.global_point_solve_point_test_off(
+-                k,
+-                fs.surface, // `this`'s handle when the caller gave a record (minimize ignores it)
+-                &s_uv_domain,
+-                SolverOperation::Minimize,
+-                start.crv_pd[0],
+-                max2(approx_tol_3d / 100.0, EFF_ZERO),
+-                None,
+-                SolutionRequested::All,
+-            )?
+-        };
++        call.solve_start(
++            k,
++            this,
++            &s_uv_domain,
++            start.crv_pd[0],
++            max2(approx_tol_3d / 100.0, EFF_ZERO),
++        )?;
+ 
+         // there should always be at least one solution (none found: rule 7)
+-        if solutions.is_empty() {
++        if call.len() == 0 {
+             return Err(SolidError::intersect(OP, IntersectFailure::NoFoot));
+         }
+ 
+         // Classify the 1st start DropSolution point (status ignored upstream)
+-        start.uv_pd[0] = start_uv(&solutions, 0)?;
++        start.uv_pd[0] = call.start_uv(0)?;
+         ignore_status(start.set_properties(
+             k,
+             this,
+@@ -2426,8 +2525,8 @@ impl Surface {
+ 
+         // the first drop point is not over the surface
+         if start.good_drop == Some(false) {
+-            fs.set(
+-                &mut record,
++            call.set(
++                &fs,
+                 2,
+                 DropOutcome::Stopped(DropStop::OutsideDomain),
+                 CreateUvTrimCurvePathType::FirstDropUncontainedFail,
+@@ -2437,10 +2536,10 @@ impl Surface {
+         }
+ 
+         // remove duplicate solutions
+-        remove_duplicate_drop_point_solutions(&mut solutions, uv_tol_x, uv_tol_y);
++        call.remove_duplicates(uv_tol_x, uv_tol_y);
+ 
+         // load 1st solution into sStart
+-        start.uv_pd[0] = start_uv(&solutions, 0)?;
++        start.uv_pd[0] = call.start_uv(0)?;
+ 
+         // Characterize DropPoint loc: bOnPole (not upstream, #32208: only a start within
+         // the larger of the drop's and the zone tolerance of a pole, `start_at_a_pole`; a
+@@ -2513,8 +2612,8 @@ impl Surface {
+             }
+ 
+             // Drop NonDegen Curve to Pole
+-            for ii in 0..solutions.len() {
+-                start.uv_pd[0] = start_uv(&solutions, ii)?;
++            for ii in 0..call.len() {
++                start.uv_pd[0] = call.start_uv(ii)?;
+ 
+                 // find degenParam value at a singularity that matches the dropCurve UV
+                 // direction
+@@ -2536,19 +2635,19 @@ impl Surface {
+ 
+                 if found {
+                     if singular_direction == SurfParamType::U {
+-                        set_start_param(&mut solutions, ii, 0, start.uv_pd[0].x)?;
++                        call.set_start_param(ii, 0, start.uv_pd[0].x)?;
+                     }
+                     if singular_direction == SurfParamType::V {
+-                        set_start_param(&mut solutions, ii, 1, start.uv_pd[0].y)?;
++                        call.set_start_param(ii, 1, start.uv_pd[0].y)?;
+                     }
+                 } else {
+-                    fs.set(
+-                        &mut record,
++                    call.set(
++                        &fs,
+                         4,
+                         DropOutcome::Stopped(DropStop::NoDegenerateParameter),
+                         CreateUvTrimCurvePathType::BadFindDegenParamWarning,
+                         &FailOut {
+-                            solutions: Some(&solutions),
++                            solutions: true,
+                             uv_curves: Some(&out.uv_curves),
+                             ..early
+                         },
+@@ -2557,10 +2656,10 @@ impl Surface {
+             }
+ 
+             // remove duplicate solutions
+-            remove_duplicate_drop_point_solutions(&mut solutions, uv_tol_x, uv_tol_y);
++            call.remove_duplicates(uv_tol_x, uv_tol_y);
+ 
+             // load 1st solution into sStart
+-            start.uv_pd[0] = start_uv(&solutions, 0)?;
++            start.uv_pd[0] = call.start_uv(0)?;
+         }
+ 
+         // Characterize DropPoint loc: eOnSeam
+@@ -2580,9 +2679,9 @@ impl Surface {
+         // For DropToSeamPts, copy the solution across the seam when the curve runs
+         // along it
+         if on_seam != SurfParamType::Neither {
+-            let n_orig_sols = solutions.len();
++            let n_orig_sols = call.len();
+             for ii in 0..n_orig_sols {
+-                start.uv_pd[0] = start_uv(&solutions, ii)?;
++                start.uv_pd[0] = call.start_uv(ii)?;
+                 (u_type, v_type) =
+                     s_uv_domain.classify_point(start.uv_pd[0], uv_tol_x, Some(uv_tol_y));
+                 let mut poc_u = if on_seam == SurfParamType::U || on_seam == SurfParamType::Both {
+@@ -2619,7 +2718,7 @@ impl Surface {
+                     } else {
+                         srf_nat_domain.min().x
+                     };
+-                    set_start_param(&mut solutions, ii, 0, u)?;
++                    call.set_start_param(ii, 0, u)?;
+                 }
+                 if poc_v == PointContainment::Outside {
+                     let v = if v_type == ExtentPointType::Start {
+@@ -2627,7 +2726,7 @@ impl Surface {
+                     } else {
+                         srf_nat_domain.min().y
+                     };
+-                    set_start_param(&mut solutions, ii, 1, v)?;
++                    call.set_start_param(ii, 1, v)?;
+                 }
+ 
+                 // unclassified: treat as moving along the seam
+@@ -2644,20 +2743,20 @@ impl Surface {
+ 
+                 // moving along the seam: one start on each side
+                 if poc_u == PointContainment::OnBoundary {
+-                    let jj = add_copy(&mut solutions, ii)?;
+-                    set_start_param(&mut solutions, ii, 0, srf_nat_domain.min().x)?;
+-                    set_start_param(&mut solutions, jj, 0, srf_nat_domain.max().x)?;
++                    let jj = call.add_copy(ii)?;
++                    call.set_start_param(ii, 0, srf_nat_domain.min().x)?;
++                    call.set_start_param(jj, 0, srf_nat_domain.max().x)?;
+                 }
+                 if poc_v == PointContainment::OnBoundary {
+-                    let jj = add_copy(&mut solutions, ii)?;
+-                    set_start_param(&mut solutions, ii, 1, srf_nat_domain.min().y)?;
+-                    set_start_param(&mut solutions, jj, 1, srf_nat_domain.max().y)?;
++                    let jj = call.add_copy(ii)?;
++                    call.set_start_param(ii, 1, srf_nat_domain.min().y)?;
++                    call.set_start_param(jj, 1, srf_nat_domain.max().y)?;
+                 }
+             }
+ 
+             // remove duplicate solutions
+-            remove_duplicate_drop_point_solutions(&mut solutions, uv_tol_x, uv_tol_y);
+-            start.uv_pd[0] = start_uv(&solutions, 0)?;
++            call.remove_duplicates(uv_tol_x, uv_tol_y);
++            start.uv_pd[0] = call.start_uv(0)?;
+         }
+ 
+         // Not upstream (#26782): a start on an end of a direction the surface is not closed
+@@ -2670,8 +2769,8 @@ impl Surface {
+         // fix-up refuses, and the drop at a larger tolerance kept a trim that jumps across
+         // the domain.
+         if on_seam == SurfParamType::Neither {
+-            for ii in 0..solutions.len() {
+-                start.uv_pd[0] = start_uv(&solutions, ii)?;
++            for ii in 0..call.len() {
++                start.uv_pd[0] = call.start_uv(ii)?;
+                 if let Some((axis, other)) = meeting_end_entered(
+                     k,
+                     this,
+@@ -2682,17 +2781,17 @@ impl Surface {
+                     (uv_tol_x, uv_tol_y),
+                     max2(approx_tol_3d / 100.0, EFF_ZERO),
+                 )? {
+-                    set_start_param(&mut solutions, ii, axis, other)?;
++                    call.set_start_param(ii, axis, other)?;
+                 }
+             }
+             // a start moved onto another start (both ends of a surface closed over part of
+             // the drop domain were solutions) would trace the same UV curve twice
+-            remove_duplicate_drop_point_solutions(&mut solutions, uv_tol_x, uv_tol_y);
+-            start.uv_pd[0] = start_uv(&solutions, 0)?;
++            call.remove_duplicates(uv_tol_x, uv_tol_y);
++            start.uv_pd[0] = call.start_uv(0)?;
+         }
+ 
+         // Trace a UVTrimCurve for every start drop point
+-        let num_drop_points = solutions.len();
++        let num_drop_points = call.len();
+         let mut curve_cache = None;
+         for ii in 0..num_drop_points {
+             // a trace from this start point that is abandoned must not leave its drop
+@@ -2703,7 +2802,7 @@ impl Surface {
+ 
+             // set Start
+             start.t = s_interval.min();
+-            start.uv_pd[0] = start_uv(&solutions, ii)?;
++            start.uv_pd[0] = call.start_uv(ii)?;
+ 
+             // skip start points outside the drop domain
+             let uv_tol = EFF_ZERO_PARAM
+@@ -3177,8 +3276,8 @@ impl Surface {
+ 
+                         // a drop point not quite on the surface normal line
+                         if ret_status.is_approximate() {
+-                            fs.set(
+-                                &mut record,
++                            call.set(
++                                &fs,
+                                 3,
+                                 DropOutcome::Stopped(DropStop::NotWithinTolerance),
+                                 CreateUvTrimCurvePathType::KeptBeyondTolDrop,
+@@ -3186,7 +3285,7 @@ impl Surface {
+                                     rd_max_drop: out.max_drop_to_surf,
+                                     rd_max_dev: out.max_approx_dev,
+                                     max_drop: max_drop_to_surf,
+-                                    solutions: Some(&solutions),
++                                    solutions: true,
+                                     ctrl_poly: Some(&ctrl_poly),
+                                     knots: Some(&knots),
+                                     uv_curves: Some(&out.uv_curves),
+@@ -3196,9 +3295,9 @@ impl Surface {
+ 
+                         // still failing: give up on this start point
+                         if ret_status != PointOutcome::Success {
+-                            let path = path_of(record.as_ref());
+-                            fs.set(
+-                                &mut record,
++                            let path = call.path();
++                            call.set(
++                                &fs,
+                                 3,
+                                 DropOutcome::from_status(ret_status.status()),
+                                 path,
+@@ -3206,14 +3305,13 @@ impl Surface {
+                                     rd_max_drop: out.max_drop_to_surf,
+                                     rd_max_dev: out.max_approx_dev,
+                                     max_drop: max_drop_to_surf,
+-                                    solutions: Some(&solutions),
++                                    solutions: true,
+                                     ctrl_poly: Some(&ctrl_poly),
+                                     knots: Some(&knots),
+                                     uv_curves: Some(&out.uv_curves),
+                                 },
+                             );
+-                            default_path(
+-                                &mut record,
++                            call.default_path(
+                                 CreateUvTrimCurvePathType::DropStartPointFail,
+                             );
+                             ctrl_poly.clear();
+@@ -4029,8 +4127,8 @@ impl Surface {
+                                 lead_policy,
+                             ))?;
+                         }
+-                        fs.set(
+-                            &mut record,
++                        call.set(
++                            &fs,
+                             3,
+                             DropOutcome::from_status(ret_status.status()),
+                             span_failure_path,
+@@ -4038,7 +4136,7 @@ impl Surface {
+                                 rd_max_drop: out.max_drop_to_surf,
+                                 rd_max_dev: out.max_approx_dev,
+                                 max_drop: max_drop_to_surf,
+-                                solutions: Some(&solutions),
++                                solutions: true,
+                                 ctrl_poly: Some(&ctrl_poly),
+                                 knots: Some(&knots),
+                                 uv_curves: Some(&out.uv_curves),
+@@ -4167,9 +4265,9 @@ impl Surface {
+         }
+ 
+         // capture the output for debug and heal purposes
+-        let path = path_of(record.as_ref());
+-        fs.set(
+-            &mut record,
++        let path = call.path();
++        call.set(
++            &fs,
+             4,
+             DropOutcome::Dropped,
+             path,
+@@ -4177,13 +4275,13 @@ impl Surface {
+                 rd_max_drop: out.max_drop_to_surf,
+                 rd_max_dev: out.max_approx_dev,
+                 max_drop: max_drop_to_surf,
+-                solutions: Some(&solutions),
++                solutions: true,
+                 ctrl_poly: None,
+                 knots: None,
+                 uv_curves: Some(&out.uv_curves),
+             },
+         );
+-        default_path(&mut record, CreateUvTrimCurvePathType::DropCurveOkay);
++        call.default_path(CreateUvTrimCurvePathType::DropCurveOkay);
+         Ok(out)
+     }
+ }
+diff --git a/src/surface/surface/p10.rs b/src/surface/surface/p10.rs
+index 32a8761..e9e4ba1 100644
+--- a/src/surface/surface/p10.rs
++++ b/src/surface/surface/p10.rs
+@@ -105,7 +105,7 @@ use crate::geom::global_solver::{Branch, GlobalSolve, SolverOperation};
+ use crate::geom::pseudo_box::LineHit as PseudoHit;
+ use crate::geom::solution_array::{
+     Contact, SideRecord, Solution, SolutionArray, SolutionEnd, SolutionObject, SolutionType,
+-    SortKey,
++    SortKey, MAX_TREES,
+ };
+ use crate::geom::tol::{are_same, scaled_zero2};
+ use crate::geom::tree::{AuxDataType, NodeId, Tree};
+@@ -1854,7 +1854,7 @@ fn absorbed_marks(marks: &[bool], absorbed: &[(usize, usize)]) -> Vec<bool> {
+ /// Those of the evaluations and approximate lengths, a solution node without its tree
+ /// (see [`CombineContext`]), and [`SolidError::Unported`] from the calls into units not
+ /// ported yet.
+-#[allow(clippy::too_many_arguments, clippy::too_many_lines)] // upstream's arguments
++#[allow(clippy::too_many_arguments)] // upstream's arguments
+ pub fn global_curve_intersect_combine_solutions<O: SolutionObject>(
+     k: &Kernel,
+     surface: &Surface,
+@@ -1864,6 +1864,163 @@ pub fn global_curve_intersect_combine_solutions<O: SolutionObject>(
+     distance_tolerance: f64,
+     ctx: &CombineContext<'_, O>,
+     solutions: &mut SolutionArray<O>,
++) -> Result<()> {
++    let mut call = CombineCall {
++        ctx,
++        solutions,
++        kept: SolutionArray::new(),
++    };
++    combine_solutions(
++        k,
++        surface,
++        uv_domain,
++        curve,
++        interval,
++        distance_tolerance,
++        ctx.edge_tolerance,
++        &mut call,
++    )
++}
++
++/// The solutions the combination works on and the cache nodes they name.
++/// [`combine_solutions`] reaches both only through this, so it is compiled once and not
++/// again for every handle type: a solution read here has no objects, and a write leaves
++/// the objects of its slot as they are.
++trait CombineSolutions {
++    /// The number of solutions.
++    fn len(&self) -> usize;
++    /// Solution `i` without its objects.
++    fn get_at(&self, i: usize) -> Result<Solution<p4::NoObject>>;
++    /// Writes all of solution `i` but its objects.
++    fn set_at(&mut self, i: usize, solution: &Solution<p4::NoObject>) -> Result<()>;
++    /// Copies solution `from`, objects included, to slot `to`.
++    fn copy(&mut self, from: usize, to: usize) -> Result<()>;
++    /// [`SolutionArray::swap`].
++    fn swap(&mut self, i: usize, j: usize) -> Result<()>;
++    /// [`SolutionArray::set_size`].
++    fn set_size(&mut self, size: usize);
++    /// The limit root mark of every solution.
++    fn limit_roots(&self) -> Vec<bool>;
++    /// [`replaced_limit_spans`].
++    fn replaced_limit_spans(&self, carried: &[bool]) -> Vec<[f64; 2]>;
++    /// [`CombineContext::node_spans`].
++    fn node_spans(&self, nodes: &[Option<NodeId>]) -> Result<Option<(Extent1d, Extent2d)>>;
++    /// [`drop_and_trim_curve`] with the caller's surface cache.
++    fn drop_curve(
++        &self,
++        k: &Kernel,
++        surface: &Surface,
++        domain: &Extent2d,
++        curve: &Curve,
++        interval: &Extent1d,
++        tol: f64,
++    ) -> Result<DropAndTrim>;
++    /// Carries solution `i` over to the replacement.
++    fn keep(&mut self, i: usize) -> Result<()>;
++    /// Adds `solution`, of the caller's curve and surface, to the replacement.
++    fn keep_new(&mut self, solution: &Solution<p4::NoObject>);
++    /// Replaces the solutions by the replacement.
++    fn replace(&mut self);
++}
++
++/// The caller of [`combine_solutions`].
++struct CombineCall<'a, 'c, O> {
++    ctx: &'a CombineContext<'c, O>,
++    solutions: &'a mut SolutionArray<O>,
++    /// The replacement when a coincidence is found.
++    kept: SolutionArray<O>,
++}
++
++/// `s` with `objects` for its own.
++const fn with_objects<O: Copy, P: Copy>(
++    s: &Solution<P>,
++    objects: [Option<O>; MAX_TREES],
++) -> Solution<O> {
++    Solution {
++        solution_type: s.solution_type,
++        num_variables: s.num_variables,
++        start: s.start,
++        end: s.end,
++        num_objects: s.num_objects,
++        objects,
++        nodes: s.nodes,
++        contact: s.contact,
++        unique: s.unique,
++        shared_contact: s.shared_contact,
++        limit_root: s.limit_root,
++    }
++}
++
++impl<O: SolutionObject> CombineSolutions for CombineCall<'_, '_, O> {
++    fn len(&self) -> usize {
++        self.solutions.len()
++    }
++    fn get_at(&self, i: usize) -> Result<Solution<p4::NoObject>> {
++        Ok(with_objects(self.solutions.at(i)?, [None; MAX_TREES]))
++    }
++    fn set_at(&mut self, i: usize, solution: &Solution<p4::NoObject>) -> Result<()> {
++        let objects = self.solutions.at(i)?.objects;
++        self.solutions.set_at(i, &with_objects(solution, objects))
++    }
++    fn copy(&mut self, from: usize, to: usize) -> Result<()> {
++        let solution = self.solutions.get_at(from)?;
++        self.solutions.set_at(to, &solution)
++    }
++    fn swap(&mut self, i: usize, j: usize) -> Result<()> {
++        self.solutions.swap(i, j)
++    }
++    fn set_size(&mut self, size: usize) {
++        self.solutions.set_size(size);
++    }
++    fn limit_roots(&self) -> Vec<bool> {
++        let all = self.solutions.as_slice().iter();
++        all.map(|s| s.limit_root).collect()
++    }
++    fn replaced_limit_spans(&self, carried: &[bool]) -> Vec<[f64; 2]> {
++        replaced_limit_spans(self.solutions.as_slice(), carried)
++    }
++    fn node_spans(&self, nodes: &[Option<NodeId>]) -> Result<Option<(Extent1d, Extent2d)>> {
++        self.ctx.node_spans(nodes)
++    }
++    fn drop_curve(
++        &self,
++        k: &Kernel,
++        surface: &Surface,
++        domain: &Extent2d,
++        curve: &Curve,
++        interval: &Extent1d,
++        tol: f64,
++    ) -> Result<DropAndTrim> {
++        let cache = self.ctx.surface_cache;
++        drop_and_trim_curve(k, surface, cache, domain, curve, interval, tol)
++    }
++    fn keep(&mut self, i: usize) -> Result<()> {
++        self.kept.add(self.solutions.at(i)?);
++        Ok(())
++    }
++    fn keep_new(&mut self, solution: &Solution<p4::NoObject>) {
++        let mut objects = [None; MAX_TREES];
++        objects[0] = self.ctx.curve_handle;
++        objects[1] = self.ctx.surface_handle;
++        self.kept.add(&with_objects(solution, objects));
++    }
++    fn replace(&mut self) {
++        self.solutions.reset();
++        self.solutions.append(&self.kept);
++    }
++}
++
++/// [`global_curve_intersect_combine_solutions`] over its caller's solutions.
++#[allow(clippy::too_many_arguments, clippy::too_many_lines)] // upstream's arguments
++fn combine_solutions(
++    k: &Kernel,
++    surface: &Surface,
++    uv_domain: &Extent2d,
++    curve: &Curve,
++    interval: &Extent1d,
++    distance_tolerance: f64,
++    edge_tolerance: Option<f64>,
++    solutions: &mut dyn CombineSolutions,
+ ) -> Result<()> {
+     let tol = distance_tolerance;
+     let mut found_coincidence = false;
+@@ -1875,7 +2032,7 @@ pub fn global_curve_intersect_combine_solutions<O: SolutionObject>(
+     // set up rSolutions array indexing for Point and interval solutions
+     let mut last_interval = 0;
+     let mut last_point = 0;
+-    if !solutions.is_empty() {
++    if solutions.len() > 0 {
+         let first = solutions.get_at(0)?;
+         if first.solution_type == SolutionType::RangeOfValues {
+             last_interval = 0;
+@@ -1889,7 +2046,7 @@ pub fn global_curve_intersect_combine_solutions<O: SolutionObject>(
+                 uv_domain,
+                 curve,
+                 interval,
+-                ctx.edge_tolerance,
++                edge_tolerance,
+                 &first,
+             )? {
+                 found_coincidence = true;
+@@ -2029,7 +2186,7 @@ pub fn global_curve_intersect_combine_solutions<O: SolutionObject>(
+                     uv_domain,
+                     curve,
+                     interval,
+-                    ctx.edge_tolerance,
++                    edge_tolerance,
+                     &first,
+                 )? {
+                     found_coincidence = true;
+@@ -2116,6 +2273,7 @@ pub fn global_curve_intersect_combine_solutions<O: SolutionObject>(
+             } else {
+                 // just use the better solution
+                 let mut kept = if curr.start.solution_value < last_end.solution_value {
++                    solutions.copy(ii, last_slot)?;
+                     curr
+                 } else {
+                     last_sol
+@@ -2145,13 +2303,13 @@ pub fn global_curve_intersect_combine_solutions<O: SolutionObject>(
+                 last_point = next;
+             }
+             if next != ii {
+-                solutions.set_at(next, &curr)?;
++                solutions.copy(ii, next)?;
+             }
+         }
+     }
+ 
+     // Set rSolutions array Size after all combining has been done.
+-    if !solutions.is_empty() {
++    if solutions.len() > 0 {
+         let last = if last_interval == NO_INDEX {
+             last_point
+         } else if last_point == NO_INDEX {
+@@ -2217,7 +2375,7 @@ pub fn global_curve_intersect_combine_solutions<O: SolutionObject>(
+             let pt_start = pt_sol.start;
+ 
+             // Get the cache subdivision intervals containing this point
+-            if let Some((pt_ivl1, dom)) = ctx.node_spans(&pt_sol.nodes)? {
++            if let Some((pt_ivl1, dom)) = solutions.node_spans(&pt_sol.nodes)? {
+                 let pt_ivl2 = dom.u_interval();
+                 let pt_ivl3 = dom.v_interval();
+ 
+@@ -2281,7 +2439,7 @@ pub fn global_curve_intersect_combine_solutions<O: SolutionObject>(
+         }
+     }
+ 
+-    let marks: Vec<bool> = solutions.as_slice().iter().map(|s| s.limit_root).collect();
++    let marks = solutions.limit_roots();
+     for (ii, m) in absorbed_marks(&marks, &absorbed).into_iter().enumerate() {
+         if m && !marks.get(ii).copied().unwrap_or(true) {
+             let mut s = solutions.get_at(ii)?;
+@@ -2298,12 +2456,11 @@ pub fn global_curve_intersect_combine_solutions<O: SolutionObject>(
+                 continue;
+             }
+             if ii != next {
+-                let s = solutions.get_at(ii)?;
+-                solutions.set_at(next, &s)?;
++                solutions.copy(ii, next)?;
+             }
+             next += 1;
+         }
+-        if !solutions.is_empty() {
++        if solutions.len() > 0 {
+             solutions.set_size(next);
+         }
+     }
+@@ -2376,10 +2533,11 @@ pub fn global_curve_intersect_combine_solutions<O: SolutionObject>(
+     }
+ 
+     // a NonDegenerate RangeOfValues solution means a coincidence
+-    for sol in solutions.as_slice() {
++    for ii in 0..solutions.len() {
+         if found_coincidence {
+             break;
+         }
++        let sol = solutions.get_at(ii)?;
+         if sol.solution_type == SolutionType::RangeOfValues
+             && p(&sol.end, 0)? - p(&sol.start, 0)? > 0.02 * interval.length()
+         {
+@@ -2388,10 +2546,10 @@ pub fn global_curve_intersect_combine_solutions<O: SolutionObject>(
+     }
+     if found_coincidence {
+         // keep every point solution not tangent with the surface
+-        let mut tmp = SolutionArray::new();
+         // (not upstream) which solutions are carried over, for the limit root marks
+         let mut carried = vec![false; solutions.len()];
+-        for (slot, sol) in carried.iter_mut().zip(solutions.as_slice()) {
++        for (ii, slot) in carried.iter_mut().enumerate() {
++            let sol = solutions.get_at(ii)?;
+             if sol.solution_type == SolutionType::SingleValue {
+                 let pv = curve.evaluate(k, p(&sol.start, 0)?, 1, true, true)?;
+                 let uv = Point2::new(p(&sol.start, 1)?, p(&sol.start, 2)?);
+@@ -2406,22 +2564,14 @@ pub fn global_curve_intersect_combine_solutions<O: SolutionObject>(
+                     )
+                 })?;
+                 if !tangent.is_perpendicular_to(normal, 2.0) {
+-                    tmp.add(sol);
++                    solutions.keep(ii)?;
+                     *slot = true;
+                 }
+             }
+         }
+ 
+         // replace the coincident parts by the curve's drop onto the surface
+-        let dropped = drop_and_trim_curve(
+-            k,
+-            surface,
+-            ctx.surface_cache,
+-            uv_domain,
+-            curve,
+-            interval,
+-            tol,
+-        )?;
++        let dropped = solutions.drop_curve(k, surface, uv_domain, curve, interval, tol)?;
+         if dropped.dist_to_surface > tol {
+             return Ok(());
+         }
+@@ -2429,7 +2579,7 @@ pub fn global_curve_intersect_combine_solutions<O: SolutionObject>(
+         // (the drop is parameterized as the curve is: its ends are the ranges' curve
+         // parameters), within the tolerance as a stretch of the curve's parameter: exact
+         // where the curve's speed is constant; elsewhere every range takes it
+-        let spans = replaced_limit_spans(solutions.as_slice(), &carried);
++        let spans = solutions.replaced_limit_spans(&carried);
+         let widen = match constant_speed(k, curve)? {
+             _ if spans.is_empty() => Some(0.0),
+             Some(speed) if speed > 0.0 && speed.is_finite() => Some(tol / speed),
+@@ -2440,8 +2590,6 @@ pub fn global_curve_intersect_combine_solutions<O: SolutionObject>(
+             let mut sol = Solution::new();
+             sol.num_variables = 3;
+             sol.num_objects = 2;
+-            sol.objects[0] = ctx.curve_handle;
+-            sol.objects[1] = ctx.surface_handle;
+             sol.solution_type = SolutionType::RangeOfValues;
+             let start = uv_curve.evaluate_point(k, ivl.min())?;
+             sol.start.solution_value = dropped.dist_to_surface;
+@@ -2454,11 +2602,10 @@ pub fn global_curve_intersect_combine_solutions<O: SolutionObject>(
+             set_p(&mut sol.end, 1, end.x)?;
+             set_p(&mut sol.end, 2, end.y)?;
+             sol.limit_root = drop_range_marked(&spans, ivl.min(), ivl.max(), widen);
+-            tmp.add(&sol);
++            solutions.keep_new(&sol);
+         }
+         if !dropped.uv_curves.is_empty() {
+-            solutions.reset();
+-            solutions.append(&tmp);
++            solutions.replace();
+         }
+         return Ok(());
+     }

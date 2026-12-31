@@ -46,7 +46,6 @@ use crate::error::{Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
-use crate::geom::solution_array::{ObjectKind, SolutionObject};
 use crate::geom::tol::is_zero;
 use crate::geom::vector2d::Point2;
 use crate::intersect::surface_intersector::p1::TsectPnt;
@@ -111,18 +110,7 @@ pub trait SmoothingSolver: IntersectorOps<FilletGeom = FilletGeomId> {
 
 /// The handle of a curve in this handler's global solves (upstream `this` and the
 /// other curve): a curve with its natural interval.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct SolveCurve(Extent1d);
-
-impl SolutionObject for SolveCurve {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Curve
-    }
-
-    fn natural_interval(&self) -> Option<Extent1d> {
-        Some(self.0)
-    }
-}
+use crate::geom::solution_array::ObjRef as SolveCurve;
 
 /// Upstream dereferences `NULL` here (see the module deviations).
 fn undefined(reason: &'static str) -> SolidError {
@@ -953,4 +941,4 @@ pub(crate) fn inherit_executive_handler(
 #[cfg(test)]
 #[path = "curve_blend_sih_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0038, T1.

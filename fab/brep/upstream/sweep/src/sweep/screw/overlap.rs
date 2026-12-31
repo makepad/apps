@@ -10,7 +10,7 @@ use crate::curve::spline_projection::bezier_spans;
 use crate::error::Result;
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
-use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
+use crate::geom::solution_array::SolutionType;
 use crate::kernel::Kernel;
 use crate::math::{Point2, Point3, Vec3};
 use crate::nurbs::b_spline_curve::BSplineCurve;
@@ -100,14 +100,7 @@ impl Frame {
 }
 
 /// The unnamed solution object of the curve solves here.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Unnamed;
-
-impl SolutionObject for Unnamed {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Other
-    }
-}
+use crate::surface::surface::p4::NoObject as Unnamed;
 
 /// A stretch `[lo, hi]` of `curve` lying on copy `n` of `other`; `other_lo` and `other_hi` are
 /// the matching parameters of `other`.
@@ -667,4 +660,4 @@ impl Section {
 #[cfg(test)]
 #[path = "overlap_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0041, T1.

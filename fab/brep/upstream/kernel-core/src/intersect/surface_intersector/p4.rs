@@ -135,7 +135,7 @@ use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
-use crate::geom::solution_array::{ObjectKind, SolutionObject};
+use crate::geom::solution_array::ObjectKind;
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{sqrt, Point3, Vec3};
 use crate::kernel::Kernel;
@@ -280,14 +280,7 @@ pub struct InteriorNodePair {
 }
 
 /// The two surfaces as objects of the global surface solve.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct SolveSurface(u8);
-
-impl SolutionObject for SolveSurface {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Surface
-    }
-}
+use crate::geom::solution_array::ObjRef as SolveSurface;
 
 /// The `SmSurfaceIntersector` virtuals that `DoPointIntersection` and
 /// `DoLawIntersection` reach: their own `ComputePointValues`, `FlushCurve` and
@@ -830,7 +823,7 @@ impl SurfaceIntersector<'_> {
                 None,
                 &[],
                 SolutionRequested::Nodes,
-                [Some(SolveSurface(0)), Some(SolveSurface(1))],
+                [Some(SolveSurface::plain(ObjectKind::Surface, 0)), Some(SolveSurface::plain(ObjectKind::Surface, 1))],
             )?;
 
         // each solution's two tree nodes: their boxes and Bezier patch UV domains
@@ -3024,4 +3017,4 @@ fn surface_is_singularity(k: &Kernel, surface: &Surface, uv: Point2) -> Result<b
 #[cfg(test)]
 #[path = "p4_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, T1.

@@ -878,7 +878,7 @@ fn swung_curve_scale(
         &PropertyAnalysisOptions {
             property_value: Some(d),
             opt_vectors: &[normal],
-            handle: Some(GeometryHandle(path.natural_interval())),
+            handle: Some(GeometryHandle::curve(0, path.natural_interval())),
             ..Default::default()
         },
     )?;
@@ -2613,4 +2613,4 @@ fn face_v_intervals(
 #[cfg(test)]
 #[path = "construct_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, T1.

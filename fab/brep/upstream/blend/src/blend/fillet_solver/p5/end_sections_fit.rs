@@ -33,9 +33,8 @@ use crate::error::blend::{BlendFailure, FilletSetUp, SolverFailure};
 use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
-use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::SolverOperation;
-use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
+use crate::geom::solution_array::SolutionType;
 use crate::geom::tol::xsect_tol_3d_from_zones;
 use crate::intersect::curve_class::p1::{CurveClassification, CurveInterval};
 use crate::intersect::curve_class::p2::ResetOptions;
@@ -75,36 +74,7 @@ fn smos_max(a: f64, b: f64) -> f64 {
 
 /// The operands of a rail's intersection with the round's section plane at an end of its
 /// edge, named as the solver's solutions name them.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum SectionOperand {
-    /// The rail's curve, with its natural interval.
-    Rail(Extent1d),
-    /// The end face's plane or surface continued, with its natural domain.
-    Surface(Extent2d),
-}
-
-impl SolutionObject for SectionOperand {
-    fn kind(&self) -> ObjectKind {
-        match self {
-            Self::Rail(_) => ObjectKind::Curve,
-            Self::Surface(_) => ObjectKind::Surface,
-        }
-    }
-
-    fn natural_interval(&self) -> Option<Extent1d> {
-        match self {
-            Self::Rail(ivl) => Some(*ivl),
-            Self::Surface(_) => None,
-        }
-    }
-
-    fn natural_uv_domain(&self) -> Option<Extent2d> {
-        match self {
-            Self::Surface(domain) => Some(*domain),
-            Self::Rail(_) => None,
-        }
-    }
-}
+use crate::geom::solution_array::OperandObject as SectionOperand;
 
 /// Where rail `curve` meets the end face's plane, the plane through the edge's end `v_point`
 /// (a vertex of the end face) with the end face's unit `normal`, taken unbounded: the
@@ -137,7 +107,7 @@ fn rail_at_end_plane(
     let domain = plane.natural_uv_domain_with_nurb(k)?;
     let solutions = plane.global_curve_intersect(
         k,
-        [SectionOperand::Rail(ivl), SectionOperand::Surface(domain)],
+        [SectionOperand::Curve(0, ivl), SectionOperand::Surface(0, domain)],
         &domain,
         curve,
         &ivl,
@@ -194,7 +164,7 @@ fn rail_at_end_surface(
     let domain = surface.natural_uv_domain_with_nurb(k)?;
     let solutions = surface.global_curve_intersect(
         k,
-        [SectionOperand::Rail(ivl), SectionOperand::Surface(domain)],
+        [SectionOperand::Curve(0, ivl), SectionOperand::Surface(0, domain)],
         &domain,
         curve,
         &ivl,
@@ -1407,3 +1377,4 @@ impl FilletSolver {
         Ok((fit, past_corner))
     }
 }
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0038.

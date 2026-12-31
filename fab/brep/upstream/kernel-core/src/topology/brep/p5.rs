@@ -1063,8 +1063,8 @@ fn prepare_vertex_join(
             0.001,
             true,
             [
-                Some(JoinCurve::Deleted(deleted_range)),
-                Some(JoinCurve::Survivor(survivor_range)),
+                Some(JoinCurve::curve(0, deleted_range)),
+                Some(JoinCurve::curve(1, survivor_range)),
             ],
         )?;
         if let [solution] = coincidence.solutions.as_slice() {
@@ -1549,21 +1549,7 @@ fn edge_curve_with_tolerance(b: &Brep, edge: EdgeId) -> Result<Curve> {
 /// The two curves of `DeleteTopologicalVertex`'s coincidence check as its solutions
 /// name them (upstream's `pDeleteCurve`, `pSurviveCurve`), with the natural interval
 /// `IdenticalSolutions` reads through them (`SmCurve::GetNaturalInterval`).
-#[derive(Clone, Copy, PartialEq)]
-enum JoinCurve {
-    Deleted(Extent1d),
-    Survivor(Extent1d),
-}
-impl crate::geom::solution_array::SolutionObject for JoinCurve {
-    fn kind(&self) -> crate::geom::solution_array::ObjectKind {
-        crate::geom::solution_array::ObjectKind::Curve
-    }
-    fn natural_interval(&self) -> Option<Extent1d> {
-        match self {
-            Self::Deleted(range) | Self::Survivor(range) => Some(*range),
-        }
-    }
-}
+use crate::geom::solution_array::ObjRef as JoinCurve;
 /// Whether the edge's curve is straight, as [`vertex::is_topological_vertex`] tells a line.
 fn is_straight(k: &Kernel, b: &Brep, e: EdgeId) -> Result<bool> {
     let tolerance = b.edge(e)?.tolerance;
@@ -4873,4 +4859,4 @@ fn set_face_tolerance(
 #[cfg(test)]
 #[path = "p5_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, T1.

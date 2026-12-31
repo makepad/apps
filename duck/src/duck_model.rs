@@ -111,9 +111,18 @@ pub struct Mesh {
     pub indices: Vec<u32>,
 }
 
+/// Rounded to what a mesh holds, `k` times as large.
+fn narrow(v: Vec3d, k: f64) -> [f32; 3] {
+    [(v.x * k) as f32, (v.y * k) as f32, (v.z * k) as f32]
+}
+
+/// Twice a triangle's area.
+fn doubled_area([a, b, c]: [[f32; 3]; 3]) -> f32 {
+    Vec3f::cross(vec(b) - vec(a), vec(c) - vec(a)).length()
+}
+
 impl Mesh {
     fn corner(&mut self, p: Vec3d, n: Vec3d, open: f64) -> u32 {
-        let narrow = |v: Vec3d, k: f64| [(v.x * k) as f32, (v.y * k) as f32, (v.z * k) as f32];
         self.positions.push(narrow(p, 1e-3));
         self.normals.push(narrow(n, 1.));
         self.open.push(open as f32);
@@ -351,7 +360,8 @@ impl Cast {
         for t in &solid.triangles {
             let [a, b, c] = t.map(|i| solid.vertices[i as usize]);
             let area = (b - a).cross(c - a);
-            if area.length() < 1e-6 {
+            // Some slivers lose what area they have when their corners are rounded.
+            if area.length() < 1e-6 || doubled_area([a, b, c].map(|p| narrow(p, 1e-3))) <= 0. {
                 continue;
             }
             let (face, middle) = (area.normalize(), (a + b + c) * (1. / 3.));
@@ -475,11 +485,19 @@ fn slab(p: Vec3d) -> f64 {
 }
 
 /// The slab's part that opens: all before the hinge but the middle, where the neck comes in. It ends
-/// behind the hinge on a circle about it, so it turns past the rest.
-fn opens(p: Vec3d) -> f64 {
+/// behind the hinge on a circle about it, so it turns past the rest. `ahead` is `p.x` for the part itself,
+/// and [`comes_from`] for all that it passes through.
+fn opens(p: Vec3d, ahead: f64) -> f64 {
     let round_hinge = (HINGE[0] - p.x).min((p.x - HINGE[0]).hypot(p.z - HINGE[1]) - 23.);
-    let neck = rounded(p.y.abs() - 21.5, p.x - 33., 5.);
+    let neck = rounded(p.y.abs() - 21.5, ahead - 33., 5.);
     round_hinge.max(-neck)
+}
+
+/// The furthest ahead that the opening part's points which pass through `p` come from: it is turned back
+/// all the way, or until it is at the slab's top.
+fn comes_from(p: Vec3d, (s, c): (f64, f64)) -> f64 {
+    let (x, z, top) = (p.x - HINGE[0], p.z - HINGE[1], CHIN - HINGE[1]);
+    HINGE[0] + if z * c + x * s < top { x * c - z * s } else { (x * x + z * z - top * top).max(0.).sqrt().max(x) }
 }
 
 /// The dark slot for the range sensor beside the camera: a pill that slants down and outwards.
@@ -601,12 +619,13 @@ fn casts() -> Vec<Cast> {
     let tabs = plate(33., TAB, 1.2, rounded_corners([[13., 7.5], [19., 7.5], [21., -12.], [11., -12.]], 5.5)).both();
     // Behind the hinge it is slimmer, as it goes up into the hood there, which narrows.
     let slim = |p: Vec3d| p.y.abs() - head_half(p.x) + 1.8 * ((22. - p.x) / 4.).clamp(0., 1.);
-    let jaw = func(move |p| rounded(slab(p).max(slim(p)), opens(p), 0.8))
+    let jaw = func(move |p| rounded(slab(p).max(slim(p)), opens(p, p.x), 0.8))
         .less(block(v(37., -32., CHIN - 2.4), v(61., 32., 10.), 2.), 0.6)
         .and(tabs, 0.8)
         .less(holes(HINGE_BOLTS, TAB), 0.);
     cast("beak_lower", Role::Beak, [-9., -43., -20.], [70., 43., 15.], 0.7, jaw);
-    cast("beak_base", Role::Beak, [-22., -42., -20.], [36., 42., -7.], 0.8, func(|p| rounded(slab(p), 0.4 - opens(p), 0.8)));
+    let widest = alpha::body().beak.max_rad.sin_cos();
+    cast("beak_base", Role::Beak, [-22., -42., -20.], [36., 42., -7.], 0.8, func(move |p| rounded(slab(p), 0.4 - opens(p, comes_from(p, widest)), 0.8)));
 
     // An XL330, about: 20 x 34 x 26 mm, its horn towards z and the axis near its end.
     let housing = block(v(-10., -24.5, -DEEP), v(10., 9.5, DEEP), 1.4)
@@ -630,7 +649,7 @@ fn casts() -> Vec<Cast> {
 
 /// The turned parts, their axis z.
 fn turned() -> Vec<NamedMesh> {
-    let dome = |r: f64, bottom: f64, tall: f64| (0..=10).map(move |i| (i as f64 * TAU / 40.).sin_cos()).map(move |(s, c)| [r * c, bottom + tall * s]);
+    let dome = |r: f64, bottom: f64, tall: f64| (0..10).map(move |i| (i as f64 * TAU / 40.).sin_cos()).map(move |(s, c)| [r * c, bottom + tall * s]).chain([[0., bottom + tall]]);
     let with = |start: &[[f64; 2]], round: &mut dyn Iterator<Item = [f64; 2]>| start.iter().copied().chain(round).collect::<Vec<_>>();
     let part = |name: &str, role, profile: &[[f64; 2]]| NamedMesh { name: String::from(name), role, mesh: lathe(profile) };
     vec![
@@ -769,6 +788,8 @@ pub fn places(names: &[&str]) -> Option<Vec<Placed>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::tof::{direction, HEAD_LINK};
+    use crate::link::TOF_ZONES;
     use std::sync::OnceLock;
 
     struct Sculpture {
@@ -818,6 +839,16 @@ mod tests {
         for (name, least) in [("torso", 120e3), ("head", 90e3), ("left_foot", 10e3), ("right_foot", 10e3), ("servo", 13e3)] {
             let part = coarse().meshes.iter().find(|part| part.name == name).unwrap();
             assert!(volume_mm3(&part.mesh) > least, "{name}: {} mm^3", volume_mm3(&part.mesh));
+        }
+    }
+
+    #[test]
+    fn every_triangle_has_an_area() {
+        let things = [("pad", &tag_pad(40.)), ("ball", &play_ball(30.))];
+        for (name, mesh) in coarse().meshes.iter().map(|part| (part.name.as_str(), &part.mesh)).chain(things) {
+            assert!(mesh.positions.iter().chain(&mesh.normals).flatten().all(|x| x.is_finite()), "{name}");
+            let flat = mesh.indices.as_chunks::<3>().0.iter().filter(|t| doubled_area(t.map(|i| mesh.positions[i as usize])) <= 0.).count();
+            assert_eq!(flat, 0, "{name}");
         }
     }
 
@@ -896,15 +927,22 @@ mod tests {
             let at = v(HINGE[0], 35. * side, HINGE[1]);
             assert!(head.form.distance(at) < -1. && solid("beak_lower").form.distance(at) < -1., "a tab is off the hood");
         }
-        // Whatever of the beak goes up behind the hinge goes into the hood.
-        let jaw = &sculpture.meshes.iter().find(|part| part.name == "beak_lower").unwrap().mesh;
+        // Whatever of the beak goes up behind the hinge goes into the hood, and none of it into the slab's fixed part.
+        let points = |name: &str| sculpture.meshes.iter().find(|part| part.name == name).unwrap().mesh.positions.iter().map(|p| v(f64::from(p[0]), f64::from(p[1]), f64::from(p[2])) * 1e3);
+        let (jaw, base) = (solid("beak_lower"), solid("beak_base"));
         for i in 0..=20 {
             let (s, c) = (hinge.max_rad * f64::from(i) / 20.).sin_cos();
-            for p in jaw.positions.iter().map(|p| v(f64::from(p[0]), f64::from(p[1]), f64::from(p[2])) * 1e3) {
+            for p in points("beak_lower") {
                 let on_tab = p.y.abs() > 33. && (5. ..27.).contains(&p.x);
                 let d = v(p.x - HINGE[0], 0., p.z - HINGE[1]);
                 let p = v(HINGE[0] + d.x * c + d.z * s, p.y, HINGE[1] + d.z * c - d.x * s);
                 assert!(p.z < CHIN + 0.1 || on_tab || head.form.distance(p) < 0.3, "step {i}: the beak shows at {p:?}");
+                assert!(base.form.distance(p) > 0.2, "step {i}: the beak is {} mm from its base at {p:?}", base.form.distance(p));
+            }
+            for p in points("beak_base") {
+                let d = v(p.x - HINGE[0], 0., p.z - HINGE[1]);
+                let shut = v(HINGE[0] + d.x * c - d.z * s, p.y, HINGE[1] + d.z * c + d.x * s);
+                assert!(jaw.form.distance(shut) > 0.2, "step {i}: the base is {} mm from the beak at {p:?}", jaw.form.distance(shut));
             }
         }
         // The hip's bracket and servo are on one link; a corner of the bracket is inside the servo.
@@ -926,6 +964,32 @@ mod tests {
         let [x, y, z] = crate::daemon::tof::STOCK_SENSOR_M.map(|m| m * 1e3);
         let window = casts().into_iter().find(|cast| cast.name == "range_window").unwrap();
         assert!(window.form.distance(v(x, y, z)).abs() < 1e-6);
+        // Nothing of the head but that window's glass is in any zone's way.
+        let (sculpture, from) = (coarse(), v(x, y, z));
+        let rays: [Vec3d; TOF_ZONES] = std::array::from_fn(|zone| { let [x, y, z] = direction(zone); v(x, y, z) });
+        for placed in sculpture.placed.iter().filter(|placed| matches!(placed.pose, HEAD_LINK | BEAK_LINK)) {
+            let NamedMesh { name, mesh, .. } = &sculpture.meshes[placed.mesh];
+            if name == "range_window" {
+                continue;
+            }
+            let points: Vec<Vec3d> = mesh.positions.iter().map(|p| {
+                let p = placed.at.transform_vec4(vec4(p[0], p[1], p[2], 1.));
+                v(f64::from(p.x), f64::from(p.y), f64::from(p.z)) * 1e3 - from
+            }).collect();
+            for t in mesh.indices.as_chunks::<3>().0 {
+                let [a, b, c] = t.map(|i| points[i as usize]);
+                if a.x.max(b.x).max(c.x) < 0. {
+                    continue;
+                }
+                let sides = [a.cross(b), b.cross(c), c.cross(a)];
+                for (zone, ray) in rays.iter().enumerate() {
+                    // The ray's line is on the same side of all three edges; then the plane is before the sensor or behind it.
+                    let [p, q, r] = sides.map(|side| side.dot(*ray));
+                    let hit = (p >= 0. && q >= 0. && r >= 0. || p <= 0. && q <= 0. && r <= 0.) && (a * q + b * r + c * p).dot(*ray) * (p + q + r) > 0.;
+                    assert!(!hit, "zone {zone} looks at {name}, at {:?}", a + from);
+                }
+            }
+        }
     }
 
     #[test]

@@ -583,7 +583,7 @@ fn talk(commands: &mut Commands, mut stream: TcpStream, messages: Receiver<Messa
             }
             out.push(&message);
         }
-        let wrote = out.flush(&mut stream)?;
+        let wrote = out.flush(&mut stream, |_| {})?;
         if wrote || out.is_empty() {
             taken = Instant::now();
         } else if taken.elapsed() > STUCK {

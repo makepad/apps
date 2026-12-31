@@ -402,6 +402,8 @@ pub struct Outbox {
     pub bytes: Vec<u8>,
     /// Up to here the socket took them.
     pub sent: usize,
+    /// Where the first frame begins that has not left whole.
+    pub begun: usize,
 }
 
 impl Outbox {
@@ -413,13 +415,25 @@ impl Outbox {
         message.encode_into(&mut self.bytes);
     }
 
-    /// Writes what the socket takes without waiting. Returns whether it took any.
-    pub fn flush(&mut self, to: &mut impl Write) -> std::io::Result<bool> {
+    /// Where the frame that begins at `at` ends.
+    pub fn frame_end(&self, at: usize) -> usize {
+        at + HEADER + self.bytes[at + 4..].first_chunk().map_or(0, |len| u32::from_le_bytes(*len) as usize)
+    }
+
+    /// Writes what the socket takes without waiting, and tells `left` the kind of each frame whose
+    /// last byte it took. Returns whether it took any.
+    pub fn flush(&mut self, to: &mut impl Write, mut left: impl FnMut(u8)) -> std::io::Result<bool> {
         let before = self.sent;
         while self.sent < self.bytes.len() {
             match to.write(&self.bytes[self.sent..]) {
                 Ok(0) => return Err(ErrorKind::WriteZero.into()),
-                Ok(len) => self.sent += len,
+                Ok(len) => {
+                    self.sent += len;
+                    while self.begun < self.sent && self.frame_end(self.begun) <= self.sent {
+                        left(self.bytes[self.begun + 3]);
+                        self.begun = self.frame_end(self.begun);
+                    }
+                }
                 Err(error) if error.kind() == ErrorKind::Interrupted => {}
                 Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(self.sent > before),
                 Err(error) => return Err(error),
@@ -427,7 +441,7 @@ impl Outbox {
         }
         let wrote = self.sent > before;
         self.bytes.clear();
-        self.sent = 0;
+        (self.sent, self.begun) = (0, 0);
         Ok(wrote)
     }
 }

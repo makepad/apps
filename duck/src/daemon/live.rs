@@ -140,15 +140,10 @@ fn is_motion(of: u8) -> bool {
 }
 
 impl Outbox {
-    /// Where the frame that begins at `at` ends.
-    fn frame_end(&self, at: usize) -> usize {
-        at + HEADER + self.bytes[at + 4..].first_chunk().map_or(0, |len| u32::from_le_bytes(*len) as usize)
-    }
-
     /// Drops the waiting frames of the kinds that `drops` picks. The frame that the socket already
     /// took a part of stays, as the stream would be lost without its rest.
     fn withdraw(&mut self, drops: impl Fn(u8) -> bool) {
-        let mut at = 0;
+        let mut at = self.begun;
         while at < self.bytes.len() {
             let end = self.frame_end(at);
             if at >= self.sent && drops(self.bytes[at + 3]) {
@@ -337,19 +332,20 @@ impl Link {
             going.asked = Some(Instant::now());
             going.out.push(&Message::RequestCamera);
         }
-        let wrote = going.out.flush(to)?;
-        // Only what has left whole can be answered.
-        if going.out.is_empty() {
-            going.estop = false;
-            let inits = std::mem::take(&mut going.inits);
-            self.inits += inits;
-            match self.stop {
-                Stop::Owed => self.set_stop(Stop::Told),
-                Stop::Holds if inits > 0 => self.set_stop(Stop::Leaving),
-                _ => {}
-            }
+        // What has left whole can be answered, also while a frame behind it waits.
+        let (mut told, mut inits) = (false, 0);
+        let wrote = going.out.flush(to, |of| match of {
+            kind::ESTOP => (going.estop, told) = (false, true),
+            kind::INIT if going.inits > 0 => (going.inits, inits) = (going.inits - 1, inits + 1),
+            _ => {}
+        });
+        self.inits += inits;
+        match self.stop {
+            Stop::Owed if told => self.set_stop(Stop::Told),
+            Stop::Holds if inits > 0 => self.set_stop(Stop::Leaving),
+            _ => {}
         }
-        Ok(wrote)
+        wrote
     }
 
     /// One connection, from its first byte to its end, and what to say about that end.
@@ -409,7 +405,7 @@ impl Link {
         let mut input = [0; 4096];
         while since.elapsed() < FAREWELL {
             if !out.is_empty() {
-                if out.flush(&mut stream).is_err() {
+                if out.flush(&mut stream, |_| {}).is_err() {
                     return;
                 }
                 if out.is_empty() {
@@ -866,11 +862,11 @@ mod tests {
             let (mut out, mut socket) = (Outbox::default(), Narrow { room, got: Vec::new() });
             let drives = [0.1, 0.2, 0.3].map(|x| Message::Drive([x, 0., 0.]));
             drives.iter().for_each(|drive| out.push(drive));
-            assert_eq!(out.flush(&mut socket).unwrap(), room > 0);
+            assert_eq!(out.flush(&mut socket, |_| {}).unwrap(), room > 0);
             assert!(!out.is_empty());
             out.push_urgent(&Message::EStop);
             socket.room = usize::MAX;
-            out.flush(&mut socket).unwrap();
+            out.flush(&mut socket, |_| {}).unwrap();
             assert!(out.is_empty());
             let mut reader = FrameReader::default();
             reader.push(&socket.got);
@@ -980,7 +976,7 @@ mod tests {
             let (mut out, mut socket) = (Outbox::default(), Narrow { room: usize::MAX, got: Vec::new() });
             [Message::Drive([0.1, 0., 0.]), Message::Enable, Message::Drive([0.2, 0., 0.]), Message::Quack].iter().for_each(|message| out.push(message));
             out.push_still(|of| if at_the_end { is_motion(of) } else { of == kind::DRIVE });
-            out.flush(&mut socket).unwrap();
+            out.flush(&mut socket, |_| {}).unwrap();
             assert_eq!(took(&mut socket), wanted);
         }
     }
@@ -1116,6 +1112,38 @@ mod tests {
             link.send(&mut going, &mut socket).unwrap();
             assert_eq!((took(&mut socket), link.stop), (vec![Message::EStop], Stop::Told));
         }
+    }
+
+    #[test]
+    fn what_left_whole_counts_while_a_frame_behind_it_waits() {
+        let (mut worker, mut link, mut going, mut socket) = held();
+        let cut_behind = |link: &mut Link, going: &mut Going, socket: &mut Narrow| {
+            socket.room = 0;
+            link.send(going, socket).unwrap();
+            // The first frame whole, and a part of the one behind it.
+            socket.room = going.out.bytes.len() + HEADER - 1;
+            going.out.push(&Message::Quack);
+            link.send(going, socket).unwrap();
+            assert!(!going.out.is_empty());
+        };
+        worker.send(UiCmd::Init);
+        cut_behind(&mut link, &mut going, &mut socket);
+        assert_eq!((link.stop, link.inits, going.inits), (Stop::Leaving, 1, 0));
+        tell(&mut link, Message::Refused(kind::INIT));
+        assert_eq!((link.stop, link.inits), (Stop::Holds, 0));
+        // The rest counts nothing again.
+        socket.room = usize::MAX;
+        link.send(&mut going, &mut socket).unwrap();
+        assert_eq!((took(&mut socket), link.stop, link.inits), (vec![Message::Init, Message::Quack], Stop::Holds, 0));
+
+        // A stop is told as soon, and a later one is a new one.
+        worker.emergency_stop();
+        cut_behind(&mut link, &mut going, &mut socket);
+        assert_eq!((link.stop, going.estop), (Stop::Told, false));
+        socket.room = usize::MAX;
+        worker.emergency_stop();
+        link.send(&mut going, &mut socket).unwrap();
+        assert_eq!((took(&mut socket), link.stop), (vec![Message::EStop, Message::Quack, Message::EStop], Stop::Told));
     }
 
     #[test]

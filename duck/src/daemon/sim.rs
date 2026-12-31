@@ -264,6 +264,7 @@ impl SimTransport {
         (sim.velocity, sim.spin) = ([0.; 3], [-yaw.sin() * spin, yaw.cos() * spin, 0.]);
         // In the air the ground gives nothing, also before the next step finds that out.
         self.feet = sim.foot_contacts().map(|foot| FootContact { force: [0.; 3], ..foot });
+        (self.scan_in, self.tag_in) = (0, 0);
     }
 
     /// The duck, its pose, the ball and the wires as they were at the start. The bus's fault rate and
@@ -281,6 +282,7 @@ impl SimTransport {
     fn start_over(&mut self) {
         self.feet = self.duck.simulator().foot_contacts();
         self.world = SimWorld::default();
+        (self.scan_in, self.tag_in) = (0, 0);
         (self.head, self.body, self.beak) = ([0.; 4], [0.; 3], 0.);
         self.halt();
         if self.operator_estop {
@@ -334,6 +336,14 @@ impl SimTransport {
 
     /// Writes the snapshot from what the duck is and measures now.
     fn observe(&mut self) {
+        self.sense();
+        (self.scan_in, self.tag_in) = (self.scan_in - 1, self.tag_in - 1);
+        self.refresh();
+        self.snapshot.remember(tilt(self.snapshot.body_imu.quat_wxyz));
+    }
+
+    /// Reads the range and tag sensors that are due. A duck that was just put elsewhere is due at once.
+    fn sense(&mut self) {
         let poses = self.duck.simulator().link_poses();
         let out = &mut self.snapshot;
         if self.scan_in == 0 {
@@ -345,9 +355,6 @@ impl SimTransport {
             out.nfc_tag_id = self.world.tag_at(tof::place(&poses[BEAK_LINK], self.duck.beak_m()));
             self.tag_in = 5;
         }
-        (self.scan_in, self.tag_in) = (self.scan_in - 1, self.tag_in - 1);
-        self.refresh();
-        self.snapshot.remember(tilt(self.snapshot.body_imu.quat_wxyz));
     }
 
     /// The part of the snapshot that a command can change while the clock stands still.
@@ -426,6 +433,7 @@ impl SimTransport {
         if self.speed != SimSpeed::Paused {
             self.step();
         } else if changed {
+            self.sense();
             self.refresh();
         }
     }
@@ -951,6 +959,29 @@ mod tests {
         assert!(sim.snapshot.policy.eval_us > 0.);
         sim.command(UiCmd::Skill(SkillRequest::KickLeft));
         assert_eq!(sim.snapshot.notice, Notice::NeedsPolicy(SkillRequest::KickLeft), "its file was refused");
+    }
+
+    #[test]
+    fn a_paused_change_of_bodies_measures_anew() {
+        let models = Models::new("sensor", &[]);
+        let mut sim = models.sim();
+        run(&mut sim, 25);
+        sim.command(UiCmd::Speed(SimSpeed::Paused));
+        let policy = models.0.join("velstand.onnx");
+        for is_stock in [true, false] {
+            if is_stock {
+                std::fs::write(&policy, balancing(61)).unwrap();
+            } else {
+                std::fs::remove_file(&policy).unwrap();
+            }
+            let before = sim.snapshot.tof_dist_mm;
+            sim.command(UiCmd::LoadModels);
+            sim.turn(true);
+            let s = &sim.snapshot;
+            let now = tof::scan(&s.link_poses[HEAD_LINK], tof::sensor_m(is_stock), &sim.world);
+            assert_eq!((s.is_stock_body, s.tof_dist_mm, s.tof_status), (is_stock, now.dist_mm, now.status));
+            assert_ne!(s.tof_dist_mm, before, "stock: {is_stock}");
+        }
     }
 
     #[test]

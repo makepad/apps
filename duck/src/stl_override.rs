@@ -173,13 +173,15 @@ mod tests {
         std::fs::write(&plain, b"solid").unwrap();
         // Sparse: it takes no room.
         std::fs::File::create(&large).unwrap().set_len(MOST_BYTES + 1).unwrap();
-        let mut refused = vec![(folder.join("folder.stl"), "no plain file"), (large, "larger than 64 MB")];
         #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&plain, folder.join("link.stl")).unwrap();
-            refused.push((folder.join("link.stl"), "no plain file"));
-        }
-        let (found, refused): (_, Vec<_>) = (load(&plain), refused.into_iter().map(|(path, why)| (load(&path).unwrap_err(), why)).collect());
+        std::os::unix::fs::symlink(&plain, folder.join("link.stl")).unwrap();
+        let refused = [
+            (folder.join("folder.stl"), "no plain file"),
+            (large, "larger than 64 MB"),
+            #[cfg(unix)]
+            (folder.join("link.stl"), "no plain file"),
+        ];
+        let (found, refused) = (load(&plain), refused.map(|(path, why)| (load(&path).unwrap_err(), why)));
         std::fs::remove_dir_all(&folder).unwrap();
         assert_eq!(found.unwrap(), b"solid");
         assert!(refused.iter().all(|(error, why)| error.contains(why)), "{refused:?}");

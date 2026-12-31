@@ -342,8 +342,16 @@ impl Stage {
         let studio = pool.submit_named(Class::Visible, "duck-studio", move || bake_studio(&for_studio));
         let told = |what: &str, e| log!("The duck's {what}: {e:?}");
         Self {
-            renderer, world, pending_studio: None, drew_lit: false, ids: Vec::new(), bodies: Default::default(), things: Vec::new(), news: 0, layout: None, lit: 0, colors: Colorway::default(),
             looks: [room, duck].map(|job| job.map_err(|e| told("looks", e)).ok()), studio: studio.map_err(|e| told("studio", e)).ok(),
+            ..Self::empty(renderer, world)
+        }
+    }
+
+    /// Nothing to show, and nothing on its way.
+    fn empty(renderer: Renderer, world: World) -> Self {
+        Self {
+            renderer, world, looks: [None, None], studio: None, pending_studio: None, drew_lit: false, ids: Vec::new(),
+            bodies: Default::default(), things: Vec::new(), news: 0, layout: None, lit: 0, colors: Colorway::default(),
         }
     }
 
@@ -377,7 +385,13 @@ impl Stage {
 
     /// Whether the picture will still change by itself: lights and pipelines get ready over some frames.
     pub fn settles(&self, cx: &Cx) -> bool {
-        self.looks.iter().any(Option::is_some) || self.studio.is_some() || self.pending_studio.is_some() || !self.renderer.items_ready(cx)
+        self.expects_news() || !self.renderer.items_ready(cx)
+    }
+
+    /// Whether the pool still works on something, or the studio's lights go on after the next frame. They
+    /// wait without asking for frames while there is no model to draw.
+    fn expects_news(&self) -> bool {
+        self.looks.iter().any(Option::is_some) || self.studio.is_some() || self.pending_studio.is_some() && self.lit > 0
     }
 
     fn install(&mut self, cx: &mut Cx, looks: Looks) {
@@ -557,6 +571,17 @@ mod tests {
         assert!(keep(&taken, &packed()).is_err());
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_studio_without_models_asks_for_no_frames() {
+        let mut stage = Stage::empty(Renderer::default(), World::new());
+        assert!(!stage.expects_news());
+        stage.pending_studio = Some(GeneratedEnvMap { map: makepad_render_material::ibl::EnvMap::constant(2, [1.; 3]), keyless: None, sun: None, daylight: None });
+        assert!(!stage.expects_news(), "the meshes failed");
+        // As when the simulator's room comes into view after all.
+        stage.lit = 1;
+        assert!(stage.expects_news());
     }
 
     #[test]

@@ -119,7 +119,7 @@ use crate::geom::geom_utility::p2::ContinuityType;
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::object::ObjectRef;
 use crate::geom::solution_array::{
-    ObjectKind, Solution, SolutionArray, SolutionObject, SolutionType,
+    Solution, SolutionArray, SolutionObject, SolutionType,
 };
 use crate::geom::tol::{are_same, scaled_zero, tol3d};
 use crate::geom::vector2d::{Point2, Vec2};
@@ -2463,14 +2463,7 @@ pub fn is_grazing_intersection(
 
 /// A solution handle naming nothing (the curve/curve solutions of
 /// `CoincidenceCheck` only use their parameters).
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct NoObject;
-
-impl SolutionObject for NoObject {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Curve
-    }
-}
+use crate::geom::solution_array::ObjRef as NoObject;
 
 /// The uv of parameter `t` on boundary `index` of `domain` (0: v min, 1: u max,
 /// 2: v max, 3: u min) and the inward binormal of that boundary.

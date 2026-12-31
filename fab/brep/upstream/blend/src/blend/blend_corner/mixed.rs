@@ -61,11 +61,9 @@ use crate::error::blend::{
 };
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::axis2_placement::Axis2Placement;
-use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::geom_utility::p2::ContinuityType;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
-use crate::geom::solution_array::{ObjectKind, SolutionObject};
 use crate::kernel::Kernel;
 use crate::math::{Point2, Point3, Vec3, BIG_DOUBLE, EFF_ZERO};
 use crate::nurbs::b_spline_curve::BSplineCurve;
@@ -647,32 +645,7 @@ fn bspline_surface(s: &Surface) -> Option<&BSplineSurface> {
 
 /// The objects the Mixed corner's solves name (upstream's `SmObject*`): the curve and
 /// the surface of one solve, with their natural intervals and domains.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum MxObject {
-    Curve(u8, Extent1d),
-    Surface(Extent2d),
-}
-
-impl SolutionObject for MxObject {
-    fn kind(&self) -> ObjectKind {
-        match self {
-            Self::Curve(..) => ObjectKind::Curve,
-            Self::Surface(_) => ObjectKind::Surface,
-        }
-    }
-    fn natural_interval(&self) -> Option<Extent1d> {
-        match self {
-            Self::Curve(_, ivl) => Some(*ivl),
-            Self::Surface(_) => None,
-        }
-    }
-    fn natural_uv_domain(&self) -> Option<Extent2d> {
-        match self {
-            Self::Curve(..) => None,
-            Self::Surface(d) => Some(*d),
-        }
-    }
-}
+use crate::geom::solution_array::OperandObject as MxObject;
 
 /// `sm_MixedLeaving`: the unit tangent of an edge leaving a vertex.
 ///
@@ -752,7 +725,7 @@ fn curve_surface(
     let ivl = curve.natural_interval();
     let sols = surface.global_curve_intersect::<MxObject>(
         k,
-        [MxObject::Curve(0, ivl), MxObject::Surface(dom)],
+        [MxObject::Curve(0, ivl), MxObject::Surface(0, dom)],
         &dom,
         curve,
         &ivl,
@@ -1077,7 +1050,7 @@ fn normal_at(
     };
     let sols = surface.global_point_solve_face_tested::<MxObject>(
         k,
-        Some(MxObject::Surface(dom)),
+        Some(MxObject::Surface(0, dom)),
         &dom,
         SolverOperation::Minimize,
         pnt,

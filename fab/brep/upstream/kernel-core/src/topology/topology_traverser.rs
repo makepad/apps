@@ -1396,17 +1396,7 @@ fn shell_walk(
 
 /// The surface of a ray's target face as the solutions' object (upstream's surface
 /// pointer), answering its natural domain.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct RaySurface(crate::geom::extent2d::Extent2d);
-
-impl crate::geom::solution_array::SolutionObject for RaySurface {
-    fn kind(&self) -> crate::geom::solution_array::ObjectKind {
-        crate::geom::solution_array::ObjectKind::Surface
-    }
-    fn natural_uv_domain(&self) -> Option<crate::geom::extent2d::Extent2d> {
-        Some(self.0)
-    }
-}
+use crate::geom::solution_array::OperandObject as RaySurface;
 
 /// `pTargetFace->GlobalLineIntersect(GetUVDomain(), origin, direction, NULL, FALSE,
 /// GetTolerance(), sols)`: the line parameter of each solution, with whether it is a limit
@@ -1423,7 +1413,8 @@ fn line_parameters(
 ) -> Result<Vec<(f64, bool)>> {
     let face = b.face(f)?;
     let (uv_domain, tol) = (face.uv_domain, face.tolerance);
-    let surface = RaySurface(
+    let surface = RaySurface::Surface(
+        0,
         face.surface
             .as_ref()
             .ok_or_else(|| SolidError::invalid_input(OP, "ray target face without surface"))?

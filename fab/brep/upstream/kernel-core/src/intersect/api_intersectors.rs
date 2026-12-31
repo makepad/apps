@@ -112,14 +112,7 @@ const ANGLE_TOLERANCE_DEG: f64 = 20.0;
 
 /// The solution object of the unnamed curve solves here (their solutions name no
 /// object).
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Unnamed;
-
-impl SolutionObject for Unnamed {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Other
-    }
-}
+use crate::geom::solution_array::ObjRef as Unnamed;
 
 /// The outputs of [`intersect_curves`], one entry per solution.
 #[derive(Debug, Clone, Default, PartialEq)]

@@ -125,6 +125,7 @@ use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::knots::Side;
 use crate::surface::surface::p2::drop_vectors;
 use crate::surface::surface::{Surface, SurfaceKind};
+use crate::surface::surface_cache::p1::IsoBoundaryCurves;
 use crate::surface::surface_cache::SurfaceCache;
 use crate::surface::surface_point_solve::p3::EmptyAnswer;
 
@@ -139,6 +140,34 @@ const NUM_TEST_POINTS: usize = 5;
 const OP_CPV: &str = "intersect::surface_drop_curve::SurfaceDropCurve::compute_point_values";
 const OP_STEP: &str = "intersect::surface_drop_curve::SurfaceDropCurve::step_size";
 const OP_BOUNDARY: &str = "intersect::surface_drop_curve::SurfaceDropCurve::boundary_start_points";
+
+/// What [`SurfaceDropCurve::boundary_start_points`] reads of its surface cache: neither
+/// answer names the cache's handle type.
+trait BoundaryCache {
+    /// [`SurfaceCache::iso_boundary_curves`].
+    fn iso_boundary_curves(
+        &mut self,
+        k: &Kernel,
+        uv_domain: &Extent2d,
+        approx_tol_3d: f64,
+    ) -> Result<IsoBoundaryCurves>;
+    /// [`SurfaceCache::surface`].
+    fn surface(&self) -> &Surface;
+}
+
+impl<O: SolutionObject> BoundaryCache for SurfaceCache<O> {
+    fn iso_boundary_curves(
+        &mut self,
+        k: &Kernel,
+        uv_domain: &Extent2d,
+        approx_tol_3d: f64,
+    ) -> Result<IsoBoundaryCurves> {
+        SurfaceCache::iso_boundary_curves(self, k, uv_domain, approx_tol_3d)
+    }
+    fn surface(&self) -> &Surface {
+        SurfaceCache::surface(self)
+    }
+}
 const OP_TRACE2: &str = "intersect::surface_drop_curve::SurfaceDropCurve::trace_curve_2";
 
 /// `SmSurfaceDropCurve::IsKindOf`: the drop curve type or a base type
@@ -185,14 +214,7 @@ const fn side(from_left: bool) -> Side {
 }
 
 /// The objects of the curve solves (no solution keeps one).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct NoObject;
-
-impl SolutionObject for NoObject {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Curve
-    }
-}
+use crate::geom::solution_array::ObjRef as NoObject;
 
 // ---- callees that dispatch on the surface kind ------------------------------------------
 
@@ -264,7 +286,7 @@ fn surface_global_point_solve(
 ) -> Result<Vec<Point2>> {
     let sols = surface.global_point_solve_point_test_off::<NoObject>(
         k,
-        Some(NoObject),
+        Some(NoObject::plain(ObjectKind::Curve, 0)),
         uv_domain,
         op,
         point,
@@ -290,7 +312,7 @@ fn surface_global_point_solve_answer(
 ) -> Result<(Vec<Point2>, EmptyAnswer)> {
     let (sols, answer) = surface.global_point_solve_point_test_off_answer::<NoObject>(
         k,
-        Some(NoObject),
+        Some(NoObject::plain(ObjectKind::Curve, 0)),
         uv_domain,
         op,
         point,
@@ -1188,11 +1210,21 @@ impl<'s> SurfaceDropCurve<'s> {
     /// start at a singularity cannot be recovered (a bounded drop that proves no surface
     /// point within its bound skips the start: the curve leaves the surface there);
     /// those of the curve and surface queries, intersections, drops and point solves.
-    #[allow(clippy::too_many_lines)] // one upstream function
     pub fn boundary_start_points<O: SolutionObject>(
         &mut self,
         k: &Kernel,
         cache: &mut SurfaceCache<O>,
+        out: &mut TraceOutput,
+    ) -> Result<()> {
+        self.boundary_start_points_over(k, cache, out)
+    }
+
+    /// [`SurfaceDropCurve::boundary_start_points`] over what it reads of the cache.
+    #[allow(clippy::too_many_lines)] // one upstream function
+    fn boundary_start_points_over(
+        &mut self,
+        k: &Kernel,
+        cache: &mut dyn BoundaryCache,
         out: &mut TraceOutput,
     ) -> Result<()> {
         let surface = self.base.surface;

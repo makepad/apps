@@ -31,11 +31,9 @@ use crate::curve::curve::p9::CurveSolveOptions;
 use crate::curve::curve::Curve;
 use crate::error::primitive::PrimitiveFailure;
 use crate::error::{Failure, Result, SolidError, SM_ERR_NULL_POINTER};
-use crate::geom::extent1d::Extent1d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::geom_utility::p2::ContinuityType;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
-use crate::geom::solution_array::{ObjectKind, SolutionObject};
 use crate::kernel::Kernel;
 use crate::math::{rad_to_deg, Vec3, BIG_DOUBLE};
 use crate::nurbs::b_spline_curve::p1::BSplineCurve;
@@ -51,17 +49,7 @@ use crate::topology::BrepId;
 const OP: &str = "primitive::primitive_creation::p2::planar_path";
 
 /// The solver handles of the cutting curve (0) and an intersection curve (1).
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct PathCurve(u8, Extent1d);
-impl SolutionObject for PathCurve {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Curve
-    }
-    fn natural_interval(&self) -> Option<Extent1d> {
-        Some(self.1)
-    }
-}
-
+use crate::geom::solution_array::ObjRef as PathCurve;
 /// `Evaluate(t, 1, from_left, out)` (non-zero tangents); its status is returned (not
 /// upstream, #483).
 fn evaluate_into(
@@ -484,8 +472,8 @@ impl PrimitiveCreation {
                                 target_distance: None,
                                 opt_vectors: None,
                                 handles: [
-                                    Some(PathCurve(0, temp.natural_interval())),
-                                    Some(PathCurve(1, intersection.natural_interval())),
+                                    Some(PathCurve::curve(0, temp.natural_interval())),
+                                    Some(PathCurve::curve(1, intersection.natural_interval())),
                                 ],
                             };
                             // fork c8f6a31: SER(pTempCuttingCrv->GlobalCurveSolve(..)).

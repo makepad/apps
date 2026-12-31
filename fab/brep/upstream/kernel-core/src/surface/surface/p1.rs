@@ -175,7 +175,7 @@ use crate::geom::local_solve1d::{EvalFunction, FunctionValue};
 use crate::geom::object::ObjectRef;
 use crate::geom::polar_box::PolarBox;
 use crate::geom::pseudo_box::PseudoBox;
-use crate::geom::solution_array::{ObjectKind, SolutionObject};
+use crate::geom::solution_array::SolutionObject;
 use crate::geom::tol::{
     is_zero_to_tol, scaled_zero2, tol3d, zone_tol_3d as kernel_zone_tol_3d, ScaledZero,
     SmallTopoType, ANG_TOL_RAD,
@@ -1384,32 +1384,12 @@ pub struct SurfaceBoxes {
 
 /// The solution object of [`Surface::create_silhouette_curves`]'s surface cache (its
 /// trace solves keep no objects).
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct SilhouetteObject;
-
-impl SolutionObject for SilhouetteObject {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Surface
-    }
-}
+use crate::surface::surface::p4::NoObject as SilhouetteObject;
 
 /// The traced curve named by the solutions of [`Surface::create_silhouette_curves`]'s
 /// `GlobalPropertyAnalysis` (upstream's `pCurve`): its natural interval, which
 /// `IdenticalSolutions` scales its merge tolerance by.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct SilhouetteCurve {
-    natural_interval: Extent1d,
-}
-
-impl SolutionObject for SilhouetteCurve {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Curve
-    }
-
-    fn natural_interval(&self) -> Option<Extent1d> {
-        Some(self.natural_interval)
-    }
-}
+use crate::geom::solution_array::ObjRef as SilhouetteCurve;
 
 // ---- the SmSurface members of this unit ---------------------------------------------------
 
@@ -3155,9 +3135,7 @@ impl Surface {
                     property_value: None,
                     opt_vectors: &vectors,
                     want_comb: false,
-                    handle: Some(SilhouetteCurve {
-                        natural_interval: ivl,
-                    }),
+                    handle: Some(SilhouetteCurve::curve(0, ivl)),
                 };
                 let solutions = curve
                     .global_property_analysis(

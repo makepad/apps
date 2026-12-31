@@ -53,7 +53,7 @@ use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::object::ObjectRef;
 use crate::geom::solution_array::{
-    ObjectKind, Solution, SolutionEnd, SolutionObject, SolutionType,
+    Solution, SolutionEnd, SolutionType,
 };
 use crate::geom::tol::{
     coincidence_tol_3d, contact_tol_3d, within_coincidence_tol, xsect_tol3d,
@@ -200,22 +200,9 @@ impl Default for IntersectEdgesOptions {
 /// The source and target curves of a curve/curve intersection here, with their
 /// natural intervals (upstream's objects are the curves, whose natural intervals
 /// `IdenticalSolutions` reads).
-#[derive(Clone, Copy, PartialEq)]
-enum Side {
-    Source(Extent1d),
-    Target(Extent1d),
-}
-impl SolutionObject for Side {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Curve
-    }
-    fn natural_interval(&self) -> Option<Extent1d> {
-        match self {
-            Self::Source(ivl) | Self::Target(ivl) => Some(*ivl),
-        }
-    }
-}
-
+use crate::geom::solution_array::ObjRef as Side;
+const SOURCE: u32 = 0;
+const TARGET: u32 = 1;
 fn curve<O: ClassObject>(g: &impl ClassGeometry<O>, handle: O) -> Result<&Curve> {
     g.curve(handle)
         .ok_or_else(|| SolidError::intersect(OP, IntersectFailure::CurveHandleUnresolved))
@@ -259,10 +246,7 @@ fn named<O: Copy>(s: &Solution<Side>, source: O, target: O) -> Solution<O> {
     out.end = s.end;
     out.nodes = s.nodes;
     for (to, from) in out.objects.iter_mut().zip(s.objects) {
-        *to = from.map(|x| match x {
-            Side::Source(_) => source,
-            Side::Target(_) => target,
-        });
+        *to = from.map(|x| if x.id() == SOURCE { source } else { target });
     }
     out
 }
@@ -1123,8 +1107,8 @@ impl<O: ClassObject> CurveClassification<O> {
                     within,
                     &CurveIntersectOptions {
                         handles: [
-                            Some(Side::Source(working.natural_interval())),
-                            Some(Side::Target(target.natural_interval())),
+                            Some(Side::curve(SOURCE, working.natural_interval())),
+                            Some(Side::curve(TARGET, target.natural_interval())),
                         ],
                         ..CurveIntersectOptions::default()
                     },
@@ -1362,7 +1346,7 @@ impl<O: ClassObject> CurveClassification<O> {
         let cache = match make_curve_cache::<Side>(
             k,
             source,
-            Some(Side::Source(source.natural_interval())),
+            Some(Side::curve(SOURCE, source.natural_interval())),
         ) {
             Ok(c) => c,
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
@@ -1721,8 +1705,8 @@ impl<O: ClassObject> CurveClassification<O> {
             tol2d,
             &CurveIntersectOptions {
                 handles: [
-                    Some(Side::Source(source.natural_interval())),
-                    Some(Side::Target(trim.natural_interval())),
+                    Some(Side::curve(SOURCE, source.natural_interval())),
+                    Some(Side::curve(TARGET, trim.natural_interval())),
                 ],
                 ..CurveIntersectOptions::default()
             },

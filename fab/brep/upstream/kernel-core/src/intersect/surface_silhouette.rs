@@ -356,9 +356,7 @@ impl<'s> SurfaceSilhouette<'s> {
         };
         let curve = boundary;
         // the solutions name the curve (its cache tree's owner)
-        opts.handle = Some(BoundaryCurve {
-            natural_interval: Some(curve.natural_interval()),
-        });
+        opts.handle = Some(BoundaryCurve::curve(0, curve.natural_interval()));
         let analysis = curve.global_property_analysis(
             k,
             interval,

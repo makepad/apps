@@ -9,8 +9,8 @@
 
     fn handles(c1: &Curve, c2: &Curve) -> [Option<CurveHandle>; 2] {
         [
-            Some(CurveHandle(c1.natural_interval())),
-            Some(CurveHandle(c2.natural_interval())),
+            Some(CurveHandle::curve(0, c1.natural_interval())),
+            Some(CurveHandle::curve(0, c2.natural_interval())),
         ]
     }
 

@@ -2605,6 +2605,249 @@ impl OffsetExecutive {
         })
     }
 
+    /// Mates the faces beside each collapsed face across it: the first the mating could not bridge.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn mate_across_collapsed_faces(
+        &mut self,
+        kernel: &mut Kernel,
+        original: &mut Brep,
+        mapped: &[EdgeuseId],
+        mark_type: MarkType,
+        marked: &mut BTreeSet<EdgeuseId>,
+        notifications: &mut OffsetNotifications<'_>,
+    ) -> Result<Option<FaceId>> {
+        let mut unbridged: Option<FaceId> = None;
+        for &edgeuse in mapped {
+            kernel.check_cancelled(OP_EXTENDED)?;
+            let Some(radial) = eu::radial(original, edgeuse)? else {
+                continue;
+            };
+            if radial == edgeuse {
+                continue;
+            }
+            let Some(collapsed) = self.radial_collapsed_face(original, radial)? else {
+                continue;
+            };
+            if !self.is_collapsed_rail(kernel, original, radial)?
+                || marked.contains(&edgeuse)
+            {
+                continue;
+            }
+            let across =
+                self.edgeuse_across_collapsed_face(kernel, original, Some(radial), None)?;
+            let offset_edgeuse = self.offset_edgeuse(edgeuse);
+            let offset_across = across.and_then(|a| self.offset_edgeuse(a));
+            let (Some(across), Some(offset_edgeuse), Some(offset_across)) =
+                (across, offset_edgeuse, offset_across)
+            else {
+                unbridged = unbridged.or(Some(collapsed));
+                continue;
+            };
+            let mut stores = NotificationStores {
+                records: &mut *notifications.records,
+                attributes: &mut *notifications.attributes,
+                key_of: notifications.original_key_of,
+            };
+            let mated =
+                super::p1::ignored_unless_defect(self.mate_edges_across_with_marked(
+                    kernel,
+                    original,
+                    edgeuse,
+                    across,
+                    offset_edgeuse,
+                    offset_across,
+                    mark_type,
+                    marked,
+                    &mut stores,
+                    notifications.result_key_of,
+                ))?;
+            if mated.is_none() {
+                unbridged = unbridged.or(Some(collapsed));
+                continue;
+            }
+            marked.insert(edgeuse);
+            marked.insert(input_edgeuse_mate(original, edgeuse, OP_EXTENDED)?);
+            marked.insert(across);
+            marked.insert(input_edgeuse_mate(original, across, OP_EXTENDED)?);
+        }
+        Ok(unbridged)
+    }
+
+    /// Works out ahead the intersections of the mates `mapped` is about to make, with `marked` taken.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn work_out_mapped_mates_ahead(
+        &mut self,
+        kernel: &mut Kernel,
+        original: &mut Brep,
+        mapped: &[EdgeuseId],
+        marked: &BTreeSet<EdgeuseId>,
+        notifications: &mut OffsetNotifications<'_>,
+    ) {
+        if let Ok(pairs) = (|| -> Result<Vec<(EdgeuseId, EdgeuseId)>> {
+            let mut will_mark = marked.clone();
+            let mut pairs = Vec::new();
+            for &edgeuse in mapped {
+                let radial = input_edgeuse_radial(original, edgeuse, OP_EXTENDED)?;
+                if self.radial_collapsed_face(original, radial)?.is_some() {
+                    continue;
+                }
+                will_mark.insert(edgeuse);
+                if will_mark.contains(&radial) {
+                    continue;
+                }
+                let edge = input_edgeuse_edge(original, edgeuse, OP_EXTENDED)?;
+                // (a lamina edge is extended, not mated)
+                if eu::edge_is_lamina(original, edge)? {
+                    continue;
+                }
+                if let Some(radial) = select_radial(original, radial, mapped, &will_mark)? {
+                    pairs.push((edgeuse, radial));
+                }
+            }
+            Ok(pairs)
+        })() {
+            let _ = super::edgeuse::work_out_mates_ahead(
+                kernel,
+                self,
+                original,
+                &pairs,
+                notifications.result_key_of,
+            );
+        }
+    }
+
+    /// Squeezes out the offsets of the edges along collapsed faces' ends; refuses a collapsed face that could not be bridged.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn squeeze_collapsed_ends(
+        &mut self,
+        kernel: &mut Kernel,
+        original: &mut Brep,
+        mapped: &[EdgeuseId],
+        squeezed_extras: &BTreeSet<EdgeuseId>,
+        mut unbridged: Option<FaceId>,
+        notifications: &mut OffsetNotifications<'_>,
+    ) -> Result<()> {
+        let strip_ends = self.strip_ends_to_merge(kernel, original, mapped)?;
+        for &edgeuse in mapped {
+            kernel.check_cancelled(OP_EXTENDED)?;
+            let Some(radial) = eu::radial(original, edgeuse)? else {
+                continue;
+            };
+            if radial == edgeuse {
+                continue;
+            }
+            let Some(collapsed) = self.radial_collapsed_face(original, radial)? else {
+                continue;
+            };
+            if strip_ends.contains(&edgeuse)
+                || squeezed_extras.contains(&edgeuse)
+                || self.is_collapsed_rail(kernel, original, radial)?
+            {
+                continue;
+            }
+            if !self.squeeze_collapsed_end_edge(kernel, edgeuse, notifications)? {
+                unbridged = unbridged.or(Some(collapsed));
+            }
+        }
+        if let Some(face) = unbridged {
+            let distance = self.offset_distance();
+            let displacement = self
+                .collapsed_displacements
+                .iter()
+                .find(|&&(f, _)| f == face)
+                .map(|&(_, d)| d);
+            return Err(collapses(kernel, original, face, distance, displacement));
+        }
+        Ok(())
+    }
+
+    /// Caps the offset of each vertex of `capped` where one face closes on itself to a point.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn cap_closing_points(
+        &mut self,
+        kernel: &mut Kernel,
+        original: &mut Brep,
+        capped: Vec<VertexId>,
+        notifications: &mut OffsetNotifications<'_>,
+    ) -> Result<()> {
+        for vertex in capped {
+            kernel.check_cancelled(OP_EXTENDED)?;
+            let edges = crate::topology::vertex::edges(original, vertex, None)?;
+            let [only] = edges.as_slice() else {
+                continue;
+            };
+            // Not upstream (solidcraft#13704): a point where an open face closes on
+            // itself (an open dome's pole) is not offset: the face stays where it is
+            // and ends on no circle about the point. Its copy's edges are not the
+            // boundary of a cap (a wall mated to the dome near its pole leaves a small
+            // circle there, which is the wall's end).
+            let uses = crate::topology::edge::edgeuses(original, *only, None, None)?;
+            let mut open = !uses.is_empty();
+            for edgeuse in uses {
+                open &= eu::face(original, edgeuse)?
+                    .is_some_and(|f| self.shell_faces().contains(&f));
+            }
+            if open {
+                continue;
+            }
+            let cap = self.build_offset_of_vertex(kernel, original, Some(vertex))?;
+            let Some(surface) = cap.surface else {
+                continue;
+            };
+            let mut stores = NotificationStores {
+                records: &mut *notifications.records,
+                attributes: &mut *notifications.attributes,
+                key_of: notifications.result_key_of,
+            };
+            let new_face = self.make_cap_face(
+                kernel,
+                surface,
+                Vec::new(),
+                Vec::new(),
+                &[],
+                &mut NotifyState::from_kernel_stores(&mut stores),
+            )?;
+            self.relate_vertex_face(vertex, new_face);
+        }
+        Ok(())
+    }
+
+    /// The ruled side walls of the lamina edges.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn side_walls_of_lamina_edges(
+        &mut self,
+        kernel: &mut Kernel,
+        original: &mut Brep,
+        mapped: &[EdgeuseId],
+        notifications: &mut OffsetNotifications<'_>,
+    ) -> Result<()> {
+        for &edgeuse in mapped {
+            kernel.check_cancelled(OP_EXTENDED)?;
+            let edge = input_edgeuse_edge(original, edgeuse, OP_EXTENDED)?;
+            if eu::edge_is_lamina(original, edge)? {
+                // SE, not SER, upstream: propagate Unported, ignore other errors but
+                // a defect.
+                let mut stores = NotificationStores {
+                    records: &mut *notifications.records,
+                    attributes: &mut *notifications.attributes,
+                    key_of: notifications.result_key_of,
+                };
+                super::p1::ignored_unless_defect(self.build_side_wall_of_edgeuse_with(
+                    kernel,
+                    original,
+                    Some(edgeuse),
+                    Some(&mut NotifyState::from_kernel_stores(&mut stores)),
+                ))?;
+            }
+        }
+        Ok(())
+    }
+
     /// Builds an extended-offset prefix with the original's face-selection order.
     ///
     /// Unlike rounded offset, this does not set `doing_boolean`. Empty inputs still
@@ -2725,59 +2968,14 @@ impl OffsetExecutive {
                 )?;
             }
             if !self.collapsed_faces.is_empty() {
-                for &edgeuse in &mapped {
-                    kernel.check_cancelled(OP_EXTENDED)?;
-                    let Some(radial) = eu::radial(original, edgeuse)? else {
-                        continue;
-                    };
-                    if radial == edgeuse {
-                        continue;
-                    }
-                    let Some(collapsed) = self.radial_collapsed_face(original, radial)? else {
-                        continue;
-                    };
-                    if !self.is_collapsed_rail(kernel, original, radial)?
-                        || marked.contains(&edgeuse)
-                    {
-                        continue;
-                    }
-                    let across =
-                        self.edgeuse_across_collapsed_face(kernel, original, Some(radial), None)?;
-                    let offset_edgeuse = self.offset_edgeuse(edgeuse);
-                    let offset_across = across.and_then(|a| self.offset_edgeuse(a));
-                    let (Some(across), Some(offset_edgeuse), Some(offset_across)) =
-                        (across, offset_edgeuse, offset_across)
-                    else {
-                        unbridged = unbridged.or(Some(collapsed));
-                        continue;
-                    };
-                    let mut stores = NotificationStores {
-                        records: &mut *notifications.records,
-                        attributes: &mut *notifications.attributes,
-                        key_of: notifications.original_key_of,
-                    };
-                    let mated =
-                        super::p1::ignored_unless_defect(self.mate_edges_across_with_marked(
-                            kernel,
-                            original,
-                            edgeuse,
-                            across,
-                            offset_edgeuse,
-                            offset_across,
-                            mark_type,
-                            &marked,
-                            &mut stores,
-                            notifications.result_key_of,
-                        ))?;
-                    if mated.is_none() {
-                        unbridged = unbridged.or(Some(collapsed));
-                        continue;
-                    }
-                    marked.insert(edgeuse);
-                    marked.insert(input_edgeuse_mate(original, edgeuse, OP_EXTENDED)?);
-                    marked.insert(across);
-                    marked.insert(input_edgeuse_mate(original, across, OP_EXTENDED)?);
-                }
+                unbridged = self.mate_across_collapsed_faces(
+                    kernel,
+                    original,
+                    &mapped,
+                    mark_type,
+                    &mut marked,
+                    notifications,
+                )?;
             }
             // On an inset shell with selected open faces (`shell_faces`), a tangent
             // edge between an open shell face (offset 0) and a kept face (offset inward
@@ -2865,37 +3063,7 @@ impl OffsetExecutive {
             // a pair that is not mated, or is mated otherwise, is only work done for
             // nothing. Nothing here writes to the B-reps, and a failed read only leaves
             // the mates to work their intersections out themselves.
-            if let Ok(pairs) = (|| -> Result<Vec<(EdgeuseId, EdgeuseId)>> {
-                let mut will_mark = marked.clone();
-                let mut pairs = Vec::new();
-                for &edgeuse in &mapped {
-                    let radial = input_edgeuse_radial(original, edgeuse, OP_EXTENDED)?;
-                    if self.radial_collapsed_face(original, radial)?.is_some() {
-                        continue;
-                    }
-                    will_mark.insert(edgeuse);
-                    if will_mark.contains(&radial) {
-                        continue;
-                    }
-                    let edge = input_edgeuse_edge(original, edgeuse, OP_EXTENDED)?;
-                    // (a lamina edge is extended, not mated)
-                    if eu::edge_is_lamina(original, edge)? {
-                        continue;
-                    }
-                    if let Some(radial) = select_radial(original, radial, &mapped, &will_mark)? {
-                        pairs.push((edgeuse, radial));
-                    }
-                }
-                Ok(pairs)
-            })() {
-                let _ = super::edgeuse::work_out_mates_ahead(
-                    kernel,
-                    self,
-                    original,
-                    &pairs,
-                    notifications.result_key_of,
-                );
-            }
+            self.work_out_mapped_mates_ahead(kernel, original, &mapped, &marked, notifications);
 
             let mut deferred_shell_tangents = Vec::new();
             let open_lenses = self.open_lens_candidates(original)?;
@@ -3000,37 +3168,14 @@ impl OffsetExecutive {
             // it out. A collapsed face that could not be bridged leaves the offset open:
             // refuse it rather than build a body with holes.
             if !self.collapsed_faces.is_empty() {
-                let strip_ends = self.strip_ends_to_merge(kernel, original, &mapped)?;
-                for &edgeuse in &mapped {
-                    kernel.check_cancelled(OP_EXTENDED)?;
-                    let Some(radial) = eu::radial(original, edgeuse)? else {
-                        continue;
-                    };
-                    if radial == edgeuse {
-                        continue;
-                    }
-                    let Some(collapsed) = self.radial_collapsed_face(original, radial)? else {
-                        continue;
-                    };
-                    if strip_ends.contains(&edgeuse)
-                        || squeezed_extras.contains(&edgeuse)
-                        || self.is_collapsed_rail(kernel, original, radial)?
-                    {
-                        continue;
-                    }
-                    if !self.squeeze_collapsed_end_edge(kernel, edgeuse, notifications)? {
-                        unbridged = unbridged.or(Some(collapsed));
-                    }
-                }
-                if let Some(face) = unbridged {
-                    let distance = self.offset_distance();
-                    let displacement = self
-                        .collapsed_displacements
-                        .iter()
-                        .find(|&&(f, _)| f == face)
-                        .map(|&(_, d)| d);
-                    return Err(collapses(kernel, original, face, distance, displacement));
-                }
+                self.squeeze_collapsed_ends(
+                    kernel,
+                    original,
+                    &mapped,
+                    &squeezed_extras,
+                    unbridged,
+                    notifications,
+                )?;
             }
 
             // (not upstream) a face of two edges whose offset is empty is taken out, its
@@ -3068,45 +3213,7 @@ impl OffsetExecutive {
             } else {
                 bp1::vertices(original, None)?
             };
-            for vertex in capped {
-                kernel.check_cancelled(OP_EXTENDED)?;
-                let edges = crate::topology::vertex::edges(original, vertex, None)?;
-                let [only] = edges.as_slice() else {
-                    continue;
-                };
-                // Not upstream (solidcraft#13704): a point where an open face closes on
-                // itself (an open dome's pole) is not offset: the face stays where it is
-                // and ends on no circle about the point. Its copy's edges are not the
-                // boundary of a cap (a wall mated to the dome near its pole leaves a small
-                // circle there, which is the wall's end).
-                let uses = crate::topology::edge::edgeuses(original, *only, None, None)?;
-                let mut open = !uses.is_empty();
-                for edgeuse in uses {
-                    open &= eu::face(original, edgeuse)?
-                        .is_some_and(|f| self.shell_faces().contains(&f));
-                }
-                if open {
-                    continue;
-                }
-                let cap = self.build_offset_of_vertex(kernel, original, Some(vertex))?;
-                let Some(surface) = cap.surface else {
-                    continue;
-                };
-                let mut stores = NotificationStores {
-                    records: &mut *notifications.records,
-                    attributes: &mut *notifications.attributes,
-                    key_of: notifications.result_key_of,
-                };
-                let new_face = self.make_cap_face(
-                    kernel,
-                    surface,
-                    Vec::new(),
-                    Vec::new(),
-                    &[],
-                    &mut NotifyState::from_kernel_stores(&mut stores),
-                )?;
-                self.relate_vertex_face(vertex, new_face);
-            }
+            self.cap_closing_points(kernel, original, capped, notifications)?;
 
             if self.operation() == OffsetOperation::LocalOperation {
                 self.split_edges_at_step_corners(kernel, &gap_ends, notifications)?;
@@ -3119,25 +3226,7 @@ impl OffsetExecutive {
             // inside the excess and be taken.
 
             if self.create_offset_solid() {
-                for &edgeuse in &mapped {
-                    kernel.check_cancelled(OP_EXTENDED)?;
-                    let edge = input_edgeuse_edge(original, edgeuse, OP_EXTENDED)?;
-                    if eu::edge_is_lamina(original, edge)? {
-                        // SE, not SER, upstream: propagate Unported, ignore other errors but
-                        // a defect.
-                        let mut stores = NotificationStores {
-                            records: &mut *notifications.records,
-                            attributes: &mut *notifications.attributes,
-                            key_of: notifications.result_key_of,
-                        };
-                        super::p1::ignored_unless_defect(self.build_side_wall_of_edgeuse_with(
-                            kernel,
-                            original,
-                            Some(edgeuse),
-                            Some(&mut NotifyState::from_kernel_stores(&mut stores)),
-                        ))?;
-                    }
-                }
+                self.side_walls_of_lamina_edges(kernel, original, &mapped, notifications)?;
                 self.side_walls_to_apexes(kernel, original, &mapped, notifications)?;
                 self.side_walls_at_cone_tips(kernel, original, notifications)?;
             }

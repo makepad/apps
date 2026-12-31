@@ -138,7 +138,7 @@ use crate::error::{ignored, EntityRef, Result, SolidError};
 use crate::geom::expansion;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::global_solver::SolverOperation;
-use crate::geom::solution_array::{ObjectKind, Solution, SolutionObject, SolutionType};
+use crate::geom::solution_array::{Solution, SolutionType};
 use crate::geom::tol::{eff_zero_ang_rad, scaled_zero, xsect_tol_3d_from_zones, ScaledZero};
 use crate::intersect::curve_class::p3::{curve_is_degenerate, straight_run_on_line};
 use crate::intersect::curve_class::p5::ClassGeometryMut;
@@ -232,14 +232,7 @@ pub struct PartialCoincidence {
 }
 
 /// A solution object naming nothing (the coincidence checks here pass no objects).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct NoObject;
-
-impl SolutionObject for NoObject {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Curve
-    }
-}
+pub(super) use crate::geom::solution_array::ObjRef as NoObject;
 
 impl<O: ClassObject> CurveClassification<O> {
     /// The point classification at interval boundary `index` (`0 ..= size()`) and its

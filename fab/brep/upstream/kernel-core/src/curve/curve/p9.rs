@@ -142,7 +142,7 @@ use crate::geom::global_solver::{
 };
 use crate::geom::pseudo_box::{Projection, PseudoBox};
 use crate::geom::solution_array::{
-    ObjectKind, Solution, SolutionArray, SolutionEnd, SolutionObject, SolutionType, SortKey,
+    Solution, SolutionArray, SolutionEnd, SolutionObject, SolutionType, SortKey,
 };
 use crate::geom::tol::are_same;
 use crate::geom::tree::{NodeData, Tree};
@@ -163,18 +163,7 @@ const NUM_PARAM_GUESS: usize = 40;
 
 /// The handle of a curve inside this unit's own solves (upstream `this`): a curve with
 /// its natural interval.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct CurveHandle(Extent1d);
-
-impl SolutionObject for CurveHandle {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Curve
-    }
-
-    fn natural_interval(&self) -> Option<Extent1d> {
-        Some(self.0)
-    }
-}
+use crate::geom::solution_array::ObjRef as CurveHandle;
 
 /// The ordinal of a continuity (`SmContinuityType` compares as an integer).
 const fn ord(c: ContinuityType) -> i32 {
@@ -1756,7 +1745,7 @@ impl Curve {
             property_value: None,
             opt_vectors: &dirs,
             want_comb: false,
-            handle: Some(CurveHandle(self.natural_interval())),
+            handle: Some(CurveHandle::curve(0, self.natural_interval())),
         };
         let sols = self
             .global_property_analysis(
@@ -2010,7 +1999,7 @@ impl Curve {
                 property_value: Some(d),
                 opt_vectors: &normals,
                 want_comb: false,
-                handle: Some(CurveHandle(ivl)),
+                handle: Some(CurveHandle::curve(0, ivl)),
             };
             // (status ignored upstream; as the fork a curve that cannot be classified is
             // not shown on the positive side, tangency-labs/smlib 8311f8e)

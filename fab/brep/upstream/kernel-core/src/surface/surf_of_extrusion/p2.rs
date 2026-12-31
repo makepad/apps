@@ -96,7 +96,7 @@ use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::geom_utility::p1::line_closest_point;
-use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
+use crate::geom::solution_array::{SolutionObject, SolutionType};
 use crate::geom::tol::{approx_tol3d, is_zero};
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{Point3, Vec3};
@@ -210,20 +210,7 @@ pub enum IntersectTarget<'a> {
 
 /// The generator's handle in its plane intersection solutions (upstream's curve
 /// pointer): the solver's duplicate test reads its natural interval.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct GenHandle {
-    ivl: Extent1d,
-}
-
-impl SolutionObject for GenHandle {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Curve
-    }
-
-    fn natural_interval(&self) -> Option<Extent1d> {
-        Some(self.ivl)
-    }
-}
+use crate::geom::solution_array::ObjRef as GenHandle;
 
 /// `TO_EUCLID(from, to)` (`SmNurbsCrv.h`): divides by the weight unless non-rational;
 /// a missing `z` becomes `0`.
@@ -1077,9 +1064,7 @@ impl SurfOfExtrusion {
                 property_value: Some(d),
                 opt_vectors: &vecs,
                 want_comb: false,
-                handle: Some(GenHandle {
-                    ivl: gen.natural_interval(),
-                }),
+                handle: Some(GenHandle::curve(0, gen.natural_interval())),
             };
             let solutions = gen
                 .global_property_analysis(

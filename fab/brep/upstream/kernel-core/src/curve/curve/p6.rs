@@ -118,7 +118,7 @@ use crate::geom::object::ObjectRef;
 use crate::geom::polar_box::{PolarBox, PolarBoxState};
 use crate::geom::pseudo_box::{Planar, PseudoBox};
 use crate::geom::solution_array::{
-    ObjectKind, ParameterDomains, Solution, SolutionArray, SolutionObject, SolutionType, SortKey,
+    ParameterDomains, Solution, SolutionArray, SolutionObject, SolutionType, SortKey,
 };
 use crate::geom::tol::{approx_tol_3d, are_same, is_zero, SmallTopoType, ZONE_TOL_3D};
 use crate::geom::vector3d::{Point3, Vec3};
@@ -151,18 +151,7 @@ const NUM_SPANS: u64 = 12;
 
 /// The handle of a curve inside this unit's own solves (upstream `this`): a curve with
 /// its natural interval.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct CurveHandle(Extent1d);
-
-impl SolutionObject for CurveHandle {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Curve
-    }
-
-    fn natural_interval(&self) -> Option<Extent1d> {
-        Some(self.0)
-    }
-}
+pub(crate) use crate::geom::solution_array::ObjRef as CurveHandle;
 
 /// The two curves of [`Curve::global_coincidence_checker`] as its merged solutions name
 /// them (upstream's `this` and `crOtherCurve`): each handle's natural interval is its
@@ -1014,7 +1003,7 @@ impl Curve {
             || (op == SolverOperation::Intersect && solution.start.solution_value > xsect_tol)
         {
             let opts = GlobalPointSolveOptions {
-                handle: Some(CurveHandle(self.natural_interval())),
+                handle: Some(CurveHandle::curve(0, self.natural_interval())),
                 ..GlobalPointSolveOptions::default()
             };
             let solutions = self.global_point_solve_cached(
@@ -1350,7 +1339,7 @@ impl Curve {
                     // look for ThisCurve nearest Point to sOtherCurvePoint using GlobalPoint solution
                     let opts = GlobalPointSolveOptions {
                         target_distance: max_needed,
-                        handle: Some(CurveHandle(self.natural_interval())),
+                        handle: Some(CurveHandle::curve(0, self.natural_interval())),
                         ..GlobalPointSolveOptions::default()
                     };
                     let solutions = self.global_point_solve(

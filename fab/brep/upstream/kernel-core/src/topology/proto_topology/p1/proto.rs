@@ -14,7 +14,6 @@ use crate::geom::attribute::ObjectKey;
 use crate::geom::certified::next_up;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
-use crate::geom::solution_array::{ObjectKind, SolutionObject};
 use crate::geom::tol::{within_coincidence_tol, xsect_tol3d, zone_tol3d, GAP_REMEASURE_ULPS};
 use crate::intersect::curve_class::{src_zone_tol_3d_of, CurveClassification, CurveInterval};
 use crate::intersect::point_class::{
@@ -291,18 +290,7 @@ impl ProtoTopology<EntityRef> for Brep {
 }
 
 /// The handle the curve point solves name (only the solution count is used).
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct CurveHandle(Extent1d);
-
-impl SolutionObject for CurveHandle {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Curve
-    }
-
-    fn natural_interval(&self) -> Option<Extent1d> {
-        Some(self.0)
-    }
-}
+use crate::geom::solution_array::ObjRef as CurveHandle;
 
 /// A dereference of a null pointer or a deleted object upstream (undefined
 /// behaviour).
@@ -6870,7 +6858,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
 
         // XSect ProtoEdgeCurve/ProtoVertexPosition
         let opts = GlobalPointSolveOptions {
-            handle: Some(CurveHandle(crv.natural_interval())),
+            handle: Some(CurveHandle::curve(0, crv.natural_interval())),
             ..GlobalPointSolveOptions::default()
         };
         k.work_counters.add_proto_vertex_point_solve();

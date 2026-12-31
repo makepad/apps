@@ -130,14 +130,7 @@ const OP_ROTATIONAL_REPS: &str = "sweep::api_brep::create_rotational_sweep_with_
 const OP_NON_MANIFOLD: &str = "sweep::api_brep::non_manifold_sweep";
 
 // The solver carries the curve domains internally when no external handles are supplied.
-#[derive(Clone, Copy, PartialEq)]
-struct ProfileCurve;
-
-impl crate::geom::solution_array::SolutionObject for ProfileCurve {
-    fn kind(&self) -> crate::geom::solution_array::ObjectKind {
-        crate::geom::solution_array::ObjectKind::Curve
-    }
-}
+use crate::geom::solution_array::ObjRef as ProfileCurve;
 
 /// How the gaps between offset profile curves are filled by a draft sweep or taper
 /// extrusion (`SmOffsetCornerType`).

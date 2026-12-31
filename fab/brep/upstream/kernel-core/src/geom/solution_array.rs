@@ -545,6 +545,59 @@ pub struct OwnDomains;
 
 impl<O: SolutionObject> ParameterDomains<O> for OwnDomains {}
 
+/// The handle of an object a solve only tells apart from its other operands: its kind,
+/// a number, and a curve's natural interval. One type for every private solve, so the
+/// generic solvers are compiled once for all of them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ObjRef {
+    interval: Extent1d,
+    id: u32,
+    kind: ObjectKind,
+    has_interval: bool,
+}
+
+const _: () = assert!(size_of::<ObjRef>() <= 24);
+
+impl ObjRef {
+    /// Curve `id` with its natural interval.
+    #[must_use]
+    pub const fn curve(id: u32, interval: Extent1d) -> Self {
+        Self {
+            interval,
+            id,
+            kind: ObjectKind::Curve,
+            has_interval: true,
+        }
+    }
+
+    /// Object `id` of `kind`, whose parameter range the solve cannot read.
+    #[must_use]
+    pub const fn plain(kind: ObjectKind, id: u32) -> Self {
+        Self {
+            interval: Extent1d::from_raw(0.0, 0.0),
+            id,
+            kind,
+            has_interval: false,
+        }
+    }
+
+    /// The number the solve gave the object.
+    #[must_use]
+    pub const fn id(&self) -> u32 {
+        self.id
+    }
+}
+
+impl SolutionObject for ObjRef {
+    fn kind(&self) -> ObjectKind {
+        self.kind
+    }
+
+    fn natural_interval(&self) -> Option<Extent1d> {
+        self.has_interval.then_some(self.interval)
+    }
+}
+
 /// The solution object a solve names internally when its caller gives no handle
 /// (`None`): upstream's solutions always name the solve's operands (`this` curve or
 /// surface, the other curve, ...), and `IdenticalSolutions` / `IsEqual` merge
@@ -554,7 +607,7 @@ impl<O: SolutionObject> ParameterDomains<O> for OwnDomains {}
 /// caller gets the solutions back without objects
 /// ([`SolutionArray::without_objects`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum OperandObject {
+pub enum OperandObject {
     /// A curve operand and its natural interval.
     Curve(u8, Extent1d),
     /// A surface operand and its natural UV domain.

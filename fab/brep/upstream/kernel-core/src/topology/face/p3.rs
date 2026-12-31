@@ -119,7 +119,7 @@ use crate::geom::extent1d::{Extent1d, ExtentPointType};
 use crate::geom::extent2d::{Extent2d, SS_UMAX, SS_UMIN, SS_VMAX, SS_VMIN};
 use crate::geom::extent3d::Extent3d;
 use crate::geom::object::{NotifyOperation, ObjectRef};
-use crate::geom::solution_array::{ObjectKind, Solution, SolutionObject, MAX_TREES};
+use crate::geom::solution_array::{Solution, MAX_TREES};
 use crate::geom::tol::{xsect_tol3d, xsect_tol_3d_from_zones};
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::sqrt as sm_sqrt;
@@ -2297,17 +2297,7 @@ impl ClassGeometry<EntityRef> for EdgeGeometry<'_> {
 
 /// The curve objects of [`is_degenerate`]'s coincidence solutions (upstream passes the
 /// edge curves): their natural intervals.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct CurveHandle(Extent1d);
-
-impl SolutionObject for CurveHandle {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Curve
-    }
-    fn natural_interval(&self) -> Option<Extent1d> {
-        Some(self.0)
-    }
-}
+use crate::geom::solution_array::ObjRef as CurveHandle;
 
 /// `IsClosedSurfaceWithVertexLoops`: whether the face is a whole closed surface whose
 /// only boundaries are isolated vertex loops (closed in U and V, or closed in one
@@ -2538,8 +2528,8 @@ pub fn is_degenerate(
                 xsect_tol,
                 false,
                 [
-                    Some(CurveHandle(curve1.natural_interval())),
-                    Some(CurveHandle(curve2.natural_interval())),
+                    Some(CurveHandle::curve(0, curve1.natural_interval())),
+                    Some(CurveHandle::curve(0, curve2.natural_interval())),
                 ],
             );
 

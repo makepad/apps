@@ -219,9 +219,9 @@ fn query_nurb_partition(k: &Kernel, n: &Nurb, splitting: bool) -> Result<()> {
     )
 }
 
-fn query_output_space<O: Copy + PartialEq>(
+fn query_output_space(
     k: &Kernel,
-    cache: &mut CurveCache<O>,
+    cache: &mut CurveSpans,
     span_capacity: &mut usize,
     leaves: &mut Vec<Nurb>,
     leaf_capacity: &mut usize,
@@ -379,14 +379,22 @@ impl Default for CurveCacheOptions {
 /// object handle type of the decomposition [`Tree`].
 #[derive(Debug, Clone)]
 pub struct CurveCache<O> {
-    /// `m_crCurve` (a copy, see the module deviations).
-    curve: Curve,
+    /// The curve and its decomposition, which name no object.
+    spans: CurveSpans,
     /// The curve's handle, reported as the tree's owner object.
     curve_handle: Option<O>,
-    /// `m_sInterval`: the interval covered by the tree.
-    interval: Extent1d,
     /// `m_pTree`.
     tree: Option<Tree<O>>,
+}
+
+/// The handle-free part of a [`CurveCache`]: its curve, controls and leaf spans. The
+/// tessellation runs here, compiled once for every handle type.
+#[derive(Debug, Clone)]
+struct CurveSpans {
+    /// `m_crCurve` (a copy, see the module deviations).
+    curve: Curve,
+    /// `m_sInterval`: the interval covered by the tree.
+    interval: Extent1d,
     /// `m_pContinuities`: continuity at every knot of the curve (full trees only).
     continuities: Vec<ContinuityType>,
     /// `m_bTriedToCreateAnalytical`.
@@ -403,6 +411,72 @@ pub struct CurveCache<O> {
     /// edge whose shape the curve defines (see the module deviations). `None` for a
     /// curve that defines no edge's shape.
     owner_zone_tol_3d: Option<f64>,
+}
+
+/// The tree a curve decomposition builds, whatever its handle type.
+trait SpanTree {
+    /// Adds a node over `children`.
+    fn add_span_node(
+        &mut self,
+        children: Option<[NodeId; 2]>,
+        bbox: Extent3d,
+        data: Option<(AuxDataType, CurveSpanRef)>,
+        geom_type: NodeGeomType,
+    ) -> NodeId;
+    /// The box of node `id`.
+    fn node_box(&self, id: NodeId) -> Result<Extent3d>;
+    /// Makes `parent` the parent of node `id`.
+    fn set_parent(&mut self, id: NodeId, parent: NodeId) -> Result<()>;
+    /// The curve data node `id` points at.
+    fn span_ref(&self, id: NodeId) -> Result<CurveSpanRef>;
+    /// Makes node `id` a leaf.
+    fn cut_children(&mut self, id: NodeId) -> Result<()>;
+    /// Makes `top` the top node.
+    fn set_top(&mut self, top: Option<NodeId>);
+}
+
+impl<O: Copy + PartialEq> SpanTree for Tree<O> {
+    fn add_span_node(
+        &mut self,
+        children: Option<[NodeId; 2]>,
+        bbox: Extent3d,
+        data: Option<(AuxDataType, CurveSpanRef)>,
+        geom_type: NodeGeomType,
+    ) -> NodeId {
+        self.add_node(TreeNode {
+            parent: None,
+            child1: children.map(|c| c[0]),
+            child2: children.map(|c| c[1]),
+            bbox,
+            aux_type: data.map_or(AuxDataType::None, |d| d.0),
+            data: data.map_or(NodeData::None, |d| NodeData::Curve(d.1)),
+            geom_type,
+        })
+    }
+
+    fn node_box(&self, id: NodeId) -> Result<Extent3d> {
+        Ok(self.node(id)?.bbox)
+    }
+
+    fn set_parent(&mut self, id: NodeId, parent: NodeId) -> Result<()> {
+        self.node_mut(id)?.parent = Some(parent);
+        Ok(())
+    }
+
+    fn span_ref(&self, id: NodeId) -> Result<CurveSpanRef> {
+        curve_ref(self, id)
+    }
+
+    fn cut_children(&mut self, id: NodeId) -> Result<()> {
+        let node = self.node_mut(id)?;
+        node.child1 = None;
+        node.child2 = None;
+        Ok(())
+    }
+
+    fn set_top(&mut self, top: Option<NodeId>) {
+        self.set_top_node(top);
+    }
 }
 
 /// Outputs of [`compute_constants`] (`sm_ComputeConstants`). When a tolerance is
@@ -431,17 +505,19 @@ impl<O: Copy + PartialEq> CurveCache<O> {
     #[must_use]
     pub fn new(curve: Curve, interval: Extent1d, opts: CurveCacheOptions) -> Self {
         Self {
-            curve,
+            spans: CurveSpans {
+                curve,
+                interval,
+                continuities: Vec::new(),
+                tried_analytic: false,
+                analytic: None,
+                spans: Vec::new(),
+                parents: Vec::new(),
+                opts,
+                owner_zone_tol_3d: None,
+            },
             curve_handle: None,
-            interval,
             tree: None,
-            continuities: Vec::new(),
-            tried_analytic: false,
-            analytic: None,
-            spans: Vec::new(),
-            parents: Vec::new(),
-            opts,
-            owner_zone_tol_3d: None,
         }
     }
 
@@ -453,22 +529,10 @@ impl<O: Copy + PartialEq> CurveCache<O> {
             Some(t) => Some(t.retag_curve_tree(handle)?),
             None => None,
         };
-        let analytic = match &self.analytic {
-            Some(a) => Some(a.clone_detached().ok()?),
-            None => None,
-        };
         Some(CurveCache {
-            curve: self.curve.clone_detached().ok()?,
+            spans: self.spans.detached()?,
             curve_handle: handle,
-            interval: self.interval,
             tree,
-            continuities: self.continuities.clone(),
-            tried_analytic: self.tried_analytic,
-            analytic,
-            spans: self.spans.clone(),
-            parents: self.parents.clone(),
-            opts: self.opts,
-            owner_zone_tol_3d: self.owner_zone_tol_3d,
         })
     }
 
@@ -483,7 +547,7 @@ impl<O: Copy + PartialEq> CurveCache<O> {
     /// B-rep): the tessellation's approximation tolerance is half of it. `None` (the
     /// default) for a curve that defines no edge's shape.
     pub fn set_owner_zone_tol_3d(&mut self, zone_tol_3d: Option<f64>) {
-        self.owner_zone_tol_3d = zone_tol_3d;
+        self.spans.owner_zone_tol_3d = zone_tol_3d;
     }
 
     /// `SmCurveCache_TYPE` (`GetType`).
@@ -507,19 +571,19 @@ impl<O: Copy + PartialEq> CurveCache<O> {
     /// The cached curve (`GetCurve`).
     #[must_use]
     pub const fn curve(&self) -> &Curve {
-        &self.curve
+        &self.spans.curve
     }
 
     /// The interval covered by the decomposition (`m_sInterval`).
     #[must_use]
     pub const fn interval(&self) -> &Extent1d {
-        &self.interval
+        &self.spans.interval
     }
 
     /// The tessellation controls.
     #[must_use]
     pub const fn options(&self) -> &CurveCacheOptions {
-        &self.opts
+        &self.spans.opts
     }
 
     /// The decomposition tree, once built (`GetTree`).
@@ -532,15 +596,15 @@ impl<O: Copy + PartialEq> CurveCache<O> {
     /// tessellations (`GetContinuitiesArray`).
     #[must_use]
     pub fn continuities(&self) -> &[ContinuityType] {
-        &self.continuities
+        &self.spans.continuities
     }
 
     /// The leaf spans in curve order (`m_sBezMgr`).
     #[must_use]
     pub fn spans(&self) -> &[BezierSpan] {
         match &self.tree {
-            Some(t) if self.spans.is_empty() => t.curve_spans(),
-            _ => &self.spans,
+            Some(t) if self.spans.spans.is_empty() => t.curve_spans(),
+            _ => &self.spans.spans,
         }
     }
 
@@ -548,8 +612,8 @@ impl<O: Copy + PartialEq> CurveCache<O> {
     #[must_use]
     pub fn parents(&self) -> &[BezierAux1d] {
         match &self.tree {
-            Some(t) if self.parents.is_empty() => t.curve_parents(),
-            _ => &self.parents,
+            Some(t) if self.spans.parents.is_empty() => t.curve_parents(),
+            _ => &self.spans.parents,
         }
     }
 
@@ -589,15 +653,93 @@ impl<O: Copy + PartialEq> CurveCache<O> {
     ///
     /// [`SolidError::Unported`] from the analytic conversion.
     pub fn analytic_curve(&mut self, k: &Kernel) -> Result<Option<&Curve>> {
-        if self.curve.is_analytic() {
-            return Ok(Some(&self.curve));
+        if self.spans.curve.is_analytic() {
+            return Ok(Some(&self.spans.curve));
         }
-        if self.analytic.is_none() && !self.tried_analytic {
+        if self.spans.analytic.is_none() && !self.spans.tried_analytic {
             // See if the curve can be represented by a line or a circle
-            self.analytic = ignored(self.curve.create_analytic_curve(k, &self.interval))?.flatten();
-            self.tried_analytic = true;
+            self.spans.analytic = ignored(self.spans.curve.create_analytic_curve(k, &self.spans.interval))?.flatten();
+            self.spans.tried_analytic = true;
         }
-        Ok(self.analytic.as_ref())
+        Ok(self.spans.analytic.as_ref())
+    }
+
+    /// Splits the curve into leaf spans that pass the tessellation tests and builds
+    /// the decomposition tree over them (`Tessellate`). Call once, right after
+    /// [`CurveCache::new`].
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` when neither the chord height nor the angle tolerance is set
+    /// (`SM_ERR_INVALID_INPUT`) and past [`MAX_TESS_SPLITS`] split halves; `SM_ERR`
+    /// for a B-spline without NURB, a curve without spans, failing NLib splits and
+    /// trims or an empty decomposition; those of the control polygon, continuity and
+    /// evaluation queries;
+    /// [`SolidError::Unported`] for unported callees.
+    pub fn tessellate(&mut self, k: &Kernel) -> Result<()> {
+        let (leaf_beziers, exact) = self.spans.tessellate(k)?;
+
+        // combine the ordered leaf spans into a binary tree
+        self.build_tree(k, &leaf_beziers)?;
+        // (not upstream, #27545) the boxes of spans cut from the curve's own NURB hold the
+        // curve; those of the cubic Hermite fits of the other kinds hold the fit, which is
+        // only sampled against the curve (and not at all on a span too short to split)
+        if let Some(tree) = self.tree.as_mut() {
+            tree.set_boxes_hold_pieces(exact);
+        }
+        Ok(())
+    }
+
+    /// Builds the decomposition tree over the leaf spans (`BuildTree`): one leaf
+    /// node per span, then parents over pairs of nodes, generation by generation;
+    /// with aux data the parents get their children's propagated properties and,
+    /// unless making a full tree, parents passing every test lose their children.
+    /// `leaf_beziers` are the spans' Beziers in span order.
+    ///
+    /// # Errors
+    ///
+    /// `SM_ERR` without spans (the empty tree is kept);
+    /// `InvalidInput` for fewer Beziers than spans; [`SolidError::Unported`] from
+    /// the box and evaluation callees.
+    pub fn build_tree(&mut self, k: &Kernel, leaf_beziers: &[Nurb]) -> Result<()> {
+        let mut tree: Tree<O> = Tree::new(Some(TreeOwner::CurveCache));
+        if !self.spans.build_tree(k, leaf_beziers, &mut tree)? {
+            self.tree = Some(tree);
+            return Err(SolidError::curve(OP_TREE, CurveFailure::NoSpans));
+        }
+        let spans = core::mem::take(&mut self.spans.spans);
+        let parents = core::mem::take(&mut self.spans.parents);
+        tree.set_curve_data(spans, parents, self.curve_handle);
+        self.tree = Some(tree);
+        Ok(())
+    }
+}
+
+impl CurveSpans {
+    /// A copy whose curves share nothing with these.
+    fn detached(&self) -> Option<Self> {
+        let analytic = match &self.analytic {
+            Some(a) => Some(a.clone_detached().ok()?),
+            None => None,
+        };
+        Some(Self {
+            curve: self.curve.clone_detached().ok()?,
+            interval: self.interval,
+            continuities: self.continuities.clone(),
+            tried_analytic: self.tried_analytic,
+            analytic,
+            spans: self.spans.clone(),
+            parents: self.parents.clone(),
+            opts: self.opts,
+            owner_zone_tol_3d: self.owner_zone_tol_3d,
+        })
+    }
+
+    /// Leaf span `index` during the build.
+    fn span(&self, index: usize) -> Result<&BezierSpan> {
+        self.spans
+            .get(index)
+            .ok_or_else(|| invalid(OP_SPAN, "span index out of range"))
     }
 
     /// The continuity of the knot `index` (`(*m_pContinuities)[index]`).
@@ -611,7 +753,7 @@ impl<O: Copy + PartialEq> CurveCache<O> {
     /// Appends the next leaf span made from `bez` and its properties, returning the
     /// Bezier for the leaf list (`OutputSegment`; `copy` is upstream's
     /// `pSegmentBeziersMgr`: copy the Bezier out of scratch memory).
-    pub fn output_segment(
+    fn output_segment(
         &mut self,
         bez: &Nurb,
         copy: bool,
@@ -653,19 +795,9 @@ impl<O: Copy + PartialEq> CurveCache<O> {
         }
     }
 
-    /// Splits the curve into leaf spans that pass the tessellation tests and builds
-    /// the decomposition tree over them (`Tessellate`). Call once, right after
-    /// [`CurveCache::new`].
-    ///
-    /// # Errors
-    ///
-    /// `InvalidInput` when neither the chord height nor the angle tolerance is set
-    /// (`SM_ERR_INVALID_INPUT`) and past [`MAX_TESS_SPLITS`] split halves; `SM_ERR`
-    /// for a B-spline without NURB, a curve without spans, failing NLib splits and
-    /// trims or an empty decomposition; those of the control polygon, continuity and
-    /// evaluation queries;
-    /// [`SolidError::Unported`] for unported callees.
-    pub fn tessellate(&mut self, k: &Kernel) -> Result<()> {
+    /// The leaf spans of [`CurveCache::tessellate`]: their Beziers in span order, and
+    /// whether they are exact pieces of the curve.
+    fn tessellate(&mut self, k: &Kernel) -> Result<(Vec<Nurb>, bool)> {
         if let Some(work) = k.context.proof_work() {
             // The finite proof requests a full native decomposition. No sampled
             // approximation or simplified parent-polygon path is metered here.
@@ -1006,15 +1138,7 @@ impl<O: Copy + PartialEq> CurveCache<O> {
             }
         }
 
-        // combine the ordered leaf spans into a binary tree
-        self.build_tree(k, &leaf_beziers)?;
-        // (not upstream, #27545) the boxes of spans cut from the curve's own NURB hold the
-        // curve; those of the cubic Hermite fits of the other kinds hold the fit, which is
-        // only sampled against the curve (and not at all on a span too short to split)
-        if let Some(tree) = self.tree.as_mut() {
-            tree.set_boxes_hold_pieces(is_bspline);
-        }
-        Ok(())
+        Ok((leaf_beziers, is_bspline))
     }
 
     /// The largest leaf interval: the cache interval split into
@@ -1056,18 +1180,13 @@ impl<O: Copy + PartialEq> CurveCache<O> {
         .ok_or_else(|| invalid(OP_TREE, "span data index out of range"))
     }
 
-    /// Builds the decomposition tree over the leaf spans (`BuildTree`): one leaf
-    /// node per span, then parents over pairs of nodes, generation by generation;
-    /// with aux data the parents get their children's propagated properties and,
-    /// unless making a full tree, parents passing every test lose their children.
-    /// `leaf_beziers` are the spans' Beziers in span order.
-    ///
-    /// # Errors
-    ///
-    /// `SM_ERR` without spans (the empty tree is kept);
-    /// `InvalidInput` for fewer Beziers than spans; [`SolidError::Unported`] from
-    /// the box and evaluation callees.
-    pub fn build_tree(&mut self, k: &Kernel, leaf_beziers: &[Nurb]) -> Result<()> {
+    /// The nodes of [`CurveCache::build_tree`] into the empty `tree`; false without spans.
+    fn build_tree(
+        &mut self,
+        k: &Kernel,
+        leaf_beziers: &[Nurb],
+        tree: &mut dyn SpanTree,
+    ) -> Result<bool> {
         if k.context.proof_work().is_some() && !self.spans.is_empty() {
             query_charge(
                 k,
@@ -1090,13 +1209,11 @@ impl<O: Copy + PartialEq> CurveCache<O> {
                 })(),
             )?;
         }
-        let mut tree: Tree<O> = Tree::new(Some(TreeOwner::CurveCache));
         let dim = self.curve.dim();
 
         let span_count = self.spans.len();
         if span_count == 0 {
-            self.tree = Some(tree);
-            return Err(SolidError::curve(OP_TREE, CurveFailure::NoSpans));
+            return Ok(false);
         }
 
         // decomposition control parameters
@@ -1147,15 +1264,12 @@ impl<O: Copy + PartialEq> CurveCache<O> {
             if let (Some(p), Some(span)) = (pseudo, self.spans.get_mut(i)) {
                 span.pseudo_box = p;
             }
-            let id = tree.add_node(TreeNode {
-                parent: None,
-                child1: None,
-                child2: None,
-                bbox: bbox.unwrap_or_else(|| Extent3d::from_bounds(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)),
-                aux_type: AuxDataType::BezierCurve,
-                data: NodeData::Curve(CurveSpanRef::Span(i)),
-                geom_type: NodeGeomType::Default,
-            });
+            let id = tree.add_span_node(
+                None,
+                bbox.unwrap_or_else(|| Extent3d::from_bounds(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)),
+                Some((AuxDataType::BezierCurve, CurveSpanRef::Span(i))),
+                NodeGeomType::Default,
+            );
             curr.push(id);
         }
 
@@ -1174,31 +1288,22 @@ impl<O: Copy + PartialEq> CurveCache<O> {
                 let (Some(&c1), Some(&c2)) = (curr.get(j), curr.get(j + 1)) else {
                     break;
                 };
-                let bbox = tree.node(c1)?.bbox.union(&tree.node(c2)?.bbox);
-                let id = tree.add_node(TreeNode {
-                    parent: None,
-                    child1: Some(c1),
-                    child2: Some(c2),
-                    bbox,
-                    aux_type: AuxDataType::None,
-                    data: NodeData::None,
-                    geom_type: NodeGeomType::None,
-                });
-                tree.node_mut(c1)?.parent = Some(id);
-                tree.node_mut(c2)?.parent = Some(id);
+                let bbox = tree.node_box(c1)?.union(&tree.node_box(c2)?);
+                let data = self
+                    .opts
+                    .compute_aux_tree_data
+                    .then_some((AuxDataType::CurveData, CurveSpanRef::Parent(aux_index)));
+                let id = tree.add_span_node(Some([c1, c2]), bbox, data, NodeGeomType::None);
+                tree.set_parent(c1, id)?;
+                tree.set_parent(c2, id)?;
                 next.push(id);
 
                 // When asked, build up parent node auxiliary data
                 if self.opts.compute_aux_tree_data {
                     let parent_index = aux_index;
                     aux_index += 1;
-                    {
-                        let node = tree.node_mut(id)?;
-                        node.aux_type = AuxDataType::CurveData;
-                        node.data = NodeData::Curve(CurveSpanRef::Parent(parent_index));
-                    }
-                    let left_ref = curve_ref(&tree, c1)?;
-                    let right_ref = curve_ref(&tree, c2)?;
+                    let left_ref = tree.span_ref(c1)?;
+                    let right_ref = tree.span_ref(c2)?;
                     let left = self.aux_of(left_ref)?;
                     let right = self.aux_of(right_ref)?;
                     let mut parent = self
@@ -1240,9 +1345,7 @@ impl<O: Copy + PartialEq> CurveCache<O> {
                         }
 
                         if pass {
-                            let node = tree.node_mut(id)?;
-                            node.child1 = None;
-                            node.child2 = None;
+                            tree.cut_children(id)?;
                         }
                     }
                 }
@@ -1259,7 +1362,7 @@ impl<O: Copy + PartialEq> CurveCache<O> {
         }
 
         // store the root node
-        tree.set_top_node(curr.first().copied());
+        tree.set_top(curr.first().copied());
 
         // the end points GetEnds evaluates, for the tree's readers
         for s in &mut self.spans {
@@ -1271,11 +1374,7 @@ impl<O: Copy + PartialEq> CurveCache<O> {
             p.ends = [a, b];
         }
 
-        let spans = core::mem::take(&mut self.spans);
-        let parents = core::mem::take(&mut self.parents);
-        tree.set_curve_data(spans, parents, self.curve_handle);
-        self.tree = Some(tree);
-        Ok(())
+        Ok(true)
     }
 
     /// Sets a parent's data from its children (`sm_ComputeParentData`): every

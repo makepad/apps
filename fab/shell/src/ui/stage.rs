@@ -6830,22 +6830,28 @@ impl FabStage {
         if sp.button(cx, ids!(sp_extrude)).clicked(actions) {
             self.extrude_selected(cx, state);
         }
-        if sp.button(cx, ids!(sp_sheet)).clicked(actions) {
-            let made = make_from_selected(cx, state, &|s| SketchMake::Wall { of: s.name.clone(), rim: String::new(), height, thickness: 2.0, outward: true, sheet: true, taper: [1.0, 1.0] });
-            if made {
-                crate::tools::sketch::clear_selection(cx);
+        let sheet_clicked = sp.button(cx, ids!(sp_sheet)).clicked(actions);
+        let wall_clicked = sp.button(cx, ids!(sp_wall)).clicked(actions);
+        let lathe_clicked = sp.button(cx, ids!(sp_lathe)).clicked(actions);
+        if sheet_clicked || wall_clicked || lathe_clicked {
+            let sel = crate::tools::sketch::selected(state);
+            if sheet_clicked {
+                let made = make_from_selected(cx, &sel, &|s| SketchMake::Wall { of: s.name.clone(), rim: String::new(), height, thickness: 2.0, outward: true, sheet: true, taper: [1.0, 1.0] });
+                if made {
+                    crate::tools::sketch::clear_selection(cx);
+                }
             }
-        }
-        if sp.button(cx, ids!(sp_wall)).clicked(actions) {
-            let made = make_from_selected(cx, state, &|s| SketchMake::Wall { of: s.name.clone(), rim: String::new(), height, thickness: 2.0, outward: true, sheet: false, taper: [1.0, 1.0] });
-            if made {
-                crate::tools::sketch::clear_selection(cx);
+            if wall_clicked {
+                let made = make_from_selected(cx, &sel, &|s| SketchMake::Wall { of: s.name.clone(), rim: String::new(), height, thickness: 2.0, outward: true, sheet: false, taper: [1.0, 1.0] });
+                if made {
+                    crate::tools::sketch::clear_selection(cx);
+                }
             }
-        }
-        if sp.button(cx, ids!(sp_lathe)).clicked(actions) {
-            let made = make_from_selected(cx, state, &|s| SketchMake::Lathe { of: s.name.clone(), wall: if s.closed { 0.0 } else { 2.0 } });
-            if !made {
-                say(cx, "Revolve: select a spline or shape first");
+            if lathe_clicked {
+                let made = make_from_selected(cx, &sel, &|s| SketchMake::Lathe { of: s.name.clone(), wall: if s.closed { 0.0 } else { 2.0 } });
+                if !made {
+                    say(cx, "Revolve: select a spline or shape first");
+                }
             }
         }
         if sp.button(cx, ids!(sp_sweep)).clicked(actions)
@@ -7660,9 +7666,9 @@ fn send_makes(cx: &mut Cx, mut batches: Vec<(String, Vec<SketchMake>)>) -> bool 
 }
 
 /// Make a solid with `make` of each selected spline that has the points for one. False: none has.
-fn make_from_selected(cx: &mut Cx, state: &AppState, make: &dyn Fn(&SketchSpline) -> SketchMake) -> bool {
+fn make_from_selected(cx: &mut Cx, sel: &[&SketchSpline], make: &dyn Fn(&SketchSpline) -> SketchMake) -> bool {
     let mut batches = Vec::new();
-    for s in crate::tools::sketch::selected(state) {
+    for s in sel {
         if s.points.len() >= if s.closed { 3 } else { 2 } {
             push_make(&mut batches, &s.instance, make(s));
         }

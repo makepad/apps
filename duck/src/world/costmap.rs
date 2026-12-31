@@ -108,24 +108,79 @@ impl Costmap {
         room
     }
 
-    /// True if `to` lies within `CLIFF_KEEP` of any known drop cell and is strictly closer to
-    /// that individual drop cell than `from` is (so a nearer rear cliff never masks approaching
-    /// a forward cliff, and no tolerance permits creeping closer to a drop).
-    fn nears_any_cliff(&self, from: [f32; 2], to: [f32; 2]) -> bool {
-        const REACH: isize = (CLIFF_KEEP / CELL_M) as isize + 1;
-        let Some(middle) = self.cell(to) else { return true };
-        let (cx, cy) = ((middle % ACROSS) as isize, (middle / ACROSS) as isize);
-        let cell_dist = |p: [f32; 2], place: [f32; 2]| {
-            let [dx, dy] = [0, 1].map(|i| ((place[i] - p[i]).abs() - CELL_M * 0.5).max(0.));
-            dx.hypot(dy)
-        };
-        for y in (cy - REACH).max(0)..=(cy + REACH).min(ACROSS as isize - 1) {
-            for x in (cx - REACH).max(0)..=(cx + REACH).min(ACROSS as isize - 1) {
+    /// Exact shortest distance from point `p` to the AABB of a grid cell centered at `place`.
+    fn cell_dist(p: [f32; 2], place: [f32; 2]) -> f32 {
+        let [dx, dy] = [0, 1].map(|i| ((place[i] - p[i]).abs() - CELL_M * 0.5).max(0.));
+        dx.hypot(dy)
+    }
+
+    /// Exact minimum Euclidean distance between the continuous step segment `from -> to`
+    /// (`P(t) = from + t * ahead`, `t in [0, len]`) and a grid cell AABB centered at `place`.
+    fn segment_cell_dist(from: [f32; 2], ahead: [f32; 2], len: f32, place: [f32; 2]) -> f32 {
+        let h = CELL_M * 0.5;
+        let (min_x, max_x) = (place[0] - h, place[0] + h);
+        let (min_y, max_y) = (place[1] - h, place[1] + h);
+        // 1. Exact slab test: if the segment intersects the cell AABB, minimum distance is 0.
+        let mut t_lo = 0.0f32;
+        let mut t_hi = len;
+        let mut hits = true;
+        for (p0, d, lo, hi) in [(from[0], ahead[0], min_x, max_x), (from[1], ahead[1], min_y, max_y)] {
+            if d.abs() < 1e-12 {
+                if p0 < lo || p0 > hi {
+                    hits = false;
+                    break;
+                }
+            } else {
+                let mut a = (lo - p0) / d;
+                let mut b = (hi - p0) / d;
+                if a > b {
+                    std::mem::swap(&mut a, &mut b);
+                }
+                t_lo = t_lo.max(a);
+                t_hi = t_hi.min(b);
+                if t_lo > t_hi {
+                    hits = false;
+                    break;
+                }
+            }
+        }
+        if hits {
+            return 0.;
+        }
+        // 2. Non-intersecting segment vs AABB: closest pair uses either a segment endpoint
+        //    (from or to) or an interior point on the segment closest to one of the 4 AABB corners.
+        let to = [from[0] + ahead[0] * len, from[1] + ahead[1] * len];
+        let mut best = Self::cell_dist(from, place).min(Self::cell_dist(to, place));
+        for corner in [[min_x, min_y], [min_x, max_y], [max_x, min_y], [max_x, max_y]] {
+            let t = (corner[0] - from[0]) * ahead[0] + (corner[1] - from[1]) * ahead[1];
+            if t > 0. && t < len {
+                let pt = [from[0] + ahead[0] * t, from[1] + ahead[1] * t];
+                best = best.min((corner[0] - pt[0]).hypot(corner[1] - pt[1]));
+            }
+        }
+        best
+    }
+
+    /// True if the continuous step segment `from + [0, len] * ahead` comes within `CLIFF_KEEP`
+    /// of any individual known drop cell AND strictly closer to that cell than `from` is.
+    fn nears_any_cliff_along_step(&self, from: [f32; 2], ahead: [f32; 2], len: f32) -> bool {
+        let to = [from[0] + ahead[0] * len, from[1] + ahead[1] * len];
+        let (Some(c0), Some(c1)) = (self.cell(from), self.cell(to)) else { return true };
+        const REACH: isize = (CLIFF_KEEP / CELL_M) as isize + 2;
+        let (x0, y0) = ((c0 % ACROSS) as isize, (c0 / ACROSS) as isize);
+        let (x1, y1) = ((c1 % ACROSS) as isize, (c1 / ACROSS) as isize);
+        let min_x = (x0.min(x1) - REACH).max(0);
+        let max_x = (x0.max(x1) + REACH).min(ACROSS as isize - 1);
+        let min_y = (y0.min(y1) - REACH).max(0);
+        let max_y = (y0.max(y1) + REACH).min(ACROSS as isize - 1);
+        for y in min_y..=max_y {
+            for x in min_x..=max_x {
                 let cell = y as usize * ACROSS + x as usize;
                 if self.ground[cell] == Ground::Cliff {
                     let place = self.place(cell);
-                    let to_gap = cell_dist(to, place);
-                    if to_gap < CLIFF_KEEP && to_gap < cell_dist(from, place) {
+                    let from_gap = Self::cell_dist(from, place);
+                    let min_gap = Self::segment_cell_dist(from, ahead, len, place);
+                    if min_gap < CLIFF_KEEP && min_gap < from_gap {
                         return true;
                     }
                 }
@@ -933,7 +988,7 @@ impl Navigator {
             Some(spared) => map.costmap.obstacle_room(place, spared),
         };
         let (here, cliff_here) = (room_at(at), map.costmap.cliff_room(at));
-        let meets_cliff = map.costmap.meets_cliff(&map.stance);
+        let meets_cliff = map.costmap.meets_cliff(&map.stance) || map.costmap.nears_any_cliff_along_step(at, ahead, STEP_M);
         // Once it peeks, it wants to know a little more than the next step.
         let reach = if self.peeking.0.is_some() { 0.36 } else { 0.24 };
         for i in 1..=(STEP_M / CELL_M * 2.).round() as usize {
@@ -942,7 +997,7 @@ impl Navigator {
             let nears = |room: f32, here: f32| room < 0. && room < here - 0.005;
             let cliff_next = map.costmap.cliff_room(next);
             // However near a drop it is already, the next step goes neither onto it nor nearer to any drop.
-            if meets_cliff || nears(room_at(next), here) || (cliff_next < 0. && cliff_next < cliff_here) || map.costmap.nears_any_cliff(at, next) {
+            if meets_cliff || nears(room_at(next), here) || (cliff_next < 0. && cliff_next < cliff_here) {
                 self.planned = None;
                 let is_over = self.waiting.lasts(now) > WAIT;
                 return Some(if is_over { self.ended(Outcome::Blocked) } else { Steering { phase: Phase::Walk, ..Steering::default() } });
@@ -1223,6 +1278,15 @@ mod tests {
         assert_eq!(world.costmap.ground([-0.01, 0.01]), Ground::Cliff);
         assert_eq!(world.costmap.ground([0.17, 0.01]), Ground::Cliff);
         world.stance = Stance { at: [0.01, 0.01], yaw: 0., eye_height: 0.2 };
+        assert_eq!(Navigator::default().guard(&world, 0., None).map(|s| s.phase), Some(Phase::Walk));
+
+        // Counterexample 3 (between discrete samples): [0.016, 0.036] yaw -0.31, cliff [0.05, 0.09]
+        // dips from 50.12 mm to 49.22 mm at ~9.4 mm before rising to 50.35 mm at the first 20 mm sample.
+        let mut world = floor_but(|_, _| false);
+        (0..12).for_each(|_| look_down(&mut world.voxels, 0.05, 0.09, -0.6));
+        world.costmap.refresh(&world.voxels, [0.; 2]);
+        assert_eq!(world.costmap.ground([0.05, 0.09]), Ground::Cliff);
+        world.stance = Stance { at: [0.016, 0.036], yaw: -0.31, eye_height: 0.2 };
         assert_eq!(Navigator::default().guard(&world, 0., None).map(|s| s.phase), Some(Phase::Walk));
 
         // Walking away from a single rear cliff with clear floor ahead remains allowed.

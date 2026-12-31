@@ -16,6 +16,7 @@ mod gauges;
 mod link;
 mod mesh_upload;
 mod scene;
+pub mod stream;
 #[cfg(test)]
 #[path = "../../../../platform/src/test_alloc.rs"]
 mod test_alloc;

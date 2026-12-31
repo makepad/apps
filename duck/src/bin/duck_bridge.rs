@@ -6,6 +6,10 @@
 //! `Refused`, and nothing is guessed at a walking robot. The depth sensor's stream has no documented
 //! form either and is not sent.
 //!
+//! The camera is only had as single raw pictures of 1.8 MB. On the robot they are made into small JPEG
+//! pictures, each with the head's pose at its moment, for a driver that asks for video. One from
+//! before there was video gets the small raw pictures that it asks for.
+//!
 //! An emergency stop is `robotctl robot relax`, tried until it succeeds and the robot tells that it is
 //! limp, and holds here until an Init succeeds, whoever drives by then. What moves the robot runs one command at a time, so that none
 //! ends after a stop that came later.
@@ -18,17 +22,22 @@
 #[path = "../link.rs"]
 mod link;
 
-use link::{hear, kind, CameraFrame, FrameReader, Heard, Message, Outbox, PolicySlotInfo, RobotState, ShortStr, SkillRequest, Telemetry, WireMode, POLICY_SLOTS, SERVOS};
+use link::{hear, kind, CameraFrame, CameraPose, FrameReader, FrameStamp, Heard, Message, Outbox, PolicySlotInfo, PoseSample, RobotState, ShortStr, SkillRequest, Telemetry, VideoFrame, WireMode, POLICY_SLOTS, SERVOS};
 use std::collections::VecDeque;
+use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 const PICTURE_WIDTH: usize = 320;
+/// The same of a picture of the video, and its JPEG quality, 1 to 100.
+const VIDEO_WIDTH: usize = 640;
+const VIDEO_QUALITY: i32 = 80;
 /// Where the robot's camera daemon keeps its frame rate.
 const CAMERA_FILE: &str = "/run/mediad/camera.json";
 const HEALTH_EVERY: Duration = Duration::from_secs(5);
@@ -89,23 +98,39 @@ impl Drop for Reaped {
     }
 }
 
-/// Runs a command whose answer is short, but no longer than it may take or `ended` allows.
-fn ask(mut command: Command, ended: &AtomicBool) -> Option<Output> {
-    let mut child = Reaped(command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?);
-    let since = Instant::now();
-    let status = loop {
-        if let Some(status) = child.0.try_wait().ok()? {
-            break status;
-        }
-        if ended.load(Ordering::Acquire) || since.elapsed() > ANSWER_TAKES {
-            return None;
-        }
-        std::thread::sleep(REST * 5);
-    };
-    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-    child.0.stdout.take()?.read_to_end(&mut stdout).ok()?;
-    child.0.stderr.take()?.read_to_end(&mut stderr).ok()?;
-    Some(Output { status, stdout, stderr })
+/// A command that runs, and whose answer is short.
+struct Asked {
+    child: Reaped,
+    since: Instant,
+}
+
+impl Asked {
+    fn start(mut command: Command) -> Option<Self> {
+        let child = Reaped(command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?);
+        Some(Self { child, since: Instant::now() })
+    }
+
+    /// Waits for the answer, looking for it every `rest`, but no longer than it may take or `ended` allows.
+    fn answer(mut self, rest: Duration, ended: &AtomicBool) -> Option<Output> {
+        let child = &mut self.child.0;
+        let status = loop {
+            if let Some(status) = child.try_wait().ok()? {
+                break status;
+            }
+            if ended.load(Ordering::Acquire) || self.since.elapsed() > ANSWER_TAKES {
+                return None;
+            }
+            std::thread::sleep(rest);
+        };
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        child.stdout.take()?.read_to_end(&mut stdout).ok()?;
+        child.stderr.take()?.read_to_end(&mut stderr).ok()?;
+        Some(Output { status, stdout, stderr })
+    }
+}
+
+fn ask(command: Command, ended: &AtomicBool) -> Option<Output> {
+    Asked::start(command)?.answer(REST * 5, ended)
 }
 
 // ---- The robot's words ----
@@ -384,7 +409,37 @@ fn read_state(line: &str, Slow { health, policies }: &Slow) -> Option<RobotState
         cpu_temp_c: health.cpu_temp_c,
         loop_hz: number(field(timing, "hz"))?,
         missed_ticks: field(timing, "missed")?.parse().ok()?,
+        streams_video: true,
         telemetry,
+    })
+}
+
+/// One turn after the other: `b`, then `a`. Both w first.
+fn turned([aw, ax, ay, az]: [f32; 4], [bw, bx, by, bz]: [f32; 4]) -> [f32; 4] {
+    [
+        aw * bw - ax * bx - ay * by - az * bz,
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+    ]
+}
+
+/// Where the camera is while the robot is in `state`, which came from the same line. The line has it as the
+/// torso sees it, and the torso by odometry. `None` where it tells only one of them.
+fn read_pose(line: &str, state: &RobotState) -> Option<PoseSample> {
+    let told = field(line, "params")?;
+    let camera = field(told, "frames").and_then(|frames| field(frames, "camera"))?;
+    field(told, "odom").and_then(|odom| field(odom, "position"))?;
+    let (at, turn) = (numbers::<3>(field(camera, "pos"))?, numbers::<4>(field(camera, "quat"))?);
+    let torso @ [w, x, y, z] = state.quat_wxyz;
+    let [_, ahead, left, up] = turned(turned(torso, [0., at[0], at[1], at[2]]), [w, -x, -y, -z]);
+    let quat = turned(torso, turn);
+    let length = quat.iter().map(|v| v * v).sum::<f32>().sqrt();
+    let position = state.position_m;
+    (length > 0.5).then(|| PoseSample {
+        camera: CameraPose { position_m: [position[0] + ahead, position[1] + left, position[2] + up], quat_wxyz: quat.map(|v| v / length) },
+        // Behind both legs in the wire's order.
+        head_rad: std::array::from_fn(|i| state.joints_rad[10 + i]),
     })
 }
 
@@ -420,11 +475,299 @@ fn shrink_uyvy(uyvy: &[u8], (width, height): (usize, usize), to_width: usize) ->
     Some(CameraFrame { width: u16::try_from(to_width).ok()?, height: u16::try_from(to_height).ok()?, rgb })
 }
 
-fn take_picture(options: &Options, file: &Path, ended: &AtomicBool) -> Option<CameraFrame> {
-    let output = ask(options.robotctl(&["frame", "--output", file.to_str()?]), ended).filter(|output| output.status.success())?;
-    let uyvy = std::fs::read(file).ok()?;
-    let size = picture_size(&String::from_utf8_lossy(&output.stderr), uyvy.len())?;
-    shrink_uyvy(&uyvy, size, PICTURE_WIDTH)
+// ---- JPEG ----
+
+/// Which coefficient comes when: the zigzag through a block's rows of eight.
+const ZIGZAG: [u8; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+];
+
+/// The standard's example tables (ITU-T T.81, annex K): the steps for light and for colour, row by row.
+const STEPS: [[u8; 64]; 2] = [
+    [
+        16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55, 14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29, 51, 87, 80, 62,
+        18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92, 49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99,
+    ],
+    [
+        17, 18, 24, 47, 99, 99, 99, 99, 18, 21, 26, 66, 99, 99, 99, 99, 24, 26, 56, 99, 99, 99, 99, 99, 47, 66, 99, 99, 99, 99, 99, 99,
+        99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+    ],
+];
+
+/// How many codes there are of each length, 1 to 16 bits, and what they stand for, the shortest first. The
+/// tables for light serve the colours too, which costs a few hundredths in size.
+const DC_CODES: ([u8; 16], [u8; 12]) = ([0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0], [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+const AC_CODES: ([u8; 16], [u8; 162]) = (
+    [0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 125],
+    [
+        0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07, 0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xa1, 0x08, 0x23, 0x42, 0xb1,
+        0xc1, 0x15, 0x52, 0xd1, 0xf0, 0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0a, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x34, 0x35, 0x36, 0x37,
+        0x38, 0x39, 0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a,
+        0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3,
+        0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3,
+        0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa,
+    ],
+);
+
+/// The code and its length for each symbol.
+type Codes = [(u16, u8); 256];
+
+fn codes(counts: &[u8; 16], symbols: &[u8]) -> Codes {
+    let (mut out, mut code, mut symbols) = ([(0, 0); 256], 0, symbols.iter());
+    for (length, count) in (1..).zip(counts) {
+        for symbol in symbols.by_ref().take(usize::from(*count)) {
+            out[usize::from(*symbol)] = (code, length);
+            code += 1;
+        }
+        code <<= 1;
+    }
+    out
+}
+
+type Block = [[f32; 8]; 8];
+
+/// Bits on their way into a JPEG's bytes.
+struct Bits<'a> {
+    out: &'a mut Vec<u8>,
+    waiting: u64,
+    count: u32,
+}
+
+impl Bits<'_> {
+    fn put(&mut self, bits: u32, count: u32) {
+        self.waiting = self.waiting << count | u64::from(bits);
+        self.count += count;
+        while self.count >= 8 {
+            self.count -= 8;
+            let byte = (self.waiting >> self.count) as u8;
+            self.out.push(byte);
+            // So that no marker appears within the picture.
+            if byte == 0xff {
+                self.out.push(0);
+            }
+        }
+    }
+
+    /// A number behind the code for its length and `zeros` before it.
+    fn put_number(&mut self, codes: &Codes, zeros: u32, value: i32) {
+        let length = 32 - value.unsigned_abs().leading_zeros();
+        let (code, bits) = codes[(zeros << 4 | length) as usize];
+        self.put(code.into(), bits.into());
+        // A negative one as its ones' complement.
+        self.put((value - i32::from(value < 0)) as u32 & ((1 << length) - 1), length);
+    }
+
+    fn put_block(&mut self, dc: &Codes, ac: &Codes, block: &[i32; 64], last_dc: &mut i32) {
+        self.put_number(dc, 0, block[0] - std::mem::replace(last_dc, block[0]));
+        let mut zeros = 0;
+        for &at in &ZIGZAG[1..] {
+            // The most that the codes have room for.
+            let value = block[usize::from(at)].clamp(-1023, 1023);
+            if value == 0 {
+                zeros += 1;
+                continue;
+            }
+            while zeros > 15 {
+                let (code, bits) = ac[0xf0];
+                self.put(code.into(), bits.into());
+                zeros -= 16;
+            }
+            self.put_number(ac, zeros, value);
+            zeros = 0;
+        }
+        if zeros > 0 {
+            let (code, bits) = ac[0];
+            self.put(code.into(), bits.into());
+        }
+    }
+}
+
+/// One of a picture's three planes: whole blocks of eight by eight, filled up with the picture's edge.
+#[derive(Default)]
+struct Plane {
+    width: usize,
+    bytes: Vec<u8>,
+}
+
+impl Plane {
+    /// Begins a plane with room for `width` by `height`, and `side` pixels to a whole number of blocks.
+    fn begin(&mut self, width: usize, height: usize, side: usize) {
+        self.width = width.next_multiple_of(side);
+        self.bytes.clear();
+        self.bytes.reserve(self.width * height.next_multiple_of(side));
+    }
+
+    /// Adds the row whose pixels are these sums, each to be multiplied by `scale` / 65536.
+    fn push_row(&mut self, sums: &[u32], scale: u32, tone: &[u8; 256]) {
+        self.bytes.extend(sums.iter().map(|sum| tone[(sum * scale + 0x8000 >> 16) as usize]));
+        let last = self.bytes[self.bytes.len() - 1];
+        self.bytes.resize(self.bytes.len().next_multiple_of(self.width), last);
+    }
+
+    /// Repeats the last row until there are whole blocks.
+    fn finish(&mut self, side: usize) {
+        while self.bytes.len() % (self.width * side) != 0 {
+            self.bytes.extend_from_within(self.bytes.len() - self.width..);
+        }
+    }
+
+    fn block(&self, column: usize, row: usize) -> Block {
+        let rows = &self.bytes[row * 8 * self.width..];
+        std::array::from_fn(|y| {
+            let pixels: &[u8; 8] = rows[y * self.width + column * 8..].first_chunk().unwrap_or(&[128; 8]);
+            pixels.map(|v| f32::from(v) - 128.)
+        })
+    }
+}
+
+/// Makes the camera's UYVY pictures into baseline JPEG, half as many colours as pixels each way. Its
+/// buffers are used again for the next picture.
+struct Jpeg {
+    /// All that comes before the picture's size, and all between that and its bits.
+    head: Vec<u8>,
+    middle: Vec<u8>,
+    /// One by the step of each coefficient, for light and colour.
+    scales: [Block; 2],
+    waves: Block,
+    waves_across: Block,
+    codes: [Codes; 2],
+    /// The camera's light goes from 16 to 235 and its colours from 16 to 240, a JPEG's from 0 to 255.
+    tones: [[u8; 256]; 2],
+    planes: [Plane; 3],
+    sums: [Vec<u32>; 2],
+}
+
+impl Jpeg {
+    fn new(quality: i32) -> Self {
+        let percent = if quality < 50 { 5000 / quality.max(1) } else { 200 - 2 * quality.min(100) };
+        let steps = STEPS.map(|table| table.map(|step| ((i32::from(step) * percent + 50) / 100).clamp(1, 255) as u8));
+        let mut head = vec![0xff, 0xd8];
+        head.extend_from_slice(b"\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00");
+        for (i, table) in (0..).zip(&steps) {
+            head.extend_from_slice(&[0xff, 0xdb, 0, 67, i]);
+            head.extend(ZIGZAG.map(|at| table[usize::from(at)]));
+        }
+        head.extend_from_slice(&[0xff, 0xc0, 0, 17, 8]);
+        // Three planes, the first with four blocks for each one of the others.
+        let mut middle = vec![3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1];
+        for (class, counts, symbols) in [(0, &DC_CODES.0, &DC_CODES.1[..]), (0x10, &AC_CODES.0, &AC_CODES.1[..])] {
+            middle.extend_from_slice(&[0xff, 0xc4, 0, 19 + symbols.len() as u8, class]);
+            middle.extend_from_slice(counts);
+            middle.extend_from_slice(symbols);
+        }
+        middle.extend_from_slice(&[0xff, 0xda, 0, 12, 3, 1, 0, 2, 0, 3, 0, 0, 63, 0]);
+        let wave = |u: usize, x: usize| {
+            let height = if u == 0 { 0.5f32.sqrt() } else { 1. };
+            0.5 * height * ((2 * x + 1) as f32 * u as f32 * std::f32::consts::PI / 16.).cos()
+        };
+        let tone = |middle: f32, from: f32, range: f32| std::array::from_fn(|i| ((i as f32 - from) * 255. / range + middle).round().clamp(0., 255.) as u8);
+        Self {
+            head,
+            middle,
+            scales: steps.map(|table| std::array::from_fn(|v| std::array::from_fn(|u| 1. / f32::from(table[v * 8 + u])))),
+            waves: std::array::from_fn(|u| std::array::from_fn(|x| wave(u, x))),
+            waves_across: std::array::from_fn(|x| std::array::from_fn(|u| wave(u, x))),
+            codes: [codes(&DC_CODES.0, &DC_CODES.1), codes(&AC_CODES.0, &AC_CODES.1)],
+            tones: [tone(0., 16., 219.), tone(128., 128., 224.)],
+            planes: Default::default(),
+            sums: Default::default(),
+        }
+    }
+
+    /// The block's waves, down and across, in whole steps.
+    fn transform(&self, block: &Block, scales: &Block) -> [i32; 64] {
+        let product = |a: &Block, b: &Block| -> Block {
+            let mut out = [[0.; 8]; 8];
+            for (out, a) in out.iter_mut().zip(a) {
+                for (a, b) in a.iter().zip(b) {
+                    (0..8).for_each(|i| out[i] += a * b[i]);
+                }
+            }
+            out
+        };
+        let waves = product(&product(&self.waves, block), &self.waves_across);
+        // Rounded to the nearest: a cast alone would round towards zero.
+        std::array::from_fn(|i| (waves[i / 8][i % 8] * scales[i / 8][i % 8] + 32768.5) as i32 - 32768)
+    }
+
+    /// Shrinks the picture by the least whole number that makes it `to_width` or less, and splits it into its
+    /// planes. Returns the size it has then.
+    fn split(&mut self, uyvy: &[u8], (width, height): (usize, usize), to_width: usize) -> (usize, usize) {
+        let by = width.div_ceil(to_width);
+        let (to_width, to_height) = (width / by, (height / by).max(1));
+        let row = |y: usize| &uyvy[y.min(height - 1) * width * 2..][..width * 2];
+        let ([light, colour], [y_plane, u_plane, v_plane]) = (&mut self.sums, &mut self.planes);
+        y_plane.begin(to_width, to_height, 16);
+        for y in 0..to_height {
+            light.clear();
+            light.resize(to_width, 0);
+            for from in 0..by {
+                for (sum, pixels) in light.iter_mut().zip(row(y * by + from).chunks_exact(by * 2)) {
+                    *sum += pixels.as_chunks::<2>().0.iter().map(|[_, y]| u32::from(*y)).sum::<u32>();
+                }
+            }
+            y_plane.push_row(light, 65536 / (by * by) as u32, &self.tones[0]);
+        }
+        y_plane.finish(16);
+        // Each colour is that of two by two pixels, of which the camera has one for every two in a row.
+        let across = width / 2 / by;
+        for plane in [&mut *u_plane, &mut *v_plane] {
+            plane.begin(to_width.div_ceil(2), to_height.div_ceil(2), 8);
+        }
+        for y in 0..to_height.div_ceil(2) {
+            colour.clear();
+            colour.resize(across * 2, 0);
+            let (u_sums, v_sums) = colour.split_at_mut(across);
+            for from in 0..by * 2 {
+                for ((u, v), pixels) in u_sums.iter_mut().zip(&mut *v_sums).zip(row(y * by * 2 + from).chunks_exact(by * 4)) {
+                    for pair in pixels.as_chunks::<4>().0 {
+                        *u += u32::from(pair[0]);
+                        *v += u32::from(pair[2]);
+                    }
+                }
+            }
+            let scale = 65536 / (by * by * 2) as u32;
+            u_plane.push_row(u_sums, scale, &self.tones[1]);
+            v_plane.push_row(v_sums, scale, &self.tones[1]);
+        }
+        u_plane.finish(8);
+        v_plane.finish(8);
+        (to_width, to_height)
+    }
+
+    /// The picture as JPEG, `to_width` wide or less, and its size. `out` is emptied first.
+    fn encode(&mut self, uyvy: &[u8], (width, height): (usize, usize), to_width: usize, out: &mut Vec<u8>) -> Option<(u16, u16)> {
+        if width < 2 || width % 2 != 0 || height == 0 || uyvy.len() != width * height * 2 {
+            return None;
+        }
+        let (to_width, to_height) = self.split(uyvy, (width, height), to_width.max(2));
+        let size = (u16::try_from(to_width).ok()?, u16::try_from(to_height).ok()?);
+        out.clear();
+        out.extend_from_slice(&self.head);
+        out.extend_from_slice(&size.1.to_be_bytes());
+        out.extend_from_slice(&size.0.to_be_bytes());
+        out.extend_from_slice(&self.middle);
+        let mut bits = Bits { out, waiting: 0, count: 0 };
+        let [dc, ac] = &self.codes;
+        let mut last = [0; 3];
+        for row in 0..to_height.div_ceil(16) {
+            for column in 0..to_width.div_ceil(16) {
+                for (x, y) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                    let block = self.transform(&self.planes[0].block(column * 2 + x, row * 2 + y), &self.scales[0]);
+                    bits.put_block(dc, ac, &block, &mut last[0]);
+                }
+                for plane in 1..3 {
+                    let block = self.transform(&self.planes[plane].block(column, row), &self.scales[1]);
+                    bits.put_block(dc, ac, &block, &mut last[plane]);
+                }
+            }
+        }
+        // Ones up to the end of the last byte.
+        bits.put(0x7f, 7);
+        out.extend_from_slice(&[0xff, 0xd9]);
+        Some(size)
+    }
 }
 
 // ---- The robot's commands ----
@@ -642,15 +985,20 @@ impl Commands {
 
 // ---- One connection ----
 
+/// Where Linux keeps files in memory alone. 55 MB of pictures a second would wear out a robot's flash.
+const MEMORY: &str = "/dev/shm";
+
 /// A folder of its own for the pictures: nobody else can have put a file or a link there. It goes
 /// with the driver.
 struct Folder(PathBuf);
 
 impl Folder {
     fn new(name: &str) -> std::io::Result<Self> {
-        let path = std::env::temp_dir().join(name);
-        std::fs::create_dir(&path)?;
-        Ok(Self(path))
+        let create = |parent: PathBuf| {
+            let path = parent.join(name);
+            std::fs::create_dir(&path).map(|()| Self(path))
+        };
+        create(MEMORY.into()).or_else(|_| create(std::env::temp_dir()))
     }
 }
 
@@ -698,7 +1046,79 @@ fn check_health(options: &Options, tell: SyncSender<Slow>, ended: &AtomicBool) {
     }
 }
 
-fn watch(monitor: impl Read, news: Receiver<Slow>, out: SyncSender<Message>, ended: &AtomicBool) {
+/// The poses of the last moments, to find the one that belongs to a picture.
+#[derive(Default)]
+struct PoseTrack(VecDeque<(u64, PoseSample)>);
+
+impl PoseTrack {
+    /// 0.64 s of a state that comes 50 times a second.
+    const KEPT: usize = 32;
+    /// Over a longer pause nobody knows how the head moved.
+    const GAP_MS: u64 = 100;
+
+    fn push(&mut self, at_ms: u64, pose: PoseSample) {
+        if self.0.back().is_some_and(|(last, _)| *last > at_ms) {
+            self.0.clear();
+        }
+        if self.0.len() == Self::KEPT {
+            self.0.pop_front();
+        }
+        self.0.push_back((at_ms, pose));
+    }
+
+    /// The pose at that moment, between the two around it. A moment that has only just passed the last
+    /// one gets that; for any other there is none.
+    fn at(&self, at_ms: u64) -> Option<PoseSample> {
+        let after = self.0.partition_point(|(ms, _)| *ms < at_ms);
+        let Some(&(next_ms, next)) = self.0.get(after) else {
+            return self.0.back().filter(|(last, _)| at_ms - last <= Self::GAP_MS).map(|(_, pose)| *pose);
+        };
+        if next_ms == at_ms {
+            return Some(next);
+        }
+        let (before_ms, before) = *self.0.get(after.checked_sub(1)?)?;
+        if next_ms - before_ms > Self::GAP_MS {
+            return None;
+        }
+        let part = (at_ms - before_ms) as f32 / (next_ms - before_ms) as f32;
+        let (a, b) = (before.camera.quat_wxyz, next.camera.quat_wxyz);
+        // A quaternion and its negative are the same turn: the short way round.
+        let sign = if (0..4).map(|i| a[i] * b[i]).sum::<f32>() < 0. { -1. } else { 1. };
+        let quat = between(a, b.map(|v| v * sign), part);
+        let length = quat.iter().map(|v| v * v).sum::<f32>().sqrt();
+        Some(PoseSample {
+            camera: CameraPose { position_m: between(before.camera.position_m, next.camera.position_m, part), quat_wxyz: quat.map(|v| v / length) },
+            head_rad: between(before.head_rad, next.head_rad, part),
+        })
+    }
+}
+
+fn between<const N: usize>(a: [f32; N], b: [f32; N], part: f32) -> [f32; N] {
+    std::array::from_fn(|i| a[i] + (b[i] - a[i]) * part)
+}
+
+/// The poses of the last moments, on the clock that began with the connection.
+struct Poses {
+    began: Instant,
+    /// Held for the time of a push or a look, by two threads that may both wait.
+    track: Mutex<PoseTrack>,
+}
+
+impl Poses {
+    fn now_ms(&self) -> u64 {
+        self.began.elapsed().as_millis() as u64
+    }
+
+    fn push(&self, pose: PoseSample) {
+        self.track.lock().unwrap_or_else(PoisonError::into_inner).push(self.now_ms(), pose);
+    }
+
+    fn stamp(&self, timestamp_ms: u64) -> FrameStamp {
+        FrameStamp { timestamp_ms, pose: self.track.lock().unwrap_or_else(PoisonError::into_inner).at(timestamp_ms), tof: None }
+    }
+}
+
+fn watch(monitor: impl Read, news: Receiver<Slow>, poses: &Poses, out: SyncSender<Message>, ended: &AtomicBool) {
     let _ending = Ending(ended);
     let mut slow = Slow::default();
     for line in BufReader::new(monitor).lines() {
@@ -706,15 +1126,53 @@ fn watch(monitor: impl Read, news: Receiver<Slow>, out: SyncSender<Message>, end
         slow = news.try_recv().unwrap_or(slow);
         // A client that reads too slowly misses states; the next one is newer.
         if let Some(state) = read_state(&line, &slow) {
+            if let Some(pose) = read_pose(&line, &state) {
+                poses.push(pose);
+            }
             let _ = out.try_send(Message::State(state));
         }
     }
 }
 
-fn film(options: &Options, file: &Path, asked: Receiver<()>, out: SyncSender<Message>, ended: &AtomicBool) {
-    while asked.recv().is_ok() {
-        let answer = take_picture(options, file, ended).map_or(Message::Refused(kind::REQUEST_CAMERA), Message::Camera);
-        if out.send(answer).is_err() {
+/// What a driver asks the camera for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Want {
+    /// A small picture without compression.
+    Raw,
+    Video,
+}
+
+/// Answers each wish with one picture. While one is made into JPEG, `robotctl` fetches the next, if that is
+/// asked for already.
+fn film(options: &Options, folder: &Path, poses: &Poses, asked: Receiver<Want>, out: SyncSender<Message>, ended: &AtomicBool) {
+    let files = ["a.uyvy", "b.uyvy"].map(|name| folder.join(name));
+    let mut turn = 0;
+    let mut fetch = |want: Want| {
+        turn ^= 1;
+        let file = &files[turn];
+        let answer = file.to_str().and_then(|name| Asked::start(options.robotctl(&["frame", "--output", name])));
+        (want, answer, file)
+    };
+    let (mut uyvy, mut jpeg, mut encoder) = (Vec::new(), Vec::new(), Jpeg::new(VIDEO_QUALITY));
+    let mut next = None;
+    while let Some((want, answer, file)) = next.take().or_else(|| asked.recv().ok().map(&mut fetch)) {
+        let answer = answer.and_then(|answer| answer.answer(REST, ended)).filter(|output| output.status.success());
+        // The camera's own time is not told; this is a few ms after it.
+        let taken_ms = poses.now_ms();
+        let size = answer.and_then(|output| {
+            uyvy.clear();
+            File::open(file).and_then(|mut file| file.read_to_end(&mut uyvy)).ok()?;
+            picture_size(&String::from_utf8_lossy(&output.stderr), uyvy.len())
+        });
+        next = asked.try_recv().ok().map(&mut fetch);
+        let message = match want {
+            Want::Raw => size.and_then(|size| shrink_uyvy(&uyvy, size, PICTURE_WIDTH)).map_or(Message::Refused(kind::REQUEST_CAMERA), Message::Camera),
+            // Its pose is looked up last, when the states on both sides of its moment are here.
+            Want::Video => size.and_then(|size| encoder.encode(&uyvy, size, VIDEO_WIDTH, &mut jpeg)).map_or(Message::Refused(kind::REQUEST_VIDEO), |(width, height)| {
+                Message::Video(VideoFrame { width, height, stamp: poses.stamp(taken_ms), jpeg: jpeg.clone() })
+            }),
+        };
+        if out.send(message).is_err() {
             break;
         }
     }
@@ -726,21 +1184,22 @@ fn serve(commands: &mut Commands, folder: &str, stream: TcpStream) -> std::io::R
     stream.set_nonblocking(true)?;
     let options = commands.options.clone();
     let folder = Folder::new(folder)?;
-    let file = folder.0.join("frame.uyvy");
+    let poses = Poses { began: Instant::now(), track: Mutex::default() };
     let ended = AtomicBool::new(false);
     let result = std::thread::scope(|scope| {
         let _ending = Ending(&ended);
         let mut monitor = Reaped(options.robotctl(&["monitor", "--json", "--hz", "50"]).stdout(Stdio::piped()).spawn()?);
         let (send, messages) = sync_channel(8);
-        let (ask, asked) = sync_channel(1);
+        // As many as a driver may ask for at a time.
+        let (ask, asked) = sync_channel(2);
         let (tell, news) = sync_channel(1);
-        let (options, file, ended) = (&options, &file, &ended);
+        let (options, folder, poses, ended) = (&options, &folder.0, &poses, &ended);
         if let Some(lines) = monitor.0.stdout.take() {
             let send = send.clone();
-            scope.spawn(move || watch(lines, news, send, ended));
+            scope.spawn(move || watch(lines, news, poses, send, ended));
         }
         scope.spawn(move || check_health(options, tell, ended));
-        scope.spawn(move || film(options, file, asked, send, ended));
+        scope.spawn(move || film(options, folder, poses, asked, send, ended));
         // What it took goes before the threads are waited for: that is what ends them.
         talk(commands, stream, messages, ask, ended)
     });
@@ -748,7 +1207,7 @@ fn serve(commands: &mut Commands, folder: &str, stream: TcpStream) -> std::io::R
     result
 }
 
-fn talk(commands: &mut Commands, mut stream: TcpStream, messages: Receiver<Message>, ask: SyncSender<()>, ended: &AtomicBool) -> std::io::Result<()> {
+fn talk(commands: &mut Commands, mut stream: TcpStream, messages: Receiver<Message>, ask: SyncSender<Want>, ended: &AtomicBool) -> std::io::Result<()> {
     let (mut reader, mut input, mut out) = (FrameReader::default(), vec![0; 64 * 1024], Outbox::default());
     let mut taken = Instant::now();
     while !ended.load(Ordering::Acquire) {
@@ -758,7 +1217,8 @@ fn talk(commands: &mut Commands, mut stream: TcpStream, messages: Receiver<Messa
         };
         while let Some(message) = reader.next().map_err(|error| std::io::Error::other(error.to_string()))? {
             match message {
-                Message::RequestCamera => _ = ask.try_send(()),
+                Message::RequestCamera => _ = ask.try_send(Want::Raw),
+                Message::RequestVideo => _ = ask.try_send(Want::Video),
                 message => commands.take(message, &mut out),
             }
         }
@@ -961,6 +1421,113 @@ camera    29.9 fps, 1280x720 UYVY, 11 dropped — no viewer
         assert_eq!(shrink_uyvy(&[128, 16, 128, 235], (2, 1), 320).unwrap().width, 2);
     }
 
+    /// The picture that a JPEG holds, as RGB.
+    fn decoded(jpeg: &[u8], size: (u16, u16)) -> Vec<u8> {
+        use makepad_widgets::makepad_zune_jpeg::{makepad_zune_core::bytestream::ZCursor, JpegDecoder};
+        let mut decoder = JpegDecoder::new(ZCursor::new(jpeg));
+        let rgb = decoder.decode().unwrap();
+        assert_eq!(decoder.dimensions(), Some((size.0.into(), size.1.into())));
+        rgb
+    }
+
+    #[test]
+    fn a_picture_of_the_video_is_small_and_looks_the_same() {
+        // Soft light and colours over a fine grain, as a camera sees them.
+        let (width, height) = (1280, 720);
+        let mut seed = 1u32;
+        let mut uyvy = Vec::with_capacity(width * height * 2);
+        for y in 0..height {
+            for x in 0..width {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let (across, down) = (x as f32 / 90., y as f32 / 70.);
+                let colour = if x % 2 == 0 { across.sin() * 60. } else { down.cos() * 60. };
+                let light = 120. + 60. * (across + down).sin() + if (x / 160 + y / 120) % 2 == 0 { 25. } else { 0. } + (seed >> 24) as f32 / 32.;
+                uyvy.extend([(128. + colour) as u8, light as u8]);
+            }
+        }
+        let (mut encoder, mut jpeg) = (Jpeg::new(VIDEO_QUALITY), Vec::new());
+        let size = encoder.encode(&uyvy, (width, height), VIDEO_WIDTH, &mut jpeg).unwrap();
+        assert_eq!(size, (640, 360));
+        assert!((10_000..80_000).contains(&jpeg.len()), "{} bytes", jpeg.len());
+        let (got, want) = (decoded(&jpeg, size), shrink_uyvy(&uyvy, (width, height), VIDEO_WIDTH).unwrap().rgb);
+        let square: f64 = got.iter().zip(&want).map(|(a, b)| (f64::from(*a) - f64::from(*b)).powi(2)).sum();
+        let noise = (square / want.len() as f64).sqrt();
+        assert!(noise < 4., "off by {noise} of 255");
+        // The buffers are used again, for the same bytes.
+        let (first, room) = (jpeg.clone(), jpeg.capacity());
+        encoder.encode(&uyvy, (width, height), VIDEO_WIDTH, &mut jpeg).unwrap();
+        assert!(jpeg == first && jpeg.capacity() == room);
+    }
+
+    #[test]
+    fn any_size_and_any_noise_is_a_whole_jpeg() {
+        let mut encoder = Jpeg::new(100);
+        let mut jpeg = Vec::new();
+        for (width, height, to_width, want) in [(2, 1, 640, (2, 1)), (18, 17, 640, (18, 17)), (1282, 3, 640, (427, 1)), (640, 480, 640, (640, 480)), (64, 48, 33, (32, 24)), (1300, 1, 640, (433, 1))] {
+            // The hardest there is: every byte at one end or the other.
+            let mut seed = 7u32;
+            let uyvy: Vec<u8> = (0..width * height * 2).map(|_| { seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); if seed >> 31 == 0 { 0 } else { 255 } }).collect();
+            assert_eq!(encoder.encode(&uyvy, (width, height), to_width, &mut jpeg), Some(want));
+            assert!(jpeg.starts_with(&[0xff, 0xd8]) && jpeg.ends_with(&[0xff, 0xd9]));
+            decoded(&jpeg, want);
+        }
+        // One colour is that colour to the last corner.
+        let red = [90, 82, 240, 82].repeat(9 * 35);
+        encoder.encode(&red, (18, 35), 640, &mut jpeg).unwrap();
+        assert!(decoded(&jpeg, (18, 35)).as_chunks::<3>().0.iter().all(|[r, g, b]| *r > 250 && *g < 5 && *b < 5));
+        for (bytes, size) in [(4, (2, 2)), (0, (0, 0)), (6, (3, 1)), (0, (2, 0))] {
+            assert_eq!(encoder.encode(&vec![0; bytes], size, 640, &mut jpeg), None, "{size:?}");
+        }
+    }
+
+    #[test]
+    fn the_camera_is_placed_by_the_torso_and_odometry() {
+        // It lies on its left side, turned a quarter to the left; the camera is 0.1 m over the torso and looks ahead.
+        let half = 0.5f32.sqrt();
+        let state = RobotState { quat_wxyz: turned([half, 0., 0., half], [half, -half, 0., 0.]), position_m: [1., 2., 0.05], joints_rad: std::array::from_fn(|i| i as f32), ..Default::default() };
+        let line = r#"{"params":{"frames":{"camera":{"pos":[0,0,0.1],"quat":[1,0,0,0]}},"odom":{"position":[1,2,0.05]}}}"#;
+        let pose = read_pose(line, &state).unwrap();
+        // Its up is the torso's left, which after the quarter points back along x.
+        let near = |got: &[f32], want: &[f32]| got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-5);
+        assert!(near(&pose.camera.position_m, &[0.9, 2., 0.05]), "{pose:?}");
+        assert!(near(&pose.camera.quat_wxyz, &state.quat_wxyz));
+        assert_eq!(pose.head_rad, [10., 11., 12., 13.]);
+        for broken in ["{}", &line.replace("camera", "eye"), &line.replace("odom", "o"), &line.replace("[1,0,0,0]", "[0,0,0,0]")] {
+            assert_eq!(read_pose(broken, &state), None);
+        }
+    }
+
+    /// The camera at `x`, turned by `yaw`.
+    fn sample(x: f32, yaw: f32) -> PoseSample {
+        PoseSample { camera: CameraPose { position_m: [x, 0., 0.2], quat_wxyz: [(yaw / 2.).cos(), 0., 0., (yaw / 2.).sin()] }, head_rad: [0., 0., yaw, 0.] }
+    }
+
+    #[test]
+    fn a_picture_gets_the_pose_of_its_own_moment() {
+        let mut track = PoseTrack::default();
+        assert_eq!(track.at(0), None);
+        for i in 0..100u64 {
+            // Turning by 3 rad/s. The quaternion changes its sign now and then, which means nothing.
+            let mut pose = sample(i as f32 * 0.01, i as f32 * 0.06);
+            if i % 3 == 0 {
+                pose.camera.quat_wxyz = pose.camera.quat_wxyz.map(|v| -v);
+            }
+            track.push(1000 + i * 20, pose);
+        }
+        for (at, step) in [(2980, 99.), (2950, 97.5), (2965, 98.25), (2985, 99.)] {
+            let (got, want) = (track.at(at).unwrap(), sample(step * 0.01, step * 0.06));
+            let same = (0..4).map(|i| got.camera.quat_wxyz[i] * want.camera.quat_wxyz[i]).sum::<f32>().abs();
+            assert!((same - 1.).abs() < 1e-5, "{at}: {got:?}");
+            assert!((got.camera.position_m[0] - want.camera.position_m[0]).abs() < 1e-5 && (got.head_rad[2] - want.head_rad[2]).abs() < 1e-4, "{at}");
+        }
+        assert_eq!([track.at(1000), track.at(2340 - 1), track.at(2980 + 101)], [None; 3], "forgotten, and not yet known");
+        // The robot told nothing for a while, and then its clock began anew.
+        track.push(4000, sample(0., 0.));
+        assert_eq!((track.at(3500), track.at(4000)), (None, Some(sample(0., 0.))));
+        track.push(10, sample(1., 0.));
+        assert_eq!((track.at(4000), track.at(10)), (None, Some(sample(1., 0.))));
+    }
+
     #[test]
     fn only_what_robotctl_can_do_is_passed_on() {
         assert_eq!(words(&Message::EStop).unwrap(), ["robot", "relax"]);
@@ -997,7 +1564,7 @@ case "$1 $2" in
 "monitor --json") while :; do
     limp=false; if [ -e limp ]; then limp=true; fi
     speed=0; if [ -e walks ]; then speed=0.1; fi
-    echo '{"method":"robot.state","params":{"imu":{"gyro":[0,0,0],"quat":[1,0,0,0]},"joints":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"loop":{"hz":50,"missed":0},"move":{"applied":['$speed',0,0]},"policy":"stand","safety":{"limp":'$limp'}}}'
+    echo '{"method":"robot.state","params":{"imu":{"gyro":[0,0,0],"quat":[1,0,0,0]},"joints":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"loop":{"hz":50,"missed":0},"move":{"applied":['$speed',0,0]},"frames":{"camera":{"pos":[0,0,0.1],"quat":[1,0,0,0]}},"odom":{"position":[1,2,0]},"policy":"stand","safety":{"limp":'$limp'}}}'
     sleep 0.02
 done;;
 "robot enable") echo enable >> asked; exec sleep 20;;
@@ -1041,7 +1608,7 @@ esac
                 let found = Command::new("/bin/sh").args(["-c", &format!("kill -0 {pid}")]).stderr(Stdio::null()).status().unwrap();
                 assert!(!found.success(), "process {pid} is left");
             }
-            assert!(!std::env::temp_dir().join(&self.pictures).exists());
+            assert!([MEMORY.into(), std::env::temp_dir()].iter().all(|parent: &PathBuf| !parent.join(&self.pictures).exists()));
         }
     }
 
@@ -1059,7 +1626,7 @@ esac
             std::io::Write::write_all(&mut self.stream, &out).unwrap();
         }
 
-        fn hear(&mut self, wanted: impl Fn(&Message) -> bool) {
+        fn hear(&mut self, mut wanted: impl FnMut(&Message) -> bool) {
             let mut input = [0; 4096];
             loop {
                 while let Some(message) = self.reader.next().unwrap() {
@@ -1117,6 +1684,34 @@ esac
             stand.wait_asked("init init enable ");
         });
         assert!(!commands.estopped);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_driver_gets_video_or_raw_pictures_from_the_same_robotctl() {
+        let (stand, mut commands) = Stand::new("video");
+        stand.serve(&mut commands, |driver| {
+            driver.hear(|message| matches!(message, Message::State(state) if state.streams_video));
+            // Two at a time, as a driver keeps them on their way, and one of the old kind between.
+            let mut last = 0;
+            for _ in 0..3 {
+                [Message::RequestVideo, Message::RequestVideo].into_iter().for_each(|message| driver.say(message));
+                for _ in 0..2 {
+                    driver.hear(|message| {
+                        let Message::Video(frame) = message else { return false };
+                        assert_eq!((frame.width, frame.height), (2, 1));
+                        decoded(&frame.jpeg, (2, 1));
+                        let pose = frame.stamp.pose.unwrap();
+                        assert_eq!((pose.camera.position_m, pose.camera.quat_wxyz), ([1., 2., 0.1], [1., 0., 0., 0.]));
+                        assert!(frame.stamp.timestamp_ms >= last, "the newer one comes later");
+                        last = frame.stamp.timestamp_ms;
+                        true
+                    });
+                }
+                driver.say(Message::RequestCamera);
+                driver.hear(|message| matches!(message, Message::Camera(frame) if (frame.width, frame.height) == (2, 1)));
+            }
+        });
     }
 
     #[cfg(unix)]

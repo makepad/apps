@@ -1,0 +1,353 @@
+//! One picture for all who look: each is decoded once, away from the screen, and everybody takes the
+//! newest whenever they are ready. Whoever is slow misses pictures and never sees old ones; nobody
+//! waits for anybody.
+//!
+//! Cost: one decode a picture, and for each who looks a copy of an [`Arc`]. The pixels' buffers are used
+//! again once nobody holds them.
+use crate::daemon::tof::{place, HEAD_LINK};
+use crate::link::{CameraFrame, CameraPose, FrameStamp, PoseSample, TofFrame, VideoFrame};
+use crate::types::{DuckSnapshot, TOF_NO_TARGET};
+use fab_microduck::sim::LinkPose;
+use makepad_widgets::makepad_zune_jpeg::makepad_zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
+use makepad_widgets::makepad_zune_jpeg::JpegDecoder;
+use makepad_widgets::*;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex, PoisonError};
+
+/// A picture, three bytes a pixel, rows packed, and when and from where it was taken.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StampedFrame {
+    /// Counts the pictures of a router, from 1.
+    pub seq: u64,
+    pub width: usize,
+    pub height: usize,
+    pub rgb: Vec<u8>,
+    pub stamp: FrameStamp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FrameError {
+    /// The bytes do not fit the size it came with.
+    WrongSize,
+    /// More pixels than any camera here has.
+    TooLarge,
+    Jpeg(String),
+}
+
+/// A few hundred bytes of JPEG can claim gigabytes of pixels. This is a 4K picture.
+const MOST_PIXELS: usize = 3840 * 2160;
+/// Buffers kept to be used again: the newest picture, and one for each of three who still look at another.
+const KEPT: usize = 4;
+
+#[derive(Default)]
+struct Newest {
+    /// The picture's number, to see without the lock that there is nothing new.
+    seq: AtomicU64,
+    /// Held only to exchange or to copy the [`Arc`], and only ever tried for while pictures come.
+    frame: Mutex<Option<Arc<StampedFrame>>>,
+}
+
+/// Where pictures come in. It belongs to the thread that decodes.
+#[derive(Default)]
+pub struct FrameRouter {
+    newest: Arc<Newest>,
+    count: u64,
+    /// Oldest first.
+    kept: Vec<Arc<StampedFrame>>,
+}
+
+impl FrameRouter {
+    /// Another one who looks. They may be cloned and sent to any thread, also while pictures come.
+    pub fn subscribe(&self) -> FrameSubscription {
+        FrameSubscription { newest: self.newest.clone(), seen: 0 }
+    }
+
+    /// A buffer that nobody looks at any more.
+    fn blank(&mut self) -> Arc<StampedFrame> {
+        match self.kept.iter_mut().position(|frame| Arc::get_mut(frame).is_some()) {
+            Some(free) => self.kept.remove(free),
+            None => Arc::default(),
+        }
+    }
+
+    /// Fills a buffer and hands it to everybody.
+    fn publish(&mut self, stamp: FrameStamp, (width, height): (usize, usize), fill: impl FnOnce(&mut Vec<u8>) -> Result<(), FrameError>) -> Result<(), FrameError> {
+        let mut shared = self.blank();
+        // Nobody else has it, so nothing is copied.
+        let frame = Arc::make_mut(&mut shared);
+        let filled = fill(&mut frame.rgb);
+        if filled.is_ok() {
+            (frame.seq, frame.width, frame.height, frame.stamp) = (self.count + 1, width, height, stamp);
+            // If one who looks holds the lock this very moment, they miss this picture; the next one follows.
+            if let Ok(mut newest) = self.newest.frame.try_lock() {
+                *newest = Some(shared.clone());
+                self.count += 1;
+                self.newest.seq.store(self.count, Ordering::Release);
+            }
+        }
+        self.kept.push(shared);
+        if self.kept.len() > KEPT {
+            self.kept.remove(0);
+        }
+        filled
+    }
+
+    pub fn publish_video(&mut self, video: &VideoFrame) -> Result<(), FrameError> {
+        let size = (usize::from(video.width), usize::from(video.height));
+        self.publish(video.stamp, size, |rgb| decode(&video.jpeg, size, rgb))
+    }
+
+    /// A picture that came without compression, from a duck that streams no video.
+    pub fn publish_raw(&mut self, frame: &CameraFrame, stamp: FrameStamp) -> Result<(), FrameError> {
+        if !frame.is_whole() {
+            return Err(FrameError::WrongSize);
+        }
+        self.publish(stamp, (usize::from(frame.width), usize::from(frame.height)), |rgb| {
+            rgb.clear();
+            rgb.extend_from_slice(&frame.rgb);
+            Ok(())
+        })
+    }
+
+    /// The duck is gone, and with it what it saw last.
+    pub fn forget(&mut self) {
+        *self.newest.frame.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
+
+fn decode(jpeg: &[u8], (width, height): (usize, usize), rgb: &mut Vec<u8>) -> Result<(), FrameError> {
+    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(jpeg), options);
+    decoder.decode_headers().map_err(|e| FrameError::Jpeg(format!("{e:?}")))?;
+    if decoder.dimensions() != Some((width, height)) {
+        return Err(FrameError::WrongSize);
+    }
+    if width * height > MOST_PIXELS {
+        return Err(FrameError::TooLarge);
+    }
+    rgb.resize(width * height * 3, 0);
+    decoder.decode_into(rgb).map_err(|e| FrameError::Jpeg(format!("{e:?}")))
+}
+
+/// One who looks at the pictures of a [`FrameRouter`].
+#[derive(Clone)]
+pub struct FrameSubscription {
+    newest: Arc<Newest>,
+    seen: u64,
+}
+
+impl FrameSubscription {
+    /// The newest picture, if it was not taken from here before. It never waits: in the moment in which
+    /// the pictures are exchanged there is none, and it is there at the next call.
+    pub fn take(&mut self) -> Option<Arc<StampedFrame>> {
+        if self.newest.seq.load(Ordering::Acquire) == self.seen {
+            return None;
+        }
+        let frame = self.newest.frame.try_lock().ok()?.clone()?;
+        self.seen = frame.seq;
+        Some(frame)
+    }
+}
+
+/// What the link hands to the thread that decodes.
+pub enum Arrived {
+    Video(VideoFrame),
+    Raw(CameraFrame, FrameStamp),
+    /// The duck is gone.
+    Gone,
+}
+
+/// Decodes until the other end is dropped, and calls `published` after each picture. Of what came
+/// while it was busy only the last counts.
+pub fn run(mut router: FrameRouter, arrivals: Receiver<Arrived>, published: impl Fn()) {
+    let mut fails = false;
+    while let Ok(first) = arrivals.recv() {
+        let result = match arrivals.try_iter().last().unwrap_or(first) {
+            Arrived::Video(video) => router.publish_video(&video),
+            Arrived::Raw(frame, stamp) => router.publish_raw(&frame, stamp),
+            Arrived::Gone => {
+                router.forget();
+                Ok(())
+            }
+        };
+        match &result {
+            Ok(()) => published(),
+            // Once, not 30 times a second.
+            Err(e) if !fails => log!("duck: a picture is left out: {e:?}"),
+            Err(_) => {}
+        }
+        fails = result.is_err();
+    }
+}
+
+/// Where the stock robot's camera sits in the head link's frame, m. It looks along that frame's -z.
+const CAMERA_M: [f64; 3] = [0., -0.0156, -0.0584];
+
+/// Where the stock robot's camera is when its head is there.
+pub fn stock_camera(head: &LinkPose) -> CameraPose {
+    let [w, x, y, z] = head.quat;
+    // Half a turn about the head's y.
+    CameraPose { position_m: place(head, CAMERA_M).map(|v| v as f32), quat_wxyz: [-y, -z, w, x].map(|v| v as f32) }
+}
+
+/// The stamp for a picture that came without one: how the duck was last known to be.
+pub fn stamp_from(duck: &DuckSnapshot, timestamp_ms: u64) -> FrameStamp {
+    let has_tof = duck.tof_status.iter().any(|status| *status != TOF_NO_TARGET);
+    FrameStamp {
+        timestamp_ms,
+        // The drawn duck's head has other axes.
+        pose: duck.is_stock_body.then(|| PoseSample { camera: stock_camera(&duck.link_poses[HEAD_LINK]), head_rad: std::array::from_fn(|i| duck.servo_health[10 + i].angle_rad) }),
+        tof: has_tof.then_some(TofFrame { dist_mm: duck.tof_dist_mm, status: duck.tof_status }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_alloc::measured;
+    use crate::types::DuckSource;
+    use std::sync::mpsc::sync_channel;
+
+    fn raw(shade: u8) -> CameraFrame {
+        CameraFrame { width: 4, height: 2, rgb: vec![shade; 24] }
+    }
+
+    fn at(timestamp_ms: u64) -> FrameStamp {
+        FrameStamp { timestamp_ms, ..Default::default() }
+    }
+
+    #[test]
+    fn everybody_gets_the_same_picture_once_and_the_slow_only_the_newest() {
+        let mut router = FrameRouter::default();
+        let (mut screen, mut slam) = (router.subscribe(), router.subscribe());
+        assert!(screen.take().is_none());
+        let mut seen = 0;
+        for i in 1..=30 {
+            router.publish_raw(&raw(i), at(u64::from(i) * 33)).unwrap();
+            let frame = screen.take().unwrap();
+            assert_eq!((frame.seq, frame.stamp.timestamp_ms, frame.rgb[0]), (u64::from(i), u64::from(i) * 33, i));
+            assert!(screen.take().is_none(), "once");
+            // It thinks for ten pictures about one.
+            if i % 10 == 0 {
+                let mine = slam.take().unwrap();
+                assert!(Arc::ptr_eq(&mine, &frame) && slam.take().is_none(), "the newest, and no queue behind it");
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, 3);
+        let mut late = router.subscribe();
+        assert_eq!(late.take().unwrap().seq, 30);
+        router.forget();
+        assert!(router.subscribe().take().is_none() && late.take().is_none());
+        router.publish_raw(&raw(9), at(0)).unwrap();
+        assert_eq!(late.take().unwrap().seq, 31);
+    }
+
+    #[test]
+    fn a_stream_allocates_nothing_and_never_writes_into_a_picture_in_use() {
+        let mut router = FrameRouter::default();
+        let mut screen = router.subscribe();
+        router.publish_raw(&raw(1), at(1)).unwrap();
+        let held = screen.take().unwrap();
+        (2..5).for_each(|i| router.publish_raw(&raw(i), at(0)).unwrap());
+        let next = raw(7);
+        let allocations = measured(|| {
+            for i in 0..100 {
+                router.publish_raw(&next, at(i)).unwrap();
+                assert_eq!(screen.take().unwrap().rgb[0], 7);
+            }
+        });
+        assert_eq!(allocations, 0);
+        assert!(held.rgb.iter().all(|v| *v == 1) && held.stamp.timestamp_ms == 1);
+        // One who collects pictures keeps them, and the router does not.
+        let album: Vec<_> = (0..20).map(|i| { router.publish_raw(&raw(i), at(0)).unwrap(); screen.take().unwrap() }).collect();
+        assert!(album.iter().zip(0..).all(|(frame, i)| frame.rgb[0] == i) && router.kept.len() <= KEPT);
+    }
+
+    #[test]
+    fn nobody_waits_for_one_who_holds_the_lock() {
+        let mut router = FrameRouter::default();
+        let mut screen = router.subscribe();
+        router.publish_raw(&raw(1), at(1)).unwrap();
+        let newest = router.newest.clone();
+        let lock = newest.frame.lock().unwrap();
+        assert!(screen.take().is_none());
+        router.publish_raw(&raw(2), at(2)).unwrap();
+        drop(lock);
+        assert_eq!(screen.take().unwrap().stamp.timestamp_ms, 1);
+        router.publish_raw(&raw(3), at(3)).unwrap();
+        assert_eq!(screen.take().unwrap().stamp.timestamp_ms, 3);
+    }
+
+    /// 16x16 pixels of one grey, as JPEG: every difference is zero, and zero is the only thing its codes know.
+    fn grey() -> Vec<u8> {
+        let mut out = vec![0xff, 0xd8, 0xff, 0xdb, 0, 67, 0];
+        out.extend([1; 64]);
+        out.extend([0xff, 0xc0, 0, 11, 8, 0, 16, 0, 16, 1, 1, 0x11, 0]);
+        for class in [0, 0x10] {
+            out.extend([0xff, 0xc4, 0, 20, class, 1]);
+            out.extend([0; 16]);
+        }
+        out.extend([0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0, 0, 0xff, 0xd9]);
+        out
+    }
+
+    #[test]
+    fn a_video_picture_is_decoded_and_a_broken_one_leaves_the_last() {
+        let (send, arrivals) = sync_channel(2);
+        let router = FrameRouter::default();
+        let mut screen = router.subscribe();
+        let (tell, told) = sync_channel(8);
+        let thread = std::thread::spawn(move || run(router, arrivals, move || tell.send(()).unwrap()));
+        let video = |width, jpeg: &[u8], ms| Arrived::Video(VideoFrame { width, height: 16, stamp: at(ms), jpeg: jpeg.to_vec() });
+        send.send(video(16, &grey(), 5)).unwrap();
+        told.recv().unwrap();
+        let frame = screen.take().unwrap();
+        assert_eq!((frame.width, frame.height, frame.rgb.len(), frame.stamp.timestamp_ms), (16, 16, 768, 5));
+        assert!(frame.rgb.iter().all(|v| v.abs_diff(128) <= 1), "{:?}", &frame.rgb[..3]);
+        // Another size than announced, and no picture at all.
+        send.send(video(17, &grey(), 6)).unwrap();
+        send.send(video(16, &[0xff, 0xd8, 0xff, 0xd9], 7)).unwrap();
+        send.send(Arrived::Raw(raw(3), at(8))).unwrap();
+        told.recv().unwrap();
+        assert_eq!(screen.take().unwrap().stamp.timestamp_ms, 8);
+        send.send(Arrived::Gone).unwrap();
+        told.recv().unwrap();
+        assert!(screen.take().is_none());
+        drop(send);
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn a_small_file_does_not_become_gigabytes() {
+        let mut huge = grey();
+        let size = huge.windows(4).position(|bytes| bytes == [0, 16, 0, 16]).unwrap();
+        huge[size..size + 4].fill(0x3f);
+        let mut router = FrameRouter::default();
+        let video = VideoFrame { width: 0x3f3f, height: 0x3f3f, stamp: at(0), jpeg: huge };
+        assert_eq!(router.publish_video(&video), Err(FrameError::TooLarge));
+        assert_eq!(router.kept[0].rgb.capacity(), 0);
+        assert_eq!(router.publish_raw(&CameraFrame { width: 2, height: 2, rgb: vec![0; 11] }, at(0)), Err(FrameError::WrongSize));
+    }
+
+    /// The head link and the camera in the torso's frame, as a robot told them.
+    #[test]
+    fn the_stock_camera_is_where_the_robot_has_it() {
+        let head = LinkPose { pos: [-0.016313, 0.013052, 0.099342], quat: [0.710273, -0.612783, 0.071558, -0.338952] };
+        let camera = stock_camera(&head);
+        let (pos, quat) = ([-0.052652, -0.035252, 0.099735], [-0.071558, 0.338952, 0.710273, -0.612783]);
+        assert!((0..3).all(|i| (camera.position_m[i] - pos[i]).abs() < 1e-4), "{camera:?}");
+        assert!((0..4).all(|i| (camera.quat_wxyz[i] - quat[i]).abs() < 1e-5), "{camera:?}");
+
+        let mut duck = DuckSnapshot::new(DuckSource::LiveLink);
+        duck.link_poses[HEAD_LINK] = head;
+        duck.servo_health[12].angle_rad = 0.4;
+        let stamp = stamp_from(&duck, 9);
+        assert_eq!((stamp.timestamp_ms, stamp.tof), (9, None), "it told of no depth sensor");
+        assert_eq!(stamp.pose, Some(PoseSample { camera, head_rad: [0., 0., 0.4, 0.] }));
+        duck.tof_status[3] = 5;
+        assert!(stamp_from(&duck, 9).tof.is_some_and(|tof| tof.status[3] == 5));
+        assert_eq!(stamp_from(&DuckSnapshot::new(DuckSource::Sim), 0).pose, None);
+    }
+}

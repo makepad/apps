@@ -37,13 +37,44 @@ impl Call {
 }
 
 /// The robot's microphone, samples a second.
-const MIC_RATE: f32 = 16_000.;
+pub const MIC_RATE: f32 = 16_000.;
 /// Loudness is measured 50 times a second, as often as the beak moves.
 const LEVEL_HZ: f32 = 50.;
 /// Speech waits for the audio thread at this rate, samples a second.
 pub const SPEECH_RATE: u32 = 24_000;
 /// Speech handed over ahead of its playing, s: longer than any pause between two frames.
 const SPEECH_AHEAD_S: usize = 2;
+
+/// How loud a sound is, RMS from 0 to 1, for a meter: up at once, down by and by. One thread hears,
+/// any other reads.
+#[derive(Clone, Default)]
+pub struct Meter(Arc<AtomicU32>);
+
+impl Meter {
+    /// The time in which it falls to a third, s, and what is as good as silence.
+    const FALL_S: f32 = 0.15;
+    const SILENCE: f32 = 1e-4;
+
+    /// Takes the loudness of the last `seconds`.
+    pub fn hear(&self, rms: f32, seconds: f32) {
+        // First, as a number that is none loses against it.
+        let now = (self.rms() * (-seconds / Self::FALL_S).exp()).max(rms).min(1.);
+        self.0.store(if now > Self::SILENCE { now.to_bits() } else { 0 }, Ordering::Relaxed);
+    }
+
+    pub fn rms(&self) -> f32 {
+        f32::from_bits(self.0.load(Ordering::Relaxed))
+    }
+
+    pub fn clear(&self) {
+        self.0.store(0, Ordering::Relaxed);
+    }
+}
+
+pub fn rms(samples: impl Iterator<Item = f32>) -> f32 {
+    let (sum, count) = samples.fold((0., 0), |(sum, count), v| (sum + v * v, count + 1));
+    (sum / count.max(1) as f32).sqrt()
+}
 
 /// The screen's side.
 pub struct Voice {
@@ -55,6 +86,8 @@ pub struct Voice {
     marks: Arc<SpeechMarks>,
     /// How loud the voice is now, f32 bits from 0 to 1.
     pub level: Arc<AtomicU32>,
+    /// The calls and the speech, without the microphone.
+    pub meter: Meter,
 }
 
 /// How far the speech is, both counted in samples since the start.
@@ -70,10 +103,10 @@ impl Voice {
     pub fn new() -> (Self, Synth) {
         let ((calls, called), (mic, heard)) = (ring(8), ring(MIC_RATE as usize / 2));
         let (speech, said) = ring(SPEECH_RATE as usize * SPEECH_AHEAD_S);
-        let (level, marks) = (Arc::new(AtomicU32::new(0)), Arc::new(SpeechMarks::default()));
+        let (level, marks, meter) = (Arc::new(AtomicU32::new(0)), Arc::new(SpeechMarks::default()), Meter::default());
         let speaking = Speech { ring: said, marks: marks.clone(), popped: 0, resampler: Resampler::default() };
-        let synth = Synth { calls: called, mic: heard, speech: speaking, level: level.clone(), call: None, phase: 0., body: [Resonance::default(); 2], mic_at: 0., mic_now: 0., mic_next: 0., sum: 0., summed: 0 };
-        (Self { calls, mic, speech, spoken: 0, marks, level }, synth)
+        let synth = Synth { calls: called, mic: heard, speech: speaking, level: level.clone(), meter: meter.clone(), call: None, phase: 0., body: [Resonance::default(); 2], mic_at: 0., mic_now: 0., mic_next: 0., sum: 0., summed: 0 };
+        (Self { calls, mic, speech, spoken: 0, marks, level, meter }, synth)
     }
 
     /// Eight calls wait at most: a ninth in that second is not missed.
@@ -180,6 +213,7 @@ pub struct Synth {
     mic: Consumer<i16>,
     speech: Speech,
     level: Arc<AtomicU32>,
+    meter: Meter,
     /// The call being made and how far it is, in s.
     call: Option<(Call, f32)>,
     phase: f32,
@@ -236,6 +270,7 @@ impl Synth {
             if self.summed as f32 >= rate / LEVEL_HZ {
                 let loud = (self.sum / self.summed as f32).sqrt();
                 self.level.store((loud * 4.).min(1.).to_bits(), Ordering::Relaxed);
+                self.meter.hear(loud, 1. / LEVEL_HZ);
                 (self.sum, self.summed) = (0., 0);
             }
         }
@@ -323,6 +358,28 @@ mod tests {
             (0..3).for_each(|_| synth.fill(rate, &mut out));
             assert!((out.data[10] - 0.25).abs() < 1e-3 && voice.is_speaking());
         }
+    }
+
+    #[test]
+    fn a_meter_rises_at_once_falls_slowly_and_shows_the_voice_alone() {
+        let meter = Meter::default();
+        meter.hear(0.5, 0.02);
+        assert_eq!(meter.rms(), 0.5);
+        meter.hear(f32::NAN, 0.15);
+        assert!((meter.rms() - 0.5 / std::f32::consts::E).abs() < 1e-4, "{}", meter.rms());
+        (0..100).for_each(|_| meter.hear(0., 0.02));
+        assert_eq!(meter.rms(), 0.);
+        assert_eq!((rms([].into_iter()), rms([0.5, -0.5].into_iter())), (0., 0.5));
+
+        let (mut voice, mut synth) = Voice::new();
+        let mut out = AudioBuffer::default();
+        out.resize(4800, 2);
+        voice.hear(&[16384; 1600]);
+        synth.fill(48_000., &mut out);
+        assert_eq!(voice.meter.rms(), 0.);
+        voice.speak_pcm(&[0.25; 4800]);
+        synth.fill(48_000., &mut out);
+        assert!((voice.meter.rms() - 0.25).abs() < 0.01, "{}", voice.meter.rms());
     }
 
     #[test]

@@ -74,6 +74,8 @@ struct Runs {
     slots: [PolicySlotInfo; POLICY_SLOTS.len()],
     /// The speeds it was given in the last step.
     applied: [f32; 3],
+    /// It is still on its way to the speeds it aims at, up or down.
+    ramps: bool,
     /// The joints' gain; 0 where it is not the robot's own.
     gain: u16,
 }
@@ -388,6 +390,7 @@ impl SimTransport {
                 _ if out.limp => "limp",
                 _ if state.skill.is_some() => "skill",
                 _ if self.asked != state.runs.applied && state.runs.applied == [0.; 3] => "held",
+                _ if self.asked != state.runs.applied && state.runs.ramps => "accel",
                 _ if self.asked != state.runs.applied => "top speed",
                 _ if asks_nothing => "deadman",
                 _ => "none",
@@ -962,6 +965,7 @@ mod tests {
             let active = t.policy_slots.iter().position(|slot| slot.active).map_or("", |slot| POLICY_SLOTS[slot]);
             [t.policy_mode.as_str(), t.policy_model.as_str(), active, t.limited_by.as_str()]
         }
+        assert_eq!(sim.snapshot.telemetry.safety_gain, 200, "before its first step");
         run(&mut sim, 30);
         assert_eq!(told(&sim), ["walk", "velstand.onnx", "walk", "deadman"]);
         let t = &sim.snapshot.telemetry;
@@ -977,6 +981,14 @@ mod tests {
         run(&mut sim, 2);
         assert_eq!(told(&sim), ["kick_left", "ball_kick_left.onnx", "kick_left", "skill"]);
         assert_eq!(sim.snapshot.telemetry.move_applied, [0.; 3]);
+        // Half a second of steps, the last of them its own too.
+        for step in 3..=26 {
+            sim.step();
+            let runs = if step <= 25 { ["kick_left", "ball_kick_left.onnx", "kick_left", "skill"] } else { ["walk", "velstand.onnx", "walk", "deadman"] };
+            assert_eq!(told(&sim), runs, "{step}");
+        }
+        sim.command(UiCmd::Skill(SkillRequest::KickLeft));
+        run(&mut sim, 2);
         // At once, also while the clock stands still.
         sim.emergency_stop();
         sim.refresh();
@@ -990,6 +1002,11 @@ mod tests {
         run(&mut sim, 25);
         sim.command(drive(0.4));
         run(&mut sim, 2);
+        let t = &sim.snapshot.telemetry;
+        // 0.3 m/s2 for two steps, and in the end its most.
+        assert!((t.move_applied[0] - 0.012).abs() < 1e-5, "{:?}", t.move_applied);
+        assert_eq!((t.move_requested[0], t.limited_by.as_str()), (0.4, "accel"));
+        run(&mut sim, 18);
         let t = &sim.snapshot.telemetry;
         assert_eq!((t.move_requested[0], t.move_applied[0], t.limited_by.as_str()), (0.4, 0.1, "top speed"));
     }

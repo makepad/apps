@@ -25,7 +25,7 @@ mod ui;
 use ai::tools::{Act, Now};
 use ai::voice::Mic;
 use ai::Brain;
-use audio::{Call, Voice};
+use audio::{Call, Meter, Voice};
 use daemon::{live, sim::{models_dir, SimTransport}, Worker};
 use fab_microduck::behavior::{DuckMode, StopCause};
 use fab_microduck::sim::{FootContact, LinkPose, LINK_POSES};
@@ -79,6 +79,9 @@ const SIM_COMMANDS: [(&[LiveId], UiCmd); 4] =
     [(ids!(shove), UiCmd::Shove), (ids!(drop_front), UiCmd::DropFront), (ids!(drop_back), UiCmd::DropBack), (ids!(reset), UiCmd::Reset)];
 const POWER: [(&[LiveId], UiCmd); 3] = [(ids!(init), UiCmd::Init), (ids!(enable), UiCmd::Enable), (ids!(relax), UiCmd::Relax)];
 const LAMP: [[u8; 3]; 4] = [[0; 3], [255, 255, 255], [255, 150, 20], [40, 90, 255]];
+pub const LAMP_NAMES: [&str; 4] = ["Off", "White", "Amber", "Blue"];
+/// Without sound from the robot's microphone for this long, it is not open, s.
+const ROBOT_QUIET: f64 = 0.5;
 const SPEEDS: [SimSpeed; 3] = [SimSpeed::Paused, SimSpeed::Quarter, SimSpeed::Full];
 /// The pose sliders: four for the head, three for the body, the beak.
 const POSE: [&[LiveId]; 8] = [ids!(neck), ids!(nod), ids!(look), ids!(tip), ids!(lift), ids!(bank), ids!(bow), ids!(beak)];
@@ -88,6 +91,11 @@ const POSE: [&[LiveId]; 8] = [ids!(neck), ids!(nod), ids!(look), ids!(tip), ids!
 fn lamp_index(rgb: [u8; 3]) -> usize {
     let far = |i: &usize| LAMP[*i].iter().zip(rgb).map(|(a, b)| u32::from(a.abs_diff(b)).pow(2)).sum::<u32>();
     if rgb == LAMP[0] { 0 } else { (1..LAMP.len()).min_by_key(far).unwrap_or(0) }
+}
+
+/// The name of one of the switch's own colours.
+pub fn lamp_name(rgb: [u8; 3]) -> Option<&'static str> {
+    LAMP.iter().position(|lamp| *lamp == rgb).map(|i| LAMP_NAMES[i])
 }
 
 pub fn skill_name(skill: SkillRequest) -> &'static str {
@@ -305,6 +313,9 @@ pub struct App {
     #[rust(true)] balance: bool,
     #[rust] rays: bool,
     #[rust] listens: bool,
+    /// How loud the robot's microphone is, and when it last told.
+    #[rust] robot_meter: Meter,
+    #[rust] robot_heard: Option<f64>,
     #[rust] frame: NextFrame,
     #[rust] saving: Option<TaskHandle<Result<String, String>>>,
     /// What the screen itself has to say, before the duck's own notice.
@@ -693,8 +704,10 @@ impl App {
             match feed {
                 // Only the newest is worth its upload.
                 Feed::Camera(frame) if live && frame.is_whole() => picture = Some(frame),
-                Feed::Mic(pcm) if self.listens && self.source == DuckSource::LiveLink => {
-                    if let Some(voice) = &mut self.voice {
+                Feed::Mic(pcm) if live => {
+                    self.robot_heard = Some(self.clock.elapsed().as_secs_f64());
+                    self.robot_meter.hear(audio::rms(pcm.iter().map(|v| f32::from(*v) / 32768.)), pcm.len() as f32 / audio::MIC_RATE);
+                    if let Some(voice) = self.voice.as_mut().filter(|_| self.listens && self.source == DuckSource::LiveLink) {
                         voice.hear(&pcm);
                     }
                 }
@@ -724,9 +737,16 @@ impl App {
         }
     }
 
+    /// How loud the duck's ear hears it: the robot's own microphone, or the computer's.
+    fn mic_rms(&self) -> Option<f32> {
+        let now = self.clock.elapsed().as_secs_f64();
+        let robot = self.robot_heard.filter(|at| self.source == DuckSource::LiveLink && now - at < ROBOT_QUIET);
+        robot.map(|_| self.robot_meter.rms()).or_else(|| self.ai.ears.loudness())
+    }
+
     /// Puts the state on screen. Every setter skips a value it already shows.
     fn show(&mut self, cx: &mut Cx) {
-        let shown = self.shown;
+        let shown = DuckSnapshot { mic_rms: self.mic_rms(), spk_rms: self.voice.as_ref().map_or(0., |voice| voice.meter.rms()), ..self.shown };
         let sim = self.source == DuckSource::Sim;
         let (word, color) = state_word(&shown, self.link.is_some());
         let state = self.ui.label(cx, ids!(state));
@@ -1092,6 +1112,7 @@ mod tests {
     #[test]
     fn a_lamp_that_shines_is_never_shown_as_off() {
         LAMP.into_iter().enumerate().for_each(|(i, rgb)| assert_eq!(lamp_index(rgb), i));
+        assert_eq!([[0; 3], [255, 150, 20], [1, 0, 0]].map(lamp_name), [Some("Off"), Some("Amber"), None]);
         assert_eq!([[1, 0, 0], [240, 250, 230], [200, 120, 0], [0, 0, 200]].map(lamp_index), [3, 1, 2, 3]);
     }
 

@@ -188,6 +188,10 @@ pub struct DuckSnapshot {
     /// 0 closed to 1 open, as measured.
     pub beak_open: f32,
     pub flashlight_rgb: [u8; 3],
+    /// How loud the microphone hears it and how loud the voice is here, RMS from 0 to 1. The screen fills
+    /// these in; `None` while no microphone is open.
+    pub mic_rms: Option<f32>,
+    pub spk_rms: f32,
     pub emotion_weights: [f32; EMOTIONS],
     /// The body's lean, rad, and how far the joints' goals are from the resting pose, rad RMS.
     pub obs_ring: [f32; HISTORY],
@@ -238,6 +242,8 @@ impl DuckSnapshot {
             missed_ticks: 0,
             beak_open: 0.,
             flashlight_rgb: [0; 3],
+            mic_rms: None,
+            spk_rms: 0.,
             emotion_weights: [0.; EMOTIONS],
             obs_ring: [0.; HISTORY],
             action_ring: [0.; HISTORY],

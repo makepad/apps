@@ -1,8 +1,9 @@
-//! The inspector's pages of numbers, drawn by one widget: the status, which shows the policies, the
-//! drive, the vitals and every joint at once, and the sensors.
+//! The inspector's pages of numbers, drawn by one widget: the status, which shows the policies, what
+//! the duck senses and shows, the drive, the vitals and every joint at once, and the sensors.
 //!
-//! DOD budget: one draw for each snapshot shown (12 a second), about 250 texts and 100 rectangles for
-//! the status page. The numbers are written into one string that is used again: no allocation here.
+//! DOD budget: one draw for each snapshot shown (12 a second), about 270 texts and 180 rectangles for
+//! the status page. The numbers are written into one string that is used again: no allocation here. The
+//! text engine lays out a text it has not seen lately, and allocates for that.
 //! What is shown is one `Copy` snapshot of at most 8 KB.
 use crate::daemon::tof::HEAD_LINK;
 use crate::daemon::world::PADS;
@@ -48,6 +49,16 @@ script_mod! {
         height: Fit
         draw_ground +: {color: #x20292e}
         draw_rect +: {color: #xffffff}
+        draw_pill +: {
+            color: #xffffff
+            pixel: fn(){
+                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                // Its radius comes out twice as large: the ends are half circles.
+                sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, self.rect_size.y * 0.25)
+                sdf.fill(self.color)
+                return sdf.result
+            }
+        }
         draw_horizon: mod.draw.DuckHorizon{}
         draw_text +: {color: #xc5d1d4 text_style: theme.font_regular{font_size: 10}}
         draw_small +: {color: #xc5d1d4 text_style: theme.font_regular{font_size: 8.5}}
@@ -91,6 +102,8 @@ struct StatusRows {
     /// One of the two rows of policy slots, a row of facts, one of moods, the table's header, a joint.
     slot: f64,
     fact: f64,
+    /// Where what it senses begins.
+    surfaces: f64,
     mood: f64,
     header: f64,
     joint: f64,
@@ -103,15 +116,16 @@ struct StatusRows {
 impl StatusRows {
     fn fit(room: f64, source: DuckSource) -> Self {
         // A robot does not tell its moods.
-        let moods = if source == DuckSource::Sim { 4. } else { 0. };
+        let moods = if source == DuckSource::Sim { (Emotion::ALL.len() / MOODS) as f64 } else { 0. };
         // Two lines each, however low the rest.
         let slot = 28.;
         let of = |scale: f64| {
             let [fact, mood, header, joint, gap] = [16., 14., 18., 19., 6.].map(|high| high * scale);
-            let joints = 2. * slot + gap + (FACTS / 2) as f64 * fact + gap + if moods > 0. { moods * mood + gap } else { 0. } + header;
-            Self { slot, fact, mood, header, joint, gap, joints, height: joints + SERVOS as f64 * joint + 2. * GROUP_GAP }
+            let surfaces = 2. * slot + gap;
+            let joints = surfaces + SURFACES + gap + (FACTS / 2) as f64 * fact + gap + if moods > 0. { moods * mood + gap } else { 0. } + header;
+            Self { slot, fact, surfaces, mood, header, joint, gap, joints, height: joints + SERVOS as f64 * joint + 2. * GROUP_GAP }
         };
-        let fixed = 2. * (GROUP_GAP + slot);
+        let fixed = 2. * (GROUP_GAP + slot) + SURFACES;
         of(((room - fixed) / (of(1.).height - fixed)).clamp(0.74, 1.2))
     }
 
@@ -146,6 +160,15 @@ const HORIZON: f64 = 96.;
 const HEAT_TOP: f64 = HORIZON + 3. * ROW + 14.;
 const CELL: f64 = 26.;
 const PLOT: f64 = 82.;
+/// Moods in a row.
+const MOODS: usize = 4;
+/// The height of the strip with what the duck senses and shows: eight cells of the depth sensor, or
+/// three lines.
+const SURFACES: f64 = 40.;
+/// Where the strip's parts begin: distance, feet, sound, lamp and touch, which goes to the right edge.
+const SURFACE_AT: [f64; 5] = [0., 100., 200., 316., 372.];
+/// Between a fact's name and its value.
+const VALUE: f64 = 58.;
 
 const fn ink(r: f32, g: f32, b: f32) -> Vec4f {
     Vec4f { x: r, y: g, z: b, w: 1. }
@@ -206,7 +229,7 @@ fn guard(badge: FallRecoveryBadge, out: &mut String) {
 }
 
 /// The facts on the status page, two a row.
-const FACTS: usize = 18;
+const FACTS: usize = 16;
 
 /// Writes fact `i` and returns its name. What was not measured is `--`.
 fn fact(i: usize, s: &DuckSnapshot, out: &mut String) -> &'static str {
@@ -228,7 +251,7 @@ fn fact(i: usize, s: &DuckSnapshot, out: &mut String) -> &'static str {
             Ok(())
         }),
         2 => ("Stopped", out.write_str(stop_words(s))),
-        3 => ("In a hand", write!(out, "{}  ·  gain {}", if s.picked_up { "yes" } else { "no" }, t.safety_gain)),
+        3 => ("Gain", write!(out, "{}", t.safety_gain)),
         4 => ("Asked", speeds(t.move_requested, out)),
         5 => ("Applied", speeds(t.move_applied, out)),
         6 => ("Limit", out.write_str(t.limited_by.as_str())),
@@ -251,20 +274,9 @@ fn fact(i: usize, s: &DuckSnapshot, out: &mut String) -> &'static str {
         // By the body's sensor and the neck's joints, as the robot itself has it.
         13 if s.body_imu.orientation_us.is_some() => ("Head", attitude(s.link_poses[HEAD_LINK].quat.map(|v| v as f32), out)),
         13 => ("Head", nothing(out)),
-        14 => ("Beak", {
-            let _ = write!(out, "{:.0} %  ·  ", s.beak_open * 100.);
-            match s.nfc_tag_id {
-                0 => out.write_str("no tag"),
-                id => write!(out, "tag {id} {}", PADS.iter().find(|pad| pad.id == id).map_or("", |pad| pad.name)),
-            }
-        }),
-        15 => ("Nearest", match nearest(s) {
-            Some(mm) => write!(out, "{mm} mm"),
-            None => nothing(out),
-        }),
-        16 if sim => ("Camera", out.write_str("drawn with the view")),
-        16 if t.camera_fps > 0. => ("Camera", write!(out, "{:.1} fps", t.camera_fps)),
-        16 => ("Camera", nothing(out)),
+        14 if sim => ("Camera", out.write_str("drawn with the view")),
+        14 if t.camera_fps > 0. => ("Camera", write!(out, "{:.1} fps", t.camera_fps)),
+        14 => ("Camera", nothing(out)),
         _ => ("IMU", write!(out, "{} stale reads", t.imu_stale)),
     };
     name
@@ -277,6 +289,125 @@ fn tidy(value: f32, per_one: f32) -> f32 {
 
 fn nearest(s: &DuckSnapshot) -> Option<u16> {
     s.tof_dist_mm.iter().zip(s.tof_status).filter(|(_, status)| tof_is_usable(*status)).map(|(mm, _)| *mm).min()
+}
+
+/// The colour of a zone of the depth sensor: one hue from the track's dark to bright, over the first
+/// 1.5 m.
+fn zone_ink(zone: usize, s: &DuckSnapshot) -> Vec4f {
+    let near = if tof_is_usable(s.tof_status[zone]) { 0.12 + 0.88 * (1. - f32::from(s.tof_dist_mm[zone]) / 1500.).clamp(0., 1.) } else { 0. };
+    TRACK + (ink(0.55, 0.96, 0.90) - TRACK) * near
+}
+
+/// A foot's load in N and whether it stands on the ground. `None` for a robot, which tells neither.
+fn foot(i: usize, s: &DuckSnapshot) -> Option<(f64, bool)> {
+    (s.source == DuckSource::Sim).then(|| (s.foot_loads[i], s.foot_contacts[i * 4..][..4].iter().any(|corner| corner.force[2] > 0.05)))
+}
+
+/// Writes how loud a sound is, and returns how much of its bar that fills: from -60 to 0 dB.
+fn loudness(rms: Option<f32>, out: &mut String) -> f64 {
+    let level = rms.map(|rms| 20. * rms.max(1e-9).log10());
+    let _ = match level {
+        None => out.write_str("off"),
+        Some(db) if db < -60. => out.write_str("silent"),
+        Some(db) => write!(out, "{:.0} dB", tidy(db, 1.)),
+    };
+    level.map_or(0., |db| f64::from((db / 60. + 1.).clamp(0., 1.)))
+}
+
+/// Writes the lamp's colour: its name in the switch, or its red, green and blue.
+fn lamp_words(rgb: [u8; 3], out: &mut String) {
+    let [r, g, b] = rgb;
+    let _ = match crate::lamp_name(rgb) {
+        Some(name) => out.write_str(name),
+        None => write!(out, "#{r:02x}{g:02x}{b:02x}"),
+    };
+}
+
+/// Writes what touches the duck: a hand, a finger, a tag. Returns whether it does, and `None` where
+/// nothing could tell.
+fn touch(i: usize, s: &DuckSnapshot, out: &mut String) -> Option<bool> {
+    let _ = match (i, s.nfc_tag_id) {
+        (0, _) => out.write_str("In hand"),
+        // The robot has no pad for this, and the simulator none either.
+        (1, _) => out.write_str("Touch  --"),
+        (_, 0) => out.write_str("NFC tag"),
+        (_, id) => match PADS.iter().find(|pad| pad.id == id) {
+            Some(pad) => write!(out, "NFC {}", pad.name),
+            None => write!(out, "NFC tag {id}"),
+        },
+    };
+    match i {
+        0 => Some(s.picked_up),
+        1 => None,
+        _ => Some(s.nfc_tag_id != 0),
+    }
+}
+
+/// How wide the small letters are, in px, so that a text can be cut without laying it out.
+struct Widths {
+    /// The letters' size that these are for.
+    size: f32,
+    /// The printable ASCII characters, then the ellipsis.
+    of: [f32; Self::COUNT],
+}
+
+impl Default for Widths {
+    fn default() -> Self {
+        Self { size: 0., of: [0.; Self::COUNT] }
+    }
+}
+
+impl Widths {
+    const ASCII: usize = 95;
+    const COUNT: usize = Self::ASCII + 1;
+
+    fn measure(&mut self, cx: &mut Cx2d, draw: &DrawText) {
+        if self.size == draw.text_style.font_size {
+            return;
+        }
+        self.size = draw.text_style.font_size;
+        // Between two others, as a space at the end may count for nothing.
+        let mut wide = |text: &str| draw.layout(cx, 0., 0., None, false, Align::default(), text).size_in_lpxs.width;
+        let around = wide("00");
+        let mut text = String::new();
+        for (i, width) in self.of.iter_mut().enumerate() {
+            text.clear();
+            let c = if i < Self::ASCII { char::from(b' ' + i as u8) } else { '…' };
+            text.extend(['0', c, '0']);
+            *width = wide(&text) - around;
+        }
+    }
+
+    fn char(&self, c: char) -> f32 {
+        match c {
+            ' '..='~' => self.of[c as usize - usize::from(b' ')],
+            '…' => self.of[Self::ASCII],
+            // The few others are signs, none wider than this.
+            _ => self.of[usize::from(b'M' - b' ')],
+        }
+    }
+
+    fn fits(&self, words: &str, wide: f64) -> bool {
+        f64::from(words.chars().map(|c| self.char(c)).sum::<f32>()) <= wide
+    }
+
+    /// Cuts `words` to so many px, with an ellipsis where something is missing.
+    fn cut(&self, words: &mut String, wide: f64) {
+        if self.fits(words, wide) {
+            return;
+        }
+        let room = wide as f32 - self.char('…');
+        let (mut x, mut end) = (0., 0);
+        for (i, c) in words.char_indices() {
+            x += self.char(c);
+            if x > room {
+                break;
+            }
+            end = i + c.len_utf8();
+        }
+        words.truncate(end);
+        words.push('…');
+    }
 }
 
 /// The numbers in a joint's row, each with its column's width in characters.
@@ -313,12 +444,6 @@ fn joint_state(i: usize, s: &DuckSnapshot, out: &mut String) -> Vec4f {
     BAD
 }
 
-/// As much of a policy's file name as `most` characters show: without its ending where that helps.
-fn short_model(model: &str, most: usize) -> &str {
-    let name = if model.len() > most { model.strip_suffix(".onnx").unwrap_or(model) } else { model };
-    name.get(..most).unwrap_or(name)
-}
-
 #[derive(Script, ScriptHook, Widget)]
 pub struct DuckGauges {
     #[uid] uid: WidgetUid,
@@ -326,6 +451,7 @@ pub struct DuckGauges {
     #[redraw] #[rust] area: Area,
     #[live] draw_ground: DrawColor,
     #[live] draw_rect: DrawColor,
+    #[live] draw_pill: DrawColor,
     #[live] draw_horizon: DuckHorizon,
     #[live] draw_text: DrawText,
     #[live] draw_head: DrawText,
@@ -339,11 +465,14 @@ pub struct DuckGauges {
     /// Where the pointer is, for the distance under it.
     #[rust] pointer: Option<Vec2d>,
     #[rust] words: String,
+    #[rust] widths: Widths,
 }
 
 impl DuckGauges {
     pub fn show(&mut self, cx: &mut Cx, page: Page, room: f64, snapshot: &DuckSnapshot) {
-        if page != self.page || room != self.room || snapshot.step != self.snapshot.step || snapshot.source != self.snapshot.source {
+        // What is heard changes also while the duck stands still.
+        let sounds = (snapshot.mic_rms, snapshot.spk_rms) != (self.snapshot.mic_rms, self.snapshot.spk_rms);
+        if page != self.page || room != self.room || sounds || snapshot.step != self.snapshot.step || snapshot.source != self.snapshot.source {
             (self.page, self.room, self.snapshot) = (page, room, *snapshot);
             self.area.redraw(cx);
         }
@@ -374,6 +503,23 @@ impl DuckGauges {
         (f64::from(size.width), f64::from(size.height))
     }
 
+    fn pill(&mut self, cx: &mut Cx2d, pos: Vec2d, size: Vec2d, color: Vec4f) {
+        self.draw_pill.color = color;
+        self.draw_pill.draw_abs(cx, Rect { pos, size });
+    }
+
+    /// A bar that is filled to `part`.
+    fn bar(&mut self, cx: &mut Cx2d, pos: Vec2d, size: Vec2d, part: f64) {
+        self.rect(cx, pos, size, TRACK);
+        self.rect(cx, pos, dvec2(size.x * part.clamp(0., 1.), size.y), MARK);
+    }
+
+    /// Draws `words` in small letters, cut to `wide`.
+    fn small_in(&mut self, cx: &mut Cx2d, pos: Vec2d, color: Vec4f, wide: f64) {
+        self.widths.cut(&mut self.words, wide);
+        self.small(cx, pos, color);
+    }
+
     /// Draws `words` in small letters.
     fn small(&mut self, cx: &mut Cx2d, pos: Vec2d, color: Vec4f) {
         self.draw_small.color = color;
@@ -394,9 +540,12 @@ impl DuckGauges {
         }
         let rows = StatusRows::fit(self.room, s.source);
         let (_, line) = Self::measure(cx, &self.draw_small);
+        self.widths.measure(cx, &self.draw_small);
         let mut at = rect.pos;
+        // First, as all letters are drawn with the first ones, and its pills go under them.
+        self.draw_surfaces(cx, Rect { pos: at + dvec2(0., rows.surfaces), size: dvec2(rect.size.x, SURFACES) }, line);
         self.draw_slots(cx, Rect { pos: at, size: dvec2(rect.size.x, rows.slot * 2.) }, line);
-        at.y += 2. * rows.slot + rows.gap;
+        at.y += rows.surfaces + SURFACES + rows.gap;
         let half = rect.size.x * 0.5;
         for i in 0..FACTS {
             let pos = at + dvec2((i % 2) as f64 * half, (i / 2) as f64 * rows.fact + (rows.fact - line) * 0.5);
@@ -407,26 +556,94 @@ impl DuckGauges {
                 6 if !matches!(self.words.as_str(), "none" | "deadman") => WARN,
                 _ => TEXT,
             };
-            self.small(cx, pos + dvec2(58., 0.), color);
+            self.small_in(cx, pos + dvec2(VALUE, 0.), color, half - VALUE - 6.);
             self.small_text(cx, pos, QUIET, name);
         }
         at.y += (FACTS / 2) as f64 * rows.fact + rows.gap;
         if s.source == DuckSource::Sim {
+            let cell = rect.size.x / MOODS as f64;
             for (i, emotion) in Emotion::ALL.into_iter().enumerate() {
-                let pos = at + dvec2((i % 2) as f64 * half, (i / 2) as f64 * rows.mood);
+                let pos = at + dvec2((i % MOODS) as f64 * cell, (i / MOODS) as f64 * rows.mood);
                 let weight = f64::from(s.emotion_weights[emotion as usize].clamp(0., 1.));
-                let bar = pos + dvec2(58., rows.mood * 0.5 - 2.5);
-                let wide = half - 58. - 48.;
-                self.rect(cx, bar, dvec2(wide, 5.), TRACK);
-                self.rect(cx, bar, dvec2(wide * weight, 5.), MARK);
+                self.bar(cx, pos + dvec2(50., rows.mood * 0.5 - 2.5), dvec2(cell - 50. - 46., 5.), weight);
                 let words = pos + dvec2(0., (rows.mood - line) * 0.5);
                 self.small_text(cx, words, QUIET, emotion.name());
                 self.words.clear();
                 let _ = write!(self.words, "{:.0} %", weight * 100.);
-                self.small(cx, words + dvec2(half - 40., 0.), TEXT);
+                self.small(cx, words + dvec2(cell - 41., 0.), TEXT);
             }
         }
         self.draw_joints(cx, rect, rows, line);
+    }
+
+    /// What the duck senses and shows, in one strip: the depth sensor, the feet, the sound, the beak, the
+    /// lamp, and what touches it.
+    fn draw_surfaces(&mut self, cx: &mut Cx2d, rect: Rect, line: f64) {
+        const CELL: f64 = SURFACES / 8.;
+        const BAR: f64 = 5.;
+        let s = self.snapshot;
+        let step = SURFACES / 3.;
+        // A line's words, and something `high` in its middle.
+        let at = |part: usize, row: usize, x: f64, high: f64| rect.pos + dvec2(SURFACE_AT[part] + x, (row as f64 + 0.5) * step - high * 0.5);
+
+        for zone in 0..TOF_ZONES {
+            let pos = rect.pos + dvec2((zone % 8) as f64, (zone / 8) as f64) * CELL;
+            self.rect(cx, pos, dvec2(CELL - 1., CELL - 1.), zone_ink(zone, &s));
+        }
+        self.small_text(cx, at(0, 0, SURFACES + 6., line), QUIET, "Nearest");
+        self.words.clear();
+        let _ = match nearest(&s) {
+            Some(mm) => write!(self.words, "{mm} mm"),
+            None => self.words.write_str("--"),
+        };
+        self.small_in(cx, at(0, 1, SURFACES + 6., line), TEXT, 48.);
+
+        self.small_text(cx, at(1, 0, 0., line), QUIET, "Feet");
+        for (i, name) in ["L", "R"].into_iter().enumerate() {
+            let told = foot(i, &s);
+            // Bright while it stands on the ground.
+            let stands = told.is_some_and(|(_, stands)| stands);
+            self.pill(cx, at(1, i + 1, 0., 7.), dvec2(7., 7.), if stands { MARK } else { TRACK });
+            self.small_text(cx, at(1, i + 1, 11., line), if stands { TEXT } else { QUIET }, name);
+            // The bar ends at 15 N: a step lands harder than the duck weighs.
+            self.bar(cx, at(1, i + 1, 20., BAR), dvec2(34., BAR), told.map_or(0., |(load, _)| load / 15.));
+            self.words.clear();
+            let _ = match told {
+                Some((load, _)) => write!(self.words, "{:.1} N", load.max(0.)),
+                None => self.words.write_str("--"),
+            };
+            self.small_in(cx, at(1, i + 1, 58., line), TEXT, 40.);
+        }
+
+        for (row, name) in ["Mic", "Voice", "Beak"].into_iter().enumerate() {
+            self.small_text(cx, at(2, row, 0., line), QUIET, name);
+            self.words.clear();
+            let part = match row {
+                0 => loudness(s.mic_rms, &mut self.words),
+                1 => loudness(Some(s.spk_rms), &mut self.words),
+                _ => {
+                    let _ = write!(self.words, "{:.0} %", tidy(s.beak_open * 100., 1.));
+                    s.beak_open.into()
+                }
+            };
+            self.bar(cx, at(2, row, 32., BAR), dvec2(36., BAR), part);
+            self.small_in(cx, at(2, row, 72., line), TEXT, 40.);
+        }
+
+        self.small_text(cx, at(3, 0, 0., line), QUIET, "Lamp");
+        let [r, g, b] = s.flashlight_rgb.map(|v| f32::from(v) / 255.);
+        self.pill(cx, at(3, 1, 0., 10.), dvec2(34., 10.), if s.flashlight_rgb == [0; 3] { TRACK } else { ink(r, g, b) });
+        self.words.clear();
+        lamp_words(s.flashlight_rgb, &mut self.words);
+        self.small_in(cx, at(3, 2, 0., line), TEXT, 52.);
+
+        let wide = rect.size.x - SURFACE_AT[4];
+        for i in 0..3 {
+            self.words.clear();
+            let is_on = touch(i, &s, &mut self.words) == Some(true);
+            self.pill(cx, at(4, i, 0., step - 1.), dvec2(wide, step - 1.), if is_on { MARK } else { TRACK });
+            self.small_in(cx, at(4, i, 8., line), if is_on { ink(0.04, 0.10, 0.11) } else { QUIET }, wide - 14.);
+        }
     }
 
     /// The seven places for policies, four and three, the one that drives marked.
@@ -439,8 +656,15 @@ impl DuckGauges {
             let step = ((size.y - 3.) * 0.5).min(line);
             let top = (size.y - 3. - step - line) * 0.5;
             self.small_text(cx, pos + dvec2(5., top), if info.active { MARK } else { QUIET }, slot);
-            let model = if info.model.is_empty() { "(none)" } else { short_model(info.model.as_str(), 17) };
-            self.small_text(cx, pos + dvec2(5., top + step), if info.active { GOAL } else if info.model.is_empty() { QUIET } else { TEXT }, model);
+            let (model, wide) = (info.model.as_str(), size.x - 3. - 8.);
+            self.words.clear();
+            // Without its ending where that helps.
+            self.words.push_str(match model {
+                "" => "(none)",
+                _ if self.widths.fits(model, wide) => model,
+                _ => model.strip_suffix(".onnx").unwrap_or(model),
+            });
+            self.small_in(cx, pos + dvec2(5., top + step), if info.active { GOAL } else if model.is_empty() { QUIET } else { TEXT }, wide);
         }
     }
 
@@ -483,7 +707,7 @@ impl DuckGauges {
 
             self.words.clear();
             let color = joint_state(i, &s, &mut self.words);
-            self.small(cx, words + dvec2(state_at, 0.), if color == BAD { BAD } else { QUIET });
+            self.small_in(cx, words + dvec2(state_at, 0.), if color == BAD { BAD } else { QUIET }, STATE);
 
             let high = 7.;
             let bar = at + dvec2(NAME, (rows.joint - high) * 0.5);
@@ -539,9 +763,7 @@ impl DuckGauges {
             let cell = Self::cell(rect, zone);
             let mm = self.snapshot.tof_dist_mm[zone];
             let usable = tof_is_usable(self.snapshot.tof_status[zone]);
-            // One hue from the track's dark to bright, over the first 1.5 m.
-            let near = if usable { 0.12 + 0.88 * (1. - f32::from(mm) / 1500.).clamp(0., 1.) } else { 0. };
-            self.rect(cx, cell.pos, cell.size, TRACK + (ink(0.55, 0.96, 0.90) - TRACK) * near);
+            self.rect(cx, cell.pos, cell.size, zone_ink(zone, &self.snapshot));
             if self.pointer.is_some_and(|p| cell.contains(p)) {
                 under = Some((zone, usable, mm));
             }
@@ -684,6 +906,13 @@ mod tests {
                     fact(i, &s, &mut out);
                     assert!(!out.is_empty() || i == 6);
                 }
+                for i in 0..3 {
+                    out.clear();
+                    touch(i, &s, &mut out);
+                    loudness(Some(0.1), &mut out);
+                    lamp_words([1, 2, 3], &mut out);
+                    WIDTHS.cut(&mut out, 60.);
+                }
                 for i in 0..SERVOS {
                     for column in 0..NUMBERS.len() {
                         out.clear();
@@ -704,15 +933,15 @@ mod tests {
             let name = fact(i, s, &mut out);
             format!("{name}: {out}")
         }
-        assert_eq!([8, 9, 10, 12, 13, 16].map(|i| told(i, &s)), ["Battery: --", "CPU: --", "Motors: --", "Body: --", "Head: --", "Camera: --"]);
+        assert_eq!([8, 9, 10, 12, 13, 14].map(|i| told(i, &s)), ["Battery: --", "CPU: --", "Motors: --", "Body: --", "Head: --", "Camera: --"]);
         let t = &mut s.telemetry;
         (t.move_requested, t.move_applied) = ([0.4, 0., -1.2], [0.1, -0., -0.2]);
         (t.battery_pct, t.motor_max_c, t.motor_mean_c, t.cpu_khz, t.camera_fps, t.safety_gain) = (38.2, 36., 28.5, 1_800_000, 29.9, 200);
         t.hottest_motor.set("mouth");
         t.limited_by.set("deadman");
         (s.battery_v, s.cpu_temp_c) = (7.21, 59.4);
-        assert_eq!([3, 4, 5, 6].map(|i| told(i, &s)), ["In a hand: no  ·  gain 200", "Asked: x +0.40  y +0.00  turn -1.20", "Applied: x +0.10  y +0.00  turn -0.20", "Limit: deadman"]);
-        assert_eq!([8, 9, 10, 16].map(|i| told(i, &s)), ["Battery: 7.21 V  (38 %)", "CPU: 59 °C  ·  1.80 GHz", "Motors: 36 °C mouth, mean 28", "Camera: 29.9 fps"]);
+        assert_eq!([3, 4, 5, 6].map(|i| told(i, &s)), ["Gain: 200", "Asked: x +0.40  y +0.00  turn -1.20", "Applied: x +0.10  y +0.00  turn -0.20", "Limit: deadman"]);
+        assert_eq!([8, 9, 10, 14].map(|i| told(i, &s)), ["Battery: 7.21 V  (38 %)", "CPU: 59 °C  ·  1.80 GHz", "Motors: 36 °C mouth, mean 28", "Camera: 29.9 fps"]);
 
         let joint = |i: usize, s: &DuckSnapshot| {
             let mut out = String::new();
@@ -740,7 +969,52 @@ mod tests {
             joint_number(column, 3, &s, &mut out);
             assert!(out.len() < wide, "{out}");
         }
-        assert_eq!([short_model("alpha_ground_pick.onnx", 17), short_model("velstand.onnx", 17), short_model("a_very_long_policy_name.onnx", 17)], ["alpha_ground_pick", "velstand.onnx", "a_very_long_polic"]);
+    }
+
+    /// Every character as wide as the next.
+    const WIDTHS: Widths = Widths { size: 1., of: [5.; Widths::COUNT] };
+
+    #[test]
+    fn a_text_ends_where_its_column_does() {
+        // The most characters that `limited_by` can hold on the narrowest page.
+        for (words, wide, cut) in [("deadman, accel, top speed, tilt, held", 167., "deadman, accel, top speed, tilt,…"), ("WALK_EXPERIMENT_1", 60., "WALK_EXPERI…"), ("36 °C", 25., "36 °C"), ("36 °C", 24., "36 …"), ("x", 1., "…")] {
+            let mut out = String::from(words);
+            WIDTHS.cut(&mut out, wide);
+            assert_eq!(out, cut);
+            assert!(WIDTHS.fits(&out, wide.max(5.)));
+        }
+    }
+
+    #[test]
+    fn what_it_senses_and_shows_reads_as_measured() {
+        fn told<T>(write: impl FnOnce(&mut String) -> T) -> (String, T) {
+            let mut out = String::new();
+            let value = write(&mut out);
+            (out, value)
+        }
+        let mut s = DuckSnapshot::new(DuckSource::Sim);
+        assert_eq!([0, 1, 2].map(|i| told(|out| touch(i, &s, out)).1), [Some(false), None, Some(false)]);
+        (s.picked_up, s.nfc_tag_id) = (true, 2);
+        assert_eq!([0, 2].map(|i| told(|out| touch(i, &s, out))), [("In hand".into(), Some(true)), ("NFC home dock".into(), Some(true))]);
+        s.nfc_tag_id = 77;
+        assert_eq!(told(|out| touch(2, &s, out)).0, "NFC tag 77");
+
+        assert_eq!([None, Some(0.), Some(1.), Some(0.1)].map(|rms| told(|out| loudness(rms, out)).0), ["off", "silent", "0 dB", "-20 dB"]);
+        assert!((told(|out| loudness(Some(0.1), out)).1 - 2. / 3.).abs() < 1e-6);
+        assert_eq!([[0; 3], [255, 150, 20], [1, 2, 255]].map(|rgb| told(|out| lamp_words(rgb, out)).0), ["Off", "Amber", "#0102ff"]);
+
+        // One corner of the right foot is on the ground. A robot does not tell.
+        (s.foot_loads, s.foot_contacts[6].force[2]) = ([0., 2.5], 2.5);
+        assert_eq!([0, 1].map(|i| foot(i, &s)), [Some((0., false)), Some((2.5, true))]);
+        s.source = DuckSource::LiveLink;
+        assert_eq!(foot(1, &s), None);
+
+        // Nearer is brighter, and what was not measured is dark, whatever its number.
+        s.tof_dist_mm[..2].copy_from_slice(&[100, 1400]);
+        s.tof_status[..2].fill(5);
+        let [near, far, none] = [0, 1, 2].map(|zone| zone_ink(zone, &s).y);
+        assert!(near > far && far > none && none == TRACK.y);
+        assert_eq!(nearest(&s), Some(100));
     }
 
     #[test]

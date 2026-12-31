@@ -87,15 +87,15 @@ pub struct GaitDuck {
     /// Steps since the duck began to get up.
     getting_up: Option<u32>,
     parked: bool,
-    /// The speeds that the gait was last given.
-    applied: [f32; 3],
+    /// The speeds that the gait was last asked for. It gets there by and by.
+    aim: [f32; 3],
 }
 
 impl GaitDuck {
     pub fn new() -> Result<Self, DxlError> {
         let model = DuckDimensions::default().build().expect("the default duck can be built");
         let duck = Self::fresh(&model)?;
-        Ok(Self { model, duck, power: Power::Stand, sitting: false, crouch: 0., neck: 0., skill: None, getting_up: None, parked: false, applied: [0.; 3] })
+        Ok(Self { model, duck, power: Power::Stand, sitting: false, crouch: 0., neck: 0., skill: None, getting_up: None, parked: false, aim: [0.; 3] })
     }
 
     fn fresh(model: &Duck) -> Result<SimulatedDuck<PosedGait>, DxlError> {
@@ -264,7 +264,7 @@ impl Body for GaitDuck {
         };
         self.lay_pose(pose, wish);
         let [vx, vy, yaw_rate] = std::array::from_fn(|i| wish.drive[i].clamp(-MOST[i], MOST[i]));
-        self.applied = if mode == DuckMode::Walk { [vx, vy, yaw_rate] } else { [0.; 3] };
+        self.aim = [vx, vy, yaw_rate];
         let command = DuckCommand {
             vx,
             vy,
@@ -297,7 +297,10 @@ impl Body for GaitDuck {
             None => FallRecoveryBadge::Armed,
         };
         let skill = self.skill.map(|(skill, _)| skill).or(self.sitting.then_some(SkillRequest::SitToggle));
+        let brain = &self.duck.robot.control.brain;
+        let applied = if mode == DuckMode::Walk { [brain.applied().vx, brain.applied().vy, brain.applied().yaw_rate] } else { [0.; 3] };
         let [name, file] = NO_POLICY;
-        State { mode, stop: self.duck.robot.control.brain.stop_cause(), recovery, skill, policy: Default::default(), runs: Runs { mode: name, model: ShortStr::of(file), applied: if self.mode() == DuckMode::Walk { self.applied } else { [0.; 3] }, ..Default::default() } }
+        let runs = Runs { mode: name, model: ShortStr::of(file), applied, ramps: applied != self.aim, ..Default::default() };
+        State { mode, stop: brain.stop_cause(), recovery, skill, policy: Default::default(), runs }
     }
 }

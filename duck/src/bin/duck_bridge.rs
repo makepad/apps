@@ -144,17 +144,32 @@ fn field<'a>(json: &'a str, key: &str) -> Option<&'a str> {
     }
 }
 
-fn numbers<const N: usize>(json: Option<&str>) -> Option<[f32; N]> {
+/// An array of exactly `N` values, each read by `read`.
+fn list<T: Copy + Default, const N: usize>(json: Option<&str>, read: fn(Option<&str>) -> Option<T>) -> Option<[T; N]> {
     let mut words = json?.strip_prefix('[')?.strip_suffix(']')?.split(',');
-    let mut out = [0.; N];
+    let mut out = [T::default(); N];
     for value in &mut out {
-        *value = words.next()?.trim().parse().ok().filter(|v: &f32| v.is_finite())?;
+        *value = read(words.next().map(str::trim))?;
     }
     words.next().is_none().then_some(out)
 }
 
+fn numbers<const N: usize>(json: Option<&str>) -> Option<[f32; N]> {
+    list(json, number)
+}
+
 fn number(json: Option<&str>) -> Option<f32> {
     json?.parse().ok().filter(|v: &f32| v.is_finite())
+}
+
+/// A count, exact to its last digit.
+fn count(json: Option<&str>) -> Option<u32> {
+    json?.parse().ok()
+}
+
+/// A count in fewer bits; what is too large for them is their most.
+fn small_count<T: TryFrom<u32> + From<u8> + std::ops::Not<Output = T>>(json: Option<&str>) -> Option<T> {
+    count(json).map(|value| T::try_from(value).unwrap_or(!T::from(0)))
 }
 
 /// A text without its quotes. Names have nothing escaped in them.
@@ -203,23 +218,24 @@ struct Health {
     camera_fps: f32,
 }
 
-/// The answer of `robotctl health --json`; `None` where the robot is not in it.
+/// The answer of `robotctl health --json`; `None` where nothing measured is in it.
 fn read_health_json(json: &str) -> Option<Health> {
     let robot = field(json, "robot").filter(|robot| robot.starts_with('{'))?;
     let at = |part: &str, name: &str| field(robot, part).and_then(|part| field(part, name));
     let value = |part: &str, name: &str| number(at(part, name)).unwrap_or_default();
-    Some(Health {
+    let health = Health {
         battery_v: value("battery", "volts"),
         battery_pct: value("battery", "percent"),
         cpu_temp_c: number(field(robot, "cpu_temp_c")).unwrap_or_default(),
-        cpu_khz: value("cpu_throttle", "khz") as u32,
+        cpu_khz: count(at("cpu_throttle", "khz")).unwrap_or_default(),
         motor_max_c: value("motors", "max_c"),
         motor_mean_c: value("motors", "mean_c"),
         hottest_motor: ShortStr::of(text(at("motors", "hottest")).unwrap_or_default()),
-        bus_consec_err: value("bus", "consecutive_errors") as u16,
-        imu_stale: value("imu", "stale_blocks") as u32,
+        bus_consec_err: small_count(at("bus", "consecutive_errors")).unwrap_or_default(),
+        imu_stale: count(at("imu", "stale_blocks")).unwrap_or_default(),
         camera_fps: number(field(json, "camera").and_then(|camera| field(camera, "fps"))).unwrap_or_default(),
-    })
+    };
+    (health.battery_v > 0. || health.cpu_temp_c > 0. || health.motor_max_c > 0.).then_some(health)
 }
 
 /// The same for people, from a `robotctl` that knows no `--json` there.
@@ -235,7 +251,7 @@ fn read_health(text: &str) -> Health {
         motor_max_c: first(motors),
         motor_mean_c: motors.split_once('·').map_or(0., |(_, mean)| first(mean)),
         hottest_motor: ShortStr::of(&between(motors)),
-        imu_stale: imu.split_once(',').map_or(0., |(_, stale)| first(stale)) as u32,
+        imu_stale: imu.split_once(',').and_then(|(_, stale)| count(stale.split_whitespace().next())).unwrap_or_default(),
         camera_fps: first(line("camera")),
         ..Default::default()
     }
@@ -246,7 +262,8 @@ fn read_health(text: &str) -> Health {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Policies {
     mode: ShortStr<24>,
-    models: [ShortStr<28>; POLICY_SLOTS.len()],
+    /// As long as the name of the running one, to be told apart from it. The wire has less room.
+    models: [ShortStr<32>; POLICY_SLOTS.len()],
 }
 
 /// The file's name without its folders.
@@ -279,7 +296,7 @@ fn read_policies(text: &str) -> Option<Policies> {
 impl Policies {
     /// Writes down what `running`, the robot's word for it, means: a slot, a file, or `held`.
     fn resolve(&self, running: &str, limp: bool, out: &mut Telemetry) {
-        out.policy_slots = self.models.map(|model| PolicySlotInfo { model, active: false });
+        out.policy_slots = self.models.map(|model| PolicySlotInfo { model: ShortStr::of(model.as_str()), active: false });
         let slot_of = |name: &str| POLICY_SLOTS.iter().position(|slot| *slot == name);
         let file = file_name(running);
         let is_file = file.ends_with(".onnx");
@@ -324,8 +341,8 @@ fn read_state(line: &str, Slow { health, policies }: &Slow) -> Option<RobotState
         move_requested: numbers(moving("requested")).unwrap_or_default(),
         move_applied: numbers(moving("applied")).unwrap_or_default(),
         limited_by: texts(moving("limited_by")),
-        safety_gain: number(field(safety, "gain")).unwrap_or_default() as u16,
-        impact_guard: per_servo("impact_guard").unwrap_or_default().map(|guard| guard as u8),
+        safety_gain: small_count(field(safety, "gain")).unwrap_or_default(),
+        impact_guard: list(field(state, "impact_guard"), small_count).map(wire_order).unwrap_or_default(),
         battery_pct: health.battery_pct,
         motor_max_c: health.motor_max_c,
         motor_mean_c: health.motor_mean_c,
@@ -828,10 +845,13 @@ camera    29.9 fps, 1280x720 UYVY, 11 dropped — no viewer
             battery_v: 7.21, battery_pct: 38., cpu_temp_c: 59., motor_max_c: 36., motor_mean_c: 29., hottest_motor: mouth, imu_stale: 194, camera_fps: 29.9,
             ..Default::default()
         });
-        for none in ["", "error: unexpected argument '--json'", "{\"robot\": null}", "{}"] {
+        for none in ["", "error: unexpected argument '--json'", "{\"robot\": null}", "{}", "{\"robot\":{}}", "{\"robot\":{\"bus\":{\"consecutive_errors\":0}}}"] {
             assert_eq!(read_health_json(none), None, "{none}");
         }
         assert_eq!(read_health("error"), Health::default());
+        // More digits than an f32 has, and more than the wire has room for.
+        let large = read_health_json(&json.replace("1800000,", "1800000123,").replace("194", "16777217").replace("errors\": 2", "errors\": 70000")).unwrap();
+        assert_eq!((large.cpu_khz, large.imu_stale, large.bus_consec_err), (1_800_000_123, 16_777_217, u16::MAX));
     }
 
     const POLICIES: &str = "mode: walk
@@ -866,6 +886,15 @@ camera    29.9 fps, 1280x720 UYVY, 11 dropped — no viewer
         assert_eq!(resolve("dance", false), told("dance", "", None));
         assert_eq!(resolve("/tmp/dance.onnx", false), told("dance.onnx", "dance.onnx", None));
         assert_eq!(resolve("stand", false), told("stand", "", Some("stand")));
+        // Names of 32 characters, longer than the wire's slots have room for.
+        let [first, second] = ["walk_experiment_of_the_day_1.onnx", "walk_experiment_of_the_day_2.onnx"].map(|name| &name[1..]);
+        let policies = read_policies(&POLICIES.replace("velstand.onnx", first).replace("alpha_sitstand.onnx", second)).unwrap();
+        let mut out = Telemetry::default();
+        policies.resolve(second, false, &mut out);
+        assert_eq!((out.policy_mode.as_str(), out.policy_model.as_str()), ("sitstand", second));
+        assert!(out.policy_slots[2].active && !out.policy_slots[0].active);
+        policies.resolve("walk", false, &mut out);
+        assert_eq!(out.policy_model.as_str(), first, "with its ending");
     }
 
     #[test]

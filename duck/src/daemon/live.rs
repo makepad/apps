@@ -22,6 +22,8 @@ use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// A robot that cannot do what it was asked for says so in this time: the bridge gives up after 5 s.
+const REFUSED_WITHIN: Duration = Duration::from_secs(6);
 /// How long the thread rests when there is nothing to do.
 const REST: Duration = Duration::from_millis(2);
 /// A robot that tells no state for this long is gone, whatever else still comes from it.
@@ -223,11 +225,14 @@ struct Link {
     inits: u32,
     /// When the robot last told its state on this connection.
     state_at: Option<Instant>,
+    /// The lamp's last colour that the robot had the time to refuse and did not, and since when another
+    /// one was asked for.
+    lamp: ([u8; 3], Option<Instant>),
 }
 
 impl Link {
     fn new(ends: Ends) -> Self {
-        Self { ends, twin: Twin::new(), snapshot: DuckSnapshot::new(DuckSource::LiveLink), began: Instant::now(), stop: Stop::None, inits: 0, state_at: None }
+        Self { ends, twin: Twin::new(), snapshot: DuckSnapshot::new(DuckSource::LiveLink), began: Instant::now(), stop: Stop::None, inits: 0, state_at: None, lamp: ([0; 3], None) }
     }
 
     fn publish(&mut self) {
@@ -300,6 +305,10 @@ impl Link {
         let message = message(command)?;
         self.snapshot.notice = Notice::None;
         if let UiCmd::Flashlight(rgb) = command {
+            if self.lamp.1.is_none_or(|at| at.elapsed() > REFUSED_WITHIN) {
+                self.lamp.0 = self.snapshot.flashlight_rgb;
+            }
+            self.lamp.1 = Some(Instant::now());
             self.snapshot.flashlight_rgb = rgb;
         }
         Some(message)
@@ -500,6 +509,9 @@ impl Link {
                 Message::Mic16k(pcm) => _ = self.ends.feed.push(Feed::Mic(pcm)),
                 Message::Refused(refused) => {
                     self.snapshot.notice = Notice::Refused(refused);
+                    if refused == kind::FLASHLIGHT {
+                        self.snapshot.flashlight_rgb = self.lamp.0;
+                    }
                     if refused == kind::INIT && self.inits > 0 {
                         self.inits -= 1;
                         // Another one may still take the stop back.
@@ -1294,6 +1306,28 @@ mod tests {
         link.send(&mut going, &mut socket).unwrap();
         tell(&mut link, Message::Refused(kind::INIT));
         assert_eq!(link.stop, Stop::None);
+    }
+
+    #[test]
+    fn a_lamp_that_the_robot_refused_is_not_shown_as_lit() {
+        let (mut worker, mut link, mut going, mut socket) = held();
+        let mut ask = |link: &mut Link, rgb: [u8; 3]| {
+            worker.send(UiCmd::Flashlight(rgb));
+            link.send(&mut going, &mut socket).unwrap();
+            assert_eq!(link.snapshot.flashlight_rgb, rgb);
+        };
+        // Two in a row, neither of which it can do.
+        (ask(&mut link, [255; 3]), ask(&mut link, [9; 3]));
+        for _ in 0..2 {
+            tell(&mut link, Message::Refused(kind::FLASHLIGHT));
+            assert_eq!(link.snapshot.flashlight_rgb, [0; 3]);
+        }
+        // One that it did not refuse is what the next refusal goes back to.
+        ask(&mut link, [7; 3]);
+        link.lamp.1 = Instant::now().checked_sub(REFUSED_WITHIN * 2);
+        ask(&mut link, [8; 3]);
+        tell(&mut link, Message::Refused(kind::FLASHLIGHT));
+        assert_eq!(link.snapshot.flashlight_rgb, [7; 3]);
     }
 
     #[test]

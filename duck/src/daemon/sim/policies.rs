@@ -24,7 +24,9 @@ use std::time::Instant;
 /// The robot's servos are taken to hang on its battery, at 7.4 V; the simulated ones turn as on 5 V, so
 /// they need this much more gain to push alike.
 const SUPPLY: f32 = 7.4 / 5.;
-const ENABLE_GAIN: u16 = (200. * SUPPLY) as u16;
+/// The gain that the robot enables its servos with.
+const GAIN: u16 = 200;
+const ENABLE_GAIN: u16 = (GAIN as f32 * SUPPLY) as u16;
 /// How fast the joints go to the resting pose before the policy has them, rad/s, and the gain there.
 const IDLE_RAD_S: f32 = 1.2;
 const IDLE_GAIN: u16 = 160;
@@ -145,8 +147,9 @@ pub struct PolicyDuck {
     /// The joints' last readings.
     joints: [JointReading; JOINTS],
     walks: bool,
-    /// A policy gave this step's goals.
+    /// A policy gave this step's goals, and which one. A skill's last step hands back to walking.
     thinks: bool,
+    thinker: PolicySlot,
     /// The speeds it was given, and the gain sent with its goals.
     applied: [f32; 3],
     gain: u16,
@@ -166,8 +169,9 @@ impl PolicyDuck {
             stop: None,
             walks: false,
             thinks: false,
+            thinker: PolicySlot::Walk,
             applied: [0.; 3],
-            gain: ENABLE_GAIN,
+            gain: GAIN,
             eval_us: 0.,
         })
     }
@@ -217,6 +221,7 @@ impl PolicyDuck {
     /// The running policy's goals.
     fn think(&mut self, command: &PolicyCommand) -> Option<PolicyGoals> {
         let imu = self.simulator.imu();
+        self.thinker = self.loaded.set.active();
         let began = Instant::now();
         let goals = self.loaded.set.tick(command, &imu, &self.joints, None);
         let took = began.elapsed().as_secs_f32() * 1e6;
@@ -391,7 +396,7 @@ impl Body for PolicyDuck {
 
     fn stand_anew(&mut self) -> Result<(), DxlError> {
         (self.simulator, self.bus) = Self::fresh()?;
-        (self.power, self.torque, self.asked_up, self.stop) = (Power::Stand, true, false, None);
+        (self.power, self.torque, self.gain, self.asked_up, self.stop) = (Power::Stand, true, GAIN, false, None);
         (self.joints, self.walks, self.thinks, self.applied) = (found(&self.simulator), false, false, [0.; 3]);
         self.fall = watching();
         self.loaded.set.restart();
@@ -481,7 +486,8 @@ impl Body for PolicyDuck {
             FallRecoveryState::Disarmed => FallRecoveryBadge::Disarmed,
             FallRecoveryState::Armed => FallRecoveryBadge::Armed,
         };
-        let active = self.loaded.set.active();
+        let next = self.loaded.set.active();
+        let active = if self.thinks { self.thinker } else { next };
         let policy = PolicyStatus { loaded: self.loaded.fit, refused: self.loaded.refused, eval_us: self.eval_us };
         let mut slots = self.loaded.files;
         slots[active as usize].active = self.thinks;
@@ -494,8 +500,10 @@ impl Body for PolicyDuck {
             model: file_of(active),
             slots,
             applied: self.applied,
+            // It has its speeds at once.
+            ramps: false,
             gain: self.gain,
         };
-        State { mode, stop: self.stop, recovery, skill: skill_of(active), policy, runs }
+        State { mode, stop: self.stop, recovery, skill: skill_of(next).or(skill_of(active)), policy, runs }
     }
 }

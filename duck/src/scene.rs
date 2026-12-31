@@ -232,7 +232,11 @@ impl View3d {
 fn policy_caption(s: &DuckSnapshot, parts: usize, out: &mut String) {
     let live = s.source == DuckSource::LiveLink;
     if live && !s.connected {
-        return out.push_str("RL: no robot");
+        out.push_str("RL: no robot");
+        if s.operator_stop == OperatorStop::Unsent {
+            out.push_str("  ·  stop unsent");
+        }
+        return;
     }
     let t = &s.telemetry;
     out.push_str("RL: ");
@@ -244,7 +248,10 @@ fn policy_caption(s: &DuckSnapshot, parts: usize, out: &mut String) {
     if parts > 2 {
         out.push_str("  ·  ");
         out.push_str(match s.recovery {
-            _ if s.operator_stop != OperatorStop::None => "stopped",
+            // It may still move until it says that it stopped.
+            _ if s.operator_stop == OperatorStop::Unsent => "stop unsent",
+            _ if s.operator_stop == OperatorStop::Unconfirmed => "stopping...",
+            _ if s.operator_stop == OperatorStop::Holds || live && s.mode == DuckMode::EmergencyStop => "stopped",
             _ if live => "live",
             FallRecoveryBadge::Armed if s.mode == DuckMode::Walk => "walking",
             recovery => recovery.name(),
@@ -807,6 +814,15 @@ mod tests {
         assert_eq!(caption(&s, 4), "RL: not told  ·  held  ·  live");
         s.telemetry.policy_model.set("velstand.onnx");
         assert_eq!(caption(&s, 4), "RL: velstand.onnx  ·  held  ·  live");
+        // Stopped is only what the robot says that it is.
+        for (stop, word) in [(OperatorStop::Unsent, "stop unsent"), (OperatorStop::Unconfirmed, "stopping..."), (OperatorStop::Holds, "stopped")] {
+            s.operator_stop = stop;
+            assert_eq!(caption(&s, 4), format!("RL: velstand.onnx  ·  held  ·  {word}"));
+        }
+        (s.operator_stop, s.mode) = (OperatorStop::None, DuckMode::EmergencyStop);
+        assert_eq!(caption(&s, 4), "RL: velstand.onnx  ·  held  ·  stopped", "by somebody else");
+        (s.operator_stop, s.connected) = (OperatorStop::Unsent, false);
+        assert_eq!(caption(&s, 4), "RL: no robot  ·  stop unsent");
     }
 
     #[test]

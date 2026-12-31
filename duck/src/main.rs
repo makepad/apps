@@ -162,6 +162,34 @@ impl Hands {
     }
 }
 
+/// The robot's beak follows the speech made here.
+#[derive(Default)]
+struct BeakSync {
+    /// When it is told next; `None` while it is at rest.
+    due: Option<f64>,
+    /// The robot's session in which it said that it moves no beak: it is not asked again.
+    refused: Option<u32>,
+}
+
+impl BeakSync {
+    /// Whether to tell the beak now. After the speech it is told once more, to close. `settles`: the
+    /// robot may still object to something else, which a word to the beak would wipe out.
+    fn is_due(&mut self, now: f64, duck: &DuckSnapshot, can: bool, speaks: bool, settles: bool) -> bool {
+        if duck.notice == Notice::Refused(kind::BEAK) {
+            self.refused = Some(duck.session);
+        }
+        if !can || self.refused == Some(duck.session) || !speaks && self.due.is_none() {
+            self.due = None;
+            return false;
+        }
+        if settles || speaks && self.due.is_some_and(|due| now < due) {
+            return false;
+        }
+        self.due = speaks.then_some(now + DRIVE_EVERY);
+        true
+    }
+}
+
 fn notice_text(notice: Notice, models: &Path, out: &mut String) {
     let _ = match notice {
         Notice::None => Ok(()),
@@ -261,8 +289,9 @@ pub struct App {
     #[rust(std::time::Instant::now())] clock: std::time::Instant,
     /// The next picture of the head camera is to be saved.
     #[rust] saves_picture: bool,
-    /// The robot's beak follows the speech, and when it is told next.
-    #[rust] beak_due: Option<f64>,
+    #[rust] beak: BeakSync,
+    /// Whose picture the GPU was asked for, if it is the model's.
+    #[rust] ai_capture: Option<u64>,
     /// Frames for which the conversation is still scrolled to its end.
     #[rust] ai_scrolls: u8,
     #[rust(2usize)] speed: usize,
@@ -317,12 +346,19 @@ impl App {
             worker.emergency_stop();
         }
         self.ai.on_estop(self.voice.as_mut());
-        self.beak_due = None;
+        self.beak.due = None;
     }
 
-    /// Ends the model's turn before the duck it moves is another one, or its own movements count.
+    /// Ends the model's turn.
     fn interrupt_ai(&mut self) {
         if self.ai.cancel(self.voice.as_mut()) {
+            self.send(UiCmd::Drive(Stick::now([0.; 3], 0)));
+        }
+    }
+
+    /// Ends the model's turn, and what was said for it, before the duck it moves is another one.
+    fn part_ai(&mut self) {
+        if self.ai.change_duck(self.voice.as_mut()) {
             self.send(UiCmd::Drive(Stick::now([0.; 3], 0)));
         }
     }
@@ -350,7 +386,6 @@ impl App {
     fn run_ai(&mut self, cx: &mut Cx) {
         let Some(mut voice) = self.voice.take() else { return };
         let stopped = self.worker().is_some_and(Worker::is_stopped);
-        let mute = if self.ai.speaks { self.ai.mouth.failed.clone() } else { Some("the operator has muted you".into()) };
         let now = Now {
             at: self.clock.elapsed().as_secs_f64(),
             duck: &self.shown,
@@ -358,7 +393,7 @@ impl App {
             paused: self.source == DuckSource::Sim && SPEEDS[self.speed] == SimSpeed::Paused,
             hands: self.hands.held() != 0,
             sees: self.ai.sees,
-            mute: mute.as_deref(),
+            mute: None,
         };
         self.ai.tick(&now, &mut voice);
         self.voice = Some(voice);
@@ -370,11 +405,10 @@ impl App {
                     self.show_pose(cx, command);
                 }
                 Act::Call(call) => _ = self.voice.as_mut().map(|voice| voice.say(call)),
-                Act::Look => match self.scene(cx, |cx, scene| scene.capture_eye(cx)) {
-                    Some(Ok(Some(picture))) => self.show_ai(cx, picture),
-                    Some(Ok(None)) => {}
-                    _ => self.ai.see(Err("the camera has no picture yet".into())),
-                },
+                Act::Look => {
+                    let id = self.ai.begin_capture();
+                    self.capture_for_ai(cx, id);
+                }
                 Act::Say(text) => {
                     let wake = self.ai.wake.clone();
                     self.ai.mouth.say(&text, &wake);
@@ -388,13 +422,22 @@ impl App {
         }
     }
 
+    /// Asks the camera for the picture with that number. If an older one is still on its way, this one
+    /// is asked for when that has come.
+    fn capture_for_ai(&mut self, cx: &mut Cx, id: u64) {
+        match self.scene(cx, |cx, scene| (scene.is_capturing(), scene.capture_eye(cx))) {
+            Some((_, Ok(Some(picture)))) => self.show_ai(cx, id, picture),
+            Some((false, Ok(None))) => self.ai_capture = Some(id),
+            Some((true, Ok(None))) => {}
+            _ => self.ai.see(id, Err("the camera has no picture yet".into())),
+        }
+    }
+
     /// Makes a picture ready for the model, away from the screen's thread.
-    fn show_ai(&mut self, cx: &mut Cx, picture: Picture) {
-        if self.ai.wants_picture() {
-            match cx.task_pool().submit(Class::Interactive, move || ai::vision::encode(picture)) {
-                Ok(task) => self.ai.encoding = Some(task),
-                Err(e) => self.ai.see(Err(format!("{e:?}"))),
-            }
+    fn show_ai(&mut self, cx: &mut Cx, id: u64, picture: Picture) {
+        match cx.task_pool().submit(Class::Interactive, move || ai::vision::encode(picture)) {
+            Ok(task) => self.ai.encode(id, task),
+            Err(e) => self.ai.see(id, Err(format!("{e:?}"))),
         }
     }
 
@@ -419,14 +462,10 @@ impl App {
     fn move_robots_beak(&mut self, cx: &mut Cx, now: f64) {
         let speaks = self.voice.as_ref().is_some_and(Voice::is_speaking);
         let can = self.source == DuckSource::LiveLink && self.shown.connected && self.shown.mode.has_torque() && !self.worker().is_some_and(Worker::is_stopped);
-        if !can || !speaks && self.beak_due.is_none() {
-            self.beak_due = None;
+        let settles = self.ai.settles(self.clock.elapsed().as_secs_f64());
+        if !self.beak.is_due(now, &self.shown, can, speaks, settles) {
             return;
         }
-        if speaks && self.beak_due.is_some_and(|due| now < due) {
-            return;
-        }
-        self.beak_due = speaks.then_some(now + DRIVE_EVERY);
         let asked = self.slider(cx, 7) / 100.;
         let level = self.voice.as_ref().filter(|_| speaks).map_or(0., |voice| f32::from_bits(voice.level.load(std::sync::atomic::Ordering::Relaxed)));
         if let Some(worker) = self.worker() {
@@ -478,7 +517,7 @@ impl App {
         if source == self.source {
             return;
         }
-        self.interrupt_ai();
+        self.part_ai();
         self.release_keys();
         self.source = source;
         self.own_notice.clear();
@@ -528,10 +567,11 @@ impl App {
 
     fn disconnect(&mut self, cx: &mut Cx) {
         if self.source == DuckSource::LiveLink {
-            self.interrupt_ai();
+            self.part_ai();
         }
         self.release_keys();
         self.hands.change_robot();
+        self.beak = BeakSync::default();
         // Its thread stops the robot and ends by itself.
         if let Some(mut link) = self.link.take() {
             if link.is_stopped() {
@@ -785,9 +825,7 @@ impl MatchEvent for App {
         }
         if let Some(speaks) = self.ui.check_box(cx, ids!(ai_speaks)).changed(actions) {
             self.ai.speaks = speaks;
-            // An engine that was missing is looked for again.
-            self.ai.mouth.failed = None;
-            self.ai.mouth.hush(self.voice.as_mut());
+            self.ai.mouth.restart(self.voice.as_mut());
         }
         if let Some(&(_, command)) = POWER.iter().chain(&SIM_COMMANDS).find(|(id, _)| clicked(cx, id)) {
             if !matches!(command, UiCmd::Shove | UiCmd::DropFront | UiCmd::DropBack) {
@@ -920,26 +958,31 @@ impl AppMain for App {
                 }
                 if let Some(Some(done)) = self.scene(cx, |cx, scene| scene.take_capture(cx)) {
                     let saves = std::mem::take(&mut self.saves_picture);
+                    let (taken, wanted) = (self.ai_capture.take(), self.ai.wants_picture());
+                    let ours = wanted.filter(|_| taken == wanted);
                     match done {
                         // One picture serves both who asked for it.
-                        Ok(picture) => {
-                            if saves {
-                                if self.ai.wants_picture() {
-                                    self.show_ai(cx, Picture { rgba: picture.rgba.clone(), ..picture });
-                                }
+                        Ok(picture) => match (ours, saves) {
+                            (Some(id), true) => {
+                                self.show_ai(cx, id, Picture { rgba: picture.rgba.clone(), ..picture });
                                 self.save(cx, picture);
-                            } else {
-                                self.show_ai(cx, picture);
                             }
-                        }
+                            (Some(id), false) => self.show_ai(cx, id, picture),
+                            (None, true) => self.save(cx, picture),
+                            (None, false) => {}
+                        },
                         Err(e) => {
                             if saves {
                                 self.own_notice = format!("The picture was not saved: {e:?}");
                             }
-                            if self.ai.wants_picture() {
-                                self.ai.see(Err(format!("the camera's picture was lost: {e:?}")));
+                            if let Some(id) = ours {
+                                self.ai.see(id, Err(format!("the camera's picture was lost: {e:?}")));
                             }
                         }
+                    }
+                    // This one was from before the model asked.
+                    if let (None, Some(id)) = (ours, wanted) {
+                        self.capture_for_ai(cx, id);
                     }
                 }
                 // What the hub sent does not wait for the next frame.
@@ -1081,6 +1124,25 @@ mod tests {
         assert_eq!(frame(&mut hands, &duck), None);
         hands.keys = 1;
         assert_eq!(frame(&mut hands, &duck), Some((forward, 3)));
+    }
+
+    #[test]
+    fn a_beak_that_was_refused_is_left_alone_and_no_objection_is_wiped_out() {
+        let mut duck = DuckSnapshot::new(DuckSource::LiveLink);
+        (duck.connected, duck.session) = (true, 1);
+        let mut beak = BeakSync::default();
+        assert!(beak.is_due(0., &duck, true, true, false) && !beak.is_due(0.01, &duck, true, true, false));
+        // It waits while a tool's command settles, and closes afterwards, once.
+        assert!(!beak.is_due(1., &duck, true, false, true));
+        assert!(beak.is_due(1.1, &duck, true, false, false) && !beak.is_due(1.2, &duck, true, false, false));
+        duck.notice = Notice::Refused(kind::SKILL);
+        assert!(beak.is_due(2., &duck, true, true, false), "that was not about the beak");
+        duck.notice = Notice::Refused(kind::BEAK);
+        assert!(!beak.is_due(3., &duck, true, true, false));
+        duck.notice = Notice::None;
+        assert!(!beak.is_due(4., &duck, true, true, false), "for the whole session");
+        duck.session = 2;
+        assert!(beak.is_due(5., &duck, true, true, false));
     }
 
     #[test]

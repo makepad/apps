@@ -8,7 +8,7 @@
 //! The socket never blocks, and looking the robot up and connecting, which do, have a thread of their
 //! own. So a stop and the end of the link are seen within a few ms, whatever the network does.
 use super::Ends;
-use crate::link::{hear, kind, FrameReader, Heard, LinkError, Message, Outbox, RobotState, WireMode, HEADER};
+use crate::link::{hear, kind, FrameReader, Heard, LinkError, Message, Outbox, RobotState, WireMode};
 use crate::types::{DuckSnapshot, DuckSource, FallRecoveryBadge, Feed, Notice, OperatorStop, Stick, UiCmd, DEADMAN_MS};
 use fab_microduck::behavior::{DuckMode, StopCause};
 use fab_microduck::cad::DuckDimensions;
@@ -525,7 +525,7 @@ pub fn run(host: String, ends: Ends) {
 mod tests {
     use super::*;
     use crate::daemon::{channels, Worker};
-    use crate::link::{CameraFrame, SERVOS};
+    use crate::link::{CameraFrame, HEADER, SERVOS};
     use std::io::ErrorKind;
     use std::net::TcpListener;
 

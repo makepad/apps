@@ -434,6 +434,11 @@ impl DuckScene {
         Ok(None)
     }
 
+    /// Whether a picture is on its way from the GPU.
+    pub fn is_capturing(&self) -> bool {
+        self.asked.is_some()
+    }
+
     /// The picture asked for, once the GPU has handed it over.
     pub fn take_capture(&mut self, cx: &mut Cx) -> Option<Result<Picture, ReadbackError>> {
         let done = cx.try_take_texture_readbacks_for(&[self.asked?]).pop()?;

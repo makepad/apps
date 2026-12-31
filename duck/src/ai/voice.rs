@@ -26,19 +26,49 @@ pub struct Mouth {
     pub failed: Option<String>,
 }
 
-/// Mono samples at the duck's speech rate.
+/// The sample rates an engine may speak at.
+const RATES: std::ops::RangeInclusive<u32> = 8_000..=192_000;
+/// The longest sound played in one piece, in samples at the duck's speech rate: two minutes, far more
+/// than an answer.
+const LONGEST: usize = SPEECH_RATE as usize * 120;
+
+/// Mono samples at the duck's speech rate. The engine may run on another computer, so what it sends is
+/// not trusted: broken samples are silent, and sound at an impossible rate is not played.
 fn at_speech_rate(audio: SpeechAudio) -> Vec<f32> {
-    let SpeechAudio { samples, sample_rate } = audio;
-    if sample_rate == SPEECH_RATE || sample_rate == 0 {
+    let SpeechAudio { mut samples, sample_rate } = audio;
+    if !RATES.contains(&sample_rate) {
+        log!("duck: speech at {sample_rate} samples a second is not played");
+        return Vec::new();
+    }
+    let count = samples.len() as u64 * u64::from(SPEECH_RATE) / u64::from(sample_rate);
+    if count > LONGEST as u64 {
+        log!("duck: {} s of speech in one piece, cut short", count / u64::from(SPEECH_RATE));
+    }
+    let count = count.min(LONGEST as u64) as usize;
+    if sample_rate == SPEECH_RATE {
+        samples.truncate(count);
+        samples.iter_mut().for_each(|v| *v = sound_sample(*v));
         return samples;
     }
-    let (mut resampler, mut input) = (Resampler::default(), samples.iter().copied());
-    let count = samples.len() as u64 * u64::from(SPEECH_RATE) / u64::from(sample_rate);
+    let (mut resampler, mut input) = (Resampler::default(), samples.iter().copied().map(sound_sample));
     let step = sample_rate as f32 / SPEECH_RATE as f32;
     (0..count).map(|_| resampler.next(step, || input.next().unwrap_or(0.))).collect()
 }
 
+fn sound_sample(value: f32) -> f32 {
+    if value.is_finite() { value.clamp(-1., 1.) } else { 0. }
+}
+
 impl Mouth {
+    /// Falls silent. An engine that failed has ended for good, so another one is looked for at the next text.
+    pub fn restart(&mut self, voice: Option<&mut Voice>) {
+        self.hush(voice);
+        if self.failed.is_some() {
+            // A new session numbers its texts from the start.
+            *self = Self::default();
+        }
+    }
+
     pub fn say(&mut self, text: &str, wake: &WakeHook) {
         if text.trim().is_empty() || self.failed.is_some() {
             return;
@@ -75,8 +105,9 @@ impl Mouth {
             TtsEvent::Error { message, .. } => return log!("duck: a text was not spoken: {message}"),
             _ => return,
         };
-        if !audio.is_empty() {
-            self.waiting.push_back(at_speech_rate(audio));
+        let pcm = at_speech_rate(audio);
+        if !pcm.is_empty() {
+            self.waiting.push_back(pcm);
         }
     }
 
@@ -178,6 +209,11 @@ pub struct Ears {
     gate: Gate,
     /// Samples passed on for the utterance under way.
     fed: usize,
+    /// Counts the times all was thrown away, and how often that was when the utterance under way
+    /// began. If it has happened since, the rest of that utterance is not heard either: "do not walk"
+    /// must not become "walk".
+    generation: u64,
+    begun: u64,
     /// The utterances whose texts are awaited.
     awaited: Vec<u64>,
     /// What is understood so far.
@@ -192,7 +228,7 @@ impl Ears {
         self.session.get_or_insert_with(|| {
             SttSession::start(SttConfig { engine: SttEngine::Whisper, timestamps: false, single_segment: true, silence_threshold: Some(0.6), wake: Some(wake.clone()), ..SttConfig::default() })
         });
-        self.mic = mic;
+        (self.mic, self.begun) = (mic, self.generation);
         let ring = Arc::new(MicRing::new());
         self.ring = Some(ring.clone());
         self.live.store(true, Ordering::Relaxed);
@@ -249,20 +285,32 @@ impl Ears {
         self.close(cx);
     }
 
-    /// Throws away what was heard and not yet understood; the microphone stays as it is.
+    /// Throws away what was heard and not yet understood, and the rest of the utterance under way. The
+    /// microphone stays as it is.
     pub fn forget(&mut self) {
+        // The gate must know whether someone is speaking just now.
+        self.listen();
         if let Some(session) = &self.session {
             session.cancel();
         }
-        (self.fed, self.gate) = (0, Gate::default());
+        self.generation += 1;
+        self.fed = 0;
+        self.gate.before.clear();
         self.awaited.clear();
         self.partial.clear();
+        self.drain();
+    }
+
+    fn drain(&mut self) {
         let mut block = [0.; BLOCK];
         while self.ring.as_ref().is_some_and(|ring| ring.pop_slice(&mut block) > 0) {}
     }
 
     /// The utterance is over: its text comes later, unless it was only a tap of the key.
     fn end(&mut self) {
+        if self.begun != self.generation {
+            return;
+        }
         let Some(session) = &self.session else { return };
         // Also a tap is ended: a cancel would take the utterances before it along.
         let utterance = session.end_utterance();
@@ -277,7 +325,14 @@ impl Ears {
         let (mut block, mut heard) = ([0.; BLOCK], Vec::new());
         while ring.available() >= BLOCK {
             ring.pop_slice(&mut block);
-            let gated = if self.mic == Mic::Open { self.gate.pass(&block, &mut heard) } else {
+            let gated = if self.mic == Mic::Open {
+                let talked = self.gate.talks;
+                let gated = self.gate.pass(&block, &mut heard);
+                if !talked && gated != Gated::Quiet {
+                    self.begun = self.generation;
+                }
+                gated
+            } else {
                 heard.extend_from_slice(&block);
                 Gated::Talk
             };
@@ -293,8 +348,11 @@ impl Ears {
     }
 
     fn feed(&mut self, heard: Vec<f32>) {
-        if let (false, Some(session)) = (heard.is_empty(), &self.session) {
-            self.fed += heard.len();
+        if heard.is_empty() || self.begun != self.generation {
+            return;
+        }
+        self.fed += heard.len();
+        if let Some(session) = &self.session {
             session.feed(heard);
         }
     }
@@ -329,8 +387,7 @@ impl Ears {
             if self.fed > 0 {
                 self.forget();
             }
-            let mut block = [0.; BLOCK];
-            while self.ring.as_ref().is_some_and(|ring| ring.pop_slice(&mut block) > 0) {}
+            self.drain();
             self.gate = Gate::default();
         } else {
             self.listen();
@@ -393,6 +450,72 @@ mod tests {
             assert!(pcm[8..pcm.len() - 8].iter().all(|v| (v - 0.5).abs() < 1e-3));
         }
         assert!(at_speech_rate(sound(0, 48_000)).is_empty());
+    }
+
+    #[test]
+    fn broken_speech_is_silent_and_never_grows() {
+        for rate in [0, 1, 7_999, 192_001, u32::MAX] {
+            assert!(at_speech_rate(sound(50_000, rate)).is_empty(), "{rate}");
+        }
+        assert_eq!(at_speech_rate(sound(LONGEST + 9, SPEECH_RATE)).len(), LONGEST);
+        assert_eq!(at_speech_rate(sound(LONGEST / 2, 8_000)).len(), LONGEST);
+        for sample_rate in [8_000, SPEECH_RATE, 192_000] {
+            let samples = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX, f32::MIN, 0.5].repeat(500);
+            let pcm = at_speech_rate(SpeechAudio { samples, sample_rate });
+            assert!(!pcm.is_empty() && pcm.iter().all(|v| v.abs() <= 2.), "{sample_rate}");
+        }
+    }
+
+    #[test]
+    fn a_failed_engine_is_looked_for_again_and_its_numbers_start_anew() {
+        let mut mouth = Mouth { said: 7, in_parts: 7, ..Mouth::default() };
+        mouth.restart(None);
+        assert_eq!((mouth.said, mouth.hushed), (7, 7), "one that works goes on");
+        mouth.hear_engine(TtsEvent::Failed("none".into()));
+        mouth.restart(None);
+        assert!(mouth.failed.is_none() && mouth.session.is_none());
+        for utterance in [1, 2] {
+            mouth.hear_engine(TtsEvent::Audio { utterance, audio: sound(100, SPEECH_RATE), timings: None, secs: 0. });
+        }
+        assert_eq!(mouth.waiting.len(), 2);
+    }
+
+    #[test]
+    fn what_was_said_to_one_duck_never_moves_another() {
+        let ring = Arc::new(MicRing::new());
+        let hear = |ears: &mut Ears, level: f32, blocks: usize| {
+            (0..blocks * BLOCK).for_each(|_| _ = ring.push(level));
+            assert_eq!(ears.tick(false), None);
+        };
+        for mic in [Mic::Held, Mic::Open] {
+            let mut brain = crate::ai::Brain::default();
+            (brain.ears.mic, brain.ears.ring) = (mic, Some(ring.clone()));
+            hear(&mut brain.ears, 0.1, 20);
+            assert_eq!(brain.ears.fed, 20 * BLOCK);
+            // One text is on its way, and some sound was not looked at yet.
+            brain.ears.awaited = vec![5];
+            (0..10 * BLOCK).for_each(|_| _ = ring.push(0.1));
+            brain.change_duck(None);
+            assert_eq!((brain.ears.fed, ring.available(), brain.ears.awaits()), (0, 0, false));
+            let late = SttEvent::Final { utterance: 5, transcript: makepad_ai_hub::speech::Transcript::from_text("walk"), secs: 0. };
+            assert_eq!(brain.ears.hear_engine(late), None);
+            // Nor is the rest of the sentence heard.
+            hear(&mut brain.ears, 0.1, 20);
+            assert_eq!(brain.ears.fed, 0);
+            // A new one is: after a pause, or when the key is pressed again.
+            hear(&mut brain.ears, 0., PAUSE_BLOCKS);
+            if mic == Mic::Held {
+                brain.ears.begun = brain.ears.generation;
+            }
+            hear(&mut brain.ears, 0.1, 20);
+            assert!(brain.ears.fed >= 20 * BLOCK, "{mic:?}");
+        }
+        // Nobody was speaking: the next word counts.
+        let mut ears = Ears { mic: Mic::Open, ring: Some(ring.clone()), ..Ears::default() };
+        hear(&mut ears, 0., 20);
+        ears.forget();
+        hear(&mut ears, 0.1, 9);
+        assert_eq!(ears.fed, 9 * BLOCK);
     }
 
     #[test]

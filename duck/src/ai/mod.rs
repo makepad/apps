@@ -132,8 +132,10 @@ pub struct Brain {
     runner: Runner,
     pub mouth: Mouth,
     pub ears: Ears,
-    /// The picture that is being made ready.
-    pub encoding: Option<TaskHandle<Result<ToolImage, String>>>,
+    /// Counts the pictures asked for; the newest that is still wanted, and the one being made ready.
+    captures: u64,
+    capture: Option<u64>,
+    encoding: Option<(u64, TaskHandle<Result<ToolImage, String>>)>,
     pub acts: Vec<Act>,
     log: Log,
     /// The last sentence, not spoken yet.
@@ -155,6 +157,8 @@ impl Default for Brain {
             runner: Runner::default(),
             mouth: Mouth::default(),
             ears: Ears::default(),
+            captures: 0,
+            capture: None,
             encoding: None,
             acts: Vec::new(),
             log: Log::default(),
@@ -200,13 +204,33 @@ impl Brain {
         self.turn = Turn::Thinks;
     }
 
-    /// Whether a picture that arrives is for the model.
-    pub fn wants_picture(&self) -> bool {
-        self.encoding.is_none() && (matches!(self.turn, Turn::Sees { .. }) || self.runner.looks())
+    /// [`Act::Look`] is being done: the number of its picture. Those before it are not wanted any more.
+    pub fn begin_capture(&mut self) -> u64 {
+        self.captures += 1;
+        (self.capture, self.encoding) = (Some(self.captures), None);
+        self.captures
     }
 
-    /// The picture that [`Act::Look`] asked for, ready to send, or why there is none.
-    pub fn see(&mut self, picture: Result<ToolImage, String>) {
+    /// The number of the picture that the model waits for and that has not come yet.
+    pub fn wants_picture(&self) -> Option<u64> {
+        self.capture.filter(|_| self.encoding.is_none() && (matches!(self.turn, Turn::Sees { .. }) || self.runner.looks()))
+    }
+
+    /// The wanted picture is being made ready to send.
+    pub fn encode(&mut self, id: u64, task: TaskHandle<Result<ToolImage, String>>) {
+        self.encoding = Some((id, task));
+    }
+
+    /// The picture with that number, ready to send, or why there is none.
+    pub fn see(&mut self, id: u64, picture: Result<ToolImage, String>) {
+        if self.capture.take_if(|wanted| *wanted == id).is_some() {
+            self.take_picture(picture);
+        }
+    }
+
+    fn take_picture(&mut self, picture: Result<ToolImage, String>) {
+        // The operator may have changed their mind meanwhile.
+        let picture = if self.sees { picture } else { Err("the operator has switched your vision off".into()) };
         if matches!(self.turn, Turn::Sees { .. }) {
             let image = picture.map_err(|why| self.log.add(Who::Note, format!("Without a picture: {why}"))).ok();
             self.pose_question(image);
@@ -223,12 +247,24 @@ impl Brain {
             self.log.add(Who::Note, "Interrupted.");
         }
         self.turn = Turn::None;
-        self.encoding = None;
+        (self.capture, self.encoding) = (None, None);
         self.acts.clear();
         self.unspoken.clear();
         self.phase.clear();
         self.mouth.hush(voice);
         self.runner.clear()
+    }
+
+    /// Another duck is shown from now on, or none: nothing that was said to the one before may move it.
+    /// Returns whether that one was walking for the turn.
+    pub fn change_duck(&mut self, voice: Option<&mut Voice>) -> bool {
+        self.ears.forget();
+        self.cancel(voice)
+    }
+
+    /// Whether the duck may still object to what the model asked of it.
+    pub fn settles(&self, at: f64) -> bool {
+        self.runner.settles(at)
     }
 
     /// The operator's emergency stop: the turn, the walk and the speech end, and so does what was
@@ -329,14 +365,14 @@ impl Brain {
             self.acts.clear();
             return self.acts.push(Act::EmergencyStop);
         }
-        if let Some(done) = self.encoding.as_mut().and_then(TaskHandle::try_take) {
+        if let Some((id, done)) = self.encoding.as_mut().and_then(|(id, task)| Some((*id, task.try_take()?))) {
             self.encoding = None;
-            self.see(done.unwrap_or_else(|e| Err(format!("{e:?}"))));
+            self.see(id, done.unwrap_or_else(|e| Err(format!("{e:?}"))));
         }
         if let Turn::Sees { until, .. } = &mut self.turn {
             if now.at > *until.get_or_insert(now.at + PICTURE) {
-                self.encoding = None;
-                self.see(Err("the camera gave none".into()));
+                (self.capture, self.encoding) = (None, None);
+                self.take_picture(Err("the camera gave none".into()));
             }
         }
         if let Some(text) = self.ears.tick(voice.is_speaking()) {
@@ -344,7 +380,8 @@ impl Brain {
                 self.acts.push(tools::stand_still());
             }
         }
-        self.runner.tick(now, &mut self.acts);
+        let mute = if self.speaks { self.mouth.failed.as_deref() } else { Some("the operator has muted you") };
+        self.runner.tick(&Now { mute, ..*now }, &mut self.acts);
         if self.turn == Turn::Acts {
             if let (Some(replies), Some(chat)) = (self.runner.take_replies(), &self.chat) {
                 for (reply, is_error) in &replies {
@@ -544,15 +581,17 @@ mod tests {
         let image = || ToolImage { label: "duck eye".into(), png: Arc::from([0u8; 4]) };
         let (mut brain, script, duck, mut voice) = brain();
         brain.ask("", true, None);
-        assert_eq!((&brain.acts[..], brain.wants_picture()), (&[Act::Look][..], true));
-        brain.see(Ok(image()));
+        assert_eq!((&brain.acts[..], brain.wants_picture()), (&[Act::Look][..], None));
+        let id = brain.begin_capture();
+        brain.see(id, Ok(image()));
         assert_eq!(script.told(), [Told::Picture, Told::Ask("What do you see?".into())]);
-        assert!(!brain.wants_picture());
+        assert!(brain.wants_picture().is_none());
         // The model looks by itself.
         script.says([call("look_camera", &[]), done(1)]);
         brain.tick(&now(1., &duck), &mut voice);
-        assert!(brain.wants_picture());
-        brain.see(Ok(image()));
+        let id = brain.begin_capture();
+        assert_eq!(brain.wants_picture(), Some(id));
+        brain.see(id, Ok(image()));
         brain.tick(&now(1.1, &duck), &mut voice);
         assert_eq!(script.told(), [Told::Picture, Told::Answer(vec![false])]);
         // Another question; no picture comes.
@@ -561,10 +600,32 @@ mod tests {
         assert_eq!(script.told(), [Told::Stop]);
         brain.tick(&now(5.1, &duck), &mut voice);
         assert_eq!(script.told(), [Told::Ask("And now?".into())]);
+        // That picture comes now, with another question already asked: it is not for that one.
+        let late = brain.begin_capture();
+        brain.ask("And here?", true, None);
+        let id = brain.begin_capture();
+        script.told();
+        brain.see(late, Ok(image()));
+        assert_eq!((script.told(), brain.wants_picture()), (vec![], Some(id)));
+        // The operator switches the vision off while the right one is on its way.
+        brain.sees = false;
+        brain.see(id, Ok(image()));
+        assert_eq!(script.told(), [Told::Ask("And here?".into())]);
+        brain.sees = true;
         // Without leave to see, a question goes at once.
         brain.sees = false;
         brain.ask("Hello", true, None);
         assert_eq!(script.told(), [Told::Stop, Told::Ask("Hello".into())]);
+    }
+
+    #[test]
+    fn a_muted_duck_says_so_and_waits_without_allocating() {
+        let (mut brain, script, duck, mut voice) = brain();
+        brain.ask("Sing", false, None);
+        script.says([call("say", &[("text", "La")]), done(1)]);
+        brain.tick(&now(0., &duck), &mut voice);
+        assert_eq!(script.told(), [Told::Ask("Sing".into()), Told::Answer(vec![true])]);
+        assert_eq!(measured(|| brain.tick(&now(1., &duck), &mut voice)), 0);
     }
 
     #[test]

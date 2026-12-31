@@ -27,6 +27,8 @@ pub mod instruction {
     pub const STATUS: u8 = 0x55;
     pub const SYNC_READ: u8 = 0x82;
     pub const SYNC_WRITE: u8 = 0x83;
+    /// As [`SYNC_READ`], but all answer in one packet. X330 servos know it from firmware 46 on.
+    pub const FAST_SYNC_READ: u8 = 0x8a;
 }
 
 /// XL330-M288-T control table addresses.
@@ -85,6 +87,7 @@ pub mod xl330 {
     /// The PWM register's value at full drive.
     pub const FULL_PWM: f64 = 885.;
     pub const DEFAULT_POSITION_P_GAIN: u16 = 400;
+    pub const MAX_POSITION_P_GAIN: u16 = 16383;
     /// The factory's Shutdown mask: voltage, heat, electrical shock and overload.
     pub const SHUTDOWN: u8 = 53;
     pub const TEMPERATURE_LIMIT_C: u8 = 70;
@@ -128,6 +131,8 @@ pub enum DxlError {
     NotFinite { joint: usize },
     /// A time step that is negative, NaN or infinite.
     BadPeriod,
+    /// The line did not fall silent after a request: whatever is sent now may run into an answer.
+    BusBusy,
     /// The port itself failed.
     Transport(&'static str),
 }
@@ -147,6 +152,7 @@ impl fmt::Display for DxlError {
             Self::BadPeriod => write!(f, "the time step is negative or not finite"),
             Self::TooLong => write!(f, "the packet is longer than {MAX_PACKET} bytes"),
             Self::NotFinite { joint } => write!(f, "the goal of joint {joint} is not finite"),
+            Self::BusBusy => write!(f, "the servo line does not fall silent"),
             Self::Transport(why) => write!(f, "servo port: {why}"),
         }
     }
@@ -172,7 +178,12 @@ const CRC_TABLE: [u16; 256] = {
 
 /// CRC-16 with polynomial 0x8005, most significant bit first, from zero.
 pub fn crc16(bytes: &[u8]) -> u16 {
-    bytes.iter().fold(0, |crc, byte| crc << 8 ^ CRC_TABLE[usize::from((crc >> 8) as u8 ^ byte)])
+    crc16_on(0, bytes)
+}
+
+/// The checksum of what `crc` is the checksum of, with `bytes` behind it.
+fn crc16_on(crc: u16, bytes: &[u8]) -> u16 {
+    bytes.iter().fold(crc, |crc, byte| crc << 8 ^ CRC_TABLE[usize::from((crc >> 8) as u8 ^ byte)])
 }
 
 /// Writes one packet, stuffed and checksummed, and returns its length. Stuffing covers everything
@@ -249,6 +260,61 @@ pub fn scan(bytes: &mut [u8]) -> Scan {
         }
     }
     Scan::Packet { skip: end, id, instruction: bytes[body], params: body + 1..to }
+}
+
+/// What each device adds to a Fast Sync Read's answer besides its data: error, id and a checksum.
+const FAST_OVERHEAD: usize = 4;
+
+/// What the front of a receive buffer holds of a Fast Sync Read's answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FastScan {
+    /// Bytes in front that are no part of the answer, used up in every case.
+    pub skip: usize,
+    /// Devices whose answers are whole, right and in the order asked. They went to `take`.
+    pub taken: usize,
+    /// No more bytes of the answer are to come.
+    pub complete: bool,
+    /// A checksum, a length or an id is wrong, and all behind it is lost. It may still be on its way:
+    /// nothing may be sent before the answer is complete, or the line has fallen silent.
+    pub damaged: bool,
+}
+
+/// Reads the one packet that `ids` answer a Fast Sync Read with: header, id 0xfe, length and 0x55,
+/// then from each device its error, its id, `N` bytes and a checksum. Every checksum covers the packet
+/// from its header on, so the devices before a cut or damaged place can be trusted. Unlike all other
+/// packets it is not stuffed: the data may look like a header.
+///
+/// Devices before the `skip`th were handed out by an earlier scan of the same bytes.
+pub fn scan_fast<const N: usize>(bytes: &[u8], ids: &[u8], skip: usize, mut take: impl FnMut(u8, u8, &[u8; N])) -> FastScan {
+    let length = (1 + ids.len() * (N + FAST_OVERHEAD)) as u16;
+    let ([low, high], [h0, h1, h2, h3]) = (length.to_le_bytes(), HEADER);
+    let head = [h0, h1, h2, h3, BROADCAST, low, high, instruction::STATUS];
+    // The echo of the request differs in its last byte.
+    let Some(start) = bytes.windows(head.len()).position(|window| window == head) else {
+        // An answer of another length than asked for: how much of it is to come is not known.
+        let other = bytes.windows(head.len()).position(|window| window[..5] == head[..5] && window[7] == head[7]);
+        // The end may be the start of a head.
+        let skip = other.map_or(bytes.len().saturating_sub(head.len() - 1), |at| at + head.len());
+        return FastScan { skip, taken: 0, complete: false, damaged: other.is_some() };
+    };
+    let mut crc = crc16(&head);
+    let body = &bytes[start + head.len()..];
+    let arrived = body.len() >= ids.len() * (N + FAST_OVERHEAD);
+    for (i, (&id, block)) in ids.iter().zip(body.chunks(N + FAST_OVERHEAD)).enumerate() {
+        let Some((said, check)) = block.split_last_chunk::<2>().filter(|_| block.len() == N + FAST_OVERHEAD) else {
+            return FastScan { skip: start, taken: i, complete: false, damaged: false };
+        };
+        crc = crc16_on(crc, said);
+        let (&[error, from], Ok(data)) = (&[said[0], said[1]], <&[u8; N]>::try_from(&said[2..])) else { break };
+        if crc != u16::from_le_bytes(*check) || from != id {
+            return FastScan { skip: start, taken: i, complete: arrived, damaged: true };
+        }
+        crc = crc16_on(crc, check);
+        if i >= skip {
+            take(id, error, data);
+        }
+    }
+    FastScan { skip: start, taken: (body.len() / (N + FAST_OVERHEAD)).min(ids.len()), complete: arrived, damaged: false }
 }
 
 /// A half-duplex serial port to the servos.
@@ -412,6 +478,9 @@ pub struct ServoBus<T> {
     pub beak: Option<JointServo>,
     /// How often a request is sent before its servo counts as lost.
     pub attempts: u32,
+    /// The joints are asked by Fast Sync Read first, which turns the bus around once instead of once a
+    /// servo, and those it brings nothing from by Sync Read. Every servo needs firmware 46 for it.
+    pub fast_sync_read: bool,
     /// The joints in their order, then the beak.
     pub health: [ServoHealth; SERVOS],
     pub stats: BusStats,
@@ -438,6 +507,7 @@ impl<T: ServoTransport> ServoBus<T> {
             joints,
             beak: None,
             attempts: 3,
+            fast_sync_read: false,
             health: std::array::from_fn(|i| ServoHealth { id: joints.get(i).map_or(BEAK_SERVO_ID, |joint| joint.id), ..Default::default() }),
             stats: BusStats::default(),
             position_p_gain: xl330::DEFAULT_POSITION_P_GAIN,
@@ -569,6 +639,60 @@ impl<T: ServoTransport> ServoBus<T> {
         let head = address.to_le_bytes().into_iter().chain((N as u16).to_le_bytes());
         let body = values.into_iter().flat_map(|(id, value)| std::iter::once(id).chain(value));
         self.send(BROADCAST, instruction::SYNC_WRITE, head.chain(body))
+    }
+
+    /// Reads `N` bytes from the same address of several devices, which answer in one packet, and hands
+    /// each one's id, error byte and data to `take`. Returns how many answered: the first ones asked,
+    /// as nothing behind a device that is silent or damaged can be told apart. It is sent once.
+    ///
+    /// It returns when the answer has passed, damaged or not: the line is free for the next request.
+    /// If that takes too long it is [`DxlError::BusBusy`], and nothing may be sent yet.
+    pub fn fast_sync_read<const N: usize>(&mut self, address: u16, ids: &[u8], mut take: impl FnMut(u8, u8, &[u8; N])) -> Result<usize, DxlError> {
+        // The echo of the request comes into the same buffer.
+        if ids.len() * (N + FAST_OVERHEAD + 1) + MAX_PACKET / 4 > self.input.len() {
+            return Err(DxlError::TooLong);
+        }
+        for (i, &id) in ids.iter().enumerate() {
+            if id > MAX_ID {
+                return Err(DxlError::ReservedId { id });
+            }
+            if ids[..i].contains(&id) {
+                return Err(DxlError::SharedId { id });
+            }
+        }
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let head = address.to_le_bytes().into_iter().chain((N as u16).to_le_bytes());
+        self.send(BROADCAST, instruction::FAST_SYNC_READ, head.chain(ids.iter().copied()))?;
+        let (mut taken, mut heard, mut damaged) = (0, 0, false);
+        loop {
+            let found = scan_fast(&self.input[..self.input_len], ids, taken, &mut take);
+            self.drop_input(found.skip);
+            (taken, damaged) = (found.taken, damaged | found.damaged);
+            // A line that never falls silent must not hold the control step for ever.
+            if !found.complete && heard > 2 * self.input.len() {
+                self.stats.crc_errors += u64::from(damaged);
+                return Err(DxlError::BusBusy);
+            }
+            let count = if found.complete { 0 } else { self.transport.receive(&mut self.input[self.input_len..])? };
+            self.input_len += count;
+            heard += count;
+            if count == 0 {
+                self.stats.crc_errors += u64::from(damaged);
+                self.stats.rx_packets += u64::from(found.complete && !found.damaged);
+                self.stats.timeouts += u64::from(!found.complete && !damaged);
+                return Ok(taken);
+            }
+        }
+    }
+
+    /// Sets the joints' Position P Gain in one packet, until [`Self::enable`] or [`Self::resume`] puts
+    /// the one given to `enable` back. The beak keeps its own. Nothing confirms it: send it again
+    /// while it matters.
+    pub fn write_gains(&mut self, gain: u16) -> Result<(), DxlError> {
+        let gain = gain.min(xl330::MAX_POSITION_P_GAIN).to_le_bytes();
+        self.sync_write(register::POSITION_P_GAIN, self.joints.map(|joint| (joint.id, gain)))
     }
 
     /// Writes an EEPROM register only when its stored value differs, avoiding flash wear.
@@ -807,6 +931,20 @@ impl<T: ServoTransport> ServoBus<T> {
         Ok(())
     }
 
+    /// Moves the joints towards these goals, as far as `seconds` allow each from the last goal that its
+    /// servo was sent: inside its range and no faster than its speed limit. When the port refuses the
+    /// packet that goal stays as it was, and the next move starts from it again.
+    pub fn move_joints(&mut self, goals: &[f32; JOINTS], seconds: f32) -> Result<(), DxlError> {
+        if !(seconds.is_finite() && seconds >= 0.) {
+            return Err(DxlError::BadPeriod);
+        }
+        let mut limited = [0.; JOINTS];
+        for (i, joint) in self.joints.iter().enumerate() {
+            limited[i] = joint.limit_goal(goals[i], self.health[i].goal_rad, seconds).ok_or(DxlError::NotFinite { joint: i })?;
+        }
+        self.write_goals(&limited)
+    }
+
     /// Moves the beak towards this opening, from 0 (closed) to 1, as far as `seconds` allow from its
     /// last goal: from where it was found, after its torque was off.
     pub fn write_beak(&mut self, open: f32, seconds: f32) -> Result<(), DxlError> {
@@ -894,7 +1032,8 @@ impl<T: ServoTransport> ServoBus<T> {
         Ok(None)
     }
 
-    /// Reads all joints in one exchange, asking again only for those whose answer was lost.
+    /// Reads all joints in one exchange, asking again only for those whose answer was lost. With
+    /// [`Self::fast_sync_read`] that is the first exchange, and the others are Sync Reads.
     /// A joint that stays silent is `None`. The beak's reading goes to [`Self::health`].
     pub fn read_joints(&mut self) -> Result<[Option<JointReading>; JOINTS], DxlError> {
         let mut readings = [None; JOINTS];
@@ -902,22 +1041,33 @@ impl<T: ServoTransport> ServoBus<T> {
         let mut beak_reading = None;
         for attempt in 0..self.attempts {
             let (joints, seen) = (self.joints, readings);
-            // The beak is asked once: its silence must not take the legs' time.
-            let asked = beak.filter(|_| attempt == 0);
-            let missing = (0..JOINTS).filter(|&i| seen[i].is_none()).map(|i| joints[i].id).chain(asked.map(|beak| beak.id));
-            let head = register::PRESENT_CURRENT.to_le_bytes().into_iter().chain((READING_LEN as u16).to_le_bytes());
-            self.stats.retries += u64::from(attempt > 0);
-            self.send(BROADCAST, instruction::SYNC_READ, head.chain(missing))?;
-            self.receive(|id, error, data| {
-                if let (0, Ok(data)) = (error & 0x7f, <[u8; READING_LEN]>::try_from(data)) {
-                    if let Some(i) = joints.iter().position(|joint| joint.id == id) {
-                        readings[i] = Some(joints[i].reading(error, data));
-                    } else if let Some(beak) = asked.filter(|beak| beak.id == id) {
-                        beak_reading = Some(beak.reading(error, data));
-                    }
+            // The beak is asked once: its silence must not take the legs' time. But in one packet with
+            // the joints it is last, and a joint before it may have been what cut the answer short.
+            let asked = beak.filter(|_| attempt == 0 || attempt == 1 && self.fast_sync_read && beak_reading.is_none());
+            let mut take = |id: u8, error: u8, data: [u8; READING_LEN]| {
+                if error & 0x7f != 0 {
+                    return false;
+                }
+                if let Some(i) = joints.iter().position(|joint| joint.id == id) {
+                    readings[i] = Some(joints[i].reading(error, data));
+                } else if let Some(beak) = asked.filter(|beak| beak.id == id) {
+                    beak_reading = Some(beak.reading(error, data));
                 }
                 readings.iter().all(Option::is_some) && (asked.is_none() || beak_reading.is_some())
-            })?;
+            };
+            let missing = (0..JOINTS).filter(|&i| seen[i].is_none()).map(|i| joints[i].id).chain(asked.map(|beak| beak.id));
+            self.stats.retries += u64::from(attempt > 0);
+            if attempt == 0 && self.fast_sync_read {
+                let (mut ids, mut count) = ([0; SERVOS], 0);
+                for (slot, id) in ids.iter_mut().zip(missing) {
+                    (*slot, count) = (id, count + 1);
+                }
+                self.fast_sync_read(register::PRESENT_CURRENT, &ids[..count], |id, error, data| _ = take(id, error, *data))?;
+            } else {
+                let head = register::PRESENT_CURRENT.to_le_bytes().into_iter().chain((READING_LEN as u16).to_le_bytes());
+                self.send(BROADCAST, instruction::SYNC_READ, head.chain(missing))?;
+                self.receive(|id, error, data| data.try_into().is_ok_and(|data| take(id, error, data)))?;
+            }
             if readings.iter().all(Option::is_some) {
                 break;
             }
@@ -1272,6 +1422,38 @@ impl MockServoBus {
     }
 }
 
+impl MockServoBus {
+    /// All listed servos' answer in one packet. Each waits for the one before it, so it ends at the
+    /// first that is not there or whose firmware does not know the instruction.
+    fn fast_answer(&mut self, ids: &[u8], address: u16, len: u16) {
+        let mut out = [0; 2 * MAX_PACKET];
+        let length = 1 + ids.len() * (usize::from(len) + FAST_OVERHEAD);
+        let mut end = PREFIX + 1;
+        if PREFIX + length > out.len() {
+            return;
+        }
+        out[..4].copy_from_slice(&HEADER);
+        out[4] = BROADCAST;
+        out[5..PREFIX].copy_from_slice(&(length as u16).to_le_bytes());
+        out[PREFIX] = instruction::STATUS;
+        for &id in ids {
+            let Some(servo) = self.reach(id).filter(|servo| servo.get(register::FIRMWARE_VERSION) >= [46]) else { break };
+            let alert = servo.get(register::HARDWARE_ERROR_STATUS) != [0];
+            let Some(data) = servo.slice(address, usize::from(len)) else { break };
+            out[end..end + 2].copy_from_slice(&[if alert { 0x80 } else { 0 }, id]);
+            end += 2;
+            out[end..end + data.len()].copy_from_slice(data);
+            end += data.len();
+            let crc = crc16(&out[..end]);
+            out[end..end + 2].copy_from_slice(&crc.to_le_bytes());
+            end += 2;
+        }
+        if end > PREFIX + 1 && self.carry(&mut out[..end]) {
+            self.output.extend_from_slice(&out[..end]);
+        }
+    }
+}
+
 impl ServoTransport for MockServoBus {
     fn discard_input(&mut self) {
         self.output.clear();
@@ -1315,6 +1497,7 @@ impl ServoTransport for MockServoBus {
                     self.read_answer(id, word(0), word(2))?;
                 }
             }
+            instruction::FAST_SYNC_READ if params.len() > 4 => self.fast_answer(&params[4..], word(0), word(2)),
             instruction::SYNC_WRITE if params.len() > 4 => {
                 let len = usize::from(word(2));
                 for entry in params[4..].chunks_exact(len + 1) {
@@ -1473,6 +1656,302 @@ mod tests {
         assert_eq!(bus.write_goals(&goals), Err(DxlError::NotFinite { joint: 6 }));
         bus.release().unwrap();
         assert_eq!(bus.transport.goal(&joints()[0]), None);
+    }
+
+    /// The vendor's example of a Fast Sync Read: four bytes at 132 of servos 3, 7 and 4.
+    const FAST_ANSWER: [u8; 32] = [
+        0xff, 0xff, 0xfd, 0, 0xfe, 0x19, 0, 0x55, 0, 3, 0xa6, 0, 0, 0, 0x84, 0x08, //
+        0, 7, 0x1f, 0x08, 0, 0, 0x16, 0xca, 0, 4, 0xff, 0x03, 0, 0, 0xd1, 0x9e,
+    ];
+
+    fn fast(bytes: &[u8]) -> (FastScan, Vec<(u8, u8, i32)>) {
+        let mut out = Vec::new();
+        let found = scan_fast(bytes, &[3, 7, 4], 0, |id, error, data| out.push((id, error, i32::from_le_bytes(*data))));
+        (found, out)
+    }
+
+    #[test]
+    fn a_fast_answer_is_read_as_far_as_it_is_right() {
+        assert_eq!(
+            encoded(0xfe, instruction::FAST_SYNC_READ, &[0x84, 0, 4, 0, 3, 7, 4]),
+            [0xff, 0xff, 0xfd, 0, 0xfe, 0x0a, 0, 0x8a, 0x84, 0, 4, 0, 3, 7, 4, 0x20, 0xf2]
+        );
+        let all = [(3, 0, 166), (7, 0, 2079), (4, 0, 1023)];
+        assert_eq!(fast(&FAST_ANSWER), (FastScan { skip: 0, taken: 3, complete: true, damaged: false }, all.to_vec()));
+        // Behind noise and the request's echo.
+        let noisy = [&[9, 0xff, 0xff], &encoded(0xfe, instruction::FAST_SYNC_READ, &[0x84, 0, 4, 0, 3, 7, 4])[..], &FAST_ANSWER].concat();
+        let (found, got) = fast(&noisy);
+        assert_eq!((found.skip, &got[..]), (noisy.len() - FAST_ANSWER.len(), &all[..]));
+        // Cut anywhere, the whole devices before the cut count.
+        for end in 0..FAST_ANSWER.len() {
+            let (found, got) = fast(&FAST_ANSWER[..end]);
+            let whole = end.saturating_sub(8) / 8;
+            assert_eq!((found, &got[..]), (FastScan { skip: if end < 8 { end.saturating_sub(7) } else { 0 }, taken: whole, complete: false, damaged: false }, &all[..whole]), "cut at {end}");
+        }
+        // As a port brings it, byte by byte: each device is handed out once.
+        let (mut taken, mut seen) = (0, Vec::new());
+        for end in 0..=FAST_ANSWER.len() {
+            taken = scan_fast(&FAST_ANSWER[..end], &[3, 7, 4], taken, |id, _, _: &[u8; 4]| seen.push(id)).taken;
+        }
+        assert_eq!(seen, [3, 7, 4]);
+        // Any flipped bit: nothing wrong is ever taken, nor anything behind it.
+        for bit in 0..FAST_ANSWER.len() * 8 {
+            let mut bad = FAST_ANSWER;
+            bad[bit / 8] ^= 1 << (bit % 8);
+            let (found, got) = fast(&bad);
+            let before = (bit / 64).saturating_sub(1);
+            assert_eq!((found.taken, &got[..]), (before, &all[..before]), "bit {bit}");
+            // In the header only another length still shows an answer.
+            assert_eq!(found.damaged, bit >= 64 || (40..56).contains(&bit), "bit {bit}");
+            assert_eq!(found.complete, bit >= 64, "bit {bit}");
+        }
+        // Another servo's answer where the second's should be, its checksums right.
+        let mut other = FAST_ANSWER;
+        other[17] = 9;
+        let crc = crc16(&other[..22]).to_le_bytes();
+        other[22..24].copy_from_slice(&crc);
+        assert_eq!(fast(&other), (FastScan { skip: 0, taken: 1, complete: true, damaged: true }, all[..1].to_vec()));
+    }
+
+    #[test]
+    fn fast_and_plain_reads_agree() {
+        let mut bus = whole_bus();
+        bus.enable(900).unwrap();
+        // The third joint's bytes look like a header: in this answer they come as they are.
+        for (i, joint) in joints().into_iter().chain([beak()]).enumerate() {
+            bus.transport.set_joint(&joint, JointReading { position_rad: 0.05 * i as f32, velocity_rad_s: i as f32 - 7., torque_nm: 0.01 * i as f32, alert: false });
+        }
+        bus.transport.servo_mut(3).unwrap().set(register::PRESENT_VELOCITY, [0xff, 0xff, 0xfd, 0x00]);
+        let plain = bus.read_joints().unwrap();
+        let (health, before) = (bus.health, bus.stats);
+        bus.fast_sync_read = true;
+        assert_eq!(bus.read_joints().unwrap(), plain);
+        assert!(plain.iter().all(Option::is_some) && plain[2].unwrap().velocity_rad_s.abs() > 1000.);
+        assert_eq!(bus.health, health);
+        assert_eq!((bus.stats.tx_packets - before.tx_packets, bus.stats.rx_packets - before.rx_packets), (1, 1), "one packet each way");
+        assert_eq!((bus.stats.timeouts, bus.stats.crc_errors), (before.timeouts, before.crc_errors));
+        // An alert goes with the servo it is about.
+        bus.transport.servo_mut(5).unwrap().set(register::HARDWARE_ERROR_STATUS, [hardware_error::OVERLOAD]);
+        let alerts = bus.read_joints().unwrap().map(|reading| reading.unwrap().alert);
+        assert_eq!(alerts, std::array::from_fn(|i| i == 4));
+    }
+
+    #[test]
+    fn a_fast_read_that_fails_is_followed_by_a_plain_one() {
+        let mut bus = whole_bus();
+        bus.enable(900).unwrap();
+        bus.fast_sync_read = true;
+        // Lost, damaged, and an answer lost: every joint and the beak are there all the same.
+        for faults in [vec![Some(Fault::Drop)], vec![Some(Fault::Corrupt)], vec![None, Some(Fault::Drop)], vec![None, Some(Fault::Corrupt)]] {
+            let lost = faults.last() == Some(&Some(Fault::Drop));
+            bus.transport.faults = faults.into();
+            assert!(bus.read_joints().unwrap().iter().all(Option::is_some));
+            assert!(bus.health[JOINTS].online);
+            // Damage may be to the beak's part alone, the last: it is asked for its health, as ever.
+            assert!(!lost || bus.suspects == 0);
+            poll_all(&mut bus);
+            assert_eq!(bus.suspects, 0);
+        }
+        // A joint that is gone cuts the answer short; it alone is missing.
+        bus.transport.set_disconnected(1 << 3);
+        let readings = bus.read_joints().unwrap();
+        assert!((0..JOINTS).all(|i| readings[i].is_some() == (i != 3)));
+        assert!(bus.suspects >> JOINTS & 1 == 0, "the beak answered");
+        bus.transport.set_disconnected(1 << (BEAK_SERVO_ID - 1));
+        let sent = bus.stats.tx_packets;
+        assert!(bus.read_joints().unwrap().iter().all(Option::is_some));
+        assert_eq!(bus.stats.tx_packets - sent, 1, "the joints are before the beak");
+        // Firmware from before the instruction.
+        bus.transport.set_disconnected(0);
+        bus.transport.servo_mut(1).unwrap().table[usize::from(register::FIRMWARE_VERSION)] = 45;
+        assert!(bus.read_joints().unwrap().iter().all(Option::is_some));
+    }
+
+    /// The robot's whole round: fifteen servos and the board with the body's IMU, twelve bytes each.
+    #[test]
+    fn sixteen_devices_answer_in_one_packet() {
+        const IMU: u8 = 100;
+        let ids: [u8; SERVOS + 1] = std::array::from_fn(|i| if i < SERVOS { i as u8 + 1 } else { IMU });
+        let mut bus = ServoBus::new(MockServoBus::new(ids), joints());
+        let block: [u8; 12] = [0xff, 0xff, 0xfd, 0x00, 0xfe, 0xff, 0xff, 0xfd, 0xfd, 0x55, 1, 2];
+        bus.transport.servo_mut(IMU).unwrap().set(124, block);
+        let mut seen = Vec::new();
+        assert_eq!(bus.fast_sync_read(124, &ids, |id, error, data: &[u8; 12]| seen.push((id, error, *data))), Ok(16));
+        assert_eq!(seen.iter().map(|(id, ..)| *id).collect::<Vec<_>>(), ids);
+        assert_eq!(seen[SERVOS], (IMU, 0, block));
+        assert_eq!((bus.stats.tx_packets, bus.stats.rx_packets, bus.stats.timeouts), (1, 1, 0));
+        let mut refused = |ids: &[u8]| bus.fast_sync_read(0, ids, |_, _, _: &[u8; 12]| ());
+        assert_eq!(refused(&[1; 60]), Err(DxlError::TooLong));
+        assert_eq!(refused(&[1, 2, 1]), Err(DxlError::SharedId { id: 1 }));
+        assert_eq!(refused(&[1, BROADCAST]), Err(DxlError::ReservedId { id: BROADCAST }));
+        assert_eq!(refused(&[]), Ok(0));
+        assert_eq!(bus.stats.tx_packets, 1, "none of these is sent");
+    }
+
+    /// A half-duplex line that brings an answer in pieces, and notes what is sent into it.
+    struct Pieces {
+        bus: MockServoBus,
+        size: usize,
+        /// Changes the answer to a Fast Sync Read on its way.
+        meddle: fn(&mut Vec<u8>),
+        sent: Vec<u8>,
+        overlaps: usize,
+    }
+
+    impl ServoTransport for Pieces {
+        /// What has not arrived yet cannot be thrown away.
+        fn discard_input(&mut self) {}
+
+        fn send(&mut self, packet: &[u8]) -> Result<(), DxlError> {
+            self.overlaps += usize::from(self.bus.read < self.bus.output.len());
+            self.bus.discard_input();
+            self.sent.push(packet[PREFIX]);
+            self.bus.send(packet)?;
+            if packet[PREFIX] == instruction::FAST_SYNC_READ {
+                (self.meddle)(&mut self.bus.output);
+            }
+            Ok(())
+        }
+
+        fn receive(&mut self, into: &mut [u8]) -> Result<usize, DxlError> {
+            let size = self.size.min(into.len());
+            self.bus.receive(&mut into[..size])
+        }
+    }
+
+    #[test]
+    fn nothing_is_sent_into_an_answer_still_arriving() {
+        const BLOCK: usize = READING_LEN + FAST_OVERHEAD;
+        fn restamp(answer: &mut [u8], block: usize) {
+            let end = PREFIX + 1 + (block + 1) * BLOCK - 2;
+            let crc = crc16(&answer[..end]).to_le_bytes();
+            answer[end..end + 2].copy_from_slice(&crc);
+        }
+        // What becomes of the answer, whether it counts as damage, and the requests it takes.
+        let cases: [(fn(&mut Vec<u8>), bool, usize); 9] = [
+            (|_| (), false, 1),
+            (|answer| answer[12] ^= 1, true, 2),
+            (|answer| answer[8 + 6 * BLOCK + 5] ^= 1, true, 2),
+            // Another id in the first place, and another length, longer and shorter.
+            (|answer| { answer[9] = 77; restamp(answer, 0) }, true, 2),
+            (|answer| answer[6] = 1, true, 2),
+            (|answer| answer[5] = 30, true, 2),
+            // Bytes lost out of the middle, and an answer that is not there: silence tells.
+            (|answer| _ = answer.drain(40..43), true, 2),
+            (|answer| answer.clear(), false, 2),
+            // More noise in front than there is room for.
+            (|answer| _ = answer.splice(0..0, [0xff; 600]), false, 1),
+        ];
+        for (case, (meddle, damage, requests)) in cases.into_iter().enumerate() {
+            for size in [1, 7, 22, 64, 512] {
+                let line = Pieces { bus: MockServoBus::new(1..=BEAK_SERVO_ID), size, meddle, sent: Vec::new(), overlaps: 0 };
+                let mut bus = ServoBus::new(line, joints()).with_beak(beak());
+                bus.enable(900).unwrap();
+                bus.fast_sync_read = true;
+                bus.transport.sent.clear();
+                let before = bus.stats;
+                assert!(bus.read_joints().unwrap().iter().all(Option::is_some), "{case}, {size}");
+                assert_eq!(bus.transport.overlaps, 0, "{case}, {size}");
+                assert_eq!(bus.transport.sent, [instruction::FAST_SYNC_READ, instruction::SYNC_READ][..requests], "{case}, {size}");
+                assert_eq!(bus.stats.crc_errors - before.crc_errors, u64::from(damage), "{case}, {size}");
+                assert_eq!(bus.stats.timeouts - before.timeouts, u64::from(requests == 2 && !damage), "{case}, {size}");
+            }
+        }
+    }
+
+    /// So much noise in front that the driver gives up before the damaged answer behind it has passed.
+    #[test]
+    fn a_line_that_stays_busy_is_not_sent_into() {
+        let noisy = |answer: &mut Vec<u8>| {
+            assert_eq!(answer.len(), 218);
+            answer[12] ^= 1;
+            answer.splice(0..0, [0xff; 900]);
+        };
+        let line = Pieces { bus: MockServoBus::new(1..=BEAK_SERVO_ID), size: 1, meddle: noisy, sent: Vec::new(), overlaps: 0 };
+        let mut bus = ServoBus::new(line, joints()).with_beak(beak());
+        bus.enable(900).unwrap();
+        bus.fast_sync_read = true;
+        bus.transport.sent.clear();
+        assert_eq!(bus.read_joints(), Err(DxlError::BusBusy));
+        assert!(bus.transport.bus.read < bus.transport.bus.output.len(), "the answer is still arriving");
+        assert_eq!((&bus.transport.sent[..], bus.transport.overlaps), (&[instruction::FAST_SYNC_READ][..], 0));
+        // Once the line is silent the joints are read again.
+        while bus.transport.receive(&mut [0; 64]).unwrap() > 0 {}
+        bus.transport.meddle = |_| ();
+        assert!(bus.read_joints().unwrap().iter().all(Option::is_some));
+        assert_eq!(bus.transport.overlaps, 0);
+    }
+
+    /// A servo's own refusal comes with a right checksum: it is no reading, and no damage.
+    #[test]
+    fn a_refusal_in_a_fast_answer_is_no_reading() {
+        let refuse = |answer: &mut Vec<u8>| {
+            answer[8] = refusal::DATA_RANGE;
+            // Every checksum behind it covers it.
+            for end in (1..=SERVOS).map(|blocks| 6 + blocks * (READING_LEN + FAST_OVERHEAD)) {
+                let crc = crc16(&answer[..end]).to_le_bytes();
+                answer[end..end + 2].copy_from_slice(&crc);
+            }
+        };
+        let line = Pieces { bus: MockServoBus::new(1..=BEAK_SERVO_ID), size: 9, meddle: refuse, sent: Vec::new(), overlaps: 0 };
+        let mut bus = ServoBus::new(line, joints()).with_beak(beak());
+        bus.enable(900).unwrap();
+        let ids: [u8; SERVOS] = std::array::from_fn(|i| i as u8 + 1);
+        let mut errors = Vec::new();
+        assert_eq!(bus.fast_sync_read(register::PRESENT_CURRENT, &ids, |id, error, _: &[u8; READING_LEN]| errors.push((id, error))), Ok(SERVOS));
+        assert_eq!(errors[..2], [(1, refusal::DATA_RANGE), (2, 0)]);
+        // The joint is asked again, alone.
+        bus.fast_sync_read = true;
+        bus.attempts = 1;
+        let readings = bus.read_joints().unwrap();
+        assert!((0..JOINTS).all(|i| readings[i].is_some() == (i > 0)));
+        bus.attempts = 2;
+        assert!(bus.read_joints().unwrap().iter().all(Option::is_some));
+        assert_eq!((bus.stats.crc_errors, bus.transport.overlaps), (0, 0));
+    }
+
+    #[test]
+    fn gains_go_out_in_one_packet() {
+        let mut bus = whole_bus();
+        bus.enable(900).unwrap();
+        let sent = bus.stats.tx_packets;
+        bus.write_gains(50).unwrap();
+        assert_eq!(bus.stats.tx_packets - sent, 1);
+        let gain = |bus: &ServoBus<MockServoBus>, joint: JointServo| bus.transport.drive(&joint).unwrap().0;
+        assert!(joints().iter().all(|joint| gain(&bus, *joint) == 50));
+        assert_eq!(gain(&bus, beak()), 900);
+        bus.write_gains(u16::MAX).unwrap();
+        assert_eq!(gain(&bus, joints()[13]), xl330::MAX_POSITION_P_GAIN);
+        bus.resume().unwrap();
+        assert_eq!(gain(&bus, joints()[0]), 900);
+    }
+
+    #[test]
+    fn joints_move_no_faster_than_they_may() {
+        let mut bus = recorded_bus();
+        bus.enable(900).unwrap();
+        let far: [f32; JOINTS] = std::array::from_fn(|i| if i % 2 == 0 { 5. } else { -5. });
+        let goals = |bus: &ServoBus<Recorder>| -> [f32; JOINTS] { std::array::from_fn(|i| bus.health[i].goal_rad) };
+        let most = 8. * 0.02 + TICK_RAD / 2.;
+        let mut last = goals(&bus);
+        for step in 0..20 {
+            // Packets that the port refuses move nothing on, and nobody catches up on them.
+            bus.transport.lose = if step % 3 == 1 { Box::new(|_| Loss::Port) } else { Box::new(|_| Loss::None) };
+            let sent = bus.move_joints(&far, 0.02);
+            assert_eq!(sent.is_err(), step % 3 == 1);
+            let now = goals(&bus);
+            assert!(now.iter().zip(last).all(|(a, b)| (a - b).abs() <= if sent.is_ok() { most } else { 0. }), "{step}");
+            last = now;
+        }
+        for (i, joint) in joints().iter().enumerate() {
+            let end = if i % 2 == 0 { joint.max_rad } else { joint.min_rad };
+            assert!((last[i] - end).abs() <= TICK_RAD, "{i}: {}", last[i]);
+        }
+        let mut bad = far;
+        bad[4] = f32::NAN;
+        assert_eq!(bus.move_joints(&bad, 0.02), Err(DxlError::NotFinite { joint: 4 }));
+        assert_eq!((bus.move_joints(&far, f32::INFINITY), bus.move_joints(&far, -1.)), (Err(DxlError::BadPeriod), Err(DxlError::BadPeriod)));
+        assert_eq!(goals(&bus), last);
     }
 
     #[test]

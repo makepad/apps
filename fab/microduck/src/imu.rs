@@ -8,6 +8,9 @@
 
 use std::fmt;
 
+/// How old a measurement may be to balance on: two control periods, as the IMU's specification asks.
+pub const FRESH_US: u64 = 40_000;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ImuSample {
     pub quat_wxyz: [f32; 4],
@@ -31,6 +34,13 @@ impl ImuSample {
     /// are both: a sensor may stop sending one and go on with the other.
     pub fn balance_us(&self) -> Option<u64> {
         Some(self.orientation_us?.min(self.gyro_us?))
+    }
+
+    /// Whether it can be balanced on now: both measurements are within [`FRESH_US`] of `now_us`, and
+    /// they are an orientation and a rate.
+    pub fn is_fresh(&self, now_us: u64) -> bool {
+        let recent = |at: Option<u64>| at.is_some_and(|at| now_us.abs_diff(at) <= FRESH_US);
+        recent(self.orientation_us) && recent(self.gyro_us) && normalized(self.quat_wxyz).is_some() && self.gyro_rad_s.iter().all(|v| v.is_finite())
     }
 }
 

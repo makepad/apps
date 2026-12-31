@@ -79,11 +79,13 @@ pub struct Unpainted {
     pub why: String,
     /// The build stopped at the process's memory budget.
     pub memory: bool,
+    /// The plate is empty: its ordinary state, no failure.
+    pub empty: bool,
 }
 
 impl From<String> for Unpainted {
     fn from(why: String) -> Unpainted {
-        Unpainted { why, memory: false }
+        Unpainted { why, memory: false, empty: false }
     }
 }
 
@@ -96,13 +98,17 @@ pub fn start(pool: &TaskPool, order: Order) -> bool {
         let started = std::time::Instant::now();
         let painted = match paint(&order) {
             Ok(true) => {
-                log!("fab: painted the picture of {} in {:.0} ms", order.key, started.elapsed().as_secs_f64() * 1e3);
+                fab::diag!("fab: painted the picture of {} in {:.0} ms", order.key, started.elapsed().as_secs_f64() * 1e3);
                 Painted::Done { seen, written: true }
             }
             Ok(false) => Painted::Done { seen, written: false },
-            Err(Unpainted { why, memory: true }) if !order.alone => {
+            Err(Unpainted { why, memory: true, .. }) if !order.alone => {
                 log!("fab: the picture of {} waits until no other picture builds: {why}", order.key);
                 Painted::Again(seen)
+            }
+            Err(Unpainted { why, empty: true, .. }) => {
+                fab::diag!("fab: no picture of {}: {why}", order.key);
+                Painted::Done { seen, written: false }
             }
             Err(Unpainted { why, .. }) => {
                 log!("fab: no picture of {}: {why}", order.key);
@@ -167,12 +173,16 @@ fn key_text(content: &[u8; 32], machine: &Machine, modelling: fab_model::Modelli
 
 fn paint_built(order: &Order, shared: ScriptEnv, env_for: fab_ai::EnvFor) -> Result<bool, Unpainted> {
     let model = match &order.subject {
-        Subject::Plate { store, id, file } => match store.working_model(id) {
-            Some(model) => model,
-            None => match file {
-                Some(file) if file.is_file() => fab_model::project::load(file, &shared)?,
-                _ => return Err(String::from("the plate has nothing to show").into()),
-            },
+        Subject::Plate { store, id, file } => match (store.working_model(id), file) {
+            (Ok(Some(model)), _) => model,
+            (Err(e), Some(file)) if file.is_file() => {
+                log!("fab: the working copy of {} does not read back ({e}); its picture is of its saved file", order.key);
+                fab_model::project::load(file, &shared)?
+            }
+            (Err(e), _) => return Err(format!("its working copy does not read back: {e}").into()),
+            (Ok(None), Some(file)) if file.is_file() => fab_model::project::load(file, &shared)?,
+            (Ok(None), Some(file)) => return Err(format!("its file {} is not there", file.display()).into()),
+            (Ok(None), None) => return Err(Unpainted { why: "the plate has nothing to show".into(), memory: false, empty: true }),
         },
         Subject::Demo(demo) => demo.model()?,
     };
@@ -211,7 +221,7 @@ fn paint_model(model: fab_model::FabModel, out: &Path, machine: &Machine, modell
     // with electronics documents its own.
     session.model.set_env(shared);
     session.env_for = Some(env_for);
-    let ev = session.replace_model(model, None).map_err(|why| Unpainted { why, memory: stopped.load(std::sync::atomic::Ordering::Relaxed) })?;
+    let ev = session.replace_model(model, None).map_err(|why| Unpainted { why, memory: stopped.load(std::sync::atomic::Ordering::Relaxed), empty: false })?;
     let mut reads = Vec::new();
     if let Some(compiled) = session.compiled.as_deref() {
         for inst in &compiled.instances {
@@ -407,6 +417,24 @@ mod tests {
         assert!(why.contains("unknown named arg"), "{why}");
         let heard = crate::model_host::filed::take();
         assert!(heard.is_empty(), "its picture's build filed {heard:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Only a plate with no file and no working copy is empty; one whose file is gone or whose
+    /// working copy does not read back failed, and its line is always logged.
+    #[test]
+    fn a_lost_file_or_a_damaged_working_copy_is_no_empty_plate() {
+        let dir = std::env::temp_dir().join(format!("fab-paint-empty-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let store = fab_ai::plates::PlateStore::under(&dir.join("fab"), &dir.join("Documents"));
+        let damaged = store.dir("damaged").join("scripts");
+        std::fs::create_dir_all(&damaged).unwrap();
+        std::fs::write(damaged.join("map"), "no file of it\n").unwrap();
+        for (id, file, empty) in [("empty", None, true), ("lost", Some(dir.join("lost.fab.splash")), false), ("damaged", None, false)] {
+            let machine = crate::print::CheckSetup::fab_defaults().machine().unwrap();
+            let order = Order { key: id.into(), subject: Subject::Plate { store: store.clone(), id: id.into(), file }, out: dir.join("p.png"), machine, modelling: fab_model::Modelling::Exact, alone: false };
+            let end = paint(&order).expect_err("nothing to paint");
+            assert_eq!(end.empty, empty, "{id}: {}", end.why);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

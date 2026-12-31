@@ -607,7 +607,7 @@ impl SdfLayer {
             || state.print.overlay != fab_printability::SurfaceOverlay::None;
         if as_mesh != self.as_mesh {
             self.as_mesh = as_mesh;
-            log!("fab vp sdf look: {}", if as_mesh { "mesh" } else { "field" });
+            crate::diag!("fab vp sdf look: {}", if as_mesh { "mesh" } else { "field" });
             changed = true;
         }
         let plate = &state.plate.parts;
@@ -724,8 +724,10 @@ impl SdfLayer {
             }
             if v.tile_shape != Some(sdf.key) {
                 v.tile_shape = Some(sdf.key);
-                let key: String = sdf.key[..8].iter().map(|b| format!("{b:02x}")).collect();
-                log!("fab vp sdf tiles: {} new shape {key}", v.object);
+                if crate::diag::on() {
+                    let key: String = sdf.key[..8].iter().map(|b| format!("{b:02x}")).collect();
+                    log!("fab vp sdf tiles: {} new shape {key}", v.object);
+                }
                 // nothing else may ask the view to record: the tracer hears of it in that frame
                 record = true;
             }
@@ -738,10 +740,10 @@ impl SdfLayer {
                     v.tiles_shown = true;
                     changed |= self.as_mesh && self.clay_bases.contains(&v.object);
                     let n = t.count();
-                    log!("fab vp sdf: {} drawn by the engine: {n} tiles, {} materials", v.object, sdf.shape.materials.len());
+                    crate::diag!("fab vp sdf: {} drawn by the engine: {n} tiles, {} materials", v.object, sdf.shape.materials.len());
                 }
                 if let Some(n) = t.take_settled() {
-                    log!("fab vp sdf tiles: {} settled at {n} tiles", v.object);
+                    crate::diag!("fab vp sdf tiles: {} settled at {n} tiles", v.object);
                 }
             }
             if let Some(element) = v.element {
@@ -970,7 +972,7 @@ impl SdfLayer {
                     if pane == state.view.lead_plate() {
                         if let Some(at) = v.live_asked.iter().position(|w| tiles.drawn_key() == Some(w.0)) {
                             let (_, asked, compile_ms) = v.live_asked[at];
-                            log!("fab vp sdf live: {} edit-to-frame {:.1} ms (compile {compile_ms:.1}), {at} older versions never drawn", v.object, asked.elapsed().as_secs_f64() * 1e3);
+                            crate::diag!("fab vp sdf live: {} edit-to-frame {:.1} ms (compile {compile_ms:.1}), {at} older versions never drawn", v.object, asked.elapsed().as_secs_f64() * 1e3);
                             v.live_asked.drain(..=at);
                         }
                         if tiles.drawn_key() == Some(newest.key) {

@@ -8,6 +8,7 @@ use makepad_widgets::makepad_platform::thread::{Class, TaskHandle, ThreadOptions
 use makepad_widgets::*;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 mod ai;
 mod audio;
@@ -35,7 +36,7 @@ use fab_microduck::behavior::{DuckMode, StopCause};
 use fab_microduck::sim::{FootContact, LinkPose, LINK_POSES};
 use gauges::{DuckGauges, GaugesAction, Page};
 use link::{kind, SkillRequest};
-use stream::video_router::{self, FrameRouter, FrameSubscription};
+use stream::video_router::{self, FrameRouter, FrameSubscription, StampedFrame};
 use scene::{DuckScene, DuckSceneAction, Picture, View3d};
 use types::{DuckSnapshot, DuckSource, Emotion, FallRecoveryBadge, Feed, Motion, Notice, OperatorStop, SimSpeed, Stick, UiCmd};
 
@@ -304,13 +305,40 @@ fn save_picture(dir: PathBuf, picture: Picture) -> Result<String, String> {
     Ok(format!("Picture: {}", path.display()))
 }
 
+/// The pictures of a robot's link, for the screen.
+struct Eye {
+    pictures: FrameSubscription,
+    /// The robot's session that the picture on the screen is of, or 0.
+    session: u32,
+}
+
+/// What becomes of the picture on the screen.
+enum Look {
+    Stays,
+    Goes,
+    New(Arc<StampedFrame>),
+}
+
+impl Eye {
+    /// `session` is the one the robot is in now, or `None` while it is away. It can be back in a new one
+    /// before anybody saw that it was away; its picture from before goes all the same.
+    fn look(&mut self, session: Option<u32>) -> Look {
+        let picture = self.pictures.take().filter(|picture| Some(picture.session) == session);
+        if let Some(picture) = picture {
+            self.session = picture.session;
+            return Look::New(picture);
+        }
+        if session == Some(self.session) { Look::Stays } else { Look::Goes }
+    }
+}
+
 #[derive(Script, ScriptHook)]
 pub struct App {
     #[live] ui: WidgetRef,
     #[rust] sim: Option<Worker>,
     #[rust] link: Option<Worker>,
-    /// What the robot sees. A clone of it serves anybody else who looks.
-    #[rust] eye: Option<FrameSubscription>,
+    /// What the robot sees. A clone of its pictures serves anybody else who looks.
+    #[rust] eye: Option<Eye>,
     /// Links that were left and still stop their robots.
     #[rust] leaving: Vec<Worker>,
     #[rust] source: DuckSource,
@@ -632,7 +660,7 @@ impl App {
         self.own_notice.clear();
         self.host.clone_from(&host);
         let router = FrameRouter::default();
-        self.eye = Some(router.subscribe());
+        self.eye = Some(Eye { pictures: router.subscribe(), session: 0 });
         // Two pictures are on their way at most; the thread ends with the link.
         let (video, arrivals) = std::sync::mpsc::sync_channel(2);
         let options = ThreadOptions { name: Some("duck-video".into()), ..Default::default() };
@@ -732,14 +760,20 @@ impl App {
     fn next_frame(&mut self, cx: &mut Cx, now: f64) {
         self.frame = cx.new_next_frame();
         self.follow_duck();
+        // Before the model looks through the eye.
+        let (live, session) = self.link.as_mut().map_or((false, 0), |link| (link.latest().connected, link.latest().session));
+        let look = self.eye.as_mut().map_or(Look::Goes, |eye| eye.look(live.then_some(session)));
+        self.scene(cx, |cx, scene| match look {
+            Look::New(picture) => scene.show_picture(cx, &picture, now),
+            Look::Goes => scene.forget_picture(cx),
+            Look::Stays => {}
+        });
         self.drive(now);
         self.run_ai(cx);
         self.move_robots_beak(cx, now);
         for worker in [&mut self.sim, &mut self.link].into_iter().flatten() {
             worker.flush();
         }
-        let (live, session) = self.link.as_mut().map_or((false, 0), |link| (link.latest().connected, link.latest().session));
-        let picture = self.eye.as_mut().filter(|_| live).and_then(FrameSubscription::take);
         while let Some(feed) = self.link.as_mut().and_then(Worker::take_feed) {
             match feed {
                 Feed::Mic(pcm) if live => {
@@ -752,14 +786,7 @@ impl App {
             }
         }
         let shown = self.shown;
-        self.scene(cx, |cx, scene| {
-            if let Some(picture) = &picture {
-                scene.show_picture(cx, picture, now);
-            } else if !live {
-                scene.forget_picture(cx);
-            }
-            scene.advance(cx, &shown, now)
-        });
+        self.scene(cx, |cx, scene| scene.advance(cx, &shown, now));
         if now >= self.numbers_due {
             self.numbers_due = now + NUMBERS_EVERY;
             self.show(cx);
@@ -1147,6 +1174,7 @@ impl AppMain for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::link::{CameraFrame, FrameStamp};
 
     #[test]
     fn a_lamp_that_shines_is_never_shown_as_off() {
@@ -1167,6 +1195,32 @@ mod tests {
             mic.hear(&silent, session, at);
             assert_eq!(mic.rms(at) == Some(0.), is_old, "session {session} at {at} s");
         }
+    }
+
+    #[test]
+    fn a_picture_from_before_the_robot_was_away_is_not_shown_after() {
+        let mut router = FrameRouter::default();
+        let mut eye = Eye { pictures: router.subscribe(), session: 0 };
+        let see = |router: &mut FrameRouter, session, shade| {
+            router.session = session;
+            router.publish_raw(&CameraFrame { width: 1, height: 1, rgb: vec![shade; 3] }, FrameStamp::default()).unwrap();
+        };
+        let shade = |look| if let Look::New(picture) = look { Some(picture.rgb[0]) } else { None };
+        assert!(matches!(eye.look(None), Look::Goes));
+        see(&mut router, 1, 10);
+        assert_eq!(shade(eye.look(Some(1))), Some(10));
+        assert!(matches!(eye.look(Some(1)), Look::Stays));
+        // Nobody saw that it was away. One from before is decoded only now.
+        assert!(matches!(eye.look(Some(2)), Look::Goes));
+        see(&mut router, 1, 20);
+        assert!(matches!(eye.look(Some(2)), Look::Goes) && matches!(eye.look(Some(2)), Look::Goes));
+        see(&mut router, 2, 30);
+        assert_eq!(shade(eye.look(Some(2))), Some(30));
+        assert!(matches!(eye.look(Some(2)), Look::Stays) && matches!(eye.look(None), Look::Goes));
+        // Another link, whose first session has the number of the one before.
+        let mut eye = Eye { pictures: router.subscribe(), session: 0 };
+        router.forget();
+        assert!(matches!(eye.look(Some(2)), Look::Goes));
     }
 
     #[test]

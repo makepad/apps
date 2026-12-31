@@ -1090,21 +1090,25 @@ impl PoseTrack {
         if next_ms - before_ms > Self::GAP_MS {
             return None;
         }
-        let part = (at_ms - before_ms) as f32 / (next_ms - before_ms) as f32;
+        let part = (at_ms - before_ms) as f64 / (next_ms - before_ms) as f64;
         let (a, b) = (before.camera.quat_wxyz, next.camera.quat_wxyz);
         // A quaternion and its negative are the same turn: the short way round.
         let sign = if (0..4).map(|i| a[i] * b[i]).sum::<f32>() < 0. { -1. } else { 1. };
         let quat = between(a, b.map(|v| v * sign), part);
         let length = quat.iter().map(|v| v * v).sum::<f32>().sqrt();
-        Some(PoseSample {
+        let pose = PoseSample {
             camera: CameraPose { position_m: between(before.camera.position_m, next.camera.position_m, part), quat_wxyz: quat.map(|v| v / length) },
             head_rad: between(before.head_rad, next.head_rad, part),
-        })
+        };
+        // A driver takes a number that is none for the end of the link.
+        let CameraPose { position_m, quat_wxyz } = &pose.camera;
+        position_m.iter().chain(quat_wxyz).chain(&pose.head_rad).all(|v| v.is_finite()).then_some(pose)
     }
 }
 
-fn between<const N: usize>(a: [f32; N], b: [f32; N], part: f32) -> [f32; N] {
-    std::array::from_fn(|i| a[i] + (b[i] - a[i]) * part)
+fn between<const N: usize>(a: [f32; N], b: [f32; N], part: f64) -> [f32; N] {
+    // The difference of two `f32` can be too large for one.
+    std::array::from_fn(|i| (f64::from(a[i]) * (1. - part) + f64::from(b[i]) * part) as f32)
 }
 
 /// The poses of the last moments, on the clock that began with the connection.
@@ -1557,6 +1561,26 @@ camera    29.9 fps, 1280x720 UYVY, 11 dropped — no viewer
         assert_eq!((track.at(3500), track.at(4000)), (None, Some(sample(0., 0.))));
         track.push(10, sample(1., 0.));
         assert_eq!((track.at(4000), track.at(10)), (None, Some(sample(1., 0.))));
+    }
+
+    #[test]
+    fn between_two_poses_far_apart_is_a_pose_that_a_driver_takes() {
+        let mut track = PoseTrack::default();
+        track.push(0, PoseSample { head_rad: [-3e38; 4], ..sample(-3e38, 0.) });
+        track.push(20, PoseSample { head_rad: [3e38; 4], ..sample(3e38, 0.) });
+        assert_eq!(between([-3e38], [3e38], 0.5), [0.]);
+        for (at, x) in [(5, -1.5e38f32), (10, 0.), (15, 1.5e38)] {
+            let pose = track.at(at).unwrap();
+            assert!([pose.camera.position_m[0], pose.head_rad[3]].iter().all(|v| (v - x).abs() <= 1e32), "{at}: {pose:?}");
+            let sent = Message::Video(VideoFrame { width: 2, height: 1, stamp: FrameStamp { timestamp_ms: at, pose: Some(pose), tof: None }, jpeg: vec![0xff, 0xd8, 0xff, 0xd9] });
+            let (mut out, mut reader) = (Vec::new(), FrameReader::default());
+            assert!(sent.encode_into(&mut out));
+            reader.push(&out);
+            assert_eq!(reader.next().unwrap(), Some(sent));
+        }
+        // Where one of them is none, there is none between.
+        track.push(40, sample(f32::NAN, 0.));
+        assert_eq!(track.at(30), None);
     }
 
     #[test]

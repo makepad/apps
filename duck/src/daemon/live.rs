@@ -265,6 +265,7 @@ impl Link {
         let s = &mut self.snapshot;
         (s.notice, s.connected) = (notice, false);
         (s.body_imu.orientation_us, s.body_imu.gyro_us) = (None, None);
+        s.forget_tof();
         self.owes_gone = true;
         self.tell_gone();
         self.publish();
@@ -534,6 +535,7 @@ impl Link {
                         self.snapshot.connected = true;
                         // Whoever held the stick before this has to press it again.
                         self.snapshot.session = self.snapshot.session.wrapping_add(1).max(1);
+                        self.snapshot.forget_tof();
                     }
                     if matches!(self.snapshot.notice, Notice::Connecting | Notice::NoState) {
                         self.snapshot.notice = Notice::None;
@@ -554,12 +556,12 @@ impl Link {
                     if frame.stamp.tof.is_none() {
                         frame.stamp.tof = stamp_from(&self.snapshot, 0).tof;
                     }
-                    self.show(Arrived::Video(frame));
+                    self.show(Arrived::Video(frame, self.snapshot.session));
                 }
                 Message::Camera(frame) => {
                     answers.pictures = answers.pictures.saturating_add(1);
                     let stamp = stamp_from(&self.snapshot, self.began.elapsed().as_millis() as u64);
-                    self.show(Arrived::Raw(frame, stamp));
+                    self.show(Arrived::Raw(frame, stamp, self.snapshot.session));
                 }
                 Message::Mic16k(pcm) => _ = self.ends.feed.push(Feed::Mic(pcm)),
                 Message::Refused(refused) => {
@@ -636,8 +638,8 @@ pub fn run(host: String, ends: Ends, video: SyncSender<Arrived>) {
 mod tests {
     use super::*;
     use crate::daemon::{channels, Worker};
-    use crate::link::{CameraFrame, FrameStamp, SkillRequest, VideoFrame, HEADER, SERVOS};
-    use crate::types::Motion;
+    use crate::link::{CameraFrame, FrameStamp, SkillRequest, TofFrame, VideoFrame, HEADER, SERVOS, TOF_ZONES};
+    use crate::types::{Motion, TOF_NO_TARGET, TOF_VALID};
     use std::net::TcpListener;
     use std::sync::mpsc::sync_channel;
 
@@ -781,7 +783,7 @@ mod tests {
         }
         robot.say(Message::Camera(CameraFrame { width: 1, height: 1, rgb: vec![1, 2, 3] }));
         robot.hear(|message| (*message == Message::RequestCamera).then_some(()));
-        let picture = std::iter::from_fn(|| arrivals.recv_timeout(Duration::from_secs(5)).ok()).find_map(|arrived| if let Arrived::Raw(frame, stamp) = arrived { Some((frame, stamp)) } else { None });
+        let picture = std::iter::from_fn(|| arrivals.recv_timeout(Duration::from_secs(5)).ok()).find_map(|arrived| if let Arrived::Raw(frame, stamp, _) = arrived { Some((frame, stamp)) } else { None });
         let (frame, stamp) = picture.unwrap();
         assert!(frame.rgb == [1, 2, 3] && stamp.pose.is_some());
 
@@ -797,7 +799,7 @@ mod tests {
         let stamp = FrameStamp { timestamp_ms: 77, ..Default::default() };
         robot.say(Message::Video(VideoFrame { width: 1, height: 1, stamp, jpeg: vec![0xff, 0xd8, 0xff, 0xd9] }));
         let arrived = arrivals.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(matches!(arrived, Arrived::Video(frame) if frame.stamp == stamp));
+        assert!(matches!(arrived, Arrived::Video(frame, 1) if frame.stamp == stamp));
         converse(&mut robot, state, |message| (*message == Message::RequestVideo).then_some(()));
         // Refused ones are asked for again long before one that got no answer, but not at once.
         // First everything it has asked for so far is read, and it is quiet, as two are due.
@@ -1068,12 +1070,12 @@ mod tests {
         // The decoder is behind, so there is no room for it.
         link.tell(Notice::LinkLost);
         tell(&mut link, picture(2));
-        assert!(matches!(arrivals.try_recv(), Ok(Arrived::Raw(frame, _)) if frame.rgb == [1; 3]));
+        assert!(matches!(arrivals.try_recv(), Ok(Arrived::Raw(frame, ..)) if frame.rgb == [1; 3]));
         assert!(link.tell_gone());
         assert!(matches!(arrivals.try_recv(), Ok(Arrived::Gone)));
         assert!(link.tell_gone() && arrivals.try_recv().is_err(), "once");
         tell(&mut link, picture(3));
-        assert!(matches!(arrivals.try_recv(), Ok(Arrived::Raw(frame, _)) if frame.rgb == [3; 3]));
+        assert!(matches!(arrivals.try_recv(), Ok(Arrived::Raw(frame, ..)) if frame.rgb == [3; 3]));
     }
 
     #[test]
@@ -1246,6 +1248,46 @@ mod tests {
                 (0..2).for_each(|_| _ = link.send(&mut going, &mut socket).unwrap());
                 assert_eq!(took(&mut socket), [Message::Quack], "{command:?}");
             }
+        }
+    }
+
+    #[test]
+    fn what_was_near_before_the_robot_was_away_is_on_no_later_picture() {
+        let (_worker, ends) = channels(DuckSource::LiveLink);
+        let (video, arrivals) = sync_channel(1);
+        let mut link = Link::new(ends, video);
+        let near = TofFrame { dist_mm: [300; TOF_ZONES], status: [TOF_VALID; TOF_ZONES] };
+        // The session and the depths of the next picture, small or raw.
+        let look = |link: &mut Link, small: bool| {
+            tell(link, match small {
+                true => Message::Video(VideoFrame { width: 1, height: 1, stamp: FrameStamp::default(), jpeg: vec![0xff, 0xd8, 0xff, 0xd9] }),
+                false => Message::Camera(CameraFrame { width: 1, height: 1, rgb: vec![1; 3] }),
+            });
+            std::iter::from_fn(|| arrivals.try_recv().ok()).find_map(|arrived| match arrived {
+                Arrived::Video(frame, session) => Some((session, frame.stamp.tof)),
+                Arrived::Raw(_, stamp, session) => Some((session, stamp.tof)),
+                Arrived::Gone => None,
+            }).unwrap()
+        };
+        for small in [true, false] {
+            tell(&mut link, Message::State(standing()));
+            let session = link.snapshot.session;
+            tell(&mut link, Message::Tof(near));
+            assert_eq!(look(&mut link, small), (session, Some(near)));
+            tell(&mut link, Message::State(standing()));
+            assert_eq!(look(&mut link, small), (session, Some(near)), "it was not away");
+            // Back before anybody saw that it was silent.
+            link.state_at = link.state_at.map(|at| at - FRESH);
+            tell(&mut link, Message::State(standing()));
+            assert_eq!(look(&mut link, small), (session + 1, None));
+            tell(&mut link, Message::Tof(near));
+            link.tell(Notice::LinkLost);
+            assert!(matches!(arrivals.try_recv(), Ok(Arrived::Gone)));
+            assert_eq!(link.snapshot.tof_status, [TOF_NO_TARGET; TOF_ZONES]);
+            // Told on the new link before its first state, so nobody knows from when it is.
+            tell(&mut link, Message::Tof(near));
+            tell(&mut link, Message::State(standing()));
+            assert_eq!(look(&mut link, small), (session + 2, None));
         }
     }
 

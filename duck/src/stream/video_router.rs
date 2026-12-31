@@ -20,6 +20,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 pub struct StampedFrame {
     /// Counts the pictures of a router, from 1.
     pub seq: u64,
+    /// The [`DuckSnapshot::session`] it was taken in.
+    pub session: u32,
     pub width: usize,
     pub height: usize,
     pub rgb: Vec<u8>,
@@ -51,6 +53,8 @@ struct Newest {
 /// Where pictures come in. It belongs to the thread that decodes.
 #[derive(Default)]
 pub struct FrameRouter {
+    /// The [`DuckSnapshot::session`] of the pictures that come now.
+    pub session: u32,
     newest: Arc<Newest>,
     count: u64,
     /// Oldest first.
@@ -78,7 +82,7 @@ impl FrameRouter {
         let frame = Arc::make_mut(&mut shared);
         let filled = fill(&mut frame.rgb);
         if filled.is_ok() {
-            (frame.seq, frame.width, frame.height, frame.stamp) = (self.count + 1, width, height, stamp);
+            (frame.seq, frame.session, frame.width, frame.height, frame.stamp) = (self.count + 1, self.session, width, height, stamp);
             // If one who looks holds the lock this very moment, they miss this picture; the next one follows.
             if let Ok(mut newest) = self.newest.frame.try_lock() {
                 *newest = Some(shared.clone());
@@ -93,9 +97,9 @@ impl FrameRouter {
         filled
     }
 
-    pub fn publish_video(&mut self, video: &VideoFrame) -> Result<(), FrameError> {
+    pub fn publish_video(&mut self, mut video: VideoFrame) -> Result<(), FrameError> {
         let size = (usize::from(video.width), usize::from(video.height));
-        self.publish(video.stamp, size, |rgb| decode(&video.jpeg, size, rgb))
+        self.publish(video.stamp, size, |rgb| decode(&mut video.jpeg, size, rgb))
     }
 
     /// A picture that came without compression, from a duck that streams no video.
@@ -123,10 +127,23 @@ impl Drop for FrameRouter {
     }
 }
 
-fn decode(jpeg: &[u8], (width, height): (usize, usize), rgb: &mut Vec<u8>) -> Result<(), FrameError> {
+/// Puts ones before the end marker. After it the decoder reads zeros without end, which are the codes of a
+/// picture's missing rest; but no code is all ones, so with these a picture that lacks some is an error, but
+/// for one that lacks only bits of its very last number. Behind a whole one nobody reads them.
+fn guard_end(jpeg: &mut Vec<u8>) -> Result<(), FrameError> {
+    let end = jpeg.windows(2).rposition(|bytes| bytes == [0xff, 0xd9]).ok_or_else(|| FrameError::Jpeg("no end marker".into()))?;
+    jpeg.truncate(end);
+    // As many as the longest number and the longest code, 16 bits each, and more than the decoder reads at once.
+    (0..8).for_each(|_| jpeg.extend_from_slice(&[0xff, 0]));
+    jpeg.extend_from_slice(&[0xff, 0xd9]);
+    Ok(())
+}
+
+fn decode(jpeg: &mut Vec<u8>, (width, height): (usize, usize), rgb: &mut Vec<u8>) -> Result<(), FrameError> {
+    guard_end(jpeg)?;
     // Strict: broken bits and a file that breaks off are an error, not a picture with a grey rest.
     let options = DecoderOptions::default().set_strict_mode(true).jpeg_set_out_colorspace(ColorSpace::RGB);
-    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(jpeg), options);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(jpeg.as_slice()), options);
     decoder.decode_headers().map_err(|e| FrameError::Jpeg(format!("{e:?}")))?;
     if decoder.dimensions() != Some((width, height)) {
         return Err(FrameError::WrongSize);
@@ -156,10 +173,10 @@ impl FrameSubscription {
     }
 }
 
-/// What the link hands to the thread that decodes.
+/// What the link hands to the thread that decodes: a picture with the [`DuckSnapshot::session`] it came in.
 pub enum Arrived {
-    Video(VideoFrame),
-    Raw(CameraFrame, FrameStamp),
+    Video(VideoFrame, u32),
+    Raw(CameraFrame, FrameStamp, u32),
     /// The duck is gone.
     Gone,
 }
@@ -180,8 +197,14 @@ pub fn run(mut router: FrameRouter, arrivals: Receiver<Arrived>, published: impl
             };
         }
         let result = match newest {
-            Some(Arrived::Video(video)) => router.publish_video(&video),
-            Some(Arrived::Raw(frame, stamp)) => router.publish_raw(&frame, stamp),
+            Some(Arrived::Video(video, session)) => {
+                router.session = session;
+                router.publish_video(video)
+            }
+            Some(Arrived::Raw(frame, stamp, session)) => {
+                router.session = session;
+                router.publish_raw(&frame, stamp)
+            }
             Some(Arrived::Gone) | None => Ok(()),
         };
         match &result {
@@ -313,18 +336,19 @@ mod tests {
         let mut screen = router.subscribe();
         let (tell, told) = sync_channel(8);
         let thread = std::thread::spawn(move || run(router, arrivals, move || tell.send(()).unwrap()));
-        let video = |width, jpeg: &[u8], ms| Arrived::Video(VideoFrame { width, height: 16, stamp: at(ms), jpeg: jpeg.to_vec() });
+        let video = |width, jpeg: &[u8], ms| Arrived::Video(VideoFrame { width, height: 16, stamp: at(ms), jpeg: jpeg.to_vec() }, 4);
         send.send(video(16, &grey(), 5)).unwrap();
         told.recv().unwrap();
         let frame = screen.take().unwrap();
-        assert_eq!((frame.width, frame.height, frame.rgb.len(), frame.stamp.timestamp_ms), (16, 16, 768, 5));
+        assert_eq!((frame.width, frame.height, frame.rgb.len(), frame.stamp.timestamp_ms, frame.session), (16, 16, 768, 5, 4));
         assert!(frame.rgb.iter().all(|v| v.abs_diff(128) <= 1), "{:?}", &frame.rgb[..3]);
         // Another size than announced, and no picture at all.
         send.send(video(17, &grey(), 6)).unwrap();
         send.send(video(16, &[0xff, 0xd8, 0xff, 0xd9], 7)).unwrap();
-        send.send(Arrived::Raw(raw(3), at(8))).unwrap();
+        send.send(Arrived::Raw(raw(3), at(8), 5)).unwrap();
         told.recv().unwrap();
-        assert_eq!(screen.take().unwrap().stamp.timestamp_ms, 8);
+        let frame = screen.take().unwrap();
+        assert_eq!((frame.stamp.timestamp_ms, frame.session), (8, 5));
         send.send(Arrived::Gone).unwrap();
         told.recv().unwrap();
         assert!(screen.take().is_none());
@@ -337,16 +361,57 @@ mod tests {
         let mut router = FrameRouter::default();
         let mut screen = router.subscribe();
         let video = |jpeg: Vec<u8>| VideoFrame { width: 16, height: 16, stamp: at(1), jpeg };
-        router.publish_video(&video(grey())).unwrap();
+        router.publish_video(video(grey())).unwrap();
         let good = screen.take().unwrap();
         // The bits of the picture are the one byte before the end marker. Ones are a code that no table has.
         let (whole, bits) = (grey(), grey().len() - 3);
         let mut wrong = whole.clone();
         wrong.splice(bits..=bits, [0x7f, 0xfe, 0x7f, 0xfe]);
         for broken in [wrong, whole[..bits].to_vec(), whole[..=bits].to_vec()] {
-            assert!(matches!(router.publish_video(&video(broken.clone())), Err(FrameError::Jpeg(_))), "{broken:x?}");
+            assert!(matches!(router.publish_video(video(broken.clone())), Err(FrameError::Jpeg(_))), "{broken:x?}");
             assert!(screen.take().is_none() && router.subscribe().take().unwrap() == good);
         }
+    }
+
+    #[test]
+    fn a_picture_cut_short_and_closed_again_is_no_picture() {
+        // 64x48 in one plane, which is 48 blocks. For the first number of a block: 0 is none, 10 one of three
+        // bits; for the others: 0 ends the block, 10 is one of one bit.
+        let mut jpeg = vec![0xff, 0xd8, 0xff, 0xdb, 0, 67, 0];
+        jpeg.extend([1; 64]);
+        jpeg.extend([0xff, 0xc0, 0, 11, 8, 0, 48, 0, 64, 1, 1, 0x11, 0]);
+        for (class, one) in [(0, 3), (0x10, 1)] {
+            jpeg.extend([0xff, 0xc4, 0, 21, class, 1, 1]);
+            jpeg.extend([0; 14]);
+            jpeg.extend([0, one]);
+        }
+        jpeg.extend([0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0]);
+        let mut bits = String::new();
+        for block in 0..48 {
+            bits += &format!("10{:03b}", block * 5 % 8);
+            (0..block % 7).for_each(|i| bits += if (block + i) % 3 == 0 { "100" } else { "101" });
+            bits += "0";
+        }
+        let from = jpeg.len();
+        for eight in bits.as_bytes().chunks(8) {
+            // Ones up to the end of the last byte.
+            let byte = (0..8).fold(0u8, |byte, i| byte << 1 | u8::from(eight.get(i) != Some(&b'0')));
+            jpeg.push(byte);
+            if byte == 0xff {
+                jpeg.push(0);
+            }
+        }
+        let video = |bytes: &[u8]| VideoFrame { width: 64, height: 48, stamp: at(1), jpeg: [bytes, &[0xff, 0xd9]].concat() };
+        let mut router = FrameRouter::default();
+        let mut screen = router.subscribe();
+        router.publish_video(video(&jpeg)).unwrap();
+        let good = screen.take().unwrap();
+        let plain = JpegDecoder::new(ZCursor::new(video(&jpeg).jpeg)).decode().unwrap();
+        assert!(good.rgb.iter().step_by(3).eq(&plain) || good.rgb == plain, "the ones change nothing");
+        for cut in from..jpeg.len() {
+            assert!(matches!(router.publish_video(video(&jpeg[..cut])), Err(FrameError::Jpeg(_))), "{} of {} bytes", cut - from, jpeg.len() - from);
+        }
+        assert!(screen.take().is_none() && router.subscribe().take().unwrap() == good);
     }
 
     #[test]
@@ -357,7 +422,7 @@ mod tests {
             router.publish_raw(&raw(1), at(1)).unwrap();
             // All of it waits before the first is looked at.
             let (send, arrivals) = sync_channel(3);
-            [Some(Arrived::Raw(raw(2), at(2))), Some(Arrived::Gone), last].into_iter().flatten().for_each(|arrived| send.send(arrived).unwrap());
+            [Some(Arrived::Raw(raw(2), at(2), 1)), Some(Arrived::Gone), last].into_iter().flatten().for_each(|arrived| send.send(arrived).unwrap());
             drop(send);
             let seen = std::cell::RefCell::new(Vec::new());
             run(router, arrivals, || seen.borrow_mut().push(screen.clone().take().map(|frame| frame.stamp.timestamp_ms)));
@@ -365,14 +430,14 @@ mod tests {
             seen.into_inner()
         };
         assert_eq!(gone_then(None), [None]);
-        assert_eq!(gone_then(Some(Arrived::Raw(raw(3), at(3)))), [Some(3)]);
+        assert_eq!(gone_then(Some(Arrived::Raw(raw(3), at(3), 1))), [Some(3)]);
         // A broken picture right behind it: nothing is published, and the old one is gone all the same.
         let mut router = FrameRouter::default();
         let mut screen = router.subscribe();
         router.publish_raw(&raw(1), at(1)).unwrap();
         let (send, arrivals) = sync_channel(3);
         send.send(Arrived::Gone).unwrap();
-        send.send(Arrived::Raw(CameraFrame { width: 2, height: 2, rgb: Vec::new() }, at(2))).unwrap();
+        send.send(Arrived::Raw(CameraFrame { width: 2, height: 2, rgb: Vec::new() }, at(2), 1)).unwrap();
         let thread = std::thread::spawn(move || run(router, arrivals, || {}));
         let since = std::time::Instant::now();
         while screen.newest.frame.lock().unwrap().is_some() {
@@ -391,7 +456,7 @@ mod tests {
         huge[size..size + 4].fill(0x3f);
         let mut router = FrameRouter::default();
         let video = VideoFrame { width: 0x3f3f, height: 0x3f3f, stamp: at(0), jpeg: huge };
-        assert_eq!(router.publish_video(&video), Err(FrameError::TooLarge));
+        assert_eq!(router.publish_video(video), Err(FrameError::TooLarge));
         assert_eq!(router.kept[0].rgb.capacity(), 0);
         assert_eq!(router.publish_raw(&CameraFrame { width: 2, height: 2, rgb: vec![0; 11] }, at(0)), Err(FrameError::WrongSize));
     }

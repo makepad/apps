@@ -297,6 +297,7 @@ impl<T: ServoTransport, C: Controller> Robot<T, C> {
     /// Reads the joints, thinks, and sends the goals. When the port itself fails the servos' own
     /// watchdog lets them go.
     pub fn tick(&mut self, now_us: u64, imu: &ImuSample) -> Result<(), DxlError> {
+        let started_us = self.bus.transport.busy_us();
         let readings = self.bus.read_joints()?;
         match self.control.tick(now_us, imu, &readings) {
             Some(goals) => {
@@ -309,6 +310,7 @@ impl<T: ServoTransport, C: Controller> Robot<T, C> {
                 } else {
                     self.bus.write_goals(goals)?;
                 }
+                self.bus.write_beak(self.control.brain.applied().beak_open)?;
             }
             None => {
                 // Every tick: one lost packet must not leave a servo pushing.
@@ -316,6 +318,8 @@ impl<T: ServoTransport, C: Controller> Robot<T, C> {
                 self.torque = false;
             }
         }
+        self.bus.poll_health()?;
+        self.bus.stats.bus_load_pct = (self.bus.transport.busy_us() - started_us) as f32 * 1e-4 / CONTROL_PERIOD;
         Ok(())
     }
 }

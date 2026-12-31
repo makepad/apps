@@ -1,7 +1,9 @@
-//! Body orientation and rates: the BNO085's sensor frames and the quaternion maths on them.
+//! Body orientation and rates: the BNO085's sensor frames, the LSM6DSV16X's FIFO words, and the
+//! quaternion maths on them.
 //!
 //! Source: CEVA, "BNO08X Data Sheet" 1.17 (SHTP header, channels, timestamps) and "SH-2 Reference
-//! Manual" 1.9 (input report layouts and Q points). Body axes: x forward, y left, z up. A
+//! Manual" 1.9 (input report layouts and Q points); ST, "LSM6DSV16X" data sheet (FIFO words, ranges,
+//! timestamp unit). Body axes: x forward, y left, z up. A
 //! quaternion turns body vectors into the world.
 
 use std::fmt;
@@ -217,6 +219,176 @@ impl Bno085 {
     }
 }
 
+/// The LSM6DSV16X's gyroscope range, by its register code.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum GyroRange {
+    Dps125 = 0,
+    Dps250 = 1,
+    Dps500 = 2,
+    Dps1000 = 3,
+    #[default]
+    Dps2000 = 4,
+    Dps4000 = 12,
+}
+
+impl GyroRange {
+    pub fn mdps_per_bit(self) -> f32 {
+        match self {
+            Self::Dps125 => 4.375,
+            Self::Dps250 => 8.75,
+            Self::Dps500 => 17.5,
+            Self::Dps1000 => 35.,
+            Self::Dps2000 => 70.,
+            Self::Dps4000 => 140.,
+        }
+    }
+}
+
+/// The LSM6DSV16X's accelerometer range, by its register code.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AccelRange {
+    G2 = 0,
+    G4 = 1,
+    #[default]
+    G8 = 2,
+    G16 = 3,
+}
+
+impl AccelRange {
+    pub fn mg_per_bit(self) -> f32 {
+        match self {
+            Self::G2 => 0.061,
+            Self::G4 => 0.122,
+            Self::G8 => 0.244,
+            Self::G16 => 0.488,
+        }
+    }
+}
+
+pub mod fifo_tag {
+    pub const GYROSCOPE: u8 = 0x01;
+    pub const ACCELEROMETER: u8 = 0x02;
+    pub const TIMESTAMP: u8 = 0x04;
+    pub const GAME_ROTATION_VECTOR: u8 = 0x13;
+}
+
+/// One word of the LSM6DSV16X's FIFO: a tag byte and six bytes of data.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FifoWord {
+    /// In bits, by the range set.
+    Gyro([i16; 3]),
+    Accel([i16; 3]),
+    /// In ticks of [`FifoWord::TICK_NS`].
+    Timestamp(u32),
+    /// Unit length, w first.
+    Rotation([f32; 4]),
+    /// Any other tag: gyroscope bias, gravity, compressed and auxiliary data, an empty slot.
+    Other(u8),
+}
+
+impl FifoWord {
+    pub const LEN: usize = 7;
+    /// The timestamp's unit, typical.
+    pub const TICK_NS: u64 = 21_750;
+
+    pub fn read([tag, a, b, c, d, e, f]: [u8; Self::LEN]) -> Result<Self, ImuError> {
+        let words = [[a, b], [c, d], [e, f]];
+        // The low three bits count and are not the tag's.
+        Ok(match tag >> 3 {
+            fifo_tag::GYROSCOPE => Self::Gyro(words.map(i16::from_le_bytes)),
+            fifo_tag::ACCELEROMETER => Self::Accel(words.map(i16::from_le_bytes)),
+            fifo_tag::TIMESTAMP => Self::Timestamp(u32::from_le_bytes([a, b, c, d])),
+            fifo_tag::GAME_ROTATION_VECTOR => {
+                let [x, y, z] = words.map(|word| half(u16::from_le_bytes(word)));
+                let square = x * x + y * y + z * z;
+                // Rounding takes it a little over 1; NaN and the rest are no rotation.
+                if square.is_nan() || square > 1.1 {
+                    return Err(ImuError::BadQuaternion);
+                }
+                Self::Rotation(normalized([(1. - square).max(0.).sqrt(), x, y, z]).ok_or(ImuError::BadQuaternion)?)
+            }
+            other => Self::Other(other),
+        })
+    }
+}
+
+/// An IEEE half-precision number.
+fn half(bits: u16) -> f32 {
+    let (exponent, fraction) = (i32::from(bits >> 10 & 0x1f), f32::from(bits & 0x3ff));
+    let size = match exponent {
+        0 => fraction * 2f32.powi(-24),
+        31 => return if fraction == 0. { f32::INFINITY.copysign(if bits >> 15 == 0 { 1. } else { -1. }) } else { f32::NAN },
+        _ => (1024. + fraction) * 2f32.powi(exponent - 25),
+    };
+    if bits >> 15 == 0 { size } else { -size }
+}
+
+/// What the LSM6DSV16X's FIFO last said.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Lsm6dsv16xSample {
+    /// Stamped with the host's time, as every [`ImuSample`].
+    pub imu: ImuSample,
+    /// The sensor's own clock at its last timestamp word, for the spacing of samples.
+    pub sensor_time_us: u64,
+}
+const _: () = assert!(size_of::<Lsm6dsv16xSample>() <= 64 && !std::mem::needs_drop::<Lsm6dsv16xSample>());
+
+/// The latest sample, built up from the LSM6DSV16X's FIFO. The duck has one in the body and one in
+/// the head.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Lsm6dsv16x {
+    pub gyro_range: GyroRange,
+    pub accel_range: AccelRange,
+    pub sample: Lsm6dsv16xSample,
+    /// The sensor's clock, carried past its 32 bits.
+    ticks: u64,
+}
+
+impl Lsm6dsv16x {
+    pub fn new(gyro_range: GyroRange, accel_range: AccelRange) -> Self {
+        Self { gyro_range, accel_range, ..Self::default() }
+    }
+
+    /// Takes the whole words read from the FIFO after the interrupt at `interrupt_us`, oldest first.
+    /// Words of other tags change nothing. A cut or damaged read is refused whole: the sample keeps
+    /// its last good values.
+    pub fn take_fifo(&mut self, bytes: &[u8], interrupt_us: u64) -> Result<ImuUpdate, ImuError> {
+        let (words, rest) = bytes.as_chunks::<{ FifoWord::LEN }>();
+        if !rest.is_empty() {
+            return Err(ImuError::Truncated);
+        }
+        let (mut sample, mut ticks, mut update) = (self.sample, self.ticks, ImuUpdate::default());
+        for word in words {
+            match FifoWord::read(*word)? {
+                FifoWord::Gyro(bits) => {
+                    sample.imu.gyro_rad_s = bits.map(|v| (f32::from(v) * self.gyro_range.mdps_per_bit() / 1000.).to_radians());
+                    update.gyro = true;
+                }
+                FifoWord::Accel(bits) => {
+                    sample.imu.accel_m_s2 = bits.map(|v| f32::from(v) * self.accel_range.mg_per_bit() * 9.80665e-3);
+                    update.accel = true;
+                }
+                FifoWord::Rotation(quat) => {
+                    sample.imu.quat_wxyz = quat;
+                    update.rotation = true;
+                }
+                FifoWord::Timestamp(now) => {
+                    ticks += u64::from(now.wrapping_sub(ticks as u32));
+                    sample.sensor_time_us = ticks * FifoWord::TICK_NS / 1000;
+                }
+                FifoWord::Other(_) => {}
+            }
+        }
+        if update != ImuUpdate::default() {
+            sample.imu.timestamp_us = interrupt_us;
+        }
+        (self.sample, self.ticks) = (sample, ticks);
+        Ok(update)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -305,6 +477,76 @@ mod tests {
         assert_eq!(imu.take_frame(&frame(0, &[&[1, 2, 3]]), 7), Ok(ImuUpdate::default()));
         assert_eq!(imu.sample, before);
         assert!(imu.take_frame(&good, 7).is_ok());
+    }
+
+    fn fifo(tag: u8, values: [i16; 3]) -> [u8; 7] {
+        let [[a, b], [c, d], [e, f]] = values.map(i16::to_le_bytes);
+        // A count in the low bits, as the part sends.
+        [tag << 3 | 0b101, a, b, c, d, e, f]
+    }
+
+    #[test]
+    fn half_numbers_decode() {
+        for (bits, value) in [(0x3800, 0.5), (0xb400, -0.25), (0x3c00, 1.), (0, 0.), (0x0001, 2f32.powi(-24)), (0x0400, 2f32.powi(-14)), (0x7bff, 65504.), (0xfc00, f32::NEG_INFINITY)] {
+            assert_eq!(half(bits), value, "{bits:#06x}");
+        }
+        assert!(half(0x7e00).is_nan());
+    }
+
+    #[test]
+    fn fifo_words_give_rotation_rates_and_time() {
+        let mut imu = Lsm6dsv16x::new(GyroRange::Dps1000, AccelRange::G4);
+        // Half a turn's sine on each axis: 0x3800 is 0.5, 0xb400 -0.25.
+        let words = [
+            [0x04 << 3, 0xe8, 0x03, 0, 0, 0, 0],
+            fifo(fifo_tag::GAME_ROTATION_VECTOR, [0x3800, 0xb400u16 as i16, 0]),
+            fifo(0x16, [i16::MAX; 3]),
+            fifo(fifo_tag::GYROSCOPE, [1000, -2000, 0]),
+            fifo(0x17, [i16::MIN; 3]),
+            fifo(fifo_tag::ACCELEROMETER, [0, -4098, 8197]),
+        ]
+        .concat();
+        assert_eq!(imu.take_fifo(&words, 77), Ok(ImuUpdate { rotation: true, gyro: true, accel: true }));
+        let sample = imu.sample.imu;
+        near(&sample.quat_wxyz, &[0.6875f32.sqrt(), 0.5, -0.25, 0.]);
+        near(&sample.gyro_rad_s, &[35f32.to_radians(), -70f32.to_radians(), 0.]);
+        near(&sample.accel_m_s2, &[0., -4.9029, 9.8070]);
+        assert_eq!((sample.timestamp_us, imu.sample.sensor_time_us), (77, 21_750));
+        // Every scale: full range in bits is the range in the name, to the part's own rounding.
+        for (range, dps) in [(GyroRange::Dps125, 125.), (GyroRange::Dps250, 250.), (GyroRange::Dps500, 500.), (GyroRange::Dps1000, 1000.), (GyroRange::Dps2000, 2000.), (GyroRange::Dps4000, 4000.)] {
+            assert!((range.mdps_per_bit() * 32.768 / dps - 1.147).abs() < 0.001, "{range:?}");
+        }
+        // The newest word of a kind counts, and the clock carries on past 32 bits.
+        let time = |ticks: u32| {
+            let [a, b, c, d] = ticks.to_le_bytes();
+            [0x04 << 3, a, b, c, d, 0, 0]
+        };
+        assert_eq!(imu.take_fifo(&[time(u32::MAX), time(999)].concat(), 80), Ok(ImuUpdate::default()));
+        assert_eq!(imu.sample.sensor_time_us, ((1 << 32) + 999) * 21_750 / 1000);
+        assert_eq!(imu.sample.imu.timestamp_us, 77, "time alone is no sample");
+        imu.take_fifo(&[fifo(1, [5; 3]), fifo(1, [0; 3])].concat(), 81).unwrap();
+        assert_eq!(imu.sample.imu.gyro_rad_s, [0.; 3]);
+    }
+
+    #[test]
+    fn a_damaged_fifo_read_changes_nothing() {
+        let good = [fifo(fifo_tag::GYROSCOPE, [9; 3]), fifo(fifo_tag::GAME_ROTATION_VECTOR, [0; 3])].concat();
+        let mut imu = Lsm6dsv16x::default();
+        let before = imu.sample;
+        for end in (0..good.len()).filter(|end| end % 7 != 0) {
+            assert_eq!(imu.take_fifo(&good[..end], 7), Err(ImuError::Truncated), "cut at {end}");
+        }
+        // 1.0 twice, NaN, infinity.
+        for bad in [[0x3c00, 0x3c00, 0], [0x7e00, 0, 0], [0, 0x7c00, 0]] {
+            let words = [fifo(fifo_tag::GYROSCOPE, [9; 3]), fifo(fifo_tag::GAME_ROTATION_VECTOR, bad)].concat();
+            assert_eq!(imu.take_fifo(&words, 7), Err(ImuError::BadQuaternion));
+        }
+        // An empty FIFO, and a bus that reads all ones or zeros.
+        for silent in [&[][..], &[0xff; 14], &[0; 14]] {
+            assert_eq!(imu.take_fifo(silent, 7), Ok(ImuUpdate::default()));
+        }
+        assert_eq!(imu.sample, before);
+        assert!(imu.take_fifo(&good, 7).unwrap().rotation);
     }
 
     #[test]

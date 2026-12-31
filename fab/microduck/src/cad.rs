@@ -8,7 +8,7 @@
 
 use crate::dynamixel::{xl330, JointServo, TICKS_PER_TURN};
 use crate::math::{add, cross, dot, scale, sub, Mat3, Vec3};
-use crate::JOINTS;
+use crate::{BEAK_SERVO_ID, JOINTS};
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 
@@ -478,6 +478,9 @@ fn taper(name: &'static str, material: Material, ends: [[f64; 4]; 2]) -> PartMes
 #[derive(Clone, Debug)]
 pub struct Part {
     pub link: Option<Joint>,
+    /// The place of this part's pose in [`crate::sim::Simulator::link_poses`]: the link's own, but
+    /// for the lower beak, which the beak's servo swings.
+    pub pose: usize,
     pub mesh: PartMesh,
 }
 
@@ -493,6 +496,17 @@ pub struct JointFrame {
     pub link: RigidBody,
 }
 
+/// The hinge of the lower beak, in [`Joint::HeadRoll`]'s frame, in which its mesh is drawn closed.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BeakHinge {
+    pub origin_m: Vec3,
+    /// Turning about it by a positive angle opens the beak.
+    pub axis: Vec3,
+    pub max_rad: f64,
+    /// The jaw alone. The head's own link counts it too.
+    pub jaw: RigidBody,
+}
+
 /// A generated duck.
 #[derive(Clone, Debug)]
 pub struct Duck {
@@ -501,6 +515,7 @@ pub struct Duck {
     pub torso: RigidBody,
     /// In [`Joint::ALL`]'s order, parents before children.
     pub joints: [JointFrame; JOINTS],
+    pub beak: BeakHinge,
     /// Both ankles' sole corners, in the foot link's frame in m.
     pub sole_corners_m: [Vec3; 4],
 }
@@ -662,7 +677,7 @@ impl DuckDimensions {
     /// Generates the duck, or says which size does not work.
     pub fn build(&self) -> Result<Duck, CadError> {
         self.check()?;
-        let mut drawing = Drawing { dimensions: *self, parts: Vec::new(), bodies: [RigidBody::default(); JOINTS + 1], joints: Vec::new() };
+        let mut drawing = Drawing { dimensions: *self, parts: Vec::new(), bodies: [RigidBody::default(); JOINTS + 1], joints: Vec::new(), beak: BeakHinge::default() };
         drawing.torso();
         drawing.leg(false);
         drawing.leg(true);
@@ -670,7 +685,7 @@ impl DuckDimensions {
         for part in &drawing.parts {
             part.mesh.check().map_err(|error| CadError::Mesh { part: part.mesh.name, error })?;
         }
-        let Drawing { mut parts, bodies, joints, .. } = drawing;
+        let Drawing { mut parts, bodies, joints, beak, .. } = drawing;
         parts.sort_by_key(|part| part.link.map_or(0, |joint| joint as usize + 1));
         let frames = &joints;
         let (w, z) = (self.foot_width / 2., -self.ankle_height());
@@ -682,6 +697,7 @@ impl DuckDimensions {
                 let (origin, axis, min_rad, max_rad) = frames[joint as usize];
                 JointFrame { joint, origin_m: scale(origin, 1e-3), axis, min_rad, max_rad, link: bodies[joint as usize + 1] }
             }),
+            beak,
             sole_corners_m: [[self.toe, w, z], [self.toe, -w, z], [-self.heel, w, z], [-self.heel, -w, z]].map(|p| scale(p, 1e-3)),
         })
     }
@@ -696,6 +712,11 @@ const BOARD_HOLES: [f64; 2] = [23., 58.];
 /// How far the hips roll; what is under them keeps clear of that.
 const HIP_ROLL_LIMIT: f64 = 0.4;
 
+/// How far the lower beak opens.
+const BEAK_OPEN_RAD: f64 = 0.6;
+/// The lower beak's place among the links' poses, after the torso's and the joints'.
+pub const BEAK_LINK: usize = 1 + JOINTS;
+
 const X: Vec3 = [1., 0., 0.];
 const Y: Vec3 = [0., 1., 0.];
 const Z: Vec3 = [0., 0., 1.];
@@ -707,6 +728,7 @@ struct Drawing {
     bodies: [RigidBody; JOINTS + 1],
     /// Origin in mm, axis and limits, in the joints' order.
     joints: Vec<(Vec3, Vec3, f64, f64)>,
+    beak: BeakHinge,
 }
 
 impl Drawing {
@@ -714,7 +736,7 @@ impl Drawing {
         // The pads are printed solid.
         let fraction = if mesh.material == Material::Rubber { 1. } else { self.dimensions.solid_fraction };
         self.load(link, mesh.body(fraction));
-        self.parts.push(Part { link, mesh });
+        self.parts.push(Part { link, pose: link.map_or(0, |joint| joint as usize + 1), mesh });
     }
 
     fn load(&mut self, link: Option<Joint>, body: RigidBody) {
@@ -939,7 +961,13 @@ impl Drawing {
         let mouth = centre - height / 6.;
         let (wide, tip) = (wide / 2., front + reach);
         self.part(link, taper("beak_upper", Material::Beak, [[front, wide, mouth, mouth + tall * 0.6], [tip, wide * 0.75, mouth, mouth + tall * 0.25]]));
-        self.part(link, taper("beak_lower", Material::Beak, [[front, wide * 0.9, mouth - tall * 0.4, mouth - 0.4], [tip - 4., wide * 0.65, mouth - tall * 0.2, mouth - 0.4]]));
+        let lower = taper("beak_lower", Material::Beak, [[front, wide * 0.9, mouth - tall * 0.4, mouth - 0.4], [tip - 4., wide * 0.65, mouth - tall * 0.2, mouth - 0.4]]);
+        // Hinged along its lower back edge: all of it swings forward and down, clear of the head.
+        self.beak = BeakHinge { origin_m: scale([front, 0., mouth - tall * 0.4], 1e-3), axis: Y, max_rad: BEAK_OPEN_RAD, jaw: lower.body(d.solid_fraction) };
+        self.part(link, lower);
+        if let Some(jaw) = self.parts.last_mut() {
+            jaw.pose = BEAK_LINK;
+        }
         let eye = [front - 11., 0., centre + height / 6.];
         for (rim, name, flap, side) in [("left_eye_rim", "left_eye", "left_ear_flap", 1.), ("right_eye_rim", "right_eye", "right_ear_flap", -1.)] {
             // Glued on: a disc against the head and a ball-ended eye on it.
@@ -980,6 +1008,19 @@ impl Duck {
                 max_torque_nm: 0.45,
             }
         })
+    }
+
+    /// The beak's servo: closed at the middle of its turn, and gentle on what it holds.
+    pub fn beak_servo(&self) -> JointServo {
+        JointServo {
+            id: BEAK_SERVO_ID,
+            reversed: false,
+            zero_ticks: TICKS_PER_TURN / 2,
+            min_rad: 0.,
+            max_rad: self.beak.max_rad as f32,
+            max_rad_s: 8.,
+            max_torque_nm: 0.2,
+        }
     }
 }
 

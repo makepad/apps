@@ -197,6 +197,8 @@ pub struct Simulator {
     acceleration: Vec3,
     /// Of the head link's origin, where the head's IMU sits.
     head_acceleration: Vec3,
+    /// Of the lower beak's hinge, which is in front of that.
+    hinge_acceleration: Vec3,
     steps: u64,
 }
 
@@ -240,6 +242,7 @@ impl Simulator {
             jaw_inertia: dot(hinge.axis, rotate(&jaw.inertia, hinge.axis)) + jaw.mass_kg * dot(arm, arm),
             acceleration: [0.; 3],
             head_acceleration: [0.; 3],
+            hinge_acceleration: [0.; 3],
             steps: 0,
         };
         let poses = sim.poses();
@@ -469,7 +472,7 @@ impl Simulator {
             }
         }
         self.acceleration = std::array::from_fn(|axis| (end[axis] - velocity[axis]) / STEP);
-        let head_before = Self::point_velocity(&self.joints, &self.parents, HEAD, poses[HEAD].origin, &poses, &velocity);
+        let (head_before, hinge_before) = self.head_velocities(&poses, &velocity);
         self.velocity = [end[0], end[1], end[2]];
         self.spin = [end[3], end[4], end[5]];
         self.position = add(self.position, scale(self.velocity, STEP));
@@ -490,24 +493,40 @@ impl Simulator {
                 Grip::Slide(_) => contact.anchor = Some([point[0] + contact.force[0] / k, point[1] + contact.force[1] / k]),
             }
         }
-        let head_after = Self::point_velocity(&self.joints, &self.parents, HEAD, poses[HEAD].origin, &poses, &end);
+        let (head_after, hinge_after) = self.head_velocities(&poses, &end);
         self.head_acceleration = scale(sub(head_after, head_before), 1. / STEP);
+        self.hinge_acceleration = scale(sub(hinge_after, hinge_before), 1. / STEP);
         self.step_beak(&poses[HEAD].rotation);
         self.warm_servos();
         self.steps += 1;
     }
 
-    /// The jaw on its servo, hanging in the moving head.
+    /// The velocities of the head link's origin and of the lower beak's hinge.
+    fn head_velocities(&self, poses: &[Pose; LINKS], velocity: &[f64; DOFS]) -> (Vec3, Vec3) {
+        let head = &poses[HEAD];
+        let hinge = add(head.origin, rotate(&head.rotation, self.hinge.origin_m));
+        let at = |point: Vec3| Self::point_velocity(&self.joints, &self.parents, HEAD, point, poses, velocity);
+        (at(head.origin), at(hinge))
+    }
+
+    /// The jaw on its servo, hanging in the moving head. The jaw's weight feels how its hinge is
+    /// moved. What the head's turning does to the jaw's own inertia about the hinge is left out:
+    /// that is a few thousandths of the rotor's.
     fn step_beak(&mut self, head: &Mat3) {
         let (jaw, hinge, BeakState { angle_rad: angle, vel_rad_s: rate, .. }) = (&self.hinge.jaw, &self.hinge, self.beak);
         let arm = rotate(&axis_angle(hinge.axis, angle), sub(jaw.com_m, hinge.origin_m));
-        let weight = scale(self.felt(self.head_acceleration, head), -jaw.mass_kg);
+        let weight = scale(self.felt(self.hinge_acceleration, head), -jaw.mass_kg);
         let servo = self.beak_drive.torque(angle, rate);
-        let stop = end_stop(angle, 0., hinge.max_rad);
         let inertia = self.jaw_inertia + self.physics.rotor_inertia;
-        let torque = servo.0 + stop.0 + dot(hinge.axis, cross(arm, weight));
-        let end = (inertia * rate + STEP * torque) / (inertia + STEP * (servo.1 + self.physics.gear_damping + stop.1));
-        self.beak = BeakState { angle_rad: angle + STEP * end, vel_rad_s: end, torque_nm: servo.0 - servo.1 * end };
+        let torque = servo.0 + dot(hinge.axis, cross(arm, weight));
+        let mut end = (inertia * rate + STEP * torque) / (inertia + STEP * (servo.1 + self.physics.gear_damping));
+        // The head and the end of its travel are hard stops: the jaw ends there, and its speed too.
+        let moved = angle + STEP * end;
+        let angle = moved.clamp(0., hinge.max_rad);
+        if angle != moved {
+            end = 0.;
+        }
+        self.beak = BeakState { angle_rad: angle, vel_rad_s: end, torque_nm: servo.0 - servo.1 * end };
     }
 
     /// The servos' losses warm them, the air cools them, and their current pulls the supply down.
@@ -543,7 +562,8 @@ impl Simulator {
             quat_wxyz: quat.map(|v| v as f32),
             gyro_rad_s: rotate(&transpose(&rotation), spin).map(|v| v as f32),
             accel_m_s2: self.felt(acceleration, &rotation).map(|v| v as f32),
-            timestamp_us: self.time_us(),
+            orientation_us: Some(self.time_us()),
+            gyro_us: Some(self.time_us()),
         }
     }
 
@@ -564,30 +584,37 @@ impl Simulator {
     }
 
     /// One control step's worth of physics with the servos of `bus`: takes their goals, and leaves
-    /// their registers reading what the joints did.
+    /// their registers reading what the joints did. A servo that shuts down or whose watchdog trips
+    /// on the way stops pushing in the next physics step.
     pub fn run_servos(&mut self, bus: &mut MockServoBus, servos: &[JointServo; JOINTS], beak: Option<&JointServo>) {
-        let drive = |servo: &JointServo| {
-            let (gain, max_torque_nm) = bus.drive(servo).unwrap_or_default();
-            Drive { goal: bus.goal(servo).map(f64::from), gain: drive_per_rad(gain), max_torque_nm }
-        };
-        let drives = std::array::from_fn(|i| drive(&servos[i]));
-        self.beak_drive = beak.map_or(Drive::OFF, drive);
         for _ in 0..SUBSTEPS {
+            let drive = |servo: &JointServo| {
+                let (gain, max_torque_nm) = bus.drive(servo).unwrap_or_default();
+                Drive { goal: bus.goal(servo).map(f64::from), gain: drive_per_rad(gain), max_torque_nm }
+            };
+            let drives = std::array::from_fn(|i| drive(&servos[i]));
+            self.beak_drive = beak.map_or(Drive::OFF, drive);
             self.step(&drives);
+            bus.pass_time((STEP * 1e6).round() as u32);
+            self.supply(bus, servos, beak);
         }
-        self.write_registers(bus, servos, beak);
+        self.write_motion(bus, servos, beak);
     }
 
-    fn write_registers(&self, bus: &mut MockServoBus, servos: &[JointServo; JOINTS], beak: Option<&JointServo>) {
+    /// Gives every servo its voltage and temperature, which may make it shut down.
+    fn supply(&self, bus: &mut MockServoBus, servos: &[JointServo; JOINTS], beak: Option<&JointServo>) {
+        for (servo, temp) in servos.iter().chain(beak).zip(self.temps_c) {
+            bus.set_supply(servo.id, self.voltage_v, temp);
+        }
+    }
+
+    fn write_motion(&self, bus: &mut MockServoBus, servos: &[JointServo; JOINTS], beak: Option<&JointServo>) {
         for (i, servo) in servos.iter().enumerate() {
             bus.set_joint(servo, JointReading { position_rad: self.angles[i] as f32, velocity_rad_s: self.rates[i] as f32, torque_nm: self.torques[i] as f32, alert: false });
         }
         if let Some(servo) = beak {
             let BeakState { angle_rad, vel_rad_s, torque_nm } = self.beak;
             bus.set_joint(servo, JointReading { position_rad: angle_rad as f32, velocity_rad_s: vel_rad_s as f32, torque_nm: torque_nm as f32, alert: false });
-        }
-        for (servo, temp) in servos.iter().chain(beak).zip(self.temps_c) {
-            bus.set_supply(servo.id, self.voltage_v, temp);
         }
     }
 }
@@ -625,7 +652,8 @@ impl<C: Controller> SimulatedDuck<C> {
     pub fn new(duck: &Duck, physics: Physics, controller: C) -> Result<Self, DxlError> {
         let (simulator, servos, beak) = (Simulator::new(duck, physics), duck.servos(), duck.beak_servo());
         let mut transport = MockServoBus::new(servos.iter().chain([&beak]).map(|servo| servo.id));
-        simulator.write_registers(&mut transport, &servos, Some(&beak));
+        simulator.supply(&mut transport, &servos, Some(&beak));
+        simulator.write_motion(&mut transport, &servos, Some(&beak));
         Ok(Self { simulator, robot: Robot::start(ServoBus::new(transport, servos).with_beak(beak), controller, physics.position_p_gain)? })
     }
 
@@ -647,6 +675,9 @@ mod tests {
     use crate::control::{observation, GaitController, PolicyController};
     use crate::imu::{projected_gravity, tilt};
     use crate::policy::{onnx_writer, MlpPolicy};
+
+    /// The servos' resolution.
+    const TICK_RAD: f64 = std::f64::consts::TAU / TICKS_PER_TURN as f64;
 
     fn duck() -> Duck {
         DuckDimensions::default().build().unwrap()
@@ -790,13 +821,13 @@ mod tests {
         assert!(duck.simulator.beak.load_pct() < 5.);
         let health = duck.robot.bus.health[JOINTS];
         assert_eq!((health.id, health.online), (BEAK_SERVO_ID, true));
-        assert!((f64::from(health.angle_rad) - duck.simulator.beak.angle_rad).abs() < 0.01 && (f64::from(health.goal_rad) - 0.5 * full).abs() < 1e-6);
+        assert!((f64::from(health.angle_rad) - duck.simulator.beak.angle_rad).abs() < 0.01 && (f64::from(health.goal_rad) - 0.5 * full).abs() < TICK_RAD);
         // Unplugged it lets go and the duck stands on; plugged in again it follows.
-        duck.robot.bus.transport.disconnected_mask = 1 << (BEAK_SERVO_ID - 1);
+        duck.robot.bus.transport.set_disconnected(1 << (BEAK_SERVO_ID - 1));
         (0..50).for_each(|_| command(&mut duck, say(1.)));
         assert!(!duck.robot.bus.health[JOINTS].online && duck.simulator.beak.torque_nm == 0.);
         assert_eq!(duck.robot.control.brain.mode(), DuckMode::Stand);
-        duck.robot.bus.transport.disconnected_mask = 0;
+        duck.robot.bus.transport.set_disconnected(0);
         (0..50).for_each(|_| command(&mut duck, say(1.)));
         assert!((duck.simulator.beak.angle_rad - full).abs() < 0.02 && duck.robot.bus.health[JOINTS].online);
         (0..50).for_each(|_| command(&mut duck, say(0.)));
@@ -841,11 +872,180 @@ mod tests {
         assert!(stats.retries > 10 && stats.crc_errors == 0);
         assert_eq!(duck.robot.control.brain.mode(), DuckMode::Stand, "it stands through a few lost packets");
         duck.robot.bus.transport.drop_per_mille = 0;
-        duck.robot.bus.transport.disconnected_mask = 1 << 3;
+        duck.robot.bus.transport.set_disconnected(1 << 3);
         (0..6).for_each(|_| command(&mut duck, stand));
         assert_eq!(duck.robot.control.brain.stop_cause(), Some(StopCause::ServoLost));
         assert!(!duck.robot.bus.health[3].online && duck.robot.bus.health[4].online);
         assert!(duck.robot.bus.stats.dropped >= stats.dropped + 5);
+    }
+
+    #[test]
+    fn a_joint_that_loses_its_power_for_a_tick_stops_it() {
+        let mut duck = gait_duck();
+        let stand = DuckCommand { mode: DuckMode::Stand, ..Default::default() };
+        (0..50).for_each(|_| command(&mut duck, stand));
+        duck.robot.bus.transport.set_disconnected(1 << 3);
+        command(&mut duck, stand);
+        duck.robot.bus.transport.set_disconnected(0);
+        assert_eq!(duck.robot.control.brain.mode(), DuckMode::Stand, "one silent tick alone is no loss");
+        command(&mut duck, stand);
+        assert_eq!(duck.robot.control.brain.stop_cause(), Some(StopCause::ServoFault));
+        assert_eq!((duck.robot.control.telemetry.mode, duck.robot.control.telemetry.stop), (DuckMode::EmergencyStop, Some(StopCause::ServoFault)));
+        assert!(duck.robot.bus.joints.iter().all(|servo| duck.robot.bus.transport.goal(servo).is_none()));
+        // Limp and up again: the joint is back with the rest, its volatile settings too.
+        duck.robot.control.brain.reset();
+        command(&mut duck, DuckCommand { mode: DuckMode::Limp, ..Default::default() });
+        command(&mut duck, DuckCommand::default());
+        let bus = &duck.robot.bus;
+        assert!(bus.joints.iter().all(|servo| bus.transport.goal(servo).is_some()));
+        assert_eq!(bus.transport.drive(&bus.joints[3]), bus.transport.drive(&bus.joints[4]));
+    }
+
+    #[test]
+    fn the_beak_wakes_where_it_was_put() {
+        let mut duck = gait_duck();
+        let say = |mode| DuckCommand { beak_open: 1., mode, ..Default::default() };
+        (0..50).for_each(|_| command(&mut duck, say(DuckMode::Idle)));
+        let full = duck.simulator.hinge.max_rad;
+        assert!((duck.simulator.beak.angle_rad - full).abs() < 0.02);
+        (0..5).for_each(|_| command(&mut duck, say(DuckMode::Limp)));
+        // Closed by hand while limp.
+        let beak = duck.robot.bus.beak.unwrap();
+        duck.simulator.beak = BeakState { angle_rad: 0.1, ..Default::default() };
+        duck.robot.bus.transport.set_joint(&beak, JointReading { position_rad: 0.1, ..Default::default() });
+        // Up again, its first goal lost: the last packet but the health poll's two requests and answers.
+        let mut bus_only = |lost: bool| {
+            let us = duck.simulator.time_us();
+            duck.robot.control.brain.command(say(DuckMode::Idle), us).unwrap();
+            if lost {
+                // The reading, then each servo's 6 writes and 1 read, the torques, the joints' goals.
+                let before = 1 + SERVOS + 2 * (SERVOS * 7 + SERVOS) + 1;
+                duck.robot.bus.transport.faults = (0..before).map(|_| None).chain([Some(crate::dynamixel::Fault::Drop)]).collect();
+            }
+            duck.robot.tick(us, &duck.simulator.imu()).unwrap();
+            assert!(duck.robot.bus.transport.faults.is_empty());
+            (f64::from(duck.robot.bus.transport.goal(&beak).unwrap()), f64::from(duck.robot.bus.health[JOINTS].goal_rad))
+        };
+        let (held, sent) = bus_only(true);
+        assert!((held - 0.1).abs() < TICK_RAD, "it holds where it was put: {held}");
+        assert!((sent - 0.26).abs() < 2. * TICK_RAD, "the lost goal: {sent}");
+        // The next goal goes on from there, no faster than the beak may move.
+        let (next, _) = bus_only(false);
+        assert!((next - 0.42).abs() < 3. * TICK_RAD, "{next}");
+    }
+
+    #[test]
+    fn servos_let_go_when_every_packet_is_lost() {
+        let mut duck = gait_duck();
+        let stand = DuckCommand { mode: DuckMode::Stand, ..Default::default() };
+        (0..50).for_each(|_| command(&mut duck, stand));
+        duck.robot.bus.transport.drop_per_mille = 1000;
+        (0..4).for_each(|_| command(&mut duck, stand));
+        assert!(duck.simulator.torques.iter().any(|torque| *torque != 0.), "nobody could tell them yet");
+        (0..2).for_each(|_| command(&mut duck, stand));
+        assert_eq!(duck.robot.control.brain.stop_cause(), Some(StopCause::ServoLost));
+        assert!(duck.simulator.torques.iter().chain([&duck.simulator.beak.torque_nm]).all(|torque| *torque == 0.));
+        duck.robot.bus.transport.drop_per_mille = 0;
+        duck.robot.control.brain.reset();
+        command(&mut duck, DuckCommand { mode: DuckMode::Limp, ..Default::default() });
+        (0..5).for_each(|_| command(&mut duck, DuckCommand::default()));
+        assert_eq!(duck.robot.control.brain.mode(), DuckMode::Idle);
+        assert!(duck.robot.bus.joints.iter().all(|servo| duck.robot.bus.transport.goal(servo).is_some()));
+    }
+
+    #[test]
+    fn a_sag_shorter_than_a_tick_shuts_a_servo_down() {
+        let model = duck();
+        let (servos, beak) = (model.servos(), model.beak_servo());
+        // The beak alone on a weak supply: its first push pulls the voltage under the limit.
+        let mut sim = Simulator::new(&model, Physics { supply_v: 3.7, supply_ohm: 0.5, ..Physics::default() });
+        let mut bus = ServoBus::new(MockServoBus::new(1..=BEAK_SERVO_ID), servos).with_beak(beak);
+        sim.supply(&mut bus.transport, &servos, Some(&beak));
+        sim.write_motion(&mut bus.transport, &servos, Some(&beak));
+        bus.enable(900).unwrap();
+        servos.iter().for_each(|servo| bus.write(servo.id, crate::dynamixel::register::TORQUE_ENABLE, [0]).unwrap());
+        bus.write_beak(0.125, 1.).unwrap();
+        sim.run_servos(&mut bus.transport, &servos, Some(&beak));
+        assert!(sim.voltage_v > 3.55, "it is over by the end of the tick: {}", sim.voltage_v);
+        assert_eq!(bus.read(BEAK_SERVO_ID, crate::dynamixel::register::HARDWARE_ERROR_STATUS), Ok([crate::dynamixel::hardware_error::INPUT_VOLTAGE]));
+        assert_eq!((bus.transport.goal(&beak), sim.beak.torque_nm), (None, 0.));
+        assert!(sim.beak.angle_rad < 0.02, "it let go after the first step: {:?}", sim.beak);
+    }
+
+    #[test]
+    fn the_jaw_stays_between_the_beak_and_its_end() {
+        let model = duck();
+        let mut sim = Simulator::new(&model, Physics::default());
+        let part = |name| model.parts.iter().find(|part| part.mesh.name == name).unwrap();
+        let mouth = part("beak_upper").mesh.vertices.iter().map(|v| f64::from(v[2]) * 1e-3).fold(f64::MAX, f64::min);
+        let (hinge, full) = (model.beak, model.beak.max_rad);
+        let jaw: Vec<Vec3> = part("beak_lower").mesh.vertices.iter().map(|v| sub(v.map(|v| f64::from(v) * 1e-3), hinge.origin_m)).collect();
+        let (mut fastest, mut stops) = (0f64, [0; 2]);
+        for step in 0..600 {
+            // Slammed open and shut as hard as the servo can, with goals past both ends.
+            let goal = if step / 100 % 2 == 0 { 2. } else { -2. };
+            sim.beak_drive = Drive { goal: Some(goal), gain: drive_per_rad(900), max_torque_nm: xl330::STALL_TORQUE_NM };
+            sim.step(&DEFAULT_POSE.map(|goal| Drive { goal: Some(goal.into()), gain: drive_per_rad(900), max_torque_nm: 0.45 }));
+            let BeakState { angle_rad: angle, vel_rad_s: rate, .. } = sim.beak;
+            assert!((0. ..=full).contains(&angle), "step {step}: {angle}");
+            assert!((angle > 0. || rate >= 0.) && (angle < full || rate <= 0.), "step {step}: {rate}");
+            let turn = axis_angle(hinge.axis, angle);
+            for point in &jaw {
+                let [x, _, z] = rotate(&turn, *point);
+                assert!(x > -1e-6 && hinge.origin_m[2] + z < mouth, "step {step}: {point:?} at {x}, {z}");
+            }
+            fastest = fastest.max(rate.abs());
+            stops[0] += usize::from(angle == 0. && step > 0);
+            stops[1] += usize::from(angle == full);
+        }
+        assert!(fastest > 5. && stops.iter().all(|&steps| steps > 100), "{fastest} rad/s, {stops:?}");
+    }
+
+    #[test]
+    fn the_jaw_feels_its_hinge_and_not_the_heads_origin() {
+        let mut sim = Simulator::new(&duck(), Physics::default());
+        sim.position[2] = 5.;
+        sim.spin = [0., 0., 10.];
+        sim.rates[Joint::HeadPitch as usize] = 5.;
+        let head_spin = |sim: &Simulator| rotate(&quat_matrix(sim.link_poses()[HEAD].quat), sim.head_imu().gyro_rad_s.map(f64::from));
+        let arm = |sim: &Simulator| rotate(&quat_matrix(sim.link_poses()[HEAD].quat), sim.hinge.origin_m);
+        let (before, from) = (head_spin(&sim), arm(&sim));
+        sim.step(&[Drive::OFF; JOINTS]);
+        let (after, to) = (head_spin(&sim), arm(&sim));
+        let (turning, spin, arm) = (scale(sub(after, before), 1. / STEP), scale(add(before, after), 0.5), scale(add(from, to), 0.5));
+        let expected = add(cross(turning, arm), cross(spin, cross(spin, arm)));
+        let offset = sub(sim.hinge_acceleration, sim.head_acceleration);
+        assert!(norm(expected) > 3., "{expected:?}");
+        assert!(norm(sub(offset, expected)) < 0.05 * norm(expected), "{offset:?} is not {expected:?}");
+    }
+
+    #[test]
+    fn it_balances_only_on_a_live_orientation_and_a_live_rate() {
+        use crate::imu::{fifo_tag, Lsm6dsv16x};
+        // Upright and still, as the FIFO says it.
+        let [rotation, gyro, accel] = [fifo_tag::GAME_ROTATION_VECTOR, fifo_tag::GYROSCOPE, fifo_tag::ACCELEROMETER].map(|tag| [tag << 3, 0, 0, 0, 0, 0, 0]);
+        let stand = DuckCommand { mode: DuckMode::Stand, ..Default::default() };
+        // What still comes after a second: without the orientation, and without the rate.
+        for (start, rest) in [([gyro, accel], None), ([rotation, accel], None), ([rotation, gyro], Some([gyro, accel])), ([rotation, gyro], Some([rotation, accel]))] {
+            let (mut duck, mut imu) = (gait_duck(), Lsm6dsv16x::default());
+            let mut tick = |words: [[u8; 7]; 2]| {
+                let now = duck.simulator.time_us();
+                imu.take_fifo(words.as_flattened(), now).unwrap();
+                duck.robot.control.brain.command(stand, now).unwrap();
+                duck.robot.tick(now, &imu.sample.imu).unwrap();
+                duck.simulator.run_servos(&mut duck.robot.bus.transport, &duck.robot.bus.joints, None);
+                (duck.robot.control.brain.mode(), duck.robot.control.brain.stop_cause())
+            };
+            let after = (0..50).map(|_| tick(start)).last().unwrap();
+            let Some(rest) = rest else {
+                assert_eq!(after, (DuckMode::Idle, None), "never both measured, it does not rise");
+                continue;
+            };
+            assert_eq!(after, (DuckMode::Stand, None));
+            // Two periods old is still good; at three it stops.
+            assert_eq!([tick(rest), tick(rest)], [(DuckMode::Stand, None); 2]);
+            assert_eq!(tick(rest), (DuckMode::EmergencyStop, Some(StopCause::ImuLost)));
+        }
     }
 
     #[test]
@@ -1000,6 +1200,6 @@ mod tests {
         assert_eq!(first, second);
         let standing = Simulator::new(&duck(), Physics::default()).imu();
         assert_eq!((projected_gravity(standing.quat_wxyz), standing.accel_m_s2), ([0., 0., -1.], [0., 0., GRAVITY as f32]));
-        assert_eq!(first.2.timestamp_us, 1_200_000);
+        assert_eq!(first.2.balance_us(), Some(1_200_000));
     }
 }

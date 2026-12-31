@@ -198,6 +198,12 @@ impl<C: Controller> DuckControl<C> {
         }
     }
 
+    /// Stops the duck for a reason that is found after its step.
+    fn stop(&mut self, cause: StopCause) {
+        self.brain.stop(cause);
+        (self.telemetry.mode, self.telemetry.stop, self.telemetry.command) = (self.brain.mode(), self.brain.stop_cause(), *self.brain.applied());
+    }
+
     fn observation(&self, imu: &ImuSample) -> Observation {
         let mut out = [0.; observation::SIZE];
         let mut put = |start: usize, values: &[f32]| out[start..start + values.len()].copy_from_slice(values);
@@ -302,15 +308,11 @@ impl<T: ServoTransport, C: Controller> Robot<T, C> {
         match self.control.tick(now_us, imu, &readings) {
             Some(goals) => {
                 if !self.torque {
-                    // Clear any tripped watchdog and arm it, write current goals, then energise.
-                    self.bus.arm_watchdog()?;
-                    self.bus.write_goals(goals)?;
-                    self.bus.enable_torque()?;
+                    self.bus.resume()?;
                     self.torque = true;
-                } else {
-                    self.bus.write_goals(goals)?;
                 }
-                self.bus.write_beak(self.control.brain.applied().beak_open)?;
+                self.bus.write_goals(goals)?;
+                self.bus.write_beak(self.control.brain.applied().beak_open, CONTROL_PERIOD)?;
             }
             None => {
                 // Every tick: one lost packet must not leave a servo pushing.
@@ -318,7 +320,12 @@ impl<T: ServoTransport, C: Controller> Robot<T, C> {
                 self.torque = false;
             }
         }
-        self.bus.poll_health()?;
+        if self.bus.poll_health()?.is_some() {
+            // A joint does not push although it should: no balancing on it, not for one step more.
+            self.control.stop(StopCause::ServoFault);
+            self.bus.release()?;
+            self.torque = false;
+        }
         self.bus.stats.bus_load_pct = (self.bus.transport.busy_us() - started_us) as f32 * 1e-4 / CONTROL_PERIOD;
         Ok(())
     }

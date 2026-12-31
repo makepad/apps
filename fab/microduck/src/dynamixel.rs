@@ -21,6 +21,7 @@ pub mod instruction {
     pub const PING: u8 = 0x01;
     pub const READ: u8 = 0x02;
     pub const WRITE: u8 = 0x03;
+    pub const REBOOT: u8 = 0x08;
     pub const STATUS: u8 = 0x55;
     pub const SYNC_READ: u8 = 0x82;
     pub const SYNC_WRITE: u8 = 0x83;
@@ -31,6 +32,7 @@ pub mod register {
     pub const MODEL_NUMBER: u16 = 0;
     pub const FIRMWARE_VERSION: u16 = 6;
     pub const RETURN_DELAY_TIME: u16 = 9;
+    pub const DRIVE_MODE: u16 = 10;
     pub const OPERATING_MODE: u16 = 11;
     pub const TEMPERATURE_LIMIT: u16 = 31;
     pub const MAX_VOLTAGE_LIMIT: u16 = 32;
@@ -43,7 +45,9 @@ pub mod register {
     pub const HARDWARE_ERROR_STATUS: u16 = 70;
     pub const POSITION_P_GAIN: u16 = 84;
     pub const BUS_WATCHDOG: u16 = 98;
+    pub const GOAL_PWM: u16 = 100;
     pub const GOAL_CURRENT: u16 = 102;
+    pub const PROFILE_ACCELERATION: u16 = 108;
     pub const GOAL_POSITION: u16 = 116;
     /// Current (2 bytes), velocity (4) and position (4) follow each other from here.
     pub const PRESENT_CURRENT: u16 = 126;
@@ -74,6 +78,17 @@ pub mod xl330 {
     /// The PWM register's value at full drive.
     pub const FULL_PWM: f64 = 885.;
     pub const DEFAULT_POSITION_P_GAIN: u16 = 400;
+    /// The factory's Shutdown mask: voltage, heat, electrical shock and overload.
+    pub const SHUTDOWN: u8 = 53;
+    pub const TEMPERATURE_LIMIT_C: u8 = 70;
+    /// Lowest and highest supply, in 0.1 V.
+    pub const VOLTAGE_LIMITS: [u16; 2] = [35, 70];
+    /// Drive Mode's bit for a torque that a goal write turns on.
+    pub const TORQUE_ON_BY_GOAL: u8 = 1 << 3;
+    /// Bus Watchdog's unit.
+    pub const WATCHDOG_UNIT_US: u32 = 20_000;
+    /// What Bus Watchdog reads once it has tripped, -1.
+    pub const WATCHDOG_TRIPPED: u8 = 0xff;
 }
 
 pub const TICKS_PER_TURN: i32 = 4096;
@@ -90,6 +105,10 @@ pub enum DxlError {
     Length { id: u8 },
     /// The packet does not fit [`MAX_PACKET`].
     TooLong,
+    /// The device is another model than the XL330-M288-T.
+    WrongModel { id: u8, model: u16 },
+    /// Two of the duck's servos are given the same id.
+    SharedId { id: u8 },
     /// A goal that is NaN or infinite.
     NotFinite { joint: usize },
     /// The port itself failed.
@@ -102,6 +121,8 @@ impl fmt::Display for DxlError {
             Self::Timeout { id } => write!(f, "servo {id} does not answer"),
             Self::Refused { id, error } => write!(f, "servo {id} refused the instruction (error {error})"),
             Self::Length { id } => write!(f, "servo {id} answered with the wrong length"),
+            Self::WrongModel { id, model } => write!(f, "servo {id} is no XL330-M288-T but model {model}"),
+            Self::SharedId { id } => write!(f, "two servos are given id {id}"),
             Self::TooLong => write!(f, "the packet is longer than {MAX_PACKET} bytes"),
             Self::NotFinite { joint } => write!(f, "the goal of joint {joint} is not finite"),
             Self::Transport(why) => write!(f, "servo port: {why}"),
@@ -263,10 +284,10 @@ impl JointServo {
         (ends[0].min(ends[1]), ends[0].max(ends[1]))
     }
 
-    /// The goal, inside the joint's range, as its servo's entry in a sync write.
-    fn goal_entry(&self, goal: f32) -> (u8, [u8; 4]) {
+    /// The goal as the servo takes it: in ticks, inside the joint's range.
+    fn goal_ticks(&self, goal: f32) -> i32 {
         let (min, max) = self.tick_limits();
-        (self.id, self.ticks(goal).clamp(min, max).to_le_bytes())
+        self.ticks(goal).clamp(min, max)
     }
 
     /// The nearest goal the joint may take `seconds` after `previous`: inside its range and no
@@ -314,7 +335,7 @@ pub struct ServoHealth {
     /// It answers. Of a servo that does not, the rest is what it said last.
     pub online: bool,
     pub angle_rad: f32,
-    /// The last goal sent.
+    /// The last goal sent, as the servo got it: inside the joint's range, in whole ticks.
     pub goal_rad: f32,
     pub vel_rad_s: f32,
     pub torque_nm: f32,
@@ -366,8 +387,12 @@ pub struct ServoBus<T> {
     position_p_gain: u16,
     /// The torque is meant to be on.
     energised: bool,
+    /// Why the beak's servo is left alone, if it is no servo to use.
+    beak_fault: Option<DxlError>,
     /// Whose health is asked for next.
     polled: usize,
+    /// Servos to ask before that one, a bit each: they were silent and may have lost their power.
+    suspects: u16,
     packet: [u8; MAX_PACKET],
     input: [u8; 2 * MAX_PACKET],
     input_len: usize,
@@ -384,7 +409,9 @@ impl<T: ServoTransport> ServoBus<T> {
             stats: BusStats::default(),
             position_p_gain: xl330::DEFAULT_POSITION_P_GAIN,
             energised: false,
+            beak_fault: None,
             polled: 0,
+            suspects: 0,
             packet: [0; MAX_PACKET],
             input: [0; 2 * MAX_PACKET],
             input_len: 0,
@@ -513,20 +540,6 @@ impl<T: ServoTransport> ServoBus<T> {
         Ok(())
     }
 
-    /// Clears any tripped watchdog (`-1`) and arms the 100 ms bus watchdog before torque is enabled.
-    pub fn arm_watchdog(&mut self) -> Result<(), DxlError> {
-        for joint in self.joints {
-            self.write(joint.id, register::BUS_WATCHDOG, [0])?;
-            // 100 ms without a packet stops the servo once torque is on.
-            self.write(joint.id, register::BUS_WATCHDOG, [5])?;
-        }
-        if let Some(beak) = self.beak.filter(|_| self.health[JOINTS].online) {
-            let armed = self.write(beak.id, register::BUS_WATCHDOG, [0]).and_then(|()| self.write(beak.id, register::BUS_WATCHDOG, [5]));
-            self.beak_answered(armed)?;
-        }
-        Ok(())
-    }
-
     /// Notes whether the beak did what it was asked. Only a failing port is an error.
     fn beak_answered(&mut self, result: Result<(), DxlError>) -> Result<(), DxlError> {
         self.health[JOINTS].online = result.is_ok();
@@ -536,10 +549,22 @@ impl<T: ServoTransport> ServoBus<T> {
         }
     }
 
-    /// Sets the beak's servo up, with the torque on if the joints have theirs.
+    /// Why the beak's servo is left alone, if it is no servo to use: another model, or a joint's id.
+    pub fn beak_fault(&self) -> Option<DxlError> {
+        self.beak_fault
+    }
+
+    /// Sets the beak's servo up, with the torque on if the joints have theirs. A device that is no
+    /// servo for the beak gets no write at all, now or later.
     fn start_beak(&mut self) -> Result<(), DxlError> {
         let Some(beak) = self.beak else { return Ok(()) };
-        let mut result = self.set_up(beak);
+        let mut result = self.set_up(JOINTS, beak);
+        match result {
+            Ok(()) => self.beak_fault = None,
+            Err(fault @ (DxlError::WrongModel { .. } | DxlError::SharedId { .. })) => self.beak_fault = Some(fault),
+            // Silence says nothing new about what is there.
+            Err(_) => {}
+        }
         if result.is_ok() && self.energised {
             result = self.write(beak.id, register::TORQUE_ENABLE, [1]);
         }
@@ -550,33 +575,80 @@ impl<T: ServoTransport> ServoBus<T> {
     /// torque off, then the present position as the goal, and the torque last.
     pub fn enable(&mut self, position_p_gain: u16) -> Result<(), DxlError> {
         (self.position_p_gain, self.energised) = (position_p_gain, false);
-        for joint in self.joints {
-            self.set_up(joint)?;
+        for (slot, joint) in self.joints.into_iter().enumerate() {
+            self.set_up(slot, joint)?;
         }
         self.start_beak()?;
         self.enable_torque()
     }
 
-    /// Readies one servo to hold the pose it is in, its torque still off.
-    fn set_up(&mut self, joint: JointServo) -> Result<(), DxlError> {
-        let (id, (min, max)) = (joint.id, joint.tick_limits());
+    /// Takes the torque up again after [`Self::release`]. Whatever the servos were last sent, each
+    /// confirms the pose it is in as its goal before any of them pushes.
+    pub fn resume(&mut self) -> Result<(), DxlError> {
+        for (slot, joint) in self.joints.into_iter().enumerate() {
+            self.hold(slot, joint)?;
+        }
+        if let Some(beak) = self.beak.filter(|_| self.health[JOINTS].online) {
+            let held = self.hold(JOINTS, beak);
+            self.beak_answered(held)?;
+        }
+        self.enable_torque()
+    }
+
+    /// Checks that a servo is one of the duck's, corrects its stored settings, and readies it to hold
+    /// the pose it is in, its torque still off.
+    fn set_up(&mut self, slot: usize, servo: JointServo) -> Result<(), DxlError> {
+        let (id, (min, max)) = (servo.id, servo.tick_limits());
+        if self.joints[..slot].iter().any(|joint| joint.id == id) {
+            return Err(DxlError::SharedId { id });
+        }
+        let model = u16::from_le_bytes(self.read(id, register::MODEL_NUMBER)?);
+        if model != xl330::MODEL_NUMBER {
+            return Err(DxlError::WrongModel { id, model });
+        }
+        self.write(id, register::TORQUE_ENABLE, [0])?;
+        // Before any goal: it may let a goal turn the torque on. The direction is `reversed`'s.
+        self.write_if_changed(id, register::DRIVE_MODE, [0])?;
+        self.write_if_changed(id, register::RETURN_DELAY_TIME, [0])?;
+        self.write_if_changed(id, register::OPERATING_MODE, [xl330::CURRENT_BASED_POSITION_MODE])?;
+        self.write_if_changed(id, register::SHUTDOWN, [xl330::SHUTDOWN])?;
+        // Stricter limits than the factory's stay.
+        if self.read::<1>(id, register::TEMPERATURE_LIMIT)? > [xl330::TEMPERATURE_LIMIT_C] {
+            self.write(id, register::TEMPERATURE_LIMIT, [xl330::TEMPERATURE_LIMIT_C])?;
+        }
+        let [lowest, highest] = xl330::VOLTAGE_LIMITS;
+        if u16::from_le_bytes(self.read(id, register::MIN_VOLTAGE_LIMIT)?) < lowest {
+            self.write(id, register::MIN_VOLTAGE_LIMIT, lowest.to_le_bytes())?;
+        }
+        if u16::from_le_bytes(self.read(id, register::MAX_VOLTAGE_LIMIT)?) > highest {
+            self.write(id, register::MAX_VOLTAGE_LIMIT, highest.to_le_bytes())?;
+        }
+        self.write_if_changed(id, register::MIN_POSITION_LIMIT, min.to_le_bytes())?;
+        self.write_if_changed(id, register::MAX_POSITION_LIMIT, max.to_le_bytes())?;
+        self.hold(slot, servo)?;
+        self.health[slot].online = true;
+        Ok(())
+    }
+
+    /// Sets what a servo forgets without power, with its torque off and the pose it is in as its goal.
+    fn hold(&mut self, slot: usize, servo: JointServo) -> Result<(), DxlError> {
+        let id = servo.id;
         self.write(id, register::TORQUE_ENABLE, [0])?;
         // Zero clears a watchdog that has tripped, which refuses goals.
         self.write(id, register::BUS_WATCHDOG, [0])?;
-        self.write_if_changed(id, register::RETURN_DELAY_TIME, [0])?;
-        self.write_if_changed(id, register::OPERATING_MODE, [xl330::CURRENT_BASED_POSITION_MODE])?;
-        self.write_if_changed(id, register::MIN_POSITION_LIMIT, min.to_le_bytes())?;
-        self.write_if_changed(id, register::MAX_POSITION_LIMIT, max.to_le_bytes())?;
         self.write(id, register::POSITION_P_GAIN, self.position_p_gain.to_le_bytes())?;
-        self.write(id, register::GOAL_CURRENT, joint.current_limit_ma().to_le_bytes())?;
-        let present = i32::from_le_bytes(self.read(id, register::PRESENT_POSITION)?);
-        self.write(id, register::GOAL_POSITION, present.clamp(min, max).to_le_bytes())?;
-        // Arm the watchdog before energising torque so a crash mid-enable cannot leave a servo pushing.
+        self.write(id, register::GOAL_CURRENT, servo.current_limit_ma().to_le_bytes())?;
+        let (min, max) = servo.tick_limits();
+        let goal = i32::from_le_bytes(self.read(id, register::PRESENT_POSITION)?).clamp(min, max);
+        self.write(id, register::GOAL_POSITION, goal.to_le_bytes())?;
+        self.health[slot].goal_rad = servo.radians(goal);
+        // Arm the watchdog before energising torque so a crash mid-enable cannot leave a servo
+        // pushing: 100 ms without a packet stops it once its torque is on.
         self.write(id, register::BUS_WATCHDOG, [5])
     }
 
     /// Turns the torque on, joint by joint, each confirming.
-    pub fn enable_torque(&mut self) -> Result<(), DxlError> {
+    fn enable_torque(&mut self) -> Result<(), DxlError> {
         self.joints.map(|joint| joint.id).into_iter().try_for_each(|id| self.write(id, register::TORQUE_ENABLE, [1]))?;
         self.energised = true;
         if let Some(beak) = self.beak.filter(|_| self.health[JOINTS].online) {
@@ -586,10 +658,16 @@ impl<T: ServoTransport> ServoBus<T> {
         Ok(())
     }
 
+    /// Restarts a servo, which is what clears its hardware error. It comes back with its torque off
+    /// and holds nothing until [`Self::enable`] or [`Self::resume`].
+    pub fn reboot(&mut self, id: u8) -> Result<(), DxlError> {
+        self.request::<0>(id, instruction::REBOOT, &[]).map(|_| ())
+    }
+
     /// Lets every servo go at once. Nothing confirms it: send it again while it must hold.
     pub fn release(&mut self) -> Result<(), DxlError> {
         self.energised = false;
-        let (joints, beak) = (self.joints, self.beak);
+        let (joints, beak) = (self.joints, self.beak.filter(|_| self.beak_fault.is_none()));
         self.sync_write(register::TORQUE_ENABLE, joints.into_iter().chain(beak).map(|servo| (servo.id, [0])))
     }
 
@@ -598,46 +676,67 @@ impl<T: ServoTransport> ServoBus<T> {
         if let Some(joint) = goals.iter().position(|goal| !goal.is_finite()) {
             return Err(DxlError::NotFinite { joint });
         }
-        for (health, goal) in self.health.iter_mut().zip(goals) {
-            health.goal_rad = *goal;
-        }
         let joints = self.joints;
-        self.sync_write(register::GOAL_POSITION, joints.iter().zip(goals).map(|(joint, goal)| joint.goal_entry(*goal)))
-    }
-
-    /// Opens the beak this far, from 0 (closed) to 1.
-    pub fn write_beak(&mut self, open: f32) -> Result<(), DxlError> {
-        let Some(beak) = self.beak.filter(|_| self.health[JOINTS].online) else { return Ok(()) };
-        if !open.is_finite() {
-            return Err(DxlError::NotFinite { joint: JOINTS });
+        let ticks: [i32; JOINTS] = std::array::from_fn(|i| joints[i].goal_ticks(goals[i]));
+        for (health, (joint, ticks)) in self.health.iter_mut().zip(joints.iter().zip(ticks)) {
+            health.goal_rad = joint.radians(ticks);
         }
-        let goal = beak.min_rad + open.clamp(0., 1.) * (beak.max_rad - beak.min_rad);
-        self.health[JOINTS].goal_rad = goal;
-        self.sync_write(register::GOAL_POSITION, [beak.goal_entry(goal)])
+        self.sync_write(register::GOAL_POSITION, joints.iter().zip(ticks).map(|(joint, ticks)| (joint.id, ticks.to_le_bytes())))
     }
 
-    /// Asks the next servo in turn for its errors, voltage and temperature: one servo a call. A beak
-    /// that answers again after it was gone, or lost its torque with its power, is set up again.
-    pub fn poll_health(&mut self) -> Result<(), DxlError> {
-        let slot = self.polled;
-        self.polled = (slot + 1) % SERVOS;
-        let Some(servo) = self.joints.get(slot).copied().or(self.beak) else { return Ok(()) };
-        // From Torque Enable to Hardware Error Status.
-        let state = self.read::<7>(servo.id, register::TORQUE_ENABLE);
-        let answer = match state {
-            Ok([torque, .., error]) => self.read::<3>(servo.id, register::PRESENT_INPUT_VOLTAGE).map(|supply| (torque, error, supply)),
-            Err(error) => Err(error),
+    /// Moves the beak towards this opening, from 0 (closed) to 1, as far as `seconds` allow from its
+    /// last goal: from where it was found, after its torque was off.
+    pub fn write_beak(&mut self, open: f32, seconds: f32) -> Result<(), DxlError> {
+        // A silent beak may come back as it was before its set-up: it is asked first.
+        let ready = self.health[JOINTS].online && self.suspects >> JOINTS & 1 == 0;
+        let Some(beak) = self.beak.filter(|_| ready) else { return Ok(()) };
+        let wanted = beak.min_rad + open.clamp(0., 1.) * (beak.max_rad - beak.min_rad);
+        let Some(goal) = beak.limit_goal(wanted, self.health[JOINTS].goal_rad, seconds) else { return Err(DxlError::NotFinite { joint: JOINTS }) };
+        let ticks = beak.goal_ticks(goal);
+        self.health[JOINTS].goal_rad = beak.radians(ticks);
+        self.sync_write(register::GOAL_POSITION, [(beak.id, ticks.to_le_bytes())])
+    }
+
+    /// Asks one servo for its errors, voltage and temperature: one that was silent, or else the next
+    /// in turn. A beak that answers again after it was gone, or does not push with its torque meant
+    /// to be on, is set up again, but not with a hardware error, which only a restart clears.
+    ///
+    /// Returns the joint found without its torque or with an error, while its torque is meant to be
+    /// on: the duck must not go on standing on it.
+    pub fn poll_health(&mut self) -> Result<Option<usize>, DxlError> {
+        let slot = if self.suspects != 0 {
+            self.suspects.trailing_zeros() as usize
+        } else {
+            let slot = self.polled;
+            self.polled = (slot + 1) % SERVOS;
+            slot
         };
+        self.suspects &= !(1 << slot);
+        let Some(servo) = self.joints.get(slot).copied().or(self.beak) else { return Ok(None) };
+        if slot == JOINTS && self.beak_fault.is_some() {
+            // Only its identity is of interest, in case the right one is there now.
+            return self.start_beak().map(|()| None);
+        }
+        // From Torque Enable over Hardware Error Status to Bus Watchdog.
+        const STATE_LEN: usize = (register::BUS_WATCHDOG - register::TORQUE_ENABLE) as usize + 1;
+        const ERROR_AT: usize = (register::HARDWARE_ERROR_STATUS - register::TORQUE_ENABLE) as usize;
+        let answer = self.read::<STATE_LEN>(servo.id, register::TORQUE_ENABLE).and_then(|state| {
+            let pushes = state[0] == 1 && state[STATE_LEN - 1] != xl330::WATCHDOG_TRIPPED;
+            Ok((pushes, state[ERROR_AT], self.read::<3>(servo.id, register::PRESENT_INPUT_VOLTAGE)?))
+        });
         match answer {
-            Ok((torque, error, [low, high, celsius])) => {
+            Ok((pushes, error, [low, high, celsius])) => {
                 let health = &mut self.health[slot];
                 (health.hw_error, health.temp_c) = (error, f32::from(celsius));
                 health.voltage_v = f32::from(u16::from_le_bytes([low, high])) / 10.;
-                let limp = self.energised && torque == 0 && error == 0;
-                if slot == JOINTS && (!health.online || limp) {
+                let limp = self.energised && !pushes;
+                if slot < JOINTS {
+                    return Ok((limp || self.energised && error != 0).then_some(slot));
+                }
+                if (!health.online || limp) && error == 0 {
                     self.start_beak()?;
                 }
-                Ok(())
+                Ok(None)
             }
             Err(DxlError::Transport(why)) => Err(DxlError::Transport(why)),
             Err(_) => {
@@ -645,7 +744,7 @@ impl<T: ServoTransport> ServoBus<T> {
                 if slot == JOINTS {
                     self.health[slot].online = false;
                 }
-                Ok(())
+                Ok(None)
             }
         }
     }
@@ -678,14 +777,19 @@ impl<T: ServoTransport> ServoBus<T> {
                 break;
             }
         }
-        for (health, reading) in self.health.iter_mut().zip(&readings) {
+        for (i, (health, reading)) in self.health.iter_mut().zip(&readings).enumerate() {
+            if reading.is_some() && !health.online {
+                self.suspects |= 1 << i;
+            }
             health.online = reading.is_some();
             if let Some(reading) = reading {
                 health.take(reading);
             }
         }
-        if let Some(reading) = &beak_reading {
-            self.health[JOINTS].take(reading);
+        match &beak_reading {
+            Some(reading) => self.health[JOINTS].take(reading),
+            None if beak.is_some() => self.suspects |= 1 << JOINTS,
+            None => {}
         }
         let silent = readings.iter().filter(|reading| reading.is_none()).count() + usize::from(beak.is_some() && beak_reading.is_none());
         self.stats.dropped += silent as u64;
@@ -704,14 +808,115 @@ pub enum Fault {
 
 const TABLE_LEN: usize = 147;
 
+/// The protocol's error numbers that the simulated servos answer with.
+mod refusal {
+    pub const DATA_RANGE: u8 = 4;
+    pub const DATA_LENGTH: u8 = 5;
+    pub const ACCESS: u8 = 7;
+}
+
 /// One simulated servo: its control table.
 #[derive(Clone)]
 struct MockServo {
     id: u8,
+    powered: bool,
+    /// Time since it last heard a packet with its torque on, for Bus Watchdog.
+    quiet_us: u32,
     table: [u8; TABLE_LEN],
 }
 
 impl MockServo {
+    /// A servo as the factory sends it, just switched on.
+    fn new(id: u8) -> Self {
+        let mut servo = Self { id, powered: true, quiet_us: 0, table: [0; TABLE_LEN] };
+        servo.set(register::MODEL_NUMBER, xl330::MODEL_NUMBER.to_le_bytes());
+        servo.set(register::FIRMWARE_VERSION, [48]);
+        servo.set(register::TEMPERATURE_LIMIT, [xl330::TEMPERATURE_LIMIT_C]);
+        let [lowest, highest] = xl330::VOLTAGE_LIMITS;
+        servo.set(register::MAX_VOLTAGE_LIMIT, highest.to_le_bytes());
+        servo.set(register::MIN_VOLTAGE_LIMIT, lowest.to_le_bytes());
+        servo.set(register::SHUTDOWN, [xl330::SHUTDOWN]);
+        servo.set(register::MAX_POSITION_LIMIT, (TICKS_PER_TURN - 1).to_le_bytes());
+        servo.set(register::PRESENT_POSITION, (TICKS_PER_TURN / 2).to_le_bytes());
+        servo.set(register::PRESENT_INPUT_VOLTAGE, 50u16.to_le_bytes());
+        servo.set(register::PRESENT_TEMPERATURE, [30]);
+        servo.restart();
+        servo
+    }
+
+    /// Power comes or goes, or the servo reboots: the settings above the EEPROM are the defaults
+    /// again, the torque is off and no error stands.
+    fn restart(&mut self) {
+        self.quiet_us = 0;
+        self.table[usize::from(register::TORQUE_ENABLE)..usize::from(register::PRESENT_CURRENT)].fill(0);
+        self.set(register::POSITION_P_GAIN, xl330::DEFAULT_POSITION_P_GAIN.to_le_bytes());
+        self.set(register::GOAL_CURRENT, xl330::MAX_CURRENT_MA.to_le_bytes());
+        let present: [u8; 4] = self.get(register::PRESENT_POSITION);
+        self.set(register::GOAL_POSITION, present);
+    }
+
+    fn torque_on(&self) -> bool {
+        self.get(register::TORQUE_ENABLE) == [1]
+    }
+
+    fn tripped(&self) -> bool {
+        self.get(register::BUS_WATCHDOG) == [xl330::WATCHDOG_TRIPPED]
+    }
+
+    /// The position it turns to, or `None` while it does not push.
+    fn goal_ticks(&self) -> Option<i32> {
+        (self.powered && self.torque_on() && !self.tripped()).then(|| i32::from_le_bytes(self.get(register::GOAL_POSITION)))
+    }
+
+    /// Takes a write, however it came, or returns the protocol's error number.
+    fn write(&mut self, address: u16, data: &[u8]) -> Result<(), u8> {
+        let (start, end) = (usize::from(address), usize::from(address) + data.len());
+        if end > TABLE_LEN {
+            return Err(refusal::DATA_LENGTH);
+        }
+        let on = |first: u16, end_at: u16| start < usize::from(end_at) && end > usize::from(first);
+        let (was_on, tripped) = (self.torque_on(), self.tripped());
+        // The first registers cannot change while the torque is on.
+        if was_on && address < register::TORQUE_ENABLE {
+            return Err(refusal::ACCESS);
+        }
+        let position = on(register::GOAL_POSITION, register::GOAL_POSITION + 4);
+        if tripped && (position || on(register::GOAL_PWM, register::PROFILE_ACCELERATION)) {
+            return Err(refusal::DATA_RANGE);
+        }
+        if on(register::BUS_WATCHDOG, register::BUS_WATCHDOG + 1) {
+            // Off or a time; once tripped, only off.
+            let time = data[usize::from(register::BUS_WATCHDOG) - start];
+            if time > 127 || tripped && time != 0 {
+                return Err(refusal::DATA_RANGE);
+            }
+        }
+        self.table[start..end].copy_from_slice(data);
+        let [mode] = self.get(register::DRIVE_MODE);
+        if position && mode & xl330::TORQUE_ON_BY_GOAL != 0 {
+            self.set(register::TORQUE_ENABLE, [1]);
+        }
+        // A servo that shut itself down stays off until it restarts, whatever it is told.
+        if !was_on && self.get(register::HARDWARE_ERROR_STATUS) != [0] {
+            self.set(register::TORQUE_ENABLE, [0]);
+        }
+        Ok(())
+    }
+
+    /// Lets time go by without a packet. After Bus Watchdog's time the servo stops pushing. Whether a
+    /// real one holds or goes limp is still to be seen on the hardware.
+    fn pass_time(&mut self, us: u32) {
+        let [time] = self.get(register::BUS_WATCHDOG);
+        if !self.torque_on() || !(1..=127).contains(&time) {
+            self.quiet_us = 0;
+            return;
+        }
+        self.quiet_us += us;
+        if self.quiet_us >= u32::from(time) * xl330::WATCHDOG_UNIT_US {
+            self.set(register::BUS_WATCHDOG, [xl330::WATCHDOG_TRIPPED]);
+        }
+    }
+
     fn get<const N: usize>(&self, address: u16) -> [u8; N] {
         std::array::from_fn(|i| self.table[usize::from(address) + i])
     }
@@ -740,9 +945,6 @@ pub struct MockServoBus {
     pub fault_per_mille: u32,
     /// Chance in 1000 that a packet is lost, whichever way it goes.
     pub drop_per_mille: u16,
-    /// Servos whose cable is out, without power or bus: servo 1 is bit 0. One that is plugged in
-    /// again has its torque off.
-    pub disconnected_mask: u32,
     random: u32,
     /// Time one packet takes. An answer slower than `timeout_us` never arrives.
     pub latency_us: u64,
@@ -753,33 +955,13 @@ pub struct MockServoBus {
 
 impl MockServoBus {
     pub fn new(ids: impl IntoIterator<Item = u8>) -> Self {
-        let servos = ids
-            .into_iter()
-            .map(|id| {
-                let mut servo = MockServo { id, table: [0; TABLE_LEN] };
-                servo.set(register::MODEL_NUMBER, xl330::MODEL_NUMBER.to_le_bytes());
-                servo.set(register::FIRMWARE_VERSION, [48]);
-                servo.set(register::TEMPERATURE_LIMIT, [70]);
-                servo.set(register::MAX_VOLTAGE_LIMIT, 70u16.to_le_bytes());
-                servo.set(register::MIN_VOLTAGE_LIMIT, 35u16.to_le_bytes());
-                servo.set(register::SHUTDOWN, [53]);
-                servo.set(register::MAX_POSITION_LIMIT, (TICKS_PER_TURN - 1).to_le_bytes());
-                servo.set(register::POSITION_P_GAIN, xl330::DEFAULT_POSITION_P_GAIN.to_le_bytes());
-                servo.set(register::PRESENT_POSITION, (TICKS_PER_TURN / 2).to_le_bytes());
-                servo.set(register::GOAL_POSITION, (TICKS_PER_TURN / 2).to_le_bytes());
-                servo.set(register::PRESENT_INPUT_VOLTAGE, 50u16.to_le_bytes());
-                servo.set(register::PRESENT_TEMPERATURE, [30]);
-                servo
-            })
-            .collect();
         Self {
-            servos,
+            servos: ids.into_iter().map(MockServo::new).collect(),
             output: Vec::with_capacity(SERVOS * MAX_PACKET),
             read: 0,
             faults: VecDeque::new(),
             fault_per_mille: 0,
             drop_per_mille: 0,
-            disconnected_mask: 0,
             random: 0x2545_f491,
             latency_us: 60,
             timeout_us: 1000,
@@ -787,13 +969,27 @@ impl MockServoBus {
         }
     }
 
-    fn is_connected(&self, id: u8) -> bool {
-        !(1..=32).contains(&id) || self.disconnected_mask >> (id - 1) & 1 == 0
+    /// Pulls the cables of the servos in the mask, servo 1 being bit 0, and plugs in all others. A
+    /// servo without its cable has neither power nor bus. Plugged in again it has its stored settings
+    /// and no torque.
+    pub fn set_disconnected(&mut self, mask: u32) {
+        for servo in &mut self.servos {
+            let powered = !(1..=32).contains(&servo.id) || mask >> (servo.id - 1) & 1 == 0;
+            if powered != servo.powered {
+                servo.powered = powered;
+                servo.restart();
+            }
+        }
+    }
+
+    /// The servos whose cables are out, as [`Self::set_disconnected`] takes them.
+    pub fn disconnected_mask(&self) -> u32 {
+        self.servos.iter().filter(|servo| !servo.powered).fold(0, |mask, servo| mask | 1 << (servo.id - 1))
     }
 
     /// The servo, if a packet can reach it.
     fn reach(&mut self, id: u8) -> Option<&mut MockServo> {
-        if self.is_connected(id) { self.servo_mut(id) } else { None }
+        self.servo_mut(id).filter(|servo| servo.powered)
     }
 
     fn servo(&self, id: u8) -> Option<&MockServo> {
@@ -804,10 +1000,10 @@ impl MockServoBus {
         self.servos.iter_mut().find(|servo| servo.id == id)
     }
 
-    /// The joint's goal, or `None` while its torque is off.
+    /// The joint's goal, or `None` while its servo does not push: its torque is off, its watchdog has
+    /// tripped, or it has no power.
     pub fn goal(&self, joint: &JointServo) -> Option<f32> {
-        let servo = self.servo(joint.id).filter(|_| self.is_connected(joint.id))?;
-        (servo.get(register::TORQUE_ENABLE) == [1]).then(|| joint.radians(i32::from_le_bytes(servo.get(register::GOAL_POSITION))))
+        self.servo(joint.id)?.goal_ticks().map(|ticks| joint.radians(ticks))
     }
 
     /// The joint's position gain register, and its torque limit from Goal Current.
@@ -827,15 +1023,9 @@ impl MockServoBus {
     }
 
     /// Gives a servo its supply voltage and its temperature. Past its limits it reports a hardware
-    /// error and lets go, until it was without power.
+    /// error and lets go, until it restarts.
     pub fn set_supply(&mut self, id: u8, voltage_v: f64, temp_c: f64) {
-        let connected = self.is_connected(id);
-        let Some(servo) = self.servo_mut(id) else { return };
-        if !connected {
-            servo.set(register::TORQUE_ENABLE, [0]);
-            servo.set(register::HARDWARE_ERROR_STATUS, [0]);
-            return;
-        }
+        let Some(servo) = self.reach(id) else { return };
         let (voltage, temperature) = ((voltage_v * 10.).round() as u16, temp_c.round() as u8);
         servo.set(register::PRESENT_INPUT_VOLTAGE, voltage.to_le_bytes());
         servo.set(register::PRESENT_TEMPERATURE, [temperature]);
@@ -853,12 +1043,18 @@ impl MockServoBus {
         }
     }
 
-    /// Turns every servo with torque on towards its goal at no more than its no-load speed.
+    /// Lets simulated time go by, for the servos' watchdogs. The bus's own time is part of it.
+    pub fn pass_time(&mut self, us: u32) {
+        self.servos.iter_mut().for_each(|servo| servo.pass_time(us));
+    }
+
+    /// Turns every servo that pushes towards its goal at no more than its no-load speed, as if
+    /// packets went on meanwhile.
     pub fn advance(&mut self, seconds: f64) {
         let step = (xl330::NO_LOAD_RAD_S * seconds * f64::from(TICKS_PER_TURN) / std::f64::consts::TAU) as i32;
         for servo in &mut self.servos {
-            if servo.get(register::TORQUE_ENABLE) == [1] {
-                let [goal, present] = [register::GOAL_POSITION, register::PRESENT_POSITION].map(|at| i32::from_le_bytes(servo.get(at)));
+            if let Some(goal) = servo.goal_ticks() {
+                let present = i32::from_le_bytes(servo.get(register::PRESENT_POSITION));
                 servo.set(register::PRESENT_POSITION, (present + (goal - present).clamp(-step, step)).to_le_bytes());
             }
         }
@@ -908,7 +1104,7 @@ impl MockServoBus {
                 copy.copy_from_slice(data);
                 self.answer(id, 0, copy)
             }
-            None => self.answer(id, 5, &[]),
+            None => self.answer(id, refusal::DATA_LENGTH, &[]),
         }
     }
 }
@@ -929,6 +1125,8 @@ impl ServoTransport for MockServoBus {
         }
         let Scan::Packet { id, instruction, params, .. } = scan(packet) else { return Ok(()) };
         let params = &packet[params];
+        // Any instruction feeds every watchdog, whomever it is for.
+        self.servos.iter_mut().for_each(|servo| servo.quiet_us = 0);
         let word = |at: usize| u16::from_le_bytes([params[at], params[at + 1]]);
         match instruction {
             instruction::PING => {
@@ -940,17 +1138,14 @@ impl ServoTransport for MockServoBus {
             instruction::READ if params.len() == 4 => self.read_answer(id, word(0), word(2))?,
             instruction::WRITE if params.len() > 2 => {
                 let Some(servo) = self.reach(id) else { return Ok(()) };
-                let locked = word(0) < register::TORQUE_ENABLE && servo.get(register::TORQUE_ENABLE) == [1];
-                let error = match servo.slice(word(0), params.len() - 2) {
-                    // The first registers cannot change while the torque is on.
-                    Some(_) if locked => 7,
-                    Some(target) => {
-                        target.copy_from_slice(&params[2..]);
-                        0
-                    }
-                    None => 5,
-                };
+                let error = servo.write(word(0), &params[2..]).err().unwrap_or(0);
                 self.answer(id, error, &[])?;
+            }
+            instruction::REBOOT => {
+                if self.reach(id).is_some() {
+                    self.answer(id, 0, &[])?;
+                    self.reach(id).into_iter().for_each(MockServo::restart);
+                }
             }
             instruction::SYNC_READ if params.len() > 4 => {
                 for &id in &params[4..] {
@@ -960,8 +1155,9 @@ impl ServoTransport for MockServoBus {
             instruction::SYNC_WRITE if params.len() > 4 => {
                 let len = usize::from(word(2));
                 for entry in params[4..].chunks_exact(len + 1) {
-                    if let Some(target) = self.reach(entry[0]).and_then(|servo| servo.slice(word(0), len)) {
-                        target.copy_from_slice(&entry[1..]);
+                    if let Some(servo) = self.reach(entry[0]) {
+                        // Nothing answers a sync write, refused or not.
+                        _ = servo.write(word(0), &entry[1..]);
                     }
                 }
             }
@@ -993,6 +1189,8 @@ mod tests {
     fn joints() -> [JointServo; JOINTS] {
         std::array::from_fn(|i| JointServo { id: i as u8 + 1, reversed: i % 2 == 1, zero_ticks: 2048 + i as i32, min_rad: -1.2, max_rad: 0.9, max_rad_s: 8., max_torque_nm: 0.4 })
     }
+
+    const TICK_RAD: f32 = TAU / TICKS_PER_TURN as f32;
 
     fn bus() -> ServoBus<MockServoBus> {
         ServoBus::new(MockServoBus::new(joints().map(|j| j.id)), joints())
@@ -1096,6 +1294,10 @@ mod tests {
         goals[3] = 50.;
         goals[4] = -50.;
         bus.write_goals(&goals).unwrap();
+        for ((health, joint), goal) in bus.health.iter().zip(joints()).zip(goals) {
+            assert!((health.goal_rad - goal.clamp(-1.2, 0.9)).abs() < TICK_RAD, "what is told is what was sent: {health:?}");
+            assert_eq!(Some(health.goal_rad), bus.transport.goal(&joint));
+        }
         bus.transport.advance(1.);
         let readings = bus.read_joints().unwrap().map(Option::unwrap);
         for (i, (reading, goal)) in readings.iter().zip(goals).enumerate() {
@@ -1134,39 +1336,44 @@ mod tests {
         ServoBus::new(MockServoBus::new(1..=BEAK_SERVO_ID), joints()).with_beak(beak())
     }
 
+    fn poll_all(bus: &mut ServoBus<MockServoBus>) -> Vec<usize> {
+        (0..SERVOS).filter_map(|_| bus.poll_health().unwrap()).collect()
+    }
+
     #[test]
     fn the_beak_opens_and_the_joints_do_without_it() {
         let mut bus = whole_bus();
         bus.enable(800).unwrap();
-        bus.write_beak(0.5).unwrap();
+        bus.write_beak(0.5, 1.).unwrap();
         bus.transport.advance(1.);
         assert!(bus.read_joints().unwrap().iter().all(Option::is_some));
         assert!(bus.health[JOINTS].online && (bus.health[JOINTS].angle_rad - 0.3).abs() < 0.001, "{:?}", bus.health[JOINTS]);
-        assert_eq!(bus.write_beak(f32::NAN), Err(DxlError::NotFinite { joint: JOINTS }));
-        bus.write_beak(9.).unwrap();
-        assert_eq!(bus.health[JOINTS].goal_rad, 0.6);
+        assert_eq!(bus.write_beak(f32::NAN, 1.), Err(DxlError::NotFinite { joint: JOINTS }));
+        bus.write_beak(9., 0.02).unwrap();
+        assert!((bus.health[JOINTS].goal_rad - 0.46).abs() < TICK_RAD, "no faster than it may");
+        bus.write_beak(9., 1.).unwrap();
+        assert!((bus.health[JOINTS].goal_rad - 0.6).abs() < TICK_RAD);
         // Unplugged: the joints still answer, at one time-out until a poll finds the beak gone.
-        bus.transport.disconnected_mask = 1 << (BEAK_SERVO_ID - 1);
-        bus.transport.set_supply(BEAK_SERVO_ID, 5., 25.);
+        bus.transport.set_disconnected(1 << (BEAK_SERVO_ID - 1));
         let before = bus.stats;
         assert!(bus.read_joints().unwrap().iter().all(Option::is_some));
         assert_eq!((bus.stats.dropped, bus.stats.timeouts, bus.stats.retries), (before.dropped + 1, before.timeouts + 1, before.retries));
-        (0..SERVOS).for_each(|_| bus.poll_health().unwrap());
+        poll_all(&mut bus);
         assert!(!bus.health[JOINTS].online);
         let before = bus.stats;
         assert!(bus.read_joints().unwrap().iter().all(Option::is_some));
         assert_eq!(bus.stats.timeouts, before.timeouts, "nobody waits for it any more");
         // Plugged in again it is set up and holds.
-        bus.transport.disconnected_mask = 0;
+        bus.transport.set_disconnected(0);
         assert_eq!(bus.transport.goal(&beak()), None);
-        (0..SERVOS).for_each(|_| bus.poll_health().unwrap());
+        poll_all(&mut bus);
         assert!(bus.health[JOINTS].online && bus.transport.goal(&beak()).is_some());
         // Even when it was gone too shortly for anyone to miss it.
         bus.transport.servo_mut(BEAK_SERVO_ID).unwrap().set(register::TORQUE_ENABLE, [0]);
-        (0..SERVOS).for_each(|_| bus.poll_health().unwrap());
+        poll_all(&mut bus);
         assert!(bus.transport.goal(&beak()).is_some());
         bus.release().unwrap();
-        (0..SERVOS).for_each(|_| bus.poll_health().unwrap());
+        poll_all(&mut bus);
         assert_eq!(bus.transport.goal(&beak()), None, "a released beak stays so");
     }
 
@@ -1196,7 +1403,7 @@ mod tests {
         assert_eq!(bus.stats.crc_errors, damaged);
         // An unplugged joint is lost, and only that one.
         bus.transport.drop_per_mille = 0;
-        bus.transport.disconnected_mask = 1 << 4;
+        bus.transport.set_disconnected(1 << 4);
         let (before, readings) = (bus.stats, bus.read_joints().unwrap());
         assert!(readings.iter().enumerate().all(|(i, reading)| reading.is_some() == (i != 4) && bus.health[i].online == (i != 4)));
         assert_eq!((bus.stats.dropped, bus.stats.retries), (before.dropped + 1, before.retries + 2));
@@ -1206,10 +1413,171 @@ mod tests {
         assert!(bus.read_joints().unwrap()[0].unwrap().alert);
         assert_eq!(bus.transport.goal(&joints()[0]), None);
         bus.write(1, register::TORQUE_ENABLE, [1]).unwrap();
+        assert_eq!((bus.transport.goal(&joints()[0]), bus.read(1, register::TORQUE_ENABLE)), (None, Ok([0])));
+        bus.sync_write(register::TORQUE_ENABLE, [(1, [1])]).unwrap();
+        assert_eq!((bus.transport.goal(&joints()[0]), bus.read(1, register::TORQUE_ENABLE)), (None, Ok([0])));
         bus.transport.set_supply(1, 3., 40.);
-        assert_eq!(bus.transport.goal(&joints()[0]), None);
-        (0..SERVOS).for_each(|_| bus.poll_health().unwrap());
+        poll_all(&mut bus);
         assert_eq!(bus.health[0].hw_error, hardware_error::OVERHEATING | hardware_error::INPUT_VOLTAGE);
+        // Only a restart helps, and the torque is still not on then.
+        bus.transport.set_supply(1, 5., 40.);
+        bus.reboot(1).unwrap();
+        assert_eq!((bus.read(1, register::HARDWARE_ERROR_STATUS), bus.transport.goal(&joints()[0])), (Ok([0]), None));
+        bus.write(1, register::TORQUE_ENABLE, [1]).unwrap();
+        assert!(bus.transport.goal(&joints()[0]).is_some());
+    }
+
+    #[test]
+    fn a_joint_without_its_torque_is_told_of() {
+        let mut bus = whole_bus();
+        bus.enable(800).unwrap();
+        bus.read_joints().unwrap();
+        assert!(poll_all(&mut bus).is_empty());
+        // Silent for one reading: it is the first to be asked, wherever the round is.
+        bus.transport.set_disconnected(1 << 9);
+        bus.read_joints().unwrap();
+        bus.transport.set_disconnected(0);
+        bus.read_joints().unwrap();
+        assert_eq!(bus.poll_health(), Ok(Some(9)));
+        // Too short for any reading to miss: the round comes by.
+        bus.enable(800).unwrap();
+        bus.transport.set_disconnected(1 << 2);
+        bus.transport.set_disconnected(0);
+        assert_eq!(poll_all(&mut bus), [2]);
+        // Limp on purpose is nothing to tell.
+        bus.release().unwrap();
+        assert!(poll_all(&mut bus).is_empty());
+    }
+
+    #[test]
+    fn a_stranger_on_the_beaks_id_is_left_alone() {
+        let mut bus = whole_bus();
+        let stranger = |bus: &mut ServoBus<MockServoBus>| bus.transport.servo_mut(BEAK_SERVO_ID).unwrap().clone();
+        bus.transport.servo_mut(BEAK_SERVO_ID).unwrap().set(register::MODEL_NUMBER, 1190u16.to_le_bytes());
+        let before = stranger(&mut bus).table;
+        bus.enable(800).unwrap();
+        assert_eq!((bus.health[JOINTS].online, bus.beak_fault()), (false, Some(DxlError::WrongModel { id: BEAK_SERVO_ID, model: 1190 })));
+        bus.write_beak(1., 1.).unwrap();
+        poll_all(&mut bus);
+        bus.release().unwrap();
+        bus.resume().unwrap();
+        assert_eq!(stranger(&mut bus).table, before, "not one write");
+        assert!(joints().iter().all(|joint| bus.transport.goal(joint).is_some()) && poll_all(&mut bus).is_empty());
+        // The right one in its place is taken on.
+        bus.transport.servo_mut(BEAK_SERVO_ID).unwrap().set(register::MODEL_NUMBER, xl330::MODEL_NUMBER.to_le_bytes());
+        poll_all(&mut bus);
+        assert!(bus.health[JOINTS].online && bus.beak_fault().is_none() && bus.transport.goal(&beak()).is_some());
+        // In a joint's place a stranger stops everything.
+        bus.transport.servo_mut(4).unwrap().set(register::MODEL_NUMBER, 1190u16.to_le_bytes());
+        assert_eq!(bus.enable(800), Err(DxlError::WrongModel { id: 4, model: 1190 }));
+    }
+
+    #[test]
+    fn an_id_given_twice_is_refused() {
+        let mut bus = ServoBus::new(MockServoBus::new(1..=BEAK_SERVO_ID), joints()).with_beak(JointServo { id: 6, ..beak() });
+        bus.enable(800).unwrap();
+        assert_eq!((bus.health[JOINTS].online, bus.beak_fault()), (false, Some(DxlError::SharedId { id: 6 })));
+        bus.write_beak(1., 1.).unwrap();
+        assert!(poll_all(&mut bus).is_empty() && bus.read_joints().unwrap().iter().all(Option::is_some));
+        // Joint 6 keeps its own goal and limits.
+        assert!(bus.transport.goal(&joints()[5]).unwrap().abs() < 0.01);
+        assert_eq!(bus.read(6, register::GOAL_CURRENT), Ok(joints()[5].current_limit_ma().to_le_bytes()));
+        bus.joints[7].id = 1;
+        assert_eq!(bus.enable(800), Err(DxlError::SharedId { id: 1 }));
+    }
+
+    #[test]
+    fn stored_settings_are_put_right_before_any_goal() {
+        let mut bus = whole_bus();
+        for id in [3, BEAK_SERVO_ID] {
+            let servo = bus.transport.servo_mut(id).unwrap();
+            servo.set(register::DRIVE_MODE, [xl330::TORQUE_ON_BY_GOAL | 1]);
+            servo.set(register::SHUTDOWN, [0]);
+            servo.set(register::TEMPERATURE_LIMIT, [100]);
+            servo.set(register::MAX_VOLTAGE_LIMIT, 60u16.to_le_bytes());
+        }
+        // As it comes, a goal alone makes it push.
+        bus.sync_write(register::GOAL_POSITION, [(3, 0i32.to_le_bytes())]).unwrap();
+        assert!(bus.transport.goal(&joints()[2]).is_some());
+        bus.transport.set_disconnected(1 << 2);
+        bus.transport.set_disconnected(0);
+        // Set up with the torque off, neither pushes before it is told to.
+        for (slot, servo) in [(2, joints()[2]), (JOINTS, beak())] {
+            bus.set_up(slot, servo).unwrap();
+            assert_eq!((bus.transport.goal(&servo), bus.read(servo.id, register::DRIVE_MODE)), (None, Ok([0])));
+            assert_eq!((bus.read(servo.id, register::SHUTDOWN), bus.read(servo.id, register::TEMPERATURE_LIMIT)), (Ok([53]), Ok([70])));
+            assert_eq!(bus.read(servo.id, register::MAX_VOLTAGE_LIMIT), Ok(60u16.to_le_bytes()), "a stricter limit stays");
+        }
+        bus.enable(800).unwrap();
+        assert!(bus.transport.goal(&beak()).is_some());
+    }
+
+    #[test]
+    fn the_watchdog_stops_a_servo_nobody_talks_to() {
+        let mut bus = whole_bus();
+        bus.enable(800).unwrap();
+        bus.transport.drop_per_mille = 1000;
+        bus.release().unwrap();
+        bus.transport.pass_time(99_000);
+        assert!(bus.transport.goal(&joints()[0]).is_some());
+        bus.transport.pass_time(1000);
+        assert!(joints().iter().chain([&beak()]).all(|servo| bus.transport.goal(servo).is_none()));
+        bus.transport.drop_per_mille = 0;
+        assert_eq!(bus.read(1, register::BUS_WATCHDOG), Ok([xl330::WATCHDOG_TRIPPED]));
+        // It takes no goal and no new time until it is cleared.
+        for refused in [bus.write(1, register::GOAL_POSITION, [0; 4]), bus.write(1, register::BUS_WATCHDOG, [5])] {
+            assert_eq!(refused, Err(DxlError::Refused { id: 1, error: 4 }));
+        }
+        bus.resume().unwrap();
+        assert!(joints().iter().chain([&beak()]).all(|servo| bus.transport.goal(servo).is_some()));
+        // Tripped behind the driver's back, a joint is told of and the beak set up again.
+        bus.transport.pass_time(100_000);
+        assert_eq!(poll_all(&mut bus), (0..JOINTS).collect::<Vec<_>>());
+        assert!(bus.transport.goal(&beak()).is_some());
+        // Packets to anyone keep them all going.
+        (0..20).for_each(|_| {
+            bus.ping(1).unwrap();
+            bus.transport.pass_time(90_000);
+        });
+        assert!(bus.transport.goal(&beak()).is_some());
+    }
+
+    #[test]
+    fn an_unplugged_servo_forgets_all_but_its_stored_settings() {
+        let mut bus = whole_bus();
+        bus.enable(800).unwrap();
+        bus.write_goals(&[0.5; JOINTS]).unwrap();
+        bus.transport.set_supply(2, 5., 90.);
+        bus.transport.set_disconnected(0b11);
+        assert_eq!(bus.transport.disconnected_mask(), 0b11);
+        bus.transport.advance(1.);
+        let present = |bus: &ServoBus<MockServoBus>, i: usize| joints()[i].radians(i32::from_le_bytes(bus.transport.servos[i].get(register::PRESENT_POSITION)));
+        assert!(present(&bus, 0).abs() < 0.01 && (present(&bus, 2) - 0.5).abs() < 0.01, "only the third is driven");
+        bus.transport.set_disconnected(0);
+        for (id, joint) in [(1, joints()[0]), (2, joints()[1])] {
+            assert_eq!((bus.transport.goal(&joint), bus.read(id, register::HARDWARE_ERROR_STATUS), bus.read(id, register::BUS_WATCHDOG)), (None, Ok([0]), Ok([0])));
+            assert_eq!(bus.read(id, register::POSITION_P_GAIN), Ok(400u16.to_le_bytes()));
+            assert_eq!(bus.read(id, register::OPERATING_MODE), Ok([xl330::CURRENT_BASED_POSITION_MODE]));
+        }
+        assert!((present(&bus, 0) - joints()[0].radians(i32::from_le_bytes(bus.read(1, register::GOAL_POSITION).unwrap()))).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_shut_down_beak_is_left_off_until_it_restarts() {
+        let mut bus = whole_bus();
+        bus.enable(800).unwrap();
+        bus.transport.set_supply(BEAK_SERVO_ID, 5., 90.);
+        bus.transport.set_supply(BEAK_SERVO_ID, 5., 30.);
+        for gone in [false, true] {
+            bus.health[JOINTS].online = !gone;
+            let sent = bus.stats.tx_packets;
+            assert!(poll_all(&mut bus).is_empty());
+            assert_eq!(bus.stats.tx_packets, sent + 2 * SERVOS as u64, "asked, not set up");
+            assert_eq!((bus.transport.goal(&beak()), bus.health[JOINTS].hw_error), (None, hardware_error::OVERHEATING));
+        }
+        bus.reboot(BEAK_SERVO_ID).unwrap();
+        poll_all(&mut bus);
+        assert!(bus.transport.goal(&beak()).is_some() && bus.health[JOINTS].online);
     }
 
     #[test]

@@ -7,8 +7,9 @@
 use crate::daemon::tof::{direction, place, turn, sensor_m, HEAD_LINK};
 use crate::duck_model::{Colorway, LAMP, RECORDING};
 use crate::duck_stage::{to_render, Stage, BACKDROP};
-use crate::link::{CameraFrame, TOF_ZONES};
+use crate::link::TOF_ZONES;
 use crate::mesh_upload::{cube, sphere};
+use crate::stream::video_router::StampedFrame;
 use crate::types::{tof_is_usable, DuckSnapshot, DuckSource, FallRecoveryBadge, OperatorStop, NO_POLICY};
 use fab_microduck::behavior::DuckMode;
 use fab_microduck::sim::{LinkPose, LINK_POSES};
@@ -448,8 +449,8 @@ impl DuckScene {
     }
 
     /// Shows a picture that came from the robot. The texture's memory is used again.
-    pub fn show_picture(&mut self, cx: &mut Cx, frame: &CameraFrame, now: f64) {
-        let size = (usize::from(frame.width), usize::from(frame.height));
+    pub fn show_picture(&mut self, cx: &mut Cx, frame: &StampedFrame, now: f64) {
+        let size = (frame.width, frame.height);
         let mut pixels = self.live_texture.take_vec_u32(cx);
         pixels.clear();
         pixels.extend(frame.rgb.as_chunks::<3>().0.iter().map(|&[r, g, b]| u32::from_be_bytes([255, r, g, b])));

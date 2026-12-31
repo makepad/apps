@@ -1,5 +1,6 @@
 //! The duck's voice: quacks and chirps made on the audio thread, the speech it is given, and the
 //! robot's microphone when it is listened to. The callback owns its state; it takes no lock and allocates nothing.
+use crate::stream::audio_duplex::{BeakEnvelope, Echo, VoiceTap};
 use makepad_lock_free::{ring, Consumer, Producer};
 use makepad_widgets::makepad_platform::audio::AudioBuffer;
 use std::f32::consts::TAU;
@@ -44,6 +45,8 @@ const LEVEL_HZ: f32 = 50.;
 pub const SPEECH_RATE: u32 = 24_000;
 /// Speech handed over ahead of its playing, s: longer than any pause between two frames.
 const SPEECH_AHEAD_S: usize = 2;
+/// How fast the robot's microphone gives way to the voice, s.
+const MIC_FADE_S: f32 = 0.005;
 
 /// How loud a sound is, RMS from 0 to 1, for a meter: up at once, down by and by. One thread hears,
 /// any other reads.
@@ -83,11 +86,15 @@ pub struct Voice {
     speech: Producer<f32>,
     /// Speech samples handed over so far.
     spoken: u64,
+    /// When the last of them was, on the tap's clock.
+    spoken_ms: u64,
     marks: Arc<SpeechMarks>,
-    /// How loud the voice is now, f32 bits from 0 to 1.
+    /// How far the voice opens the beak now, f32 bits from 0 to 1.
     pub level: Arc<AtomicU32>,
     /// The calls and the speech, without the microphone.
     pub meter: Meter,
+    /// What else the audio thread knows of the voice.
+    pub tap: VoiceTap,
 }
 
 /// How far the speech is, both counted in samples since the start.
@@ -104,9 +111,10 @@ impl Voice {
         let ((calls, called), (mic, heard)) = (ring(8), ring(MIC_RATE as usize / 2));
         let (speech, said) = ring(SPEECH_RATE as usize * SPEECH_AHEAD_S);
         let (level, marks, meter) = (Arc::new(AtomicU32::new(0)), Arc::new(SpeechMarks::default()), Meter::default());
+        let tap = VoiceTap::default();
         let speaking = Speech { ring: said, marks: marks.clone(), popped: 0, resampler: Resampler::default() };
-        let synth = Synth { calls: called, mic: heard, speech: speaking, level: level.clone(), meter: meter.clone(), call: None, phase: 0., body: [Resonance::default(); 2], mic_at: 0., mic_now: 0., mic_next: 0., sum: 0., summed: 0 };
-        (Self { calls, mic, speech, spoken: 0, marks, level, meter }, synth)
+        let synth = Synth { calls: called, mic: heard, speech: speaking, level: level.clone(), meter: meter.clone(), tap: tap.clone(), beak: BeakEnvelope::default(), echo: Echo::default(), mic_gain: 1., call: None, phase: 0., body: [Resonance::default(); 2], mic_at: 0., mic_now: 0., mic_next: 0., sum: 0., summed: 0 };
+        (Self { calls, mic, speech, spoken: 0, spoken_ms: 0, marks, level, meter, tap }, synth)
     }
 
     /// Eight calls wait at most: a ninth in that second is not missed.
@@ -124,6 +132,9 @@ impl Voice {
     pub fn speak_pcm(&mut self, pcm: &[f32]) -> usize {
         let took = self.speech.push_slice(pcm);
         self.spoken += took as u64;
+        if took > 0 {
+            self.spoken_ms = self.tap.now_ms();
+        }
         took
     }
 
@@ -132,8 +143,15 @@ impl Voice {
         self.marks.hushed.store(self.spoken, Ordering::Release);
     }
 
+    /// It has something to say, says it, or the room still rings with it: what a microphone hears now
+    /// may be the duck itself. What waits for a loudspeaker that is gone is not heard, and does not count.
     pub fn is_speaking(&self) -> bool {
-        self.marks.hushed.load(Ordering::Relaxed).max(self.marks.played.load(Ordering::Acquire)) < self.spoken
+        self.is_speaking_at(self.tap.now_ms())
+    }
+
+    fn is_speaking_at(&self, now_ms: u64) -> bool {
+        let plays = self.tap.plays_at(now_ms) || now_ms.saturating_sub(self.spoken_ms) < VoiceTap::HOLDS_MS;
+        self.tap.rings_at(now_ms) || plays && self.marks.hushed.load(Ordering::Relaxed).max(self.marks.played.load(Ordering::Acquire)) < self.spoken
     }
 }
 
@@ -214,6 +232,11 @@ pub struct Synth {
     speech: Speech,
     level: Arc<AtomicU32>,
     meter: Meter,
+    tap: VoiceTap,
+    beak: BeakEnvelope,
+    echo: Echo,
+    /// How much of the robot's microphone is let through now.
+    mic_gain: f32,
     /// The call being made and how far it is, in s.
     call: Option<(Call, f32)>,
     phase: f32,
@@ -256,12 +279,17 @@ impl Synth {
     pub fn fill(&mut self, rate: f32, out: &mut AudioBuffer) {
         // A device that is going away may tell no rate.
         if !(rate > 0. && rate.is_finite()) {
+            self.echo = Echo::Quiet;
+            self.tap.end();
             return out.zero();
         }
         self.speech.heed_hush();
+        // In a few ms, so that it does not click.
+        let fade = 1. - (-1. / (MIC_FADE_S * rate)).exp();
         for frame in 0..out.frame_count() {
             let voice = self.voice(rate) + self.speech.next(rate);
-            let sound = (voice + self.microphone(rate)).clamp(-1., 1.);
+            self.mic_gain += (self.echo.gain() - self.mic_gain) * fade;
+            let sound = (voice + self.microphone(rate) * self.mic_gain).clamp(-1., 1.);
             for channel in 0..out.channel_count() {
                 out.channel_mut(channel)[frame] = sound;
             }
@@ -269,7 +297,9 @@ impl Synth {
             self.summed += 1;
             if self.summed as f32 >= rate / LEVEL_HZ {
                 let loud = (self.sum / self.summed as f32).sqrt();
-                self.level.store((loud * 4.).min(1.).to_bits(), Ordering::Relaxed);
+                self.level.store(self.beak.step(loud, 1. / LEVEL_HZ).to_bits(), Ordering::Relaxed);
+                self.echo = self.echo.step(loud, 1. / LEVEL_HZ);
+                self.tap.tell(self.echo, &self.beak);
                 self.meter.hear(loud, 1. / LEVEL_HZ);
                 (self.sum, self.summed) = (0., 0);
             }
@@ -304,7 +334,9 @@ mod tests {
             assert_eq!(voice.level.load(Ordering::Relaxed), 0, "{call:?} ends with the beak closed");
             assert!(out.data.iter().all(|v| *v == 0.));
         }
-        // The microphone is heard at its own speed and does not move the beak.
+        // Once the last call has faded from the room, the microphone is heard at its own speed and does not
+        // move the beak.
+        (0..20).for_each(|_| synth.fill(RATE, &mut out));
         voice.hear(&[16384; 1600]);
         synth.fill(RATE, &mut out);
         assert!((out.data[400] - 0.5).abs() < 1e-3);
@@ -350,10 +382,12 @@ mod tests {
             assert_eq!(voice.speak_pcm(&long), SPEECH_RATE as usize * SPEECH_AHEAD_S);
             synth.fill(rate, &mut out);
             voice.hush();
-            assert!(!voice.is_speaking());
+            assert!(voice.is_speaking(), "{rate}: the room still rings with it");
             let allocations = measured(|| synth.fill(rate, &mut out));
             assert_eq!(allocations, 0);
             assert!(out.data.iter().all(|v| *v == 0.));
+            (0..40).for_each(|_| synth.fill(rate, &mut out));
+            assert!(!voice.is_speaking());
             assert_eq!(voice.speak_pcm(&[0.25; 2400]), 2400);
             (0..3).for_each(|_| synth.fill(rate, &mut out));
             assert!((out.data[10] - 0.25).abs() < 1e-3 && voice.is_speaking());
@@ -380,6 +414,40 @@ mod tests {
         voice.speak_pcm(&[0.25; 4800]);
         synth.fill(48_000., &mut out);
         assert!((voice.meter.rms() - 0.25).abs() < 0.01, "{}", voice.meter.rms());
+    }
+
+    #[test]
+    fn the_robots_microphone_gives_way_to_the_voice_and_comes_back() {
+        let (mut voice, mut synth) = Voice::new();
+        let mut out = AudioBuffer::default();
+        out.resize(480, 1);
+        // Quiet speech for 0.3 s, over a microphone that always hears the same.
+        voice.speak_pcm(&[0.1; 7200]);
+        let mut heard = [0f32; 80];
+        for level in &mut heard {
+            voice.hear(&[16384; 160]);
+            synth.fill(48_000., &mut out);
+            *level = out.data[479];
+        }
+        assert!((heard[0] - 0.6).abs() < 0.01, "{}", heard[0]);
+        assert!(heard[5..28].iter().all(|v| (v - 0.1 - 0.5 * Echo::DUCKED).abs() < 0.01), "{heard:?}");
+        assert!(heard[32..50].iter().all(|v| (v - 0.5 * Echo::DUCKED).abs() < 0.01), "it waits for the room: {heard:?}");
+        assert!(heard[64..].iter().all(|v| (v - 0.5).abs() < 0.01), "{heard:?}");
+        assert!(!voice.is_speaking());
+        // The device goes in the middle of a call: nothing rings for ever.
+        voice.say(Call::Quack);
+        (0..5).for_each(|_| synth.fill(48_000., &mut out));
+        assert!(voice.is_speaking());
+        synth.fill(0., &mut out);
+        assert!(!voice.is_speaking());
+        // Or it goes without a word, with speech still to play. When it is back, so is the speech.
+        voice.speak_pcm(&[0.1; 24_000]);
+        synth.fill(48_000., &mut out);
+        (0..2).for_each(|_| synth.fill(48_000., &mut out));
+        let gone = voice.tap.now_ms();
+        assert!(voice.is_speaking_at(gone) && !voice.is_speaking_at(gone + VoiceTap::HOLDS_MS));
+        (0..2).for_each(|_| synth.fill(48_000., &mut out));
+        assert!(voice.is_speaking());
     }
 
     #[test]

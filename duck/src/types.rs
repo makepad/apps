@@ -1,5 +1,5 @@
 //! What the daemons and the screen pass each other: plain copies, without locks or allocations.
-use crate::link::{CameraFrame, SkillRequest, Telemetry, TofFrame, TOF_ZONES};
+use crate::link::{SkillRequest, Telemetry, TofFrame, TOF_ZONES};
 use fab_microduck::behavior::{DuckMode, StopCause};
 use fab_microduck::cad::DEFAULT_POSE;
 use fab_microduck::dynamixel::{xl330, BusStats, ServoHealth};
@@ -259,6 +259,11 @@ impl DuckSnapshot {
         (self.tof_dist_mm, self.tof_status) = (frame.dist_mm, frame.status);
     }
 
+    /// What was near the duck before it was away says nothing about now.
+    pub fn forget_tof(&mut self) {
+        self.set_tof(&TofFrame { dist_mm: [0; TOF_ZONES], status: [TOF_NO_TARGET; TOF_ZONES] });
+    }
+
     /// Adds a control step to the sparklines.
     pub fn remember(&mut self, lean_rad: f32) {
         let rest = if self.is_stock_body { JointAxisMap::real_hardware().standing_pose() } else { DEFAULT_POSE };
@@ -392,6 +397,5 @@ impl Stick {
 
 /// What a worker hands over besides snapshots.
 pub enum Feed {
-    Camera(CameraFrame),
     Mic(Vec<i16>),
 }

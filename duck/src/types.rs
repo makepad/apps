@@ -1,0 +1,237 @@
+//! What the daemons and the screen pass each other: plain copies, without locks or allocations.
+use crate::link::{CameraFrame, SkillRequest, TofFrame, TOF_ZONES};
+use fab_microduck::behavior::{DuckMode, StopCause};
+use fab_microduck::dynamixel::{BusStats, ServoHealth};
+use fab_microduck::imu::ImuSample;
+use fab_microduck::sim::{FootContact, LinkPose, LINK_POSES};
+use fab_microduck::{JOINTS, SERVOS};
+
+/// A duck that heard no drive command for this long stops walking.
+pub const DEADMAN_MS: u64 = 500;
+/// Control steps shown in the sparklines: 2.56 s of them.
+pub const HISTORY: usize = 128;
+pub const EMOTIONS: usize = 8;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DuckSource {
+    #[default]
+    Sim,
+    LiveLink,
+}
+
+/// Where the duck is between a fall and standing again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FallRecoveryBadge {
+    /// Standing, or ready to; the fall guard watches.
+    #[default]
+    Armed,
+    Limp,
+    /// Moving slowly to the resting pose.
+    PoseRamp,
+    /// Trying to get up, and which try it is.
+    StandUpRetry(u8),
+    /// Gave up getting up, and waits to be put on its feet.
+    Parked,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(usize)]
+pub enum Emotion {
+    #[default]
+    Neutral,
+    Happy,
+    Curious,
+    Alert,
+    Sleepy,
+    Excited,
+    HeadTilt,
+    Celebrate,
+}
+
+impl Emotion {
+    pub const ALL: [Self; EMOTIONS] = [Self::Neutral, Self::Happy, Self::Curious, Self::Alert, Self::Sleepy, Self::Excited, Self::HeadTilt, Self::Celebrate];
+
+    pub fn name(self) -> &'static str {
+        ["Neutral", "Happy", "Curious", "Alert", "Sleepy", "Excited", "Head tilt", "Celebrate"][self as usize]
+    }
+}
+
+/// Something the person at the screen should know about what they asked for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Notice {
+    #[default]
+    None,
+    /// The skill needs a trained policy, which the simulator does not have.
+    NeedsPolicy(SkillRequest),
+    /// The duck must stand for this skill.
+    MustStand,
+    /// It could not get up by itself.
+    CannotGetUp,
+    ServoFault,
+    /// The robot answered that it cannot do this kind of command.
+    Refused(u8),
+    Connecting,
+    CannotReach,
+    LinkLost,
+    /// What answered does not speak DuckLink, or another version of it.
+    WrongProtocol,
+}
+
+/// The newest state of a duck, whichever it is.
+#[derive(Clone, Copy, Debug)]
+pub struct DuckSnapshot {
+    /// Counts the control steps published; the screen redraws when it changes.
+    pub step: u64,
+    pub source: DuckSource,
+    pub link_poses: [LinkPose; LINK_POSES],
+    pub foot_contacts: [FootContact; 8],
+    /// Left and right, in N.
+    pub foot_loads: [f64; 2],
+    pub com_world: [f64; 3],
+    pub servo_health: [ServoHealth; SERVOS],
+    pub bus_stats: BusStats,
+    pub body_imu: ImuSample,
+    pub head_imu: ImuSample,
+    pub tof_dist_mm: [u16; TOF_ZONES],
+    pub tof_status: [u8; TOF_ZONES],
+    /// The tag at the beak, 0 for none.
+    pub nfc_tag_id: u8,
+    pub battery_v: f32,
+    /// Zero when not measured.
+    pub cpu_temp_c: f32,
+    pub fallen: bool,
+    pub limp: bool,
+    pub picked_up: bool,
+    pub mode: DuckMode,
+    pub stop: Option<StopCause>,
+    pub recovery: FallRecoveryBadge,
+    pub skill: Option<SkillRequest>,
+    pub notice: Notice,
+    pub loop_hz: f32,
+    /// How late the last control step began, in us.
+    pub jitter_us: f32,
+    pub missed_ticks: u32,
+    /// 0 closed to 1 open, as measured.
+    pub beak_open: f32,
+    pub flashlight_rgb: [u8; 3],
+    pub emotion_weights: [f32; EMOTIONS],
+    /// The body's lean, rad, and how far the joints' goals are from the resting pose, rad RMS.
+    pub obs_ring: [f32; HISTORY],
+    pub action_ring: [f32; HISTORY],
+    /// Where the oldest entry of both rings is.
+    pub ring_start: u16,
+    pub waypoint: Option<[f32; 2]>,
+    pub ball: [f32; 3],
+    pub connected: bool,
+}
+const _: () = assert!(size_of::<DuckSnapshot>() <= 8192 && !std::mem::needs_drop::<DuckSnapshot>());
+
+impl DuckSnapshot {
+    pub fn new(source: DuckSource) -> Self {
+        Self {
+            step: 0,
+            source,
+            link_poses: [LinkPose { pos: [0.; 3], quat: [1., 0., 0., 0.] }; LINK_POSES],
+            foot_contacts: [FootContact { point: [0.; 3], force: [0.; 3] }; 8],
+            foot_loads: [0.; 2],
+            com_world: [0.; 3],
+            servo_health: [ServoHealth::default(); SERVOS],
+            bus_stats: BusStats::default(),
+            body_imu: ImuSample::default(),
+            head_imu: ImuSample::default(),
+            tof_dist_mm: [0; TOF_ZONES],
+            tof_status: [TOF_NO_TARGET; TOF_ZONES],
+            nfc_tag_id: 0,
+            battery_v: 0.,
+            cpu_temp_c: 0.,
+            fallen: false,
+            limp: false,
+            picked_up: false,
+            mode: DuckMode::Limp,
+            stop: None,
+            recovery: FallRecoveryBadge::Armed,
+            skill: None,
+            notice: Notice::None,
+            loop_hz: 0.,
+            jitter_us: 0.,
+            missed_ticks: 0,
+            beak_open: 0.,
+            flashlight_rgb: [0; 3],
+            emotion_weights: [0.; EMOTIONS],
+            obs_ring: [0.; HISTORY],
+            action_ring: [0.; HISTORY],
+            ring_start: 0,
+            waypoint: None,
+            ball: [0.; 3],
+            connected: false,
+        }
+    }
+
+    pub fn set_tof(&mut self, frame: &TofFrame) {
+        (self.tof_dist_mm, self.tof_status) = (frame.dist_mm, frame.status);
+    }
+
+    /// Adds a control step to the sparklines.
+    pub fn remember(&mut self, lean_rad: f32) {
+        let goals = self.servo_health[..JOINTS].iter().zip(fab_microduck::cad::DEFAULT_POSE);
+        let square = goals.map(|(servo, rest)| (servo.goal_rad - rest).powi(2)).sum::<f32>();
+        let at = usize::from(self.ring_start);
+        (self.obs_ring[at], self.action_ring[at]) = (lean_rad, (square / JOINTS as f32).sqrt());
+        self.ring_start = ((at + 1) % HISTORY) as u16;
+    }
+}
+
+/// The depth sensor's codes for a valid range and for nothing in sight.
+pub const TOF_VALID: u8 = 5;
+pub const TOF_NO_TARGET: u8 = 255;
+
+/// The sensor measured something there. Beside 5 and 9, a moving target comes back as 4, 6, 10, 12
+/// or 13 with a distance that is still good.
+pub fn tof_is_usable(status: u8) -> bool {
+    matches!(status, 4 | TOF_VALID | 6 | 9 | 10 | 12 | 13)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SimSpeed {
+    Paused,
+    Quarter,
+    #[default]
+    Full,
+}
+
+/// What the screen asks of a duck. The emergency stop has a way of its own, see
+/// [`crate::daemon::Worker::emergency_stop`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum UiCmd {
+    Init,
+    Enable,
+    Relax,
+    /// Forward, left (m/s), turning left (rad/s). Repeated while it is meant.
+    Drive([f32; 3]),
+    /// Neck, pitch, yaw, roll, rad.
+    Head([f32; 4]),
+    /// Height offset (m), roll, pitch (rad).
+    BodyPose([f32; 3]),
+    Beak(f32),
+    Skill(SkillRequest),
+    Flashlight([u8; 3]),
+    /// The robot's own voice; the simulator's is played here.
+    Quack,
+    // The simulator alone.
+    Express(Emotion),
+    WalkTo([f32; 2]),
+    Shove,
+    DropFront,
+    DropBack,
+    Reset,
+    Speed(SimSpeed),
+    DropPerMille(u16),
+    /// Pulls the servo's cable, or plugs it in again.
+    ToggleServo(u8),
+}
+
+/// What a worker hands over besides snapshots.
+pub enum Feed {
+    Camera(CameraFrame),
+    Mic(Vec<i16>),
+}

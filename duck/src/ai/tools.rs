@@ -19,6 +19,7 @@ use std::path::Path;
 pub const STOPPED: &str = "refused: operator E-STOP is active";
 const NO_PEOPLE: &str = "nothing tells the duck where people are yet; look with look_camera and walk in short steps";
 const NO_BALL: &str = "nothing tells the duck where the ball is yet; look with look_camera and walk in short steps";
+const TOOK_OVER: &str = "the operator took over";
 const AWAY: &str = "the robot was away meanwhile; ask for it anew";
 /// The longest text of one `say`, in characters: half a minute of speech.
 const SAY_CHARS: usize = 400;
@@ -30,6 +31,8 @@ pub const LIVE_WALK_MOST: [f32; 3] = [0.15, 0.08, 0.8];
 const DRIVE_EVERY: f64 = 0.05;
 /// How long the duck has to object to a command, s.
 const SETTLE: f64 = 0.3;
+/// How long a game may take to turn out impossible, s: the companion waits for [`SETTLE`] itself.
+const BEGINS: f64 = 2. * SETTLE;
 /// How long a picture may take, s, and how long after one the next is taken.
 const LOOK: f64 = 3.;
 const LOOK_EVERY: f64 = 1.5;
@@ -345,8 +348,9 @@ enum Running {
     Settle { until: f64, facts: Vec<(&'static str, Value)> },
     /// The picture is asked for `at` that time.
     Look { at: f64, asked: bool },
-    /// The companion plays until it says how that ended.
-    Play(Play),
+    /// The companion plays until it says how that ended. One that goes on without the turn counts as
+    /// begun at that time.
+    Play(Play, f64),
 }
 
 /// Carries out the calls of one turn in their order, one at a time, and keeps their answers.
@@ -365,6 +369,9 @@ pub struct Runner {
     pub ended: Option<(Play, Outcome)>,
     /// A game to begin, or to stop playing.
     pub asked: Option<Option<Play>>,
+    /// The operator took over in this turn: the model does not get the duck up any more, which would
+    /// give it back its torque.
+    yielded: bool,
 }
 
 impl Runner {
@@ -391,6 +398,7 @@ impl Runner {
             }
             // At once: the stop may be over by the time its turn comes.
             Ok(call) if call.moves() && is_stopped(now) => self.replies[number] = Some(failed(name, STOPPED)),
+            Ok(ToolCall::Skill(SkillRequest::StandUp)) if self.yielded => self.replies[number] = Some(failed(name, TOOK_OVER)),
             Ok(call) => self.queue.push_back((number, call, now.duck.session)),
         }
     }
@@ -414,11 +422,18 @@ impl Runner {
         }
     }
 
+    /// The operator moves the duck, or cuts its power. What waits must not undo that.
+    pub fn yield_to_operator(&mut self, at: f64) {
+        self.yielded = true;
+        self.queue_out(|call| matches!(call, ToolCall::Skill(_)), TOOK_OVER);
+        self.stop_walks(TOOK_OVER, at);
+    }
+
     /// Forgets everything. Returns whether the duck was walking for it.
     pub fn clear(&mut self) -> bool {
         self.queue.clear();
         self.replies.clear();
-        self.asked = None;
+        (self.asked, self.yielded) = (None, false);
         matches!(self.running.take(), Some((_, _, Running::Walk { .. })))
     }
 
@@ -462,9 +477,16 @@ impl Runner {
     /// Goes on with the calls. Idle, it costs nothing.
     pub fn tick(&mut self, now: &Now, acts: &mut Vec<Act>) {
         loop {
-            if let Some((number, name, Running::Play(play))) = self.running {
-                let Some((_, how)) = self.ended.take_if(|(ended, _)| *ended == play) else { return };
-                self.replies[number] = Some(if how == Outcome::Done { done(name, vec![("outcome", s(how.words()))]) } else { failed(name, how.words()) });
+            if let Some((number, name, Running::Play(play, begun))) = self.running {
+                self.replies[number] = Some(match self.ended.take_if(|(ended, _)| *ended == play) {
+                    Some((_, how @ Outcome::Done)) => done(name, vec![("outcome", s(how.words()))]),
+                    Some((_, how)) => failed(name, how.words()),
+                    None if now.at < begun => return,
+                    None => {
+                        let until = if play == Play::Dance { "it ends by itself, or with stop_playing" } else { "until stop_playing" };
+                        done(name, vec![("started", s(play.name())), ("goes_on", s(until))])
+                    }
+                });
                 self.running = None;
             }
             if let Some((number, name, running)) = &mut self.running {
@@ -528,11 +550,7 @@ impl Running {
             }
             ToolCall::Play(play) => {
                 (runner.asked, runner.ended) = (Some(Some(play)), None);
-                if play.ends_soon() {
-                    return Ok(Self::Play(play));
-                }
-                let until = if play == Play::Dance { "it ends by itself, or with stop_playing" } else { "until stop_playing" };
-                return Err(done(name, vec![("started", s(play.name())), ("goes_on", s(until))]));
+                return Ok(Self::Play(play, if play.ends_soon() { f64::INFINITY } else { now.at + BEGINS }));
             }
             // These do not wait, see `Runner::call`.
             ToolCall::Stop | ToolCall::StopPlaying | ToolCall::EmergencyStop => return Err(done(name, vec![])),
@@ -584,7 +602,7 @@ impl Running {
                 None
             }
             // `Runner::tick` looks after it.
-            Self::Play(_) => None,
+            Self::Play(..) => None,
             Self::Settle { until, .. } if now.at < *until => None,
             Self::Settle { facts, .. } => Some(match objection(now.duck.notice) {
                 Some(why) => failed(name, why),
@@ -971,8 +989,11 @@ mod tests {
             assert_eq!(runner.asked.take(), Some(Some(Play::KickBall)));
             runner.ended = Some((Play::KickBall, how));
             runner.tick(&now(3., &duck), &mut acts);
-            // The dance goes on without the turn.
+            // The dance goes on without the turn, once it is known to have begun.
             assert_eq!(runner.asked.take(), Some(Some(Play::Dance)));
+            runner.tick(&now(3.5, &duck), &mut acts);
+            assert!(runner.take_replies().is_none());
+            runner.tick(&now(3.7, &duck), &mut acts);
             let replies = runner.take_replies().unwrap();
             assert_eq!(replies.iter().map(|(_, is_error)| *is_error).collect::<Vec<_>>(), [is_error, is_error, false]);
             assert!(replies[0].0.contains(how.words()) && acts.is_empty(), "{replies:?} {acts:?}");
@@ -980,6 +1001,15 @@ mod tests {
             ["come_over", "follow_me", "stop_playing"].into_iter().for_each(|name| runner.call(name, &[], &now(4., &duck), &mut acts));
             runner.tick(&now(4., &duck), &mut acts);
             assert_eq!(runner.asked, Some(None));
+        }
+        // One that cannot begin is not said to have started.
+        for (name, play) in [("follow_me", Play::FollowMe), ("dance_party", Play::Dance)] {
+            let mut runner = Runner { trackers: both, ..Runner::default() };
+            runner.call(name, &[], &now(0., &duck), &mut vec![]);
+            runner.tick(&now(0., &duck), &mut vec![]);
+            runner.ended = Some((play, Outcome::Refused));
+            runner.tick(&now(0.02, &duck), &mut vec![]);
+            assert!(matches!(&runner.take_replies().unwrap()[..], [(json, true)] if json.contains(Outcome::Refused.words())), "{name}");
         }
         // Without eyes for it, it says so and does not walk about.
         let mut runner = Runner::default();

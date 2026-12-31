@@ -1,6 +1,6 @@
 //! The whole companion in a room of its own: what it sends moves a duck, and what that duck then
 //! senses is all it knows.
-use super::host::{Around, Companion, Trackers};
+use super::host::{ground, Around, Companion, Trackers};
 use super::play_modes::{BeatTracker, BALL_RADIUS_M, COME_M, FOLLOW_M, NEAR_M};
 use super::*;
 use crate::ai::tools::{Act, Now};
@@ -43,6 +43,10 @@ struct Room {
     acts: Vec<Act>,
     cues: Vec<Cue>,
     skills: Vec<SkillRequest>,
+    /// What the duck says to a skill. As in the simulator, every other command wipes that out, and it
+    /// tells only what is left six times a second.
+    objects: Option<Notice>,
+    says: Notice,
 }
 
 impl Room {
@@ -54,7 +58,7 @@ impl Room {
         companion.trackers = Trackers { person: true, ball: true };
         let mut room = Self {
             companion, duck, around: Around::default(), world, floor_to: f64::INFINITY, person: None, at: [0.; 2], heading: 0., walk: [0.; 3], head: [0.; 4],
-            time: 0., acts: Vec::with_capacity(64), cues: Vec::with_capacity(64), skills: Vec::with_capacity(8),
+            time: 0., acts: Vec::with_capacity(64), cues: Vec::with_capacity(64), skills: Vec::with_capacity(8), objects: None, says: Notice::None,
         };
         room.sense();
         room
@@ -98,6 +102,9 @@ impl Room {
         let now = Now { at: self.time, duck: &self.duck, stopped: false, paused: false, hands: false, sees: true, mute: None };
         self.cues.extend(self.companion.tick(&now, &self.around, &mut self.acts));
         for act in &self.acts {
+            if let (Some(notice), Act::Send(command)) = (self.objects, act) {
+                self.says = if matches!(command.unscoped(), UiCmd::Skill(_)) { notice } else { Notice::None };
+            }
             match act {
                 Act::Send(UiCmd::Drive(stick)) => self.walk = stick.speeds,
                 Act::Send(UiCmd::Scoped(_, Motion::Head(head))) => self.head = *head,
@@ -109,6 +116,9 @@ impl Room {
         let (sin, cos) = self.heading.sin_cos();
         self.at = [self.at[0] + self.walk[0] * cos * DT, self.at[1] + self.walk[0] * sin * DT];
         self.heading += self.walk[2] * DT;
+        if self.objects.is_some() && (self.time * 60.).round() as u32 % 10 == 0 {
+            self.duck.notice = self.says;
+        }
         self.sense();
     }
 
@@ -333,6 +343,46 @@ fn at_a_cliff_or_an_obstacle_it_does_not_coast() {
 }
 
 #[test]
+fn before_an_obstacle_the_walk_ends_at_once_also_between_two_commands() {
+    for later in 0..3 {
+        let mut room = Room::new();
+        room.person = Some([2.5, 0.5, 0.9]);
+        room.companion.begin(Play::ComeOver);
+        (0..120).for_each(|_| room.frame());
+        let drives = |room: &Room| room.acts.iter().any(|act| matches!(act, Act::Send(UiCmd::Drive(_))));
+        assert!((0..4).any(|_| { room.frame(); drives(&room) }) && room.walk[0] > 0.2);
+        (0..later).for_each(|_| room.frame());
+        let x = f64::from(room.at[0]) + 0.17;
+        room.world.blocks[0] = Block { min: [x, -2., 0.], max: [x + 0.1, 2., 0.3] };
+        room.sense();
+        // A frame may come between two steps.
+        (0..2).for_each(|_| room.frame());
+        assert!(room.walk[0] == 0. && room.walk[2] != 0., "{later} frames after a command: {:?}", room.walk);
+    }
+}
+
+#[test]
+fn only_the_ball_itself_is_no_obstacle_to_its_kick() {
+    let ball = [0.25, 0., BALL_RADIUS_M];
+    let ahead_m = |block: Option<Block>| {
+        let mut room = Room::new();
+        (room.duck.ball, room.head) = (ball, [0., 0.6, 0., 0.]);
+        room.world.blocks[0] = block.unwrap_or(FAR_AWAY);
+        room.sense();
+        ground(&room.duck, room.at, room.heading, Some([ball[0], ball[1]])).ahead_m
+    };
+    let beside = Block { min: [0.235, 0.025, 0.], max: [0.265, 0.055, 0.1] };
+    assert_eq!(ahead_m(None), f32::INFINITY);
+    assert!(ahead_m(Some(beside)) < 0.3, "10 cm high, right beside it");
+    // Behind the ball it takes the kick's room.
+    let mut room = Room::new();
+    room.duck.ball = [0.5, 0., BALL_RADIUS_M];
+    room.world.blocks[0] = Block { min: [0.525, -0.03, 0.], max: [0.55, 0.03, 0.1] };
+    let how = room.play(Play::KickBall, 90);
+    assert!(how.is_some_and(|how| how != Outcome::Done) && room.skills.is_empty(), "{how:?} {:?}", room.skills);
+}
+
+#[test]
 fn it_kicks_only_if_all_is_well_in_that_very_step() {
     let ready = CompanionInputs { ball: seen([0.09, 0.03, BALL_RADIUS_M]), ..inputs() };
     let until_kick = |engine: &mut CompanionEngine| (0..200).position(|_| engine.step(STEP_S, &ready).skill.is_some());
@@ -391,6 +441,18 @@ fn it_backs_off_from_the_ball_only_over_floor_it_has_walked() {
         }
         assert_eq!(ended, Some((Play::KickBall, Outcome::GaveUp)));
         assert!(back <= most && (back > 0.) == (approach > 0), "{back} m back");
+    }
+    // Held back all the way, it has walked nowhere.
+    for held in [CompanionInputs { balancing: false, ..at(0.6) }, CompanionInputs { lean_rad: 0.6, ..at(0.6) }, CompanionInputs { ground: Ground::default(), ..at(0.6) }] {
+        let mut engine = awake();
+        engine.play(Play::KickBall);
+        (0..100).for_each(|_| assert_eq!(engine.step(STEP_S, &held).walk, [0.; 3]));
+        let ended = (0..100).find_map(|_| {
+            let out = engine.step(STEP_S, &at(0.03));
+            assert_eq!(out.walk[0], 0.);
+            out.ended
+        });
+        assert_eq!(ended, Some((Play::KickBall, Outcome::GaveUp)));
     }
     // The ball rolls on to its other side: it turns there, and does not coast backwards.
     let mut engine = awake();
@@ -688,6 +750,32 @@ fn a_limp_duck_is_never_got_up_against_somebodys_will() {
             assert!(!room.acts.contains(&Act::Send(UiCmd::Enable)));
         }
         assert_eq!(room.skills.contains(&SkillRequest::StandUp), gets_up, "{source:?} {mode:?} {stop:?} {by_operator}: {:?}", room.skills);
+    }
+}
+
+#[test]
+fn a_simulated_duck_found_lying_after_a_change_is_left_so_until_it_has_stood() {
+    let mut room = Room::new();
+    room.around.listening = true;
+    let falls = |room: &mut Room| (room.duck.mode, room.duck.stop, room.duck.fallen) = (DuckMode::Limp, Some(StopCause::Fell), true);
+    falls(&mut room);
+    // To the robot and back.
+    (0..2).for_each(|_| _ = room.companion.change_duck());
+    (0..600).for_each(|_| room.frame());
+    assert_eq!(room.skills, []);
+    (room.duck.mode, room.duck.stop, room.duck.fallen) = (DuckMode::Stand, None, false);
+    (0..60).for_each(|_| room.frame());
+    falls(&mut room);
+    (0..600).for_each(|_| room.frame());
+    assert_eq!(room.skills, [SkillRequest::StandUp]);
+}
+
+#[test]
+fn a_kick_that_the_simulator_refuses_is_not_tried_again() {
+    for notice in [Notice::NeedsPolicy(SkillRequest::KickLeft), Notice::MustStand] {
+        let mut room = Room::new();
+        (room.duck.ball, room.objects) = ([0.5, 0.05, BALL_RADIUS_M], Some(notice));
+        assert_eq!((room.play(Play::KickBall, 60), room.skills.len()), (Some(Outcome::Refused), 1), "{notice:?}");
     }
 }
 

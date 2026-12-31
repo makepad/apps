@@ -27,6 +27,8 @@ const SETTLE: f64 = 0.3;
 /// Half of what the head's camera sees to the side, and up and down, rad.
 const CAMERA_RAD: [f64; 2] = [0.55, 0.45];
 const CAMERA_M: f64 = 2.5;
+/// What the depth sensor sees higher than this is not the ball, m.
+const BALL_TOP_M: f64 = 2. * BALL_RADIUS_M as f64 + 0.03;
 
 /// What there is to find people and the ball with. In the simulator the ball's place is known, and
 /// counts while the camera has it in view.
@@ -60,12 +62,16 @@ struct Asked {
 }
 
 impl Asked {
-    /// Whether the duck refused it, and not something before.
-    fn is_refused(&mut self, of: u8, at: f64, notice: Notice) -> bool {
+    /// Whether the duck refused it, if `says_no`, and not something before.
+    fn is_refused(&mut self, at: f64, notice: Notice, says_no: bool) -> bool {
         if notice != self.stale {
             self.stale = Notice::None;
         }
-        notice == Notice::Refused(of) && (notice != self.stale || at - self.at > SETTLE)
+        says_no && (notice != self.stale || !self.settles(at))
+    }
+
+    fn settles(&self, at: f64) -> bool {
+        at - self.at <= SETTLE
     }
 }
 
@@ -75,7 +81,8 @@ struct Sent {
     head: Option<Head>,
     body: Option<[f32; 3]>,
     beak: f32,
-    drives: bool,
+    /// The walk; all 0 while it stands.
+    drive: [f32; 3],
     /// Since when it walks, and the last kick, in this game.
     walk: Option<Asked>,
     kick: Option<Asked>,
@@ -97,7 +104,7 @@ pub struct Companion {
     at: Option<f64>,
     owed_s: f64,
     sent: Sent,
-    /// The operator took the duck in hand: whether it gets up is theirs to say, until it stands again.
+    /// The operator took the duck in hand, or may have: whether it gets up is theirs to say, until it stands.
     leaves_it: bool,
     /// The session in which the depth sensor has seen anything: there is one.
     has_tof: Option<u32>,
@@ -118,7 +125,17 @@ impl Companion {
     /// Ends the game. Returns whether the duck was walking for it: it must be told to stand.
     pub fn stop(&mut self) -> bool {
         self.ended = self.engine.stop(Outcome::Stopped).or(self.ended);
-        std::mem::take(&mut self.sent.drives)
+        self.halts()
+    }
+
+    /// Whether it was told to walk, which is over now.
+    fn halts(&mut self) -> bool {
+        std::mem::take(&mut self.sent.drive) != [0.; 3]
+    }
+
+    /// Whether the duck may still object to a kick: another command now would wipe that out.
+    pub fn settles(&self, at: f64) -> bool {
+        self.sent.kick.is_some_and(|kick| kick.settles(at))
     }
 
     /// The operator moves the duck, or cuts its power: it is not got up against their will.
@@ -140,7 +157,8 @@ impl Companion {
     /// Another duck from now on, see [`Self::sleep`].
     pub fn change_duck(&mut self) -> bool {
         let walked = self.sleep();
-        (self.sent, self.ended, self.leaves_it, self.has_tof) = (Sent::default(), None, false, None);
+        // One that is found lying may have been relaxed by the operator.
+        (self.sent, self.ended, self.leaves_it, self.has_tof) = (Sent::default(), None, true, None);
         walked
     }
 
@@ -190,9 +208,14 @@ impl Companion {
         }
         if let Some(why) = self.hindrance(now) {
             self.ended = self.engine.stop(why).or(self.ended);
-            if std::mem::take(&mut self.sent.drives) {
+            if self.halts() {
                 acts.push(Act::Send(UiCmd::Drive(Stick::now([0.; 3], duck.session))));
             }
+        }
+        if self.settles(now.at) {
+            // It stands still for this. Its poses go on from where they are: a jump could topple it.
+            self.owed_s = 0.;
+            return None;
         }
         let attends = around.listening || around.thinking || around.speech.is_some() || around.shown;
         if attends || self.engine.playing().is_some() || self.engine.never_rests {
@@ -228,7 +251,7 @@ impl Companion {
 
         let session = duck.session;
         let mut send = |motion| acts.push(Act::Send(UiCmd::Scoped(session, motion)));
-        let Sent { head, body, beak, drives, walk, kick, drive_due, lamp_due, lamp_was } = &mut self.sent;
+        let Sent { head, body, beak, drive, walk, kick, drive_due, lamp_due, lamp_was } = &mut self.sent;
         let asked = Asked { at: now.at, stale: duck.notice };
         let [no_head, no_body, no_beak, no_lamp] = self.refused.1;
         let differs = |a: &[f32], b: Option<&[f32]>, least: f32| b.is_none_or(|b| a.iter().zip(b).any(|(a, b)| (a - b).abs() > least));
@@ -256,12 +279,14 @@ impl Companion {
             send(Motion::Skill(skill));
         }
         if out.walk != [0.; 3] {
-            if now.at >= *drive_due {
+            // What it must not go on towards does not wait for its turn, also while it still turns.
+            let halts = drive[0] != 0. && out.walk[0] * drive[0] <= 0.;
+            if halts || now.at >= *drive_due {
                 walk.get_or_insert(asked);
-                (*drives, *drive_due) = (true, now.at + DRIVE_EVERY);
+                (*drive, *drive_due) = (out.walk, now.at + DRIVE_EVERY);
                 acts.push(Act::Send(UiCmd::Drive(Stick::now(out.walk, session))));
             }
-        } else if std::mem::take(drives) {
+        } else if std::mem::take(drive) != [0.; 3] {
             *drive_due = 0.;
             acts.push(Act::Send(UiCmd::Drive(Stick::now([0.; 3], session))));
         }
@@ -287,8 +312,10 @@ impl Companion {
         }
         // Every game needs the head: it dances with it, and sees the floor and its target with it.
         let [no_head, ..] = self.refused.1;
-        let no_walk = self.sent.walk.as_mut().is_some_and(|walk| walk.is_refused(kind::DRIVE, now.at, duck.notice));
-        let no_kick = self.sent.kick.as_mut().is_some_and(|kick| kick.is_refused(kind::SKILL, now.at, duck.notice));
+        let no_walk = duck.notice == Notice::Refused(kind::DRIVE);
+        let no_walk = self.sent.walk.as_mut().is_some_and(|walk| walk.is_refused(now.at, duck.notice, no_walk));
+        let no_kick = matches!(duck.notice, Notice::Refused(kind::SKILL) | Notice::NeedsPolicy(SkillRequest::KickLeft | SkillRequest::KickRight) | Notice::MustStand | Notice::Busy(_));
+        let no_kick = self.sent.kick.as_mut().is_some_and(|kick| kick.is_refused(now.at, duck.notice, no_kick));
         (no_head || no_walk || no_kick).then_some(Outcome::Refused)
     }
 
@@ -419,7 +446,7 @@ pub fn ground(duck: &DuckSnapshot, at: [f32; 2], heading: f32, but: Option<[f32;
         if point[2].abs() < 0.025 {
             out.floor |= (0.04..0.75).contains(&x) && y.abs() < 0.12;
         } else if (0.025..0.35).contains(&point[2]) && x > 0.04 {
-            if but.is_some_and(|but| (point[0] as f32 - but[0]).hypot(point[1] as f32 - but[1]) < 3. * BALL_RADIUS_M) {
+            if point[2] < BALL_TOP_M && but.is_some_and(|but| (point[0] as f32 - but[0]).hypot(point[1] as f32 - but[1]) < 3. * BALL_RADIUS_M) {
                 continue;
             }
             if y.abs() < 0.11 {

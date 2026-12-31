@@ -259,6 +259,11 @@ impl DuckSnapshot {
         (self.tof_dist_mm, self.tof_status) = (frame.dist_mm, frame.status);
     }
 
+    /// What the depth sensor saw says nothing of where the duck is now.
+    pub fn forget_tof(&mut self) {
+        (self.tof_dist_mm, self.tof_status) = ([0; TOF_ZONES], [TOF_NO_TARGET; TOF_ZONES]);
+    }
+
     /// Adds a control step to the sparklines.
     pub fn remember(&mut self, lean_rad: f32) {
         let rest = if self.is_stock_body { JointAxisMap::real_hardware().standing_pose() } else { DEFAULT_POSE };

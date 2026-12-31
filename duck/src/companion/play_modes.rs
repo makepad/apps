@@ -180,6 +180,11 @@ impl Game {
         wish
     }
 
+    /// The duck was told to walk forward so fast, after all that held it back: that floor is known.
+    pub fn went(&mut self, forward: f32, seconds: f32) {
+        self.back_m = (self.back_m + forward.max(0.) * seconds).min(BACK_MOST_M);
+    }
+
     /// Looks around, then turns on the spot and looks around again.
     fn search(&mut self, i: &CompanionInputs, down: f32, seconds: f32) -> Wish {
         self.search_s += seconds;
@@ -345,9 +350,6 @@ impl Game {
                 match self.steer(i, off.atan2(ahead.max(0.08)), far, gap < 0.12, seconds) {
                     Ok(walk) => wish.walk = walk,
                     Err(why) => (wish.ended, wish.cue) = (Some(why), Cue::of(why)),
-                }
-                if i.ground.is_clear() {
-                    self.back_m = (self.back_m + wish.walk[0].max(0.) * seconds).min(BACK_MOST_M);
                 }
                 if wish.walk[0] > 0. || !i.ground.floor {
                     wish.look = Look::Walking(at);

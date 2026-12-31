@@ -504,6 +504,9 @@ impl CompanionEngine {
                 self.walk[0] = self.walk[0].max(0.);
             }
         }
+        if let Some(game) = &mut self.game {
+            game.went(self.walk[0], seconds);
+        }
 
         // The beak opens fast and closes softly, with the syllables.
         let open = speech.max(share * gesture.beak).max(wish.map_or(0., |wish| wish.beak));

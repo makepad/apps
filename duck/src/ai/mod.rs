@@ -513,9 +513,9 @@ impl Brain {
         std::mem::replace(&mut self.duck, duck) != duck && self.change_duck(voice)
     }
 
-    /// Whether the duck may still object to what the model asked of it.
+    /// Whether the duck may still object to what the model or a game asked of it.
     pub fn settles(&self, at: f64) -> bool {
-        self.runner.settles(at)
+        self.runner.settles(at) || self.companion.settles(at)
     }
 
     /// The operator's emergency stop: the turn, the walk and the speech end, and so does what was
@@ -529,7 +529,7 @@ impl Brain {
 
     /// The operator moves the duck themselves.
     pub fn yield_walk(&mut self, at: f64) {
-        self.runner.stop_walks("the operator took over", at);
+        self.runner.yield_to_operator(at);
         self.companion.yield_to_operator();
     }
 
@@ -904,6 +904,56 @@ mod tests {
                 assert!(brain.acts.is_empty(), "{:?}", brain.acts);
             }
             assert_eq!(script.told(), [Told::Stop]);
+        }
+    }
+
+    #[test]
+    fn once_the_operator_relaxed_the_duck_no_call_of_that_turn_gets_it_up() {
+        let (mut brain, script, mut duck, mut voice) = brain();
+        (duck.source, duck.session) = (DuckSource::LiveLink, 1);
+        brain.follow(&duck, None);
+        let rise = || call("run_skill", &[("skill", "stand_up")]);
+        let rises = |brain: &Brain| brain.acts.iter().any(|act| matches!(act, Act::Send(UiCmd::Scoped(_, Motion::Skill(_) | Motion::Enable))));
+        brain.ask("Look, then get up", false, None);
+        script.says([call("look_camera", &[]), rise(), done(2)]);
+        brain.tick(&now(0., &duck), &mut voice);
+        // Relax is pressed while the picture is on its way; the robot tells of it only later.
+        brain.yield_walk(0.1);
+        for frame in 1..300 {
+            if frame == 30 {
+                duck.mode = DuckMode::Limp;
+            }
+            brain.tick(&now(f64::from(frame) / 60., &duck), &mut voice);
+        }
+        assert_eq!(script.told(), [Told::Ask("Look, then get up".into()), Told::Answer(vec![true, true])]);
+        // Nor does one that the model asks for afterwards.
+        script.says([rise(), done(1)]);
+        (300..360).for_each(|frame| brain.tick(&now(f64::from(frame) / 60., &duck), &mut voice));
+        assert_eq!(script.told(), [Told::Answer(vec![true])]);
+        assert!(!rises(&brain), "{:?}", brain.acts);
+        // The operator asks for it.
+        brain.ask("Get up", false, None);
+        script.says([rise(), done(1)]);
+        brain.tick(&now(6., &duck), &mut voice);
+        assert!(rises(&brain));
+    }
+
+    #[test]
+    fn a_game_that_cannot_begin_is_not_told_as_started() {
+        for refuses in [true, false] {
+            let (mut brain, script, mut duck, mut voice) = brain();
+            (duck.source, duck.session) = (DuckSource::LiveLink, 1);
+            brain.follow(&duck, None);
+            brain.ask("Dance", false, None);
+            script.told();
+            script.says([call("dance_party", &[]), done(1)]);
+            for frame in 0..60 {
+                brain.tick(&now(f64::from(frame) / 60., &duck), &mut voice);
+                if refuses && frame == 3 {
+                    duck.notice = crate::types::Notice::Refused(crate::link::kind::HEAD);
+                }
+            }
+            assert_eq!((script.told(), brain.companion.engine.playing().is_some()), (vec![Told::Answer(vec![refuses])], !refuses));
         }
     }
 

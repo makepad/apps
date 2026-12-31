@@ -245,6 +245,7 @@ impl Link {
         let s = &mut self.snapshot;
         (s.notice, s.connected) = (notice, false);
         (s.body_imu.orientation_us, s.body_imu.gyro_us) = (None, None);
+        s.forget_tof();
         self.publish();
     }
 
@@ -485,6 +486,7 @@ impl Link {
                         self.snapshot.connected = true;
                         // Whoever held the stick before this has to press it again.
                         self.snapshot.session = self.snapshot.session.wrapping_add(1).max(1);
+                        self.snapshot.forget_tof();
                     }
                     if matches!(self.snapshot.notice, Notice::Connecting | Notice::NoState) {
                         self.snapshot.notice = Notice::None;
@@ -576,8 +578,8 @@ pub fn run(host: String, ends: Ends) {
 mod tests {
     use super::*;
     use crate::daemon::{channels, Worker};
-    use crate::link::{CameraFrame, SkillRequest, HEADER, SERVOS};
-    use crate::types::Motion;
+    use crate::link::{CameraFrame, SkillRequest, TofFrame, HEADER, SERVOS, TOF_ZONES};
+    use crate::types::{Motion, TOF_NO_TARGET, TOF_VALID};
     use std::net::TcpListener;
 
     /// The robot's end of a link on this machine.
@@ -1080,6 +1082,28 @@ mod tests {
             assert_eq!((scoped.unscoped().scoped(7), scoped.scoped(8)), (scoped, scoped));
         }
         assert_eq!([UiCmd::Init, UiCmd::Relax, UiCmd::Quack].map(|command| command.scoped(7)), [UiCmd::Init, UiCmd::Relax, UiCmd::Quack]);
+    }
+
+    #[test]
+    fn what_the_depth_sensor_saw_ends_with_the_session() {
+        let (_worker, mut link, ..) = linked(usize::MAX);
+        let seen = Message::Tof(TofFrame { dist_mm: [300; TOF_ZONES], status: [TOF_VALID; TOF_ZONES] });
+        for is_noticed in [true, false] {
+            tell(&mut link, seen.clone());
+            assert_eq!((link.snapshot.tof_dist_mm[0], link.snapshot.tof_status[0]), (300, TOF_VALID));
+            let session = link.snapshot.session;
+            if is_noticed {
+                link.tell(Notice::LinkLost);
+                assert_eq!(link.snapshot.tof_status, [TOF_NO_TARGET; TOF_ZONES]);
+                // It still measures before it tells its state again.
+                tell(&mut link, seen.clone());
+            } else {
+                link.state_at = link.state_at.map(|at| at - FRESH);
+            }
+            tell(&mut link, Message::State(standing()));
+            let s = &link.snapshot;
+            assert_eq!((s.session, s.tof_dist_mm, s.tof_status), (session + 1, [0; TOF_ZONES], [TOF_NO_TARGET; TOF_ZONES]), "{is_noticed}");
+        }
     }
 
     #[test]

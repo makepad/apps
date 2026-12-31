@@ -222,8 +222,9 @@ pub fn literal_for(q: &Quantity, written: &str) -> String {
         let scaled = q.si / entry.mul * entry.div;
         if scaled.is_finite() && (scaled == 0.0 || scaled.abs() >= 1.0) {
             let number = compact_decimal(scaled);
+            let mut scratch = String::new();
             // Rounding is allowed only when the SI bits stay the same.
-            if entry.literal(&number).to_bits() == q.si.to_bits() {
+            if entry.literal(&number, &mut scratch).to_bits() == q.si.to_bits() {
                 return format!("{number}{}", entry.suffix);
             }
         }

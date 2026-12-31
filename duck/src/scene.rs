@@ -1,16 +1,19 @@
 //! The 3D view: the duck at its link poses among the simulated world's things, and the picture of
 //! its head camera over a corner, rendered for the simulator and received from a robot.
 //!
-//! The parts' geometry is uploaded once and both cameras draw it. Cost: one instance a part, thing
-//! and marker, for each of the two passes, and only when something moved. Nothing allocates.
-use crate::daemon::tof::{direction, place, turn, HEAD_LINK, SENSOR_M};
-use crate::daemon::world::{SimWorld, BALL_RADIUS_M, PADS, PAD_RADIUS_M};
-use crate::link::{CameraFrame, TOF_ZONES};
-use crate::mesh_upload::{cube, sphere, upload, upload_stock, DrawnPart};
+//! What is lit is [`Stage`]'s; the floor and the markers are drawn here, over it in the same pass.
+//! Cost: one instance a part, thing and marker, for each of the two passes, and only when something
+//! moved. Nothing here allocates.
+use crate::daemon::tof::{direction, place, turn, sensor_m, HEAD_LINK};
+use crate::duck_model::{Colorway, LAMP, RECORDING};
+use crate::duck_stage::{to_render, Stage, BACKDROP};
+use crate::link::TOF_ZONES;
+use crate::mesh_upload::{cube, sphere};
+use crate::stream::video_router::StampedFrame;
 use crate::types::{tof_is_usable, DuckSnapshot, DuckSource, FallRecoveryBadge, OperatorStop, NO_POLICY};
 use fab_microduck::behavior::DuckMode;
-use fab_microduck::cad::DuckDimensions;
 use fab_microduck::sim::{LinkPose, LINK_POSES};
+use makepad_render::{set_pass_camera, DrawSceneSky, DrawSceneSkinned};
 use makepad_widgets::*;
 use std::fmt::Write;
 
@@ -23,8 +26,10 @@ script_mod! {
     use mod.geom
 
     mod.draw.DuckSurface = mod.std.set_type_default() do #(DuckSurface::script_shader(vm)){
+        ..mod.draw.SunCascades,
         alpha_blend: false
         cull_mode: @None
+        csm_map: texture_depth(float)
         vertex_pos: vertex_position(vec4f)
         fb0: fragment_output(0, vec4f)
         draw_call: uniform_buffer(draw.DrawCallUniforms)
@@ -32,23 +37,24 @@ script_mod! {
         draw_list: uniform_buffer(draw.DrawListUniforms)
         geom: vertex_buffer(geom.IcoVertex, geom.IcoGeom)
         world: varying(vec3f)
-        normal: varying(vec3f)
 
+        // Z is up here, and Y for the cameras.
         vertex: fn() {
             let p = self.model * self.geom.pos
             self.world = p.xyz
-            self.normal = (self.model * self.geom.normal).xyz
-            self.vertex_pos = self.draw_pass.camera_projection * (self.draw_pass.camera_view * p)
+            self.vertex_pos = self.draw_pass.camera_projection * (self.draw_pass.camera_view * vec4(p.x, p.z, -p.y, 1.0))
         }
 
-        grid_line: fn(p: vec2) -> float {
-            let delta = abs(fract(p + vec2(0.5)) - vec2(0.5))
-            let aa = max(abs(dFdx(p)) + abs(dFdy(p)), vec2(0.0001))
-            let d = delta / aa
-            return 1.0 - smoothstep(0.0, 1.0, min(d.x, d.y))
+        // How much of the pixel a line `wide` of a pixel covers, on a grid of side 1. Lines closer
+        // than a few pixels fade before they would swim.
+        grid_line: fn(p: vec2, wide: float) -> float {
+            let step = max(vec2(length(vec2(dFdx(p.x), dFdy(p.x))), length(vec2(dFdx(p.y), dFdy(p.y)))), vec2(0.00001))
+            let d = abs(fract(p + vec2(0.5)) - vec2(0.5)) / step
+            let line = clamp(vec2(wide * 0.5 + 0.5) - d, vec2(0.0), vec2(1.0)) * clamp(vec2(0.35) / step - vec2(1.0), vec2(0.0), vec2(1.0))
+            return max(line.x, line.y)
         }
 
-        // A soft round shadow: its middle, its radius and how dark it is.
+        // The dark where a foot or the body keeps the room's light off the floor.
         shade: fn(p: vec2, blob: vec4) -> float {
             let d = (p - blob.xy) / max(blob.z, 0.001)
             return blob.w * exp(-dot(d, d))
@@ -58,38 +64,27 @@ script_mod! {
         lamp: fn(p: vec3) -> vec3 {
             let to = p - self.lamp_from.xyz
             let far = max(length(to), 0.001)
-            let cone = smoothstep(0.80, 0.97, dot(to / far, self.lamp_along.xyz))
-            return self.lamp_color.xyz * (cone * 1.5 / (1.0 + 9.0 * far * far))
+            let cone = smoothstep(0.80, 0.96, dot(to / far, self.lamp_along.xyz))
+            return self.lamp_color.xyz * (cone * 0.75 / (1.0 + 6.0 * far * far))
         }
 
         pixel: fn() {
-            let p = self.world
-            if self.finish > 2.5 {
-                let sky = vec3(0.070, 0.090, 0.110)
-                let from_duck = p.xy - self.shadow_body.xy
-                let pool = exp(-dot(from_duck, from_duck) * 1.4)
-                let ground = vec3(0.125, 0.150, 0.170) + vec3(0.050, 0.052, 0.050) * pool
-                let grid = self.grid_line(p.xy * 10.0) * 0.45 + self.grid_line(p.xy * 2.0) * 0.6
-                let dark = max(self.shade(p.xy, self.shadow_body), max(self.shade(p.xy, self.shadow_left), self.shade(p.xy, self.shadow_right)))
-                let lit = (ground + vec3(0.055, 0.075, 0.090) * grid) * (1.0 - dark) + self.lamp(p) * 0.45
-                return vec4(mix(sky, lit, exp(-dot(from_duck, from_duck) * 0.25)), 1.0)
-            }
-            if self.finish > 1.5 {
+            if self.finish > 0.5 {
                 return vec4(self.color.xyz, 1.0)
             }
-            let n = normalize(self.normal)
-            let eye = (self.draw_pass.camera_inv * vec4(0.0, 0.0, 0.0, 1.0)).xyz
-            let v = normalize(eye - p)
-            let key = max(dot(n, normalize(vec3(-0.45, -0.55, 0.80))), 0.0)
-            let fill = max(dot(n, normalize(vec3(0.75, 0.35, 0.45))), 0.0)
-            let bounce = 0.5 - 0.5 * n.z
-            let r = 2.0 * dot(v, n) * n - v
-            let softbox = smoothstep(0.80, 0.96, dot(r, normalize(vec3(-0.42, -0.50, 0.75))))
-            let rim = pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 3.0)
-            let light = 0.34 + 0.58 * key + 0.20 * fill + 0.07 * bounce
-            let body = self.color.xyz * light + self.color.xyz * self.lamp(p)
-            let shine = vec3(0.95, 0.95, 0.92) * (softbox * (0.10 + 0.80 * self.finish)) + vec3(0.30, 0.36, 0.42) * (rim * (0.25 + 0.5 * self.finish))
-            return vec4(body + shine, 1.0)
+            let p = self.world
+            let from_duck = p.xy - self.shadow_body.xy
+            let near = dot(from_duck, from_duck)
+            let pool = exp(-near * 1.1)
+            let sun = self.csm_vis(vec3(p.x, p.z, -p.y), vec3(0.0, 1.0, 0.0), 0.75)
+            let open = (1.0 - self.shade(p.xy, self.shadow_body)) * (1.0 - self.shade(p.xy, self.shadow_left)) * (1.0 - self.shade(p.xy, self.shadow_right))
+            let ground = mix(vec3(0.096, 0.106, 0.120), vec3(0.205, 0.216, 0.232), pool)
+            let lines = self.grid_line(p.xy * 100.0, 0.8) * 0.10 * pool + self.grid_line(p.xy * 10.0, 1.1) * 0.30 + self.grid_line(p.xy * 2.0, 1.6) * 0.40
+            let lit = (ground + vec3(0.105, 0.122, 0.140) * lines) * mix(0.34, 1.0, sun) * open + self.lamp(p)
+            let c = mix(self.color.xyz, lit, exp(-near * 0.28))
+            // A dark slope on 8 bits needs some noise, or it shows its steps.
+            let noise = fract(52.9829189 * fract(dot(self.vertex_pos.xy, vec2(0.06711056, 0.00583715)))) - 0.5
+            return vec4(c + vec3(noise / 255.0), 1.0)
         }
         fragment: fn(){ self.fb0 = self.pixel() }
     }
@@ -123,7 +118,7 @@ pub struct DuckSurface {
     #[deref] draw_vars: DrawVars,
     #[live] model: Mat4f,
     #[live] color: Vec4f,
-    /// 0 to 1 how glossy, 2 its plain colour, 3 the floor.
+    /// 0 the floor, which fades to its colour far away; 1 its plain colour.
     #[live] finish: f32,
     #[live] shadow_body: Vec4f,
     #[live] shadow_left: Vec4f,
@@ -133,8 +128,8 @@ pub struct DuckSurface {
     #[live] lamp_color: Vec4f,
 }
 
-const PLAIN: f32 = 2.;
-const FLOOR: f32 = 3.;
+const FLOOR: f32 = 0.;
+const PLAIN: f32 = 1.;
 
 impl DuckSurface {
     fn draw(&mut self, cx: &mut Cx2d, geometry: &Geometry, model: Mat4f, color: Vec4f, finish: f32) {
@@ -147,7 +142,7 @@ impl DuckSurface {
     }
 }
 
-fn narrow(p: [f64; 3]) -> Vec3f {
+pub fn narrow(p: [f64; 3]) -> Vec3f {
     vec3(p[0] as f32, p[1] as f32, p[2] as f32)
 }
 
@@ -155,7 +150,7 @@ fn affine(x: Vec3f, y: Vec3f, z: Vec3f, t: Vec3f) -> Mat4f {
     Mat4f { v: [x.x, x.y, x.z, 0., y.x, y.y, y.z, 0., z.x, z.y, z.z, 0., t.x, t.y, t.z, 1.] }
 }
 
-fn model(pose: &LinkPose) -> Mat4f {
+pub fn model(pose: &LinkPose) -> Mat4f {
     let axis = |v| narrow(turn(pose.quat, v));
     affine(axis([1., 0., 0.]), axis([0., 1., 0.]), axis([0., 0., 1.]), narrow(pose.pos))
 }
@@ -168,6 +163,9 @@ fn between(a: &LinkPose, b: &LinkPose, part: f64) -> LinkPose {
     let length = quat.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-9);
     LinkPose { pos: std::array::from_fn(|i| a.pos[i] + (b.pos[i] - a.pos[i]) * part), quat: quat.map(|v| v / length) }
 }
+
+/// Where a camera stands, what it looks at and what is up for it, in m with Z up.
+type Look = (Vec3f, Vec3f, Vec3f);
 
 /// The corners of the convex outline around `points`, counterclockwise, and how many they are.
 fn outline(points: &mut [[f64; 2]]) -> ([[f64; 2]; 8], usize) {
@@ -203,7 +201,16 @@ const FIELD_OF_VIEW: f32 = 38.;
 /// field of view in degrees.
 const EYE_M: [f64; 3] = [0.047, 0., 0.024];
 const STOCK_EYE_M: [f64; 3] = [0.057, 0., 0.012];
+/// Where the lamp shines, in the head's frame: a little down.
+pub const LAMP_ALONG: [f64; 3] = [0.993, 0., -0.119];
+
+/// The lamp's place in either head, in m.
+pub fn lamp_m(is_stock_body: bool) -> [f64; 3] {
+    if is_stock_body { LAMP.map(|mm| mm * 1e-3) } else { [EYE_M[0] - 0.004, 0., EYE_M[2] + 0.012] }
+}
+
 const EYE_FIELD: f32 = 52.;
+const EYE_NEAR: f32 = 0.004;
 const EYE_SIZE: Vec2d = Vec2d { x: 240., y: 135. };
 
 /// The most of [`EYE_SIZE`] that a picture of this shape can fill.
@@ -226,6 +233,40 @@ pub enum View3d {
 
 impl View3d {
     pub const ALL: [Self; 5] = [Self::Follow, Self::Studio, Self::Front, Self::Top, Self::Head];
+}
+
+/// The first `parts` of: the model, its mode, what the duck does, and how long the policy thinks.
+fn policy_caption(s: &DuckSnapshot, parts: usize, out: &mut String) {
+    let live = s.source == DuckSource::LiveLink;
+    if live && !s.connected {
+        out.push_str("RL: no robot");
+        if s.operator_stop == OperatorStop::Unsent {
+            out.push_str("  ·  stop unsent");
+        }
+        return;
+    }
+    let t = &s.telemetry;
+    out.push_str("RL: ");
+    out.push_str(if t.policy_model.is_empty() { "not told" } else { t.policy_model.as_str() });
+    if parts > 1 && t.policy_mode.as_str() != NO_POLICY[0] {
+        out.push_str("  ·  ");
+        out.push_str(t.policy_mode.as_str());
+    }
+    if parts > 2 {
+        out.push_str("  ·  ");
+        out.push_str(match s.recovery {
+            // It may still move until it says that it stopped.
+            _ if s.operator_stop == OperatorStop::Unsent => "stop unsent",
+            _ if s.operator_stop == OperatorStop::Unconfirmed => "stopping...",
+            _ if s.operator_stop == OperatorStop::Holds || live && s.mode == DuckMode::EmergencyStop => "stopped",
+            _ if live => "live",
+            FallRecoveryBadge::Armed if s.mode == DuckMode::Walk => "walking",
+            recovery => recovery.name(),
+        });
+    }
+    if parts > 3 && s.policy.eval_us > 0. {
+        let _ = write!(out, "  ·  {:.0} µs", s.policy.eval_us);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -315,12 +356,16 @@ pub struct DuckScene {
     #[live] draw_eye: DrawQuad,
     #[live] draw_frame: DrawColor,
     #[live] draw_text: DrawText,
+    #[live] draw_sky: DrawSceneSky,
+    #[live] draw_models: DrawSceneSkinned,
     #[new] pass: DrawPass,
     #[new] draw_list: DrawList,
+    #[new] lit_list: DrawList,
     #[new] color_texture: Texture,
     #[new] depth_texture: Texture,
     #[new] eye_pass: DrawPass,
     #[new] eye_list: DrawList,
+    #[new] eye_lit_list: DrawList,
     #[new] eye_texture: Texture,
     #[new] eye_depth: Texture,
     /// The last picture a robot sent.
@@ -328,8 +373,7 @@ pub struct DuckScene {
     #[rust] live_size: Option<(usize, usize)>,
     #[rust] live_fps: f32,
     #[rust] live_at: f64,
-    /// The drawn duck's, and the stock robot's.
-    #[rust] parts: [Vec<DrawnPart>; 2],
+    #[rust] stage: Option<Stage>,
     #[rust] shapes: Option<(Geometry, Geometry)>,
     #[rust(DuckSnapshot::new(DuckSource::Sim))] snapshot: DuckSnapshot,
     #[rust] glide: Option<Glide>,
@@ -348,14 +392,13 @@ pub struct DuckScene {
 impl ScriptHook for DuckScene {
     fn on_after_new(&mut self, vm: &mut ScriptVm) {
         vm.with_cx_mut(|cx| {
-            let duck = DuckDimensions::default().build().expect("the default duck can be built");
-            self.parts = [upload(cx, &duck), upload_stock(cx)];
+            self.stage = Some(Stage::new(cx));
             self.shapes = Some((cube(cx), sphere(cx)));
             self.live_texture = Texture::new_with_format(cx, TextureFormat::VecBGRAu8_32 { width: 1, height: 1, data: Some(vec![0xff00_0000]), updated: TextureUpdated::Full });
             for (pass, color, depth) in [(&self.pass, &mut self.color_texture, &mut self.depth_texture), (&self.eye_pass, &mut self.eye_texture, &mut self.eye_depth)] {
                 *color = Texture::new_with_format(cx, TextureFormat::RenderBGRAu8 { size: TextureSize::Auto, initial: true });
                 *depth = Texture::new_with_format(cx, TextureFormat::DepthD32 { size: TextureSize::Auto, initial: true });
-                pass.set_color_texture(cx, color, DrawPassClearColor::ClearWith(vec4(0.070, 0.090, 0.110, 1.)));
+                pass.set_color_texture(cx, color, DrawPassClearColor::ClearWith(BACKDROP));
                 pass.set_depth_texture(cx, depth, DrawPassClearDepth::ClearWith(1.));
                 pass.set_keep_camera_matrix(cx, true);
             }
@@ -368,7 +411,7 @@ impl DuckScene {
     pub fn advance(&mut self, cx: &mut Cx, snapshot: &DuckSnapshot, now: f64) -> bool {
         let glide = self.glide.get_or_insert_with(|| Glide::at(&snapshot.link_poses, now));
         let is_new = snapshot.step != self.snapshot.step || snapshot.source != self.snapshot.source;
-        if snapshot.is_stock_body() != self.snapshot.is_stock_body() {
+        if snapshot.is_stock_body != self.snapshot.is_stock_body {
             // Another body does not grow out of the last one.
             *glide = Glide::at(&snapshot.link_poses, now);
         }
@@ -380,11 +423,19 @@ impl DuckScene {
         let to = vec3(duck.x, duck.y, 0.) - self.followed;
         // Far away it is a reset or another duck, not a walk.
         self.followed += if to.length() > 0.5 { to } else { to * 0.12 };
-        let moves = glides || to.length() > 1e-4;
+        let settles = self.stage.as_mut().is_some_and(|stage| stage.poll(cx) || stage.settles(cx));
+        let moves = glides || to.length() > 1e-4 || settles;
         if moves {
             self.area.redraw(cx);
         }
         moves
+    }
+
+    pub fn set_colors(&mut self, cx: &mut Cx, colors: Colorway) {
+        if let Some(stage) = &mut self.stage {
+            stage.colors = colors;
+        }
+        self.area.redraw(cx);
     }
 
     pub fn set_view(&mut self, cx: &mut Cx, view: View3d) {
@@ -398,8 +449,8 @@ impl DuckScene {
     }
 
     /// Shows a picture that came from the robot. The texture's memory is used again.
-    pub fn show_picture(&mut self, cx: &mut Cx, frame: &CameraFrame, now: f64) {
-        let size = (usize::from(frame.width), usize::from(frame.height));
+    pub fn show_picture(&mut self, cx: &mut Cx, frame: &StampedFrame, now: f64) {
+        let size = (frame.width, frame.height);
         let mut pixels = self.live_texture.take_vec_u32(cx);
         pixels.clear();
         pixels.extend(frame.rgb.as_chunks::<3>().0.iter().map(|&[r, g, b]| u32::from_be_bytes([255, r, g, b])));
@@ -451,7 +502,7 @@ impl DuckScene {
     }
 
     fn eye_m(&self) -> [f64; 3] {
-        if self.snapshot.is_stock_body() { STOCK_EYE_M } else { EYE_M }
+        if self.snapshot.is_stock_body { STOCK_EYE_M } else { EYE_M }
     }
 
     fn middle(&self) -> Vec3f {
@@ -489,9 +540,9 @@ impl DuckScene {
         }
     }
 
-    fn dot(&mut self, cx: &mut Cx2d, at: Vec3f, size: f32, color: Vec4f, finish: f32) {
+    fn dot(&mut self, cx: &mut Cx2d, at: Vec3f, size: f32, color: Vec4f) {
         if let Some((_, sphere)) = &self.shapes {
-            self.draw_surface.draw(cx, sphere, Mat4f::nonuniform_scaled_translation(vec3(size, size, size), at), color, finish);
+            self.draw_surface.draw(cx, sphere, Mat4f::nonuniform_scaled_translation(vec3(size, size, size), at), color, PLAIN);
         }
     }
 
@@ -501,46 +552,36 @@ impl DuckScene {
         }
     }
 
-    /// What both cameras see.
-    fn draw_world(&mut self, cx: &mut Cx2d) {
-        let poses = *self.poses();
-        let body = narrow(poses[0].pos);
+    /// What both cameras see beside the lit scene: the floor and the lights that shine by themselves.
+    fn draw_floor(&mut self, cx: &mut Cx2d) {
+        let (body, head) = (narrow(self.poses()[0].pos), self.poses()[HEAD_LINK]);
         // The feet's shadows are dark on the floor and fade as a foot lifts.
         let foot = |first: usize| {
             let corners = &self.snapshot.foot_contacts[first..first + 4];
             let at = corners.iter().fold(vec3(0., 0., 0.), |sum, corner| sum + narrow(corner.point) * 0.25);
-            vec4(at.x, at.y, 0.045, 0.55 * (1. - at.z.max(0.) * 25.).max(0.))
+            vec4(at.x, at.y, 0.040, 0.50 * (1. - at.z.max(0.) * 25.).max(0.))
         };
         (self.draw_surface.shadow_left, self.draw_surface.shadow_right) = (foot(0), foot(4));
-        self.draw_surface.shadow_body = vec4(body.x, body.y, 0.085, 0.38);
-        let head = &poses[HEAD_LINK];
+        self.draw_surface.shadow_body = vec4(body.x, body.y, 0.095, 0.30);
         let lamp = self.snapshot.flashlight_rgb.map(|c| f32::from(c) / 255.);
-        (self.draw_surface.lamp_from, self.draw_surface.lamp_along) = (narrow(place(head, self.eye_m())).to_vec4(), narrow(turn(head.quat, [1., 0., 0.])).to_vec4());
+        let is_stock = self.snapshot.is_stock_body;
+        let lamp_at = narrow(place(&head, lamp_m(is_stock)));
+        (self.draw_surface.lamp_from, self.draw_surface.lamp_along) = (lamp_at.to_vec4(), narrow(turn(head.quat, LAMP_ALONG)).to_vec4());
         self.draw_surface.lamp_color = vec4(lamp[0], lamp[1], lamp[2], 1.);
+        if let Some(stage) = &self.stage {
+            stage.renderer.bind_sun_cascades(cx, &mut self.draw_surface.draw_vars);
+        }
+        self.block(cx, vec3(24., 24., 0.01), vec3(body.x, body.y, -0.005), BACKDROP, FLOOR);
 
-        self.block(cx, vec3(24., 24., 0.01), vec3(body.x, body.y, -0.005), vec4(1., 1., 1., 1.), FLOOR);
-        for part in &self.parts[usize::from(self.snapshot.is_stock_body())] {
-            self.draw_surface.draw(cx, &part.geometry, model(&poses[part.pose]), part.color, part.gloss);
+        let on = lamp != [0.; 3];
+        if is_stock || on {
+            let glow = if on { vec4(0.4 + 0.6 * lamp[0], 0.4 + 0.6 * lamp[1], 0.4 + 0.6 * lamp[2], 1.) } else { vec4(0.62, 0.64, 0.66, 1.) };
+            self.dot(cx, lamp_at, 0.0064, glow);
         }
-        if self.snapshot.source == DuckSource::Sim {
-            for (block, color) in SimWorld::default().blocks.iter().zip([vec4(0.36, 0.52, 0.62, 1.), vec4(0.55, 0.42, 0.36, 1.), vec4(0.42, 0.55, 0.42, 1.)]) {
-                let (low, high) = (narrow(block.min), narrow(block.max));
-                self.block(cx, high - low, (low + high) * 0.5, color, 0.05);
-            }
-            for pad in &PADS {
-                let size = PAD_RADIUS_M as f32 * 1.7;
-                let here = self.snapshot.nfc_tag_id == pad.id;
-                let color = if here { vec4(0.30, 0.85, 0.70, 1.) } else { vec4(0.16, 0.42, 0.44, 1.) };
-                self.block(cx, vec3(size, size, 0.002), vec3(pad.at[0] as f32, pad.at[1] as f32, 0.001), color, PLAIN);
-            }
-            let [x, y, z] = self.snapshot.ball;
-            self.dot(cx, vec3(x, y, z), BALL_RADIUS_M as f32 * 2., vec4(0.55, 0.25, 0.80, 1.), 0.4);
-        }
-        // The lamp itself.
-        if lamp != [0.; 3] {
-            let eye = self.eye_m();
-            let at = narrow(place(head, [eye[0] - 0.004, 0., eye[2] + 0.012]));
-            self.dot(cx, at, 0.007, vec4(0.4 + 0.6 * lamp[0], 0.4 + 0.6 * lamp[1], 0.4 + 0.6 * lamp[2], 1.), PLAIN);
+        if is_stock {
+            // Red while its picture goes somewhere.
+            let records = self.snapshot.source == DuckSource::Sim || self.live_size.is_some();
+            self.dot(cx, narrow(place(&head, RECORDING.map(|mm| mm * 1e-3))), 0.0036, if records { vec4(1., 0.16, 0.12, 1.) } else { vec4(0.20, 0.05, 0.05, 1.) });
         }
     }
 
@@ -572,12 +613,12 @@ impl DuckScene {
             if self.snapshot.com_world != [0.; 3] {
                 let com = narrow(self.snapshot.com_world);
                 self.segment(cx, com, vec3(com.x, com.y, 0.), stroke, vec4(0.98, 0.60, 0.30, 1.));
-                self.dot(cx, vec3(com.x, com.y, 0.004), stroke * 9., vec4(0.98, 0.60, 0.30, 1.), PLAIN);
+                self.dot(cx, vec3(com.x, com.y, 0.004), stroke * 9., vec4(0.98, 0.60, 0.30, 1.));
             }
         }
         if self.shows_rays {
             let head = self.poses()[HEAD_LINK];
-            let from = place(&head, SENSOR_M);
+            let from = place(&head, sensor_m(self.snapshot.is_stock_body));
             for zone in 0..TOF_ZONES {
                 if !tof_is_usable(self.snapshot.tof_status[zone]) {
                     continue;
@@ -591,35 +632,47 @@ impl DuckScene {
                 if matches!(zone, 0 | 7 | 56 | 63) {
                     self.segment(cx, narrow(from), at, stroke, color);
                 }
-                self.dot(cx, at, stroke * 5., color, PLAIN);
+                self.dot(cx, at, stroke * 5., color);
             }
         }
     }
 
-    fn eye_camera(&self, aspect: f32) -> (Mat4f, Mat4f) {
+    /// The lit scene and the floor under it, as seen from there.
+    fn draw_scene(&mut self, cx: &mut Cx2d, (from, to, up): Look, projection: Mat4f, size: Vec2d, first: bool) {
+        let state = SceneState3D {
+            time: cx.time(), camera_pos: to_render(from), view: Mat4f::look_at(to_render(from), to_render(to), to_render(up)), projection,
+            viewport_rect: Rect { pos: dvec2(0., 0.), size },
+        };
+        let (pass, list) = if first { (&self.pass, &mut self.lit_list) } else { (&self.eye_pass, &mut self.eye_lit_list) };
+        set_pass_camera(cx.cx, pass, &state);
+        if let Some(stage) = &mut self.stage {
+            stage.draw(&mut Cx3d::new(cx.cx), list, &mut self.draw_sky, &mut self.draw_models, state, first);
+        }
+        self.draw_floor(cx);
+    }
+
+    fn eye_camera(&self) -> Look {
         let head = &self.poses()[HEAD_LINK];
         let from = narrow(place(head, self.eye_m()));
         let axis = |v| narrow(turn(head.quat, v));
-        (Mat4f::look_at(from, from + axis([1., 0., 0.]), axis([0., 0., 1.])), Mat4f::perspective(EYE_FIELD, aspect, 0.004, 25.))
+        (from, from + axis([1., 0., 0.]), axis([0., 0., 1.]))
     }
 
-    /// The policy at work and what the duck does about a fall, in a corner of the simulator's view.
+    /// The policy at work and what the duck does, in a corner of the view.
     fn draw_policy(&mut self, cx: &mut Cx2d, scene: Rect) {
-        self.caption.clear();
-        let s = &self.snapshot;
-        let doing = match s.recovery {
-            _ if s.operator_stop != OperatorStop::None => "stopped",
-            FallRecoveryBadge::Armed if s.mode == DuckMode::Walk => "walking",
-            recovery => recovery.name(),
-        };
-        let _ = write!(self.caption, "{}  ·  {doing}", s.policy.active.unwrap_or(NO_POLICY));
-        let size = dvec2(24. + 6.4 * self.caption.chars().count() as f64, 26.);
-        if size.x + 28. > scene.size.x {
-            return;
+        // In a narrow view the name of the policy stays, and the rest goes from the end.
+        for parts in (1..=4).rev() {
+            self.caption.clear();
+            policy_caption(&self.snapshot, parts, &mut self.caption);
+            let text = self.draw_text.layout(cx, 0., 0., None, false, Align::default(), &self.caption).size_in_lpxs;
+            let size = dvec2(24. + f64::from(text.width), 26.);
+            if size.x + 28. <= scene.size.x || parts == 1 {
+                let frame = Rect { pos: scene.pos + dvec2(14., 12.), size };
+                self.draw_frame.draw_abs(cx, frame);
+                self.draw_text.draw_abs(cx, frame.pos + dvec2(12., (size.y - f64::from(text.height)) * 0.5), &self.caption);
+                return;
+            }
         }
-        let frame = Rect { pos: scene.pos + dvec2(14., 12.), size };
-        self.draw_frame.draw_abs(cx, frame);
-        self.draw_text.draw_abs(cx, frame.pos + dvec2(12., 7.), &self.caption);
     }
 
     fn draw_eye_view(&mut self, cx: &mut Cx2d, scene: Rect) {
@@ -668,19 +721,23 @@ impl Widget for DuckScene {
             return DrawStep::done();
         }
         let aspect = (rect.size.x / rect.size.y) as f32;
-        let (view, projection) = if self.view == View3d::Head {
-            self.eye_camera(aspect)
+        let (look, projection, far) = if self.view == View3d::Head {
+            (self.eye_camera(), Mat4f::perspective(EYE_FIELD, aspect, EYE_NEAR, 25.), 0.8)
         } else {
-            let middle = self.middle();
-            (Mat4f::look_at(middle + self.camera.back() * self.camera.radius, middle, vec3(0., 0., 1.)), Mat4f::perspective(FIELD_OF_VIEW, aspect, 0.02, self.camera.radius + 18.))
+            let (middle, radius) = (self.middle(), self.camera.radius);
+            ((middle + self.camera.back() * radius, middle, vec3(0., 0., 1.)), Mat4f::perspective(FIELD_OF_VIEW, aspect, 0.02, radius + 18.), radius)
         };
+        let (poses, duck) = (*self.poses(), narrow(self.poses()[0].pos));
+        if let Some(stage) = &mut self.stage {
+            stage.pose(&poses, &self.snapshot);
+            stage.frame_shadows(vec3(duck.x, duck.y, 0.), far);
+        }
         self.pass.set_size(cx, rect.size);
-        self.pass.set_camera(cx, view, projection);
         cx.make_child_pass(&self.pass);
         let sample_dpi = cx.current_dpi_factor() * 1.5;
         cx.begin_pass(&self.pass, Some(sample_dpi));
         self.draw_list.begin_always(cx);
-        self.draw_world(cx);
+        self.draw_scene(cx, look, projection, rect.size, true);
         if self.view != View3d::Head {
             self.draw_overlays(cx, (self.camera.radius / rect.size.y as f32).clamp(0.0003, 0.002));
         }
@@ -688,14 +745,13 @@ impl Widget for DuckScene {
         cx.end_pass(&self.pass);
 
         if self.snapshot.source == DuckSource::Sim {
-            let (view, projection) = self.eye_camera((EYE_SIZE.x / EYE_SIZE.y) as f32);
             self.eye_pass.set_size(cx, EYE_SIZE);
-            self.eye_pass.set_camera(cx, view, projection);
             cx.make_child_pass(&self.eye_pass);
             // 480x270 pixels on every screen: what a model gets to see does not depend on it.
             cx.begin_pass(&self.eye_pass, Some(2.));
             self.eye_list.begin_always(cx);
-            self.draw_world(cx);
+            let projection = Mat4f::perspective(EYE_FIELD, (EYE_SIZE.x / EYE_SIZE.y) as f32, EYE_NEAR, 25.);
+            self.draw_scene(cx, self.eye_camera(), projection, EYE_SIZE, false);
             self.eye_list.end(cx);
             cx.end_pass(&self.eye_pass);
         }
@@ -705,9 +761,7 @@ impl Widget for DuckScene {
         self.area = self.draw_image.area();
         cx.set_pass_area(&self.pass, self.area);
         self.draw_eye_view(cx, rect);
-        if self.snapshot.source == DuckSource::Sim {
-            self.draw_policy(cx, rect);
-        }
+        self.draw_policy(cx, rect);
         DrawStep::done()
     }
 
@@ -758,6 +812,42 @@ impl Widget for DuckScene {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_caption_names_the_model_of_either_duck() {
+        let mut out = String::with_capacity(128);
+        let mut caption = |s: &DuckSnapshot, parts: usize| {
+            out.clear();
+            policy_caption(s, parts, &mut out);
+            out.clone()
+        };
+        let mut s = DuckSnapshot::new(DuckSource::Sim);
+        s.telemetry.policy_mode.set("walk");
+        s.telemetry.policy_model.set("velstand.onnx");
+        s.policy.eval_us = 41.2;
+        assert_eq!(caption(&s, 4), "RL: velstand.onnx  ·  walk  ·  standing  ·  41 µs");
+        assert_eq!(caption(&s, 1), "RL: velstand.onnx");
+        (s.telemetry.policy_mode, s.telemetry.policy_model, s.policy.eval_us) = (Default::default(), Default::default(), 0.);
+        s.telemetry.policy_mode.set(NO_POLICY[0]);
+        s.telemetry.policy_model.set(NO_POLICY[1]);
+        assert_eq!(caption(&s, 4), "RL: none (procedural)  ·  standing");
+        let mut s = DuckSnapshot::new(DuckSource::LiveLink);
+        assert_eq!(caption(&s, 4), "RL: no robot");
+        s.connected = true;
+        s.telemetry.policy_mode.set("held");
+        assert_eq!(caption(&s, 4), "RL: not told  ·  held  ·  live");
+        s.telemetry.policy_model.set("velstand.onnx");
+        assert_eq!(caption(&s, 4), "RL: velstand.onnx  ·  held  ·  live");
+        // Stopped is only what the robot says that it is.
+        for (stop, word) in [(OperatorStop::Unsent, "stop unsent"), (OperatorStop::Unconfirmed, "stopping..."), (OperatorStop::Holds, "stopped")] {
+            s.operator_stop = stop;
+            assert_eq!(caption(&s, 4), format!("RL: velstand.onnx  ·  held  ·  {word}"));
+        }
+        (s.operator_stop, s.mode) = (OperatorStop::None, DuckMode::EmergencyStop);
+        assert_eq!(caption(&s, 4), "RL: velstand.onnx  ·  held  ·  stopped", "by somebody else");
+        (s.operator_stop, s.connected) = (OperatorStop::Unsent, false);
+        assert_eq!(caption(&s, 4), "RL: no robot  ·  stop unsent");
+    }
 
     #[test]
     fn the_outline_goes_around_the_loaded_corners() {

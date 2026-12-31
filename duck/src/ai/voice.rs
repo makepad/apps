@@ -1,7 +1,7 @@
 //! The model's mouth and ears: text to speech into the duck's voice, and the computer's microphone to
 //! text. Both engines run on a hub or in the system, on threads of their own; the screen hands over
 //! and collects, and never waits.
-use crate::audio::{Resampler, Voice, SPEECH_RATE};
+use crate::audio::{rms, Meter, Resampler, Voice, SPEECH_RATE};
 use makepad_ai_hub::speech::{PcmSpscRing, RtMonoDecimator, SpeechAudio, SttConfig, SttEngine, SttEvent, SttSession, TtsConfig, TtsEvent, TtsSession, WakeHook, STT_SAMPLE_RATE};
 use makepad_widgets::makepad_platform::audio::{AudioDeviceId, AudioInputOptions};
 use makepad_widgets::makepad_platform::permission::{Permission, PermissionResult, PermissionStatus};
@@ -206,6 +206,7 @@ pub struct Ears {
     /// One for each capture: a late callback of the last one cannot write into it.
     ring: Option<Arc<MicRing>>,
     live: Arc<AtomicBool>,
+    meter: Meter,
     gate: Gate,
     /// Samples passed on for the utterance under way.
     fed: usize,
@@ -232,10 +233,14 @@ impl Ears {
         let ring = Arc::new(MicRing::new());
         self.ring = Some(ring.clone());
         self.live.store(true, Ordering::Relaxed);
-        let (live, mut mono) = (self.live.clone(), RtMonoDecimator::default());
+        self.meter.clear();
+        let (live, meter, mut mono) = (self.live.clone(), self.meter.clone(), RtMonoDecimator::default());
         cx.audio_input(0, move |info, buffer| {
             if live.load(Ordering::Relaxed) {
                 mono.push_buffer(info.sample_rate, &buffer.data, buffer.channel_count(), &ring);
+                if info.sample_rate > 0. {
+                    meter.hear(rms(buffer.data.iter().copied()), (buffer.frame_count() as f64 / info.sample_rate) as f32);
+                }
             }
         });
         self.permission = Some(cx.request_permission(Permission::AudioInput));
@@ -400,6 +405,11 @@ impl Ears {
             }
         }
         understood
+    }
+
+    /// How loud the microphone hears it now, while it is open.
+    pub fn loudness(&self) -> Option<f32> {
+        (self.mic != Mic::Off).then(|| self.meter.rms())
     }
 
     pub fn awaits(&self) -> bool {

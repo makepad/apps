@@ -70,6 +70,7 @@ script_mod! {
                                 drop_back := Action{text: "Drop Back"}
                                 reset := Action{text: "Reset"}
                                 camera := Tabs{options: ["Follow" "Studio" "Front" "Top" "Head"]}
+                                colors := Tabs{options: ["Cream" "Yellow" "Graphite" "Lavender" "Sky"]}
                             }
                             scene := DuckScene{width: Fill height: Fill}
                             View{
@@ -79,10 +80,10 @@ script_mod! {
                         }
                         RectView{width: 1 height: Fill draw_bg.color: #x394349}
                         RectView{
-                            width: 350 height: Fill flow: Down padding: 14 spacing: 12 draw_bg.color: #x20292e
-                            pages := Tabs{options: ["State" "Servos" "Sensors" "AI"]}
+                            width: Fill{weight: 54 min: 470 max: 490} height: Fill flow: Down padding: Inset{left: 14 right: 4 top: 10 bottom: 6} spacing: 8 draw_bg.color: #x20292e
+                            pages := Tabs{options: ["Status" "Sensors" "Pose" "AI"]}
                             ai_panel := View{
-                                visible: false width: Fill height: Fill flow: Down spacing: 10
+                                visible: false width: Fill height: Fill flow: Down spacing: 10 padding: Inset{right: 10 bottom: 8}
                                 Row{
                                     RoundedView{
                                         width: Fill height: 26 align: Align{y: 0.5} padding: Inset{left: 12 right: 12}
@@ -112,10 +113,18 @@ script_mod! {
                                     ai_stop := Action{width: Fill text: "Interrupt"}
                                 }
                             }
+                            policy_tools := Row{
+                                height: 28 padding: Inset{right: 10}
+                                policy_model := Label{
+                                    width: Fit height: Fit padding: 0. margin: 0.
+                                    draw_text +: {color: #x5fe0c8 text_style: theme.font_bold{font_size: 12}}
+                                }
+                                policy_state := Info{max_lines: 1 text_overflow: Ellipsis draw_text +: {text_style.font_size: 9.5}}
+                                load_models := Action{height: 26 text: "Reload" draw_text +: {text_style.font_size: 10}}
+                            }
                             inspector := ScrollYView{
                                 width: Fill height: Fill flow: Down spacing: 8
                                 padding: Inset{right: 10}
-                                drop_rate := Pose{visible: false text: "Lost packets ‰" min: 0 max: 50 step: 1 precision: 0}
                                 sensor_tools := View{
                                     visible: false width: Fill height: Fit flow: Down spacing: 6 margin: Inset{bottom: 6}
                                     Row{
@@ -127,13 +136,9 @@ script_mod! {
                                         listen := Action{width: Fill text: "Listen to robot"}
                                     }
                                 }
-                                policy_tools := Row{
-                                    policies := Info{}
-                                    load_models := Action{height: 28 text: "Reload"}
-                                }
                                 gauges := DuckGauges{}
                                 pose := View{
-                                    width: Fill height: Fit flow: Down spacing: 4
+                                    visible: false width: Fill height: Fit flow: Down spacing: 4
                                     Row{
                                         Caption{width: Fill text: "Pose"}
                                         centre := Action{height: 28 text: "Centre"}
@@ -146,6 +151,7 @@ script_mod! {
                                     bank := Pose{text: "Body roll °" min: -5 max: 5}
                                     bow := Pose{text: "Body pitch °" min: -7 max: 7}
                                     beak := Pose{text: "Beak open %" min: 0 max: 100 step: 1 precision: 0}
+                                    drop_rate := Pose{text: "Lost packets on the servo bus ‰" min: 0 max: 50 step: 1 precision: 0}
                                 }
                             }
                         }

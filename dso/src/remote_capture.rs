@@ -118,33 +118,40 @@ enum Record {
     Gap(Option<[bool; 4]>, Option<TriggerSettings>),
 }
 
-fn decode(reader: &mut impl Read, buffers: &mut Buffers) -> io::Result<Option<Record>> {
-    let mut h = [0u8; HEADER];
+/// Waits for the next record and reads its tag, or `None` at the end of the stream.
+fn next_tag(reader: &mut impl Read) -> io::Result<Option<[u8; 4]>> {
+    let mut tag = [0u8; 4];
     // EOF between frames is conclusive for stdin. An incomplete frame is an error.
     loop {
-        match reader.read(&mut h[..1]) {
+        match reader.read(&mut tag[..1]) {
             Ok(0) => return Ok(None),
             Ok(_) => break,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         }
     }
-    reader.read_exact(&mut h[1..4])?;
-    if &h[..4] == b"DSOB" {return crate::generator::read(reader).map(|s|Some(Record::Generator(s)));}
-    if &h[..4] == b"DSOA" {return crate::trigger_path::Settings::read(reader).map(|s|Some(Record::TriggerPath(s)));}
-    if &h[..4] == b"DSO8" { return crate::trigger_family::Settings::read(reader).map(|s|Some(Record::TriggerFamily(s))); }
-    if &h[..4] == b"DSO6" {
-        return crate::input_options::read(reader).map(|options| Some(Record::InputOptions(options)));
-    }
-    if &h[..4] == b"DSO4" {
-        return crate::stream::logic_stream::read(reader).map(|s| Some(Record::Logic(s)));
-    }
-    let format = match &h[..4] { b"DSO3" => Some(ChannelFormat::Display), b"DSO5" => Some(ChannelFormat::Phase),
-        b"DSO7" => Some(ChannelFormat::Analysis), _ => None };
-    if let Some(format) = format {
-        return decode_channels(reader, format, buffers).map(|channels| Some(Record::Channels(channels)));
-    }
-    decode_single(reader, h, buffers).map(Some)
+    reader.read_exact(&mut tag[1..])?;
+    Ok(Some(tag))
+}
+
+/// Reads the rest of the record that `tag` begins.
+fn decode(reader: &mut impl Read, tag: [u8; 4], buffers: &mut Buffers) -> io::Result<Record> {
+    let format = match &tag {
+        b"DSOB" => return crate::generator::read(reader).map(Record::Generator),
+        b"DSOA" => return crate::trigger_path::Settings::read(reader).map(Record::TriggerPath),
+        b"DSO8" => return crate::trigger_family::Settings::read(reader).map(Record::TriggerFamily),
+        b"DSO6" => return crate::input_options::read(reader).map(Record::InputOptions),
+        b"DSO4" => return crate::stream::logic_stream::read(reader).map(Record::Logic),
+        b"DSO3" => ChannelFormat::Display,
+        b"DSO5" => ChannelFormat::Phase,
+        b"DSO7" => ChannelFormat::Analysis,
+        _ => {
+            let mut h = [0; HEADER];
+            h[..4].copy_from_slice(&tag);
+            return decode_single(reader, h, buffers);
+        }
+    };
+    decode_channels(reader, format, buffers).map(Record::Channels)
 }
 
 fn decode_channels(reader: &mut impl Read, format: ChannelFormat, buffers: &mut Buffers) -> io::Result<Channels> {
@@ -592,9 +599,11 @@ fn receive<R: Readable, W: Write>(
     let session = Session::open(shared, can_control, negotiation.is_some());
     let mut reader = Reader { source, shared, session, last_input: Instant::now(), negotiation };
     let mut buffers = Buffers::default();
-    while let Some(record) = decode(&mut reader, &mut buffers)? {
-        reader.session.apply(record, shared);
+    while let Some(tag) = next_tag(&mut reader)? {
+        // The UI let go of pictures during the wait.
         shared.mailbox.lock().unwrap().retired.refill(&mut buffers);
+        let record = decode(&mut reader, tag, &mut buffers)?;
+        reader.session.apply(record, shared);
     }
     Ok(())
 }
@@ -629,7 +638,7 @@ impl HostLink {
         let Some(session) = &mut self.session else { return };
         loop {
             shared.mailbox.lock().unwrap().retired.refill(&mut self.buffers);
-            match decode(&mut bytes, &mut self.buffers) {
+            match next_tag(&mut bytes).and_then(|tag| tag.map(|tag| decode(&mut bytes, tag, &mut self.buffers)).transpose()) {
                 Ok(Some(record)) => session.apply(record, shared),
                 Ok(None) => return,
                 Err(e) => return shared.publish(format_args!("{HOST_PAGE} · {e}"), None, None, None, None),
@@ -833,7 +842,7 @@ mod tests {
     use super::*;
 
     fn decode(reader: &mut impl Read) -> io::Result<Option<Record>> {
-        super::decode(reader, &mut Buffers::default())
+        next_tag(reader)?.map(|tag| super::decode(reader, tag, &mut Buffers::default())).transpose()
     }
 
     #[test]
@@ -928,6 +937,40 @@ mod tests {
         for _ in 0..4 { assert_eq!(show(), 0); }
         let shown = shared.mailbox.lock().unwrap().latest.clone();
         assert_eq!(shown.frames[1].as_ref().unwrap().phase_raw.as_ref().unwrap().samples, [0.25; 5000]);
+    }
+
+    /// A stream whose viewer shows the latest picture, and lets go of the one before, while the
+    /// reader waits for the next record.
+    struct Watched<'a> { bytes: &'a [u8], record: usize, shared: &'a Shared, held: Arc<Snapshot>, shown: Vec<Vec<*const f32>> }
+
+    impl Read for Watched<'_> {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            if self.bytes.len() % self.record == 0 {
+                self.held = self.shared.mailbox.lock().unwrap().latest.clone();
+                let mut storage: Vec<_> = self.held.frames.iter().flatten().map(|f| f.samples.as_ptr()).collect();
+                storage.sort();
+                self.shown.push(storage);
+            }
+            self.bytes.read(out)
+        }
+    }
+
+    impl Readable for &mut Watched<'_> {
+        fn readable(&self) -> io::Result<bool> { Ok(true) }
+    }
+
+    #[test]
+    fn a_picture_let_go_during_the_wait_carries_the_next_one() {
+        let packet = two_channel_packet();
+        let shared = Shared::new(String::new(), false);
+        let bytes = packet.repeat(5);
+        let held = shared.mailbox.lock().unwrap().latest.clone();
+        let mut stream = Watched { bytes: &bytes, record: packet.len(), shared: &shared, held, shown: Vec::new() };
+        receive(&mut stream, &shared, false, None::<Vec<u8>>).unwrap();
+        let shown = &stream.shown;
+        assert_eq!((shown.len(), shown[1].len()), (6, 2));
+        assert_ne!(shown[1], shown[2], "a picture that is shown is never written");
+        assert_eq!((&shown[3], &shown[4], &shown[5]), (&shown[1], &shown[2], &shown[1]));
     }
 
     #[test]

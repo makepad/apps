@@ -475,8 +475,8 @@ pub struct Strip {
     pub undated: bool,
 }
 impl Passthrough {
-    /// The marks take the storage of `marks`.
-    pub fn strip(&self, clock: Option<TriggerClock>, window: Window, mut marks: Vec<Mark>) -> Option<Strip> {
+    /// The strip takes the storage of `marks`, which stays there when there is no strip.
+    pub fn strip(&self, clock: Option<TriggerClock>, window: Window, marks: &mut Vec<Mark>) -> Option<Strip> {
         if !self.sync || !self.active && self.log.is_empty() {
             return None;
         }
@@ -488,7 +488,7 @@ impl Passthrough {
         let selected = clock.zip(self.selection()).map(|(c, p)| mark(c, p));
         // Out of the mode the strip stays only where the capture still has packets.
         (self.active || !marks.is_empty()).then(|| Strip {
-            window, marks, selected, skew: clock.and_then(|c| c.skew()), armed: self.trigger != UsbTrigger::Off,
+            window, marks: std::mem::take(marks), selected, skew: clock.and_then(|c| c.skew()), armed: self.trigger != UsbTrigger::Off,
             simulated: self.simulated, undated: clock.is_none(),
         })
     }
@@ -501,7 +501,7 @@ pub fn window_of(frame: &Frame, zoom: bool) -> Window {
 }
 
 impl Instrument {
-    pub(super) fn usb_strip(&self, frame: Option<&Frame>, window: Window, marks: Vec<Mark>) -> Option<Strip> {
+    pub(super) fn usb_strip(&self, frame: Option<&Frame>, window: Window, marks: &mut Vec<Mark>) -> Option<Strip> {
         let usb = &self.usb_gadget.passthrough;
         usb.strip(frame.and_then(|f| usb.clock_of(f)), window, marks)
     }
@@ -511,7 +511,7 @@ impl Instrument {
         usb.held_logic.as_ref().filter(|_| self.record_history.selected() == usb.pinned)
     }
     /// The logic lanes come from their own record: its trigger, or else the shown frame's.
-    pub(super) fn usb_logic_strip(&self, capture: u64, window: Window, marks: Vec<Mark>) -> Option<Strip> {
+    pub(super) fn usb_logic_strip(&self, capture: u64, window: Window, marks: &mut Vec<Mark>) -> Option<Strip> {
         let usb = &self.usb_gadget.passthrough;
         let frames = self.display_frames();
         let clock = usb.stamps.get(capture).filter(|_| usb.simulated)
@@ -695,13 +695,13 @@ mod tests {
         assert!(skew >= 0. && (clock.time_of(last.event.t_ns) + skew).abs() < 1e-9);
         // The strip has it at that time, and the selected packet as its cursor.
         rig.usb.selected = Some(last.event.seq);
-        let strip = rig.usb.strip(Some(clock), Window { from: -10., span: 20. }, Vec::new()).unwrap();
+        let strip = rig.usb.strip(Some(clock), Window { from: -10., span: 20. }, &mut Vec::new()).unwrap();
         assert_eq!((strip.marks.len(), strip.skew), (rig.usb.log.len(), Some(skew)));
         assert!((strip.selected.unwrap().t + skew).abs() < 1e-9);
-        let empty = rig.usb.strip(Some(clock), Window { from: 100., span: 1. }, Vec::new()).unwrap();
+        let empty = rig.usb.strip(Some(clock), Window { from: 100., span: 1. }, &mut Vec::new()).unwrap();
         assert!(empty.marks.is_empty() && empty.selected.is_some());
         rig.usb.sync = false;
-        assert!(rig.usb.strip(Some(clock), strip.window, Vec::new()).is_none());
+        assert!(rig.usb.strip(Some(clock), strip.window, &mut Vec::new()).is_none());
     }
     #[test]
     fn the_log_filters_counts_what_it_missed_and_finds_packets() {
@@ -782,7 +782,7 @@ mod tests {
         assert_eq!(s.record_history.selected(), Some(2), "the second capture has the packet");
         assert_eq!(held(&s), Some(2), "the logic lanes go back with it");
         let frame = s.display_frames()[0].clone().unwrap();
-        let strip = s.usb_strip(Some(&frame), window_of(&frame, false), Vec::new()).unwrap();
+        let strip = s.usb_strip(Some(&frame), window_of(&frame, false), &mut Vec::new()).unwrap();
         assert_eq!((strip.marks.len(), strip.selected.unwrap().seq), (1, 1));
         assert!((strip.selected.unwrap().t - 1e-3).abs() < 1e-12);
         take(&mut s, 4, 4 * SECOND);

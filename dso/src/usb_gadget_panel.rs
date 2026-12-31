@@ -1003,7 +1003,7 @@ impl App {
         }
         let frame = s.display_frames().iter().flatten().next().cloned();
         let window = frame.as_deref().map(|f| crate::usb_passthrough::window_of(f, s.wave_zoom));
-        let strip = window.and_then(|w| s.usb_strip(frame.as_deref(), w, Vec::new()));
+        let strip = window.and_then(|w| s.usb_strip(frame.as_deref(), w, &mut Vec::new()));
         let stamp = strip.map(|v| (v.marks.first().zip(v.marks.last()).map(|(a, b)| (a.seq, b.seq)), v.selected.map(|m| m.seq), v.armed, v.undated));
         // Without a frame only the logic lanes have a time axis, and each packet counts.
         let stamp = stamp.or_else(|| (frame.is_none() && usb.sync).then_some((Some((usb.revision as u32, 0)), usb.selected, false, true)));

@@ -1358,10 +1358,16 @@ fn sync_labels_skip_hidden_and_unchanged_readouts() {
     sync_label(&mut cx, &panel, digits, |_| -> String { panic!("formatted hidden label") });
     assert_eq!(panel.label(&cx, digits).text(), "—");
     panel.widget(&cx, ids!(page)).set_visible(&mut cx, true);
-    let mut show = |volts: f64| crate::test_alloc::measured(|| sync_label(&mut cx, &panel, digits, |_| Quantity::amount(volts, 3, MathUnit::Volts)));
-    show(1.25);
-    assert_eq!([show(5.), show(5.), show(2.5)], [0; 3], "the readouts reuse one buffer");
+    let show = |cx: &mut Cx, volts: f64| crate::test_alloc::measured(|| sync_label(cx, &panel, digits, |_| Quantity::amount(volts, 3, MathUnit::Volts)));
+    show(&mut cx, 1.25);
+    assert_eq!([5., 5., 2.5].map(|volts| show(&mut cx, volts)), [0; 3], "the readouts reuse one buffer");
     assert_eq!(panel.label(&cx, digits).text(), "2.50 V");
+    panels::test_frame(&mut cx)(&mut cx, &panel);
+    for (volts, redraws) in [(2.5, false), (5., true), (5., false)] {
+        cx.new_draw_event = Default::default();
+        show(&mut cx, volts);
+        assert_eq!(cx.new_draw_event.will_redraw(), redraws, "{volts} V");
+    }
 }
 
 #[test]

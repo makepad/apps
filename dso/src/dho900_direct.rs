@@ -969,7 +969,9 @@ fn tell_ui(shared: &Shared, told: &mut Option<Told>, wake: impl FnOnce()) {
     let same = told.as_ref().is_some_and(|(trigger, enabled, status, vertical, horizontal)| *trigger == now.trigger && *enabled == now.channel_enabled
         && *status == now.status && *vertical == now.setup.vertical && *horizontal == now.setup.horizontal);
     if !same {
-        *told = Some((now.trigger, now.channel_enabled, now.status.clone(), now.setup.vertical, now.setup.horizontal));
+        let (trigger, enabled, status, vertical, horizontal) = told.get_or_insert_default();
+        (*trigger, *enabled, *vertical, *horizontal) = (now.trigger, now.channel_enabled, now.setup.vertical, now.setup.horizontal);
+        status.clone_from(&now.status);
         wake();
     }
 }
@@ -1257,10 +1259,11 @@ mod tests {
         let mut state = DirectState::starting(&shared, Instant::now());
         state.apply_control(Control::ChannelEnabled(Channel::Ch3, true));
         state.link = FpgaLink::Live;
-        let (mut buffers, mut told) = (Buffers::default(), None);
+        let (mut buffers, mut told, mut woken) = (Buffers::default(), None, 0);
         let mut raw = [32768u16; 256];
         let mut capture = |n: u16| {
             raw.fill(32768 + 750 * n);
+            state.trigger.status = if n % 2 == 0 { TriggerStatus::Auto } else { TriggerStatus::Triggered };
             crate::test_alloc::measured(|| {
                 shared.mailbox.lock().unwrap().retired.refill(&mut buffers);
                 state.seq += 1;
@@ -1273,11 +1276,12 @@ mod tests {
                     })
                 }));
                 shared.publish_channels(state.status(), frames, state.active_channel(), Some(state.enabled), Some(state.trigger), None, Some(state.input_setup()));
-                tell_ui(&shared, &mut told, || {});
+                tell_ui(&shared, &mut told, || woken += 1);
             })
         };
         assert!((0..4).map(&mut capture).max() > Some(1), "premise: the first captures make the storage");
         for n in 4..8 { assert_eq!(capture(n), 0); }
+        assert_eq!(woken, 8, "every capture changed the trigger's state");
         let shown = shared.mailbox.lock().unwrap().latest.clone();
         assert_eq!((shown.status.as_str(), shown.frames[2].as_ref().unwrap().samples[255]), (SOURCE, (0.7 * state.volts_per_div[2]) as f32));
     }

@@ -704,10 +704,10 @@ mod trigger_tests {
                 shared.publish_channels(format_args!("Waiting for CH{}", n % 4 + 1), batch.frames, Some(Channel::Ch1), Some(batch.enabled), Some(batch.trigger), None, Some(batch.setup));
             })
         };
-        for raw in [false, true] {
-            assert!((0..4).map(|n| acquire(n, raw)).max() > Some(1), "premise: the first acquisitions make the storage");
-            for n in 4..8 { assert_eq!(acquire(n, raw), 0); }
-        }
+        assert!((0..4).map(|n| acquire(n, false)).max() > Some(4), "premise: the first acquisitions make the storage");
+        for n in 4..8 { assert_eq!(acquire(n, false), 0); }
+        assert!((0..4).map(|n| acquire(n, true)).max() >= Some(4), "premise: two raw pages and their samples are new");
+        for n in 4..8 { assert_eq!(acquire(n, true), 0); }
 
         let held = shared.mailbox.lock().unwrap().latest.clone();
         for n in 8..14 { acquire(n, true); }

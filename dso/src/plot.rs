@@ -1851,7 +1851,9 @@ impl DsoPlot {
     /// Keeps the storage of the texts and trends that were drawn for the next picture's.
     fn keep_texts(&mut self, data: PlotReadings) {
         self.status_text = data.status;
-        for (kept, text) in self.meter_texts.iter_mut().zip(data.meters) { *kept = text; }
+        for (kept, text) in self.meter_texts.iter_mut().zip(data.meters) {
+            if let Some(text) = text { *kept = Some(text); }
+        }
         for (kept, trend) in self.trend_bins.iter_mut().zip(data.trends) {
             if let Some(trend) = trend { *kept = trend.bins; }
         }

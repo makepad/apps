@@ -128,14 +128,14 @@ impl Widget for LogicPlot {
         let n = (w/pixel).ceil() as usize;
         let key=(trace.hardware_frames,trace.x_increment.to_bits(),trace.x_origin.to_bits(),from.to_bits(),span.to_bits(),trace.words.len(),n);
         if self.key!=Some(key) { project(trace,from,span,n,&mut self.columns);self.key=Some(key); }
-        // USB packets on the time axis of the lanes, between the header and the first of them.
-        let strip = cx.get_global_ref::<Instrument>().and_then(|s| s.usb_logic_strip(trace.hardware_frames, Window { from, span }, std::mem::take(&mut self.usb.marks)));
-        let lanes = 23. + strip.as_ref().map_or(0., |_| usb_strip::HEIGHT);
         let lines = digital.lines;
         if lines==0 {
             self.draw_text.draw_abs(cx,dvec2(left+9.,top+25.), "Select digital lines in the LA tab");
             return DrawStep::done();
         }
+        // USB packets on the time axis of the lanes, between the header and the first of them.
+        let strip = cx.get_global_ref::<Instrument>().and_then(|s| s.usb_logic_strip(trace.hardware_frames, Window { from, span }, &mut self.usb.marks));
+        let lanes = 23. + strip.as_ref().map_or(0., |_| usb_strip::HEIGHT);
         let x=left+inset; let h=(rect.size.y-lanes-2.)/f64::from(lines.count_ones());
         for division in 0..=10 { self.fill(cx,x+w*division as f64/10.,top+23.,pixel,rect.size.y-23.,palette.grid); }
         let mut row=0;

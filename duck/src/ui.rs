@@ -70,6 +70,7 @@ script_mod! {
                                 drop_back := Action{text: "Drop Back"}
                                 reset := Action{text: "Reset"}
                                 camera := Tabs{options: ["Follow" "Studio" "Front" "Top" "Head"]}
+                                colors := Tabs{options: ["Cream" "Yellow" "Graphite" "Lavender" "Sky"]}
                             }
                             scene := DuckScene{width: Fill height: Fill}
                             View{

@@ -90,6 +90,22 @@ impl JointAxisMap {
         Self { policy_to_joint: POLICY_JOINTS, axis_sign, default_pos: DEFAULT_JOINT_POS, standing: POLICY_JOINTS.map(|joint| DEFAULT_POSE[joint as usize]) }
     }
 
+    /// Whether it is a map at all: every joint once, each turning one way or the other, no angle that is
+    /// no number.
+    pub fn check(&self) -> Result<(), PolicySetError> {
+        let joints = self.policy_to_joint.iter().fold(0u32, |seen, &joint| seen | 1 << joint as u32);
+        if joints != (1 << JOINTS) - 1 {
+            return Err(PolicySetError::Map("joints"));
+        }
+        if self.axis_sign.iter().any(|sign| sign.abs() != 1.) {
+            return Err(PolicySetError::Map("signs"));
+        }
+        if self.default_pos.iter().chain(&self.standing).any(|angle| !angle.is_finite()) {
+            return Err(PolicySetError::Map("standing pose"));
+        }
+        Ok(())
+    }
+
     /// The standing pose in [`Joint::ALL`]'s order, as [`crate::fall_recovery`] takes it.
     pub fn standing_pose(&self) -> [f32; JOINTS] {
         self.to_joints(&self.default_pos)
@@ -179,6 +195,7 @@ const STANDING_GAIN: u16 = 160;
 /// How much of the way to a new target the smoothed one goes each step, as in training.
 const HEAD_LOWPASS: f32 = 0.5;
 const LEGS_LOWPASS: f32 = 0.7;
+const _: () = assert!(HEAD_LOWPASS > 0. && HEAD_LOWPASS <= 1. && LEGS_LOWPASS > 0. && LEGS_LOWPASS <= 1.);
 /// The supply that the actions are scaled for, and the range that a measured one is believed in.
 const NOMINAL_V: f32 = 7.4;
 const SUPPLY_V: [f32; 2] = [6., 9.5];
@@ -190,6 +207,12 @@ pub enum PolicySetError {
     Size { expected: usize, got: usize },
     /// Its file names other joints, another pose or another observation than this set's.
     Metadata(&'static str),
+    /// These of a [`JointAxisMap`] make no sense.
+    Map(&'static str),
+    /// A share of the action that is not above zero, or no number.
+    ActionScale(f32),
+    /// The action asks this joint for an angle beyond all numbers.
+    GoalNotFinite(Joint),
     /// There is no policy in the slot.
     Empty(PolicySlot),
     /// Another one-shot is under way.
@@ -202,6 +225,9 @@ impl fmt::Display for PolicySetError {
         match self {
             Self::Size { expected, got } => write!(f, "the policy has {got} inputs or outputs where {expected} are needed"),
             Self::Metadata(what) => write!(f, "the policy is trained with other {what}"),
+            Self::Map(what) => write!(f, "the joint map's {what} make no sense"),
+            Self::ActionScale(scale) => write!(f, "an action cannot be scaled by {scale}"),
+            Self::GoalNotFinite(joint) => write!(f, "the policy's goal for {} is not finite", joint.name()),
             Self::Empty(slot) => write!(f, "no {} policy is loaded", slot.name()),
             Self::Busy(slot) => write!(f, "{} is still under way", slot.name()),
             Self::Policy(error) => error.fmt(f),
@@ -222,11 +248,20 @@ impl From<PolicyError> for PolicySetError {
 pub struct Alpha61Policy {
     policy: MlpPolicy,
     pub kind: PolicyKind,
-    pub action_scale: f32,
+    action_scale: f32,
     pub gain: u16,
 }
 
 impl Alpha61Policy {
+    /// The share of its action it is run with, from now on.
+    pub fn set_action_scale(&mut self, scale: f32) -> Result<(), PolicySetError> {
+        if !(scale.is_finite() && scale > 0.) {
+            return Err(PolicySetError::ActionScale(scale));
+        }
+        self.action_scale = scale;
+        Ok(())
+    }
+
     /// Refuses a policy of another shape, or whose file says that it is for something else. A file that
     /// says nothing is taken by its shape.
     pub fn new(slot: PolicySlot, policy: MlpPolicy) -> Result<Self, PolicySetError> {
@@ -246,6 +281,11 @@ impl Alpha61Policy {
         }
         if !said.observation_names.is_empty() && said.observation_names != OBSERVED {
             return Err(PolicySetError::Metadata("observations"));
+        }
+        // Each leaves out the commands it is not trained with, from the last on.
+        const COMMANDS: [&str; 3] = ["twist", "head_pose", "body_pose"];
+        if said.command_names.len() > COMMANDS.len() || said.command_names.iter().zip(COMMANDS).any(|(a, b)| a != b) {
+            return Err(PolicySetError::Metadata("commands"));
         }
         Ok(Self { policy, kind: slot.kind(), action_scale: slot.action_scale(), gain: slot.gain() })
     }
@@ -294,6 +334,7 @@ fn control_steps(seconds: f32) -> u32 {
 impl PolicySet {
     /// The set with the policy that everything else hands back to.
     pub fn new(map: JointAxisMap, walk: MlpPolicy) -> Result<Self, PolicySetError> {
+        map.check()?;
         let scratch = walk.scratch();
         let mut set = Self {
             map,
@@ -410,11 +451,17 @@ impl PolicySet {
         let [low, high] = SUPPLY_V;
         let supply = supply_v.filter(|v| v.is_finite()).map_or(NOMINAL_V, |v| v.clamp(low, high));
         let (scale, gain, kind) = (action_scale * NOMINAL_V / supply, *gain, *kind);
+        let mut targets = self.targets;
         for (i, joint) in self.map.policy_to_joint.into_iter().enumerate() {
             let share = if joint as usize >= Joint::NeckPitch as usize { HEAD_LOWPASS } else { LEGS_LOWPASS };
-            self.targets[i] += share * (self.map.default_pos[i] + scale * action[i] - self.targets[i]);
+            targets[i] += share * (self.map.default_pos[i] + scale * action[i] - targets[i]);
         }
-        self.last_action = action;
+        let goals = self.map.to_joints(&targets);
+        // Finite actions may still scale past all numbers, and one such target would stay for good.
+        if let Some(&joint) = self.map.policy_to_joint.iter().enumerate().find(|&(i, &joint)| !(targets[i].is_finite() && goals[joint as usize].is_finite())).map(|(_, joint)| joint) {
+            return Err(PolicySetError::GoalNotFinite(joint));
+        }
+        (self.targets, self.last_action) = (targets, action);
         self.steps = self.steps.saturating_add(1);
         let over = match kind {
             PolicyKind::Perpetual => false,
@@ -425,7 +472,7 @@ impl PolicySet {
             // The next one goes on from these targets and this action.
             self.switch(PolicySlot::Walk);
         }
-        Ok(PolicyGoals { goals: self.map.to_joints(&self.targets), gain })
+        Ok(PolicyGoals { goals, gain })
     }
 }
 
@@ -533,6 +580,47 @@ mod tests {
         assert_eq!((set.targets, set.last_action), (DEFAULT_JOINT_POS, [0.; JOINTS]));
     }
 
+    #[test]
+    fn a_goal_beyond_all_numbers_changes_nothing() {
+        let mut set = full(JointAxisMap::real_hardware());
+        let joints = at_rest(&set.map);
+        // On the last step of a kick, so that handing back would show too.
+        set.load(PolicySlot::KickLeft, echo(observation61::GYRO, 1.)).unwrap();
+        set.policy_mut(PolicySlot::KickLeft).unwrap().set_action_scale(0.9).unwrap();
+        set.request(PolicySlot::KickLeft).unwrap();
+        let turning = |rate| ImuSample { gyro_rad_s: [0., rate, 0.], ..upright() };
+        (0..24).for_each(|_| _ = set.tick(&PolicyCommand::default(), &turning(0.1), &joints, Some(6.)).unwrap());
+        let state = |set: &PolicySet| (set.targets, set.last_action, set.steps, set.active, set.rising);
+        let before = state(&set);
+        for rate in [f32::MAX, f32::MIN] {
+            assert_eq!(set.tick(&PolicyCommand::default(), &turning(rate), &joints, Some(6.)), Err(PolicySetError::GoalNotFinite(Joint::LeftHipRoll)));
+            assert_eq!(state(&set), before);
+        }
+        let next = set.tick(&PolicyCommand::default(), &turning(0.), &joints, Some(6.)).unwrap();
+        assert!(next.goals.iter().all(|goal| goal.abs() < 1.), "{next:?}");
+        assert_eq!((set.active(), set.steps), (PolicySlot::Walk, 0));
+    }
+
+    #[test]
+    fn maps_and_scales_that_make_no_sense_are_refused() {
+        let good = JointAxisMap::real_hardware();
+        let (mut twice, mut sign, mut pose, mut standing) = (good, good, good, good);
+        twice.policy_to_joint[0] = Joint::LeftKnee;
+        sign.axis_sign[3] = f32::NAN;
+        pose.default_pos[2] = f32::INFINITY;
+        standing.standing[13] = f32::NAN;
+        for (map, what) in [(twice, "joints"), (sign, "signs"), (pose, "standing pose"), (standing, "standing pose")] {
+            assert_eq!(PolicySet::new(map, echo(0, 1.)).map(|_| ()), Err(PolicySetError::Map(what)));
+        }
+        assert_eq!((good.check(), JointAxisMap::sim_cad().check()), (Ok(()), Ok(())));
+        let mut set = full(good);
+        let policy = set.policy_mut(PolicySlot::Walk).unwrap();
+        for scale in [0., -1., f32::NAN, f32::INFINITY] {
+            assert!(matches!(policy.set_action_scale(scale), Err(PolicySetError::ActionScale(_))));
+        }
+        assert_eq!(policy.action_scale, 0.9);
+    }
+
     /// Runs until the set walks again and returns the commands each step's policy was shown.
     fn run(set: &mut PolicySet, slot: PolicySlot, limit: usize) -> Vec<[f32; 3]> {
         let joints = at_rest(&set.map);
@@ -610,6 +698,10 @@ mod tests {
         assert_eq!(said(&Joint::ALL.map(Joint::name).join(","), &pose, observed), Err(PolicySetError::Metadata("joints")));
         assert_eq!(said(&names, &pose.replace("0.349", "0.0"), observed), Err(PolicySetError::Metadata("standing pose")));
         assert_eq!(said(&names, &pose, "projected_gravity,base_ang_vel"), Err(PolicySetError::Metadata("observations")));
+        for (commands, fits) in [("twist", true), ("twist,head_pose,body_pose", true), ("head_pose", false), ("twist,head_pose,body_pose,more", false)] {
+            let expected = if fits { Ok(()) } else { Err(PolicySetError::Metadata("commands")) };
+            assert_eq!(load(&with_metadata(good.clone(), &[("command_names", commands)])), expected);
+        }
         let mut set = PolicySet::new(JointAxisMap::real_hardware(), echo(0, 1.)).unwrap();
         assert_eq!(set.request(PolicySlot::Roulade), Err(PolicySetError::Empty(PolicySlot::Roulade)));
         // A wider policy than the first makes the shared buffers grow.

@@ -10,6 +10,8 @@
 
 use crate::cad::{box_mesh, BeakHinge, Bounds, Duck, DuckDimensions, Joint, JointFrame, Material, Part, PartMesh, RigidBody, BEAK_LINK, BEAK_OPEN_RAD};
 use crate::math::{add, scale, sub, Vec3};
+use crate::policy_set::JointAxisMap;
+use crate::sim::{Physics, Simulator};
 use crate::JOINTS;
 
 /// Where each joint is with all angles zero, in the torso's frame in mm, and its axis. In
@@ -101,6 +103,13 @@ pub fn body() -> Duck {
     }
 }
 
+/// The simulator with [`body`] in it, standing by its own pose with its soles on the ground.
+pub fn init_sim(physics: Physics) -> Simulator {
+    let mut sim = Simulator::new(&body(), physics);
+    sim.pose(JointAxisMap::real_hardware().standing_pose());
+    sim
+}
+
 fn part(link: Option<Joint>, mesh: PartMesh) -> Part {
     Part { link, pose: link.map_or(0, |joint| joint as usize + 1), mesh }
 }
@@ -109,18 +118,15 @@ fn part(link: Option<Joint>, mesh: PartMesh) -> Part {
 mod tests {
     use super::*;
     use crate::math::norm;
-    use crate::policy_set::JointAxisMap;
-    use crate::sim::{Physics, Simulator};
 
     #[test]
     fn it_stands_flat_and_alike_on_both_sides() {
-        let body = body();
-        let mut sim = Simulator::new(&body, Physics::default());
-        sim.angles = JointAxisMap::real_hardware().standing_pose().map(f64::from);
+        let sim = init_sim(Physics::default());
         let (contacts, links) = (sim.foot_contacts(), sim.link_poses());
         let soles = contacts.map(|contact| contact.point[2]);
         let (low, high) = soles.iter().fold((f64::MAX, f64::MIN), |(low, high), z| (low.min(*z), high.max(*z)));
         // The hips splay the soles by five degrees; nose to tail they are level.
+        assert!(low.abs() < 1e-9 && sim.angles == JointAxisMap::real_hardware().standing_pose().map(f64::from), "{low}");
         assert!((soles[0] - soles[2]).abs() < 1e-3 && (soles[4] - soles[6]).abs() < 1e-3 && high - low < 4e-3, "{soles:?}");
         for joint in 0..5 {
             let ([x, y, z], right) = (links[1 + joint].pos, links[6 + joint].pos);

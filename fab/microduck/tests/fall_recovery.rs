@@ -3,9 +3,10 @@
 //! also get it up, are no part of this repository.
 
 use fab_microduck::alpha;
-use fab_microduck::dynamixel::{register, JointReading, MockServoBus, ServoBus};
-use fab_microduck::fall_recovery::{FallAction, FallRecoveryState, LimpFallController};
-use fab_microduck::imu::projected_gravity;
+use fab_microduck::control::CONTROL_PERIOD;
+use fab_microduck::dynamixel::{JointReading, MockServoBus, ServoBus};
+use fab_microduck::fall_recovery::{FallAction, FallRecoveryState, LimpFallController, RecoverySafety};
+use fab_microduck::imu::{projected_gravity, ImuSample};
 use fab_microduck::policy::MlpPolicy;
 use fab_microduck::policy_set::{observation61, JointAxisMap, PolicyCommand, PolicyGoals, PolicySet, PolicySlot};
 use fab_microduck::sim::{Physics, Simulator};
@@ -14,7 +15,8 @@ use fab_microduck::JOINTS;
 #[path = "../../../../../platform/src/test_alloc.rs"]
 mod test_alloc;
 
-/// The simulated servos turn as on 5 V; the robot's have 7.4 V, and as much more torque for an error.
+/// The simulated servos turn as on 5 V. The robot's are taken to hang on its battery, at 7.4 V, and push
+/// as much more for an error: to be measured.
 const SUPPLY: f32 = 7.4 / 5.;
 
 struct Rig {
@@ -23,48 +25,71 @@ struct Rig {
     fall: LimpFallController,
     policies: PolicySet,
     joints: [JointReading; JOINTS],
-    gain: u16,
+    e_stop: bool,
+    /// The body's IMU says no more: this is what it said last.
+    frozen_imu: Option<ImuSample>,
+    /// Somebody asks it to stand up.
+    asked_up: bool,
+    /// The servos have their torque.
+    torque: bool,
+    /// The most that any joint's goal moved in one step.
+    fastest: f32,
 }
 
 impl Rig {
     fn new(policies: PolicySet) -> Self {
-        let body = alpha::body();
-        let servos = body.servos();
-        let mut sim = Simulator::new(&body, Physics::default());
-        let standing = policies.map.standing_pose();
-        sim.angles = standing.map(f64::from);
-        sim.position[2] = 0.;
-        sim.position[2] = -sim.foot_contacts().iter().map(|contact| contact.point[2]).fold(f64::MAX, f64::min);
+        let (sim, servos) = (alpha::init_sim(Physics::default()), alpha::body().servos());
         let mut transport = MockServoBus::new(servos.iter().map(|servo| servo.id));
-        servos.iter().zip(standing).for_each(|(servo, position_rad)| transport.set_joint(servo, JointReading { position_rad, ..Default::default() }));
+        servos.iter().zip(policies.map.standing_pose()).for_each(|(servo, position_rad)| transport.set_joint(servo, JointReading { position_rad, ..Default::default() }));
         let mut bus = ServoBus::new(transport, servos);
         bus.fast_sync_read = true;
         bus.enable(200).unwrap();
-        Self { sim, bus, fall: LimpFallController::default(), policies, joints: Default::default(), gain: 0 }
+        Self { sim, bus, fall: LimpFallController::default(), policies, joints: Default::default(), e_stop: false, frozen_imu: None, asked_up: false, torque: true, fastest: 0. }
     }
 
-    fn tick(&mut self, command: &PolicyCommand) {
-        for (joint, reading) in self.joints.iter_mut().zip(self.bus.read_joints().unwrap()) {
+    /// What the joints do in this step, sent to them.
+    fn tick(&mut self, command: &PolicyCommand) -> FallAction {
+        let readings = self.bus.read_joints().unwrap();
+        for (joint, reading) in self.joints.iter_mut().zip(readings) {
             *joint = reading.unwrap_or(*joint);
         }
-        let imu = self.sim.imu();
+        let imu = self.frozen_imu.unwrap_or_else(|| self.sim.imu());
+        let servo_fault = self.bus.poll_health().unwrap().is_some() || self.bus.health[..JOINTS].iter().any(|servo| servo.hw_error != 0);
+        let safety = RecoverySafety::new(self.sim.time_us(), &imu, &readings, self.e_stop, servo_fault);
         let (measured, standing) = (self.joints.map(|joint| joint.position_rad), self.policies.map.standing_pose());
-        let PolicyGoals { goals, gain } = match self.fall.tick(projected_gravity(imu.quat_wxyz), imu.gyro_rad_s, &measured, &standing, self.policies.tumbles()) {
-            FallAction::Hold { goals, gain } => PolicyGoals { goals, gain },
+        // Its torque comes back first: the servos are told to hold the pose they are found in.
+        if std::mem::take(&mut self.asked_up) && self.fall.stand_up(safety, &measured) && !self.torque {
+            self.bus.resume().unwrap();
+            self.torque = true;
+        }
+        let action = self.fall.tick(safety, projected_gravity(imu.quat_wxyz), imu.gyro_rad_s, &measured, &standing, self.policies.tumbles());
+        let goals = match action {
+            FallAction::Stop => None,
+            FallAction::Hold { goals, gain } => Some(PolicyGoals { goals, gain }),
             FallAction::Policy { standing_up, restart } => {
                 if restart {
                     self.policies.restart();
                 }
                 let command = if standing_up { PolicyCommand::default() } else { *command };
-                self.policies.tick(&command, &imu, &self.joints, None).unwrap()
+                Some(self.policies.tick(&command, &imu, &self.joints, None).unwrap())
             }
         };
-        if gain != std::mem::replace(&mut self.gain, gain) {
-            let gain = (f32::from(gain) * SUPPLY) as u16;
-            self.bus.joints.into_iter().for_each(|joint| self.bus.write(joint.id, register::POSITION_P_GAIN, gain.to_le_bytes()).unwrap());
+        if let Some(PolicyGoals { goals, gain }) = goals {
+            let before = self.bus.health;
+            self.bus.write_gains((f32::from(gain) * SUPPLY) as u16).unwrap();
+            self.bus.move_joints(&goals, CONTROL_PERIOD).unwrap();
+            self.fastest = self.bus.health[..JOINTS].iter().zip(before).fold(self.fastest, |most, (now, before)| most.max((now.goal_rad - before.goal_rad).abs()));
+        } else {
+            // Every step: nothing confirms it.
+            self.bus.release().unwrap();
+            self.torque = false;
         }
-        self.bus.write_goals(&goals).unwrap();
         self.sim.run_servos(&mut self.bus.transport, &self.bus.joints, None);
+        action
+    }
+
+    fn pushes(&self) -> bool {
+        self.bus.joints.iter().any(|joint| self.bus.transport.goal(joint).is_some())
     }
 
     fn gravity_z(&self) -> f32 {
@@ -120,7 +145,7 @@ fn it_goes_down_limp_tries_again_and_is_put_on_its_feet() {
     for push in [[0.9, 0., 0.], [-0.9, 0., 0.]] {
         let mut rig = rig();
         let still = PolicyCommand::default();
-        (0..50).for_each(|_| rig.tick(&still));
+        (0..50).for_each(|_| _ = rig.tick(&still));
         assert_eq!(rig.fall.state(), &FallRecoveryState::Armed);
         assert!(rig.gravity_z() < -0.99, "it stands: {}", rig.gravity_z());
         rig.sim.push(push);
@@ -142,7 +167,7 @@ fn it_goes_down_limp_tries_again_and_is_put_on_its_feet() {
             matches!(rig.fall.state(), FallRecoveryState::Parked { .. })
         });
         assert!(ticks.is_some_and(|ticks| (4 * 180..4 * 183).contains(&ticks)), "{ticks:?}");
-        (0..50).for_each(|_| rig.tick(&still));
+        (0..50).for_each(|_| _ = rig.tick(&still));
         let standing = rig.policies.map.standing_pose();
         assert!(rig.joints.iter().zip(standing).all(|(joint, goal)| (joint.position_rad - goal).abs() < 0.3));
         // Somebody puts it on its feet, and holds it until it holds itself.
@@ -152,9 +177,51 @@ fn it_goes_down_limp_tries_again_and_is_put_on_its_feet() {
             (rig.sim.position, rig.sim.quat_wxyz, rig.sim.velocity, rig.sim.spin) = (up.position, up.quat_wxyz, [0.; 3], [0.; 3]);
             rig.tick(&still);
         }
-        (0..100).for_each(|_| rig.tick(&still));
+        (0..100).for_each(|_| _ = rig.tick(&still));
         assert_eq!(rig.fall.state(), &FallRecoveryState::Armed);
         assert!(rig.gravity_z() < -0.99);
+    }
+}
+
+/// Whatever goes wrong, wherever it is in its recovery: the torque goes, and comes back only when all
+/// is well and it is asked for.
+#[test]
+fn a_fault_lets_it_go_until_it_is_asked_to_stand_up() {
+    let still = PolicyCommand::default();
+    let faults: [(&str, fn(&mut Rig), fn(&mut Rig)); 4] = [
+        ("e-stop", |rig| rig.e_stop = true, |rig| rig.e_stop = false),
+        ("servo alert", |rig| rig.bus.transport.set_supply(4, 5., 90.), |rig| rig.bus.reboot(4).unwrap()),
+        ("lost joint", |rig| rig.bus.transport.set_disconnected(1 << 8), |rig| rig.bus.transport.set_disconnected(0)),
+        ("stale IMU", |rig| rig.frozen_imu = Some(rig.sim.imu()), |rig| rig.frozen_imu = None),
+    ];
+    let states: [fn(&FallRecoveryState) -> bool; 4] = [
+        |state| matches!(state, FallRecoveryState::Armed),
+        |state| matches!(state, FallRecoveryState::Limp { .. }),
+        |state| matches!(state, FallRecoveryState::PoseRamp { .. }),
+        |state| matches!(state, FallRecoveryState::StandUpWatch { .. }),
+    ];
+    for (what, fault, repair) in faults {
+        for (at, reached) in states.iter().enumerate() {
+            let mut rig = rig();
+            (0..20).for_each(|_| _ = rig.tick(&still));
+            if at > 0 {
+                rig.sim.push([0.9, 0., 0.]);
+            }
+            assert!((0..300).any(|_| reached(rig.fall.state()) || { rig.tick(&still); false }), "{what} {at}");
+            fault(&mut rig);
+            // The IMU's last word is good for two steps after its own; the rest shows at once.
+            let steps = (0..5).position(|_| rig.tick(&still) == FallAction::Stop);
+            assert!(steps.is_some_and(|steps| steps <= if what == "stale IMU" { 3 } else { 0 }), "{what} {at}: {steps:?}");
+            assert!(!rig.pushes(), "{what} {at}");
+            rig.asked_up = true;
+            assert!((0..50).all(|_| rig.tick(&still) == FallAction::Stop && !rig.pushes()), "{what} {at}: refused");
+            repair(&mut rig);
+            // Its health is asked for one servo a step.
+            assert!((0..50).all(|_| rig.tick(&still) == FallAction::Stop && !rig.pushes()), "{what} {at}: it waits");
+            rig.asked_up = true;
+            assert!(matches!(rig.tick(&still), FallAction::Hold { gain: 160, .. }) && rig.pushes(), "{what} {at}: {:?}", rig.fall.state());
+            assert!(rig.fastest <= 0.161, "{what} {at}: {}", rig.fastest);
+        }
     }
 }
 
@@ -167,14 +234,15 @@ fn four_hundred_steps_allocate_nothing() {
             match step {
                 20 => rig.policies.request(PolicySlot::GroundPick).unwrap(),
                 170 => rig.policies.request(PolicySlot::KickLeft).unwrap(),
-                210 => rig.bus.transport.drop_per_mille = 20,
+                // Few enough that asking again brings every joint.
+                210 => rig.bus.transport.drop_per_mille = 5,
                 230 => rig.sim.push([0.9, 0., 0.]),
                 _ => {}
             }
             rig.tick(&command);
         }
     });
-    assert!(!matches!(rig.fall.state(), FallRecoveryState::Armed | FallRecoveryState::Disarmed), "it fell: {:?}", rig.fall.state());
+    assert!(!matches!(rig.fall.state(), FallRecoveryState::Armed | FallRecoveryState::Disarmed | FallRecoveryState::Stopped), "it fell: {:?}", rig.fall.state());
     assert!(rig.bus.stats.retries > 0);
     assert_eq!(allocations, 0);
 }

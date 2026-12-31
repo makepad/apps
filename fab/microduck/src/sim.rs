@@ -252,10 +252,16 @@ impl Simulator {
             hinge_acceleration: [0.; 3],
             steps: 0,
         };
-        let poses = sim.poses();
-        let lowest = sim.contacts.iter().map(|c| sim.contact_point(c, &poses)[2]).fold(f64::MAX, f64::min);
-        sim.position[2] = -lowest;
+        sim.pose(DEFAULT_POSE);
         sim
+    }
+
+    /// Puts the joints at these angles and the lowest point on the ground.
+    pub(crate) fn pose(&mut self, angles: [f32; JOINTS]) {
+        self.angles = angles.map(f64::from);
+        self.position[2] = 0.;
+        let poses = self.poses();
+        self.position[2] = -self.contacts.iter().map(|c| self.contact_point(c, &poses)[2]).fold(f64::MAX, f64::min);
     }
 
     fn link(&self, link: usize) -> &RigidBody {

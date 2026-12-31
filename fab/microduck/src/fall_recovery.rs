@@ -3,8 +3,13 @@
 //!
 //! A standing policy gets up well from a still duck in a known pose, and badly out of a tumble. The
 //! numbers are the ones the stock robot is configured with.
+//!
+//! None of it moves on a reading that cannot be trusted: [`RecoverySafety`] comes before every state,
+//! and a stop lasts until somebody asks for the duck to stand up.
 
 use crate::control::CONTROL_PERIOD;
+use crate::dynamixel::JointReading;
+use crate::imu::ImuSample;
 use crate::JOINTS;
 
 /// Milliseconds in one control step.
@@ -58,6 +63,29 @@ impl Default for FallRecoveryConfig {
     }
 }
 
+/// Whether the duck may push at all in this control step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecoverySafety {
+    /// Somebody wants it stopped.
+    pub e_stop: bool,
+    /// A servo has a hardware error, or does not push although it should.
+    pub servo_fault: bool,
+    /// [`ImuSample::is_fresh`].
+    pub imu_fresh: bool,
+    /// Every joint answered in this step, none with an alert.
+    pub joints_ok: bool,
+}
+
+impl RecoverySafety {
+    pub fn new(now_us: u64, imu: &ImuSample, joints: &[Option<JointReading>; JOINTS], e_stop: bool, servo_fault: bool) -> Self {
+        Self { e_stop, servo_fault, imu_fresh: imu.is_fresh(now_us), joints_ok: joints.iter().all(|joint| joint.is_some_and(|joint| !joint.alert)) }
+    }
+
+    pub fn is_safe(&self) -> bool {
+        !self.e_stop && !self.servo_fault && self.imu_fresh && self.joints_ok
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum FallRecoveryState {
     /// The policy drives; the duck has not stood long enough for a fall to count.
@@ -72,6 +100,8 @@ pub enum FallRecoveryState {
     StandUpWatch { elapsed_ms: u16, upright_ms: u16, retries_used: u8 },
     /// Given up: stiff in the standing pose until somebody puts it on its feet.
     Parked { upright_still_ms: u16 },
+    /// It was not safe to push. Limp until [`LimpFallController::stand_up`], however well all is again.
+    Stopped,
 }
 
 /// Who moves the joints in this control step.
@@ -82,6 +112,8 @@ pub enum FallAction {
     Policy { standing_up: bool, restart: bool },
     /// These goals, at this Position P Gain.
     Hold { goals: [f32; JOINTS], gain: u16 },
+    /// Nobody: the torque must be off, and no goal sent.
+    Stop,
 }
 
 /// The fall's state machine, stepped once a control step before the policy.
@@ -118,14 +150,26 @@ impl LimpFallController {
         (self.state, self.held_ms) = (state, 0);
     }
 
-    /// Forgets the fall, as when the policy is taken off the joints.
+    /// Forgets the fall, as when the policy is taken off the joints. A stop stays.
     pub fn disarm(&mut self) {
-        self.enter(FallRecoveryState::Disarmed);
+        if self.state != FallRecoveryState::Stopped {
+            self.enter(FallRecoveryState::Disarmed);
+        }
     }
 
-    /// Stands up from wherever it lies, its joints at these angles.
-    pub fn stand_up(&mut self, measured: &[f32; JOINTS]) {
-        self.enter(FallRecoveryState::PoseRamp { elapsed_ms: 0, start_angles: *measured, retries_used: 0 });
+    /// Asked to: stands up from wherever it lies, its joints at these angles, with all its tries. The
+    /// only way out of a stop. False, and nothing changes, while it is not safe.
+    #[must_use]
+    pub fn stand_up(&mut self, safety: RecoverySafety, measured: &[f32; JOINTS]) -> bool {
+        let safe = safety.is_safe() && measured.iter().all(|angle| angle.is_finite());
+        if safe {
+            self.ramp(measured, 0);
+        }
+        safe
+    }
+
+    fn ramp(&mut self, measured: &[f32; JOINTS], retries_used: u8) {
+        self.enter(FallRecoveryState::PoseRamp { elapsed_ms: 0, start_angles: *measured, retries_used });
     }
 
     /// Whether the duck is tipping over and about to be past saving. Gravity turns against the body,
@@ -140,8 +184,15 @@ impl LimpFallController {
     ///
     /// `on_purpose`: the policy tumbles because it was told to ([`crate::policy_set::PolicySet::tumbles`]),
     /// which is no fall.
-    pub fn tick(&mut self, gravity: [f32; 3], gyro: [f32; 3], measured: &[f32; JOINTS], standing: &[f32; JOINTS], on_purpose: bool) -> FallAction {
+    ///
+    /// Whatever it was doing, it stops when that is not safe, or a reading is no number.
+    pub fn tick(&mut self, safety: RecoverySafety, gravity: [f32; 3], gyro: [f32; 3], measured: &[f32; JOINTS], standing: &[f32; JOINTS], on_purpose: bool) -> FallAction {
         use FallRecoveryState::*;
+        let finite = gravity.iter().chain(&gyro).chain(measured).chain(standing).all(|v| v.is_finite());
+        if !safety.is_safe() || !finite {
+            self.enter(Stopped);
+            return FallAction::Stop;
+        }
         let config = self.config;
         let upright = gravity[2] < config.upright_z;
         let still = gyro.iter().map(|v| v * v).sum::<f32>().sqrt() < config.still_rad_s;
@@ -149,6 +200,7 @@ impl LimpFallController {
         let stand = FallAction::Policy { standing_up: true, restart: false };
         let hold = FallAction::Hold { goals: *standing, gain: config.pose_gain };
         match self.state {
+            Stopped => FallAction::Stop,
             Disarmed | Armed if on_purpose => {
                 self.disarm();
                 drive
@@ -171,18 +223,19 @@ impl LimpFallController {
             Limp { elapsed_ms, still_ms } => {
                 let (elapsed_ms, still_ms) = (elapsed_ms.saturating_add(TICK_MS), held(still_ms, still));
                 if still_ms >= config.still_ms || elapsed_ms >= config.limp_max_ms {
-                    self.stand_up(measured);
+                    self.ramp(measured, 0);
                     return FallAction::Hold { goals: *measured, gain: config.pose_gain };
                 }
                 self.state = Limp { elapsed_ms, still_ms };
                 FallAction::Hold { goals: *measured, gain: config.limp_gain }
             }
             PoseRamp { elapsed_ms, start_angles, retries_used } => {
-                let elapsed_ms = elapsed_ms.saturating_add(TICK_MS);
-                if elapsed_ms > config.pose_ms {
+                // Only once a step has asked for the standing pose itself, however long the ramp.
+                if elapsed_ms >= config.pose_ms {
                     self.enter(StandUpWatch { elapsed_ms: 0, upright_ms: 0, retries_used });
                     return FallAction::Policy { standing_up: true, restart: true };
                 }
+                let elapsed_ms = elapsed_ms.saturating_add(TICK_MS).min(config.pose_ms);
                 self.state = PoseRamp { elapsed_ms, start_angles, retries_used };
                 let part = f32::from(elapsed_ms) / f32::from(config.pose_ms);
                 FallAction::Hold { goals: std::array::from_fn(|i| start_angles[i] + part * (standing[i] - start_angles[i])), gain: config.pose_gain }
@@ -199,7 +252,7 @@ impl LimpFallController {
                     return stand;
                 }
                 if retries_used < config.retries {
-                    self.enter(PoseRamp { elapsed_ms: 0, start_angles: *measured, retries_used: retries_used + 1 });
+                    self.ramp(measured, retries_used + 1);
                     return FallAction::Hold { goals: *measured, gain: config.pose_gain };
                 }
                 self.enter(Parked { upright_still_ms: 0 });
@@ -230,8 +283,12 @@ mod tests {
     const DRIVE: FallAction = FallAction::Policy { standing_up: false, restart: false };
     const STAND: FallAction = FallAction::Policy { standing_up: true, restart: false };
 
+    const SAFE: RecoverySafety = RecoverySafety { e_stop: false, servo_fault: false, imu_fresh: true, joints_ok: true };
+    const UNSAFE: [RecoverySafety; 4] =
+        [RecoverySafety { e_stop: true, ..SAFE }, RecoverySafety { servo_fault: true, ..SAFE }, RecoverySafety { imu_fresh: false, ..SAFE }, RecoverySafety { joints_ok: false, ..SAFE }];
+
     fn tick(fall: &mut LimpFallController, gravity: [f32; 3], gyro: [f32; 3]) -> FallAction {
-        fall.tick(gravity, gyro, &LYING, &STANDING, false)
+        fall.tick(SAFE, gravity, gyro, &LYING, &STANDING, false)
     }
 
     fn ticks(fall: &mut LimpFallController, count: usize, gravity: [f32; 3], gyro: [f32; 3]) -> FallAction {
@@ -275,7 +332,7 @@ mod tests {
         let mut fall = LimpFallController::default();
         assert_eq!(ticks(&mut fall, 50, DOWN, [0., 3., 0.]), DRIVE);
         let mut fall = armed();
-        assert!((0..50).all(|_| fall.tick(lean(0.5), [0., 3., 0.], &LYING, &STANDING, true) == DRIVE));
+        assert!((0..50).all(|_| fall.tick(SAFE, lean(0.5), [0., 3., 0.], &LYING, &STANDING, true) == DRIVE));
         assert_eq!(fall.state(), &Disarmed);
     }
 
@@ -290,14 +347,14 @@ mod tests {
     fn it_lies_still_takes_its_pose_and_stands_up() {
         let mut fall = limp();
         // It follows the joints while it moves; a moment's rest is not lying still.
-        assert_eq!(fall.tick(DOWN, [0., 3., 0.], &[0.7; JOINTS], &STANDING, false), FallAction::Hold { goals: [0.7; JOINTS], gain: 50 });
+        assert_eq!(fall.tick(SAFE, DOWN, [0., 3., 0.], &[0.7; JOINTS], &STANDING, false), FallAction::Hold { goals: [0.7; JOINTS], gain: 50 });
         ticks(&mut fall, 9, DOWN, [0.; 3]);
         ticks(&mut fall, 1, DOWN, [0.8, 0.8, 0.]);
         assert_eq!(ticks(&mut fall, 9, DOWN, [0.5, 0.5, 0.]), FallAction::Hold { goals: LYING, gain: 50 });
         assert_eq!(tick(&mut fall, DOWN, [0.; 3]), FallAction::Hold { goals: LYING, gain: 160 });
         // 600 ms in a straight line, from where it lay whatever the joints do meanwhile.
         for step in 1..=30 {
-            let FallAction::Hold { goals, gain: 160 } = fall.tick(DOWN, [0.; 3], &[9.; JOINTS], &STANDING, false) else { panic!("{step}") };
+            let FallAction::Hold { goals, gain: 160 } = fall.tick(SAFE, DOWN, [0.; 3], &[9.; JOINTS], &STANDING, false) else { panic!("{step}") };
             assert!(goals.iter().all(|goal| (goal - (-0.2 + 0.6 * step as f32 / 30.)).abs() < 1e-6), "{step}: {goals:?}");
         }
         assert_eq!(tick(&mut fall, DOWN, [0.; 3]), FallAction::Policy { standing_up: true, restart: true });
@@ -319,7 +376,7 @@ mod tests {
     #[test]
     fn it_tries_four_times_then_parks_until_it_is_put_up() {
         let mut fall = LimpFallController::default();
-        fall.stand_up(&LYING);
+        assert!(fall.stand_up(SAFE, &LYING));
         for used in 0..=3 {
             assert!(matches!(*fall.state(), PoseRamp { retries_used, .. } if retries_used == used), "{:?}", fall.state());
             ticks(&mut fall, 31, DOWN, [0.; 3]);
@@ -337,15 +394,104 @@ mod tests {
         assert_eq!(fall.state(), &Armed);
     }
 
+    /// One in every state, by the way there.
+    fn in_every_state() -> [LimpFallController; 6] {
+        let [mut ramp, mut parked] = [LimpFallController::default(); 2];
+        assert!(ramp.stand_up(SAFE, &LYING));
+        let mut watch = ramp;
+        ticks(&mut watch, 31, DOWN, [0.; 3]);
+        assert!(matches!(watch.state(), StandUpWatch { .. }));
+        parked.enter(Parked { upright_still_ms: 0 });
+        [LimpFallController::default(), armed(), limp(), ramp, watch, parked]
+    }
+
     #[test]
-    fn readings_that_are_no_numbers_move_nothing_on() {
+    fn what_is_not_safe_stops_it_in_every_state() {
         let nan = [f32::NAN; 3];
-        let mut fall = armed();
-        assert_eq!(ticks(&mut fall, 50, nan, nan), DRIVE);
-        let mut fall = LimpFallController::default();
-        fall.enter(Parked { upright_still_ms: 0 });
-        ticks(&mut fall, 100, nan, [0.; 3]);
-        ticks(&mut fall, 100, UP, nan);
-        assert_eq!(fall.state(), &Parked { upright_still_ms: 0 });
+        for before in in_every_state() {
+            for on_purpose in [false, true] {
+                for safety in UNSAFE {
+                    let mut fall = before;
+                    assert_eq!(fall.tick(safety, UP, [0.; 3], &LYING, &STANDING, on_purpose), FallAction::Stop, "{safety:?} {before:?}");
+                    // Nothing but being asked starts it again: not all being well, nor being put up.
+                    assert_eq!(ticks(&mut fall, 200, UP, [0.; 3]), FallAction::Stop);
+                    fall.disarm();
+                    assert_eq!(tick(&mut fall, UP, [0.; 3]), FallAction::Stop);
+                }
+                for (gravity, gyro, joint) in [(nan, [0.; 3], 0.), (UP, nan, 0.), (UP, [0.; 3], f32::NAN)] {
+                    let mut fall = before;
+                    assert_eq!(fall.tick(SAFE, gravity, gyro, &[joint; JOINTS], &STANDING, on_purpose), FallAction::Stop);
+                    assert_eq!(fall.state(), &Stopped);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn it_does_not_stand_up_while_that_is_not_safe() {
+        let mut stopped = armed();
+        assert_eq!(stopped.tick(UNSAFE[0], UP, [0.; 3], &LYING, &STANDING, false), FallAction::Stop);
+        for before in in_every_state().into_iter().chain([stopped]) {
+            for safety in UNSAFE {
+                let mut fall = before;
+                assert!(!fall.stand_up(safety, &LYING), "{safety:?}");
+                assert_eq!((fall.state(), fall.held_ms), (before.state(), before.held_ms), "refused, it is as it was");
+            }
+            let mut fall = before;
+            assert!(!fall.stand_up(SAFE, &[f32::NAN; JOINTS]));
+            assert!(fall.stand_up(SAFE, &LYING));
+            assert_eq!(fall.state(), &PoseRamp { elapsed_ms: 0, start_angles: LYING, retries_used: 0 });
+        }
+    }
+
+    #[test]
+    fn old_readings_neither_unpark_it_nor_end_the_limp() {
+        let stale = RecoverySafety { imu_fresh: false, ..SAFE };
+        let mut fall = in_every_state()[5];
+        for _ in 0..50 {
+            assert_eq!(fall.tick(stale, UP, [0.; 3], &LYING, &STANDING, false), FallAction::Stop);
+        }
+        assert_eq!(fall.state(), &Stopped);
+        let mut fall = limp();
+        for _ in 0..80 {
+            assert_eq!(fall.tick(stale, DOWN, [0., 3., 0.], &LYING, &STANDING, false), FallAction::Stop);
+        }
+        assert_eq!(fall.state(), &Stopped);
+    }
+
+    #[test]
+    fn safety_goes_by_age_numbers_and_answers() {
+        let now = 1_000_000;
+        let imu = ImuSample { orientation_us: Some(now), gyro_us: Some(now), ..Default::default() };
+        let joints = [Some(JointReading::default()); JOINTS];
+        let safety = |imu: ImuSample, joints: &[_; JOINTS]| RecoverySafety::new(now, &imu, joints, false, false);
+        assert_eq!(safety(imu, &joints), SAFE);
+        assert_eq!(safety(ImuSample { gyro_us: Some(now - 40_000), ..imu }, &joints), SAFE);
+        let old = [Some(now - 40_001), Some(now + 40_001), None];
+        let bad = old.iter().flat_map(|&at| [ImuSample { orientation_us: at, ..imu }, ImuSample { gyro_us: at, ..imu }]);
+        for imu in bad.chain([ImuSample { quat_wxyz: [0.; 4], ..imu }, ImuSample { gyro_rad_s: [0., f32::INFINITY, 0.], ..imu }]) {
+            assert_eq!(safety(imu, &joints), RecoverySafety { imu_fresh: false, ..SAFE }, "{imu:?}");
+        }
+        for broken in [None, Some(JointReading { alert: true, ..Default::default() })] {
+            let mut joints = joints;
+            joints[JOINTS - 1] = broken;
+            assert_eq!(safety(imu, &joints), RecoverySafety { joints_ok: false, ..SAFE });
+        }
+        assert_eq!(RecoverySafety::new(now, &imu, &joints, true, true), RecoverySafety { e_stop: true, servo_fault: true, ..SAFE });
+    }
+
+    #[test]
+    fn a_ramp_of_any_length_ends_in_the_standing_pose() {
+        for (pose_ms, steps) in [(0, 0), (10, 1), (610, 31), (u16::MAX, 3277)] {
+            let mut fall = LimpFallController::new(FallRecoveryConfig { pose_ms, ..Default::default() });
+            assert!(fall.stand_up(SAFE, &LYING));
+            let mut last = LYING;
+            for step in 0..steps {
+                let FallAction::Hold { goals, gain: 160 } = tick(&mut fall, DOWN, [0.; 3]) else { panic!("{pose_ms}: {step}") };
+                last = goals;
+            }
+            assert!(steps == 0 || last.iter().zip(STANDING).all(|(goal, home)| (goal - home).abs() < 1e-6), "{pose_ms}: {last:?}");
+            assert_eq!(tick(&mut fall, DOWN, [0.; 3]), FallAction::Policy { standing_up: true, restart: true }, "{pose_ms}");
+        }
     }
 }

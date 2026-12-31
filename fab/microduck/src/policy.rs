@@ -33,6 +33,8 @@ pub enum PolicyError {
     NonFinite(String),
     /// The compiled weights are larger than the file: one tensor used over and over.
     Amplified,
+    /// This field of the metadata is there, but does not read as what it should be.
+    Metadata(&'static str),
     /// `eval` was given a slice or scratch of the wrong size.
     BufferSize { expected: usize, got: usize },
     /// An observation or an output is NaN or infinite; the action must not be used.
@@ -53,6 +55,7 @@ impl fmt::Display for PolicyError {
             Self::UnknownWidth => write!(f, "nothing in the graph says how wide its input is"),
             Self::NonFinite(name) => write!(f, "{name} holds a NaN or infinite value"),
             Self::Amplified => write!(f, "the graph reuses its tensors into more weights than the file holds"),
+            Self::Metadata(field) => write!(f, "the ONNX file's {field} cannot be read"),
             Self::BufferSize { expected, got } => write!(f, "buffer of {got} values where {expected} are needed"),
             Self::NonFiniteValue { output, index } => write!(f, "{} {index} is not finite", if *output { "output" } else { "observation" }),
         }
@@ -409,8 +412,8 @@ enum Layer {
     Clip { low: f32, high: f32 },
 }
 
-/// What the exporter wrote about the policy beside its graph. A field the file does not have, or that
-/// does not read as what it should be, is empty: whoever needs it checks it.
+/// What the exporter wrote about the policy beside its graph. A field the file does not have, or has
+/// nothing in, is empty: whoever needs it checks it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PolicyMetadata {
     /// The joints in the order of the policy's actions and joint observations.
@@ -422,6 +425,10 @@ pub struct PolicyMetadata {
     pub action_scale: Option<f32>,
 }
 
+/// The most entries one metadata list may have: many times what a duck has joints. A name of one byte
+/// takes over twenty in memory.
+const MOST_LISTED: usize = 64;
+
 impl PolicyMetadata {
     /// Reads `ModelProto.metadata_props` (14): messages of a key (1) and a value (2).
     fn read(model: &[u8]) -> Result<Self, PolicyError> {
@@ -429,16 +436,24 @@ impl PolicyMetadata {
         let mut wire = Wire::new(model);
         while let Some((number, field)) = wire.next()? {
             let (14, Field::Bytes(entry)) = (number, field) else { continue };
-            let part = |wanted| last_message(entry, wanted).ok().flatten().and_then(|bytes| std::str::from_utf8(bytes).ok());
-            let (Some(key), Some(value)) = (part(1), part(2)) else { continue };
-            let names = || value.split(',').map(|name| name.trim().to_owned()).filter(|name| !name.is_empty()).collect();
+            const FIELDS: [&str; 5] = ["joint_names", "default_joint_pos", "observation_names", "command_names", "action_scale"];
+            let key = last_message(entry, 1)?.unwrap_or_default();
+            // Exporters write much else, which is none of a policy's business.
+            let Some(field) = FIELDS.into_iter().find(|field| field.as_bytes() == key) else { continue };
+            let malformed = || PolicyError::Metadata(field);
+            let value = std::str::from_utf8(last_message(entry, 2)?.unwrap_or_default()).map_err(|_| malformed())?.trim();
+            let list = || value.split(',').filter(|_| !value.is_empty());
+            if value.bytes().filter(|&byte| byte == b',').count() >= MOST_LISTED {
+                return Err(malformed());
+            }
+            let names = || list().map(|name| Some(name.trim()).filter(|name| !name.is_empty()).map(str::to_owned)).collect::<Option<Vec<_>>>().ok_or_else(malformed);
             let number = |text: &str| text.trim().parse().ok().filter(|v: &f32| v.is_finite());
-            match key {
-                "joint_names" => out.joint_names = names(),
-                "observation_names" => out.observation_names = names(),
-                "command_names" => out.command_names = names(),
-                "default_joint_pos" => out.default_joint_pos = value.split(',').map(number).collect::<Option<_>>().unwrap_or_default(),
-                "action_scale" => out.action_scale = number(value),
+            match field {
+                "joint_names" => out.joint_names = names()?,
+                "observation_names" => out.observation_names = names()?,
+                "command_names" => out.command_names = names()?,
+                "default_joint_pos" => out.default_joint_pos = list().map(number).collect::<Option<_>>().ok_or_else(malformed)?,
+                "action_scale" => out.action_scale = Some(number(value).ok_or_else(malformed)?),
                 _ => {}
             }
         }
@@ -683,7 +698,8 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
 
 impl MlpPolicy {
     /// Reads and compiles an ONNX file. The bytes are untrusted: every size is checked against the
-    /// data it describes, and the policy takes no more than four times the file's memory.
+    /// data it describes, and the policy takes no more than four times the file's memory, and a few KB for
+    /// its metadata's lists.
     pub fn from_onnx(bytes: &[u8]) -> Result<Self, PolicyError> {
         let graph = Graph::read(bytes)?;
         let ([input], [output]) = (graph.inputs.as_slice(), graph.outputs.as_slice()) else {
@@ -1045,7 +1061,7 @@ mod tests {
     }
 
     #[test]
-    fn metadata_is_read_and_never_stops_a_policy() {
+    fn metadata_is_read_or_refused() {
         let plain = elu_network(&[4, 6, 2], 1.);
         assert_eq!(MlpPolicy::from_onnx(&plain).unwrap().metadata(), &PolicyMetadata::default());
         let entries = [("joint_names", "left_knee, neck_pitch"), ("default_joint_pos", "-0.087,0.349"), ("observation_names", "base_ang_vel,actions"), ("command_names", "twist"), ("action_scale", "0.9"), ("run_path", "None")];
@@ -1059,11 +1075,25 @@ mod tests {
             action_scale: Some(0.9),
         };
         assert_eq!(policy.metadata(), &expected);
-        // Nonsense is left out, all of a list or none of it.
-        let mut odd = with_metadata(plain, &[("default_joint_pos", "0.1,NaN"), ("action_scale", "big"), ("joint_names", "")]);
-        bytes(14, &[0x0a, 0x01, 0xff, 0x12, 0x00], &mut odd);
-        bytes(14, &[0x0a, 0x7f], &mut odd);
-        assert_eq!(MlpPolicy::from_onnx(&odd).unwrap().metadata(), &PolicyMetadata::default());
+        let load = |entries: &[(&str, &str)]| MlpPolicy::from_onnx(&with_metadata(plain.clone(), entries)).map(|policy| policy.metadata().clone());
+        // What is not there is empty, as are fields with nothing in them; others' fields may say anything.
+        assert_eq!(load(&[("joint_names", ""), ("default_joint_pos", " "), ("notes", "a,,NaN")]), Ok(PolicyMetadata::default()));
+        // What is there and makes no sense is not taken for what is not there.
+        let long = "a,".repeat(5000);
+        for (field, value) in [("default_joint_pos", "0.1,NaN"), ("default_joint_pos", "0.1,"), ("action_scale", "big"), ("action_scale", ""), ("joint_names", "a,,b"), ("command_names", &long)] {
+            assert_eq!(load(&[(field, value)]), Err(PolicyError::Metadata(field)), "{field}: {value:.9}");
+        }
+        let full = vec!["a"; MOST_LISTED].join(",");
+        assert_eq!(load(&[("observation_names", &full)]).unwrap().observation_names.len(), MOST_LISTED);
+        assert_eq!(load(&[("observation_names", &(full + ",a"))]), Err(PolicyError::Metadata("observation_names")));
+        let broken = |entry: &[u8]| {
+            let mut model = plain.clone();
+            bytes(14, entry, &mut model);
+            MlpPolicy::from_onnx(&model).map(|_| ())
+        };
+        assert_eq!(broken(&[0x0a, 0x01, 0xff, 0x12, 0x00]), Ok(()), "another's key, in no known letters");
+        assert!(matches!(broken(&[0x0a, 0x7f]), Err(PolicyError::Wire { .. })));
+        assert_eq!(broken(&[&[0x0a, 12][..], b"action_scale", &[0x12, 1, 0xff]].concat()), Err(PolicyError::Metadata("action_scale")));
     }
 
     #[test]

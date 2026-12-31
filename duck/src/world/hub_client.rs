@@ -45,6 +45,8 @@ const ANCHORS: usize = 6;
 /// takes its time. After that the lane is free for a newer picture.
 const ADMISSION: Duration = Duration::from_secs(20);
 const ANSWER: Duration = Duration::from_secs(120);
+/// No answer's picture has more pixels than this: one of 4K.
+const MOST_PIXELS: usize = 3840 * 2160;
 /// Nobody is farther away than this, m.
 const FARTHEST: f32 = 50.;
 /// The fewest keyframes worth solving together.
@@ -297,6 +299,9 @@ fn check_grey(png: &[u8], lens: &Lens) -> Result<bool, String> {
     let head = png.strip_prefix(BEGINS).and_then(|rest| rest.first_chunk::<10>()).ok_or("the answer is no PNG")?;
     let [w0, w1, w2, w3, h0, h1, h2, h3, depth, colour] = *head;
     let (width, height) = (u32::from_be_bytes([w0, w1, w2, w3]), u32::from_be_bytes([h0, h1, h2, h3]));
+    if (width as usize).checked_mul(height as usize).is_none_or(|pixels| pixels > MOST_PIXELS) {
+        return Err(format!("the answer is {width}×{height}, more than {MOST_PIXELS} pixels"));
+    }
     if (width as usize, height as usize) != (lens.width, lens.height) {
         return Err(format!("the answer is {width}×{height}, not the picture's {}×{}", lens.width, lens.height));
     }
@@ -663,8 +668,9 @@ impl Perception {
 
     /// Another duck, another room.
     pub fn start_over(&mut self) {
-        // Their threads are still busy with the old one's questions.
-        *self = Self { lanes: self.lanes, session_gen: self.session_gen + 1, anchored: self.anchored, now: self.now, ..Self::default() };
+        // Their threads are still busy with the old one's questions. How those went says nothing about this one.
+        let lanes = self.lanes.map(|LaneState { is_busy, .. }| LaneState { is_busy, ..LaneState::default() });
+        *self = Self { lanes, session_gen: self.session_gen + 1, anchored: self.anchored, now: self.now, ..Self::default() };
     }
 
     /// The lanes whose last question was answered, a bit for each.
@@ -807,5 +813,40 @@ fn serve(hub: &dyn VisionHub, jobs: Receiver<Job>, tell: Sender<Answer>, quit: &
             return;
         }
         SignalToUI::set_ui_signal();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_picture_beyond_4k_is_decoded() {
+        let check = |width: u32, height: u32| {
+            let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+            [width, height].iter().for_each(|side| png.extend(side.to_be_bytes()));
+            png.extend([8, 0]);
+            check_grey(&png, &Lens::of_field(width as usize, height as usize, 52.))
+        };
+        assert_eq!((check(3840, 2160), check(2160, 3840)), (Ok(false), Ok(false)));
+        for (width, height) in [(3840, 2161), (3841, 2160), (u32::MAX, 1), (u32::MAX, u32::MAX)] {
+            assert!(check(width, height).unwrap_err().contains("pixels"), "{width}×{height}");
+        }
+    }
+
+    #[test]
+    fn another_room_starts_without_the_failures_of_the_last() {
+        let mut perception = Perception { now: 50., ..Perception::default() };
+        perception.lanes = [LaneState { is_busy: false, has_answered: true, asked: Some(49.), failures: 6 }; LANES];
+        perception.lanes[Lane::Views as usize].is_busy = true;
+        assert!(!perception.is_free(Lane::Depth, 0.) && perception.answered() == 0b1111);
+        perception.start_over();
+        assert_eq!(perception.answered(), 0);
+        for (lane, _) in Lane::ALL {
+            let state = perception.lanes[lane as usize];
+            assert_eq!((state.failures, state.asked), (0, None));
+            // Its thread still has the old question.
+            assert_eq!(perception.is_free(lane, 9.), lane != Lane::Views);
+        }
     }
 }

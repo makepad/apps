@@ -98,6 +98,8 @@ pub struct WorldEntity {
     pub kind: EntityKind,
     pub confidence: f32,
     pub center: Point,
+    /// Its middle as the newest picture alone shows it.
+    pub last_center: Point,
     /// The box around it, along the world's axes.
     pub low: Point,
     pub high: Point,
@@ -114,6 +116,12 @@ const _: () = assert!(size_of::<WorldEntity>() <= 144 && !std::mem::needs_drop::
 impl WorldEntity {
     pub fn floor(&self) -> [f32; 2] {
         let [x, y, _] = self.torso.unwrap_or(self.center);
+        [x, y]
+    }
+
+    /// The same by the newest picture alone, for what has no trunk.
+    pub fn floor_at_last(&self) -> [f32; 2] {
+        let [x, y, _] = self.last_center;
         [x, y]
     }
 
@@ -274,6 +282,7 @@ impl EntityGraph {
                 let share = if has_moved { 0.85 } else { (1. / (entity.observations as f32 + 1.)).max(0.25) };
                 let blend = |a: Point, b: Point| add(a, scale(sub(b, a), share));
                 (entity.center, entity.low, entity.high) = (blend(entity.center, center), blend(entity.low, bounds.0), blend(entity.high, bounds.1));
+                entity.last_center = center;
                 // The body model alone knows where the head is. What only the segmenter saw takes it along.
                 let shift = sub(entity.center, entity.torso.unwrap_or(entity.center));
                 entity.head = head.or_else(|| entity.head.map(|p| [p[0] + shift[0], p[1] + shift[1], p[2]]));
@@ -296,7 +305,7 @@ impl EntityGraph {
             self.last_id += 1;
             met |= 1 << self.entities.len();
             self.entities.push(WorldEntity {
-                id: self.last_id, label: sighting.label, kind: sighting.kind, confidence: 0.7 * sighting.score, center,
+                id: self.last_id, label: sighting.label, kind: sighting.kind, confidence: 0.7 * sighting.score, center, last_center: center,
                 low: bounds.0, high: bounds.1, rgb: sighting.rgb, observations: 1, last_seen_s: at, head, torso, anchor,
             });
         }
@@ -323,7 +332,7 @@ impl EntityGraph {
             let half = if entity.kind == EntityKind::Ball { half } else { step.delta.rot.map(|row| dot(row.map(f32::abs), half)) };
             let middle = step.apply(scale(add(entity.low, entity.high), 0.5));
             (entity.low, entity.high) = (sub(middle, half), add(middle, half));
-            for p in [&mut entity.center].into_iter().chain(&mut entity.head).chain(&mut entity.torso) {
+            for p in [&mut entity.center, &mut entity.last_center].into_iter().chain(&mut entity.head).chain(&mut entity.torso) {
                 *p = step.apply(*p);
             }
         }

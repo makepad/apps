@@ -641,11 +641,18 @@ pub struct WorldEngine {
     /// Counts the [`Order::StartOver`]s, as [`World::robot`] does on the other side.
     robot: u32,
     session: Option<(DuckSource, u32)>,
+    /// The time of the newest word that counted, and when it came.
+    heard: (f64, Instant),
 }
 
 impl WorldEngine {
     pub fn new(config: WorldConfig) -> Self {
-        Self { map: DuckWorldMap::new(config), navigator: Navigator::default(), perception: Perception::default(), errand: 0, robot: 0, session: None }
+        Self { map: DuckWorldMap::new(config), navigator: Navigator::default(), perception: Perception::default(), errand: 0, robot: 0, session: None, heard: (0., Instant::now()) }
+    }
+
+    /// The duck's own clock, which goes on between two of its words.
+    pub fn now(&self) -> f64 {
+        self.heard.0 + self.heard.1.elapsed().as_secs_f64()
     }
 
     pub fn sense(&mut self, sensed: &Sensed) {
@@ -657,8 +664,12 @@ impl WorldEngine {
         if self.session.is_some_and(|before| before != session) {
             // Another duck, or one that was switched off meanwhile: its odometry begins somewhere else.
             self.start_over();
+        } else if self.session.is_some() && sensed.at < self.map.at {
+            // Something newer is known already.
+            return;
         }
         self.session = Some(session);
+        self.heard = (sensed.at, Instant::now());
         self.navigator.limits = costmap::Gait::of(sensed.source);
         self.map.sense(sensed);
     }
@@ -809,17 +820,11 @@ impl Drop for World {
 }
 
 fn run(mut engine: WorldEngine, mut inputs: Consumer<Input>, mut workers: HubWorkers, mut snapshots: Writer<WorldSnapshot>, mut overlays: Writer<WorldOverlayMesh>, quit: &AtomicBool) {
-    let began = Instant::now();
-    let (mut jobs, mut next, mut step) = (Vec::new(), began, 0u32);
-    // The duck's own clock goes on between two of its snapshots.
-    let mut heard = (0., began);
+    let (mut jobs, mut next, mut step) = (Vec::new(), Instant::now(), 0u32);
     while !quit.load(Ordering::Acquire) {
         while let Some(input) = inputs.pop() {
             match input {
-                Input::Sensed(sensed) => {
-                    heard = (sensed.at, Instant::now());
-                    engine.sense(&sensed);
-                }
+                Input::Sensed(sensed) => engine.sense(&sensed),
                 Input::Shot(shot) => engine.see(shot),
                 Input::Order(order) => engine.order(order),
             }
@@ -827,7 +832,7 @@ fn run(mut engine: WorldEngine, mut inputs: Consumer<Input>, mut workers: HubWor
         while let Some(answer) = workers.take() {
             engine.learn(answer);
         }
-        engine.tick(heard.0 + heard.1.elapsed().as_secs_f64(), &mut jobs);
+        engine.tick(engine.now(), &mut jobs);
         for job in jobs.drain(..) {
             if let Err(refused) = workers.send(job) {
                 engine.learn(refused);

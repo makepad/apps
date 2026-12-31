@@ -726,7 +726,7 @@ impl Piece {
             }
         }
         // Ties in end-point order, back side first: the list is built so and the sort is stable.
-        list.sort_by(|a, b| b.0.total_cmp(&a.0));
+        list.sort_by(costliest_first);
         for (_, e, side) in list {
             if !self.ends[e].used {
                 self.take(e, side);
@@ -770,7 +770,7 @@ impl Piece {
                 }
             }
         }
-        list.sort_by(|a, b| b.0.total_cmp(&a.0));
+        list.sort_by(costliest_first);
         for (cost, e, side) in list {
             if self.can_take(e, side) && (self.chain(e) != self.chain(self.nb(e, side)) || cost > 2.0 * self.lf) {
                 self.take(e, side);
@@ -996,6 +996,11 @@ fn band_walk(pts: &[P], band: (f64, f64)) -> Vec<Vec<P>> {
         out.push(piece);
     }
     out
+}
+
+/// `(cost, end, side)`, the costliest first.
+fn costliest_first<E, S>(a: &(f64, E, S), b: &(f64, E, S)) -> std::cmp::Ordering {
+    b.0.total_cmp(&a.0)
 }
 
 #[cfg(test)]

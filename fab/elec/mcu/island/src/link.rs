@@ -1,5 +1,5 @@
 use crate::{audit, audit::{SectionId, SymbolId, Value, ValueBase}, class::Class,
-    elf::SymbolSection, image::Fnv, import_map::ImportClass, patch, resolve::Resolver,
+    elf::{Rela, Section, SymbolSection}, image::Fnv, import_map::ImportClass, patch, resolve::Resolver,
     u32le, Archive, Audit, Error, Glue, GlueRegion, Header, ImportMap, Location, Segment, SegmentKind, crc32};
 use std::{collections::{BTreeMap, BTreeSet}, fmt::Write, path::Path};
 
@@ -194,7 +194,15 @@ struct Addresses {
     imports: BTreeMap<String, u32>,
 }
 
+/// The kept section `id`.
+fn section(audit: &Audit, id: SectionId) -> &Section { &audit.objects[id.object].sections[id.section] }
+
+// Each part places through these two, so the map code is built once.
 impl Addresses {
+    fn put_section(&mut self, id: SectionId, placed: Placed) { self.sections.insert(id, placed); }
+
+    fn put_import(&mut self, name: &str, address: u32) { self.imports.insert(name.to_owned(), address); }
+
     fn value(&self, value: Value, symbol: &str, at: &Location) -> Result<u32, Error> {
         let base = match value.base {
             ValueBase::Section(id) => self.sections.get(&id).map(|p| p.address),
@@ -224,26 +232,11 @@ fn count(value: usize, what: &str) -> Result<u32, Error> {
     u32::try_from(value).map_err(|_| location(what).error(format!("{what} count exceeds u32")))
 }
 
-/// Audit first, then place and patch only reached sections. Failed audits return
-/// all their diagnostics in Error.message, with the first failure's location.
-/// Each segment spans its whole region group, including zero alignment padding.
-/// Metadata precedes TEXT and is not itself a loadable segment. Zero-size
-/// sections have map addresses but do not extend segments. IRAM uses the
-/// instruction alias of its window offset. Glue order is the caller's order
-/// within each glue region.
-pub fn link(archives: &[Archive<'_>], roots: &[String], map: &ImportMap, glue: &[Glue], layout: &IslandLayout) -> Result<Island, Error> {
-    // Glue targets are reach roots only; entries and the ABI hash use roots.
-    let mut reach_roots = roots.to_vec();
-    for object in glue {
-        object.validate().map_err(|message| location(&object.name).error(message))?;
-        reach_roots.extend(object.relocations.iter().filter(|r| !map.entries.contains_key(&r.symbol))
-            .map(|r| r.symbol.clone()));
-    }
-    let audit = audit(archives, &reach_roots, Some(map))?;
-    let resolver = Resolver::new(&audit.objects)?;
-    let mut glue_targets = BTreeMap::new();
-    // Check before placement, and before reporting an undefined reach root, so
-    // every forbidden glue target is diagnosed at its object and word offset.
+/// Each glue relocation's value, by object name and word offset. Checked before placement, and
+/// before an undefined reach root is reported, so every forbidden glue target is diagnosed at its
+/// object and word offset.
+fn glue_targets<'a>(glue: &'a [Glue], audit: &Audit, resolver: &Resolver<'_>, map: &ImportMap) -> Result<BTreeMap<(&'a str, u32), Value>, Error> {
+    let mut targets = BTreeMap::new();
     for object in glue {
         let mut offsets = BTreeSet::new();
         for relocation in &object.relocations {
@@ -254,37 +247,44 @@ pub fn link(archives: &[Archive<'_>], roots: &[String], map: &ImportMap, glue: &
                 return Err(fail("reloc offset is past the end"));
             }
             if !offsets.insert(relocation.offset) { return Err(fail("duplicate reloc offset")); }
-            // Selected definitions take precedence over imports, as in pack relocations.
-            let value = if let Some(definition) = resolver.globals.get(&relocation.symbol) {
-                match resolver.symbol(definition.id).shndx {
-                    SymbolSection::Section(section) => {
-                        if !audit.kept.contains(&SectionId { object: definition.id.object, section }) {
-                            return Err(fail("pack definition is not in a kept section"));
-                        }
-                    }
-                    SymbolSection::Common => {
-                        if !audit.commons.iter().any(|c| c.symbol == definition.id) {
-                            return Err(fail("pack definition is not a selected COMMON"));
-                        }
-                    }
-                    SymbolSection::Abs => return Err(fail("glue may not reach an absolute (SHN_ABS) symbol")),
-                    SymbolSection::Undef => return Err(fail("undefined symbol")),
-                }
-                resolver.value(definition.id, 0)
-            } else {
-                match map.entries.get(&relocation.symbol) {
-                    Some(ImportClass::Gate(_) | ImportClass::Glue) => Value { base: ValueBase::Import(relocation.symbol.clone()), offset: 0 },
-                    Some(ImportClass::Rom(_)) => return Err(fail("glue may not reach the ROM")),
-                    Some(ImportClass::WeakAbsent) => return Err(fail("glue may not reach a weak-absent import")),
-                    None => return Err(fail("undefined symbol")),
-                }
-            };
-            glue_targets.insert((object.name.as_str(), relocation.offset), value);
+            let value = glue_value(&relocation.symbol, audit, resolver, map).map_err(fail)?;
+            targets.insert((object.name.as_str(), relocation.offset), value);
         }
     }
-    if let Some(first) = audit.failures.first() {
-        return Err(first.location.error(format!("audit failed:\n{}", audit.failures.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"))));
+    Ok(targets)
+}
+
+/// What a glue relocation against `symbol` reaches: a selected definition before an import, as in
+/// pack relocations.
+fn glue_value(symbol: &str, audit: &Audit, resolver: &Resolver<'_>, map: &ImportMap) -> Result<Value, &'static str> {
+    if let Some(definition) = resolver.globals.get(symbol) {
+        match resolver.symbol(definition.id).shndx {
+            SymbolSection::Section(section) => {
+                if !audit.kept.contains(&SectionId { object: definition.id.object, section }) {
+                    return Err("pack definition is not in a kept section");
+                }
+            }
+            SymbolSection::Common => {
+                if !audit.commons.iter().any(|c| c.symbol == definition.id) {
+                    return Err("pack definition is not a selected COMMON");
+                }
+            }
+            SymbolSection::Abs => return Err("glue may not reach an absolute (SHN_ABS) symbol"),
+            SymbolSection::Undef => return Err("undefined symbol"),
+        }
+        Ok(resolver.value(definition.id, 0))
+    } else {
+        match map.entries.get(symbol) {
+            Some(ImportClass::Gate(_) | ImportClass::Glue) => Ok(Value { base: ValueBase::Import(symbol.to_owned()), offset: 0 }),
+            Some(ImportClass::Rom(_)) => Err("glue may not reach the ROM"),
+            Some(ImportClass::WeakAbsent) => Err("glue may not reach a weak-absent import"),
+            None => Err("undefined symbol"),
+        }
     }
+}
+
+/// The map's gates by index: 0 up, none missing.
+fn gate_table(map: &ImportMap) -> Result<BTreeMap<u32, &str>, Error> {
     let mut gates = BTreeMap::new();
     for (name, class) in &map.entries {
         if name.is_empty() || name.chars().any(char::is_control) {
@@ -299,10 +299,11 @@ pub fn link(archives: &[Archive<'_>], roots: &[String], map: &ImportMap, glue: &
     for (expected, index) in gates.keys().enumerate() {
         if *index != expected as u32 { return Err(location("gates").error(format!("missing gate index {expected}"))); }
     }
-    let gate_count = count(gates.len(), "gate")?;
-    if layout.window.start % 16 != 0 || layout.window_exec % 16 != 0 {
-        return Err(location("WINDOW").error("window and window_exec must be 16-byte aligned"));
-    }
+    Ok(gates)
+}
+
+/// Glue objects and the map's glue entries match one to one, and each object is well formed.
+fn check_glue(glue: &[Glue], map: &ImportMap) -> Result<(), Error> {
     let mut glue_names = BTreeMap::new();
     for object in glue {
         let at = location(&object.name);
@@ -320,6 +321,197 @@ pub fn link(archives: &[Archive<'_>], roots: &[String], map: &ImportMap, glue: &
             return Err(location(name).error(format!("missing glue object {name}")));
         }
     }
+    Ok(())
+}
+
+/// The image being written and the rows of its symbol map.
+struct Output {
+    image: Vec<u8>,
+    rows: Vec<MapRow>,
+    /// File offsets of the initial IRAM and DATA images.
+    iram_file: u32,
+    data_file: u32,
+}
+
+impl Output {
+    /// Copies the placed sections in. Returns the executable regions in address order.
+    fn write_sections(&mut self, audit: &Audit, addresses: &Addresses) -> Result<Vec<Region>, Error> {
+        let mut code = Vec::new();
+        for (id, placed) in &addresses.sections {
+            let object = &audit.objects[id.object];
+            let section = &object.sections[id.section];
+            let at = object.location(id.section);
+            if matches!(section.class, Class::Text | Class::Iram) && section.size != 0 {
+                code.push(Region { start: placed.address, bytes: section.size });
+            }
+            if section.size != 0 && section.class != Class::Bss {
+                let file = placed.file(self.iram_file, self.data_file).ok_or_else(|| at.error("linker bug: missing initial image"))?;
+                put(&mut self.image, file, &section.data, &at)?;
+            }
+            self.rows.push(MapRow { address: placed.address, size: section.size, kind: class_name(section.class), function: false, name: section.name.clone(), at });
+        }
+        code.sort_by_key(|r| r.start);
+        Ok(code)
+    }
+
+    fn write_glue(&mut self, placements: &[(&Glue, Placed)], targets: &BTreeMap<(&str, u32), Value>, addresses: &Addresses) -> Result<(), Error> {
+        for (object, placed) in placements {
+            let at = location(&object.name);
+            if object.region != GlueRegion::Bss && !object.bytes.is_empty() {
+                let file = placed.file(self.iram_file, self.data_file).ok_or_else(|| at.error("linker bug: missing glue image"))?;
+                put(&mut self.image, file, &object.bytes, &at)?;
+                for relocation in &object.relocations {
+                    let at = at.at(relocation.offset);
+                    let target = addresses.value(targets[&(object.name.as_str(), relocation.offset)].clone(), &relocation.symbol, &at)?;
+                    let word = if object.region == GlueRegion::Text {
+                        target.wrapping_add(u32le(&object.bytes, relocation.offset as usize, &at)?)
+                    } else { target };
+                    let file = file.checked_add(relocation.offset).ok_or_else(|| at.error("glue relocation image offset overflow"))?;
+                    put(&mut self.image, file, &word.to_le_bytes(), &at)?;
+                }
+            }
+            self.rows.push(MapRow { address: placed.address, size: object.bytes.len() as u32, kind: "GLUE", function: object.region == GlueRegion::Text, name: object.name.clone(), at });
+        }
+        Ok(())
+    }
+
+    /// Patches the relocations of every kept section.
+    fn relocate_sections(&mut self, audit: &Audit, resolver: &Resolver<'_>, addresses: &Addresses) -> Result<(), Error> {
+        for id in &audit.kept {
+            let object = &audit.objects[id.object];
+            let placed = addresses.sections.get(id).ok_or_else(|| object.location(id.section).error("linker bug: kept section not placed"))?;
+            for relocation in object.relocations.get(&id.section).into_iter().flatten() {
+                if relocation.kind != 11 { self.relocate(*id, *placed, relocation, audit, resolver, addresses)?; }
+            }
+        }
+        Ok(())
+    }
+
+    fn relocate(&mut self, id: SectionId, placed: Placed, relocation: &Rela, audit: &Audit, resolver: &Resolver<'_>, addresses: &Addresses) -> Result<(), Error> {
+        let object = &audit.objects[id.object];
+        let at = object.location(id.section).at(relocation.offset);
+        let symbol_id = SymbolId { object: id.object, table: relocation.symtab, index: relocation.symbol };
+        let symbol = resolver.symbol(symbol_id);
+        let name = if !symbol.name.is_empty() {
+            symbol.name.as_str()
+        } else if let SymbolSection::Section(section) = symbol.shndx {
+            object.sections[section].name.as_str()
+        } else { "<unnamed-symbol>" };
+        let target = addresses.value(resolver.value(symbol_id, relocation.addend as u32), name, &at)?;
+        let file = placed.file(self.iram_file, self.data_file).and_then(|f| f.checked_add(relocation.offset))
+            .ok_or_else(|| at.error("linker bug: relocation has no image location"))?;
+        match relocation.kind {
+            1 => {
+                let original = u32le(&object.sections[id.section].data, relocation.offset as usize, &at)?;
+                put(&mut self.image, file, &target.wrapping_add(original).to_le_bytes(), &at)?;
+            }
+            20 => {
+                let original = audit.decoded[id.object].instructions.get(&id.section).and_then(|m| m.get(&relocation.offset))
+                    .ok_or_else(|| at.error("linker bug: missing audited instruction"))?;
+                let pc = placed.address.checked_add(relocation.offset).ok_or_else(|| at.error("instruction address overflow"))?;
+                let bits = patch::slot(original, pc, target, name, &at)?;
+                put(&mut self.image, file, &bits.to_le_bytes()[..original.length as usize], &at)?;
+            }
+            _ => return Err(at.error("linker bug: unsupported audited relocation")),
+        }
+        Ok(())
+    }
+}
+
+/// The described objects and functions, by name.
+type Described = (BTreeMap<String, Region>, BTreeMap<String, Region>);
+
+/// Named definitions in placed sections, selected COMMONs and absolute
+/// symbols are described. Unselected global/weak definitions are omitted;
+/// local symbols retain their object identity in the location column.
+fn describe_symbols(audit: &Audit, resolver: &Resolver<'_>, addresses: &Addresses, rows: &mut Vec<MapRow>) -> Described {
+    let mut objects = BTreeMap::new();
+    let mut functions = BTreeMap::new();
+    for (object_index, object) in audit.objects.iter().enumerate() {
+        for (table, symbols) in &object.symbols {
+            for (index, symbol) in symbols.iter().enumerate() {
+                if symbol.name.is_empty() || symbol.shndx == SymbolSection::Undef { continue; }
+                let id = SymbolId { object: object_index, table: *table, index };
+                if resolver.definition(id) != Some(id) { continue; }
+                let (address, class, at) = match symbol.shndx {
+                    SymbolSection::Section(section) => {
+                        let Some(placed) = addresses.sections.get(&SectionId { object: object_index, section }) else { continue; };
+                        (placed.address.wrapping_add(symbol.value), Some(object.sections[section].class), object.location(section))
+                    }
+                    SymbolSection::Common => {
+                        let Some(address) = addresses.commons.get(&id) else { continue; };
+                        (*address, Some(Class::Bss), Location::new(&object.archive, &object.member, "COMMON"))
+                    }
+                    SymbolSection::Abs => (symbol.value, None, Location::new(&object.archive, &object.member, "ABS")),
+                    SymbolSection::Undef => continue,
+                };
+                let function = symbol.kind == 2;
+                if matches!(symbol.bind, 1 | 2) {
+                    let region = Region { start: address, bytes: symbol.size };
+                    if function && matches!(symbol.shndx, SymbolSection::Section(_)) {
+                        functions.insert(symbol.name.clone(), region);
+                    } else if !function && matches!(class, Some(Class::Data | Class::Dram | Class::Bss | Class::Rodata)) {
+                        objects.insert(symbol.name.clone(), region);
+                    }
+                }
+                // Preserve CLASS/FUNC so symbolization prefers a function over overlapping rows.
+                rows.push(MapRow { address, size: symbol.size, kind: class.map_or("ABS", class_name), function, name: symbol.name.clone(), at });
+            }
+        }
+    }
+    (objects, functions)
+}
+
+fn symbol_map(mut rows: Vec<MapRow>) -> String {
+    rows.sort_by(|a, b| (a.address, &a.name).cmp(&(b.address, &b.name)));
+    let mut text = String::new();
+    for row in rows {
+        let function = if row.function { "/FUNC" } else { "" };
+        let _ = writeln!(text, "0x{:08x} {} {}{} {} {}", row.address, row.size, row.kind, function, row.name, row.at);
+    }
+    text
+}
+
+fn pack_hash(archives: &[Archive<'_>]) -> Result<u64, Error> {
+    let mut hash = Fnv::new();
+    for archive in archives {
+        let name = Path::new(archive.name).file_name().and_then(|n| n.to_str())
+            .ok_or_else(|| location("pack hash").error("archive has no UTF-8 file name"))?;
+        hash.add(&count(name.len(), "archive name")?.to_le_bytes());
+        hash.add(name.as_bytes());
+        hash.add(&(archive.data.len() as u64).to_le_bytes());
+        hash.add(archive.data);
+    }
+    Ok(hash.0)
+}
+
+/// Audit first, then place and patch only reached sections. Failed audits return
+/// all their diagnostics in Error.message, with the first failure's location.
+/// Each segment spans its whole region group, including zero alignment padding.
+/// Metadata precedes TEXT and is not itself a loadable segment. Zero-size
+/// sections have map addresses but do not extend segments. IRAM uses the
+/// instruction alias of its window offset. Glue order is the caller's order
+/// within each glue region.
+pub fn link(archives: &[Archive<'_>], roots: &[String], map: &ImportMap, glue: &[Glue], layout: &IslandLayout) -> Result<Island, Error> {
+    // Glue targets are reach roots only; entries and the ABI hash use roots.
+    let mut reach_roots = roots.to_vec();
+    for object in glue {
+        object.validate().map_err(|message| location(&object.name).error(message))?;
+        reach_roots.extend(object.relocations.iter().filter(|r| !map.entries.contains_key(&r.symbol))
+            .map(|r| r.symbol.clone()));
+    }
+    let audit = audit(archives, &reach_roots, Some(map))?;
+    let resolver = Resolver::new(&audit.objects)?;
+    let targets = glue_targets(glue, &audit, &resolver, map)?;
+    if let Some(first) = audit.failures.first() {
+        return Err(first.location.error(format!("audit failed:\n{}", audit.failures.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"))));
+    }
+    let gates = gate_table(map)?;
+    let gate_count = count(gates.len(), "gate")?;
+    if layout.window.start % 16 != 0 || layout.window_exec % 16 != 0 {
+        return Err(location("WINDOW").error("window and window_exec must be 16-byte aligned"));
+    }
+    check_glue(glue, map)?;
     // Even an unreferenced nonempty literal section contradicts this pack contract.
     for object in &audit.objects {
         for (index, section) in object.sections.iter().enumerate() {
@@ -332,41 +524,40 @@ pub fn link(archives: &[Archive<'_>], roots: &[String], map: &ImportMap, glue: &
     let exec_base = 0x4200_0000u32.checked_add(page).ok_or_else(|| location("FLASH").error("execute alias overflow"))?;
     let read_base = 0x3c00_0000u32.checked_add(page).ok_or_else(|| location("FLASH").error("read alias overflow"))?;
     let mut addresses = Addresses { sections: BTreeMap::new(), commons: BTreeMap::new(), imports: BTreeMap::new() };
-    let mut rows = Vec::new();
     let window_start = u64::from(layout.window.start);
     let window_exec = u64::from(layout.window_exec);
     let gate_bytes = u64::from(gate_count) * 4;
     let mut iram = WindowPart::after(window_exec + gate_bytes, Storage::Iram);
     for id in &audit.kept {
-        let section = &audit.objects[id.object].sections[id.section];
+        let section = section(&audit, *id);
         if section.class == Class::Iram {
             iram.place(section.align.max(4), u64::from(section.size), |placed| {
-                addresses.sections.insert(*id, placed);
+                addresses.put_section(*id, placed);
             });
         }
     }
     let mut data = WindowPart::after(window_start + (iram.end - window_exec), Storage::Data);
     for id in &audit.kept {
-        let section = &audit.objects[id.object].sections[id.section];
+        let section = section(&audit, *id);
         if matches!(section.class, Class::Dram | Class::Data) {
             data.place(section.align, u64::from(section.size), |placed| {
-                addresses.sections.insert(*id, placed);
+                addresses.put_section(*id, placed);
             });
         }
     }
     let mut glue_placements = Vec::new();
     for object in glue.iter().filter(|g| g.region == GlueRegion::Dram) {
         data.place(object.align, object.bytes.len() as u64, |placed| {
-            addresses.imports.insert(object.name.clone(), placed.address);
+            addresses.put_import(&object.name, placed.address);
             glue_placements.push((object, placed));
         });
     }
     let mut bss = WindowPart::after(data.end, Storage::Bss);
     for id in &audit.kept {
-        let section = &audit.objects[id.object].sections[id.section];
+        let section = section(&audit, *id);
         if section.class == Class::Bss {
             bss.place(section.align, u64::from(section.size), |placed| {
-                addresses.sections.insert(*id, placed);
+                addresses.put_section(*id, placed);
             });
         }
     }
@@ -377,7 +568,7 @@ pub fn link(archives: &[Archive<'_>], roots: &[String], map: &ImportMap, glue: &
     }
     for object in glue.iter().filter(|g| g.region == GlueRegion::Bss) {
         bss.place(object.align, object.bytes.len() as u64, |placed| {
-            addresses.imports.insert(object.name.clone(), placed.address);
+            addresses.put_import(&object.name, placed.address);
             glue_placements.push((object, placed));
         });
     }
@@ -398,7 +589,7 @@ pub fn link(archives: &[Archive<'_>], roots: &[String], map: &ImportMap, glue: &
     }
     let guard = guard as u32;
     let has = |class| audit.kept.iter().any(|id| {
-        let section = &audit.objects[id.object].sections[id.section];
+        let section = section(&audit, *id);
         section.class == class && section.size != 0
     });
     let text_present = has(Class::Text) || gate_count != 0
@@ -414,33 +605,33 @@ pub fn link(archives: &[Archive<'_>], roots: &[String], map: &ImportMap, glue: &
     flash.reserve(4, tables_end.next_multiple_of(u64::from(Header::SECTOR)))?;
     let text_offset = flash.used as u32;
     for id in &audit.kept {
-        let section = &audit.objects[id.object].sections[id.section];
+        let section = section(&audit, *id);
         if section.class == Class::Text {
-            addresses.sections.insert(*id, flash.reserve(section.align.max(4), u64::from(section.size))?);
+            addresses.put_section(*id, flash.reserve(section.align.max(4), u64::from(section.size))?);
         }
     }
     let gate_block = flash.reserve(4, u64::from(gate_count) * 16)?;
     let stub_offset = gate_block.offset + gate_count * 4;
     for (index, name) in &gates {
-        addresses.imports.insert((*name).into(), exec_base + stub_offset + index * 12);
+        addresses.put_import(name, exec_base + stub_offset + index * 12);
     }
     for object in glue.iter().filter(|g| g.region == GlueRegion::Text) {
         let placed = flash.reserve(object.align, object.bytes.len() as u64)?;
-        addresses.imports.insert(object.name.clone(), placed.address + object.entry);
+        addresses.put_import(&object.name, placed.address + object.entry);
         glue_placements.push((object, placed));
     }
     let text_bytes = flash.used as u32 - text_offset;
     let rodata_offset = flash.used as u32;
     flash.base = read_base;
     for id in &audit.kept {
-        let section = &audit.objects[id.object].sections[id.section];
+        let section = section(&audit, *id);
         if section.class == Class::Rodata {
-            addresses.sections.insert(*id, flash.reserve(section.align, u64::from(section.size))?);
+            addresses.put_section(*id, flash.reserve(section.align, u64::from(section.size))?);
         }
     }
     for object in glue.iter().filter(|g| g.region == GlueRegion::Rodata) {
         let placed = flash.reserve(object.align, object.bytes.len() as u64)?;
-        addresses.imports.insert(object.name.clone(), placed.address);
+        addresses.put_import(&object.name, placed.address);
         glue_placements.push((object, placed));
     }
     let rodata_bytes = flash.used as u32 - rodata_offset;
@@ -450,8 +641,8 @@ pub fn link(archives: &[Archive<'_>], roots: &[String], map: &ImportMap, glue: &
     flash.check()?;
     for (name, class) in &map.entries {
         match class {
-            ImportClass::Rom(address) => { addresses.imports.insert(name.clone(), *address); }
-            ImportClass::WeakAbsent => { addresses.imports.insert(name.clone(), 0); }
+            ImportClass::Rom(address) => { addresses.put_import(name, *address); }
+            ImportClass::WeakAbsent => { addresses.put_import(name, 0); }
             _ => {},
         }
     }
@@ -488,46 +679,17 @@ pub fn link(archives: &[Archive<'_>], roots: &[String], map: &ImportMap, glue: &
     for (index, entry) in entries.iter().enumerate() {
         put(&mut image, entry_offset + index as u32 * 4, &entry.to_le_bytes(), &location("entries"))?;
     }
-    let mut code = Vec::new();
-    for (id, placed) in &addresses.sections {
-        let object = &audit.objects[id.object];
-        let section = &object.sections[id.section];
-        let at = object.location(id.section);
-        if matches!(section.class, Class::Text | Class::Iram) && section.size != 0 {
-            code.push(Region { start: placed.address, bytes: section.size });
-        }
-        if section.size != 0 && section.class != Class::Bss {
-            let file = placed.file(iram_file, data_file).ok_or_else(|| at.error("linker bug: missing initial image"))?;
-            put(&mut image, file, &section.data, &at)?;
-        }
-        rows.push(MapRow { address: placed.address, size: section.size, kind: class_name(section.class), function: false, name: section.name.clone(), at });
-    }
-    code.sort_by_key(|r| r.start);
-    for (object, placed) in &glue_placements {
-        let at = location(&object.name);
-        if object.region != GlueRegion::Bss && !object.bytes.is_empty() {
-            let file = placed.file(iram_file, data_file).ok_or_else(|| at.error("linker bug: missing glue image"))?;
-            put(&mut image, file, &object.bytes, &at)?;
-            for relocation in &object.relocations {
-                let at = at.at(relocation.offset);
-                let target = addresses.value(glue_targets[&(object.name.as_str(), relocation.offset)].clone(), &relocation.symbol, &at)?;
-                let word = if object.region == GlueRegion::Text {
-                    target.wrapping_add(u32le(&object.bytes, relocation.offset as usize, &at)?)
-                } else { target };
-                let file = file.checked_add(relocation.offset).ok_or_else(|| at.error("glue relocation image offset overflow"))?;
-                put(&mut image, file, &word.to_le_bytes(), &at)?;
-            }
-        }
-        rows.push(MapRow { address: placed.address, size: object.bytes.len() as u32, kind: "GLUE", function: object.region == GlueRegion::Text, name: object.name.clone(), at });
-    }
+    let mut output = Output { image, rows: Vec::new(), iram_file, data_file };
+    let code = output.write_sections(&audit, &addresses)?;
+    output.write_glue(&glue_placements, &targets, &addresses)?;
     for (index, name) in &gates {
         let at = location(name);
         let offset = stub_offset + index * 12;
         let literal = gate_block.offset + index * 4;
         let stub = patch::gate(exec_base + offset, exec_base + literal, name, &at)?;
-        put(&mut image, literal, &(layout.window.start + index * 4).to_le_bytes(), &at)?;
-        put(&mut image, offset, &stub, &at)?;
-        rows.push(MapRow { address: exec_base + offset, size: 12, kind: "GATE", function: false, name: (*name).into(), at });
+        put(&mut output.image, literal, &(layout.window.start + index * 4).to_le_bytes(), &at)?;
+        put(&mut output.image, offset, &stub, &at)?;
+        output.rows.push(MapRow { address: exec_base + offset, size: 12, kind: "GATE", function: false, name: (*name).into(), at });
     }
     for import in audit.imports.values() {
         let kind = match import.class {
@@ -535,99 +697,19 @@ pub fn link(archives: &[Archive<'_>], roots: &[String], map: &ImportMap, glue: &
             Some(ImportClass::WeakAbsent) => "WEAK-ABSENT",
             _ => continue, // Gates and glue already have their own rows.
         };
-        rows.push(MapRow {
+        output.rows.push(MapRow {
             address: addresses.imports[&import.name], size: 0, kind, function: false, name: import.name.clone(),
             at: Location::new("<imports>", "<generated>", &import.name),
         });
     }
-    for id in &audit.kept {
-        let object = &audit.objects[id.object];
-        let placed = addresses.sections.get(id).ok_or_else(|| object.location(id.section).error("linker bug: kept section not placed"))?;
-        for relocation in object.relocations.get(&id.section).into_iter().flatten() {
-            if relocation.kind == 11 { continue; }
-            let at = object.location(id.section).at(relocation.offset);
-            let symbol_id = SymbolId { object: id.object, table: relocation.symtab, index: relocation.symbol };
-            let symbol = resolver.symbol(symbol_id);
-            let name = if !symbol.name.is_empty() {
-                symbol.name.as_str()
-            } else if let SymbolSection::Section(section) = symbol.shndx {
-                object.sections[section].name.as_str()
-            } else { "<unnamed-symbol>" };
-            let target = addresses.value(resolver.value(symbol_id, relocation.addend as u32), name, &at)?;
-            let file = placed.file(iram_file, data_file).and_then(|f| f.checked_add(relocation.offset))
-                .ok_or_else(|| at.error("linker bug: relocation has no image location"))?;
-            match relocation.kind {
-                1 => {
-                    let original = u32le(&object.sections[id.section].data, relocation.offset as usize, &at)?;
-                    put(&mut image, file, &target.wrapping_add(original).to_le_bytes(), &at)?;
-                }
-                20 => {
-                    let original = audit.decoded[id.object].instructions.get(&id.section).and_then(|m| m.get(&relocation.offset))
-                        .ok_or_else(|| at.error("linker bug: missing audited instruction"))?;
-                    let pc = placed.address.checked_add(relocation.offset).ok_or_else(|| at.error("instruction address overflow"))?;
-                    let bits = patch::slot(original, pc, target, name, &at)?;
-                    put(&mut image, file, &bits.to_le_bytes()[..original.length as usize], &at)?;
-                }
-                _ => return Err(at.error("linker bug: unsupported audited relocation")),
-            }
-        }
-    }
-    // Named definitions in placed sections, selected COMMONs and absolute
-    // symbols are described. Unselected global/weak definitions are omitted;
-    // local symbols retain their object identity in the location column.
-    let mut objects = BTreeMap::new();
-    let mut functions = BTreeMap::new();
-    for (object_index, object) in audit.objects.iter().enumerate() {
-        for (table, symbols) in &object.symbols {
-            for (index, symbol) in symbols.iter().enumerate() {
-                if symbol.name.is_empty() || symbol.shndx == SymbolSection::Undef { continue; }
-                let id = SymbolId { object: object_index, table: *table, index };
-                if resolver.definition(id) != Some(id) { continue; }
-                let (address, class, at) = match symbol.shndx {
-                    SymbolSection::Section(section) => {
-                        let Some(placed) = addresses.sections.get(&SectionId { object: object_index, section }) else { continue; };
-                        (placed.address.wrapping_add(symbol.value), Some(object.sections[section].class), object.location(section))
-                    }
-                    SymbolSection::Common => {
-                        let Some(address) = addresses.commons.get(&id) else { continue; };
-                        (*address, Some(Class::Bss), Location::new(&object.archive, &object.member, "COMMON"))
-                    }
-                    SymbolSection::Abs => (symbol.value, None, Location::new(&object.archive, &object.member, "ABS")),
-                    SymbolSection::Undef => continue,
-                };
-                let function = symbol.kind == 2;
-                if matches!(symbol.bind, 1 | 2) {
-                    let region = Region { start: address, bytes: symbol.size };
-                    if function && matches!(symbol.shndx, SymbolSection::Section(_)) {
-                        functions.insert(symbol.name.clone(), region);
-                    } else if !function && matches!(class, Some(Class::Data | Class::Dram | Class::Bss | Class::Rodata)) {
-                        objects.insert(symbol.name.clone(), region);
-                    }
-                }
-                // Preserve CLASS/FUNC so symbolization prefers a function over overlapping rows.
-                rows.push(MapRow { address, size: symbol.size, kind: class.map_or("ABS", class_name), function, name: symbol.name.clone(), at });
-            }
-        }
-    }
-    rows.sort_by(|a, b| (a.address, &a.name).cmp(&(b.address, &b.name)));
-    let mut symbol_map = String::new();
-    for row in rows {
-        let function = if row.function { "/FUNC" } else { "" };
-        let _ = writeln!(symbol_map, "0x{:08x} {} {}{} {} {}", row.address, row.size, row.kind, function, row.name, row.at);
-    }
-    let mut pack_hash = Fnv::new();
-    for archive in archives {
-        let name = Path::new(archive.name).file_name().and_then(|n| n.to_str())
-            .ok_or_else(|| location("pack hash").error("archive has no UTF-8 file name"))?;
-        pack_hash.add(&count(name.len(), "archive name")?.to_le_bytes());
-        pack_hash.add(name.as_bytes());
-        pack_hash.add(&(archive.data.len() as u64).to_le_bytes());
-        pack_hash.add(archive.data);
-    }
+    output.relocate_sections(&audit, &resolver, &addresses)?;
+    let Output { mut image, mut rows, .. } = output;
+    let (objects, functions) = describe_symbols(&audit, &resolver, &addresses, &mut rows);
+    let symbol_map = symbol_map(rows);
     let gate_names: Vec<_> = gates.values().copied().collect();
     let header = Header {
         magic: Header::MAGIC, format: Header::FORMAT, header_size: Header::SIZE,
-        image_size: image.len() as u32, pack_hash: pack_hash.0, abi_hash: abi_hash(roots, &gate_names),
+        image_size: image.len() as u32, pack_hash: pack_hash(archives)?, abi_hash: abi_hash(roots, &gate_names),
         mmu_page: layout.mmu_page, entry_offset, entry_count, gate_count,
         gate_table: layout.window.start, segment_offset: Header::SIZE, segment_count,
         crc: crc32(&image[Header::SIZE as usize..]),

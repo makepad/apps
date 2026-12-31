@@ -2021,6 +2021,49 @@ struct Last {
     sides: HashMap<usize, Vec<Option<String>>>,
 }
 
+/// A field and its key, with the node it is lowered from.
+type SolidField = (NodeId, Arc<makepad_csg_graph::SdfShape>, [u8; 32]);
+/// A placed solid's mesh and its field; one of them may be missing.
+type SolidMesh = (Option<Arc<TriMesh>>, Option<SolidField>);
+
+/// The instance whose solids are being placed, as built.
+#[derive(Clone, Copy)]
+struct InstanceSite<'a> {
+    c: &'a Compiled,
+    /// The instance's index in `c`.
+    ii: usize,
+    inst: &'a crate::program::Instance,
+    mapped: &'a Mapped,
+    graph: &'a Arc<Graph>,
+    /// Per solid.
+    nodes: &'a [NodeId],
+    emitted: &'a HashMap<&'a str, &'a crate::program::Emitted>,
+    /// The solids the script fuses on purpose.
+    fused_pairs: &'a [(usize, usize)],
+    /// The index of its first solid's [`ObjectInfo`].
+    base: usize,
+}
+
+/// The build failure of the solid `id`, told at the statement that made the failing node.
+fn build_failure(p: &Program, file: &str, id: usize, f: makepad_csg_graph::Failure) -> Failure {
+    // The failing node's solid (the innermost one that owns it), else the placed one.
+    // (a placed body's step sits under its placement)
+    let placed_on = |n: NodeId| matches!(&p.graph.node(n).op, makepad_csg_graph::Op::Brep { op: makepad_csg_graph::BrepOp::Place { .. }, inputs } if inputs.first() == Some(&f.node));
+    let owner = p.solids.iter().position(|s| s.node == f.node || placed_on(s.node)).unwrap_or(id);
+    let s = &p.solids[owner];
+    let (line, col) = s.loc.unwrap_or((1, 1));
+    // A lost selector says which statement and what it can do next.
+    let message = match f.lost {
+        Some(_) => {
+            let (op, kind, verb) = lost_words(s.proto);
+            let why = f.message.strip_prefix(&format!("{op}: ")).unwrap_or(&f.message);
+            format!("`{}`'s {op} lost its {kind} ({why}): pick the {kind} it should {verb}, or name a new selector", s.id)
+        }
+        None => f.message,
+    };
+    Failure { lost: f.lost, file: file.to_string(), line, col, id: s.id.clone(), op: s.proto.to_string(), message }
+}
+
 /// Instance-wide results kept through placement and partitioning.
 struct MeshBuild {
     objects: Vec<ObjectInfo>,
@@ -2033,6 +2076,7 @@ struct MeshBuild {
 }
 
 /// These arrays stay in placement order until the printed/excluded split.
+#[derive(Default)]
 struct PlacementMeshes {
     parts: Vec<Part>,
     render: Vec<RenderMesh>,
@@ -2042,20 +2086,29 @@ struct PlacementMeshes {
     links: Vec<Option<String>>,
     named: Vec<Option<(String, [[f64; 4]; 3])>>,
     inserts: Vec<Option<fab_plate::Insert>>,
+    /// Per plate part: its instance and solid.
     part_src: Vec<(usize, usize)>,
+    /// Per plate part: the body its display mesh follows the view from.
     part_shapes: Vec<Option<ViewShape>>,
     part_colors: Vec<String>,
 }
 
+#[derive(Default)]
 struct InstanceMeshes {
     meshes: PlacementMeshes,
     placements: BTreeMap<String, Placement>,
+    /// Per plate part: its object (the group it moves and drops with).
     part_group: Vec<String>,
     attached: Vec<bool>,
-    part_fields: Vec<Option<(NodeId, Arc<makepad_csg_graph::SdfShape>, [u8; 32])>>,
+    /// Per plate part: its distance field (a part that is one SDF solid), model frame.
+    part_fields: Vec<Option<SolidField>>,
+    /// Per plate part made from a field: its solid's volume in the field's frame, once the
+    /// drag is over.
     part_volumes: Vec<Option<FieldVolume>>,
     part_rests: Vec<Option<(Arc<makepad_csg_graph::SdfShape>, [u8; 32])>>,
     part_solids: Vec<Option<Arc<makepad_csg_graph::SdfShape>>>,
+    /// The parts that print, so far.
+    printable_count: usize,
 }
 
 struct LaidOutPlate {
@@ -3521,412 +3574,407 @@ impl Evaluator {
     }
 
     fn mesh_instances(&mut self, c: &Compiled, mapped: &Mapped, steps: &mut Steps<'_>) -> Result<(MeshBuild, InstanceMeshes), Failure> {
+        let mut build = MeshBuild {
+            objects: Vec::new(), built: Vec::with_capacity(c.instances.len()), mechs: Vec::new(), expects: Vec::new(),
+            pending_clay_tier3: Vec::new(), warnings: Vec::new(),
+            // The print colours: the project's, and an implicit one for what names none.
+            colors: c.colors.clone(),
+        };
+        let mut out = InstanceMeshes::default();
+        for ii in 0..c.instances.len() {
+            self.mesh_instance(c, ii, mapped, steps, &mut build, &mut out)?;
+        }
+        if out.meshes.parts.is_empty() && c.instances.iter().any(|i| !i.script.program.solids.is_empty()) {
+            build.warnings.push("nothing is on the plate: a script emits its objects with object(name)".into());
+        }
+        Ok((build, out))
+    }
+
+    /// One instance's part of [`Self::mesh_instances`]: its joints, its placed solids, the solids
+    /// inside them, its notes and its expects.
+    fn mesh_instance(&mut self, c: &Compiled, ii: usize, mapped: &Mapped, steps: &mut Steps<'_>, build: &mut MeshBuild, out: &mut InstanceMeshes) -> Result<(), Failure> {
         let cancelled = steps.cancelled;
-        let mut objects: Vec<ObjectInfo> = Vec::new();
-        let mut parts: Vec<Part> = Vec::new();
-        let mut printed = Vec::new();
-        let mut visible = Vec::new();
-        let mut attached = Vec::new();
-        let mut inserts = Vec::new();
-        let mut links: Vec<Option<String>> = Vec::new();
-        let mut named: Vec<Option<(String, [[f64; 4]; 3])>> = Vec::new();
-        let mut printable_count = 0;
-        let mut render: Vec<RenderMesh> = Vec::new();
-        let mut handles: Vec<PartHandles> = Vec::new();
-        let mut placements: BTreeMap<String, Placement> = BTreeMap::new();
-        // Per plate part: its object (the group it moves and drops with), instance and solid.
-        let mut part_group: Vec<String> = Vec::new();
-        let mut part_src: Vec<(usize, usize)> = Vec::new();
-        // Per plate part: the body its display mesh follows the view from.
-        let mut part_shapes: Vec<Option<ViewShape>> = Vec::new();
-        // Per plate part: its distance field (a part that is one SDF solid), model frame.
-        let mut part_fields: Vec<Option<(NodeId, Arc<makepad_csg_graph::SdfShape>, [u8; 32])>> = Vec::new();
-        // Per plate part made from a field: its solid's volume in the field's frame, once the
-        // drag is over.
-        let mut part_volumes: Vec<Option<FieldVolume>> = Vec::new();
-        let mut part_rests = Vec::new();
-        let mut part_solids = Vec::new();
-        let mut warnings = Vec::new();
-        let mut pending_clay_tier3: Vec<crate::clay_regen::PendingTier3> = Vec::new();
-        let mut built: Vec<Last> = Vec::with_capacity(c.instances.len());
-        let mut mechs: Vec<Mech> = Vec::new();
-        let mut expects: Vec<crate::expect::Judged> = Vec::new();
-        // The print colours: the project's, and an implicit one for what names none.
-        let mut colors = c.colors.clone();
-        let mut part_colors: Vec<String> = Vec::new();
+        let inst = &c.instances[ii];
+        let emitted: HashMap<&str, &crate::program::Emitted> = inst.script.objects.iter().map(|o| (o.name.as_str(), o)).collect();
+        self.graph.draft = self.draft.as_ref().filter(|(i, _)| *i == inst.name).map_or(if self.picture { PICTURE_DRAFT } else { 1.0 }, |(_, f)| *f);
+        let p = &inst.script.program;
+        let file = inst.script.file.as_str();
+        build.warnings.extend(p.notes.iter().map(|n| format!("{file}:{}:{}: {}", n.line, n.col, n.message)));
+        // Where the instance's bodies report their notes, once built.
+        let notes_end = build.warnings.len();
+        let fail = |id: usize, f: makepad_csg_graph::Failure| build_failure(p, file, id, f);
+        // Joints: sized from the parts' own meshes, written into new nodes over them.
+        let mech = {
+            let graph = &mut self.graph;
+            let sizing = steps.next("sizing the joints", joint_solids(p))?;
+            // the jointed parts meshed side by side first, each part's mesh sizing its joints
+            let jointed: Vec<NodeId> = if crate::mech::jointed(p) { p.joints.iter().flat_map(|j| std::iter::once(j.a).chain(j.b).chain(j.shoe)).map(|s| p.solids[s].node).collect() } else { Vec::new() };
+            graph.mesh_ahead(&p.graph, &jointed, cancelled);
+            let mut sized = 0;
+            let mut mesh = |s: usize| {
+                // each part the joints mesh, its share of the step
+                let _share = share(sizing.as_ref(), sized, joint_solids(p), shown(&p.solids[s].id));
+                sized += 1;
+                graph.mesh(&p.graph, p.solids[s].node, cancelled).map_err(|f| f.message)
+            };
+            crate::mech::plan(p, &self.profile, &mut mesh).map_err(|e| {
+                let (line, col) = e.loc.unwrap_or((1, 1));
+                Failure { lost: None, file: file.to_string(), line, col, id: e.id, op: "joint".into(), message: e.message }
+            })?
+        };
+        let (graph, nodes): (Arc<Graph>, Vec<NodeId>) = match &mech {
+            Some(m) => (Arc::new(m.graph.clone()), m.nodes.clone()),
+            None => (Arc::new(p.graph.clone()), p.solids.iter().map(|s| s.node).collect()),
+        };
+        // A placed solid that is one distance field is not meshed (unless asked), its eye on
+        // or off: its field is its geometry for the layout, the checks, the slicer and the views.
+        let mut meshes: Vec<SolidMesh> = Vec::with_capacity(inst.placed.len());
+        // Each placed solid reads shape strokes in the script's model frame.
+        let sculpt = crate::program::strokes_files(inst.script.source()).into_iter().find_map(|f| c.strokes.get(&f).filter(|l| l.has_clay()).cloned());
+        for (k, placed) in inst.placed.iter().enumerate() {
+            let of = if inst.placed.len() > 1 { format!(" {}/{}", k + 1, inst.placed.len()) } else { String::new() };
+            let _step = steps.enter(format!("building {}{of}", shown(&p.solids[placed.solid].id)), 1)?;
+            let needs_mesh = self.mesh_fields || emitted[placed.object.as_str()].insert.is_some();
+            meshes.push(self.mesh_placed(inst, placed, &graph, nodes[placed.solid], needs_mesh, sculpt.as_ref(), cancelled, build)?);
+        }
+        // measured one by one, then the solids inside them
+        let measuring = steps.next("measuring the parts", inst.placed.len() + 1)?;
+        let frames = Self::frames(p);
+        let base = build.objects.len();
+        build.objects.extend(p.solids.iter().enumerate().map(|(i, s)| ObjectInfo { name: part_id(&inst.name, &s.id), printed: false, part: None, triangles: 0, world: mat4(&frames[i]), bounds: None, exact: None, frame: s.frame.as_ref().map(|(name, at, rotate)| (name.clone(), affine_mul(&frames[i], &makepad_csg_graph::eval::transform_matrix(*at, *rotate, [1.0; 3])))) }));
+        let fields: Vec<Option<Arc<makepad_csg_graph::SdfShape>>> = meshes.iter().map(|(_, f)| f.as_ref().map(|(_, shape, _)| shape.clone())).collect();
+        // each placed solid's print colour (a bond to a flexible one bends)
+        let mut solid_colors: Vec<(usize, String)> = Vec::new();
+        // the solids the script fuses on purpose: a bond's part and each it bonds, a braked
+        // hinge's turning part and its shoe (it prints in that part)
+        let fused_pairs: Vec<(usize, usize)> = p.joints.iter().filter_map(|j| match (j.proto, j.b, j.shoe) {
+            ("Bond", Some(b), _) => Some((j.a, b)),
+            (_, Some(b), Some(shoe)) => Some((b, shoe)),
+            _ => None,
+        }).collect();
+        let site = InstanceSite { c, ii, inst, mapped, graph: &graph, nodes: &nodes, emitted: &emitted, fused_pairs: &fused_pairs, base };
+        for (k, (placed, (m, field))) in inst.placed.iter().zip(meshes).enumerate() {
+            steps.halt()?;
+            let _share = share(measuring.as_ref(), k, inst.placed.len() + 1, shown(&p.solids[placed.solid].id));
+            if let Some(color) = self.emit_placed(&site, placed, m, field, steps, build, out)? {
+                solid_colors.push((placed.solid, color));
+            }
+        }
+        let _inside = share(measuring.as_ref(), inst.placed.len(), inst.placed.len() + 1, "the parts inside");
+        self.bound_inner_solids(&site, &fields, cancelled, &mut build.objects);
+        // A mechanism with a missing body cannot be simulated as the complete assembly.
+        let _fitting = steps.enter("fitting the joints", usize::from(crate::mech::jointed(p)))?;
+        if let Some(mut m) = mech.filter(|m| m.solids.iter().all(|s| inst.placed.iter().any(|pl| pl.solid == *s && pl.print))) {
+            let mut finals = Vec::new();
+            for &s in &m.solids {
+                finals.push(self.graph.mesh(&m.graph, m.nodes[s], cancelled).map_err(|f| fail(s, f))?);
+            }
+            m.finals = finals;
+            // a part bonded to one of a flexible material bends about it
+            for bond in &mut m.plan.bonds {
+                let solid = m.solids[bond.to];
+                let material = solid_colors.iter().find(|(s, _)| *s == solid).and_then(|(_, name)| build.colors.iter().find(|k| k.name == *name)).and_then(|k| k.material.as_deref());
+                bond.flexible = material.is_some_and(fab_plate::flexible);
+            }
+            // how they bend is measured after the build ([`Mech::measure_flexes`])
+            m.instance = inst.name.clone();
+            m.file = file.to_string();
+            m.names = m.names.iter().map(|n| part_id(&inst.name, n)).collect();
+            build.mechs.push(m);
+        }
+        let body_notes = self.body_notes(p, file, &graph, &nodes);
+        build.warnings.splice(notes_end..notes_end, body_notes);
+        // the person's numbers, judged on what was just built; a failing one is also a warning
+        // at its line (a person's edit commits with it, an AI edit is refused by its caller)
+        let judged = judge_expects(&mut self.graph, &graph, &nodes, inst, cancelled);
+        build.warnings.extend(judged.iter().filter(|j| j.verdict() == crate::expect::Verdict::Fail).map(|j| j.says()));
+        build.expects.extend(judged);
+        build.built.push(Last { graph, nodes, solids: p.solids.iter().map(|s| part_id(&inst.name, &s.id)).collect(), ids: p.solids.iter().map(|s| s.id.clone()).collect(), sides: written_sides(p) });
+        Ok(())
+    }
+
+    /// A placed solid's mesh, when one is wanted, and its distance field, when it is one or clay
+    /// makes it one.
+    fn mesh_placed(&mut self, inst: &crate::program::Instance, placed: &Placed, graph: &Arc<Graph>, node: NodeId, needs_mesh: bool, sculpt: Option<&Arc<fab_paint_field::Strokes>>, cancelled: Option<&dyn Fn() -> bool>, build: &mut MeshBuild) -> Result<SolidMesh, Failure> {
+        let p = &inst.script.program;
+        let analytic = field_of(graph, node, &p.solids[placed.solid].id);
+        let mut mesh = if analytic.is_none() || needs_mesh {
+            let built = if self.draft.is_some()
+                && self.uses_shared_brep
+                && self.graph.draft > 1.0
+                && matches!(graph.node(node).op, makepad_csg_graph::Op::Brep { .. })
+                && !brep_has_tags(graph, node)
+            {
+                self.draft_node_mesh(graph, node, self.graph.brep_chord * self.graph.draft, cancelled)
+            } else {
+                self.graph.mesh(graph, node, cancelled)
+            };
+            Some(built.map_err(|f| build_failure(p, inst.script.file.as_str(), placed.solid, f))?)
+        } else {
+            None
+        };
+        // An exact body's clay follows its faces: the island is moved or transferred
+        // across an edit of the body, never baked anew for one.
+        let brep_clay = match (&analytic, sculpt) {
+            (None, Some(strokes)) if matches!(graph.node(node).op, makepad_csg_graph::Op::Brep { .. }) => {
+                let chord = self.graph.brep_chord * if self.graph.draft.is_finite() && self.graph.draft > 0.0 { self.graph.draft } else { 1.0 };
+                // The mesh the graph just made of it (the same allocation), with its faces.
+                makepad_csg_brep_model::engine::evaluated_body(makepad_csg_graph::eval::brep_steps(graph, node), chord, self.modelling, cancelled)
+                    .ok()
+                    .filter(|body| !body.mesh.triangles.is_empty())
+                    .and_then(|body| {
+                        let (mut min, mut max) = mesh_bounds(&body.mesh)?;
+                        let part_object = part_id(&inst.name, &p.solids[placed.solid].id);
+                        let (island, tier3, notice) = crate::clay_regen::evaluate_brep_clay(&mut self.clay_regen, &part_object, &body, strokes, strokes.clay_pitch());
+                        build.warnings.extend(notice);
+                        let of = makepad_csg_graph::SdfNode::Mesh(self.clay_regen.base_field(&part_object, &body.mesh));
+                        if let Some((lo, hi)) = island.bounds {
+                            for k in 0..3 {
+                                min[k] = min[k].min(lo[k]);
+                                max[k] = max[k].max(hi[k]);
+                            }
+                        }
+                        let root = if island.bricks.is_empty() && island.colors.is_empty() && island.finishes.is_empty() { of } else { makepad_csg_graph::SdfNode::Clay { island, of: Box::new(of) } };
+                        Some((makepad_csg_graph::SdfShape { root, min, max, materials: Vec::new() }, tier3))
+                    })
+            }
+            _ => None,
+        };
+        let mut tier3 = None;
+        let field = match (analytic, sculpt, brep_clay) {
+            (_, _, Some((shape, job))) => {
+                tier3 = job;
+                Some((node, shape))
+            }
+            (Some((node, base)), Some(strokes), None) => {
+                let part = part_id(&inst.name, &p.solids[placed.solid].id);
+                Some((node, self.clay_regen.local_clay(&part, base, strokes, true)))
+            }
+            (None, Some(strokes), None) => mesh.as_ref().and_then(|m| {
+                let (min, max) = mesh_bounds(m)?;
+                let part = part_id(&inst.name, &p.solids[placed.solid].id);
+                let root = makepad_csg_graph::SdfNode::Mesh(self.clay_regen.base_field(&part, m));
+                let base = makepad_csg_graph::SdfShape { root, min, max, materials: Vec::new() };
+                Some((node, self.clay_regen.local_clay(&part, base, strokes, false)))
+            }),
+            (field, None, None) => field,
+        }.map(|(node, shape)| {
+            let key = shape.key();
+            (node, Arc::new(shape), key)
+        });
+        if let (Some(mut job), Some((_, _, key))) = (tier3, &field) {
+            job.tier2_shape_key = *key;
+            self.clay_regen.set_tier3_key(&job.part_object, *key);
+            build.pending_clay_tier3.push(job);
+        }
+        if field.is_some() && !needs_mesh {
+            mesh = None;
+        }
+        Ok((mesh, field))
+    }
+
+    /// Append a placed solid's plate part to `out`. Returns the name of its print colour, or None
+    /// when the solid has no geometry.
+    fn emit_placed(&mut self, site: &InstanceSite<'_>, placed: &Placed, m: Option<Arc<TriMesh>>, field: Option<SolidField>, steps: &Steps<'_>, build: &mut MeshBuild, out: &mut InstanceMeshes) -> Result<Option<String>, Failure> {
+        let InstanceSite { c, ii, inst, mapped, graph, nodes, emitted, fused_pairs, base } = *site;
+        let p = &inst.script.program;
         let inks = &mapped.inks;
         let empty = HashMap::new();
         let view_inks = if self.printer_linked { inks } else { &empty };
-        for (ii, inst) in c.instances.iter().enumerate() {
-            let emitted: HashMap<&str, &crate::program::Emitted> = inst.script.objects.iter().map(|o| (o.name.as_str(), o)).collect();
-            self.graph.draft = self.draft.as_ref().filter(|(i, _)| *i == inst.name).map_or(if self.picture { PICTURE_DRAFT } else { 1.0 }, |(_, f)| *f);
-            let p = &inst.script.program;
-            let file = inst.script.file.as_str();
-            warnings.extend(p.notes.iter().map(|n| format!("{file}:{}:{}: {}", n.line, n.col, n.message)));
-            // Where the instance's bodies report their notes, once built.
-            let notes_end = warnings.len();
-            let fail = |id: usize, f: makepad_csg_graph::Failure| {
-                // The failing node's solid (the innermost one that owns it), else the placed one.
-                // (a placed body's step sits under its placement)
-                let placed_on = |n: NodeId| matches!(&p.graph.node(n).op, makepad_csg_graph::Op::Brep { op: makepad_csg_graph::BrepOp::Place { .. }, inputs } if inputs.first() == Some(&f.node));
-                let owner = p.solids.iter().position(|s| s.node == f.node || placed_on(s.node)).unwrap_or(id);
-                let s = &p.solids[owner];
-                let (line, col) = s.loc.unwrap_or((1, 1));
-                // A lost selector says which statement and what it can do next.
-                let message = match f.lost {
-                    Some(_) => {
-                        let (op, kind, verb) = lost_words(s.proto);
-                        let why = f.message.strip_prefix(&format!("{op}: ")).unwrap_or(&f.message);
-                        format!("`{}`'s {op} lost its {kind} ({why}): pick the {kind} it should {verb}, or name a new selector", s.id)
-                    }
-                    None => f.message,
-                };
-                Failure { lost: f.lost, file: file.to_string(), line, col, id: s.id.clone(), op: s.proto.to_string(), message }
-            };
-            // Joints: sized from the parts' own meshes, written into new nodes over them.
-            let mech = {
-                let graph = &mut self.graph;
-                let sizing = steps.next("sizing the joints", joint_solids(p))?;
-                // the jointed parts meshed side by side first, each part's mesh sizing its joints
-                let jointed: Vec<NodeId> = if crate::mech::jointed(p) { p.joints.iter().flat_map(|j| std::iter::once(j.a).chain(j.b).chain(j.shoe)).map(|s| p.solids[s].node).collect() } else { Vec::new() };
-                graph.mesh_ahead(&p.graph, &jointed, cancelled);
-                let mut sized = 0;
-                let mut mesh = |s: usize| {
-                    // each part the joints mesh, its share of the step
-                    let _share = share(sizing.as_ref(), sized, joint_solids(p), shown(&p.solids[s].id));
-                    sized += 1;
-                    graph.mesh(&p.graph, p.solids[s].node, cancelled).map_err(|f| f.message)
-                };
-                crate::mech::plan(p, &self.profile, &mut mesh).map_err(|e| {
-                    let (line, col) = e.loc.unwrap_or((1, 1));
-                    Failure { lost: None, file: file.to_string(), line, col, id: e.id, op: "joint".into(), message: e.message }
-                })?
-            };
-            let (graph, nodes): (Arc<Graph>, Vec<NodeId>) = match &mech {
-                Some(m) => (Arc::new(m.graph.clone()), m.nodes.clone()),
-                None => (Arc::new(p.graph.clone()), p.solids.iter().map(|s| s.node).collect()),
-            };
-            // A placed solid that is one distance field is not meshed (unless asked), its eye on
-            // or off: its field is its geometry for the layout, the checks, the slicer and the views.
-            let mut meshes: Vec<(Option<Arc<TriMesh>>, Option<(NodeId, Arc<makepad_csg_graph::SdfShape>, [u8; 32])>)> = Vec::with_capacity(inst.placed.len());
-            // Each placed solid reads shape strokes in the script's model frame.
-            let sculpt = crate::program::strokes_files(inst.script.source()).into_iter().find_map(|f| c.strokes.get(&f).filter(|l| l.has_clay()).cloned());
-            for (k, placed) in inst.placed.iter().enumerate() {
-                let of = if inst.placed.len() > 1 { format!(" {}/{}", k + 1, inst.placed.len()) } else { String::new() };
-                let _step = steps.enter(format!("building {}{of}", shown(&p.solids[placed.solid].id)), 1)?;
-                let node = nodes[placed.solid];
-                let analytic = field_of(&graph, node, &p.solids[placed.solid].id);
-                let needs_mesh = self.mesh_fields || emitted[placed.object.as_str()].insert.is_some();
-                let mut mesh = if analytic.is_none() || needs_mesh {
-                    let built = if self.draft.is_some()
-                        && self.uses_shared_brep
-                        && self.graph.draft > 1.0
-                        && matches!(graph.node(node).op, makepad_csg_graph::Op::Brep { .. })
-                        && !brep_has_tags(&graph, node)
-                    {
-                        self.draft_node_mesh(&graph, node, self.graph.brep_chord * self.graph.draft, cancelled)
-                    } else {
-                        self.graph.mesh(&graph, node, cancelled)
-                    };
-                    Some(built.map_err(|f| fail(placed.solid, f))?)
-                } else {
-                    None
-                };
-                // An exact body's clay follows its faces: the island is moved or transferred
-                // across an edit of the body, never baked anew for one.
-                let brep_clay = match (&analytic, &sculpt) {
-                    (None, Some(strokes)) if matches!(graph.node(node).op, makepad_csg_graph::Op::Brep { .. }) => {
-                        let chord = self.graph.brep_chord * if self.graph.draft.is_finite() && self.graph.draft > 0.0 { self.graph.draft } else { 1.0 };
-                        // The mesh the graph just made of it (the same allocation), with its faces.
-                        makepad_csg_brep_model::engine::evaluated_body(makepad_csg_graph::eval::brep_steps(&graph, node), chord, self.modelling, cancelled)
-                            .ok()
-                            .filter(|body| !body.mesh.triangles.is_empty())
-                            .and_then(|body| {
-                                let (mut min, mut max) = mesh_bounds(&body.mesh)?;
-                                let part_object = part_id(&inst.name, &p.solids[placed.solid].id);
-                                let (island, tier3, notice) = crate::clay_regen::evaluate_brep_clay(&mut self.clay_regen, &part_object, &body, strokes, strokes.clay_pitch());
-                                warnings.extend(notice);
-                                let of = makepad_csg_graph::SdfNode::Mesh(self.clay_regen.base_field(&part_object, &body.mesh));
-                                if let Some((lo, hi)) = island.bounds {
-                                    for k in 0..3 {
-                                        min[k] = min[k].min(lo[k]);
-                                        max[k] = max[k].max(hi[k]);
-                                    }
-                                }
-                                let root = if island.bricks.is_empty() && island.colors.is_empty() && island.finishes.is_empty() { of } else { makepad_csg_graph::SdfNode::Clay { island, of: Box::new(of) } };
-                                Some((makepad_csg_graph::SdfShape { root, min, max, materials: Vec::new() }, tier3))
-                            })
-                    }
-                    _ => None,
-                };
-                let mut tier3 = None;
-                let field = match (analytic, &sculpt, brep_clay) {
-                    (_, _, Some((shape, job))) => {
-                        tier3 = job;
-                        Some((node, shape))
-                    }
-                    (Some((node, base)), Some(strokes), None) => {
-                        let part = part_id(&inst.name, &p.solids[placed.solid].id);
-                        Some((node, self.clay_regen.local_clay(&part, base, strokes, true)))
-                    }
-                    (None, Some(strokes), None) => mesh.as_ref().and_then(|m| {
-                        let (min, max) = mesh_bounds(m)?;
-                        let part = part_id(&inst.name, &p.solids[placed.solid].id);
-                        let root = makepad_csg_graph::SdfNode::Mesh(self.clay_regen.base_field(&part, m));
-                        let base = makepad_csg_graph::SdfShape { root, min, max, materials: Vec::new() };
-                        Some((node, self.clay_regen.local_clay(&part, base, strokes, false)))
-                    }),
-                    (field, None, None) => field,
-                }.map(|(node, shape)| {
-                    let key = shape.key();
-                    (node, Arc::new(shape), key)
-                });
-                if let (Some(mut job), Some((_, _, key))) = (tier3, &field) {
-                    job.tier2_shape_key = *key;
-                    self.clay_regen.set_tier3_key(&job.part_object, *key);
-                    pending_clay_tier3.push(job);
+        let id = part_id(&inst.name, &p.solids[placed.solid].id);
+        let emission = emitted[placed.object.as_str()];
+        let group = part_id(&inst.name, emission.insert.as_ref().map_or(placed.object.as_str(), |i| i.into.as_str()));
+        let field_box = field.as_ref().and_then(|(_, shape, key)| extent_of(shape, *key, &IDENTITY3));
+        let info = &mut build.objects[base + placed.solid];
+        info.triangles = m.as_ref().map_or(0, |m| m.triangles.len());
+        info.bounds = match &field {
+            Some(_) => field_box.map(|e| (e.min, e.max)),
+            None => m.as_deref().and_then(mesh_bounds),
+        };
+        let prints = placed.print && placed.show && emission.insert.is_none();
+        info.printed = prints;
+        if info.bounds.is_none() {
+            return Ok(None);
+        }
+        // An assembly's bodies are named by their label, else by the object and the body; the
+        // first body an object lists is the object itself, so it takes the object's name.
+        let listed = inst.script.object(&placed.object);
+        let assembly = listed.is_some_and(|o| o.bodies.len() > 1);
+        let first = listed.is_some_and(|o| o.glued.first() == Some(&placed.solid));
+        let object_name = placed.name.as_deref().unwrap_or(&placed.object);
+        let label = match &p.solids[placed.solid].label {
+            _ if !assembly => object_name.to_string(),
+            Some(label) => label.clone(),
+            None if first => object_name.to_string(),
+            None => format!("{object_name} {}", p.solids[placed.solid].id),
+        };
+        let printer_box = field.as_ref().and_then(|(_, shape, key)| extent_of(shape, *key, &TO_PRINTER)).map(|e| Bounds { min: e.min, max: e.max });
+        steps.halt()?;
+        // A body filled whole (`m.fill(body, material)`) prints in that material all through,
+        // its first layer and its inside too, as its own colour.
+        let whole = inst.script.paint.get(&placed.solid).and_then(|op| op.whole()).map(|(w, _)| swatch_color(&placed.paint, &w, &mut build.colors));
+        // else the placement's, else the project's first, else an implicit first colour
+        let color = match whole.or_else(|| placed.color.clone()).or_else(|| c.colors.first().map(|k| k.name.clone())) {
+            Some(name) => name,
+            None => {
+                if !build.colors.iter().any(|k| k.name == FIRST_COLOUR) {
+                    let d = default_color(0);
+                    build.colors.push(fab_plate::PrintColor { name: FIRST_COLOUR.into(), rgb: None, fallback: [d[0], d[1], d[2]], design: None, at: Vec::new(), material: None, implicit: true });
                 }
-                if field.is_some() && !needs_mesh {
-                    mesh = None;
-                }
-                meshes.push((mesh, field));
+                FIRST_COLOUR.into()
             }
-            // measured one by one, then the solids inside them
-            let measuring = steps.next("measuring the parts", inst.placed.len() + 1)?;
-            let frames = Self::frames(p);
-            let base = objects.len();
-            objects.extend(p.solids.iter().enumerate().map(|(i, s)| ObjectInfo { name: part_id(&inst.name, &s.id), printed: false, part: None, triangles: 0, world: mat4(&frames[i]), bounds: None, exact: None, frame: s.frame.as_ref().map(|(name, at, rotate)| (name.clone(), affine_mul(&frames[i], &makepad_csg_graph::eval::transform_matrix(*at, *rotate, [1.0; 3])))) }));
-            let fields: Vec<Option<Arc<makepad_csg_graph::SdfShape>>> = meshes.iter().map(|(_, f)| f.as_ref().map(|(_, shape, _)| shape.clone())).collect();
-            // each placed solid's print colour (a bond to a flexible one bends)
-            let mut solid_colors: Vec<(usize, String)> = Vec::new();
-            // the solids the script fuses on purpose: a bond's part and each it bonds, a braked
-            // hinge's turning part and its shoe (it prints in that part)
-            let fused_pairs: Vec<(usize, usize)> = p.joints.iter().filter_map(|j| match (j.proto, j.b, j.shoe) {
-                ("Bond", Some(b), _) => Some((j.a, b)),
-                (_, Some(b), Some(shoe)) => Some((b, shoe)),
-                _ => None,
-            }).collect();
-            for (k, (placed, (m, field))) in inst.placed.iter().zip(meshes).enumerate() {
-                steps.halt()?;
-                let _share = share(measuring.as_ref(), k, inst.placed.len() + 1, shown(&p.solids[placed.solid].id));
-                let id = part_id(&inst.name, &p.solids[placed.solid].id);
-                let emission = emitted[placed.object.as_str()];
-                let group = part_id(&inst.name, emission.insert.as_ref().map_or(placed.object.as_str(), |i| i.into.as_str()));
-                let field_box = field.as_ref().and_then(|(_, shape, key)| extent_of(shape, *key, &IDENTITY3));
-                let info = &mut objects[base + placed.solid];
-                info.triangles = m.as_ref().map_or(0, |m| m.triangles.len());
-                info.bounds = match &field {
-                    Some(_) => field_box.map(|e| (e.min, e.max)),
-                    None => m.as_deref().and_then(mesh_bounds),
-                };
-                let prints = placed.print && placed.show && emission.insert.is_none();
-                info.printed = prints;
-                if info.bounds.is_none() {
-                    continue;
-                }
-                // An assembly's bodies are named by their label, else by the object and the body; the
-                // first body an object lists is the object itself, so it takes the object's name.
-                let listed = inst.script.object(&placed.object);
-                let assembly = listed.is_some_and(|o| o.bodies.len() > 1);
-                let first = listed.is_some_and(|o| o.glued.first() == Some(&placed.solid));
-                let object_name = placed.name.as_deref().unwrap_or(&placed.object);
-                let label = match &p.solids[placed.solid].label {
-                    _ if !assembly => object_name.to_string(),
-                    Some(label) => label.clone(),
-                    None if first => object_name.to_string(),
-                    None => format!("{object_name} {}", p.solids[placed.solid].id),
-                };
-                let printer_box = field.as_ref().and_then(|(_, shape, key)| extent_of(shape, *key, &TO_PRINTER)).map(|e| Bounds { min: e.min, max: e.max });
-                steps.halt()?;
-                // A body filled whole (`m.fill(body, material)`) prints in that material all through,
-                // its first layer and its inside too, as its own colour.
-                let whole = inst.script.paint.get(&placed.solid).and_then(|op| op.whole()).map(|(w, _)| swatch_color(&placed.paint, &w, &mut colors));
-                // else the placement's, else the project's first, else an implicit first colour
-                let color = match whole.or_else(|| placed.color.clone()).or_else(|| c.colors.first().map(|k| k.name.clone())) {
-                    Some(name) => name,
-                    None => {
-                        if !colors.iter().any(|k| k.name == FIRST_COLOUR) {
-                            let d = default_color(0);
-                            colors.push(fab_plate::PrintColor { name: FIRST_COLOUR.into(), rgb: None, fallback: [d[0], d[1], d[2]], design: None, at: Vec::new(), material: None, implicit: true });
-                        }
-                        FIRST_COLOUR.into()
-                    }
-                };
-                let (mut part, rm) = self.part(&id, &label, placed, display_color(&colors, view_inks, self.colour_mode, &color), m.as_ref(), printer_box, &mut warnings);
-                // Reading optics costs O(1) per solid. Each emitted body carries its own record,
-                // including an insert; an object list does not share its first body's optics.
-                part.optics = p.solids[placed.solid].optics.map(|o| fab_plate::Optics {
-                    throughput: o.throughput,
-                    source: match o.source {
-                        makepad_model_script::lang::OpticsSource::Estimate => fab_plate::OpticsSource::Estimate,
-                        makepad_model_script::lang::OpticsSource::Measured => fab_plate::OpticsSource::Measured,
-                    },
-                });
-                // Each body keeps its own host key (a light pipe's names the LED it carries).
-                part.link = p.solids[placed.solid].link.clone();
-                // Reading keepouts costs O(points) per solid. Each emitted body or insert carries
-                // its own records in the board's frame; a boolean does not inherit its operands'.
-                part.keepouts = plate_keepouts(&p.solids[placed.solid].keepouts);
-                // The bodies an object lists print as one: its placement's id glues them.
-                if inst.script.object(&placed.object).is_some_and(|o| o.glued.contains(&placed.solid)) {
-                    part.body_of = Some(group.clone());
-                }
-                part.fused = fused_pairs.iter().filter_map(|&(x, y)| if x == placed.solid { Some(y) } else if y == placed.solid { Some(x) } else { None }).map(|s| part_id(&inst.name, &p.solids[s].id)).collect();
-                part.fused.sort();
-                part.fused.dedup();
-                solid_colors.push((placed.solid, color.clone()));
-                part_colors.push(color);
-                info.part = prints.then_some(printable_count);
-                printable_count += usize::from(prints);
-                if self.graph.draft == 1.0 && field.is_none() {
-                    info.exact = ExactMeasure::for_node(&graph, nodes[placed.solid], self.graph.brep.as_ref());
-                }
-                printed.push(prints);
-                visible.push(placed.show);
-                attached.push(emission.insert.is_some());
-                links.push(emission.link.clone());
-                named.push(info.frame.clone());
-                inserts.push(emission.insert.as_ref().map(|i| fab_plate::Insert {
-                    into: part_id(&inst.name, &p.solids[emitted[i.into.as_str()].bodies[0]].id),
-                    clearance: i.clearance,
-                    embed: i.embed,
-                    melt: i.melt.clone(),
-                }));
-                parts.push(part);
-                render.push(rm);
-                let node = nodes[placed.solid];
-                part_shapes.push(match &graph.node(node).op {
-                    _ if field.is_some() => Some(ViewShape::Field(graph.clone(), node)),
-                    makepad_csg_graph::Op::Brep { .. } => Some(ViewShape::Exact(graph.clone(), node)),
-                    _ => None,
-                });
-                // Joint booleans mesh their operands, but those vertices approximate the
-                // surface. Keep the analytic solid for the bed contact proof.
-                part_rests.push(field.as_ref().map(|(_, s, key)| (s.clone(), *key)).or_else(|| crate::assembly_rest::shape(&graph, node).map(|s| { let key = s.key(); (Arc::new(s), key) })));
-                part_solids.push(field.as_ref().map(|(_, s, _)| s.clone()).or_else(|| crate::assembly_rest::solid(&graph, node).map(Arc::new)));
-                part_volumes.push(field.as_ref().filter(|_| self.graph.draft == 1.0).map(|(_, shape, key)| {
-                    let v = |p: [f64; 3]| makepad_csg_math::Vec3d::new(p[0], p[1], p[2]);
-                    let cell = field_cell(&graph, node).unwrap_or_else(|| makepad_csg_sdf::default_cell(v(shape.min), v(shape.max), self.graph.finest_cell));
-                    match volume_known(*key, cell) {
-                        Some(volume) => FieldVolume::known_at(volume),
-                        None => {
-                            let (shape, key) = (shape.clone(), *key);
-                            FieldVolume::pending(move || volume_of(&shape, key, cell))
-                        }
-                    }
-                }));
-                part_fields.push(field);
-                handles.push(PartHandles { part: Some(id.clone()), place: Some(group.clone()), at: placed.at, z: placed.z, rotate: placed.rotate, scale: placed.scale, drop: placed.drop, hidden: placed.hidden });
-                placements.insert(group.clone(), Placement { at: placed.at, z: placed.z, rotate: placed.rotate, scale: placed.scale, drop: placed.drop });
-                part_group.push(group);
-                part_src.push((ii, placed.solid));
-            }
-            let _inside = share(measuring.as_ref(), inst.placed.len(), inst.placed.len() + 1, "the parts inside");
-            // Bounds of the solids that are part of placed ones (for highlights and handles), no
-            // search (a highlight needs no tight box): inside a placed field, its subtree tagged
-            // with the solid (every operand is lowered into the part's field, a carve's box
-            // cutter too, and nothing is meshed for them); a field of its own, its node's box.
-            for i in 0..p.solids.len() {
-                let Some(r) = inst.placed.iter().position(|pl| is_within(p, i, pl.solid)) else { continue };
-                if objects[base + i].bounds.is_some() {
-                    continue;
-                }
-                let root_field = fields[r].as_deref();
-                if let Some(b) = root_field.and_then(|f| tagged_bounds(&f.root, makepad_csg_sdf::part_id(&p.solids[i].id))) {
-                    objects[base + i].bounds = Some(b);
-                } else if let Some((_, shape)) = field_of(&graph, nodes[i], &p.solids[i].id) {
-                    objects[base + i].bounds = Some((shape.min, shape.max));
-                } else if self.mesh_fields || root_field.is_none() {
-                    let bkey = graph.node(nodes[i]).key;
-                    if let Some(&cached) = self.brep_bounds_cache.get(&bkey) {
-                        objects[base + i].bounds = Some(cached);
-                    } else if let Some(Ok((min, max))) = self.graph.brep_bounds(&graph, nodes[i]) {
-                        if self.brep_bounds_cache.len() > 512 {
-                            self.brep_bounds_cache.clear();
-                        }
-                        self.brep_bounds_cache.insert(bkey, (min, max));
-                        objects[base + i].bounds = Some((min, max));
-                    } else if let Ok(m) = self.graph.mesh(&graph, nodes[i], cancelled) {
-                        objects[base + i].triangles = m.triangles.len();
-                        objects[base + i].bounds = mesh_bounds(&m);
-                    }
+        };
+        let (mut part, rm) = self.part(&id, &label, placed, display_color(&build.colors, view_inks, self.colour_mode, &color), m.as_ref(), printer_box, &mut build.warnings);
+        // Reading optics costs O(1) per solid. Each emitted body carries its own record,
+        // including an insert; an object list does not share its first body's optics.
+        part.optics = p.solids[placed.solid].optics.map(|o| fab_plate::Optics {
+            throughput: o.throughput,
+            source: match o.source {
+                makepad_model_script::lang::OpticsSource::Estimate => fab_plate::OpticsSource::Estimate,
+                makepad_model_script::lang::OpticsSource::Measured => fab_plate::OpticsSource::Measured,
+            },
+        });
+        // Each body keeps its own host key (a light pipe's names the LED it carries).
+        part.link = p.solids[placed.solid].link.clone();
+        // Reading keepouts costs O(points) per solid. Each emitted body or insert carries
+        // its own records in the board's frame; a boolean does not inherit its operands'.
+        part.keepouts = plate_keepouts(&p.solids[placed.solid].keepouts);
+        // The bodies an object lists print as one: its placement's id glues them.
+        if inst.script.object(&placed.object).is_some_and(|o| o.glued.contains(&placed.solid)) {
+            part.body_of = Some(group.clone());
+        }
+        part.fused = fused_pairs.iter().filter_map(|&(x, y)| if x == placed.solid { Some(y) } else if y == placed.solid { Some(x) } else { None }).map(|s| part_id(&inst.name, &p.solids[s].id)).collect();
+        part.fused.sort();
+        part.fused.dedup();
+        out.meshes.part_colors.push(color.clone());
+        info.part = prints.then_some(out.printable_count);
+        out.printable_count += usize::from(prints);
+        if self.graph.draft == 1.0 && field.is_none() {
+            info.exact = ExactMeasure::for_node(graph, nodes[placed.solid], self.graph.brep.as_ref());
+        }
+        out.meshes.printed.push(prints);
+        out.meshes.visible.push(placed.show);
+        out.attached.push(emission.insert.is_some());
+        out.meshes.links.push(emission.link.clone());
+        out.meshes.named.push(info.frame.clone());
+        out.meshes.inserts.push(emission.insert.as_ref().map(|i| fab_plate::Insert {
+            into: part_id(&inst.name, &p.solids[emitted[i.into.as_str()].bodies[0]].id),
+            clearance: i.clearance,
+            embed: i.embed,
+            melt: i.melt.clone(),
+        }));
+        out.meshes.parts.push(part);
+        out.meshes.render.push(rm);
+        let node = nodes[placed.solid];
+        out.meshes.part_shapes.push(match &graph.node(node).op {
+            _ if field.is_some() => Some(ViewShape::Field(graph.clone(), node)),
+            makepad_csg_graph::Op::Brep { .. } => Some(ViewShape::Exact(graph.clone(), node)),
+            _ => None,
+        });
+        // Joint booleans mesh their operands, but those vertices approximate the
+        // surface. Keep the analytic solid for the bed contact proof.
+        out.part_rests.push(field.as_ref().map(|(_, s, key)| (s.clone(), *key)).or_else(|| crate::assembly_rest::shape(graph, node).map(|s| { let key = s.key(); (Arc::new(s), key) })));
+        out.part_solids.push(field.as_ref().map(|(_, s, _)| s.clone()).or_else(|| crate::assembly_rest::solid(graph, node).map(Arc::new)));
+        out.part_volumes.push(field.as_ref().filter(|_| self.graph.draft == 1.0).map(|(_, shape, key)| {
+            let v = |p: [f64; 3]| makepad_csg_math::Vec3d::new(p[0], p[1], p[2]);
+            let cell = field_cell(graph, node).unwrap_or_else(|| makepad_csg_sdf::default_cell(v(shape.min), v(shape.max), self.graph.finest_cell));
+            match volume_known(*key, cell) {
+                Some(volume) => FieldVolume::known_at(volume),
+                None => {
+                    let (shape, key) = (shape.clone(), *key);
+                    FieldVolume::pending(move || volume_of(&shape, key, cell))
                 }
             }
-            // The areas the script marks (`m.no_trees`, `m.settings`): their own boxes, for
-            // their handles and the gizmo.
-            for i in crate::program::area_solids(p) {
-                if objects[base + i].bounds.is_some() {
-                    continue;
-                }
-                if let Some((_, shape)) = field_of(&graph, nodes[i], &p.solids[i].id) {
-                    objects[base + i].bounds = Some((shape.min, shape.max));
-                } else if let Some(Ok((min, max))) = self.graph.brep_bounds(&graph, nodes[i]) {
+        }));
+        out.part_fields.push(field);
+        out.meshes.handles.push(PartHandles { part: Some(id.clone()), place: Some(group.clone()), at: placed.at, z: placed.z, rotate: placed.rotate, scale: placed.scale, drop: placed.drop, hidden: placed.hidden });
+        out.placements.insert(group.clone(), Placement { at: placed.at, z: placed.z, rotate: placed.rotate, scale: placed.scale, drop: placed.drop });
+        out.part_group.push(group);
+        out.meshes.part_src.push((ii, placed.solid));
+        Ok(Some(color))
+    }
+
+    /// Bounds of the solids that are part of placed ones (for highlights and handles), and of the
+    /// areas the script marks. `fields`: per placed solid, its field.
+    fn bound_inner_solids(&mut self, site: &InstanceSite<'_>, fields: &[Option<Arc<makepad_csg_graph::SdfShape>>], cancelled: Option<&dyn Fn() -> bool>, objects: &mut [ObjectInfo]) {
+        let InstanceSite { inst, graph, nodes, base, .. } = *site;
+        let p = &inst.script.program;
+        // Bounds of the solids that are part of placed ones (for highlights and handles), no
+        // search (a highlight needs no tight box): inside a placed field, its subtree tagged
+        // with the solid (every operand is lowered into the part's field, a carve's box
+        // cutter too, and nothing is meshed for them); a field of its own, its node's box.
+        for i in 0..p.solids.len() {
+            let Some(r) = inst.placed.iter().position(|pl| is_within(p, i, pl.solid)) else { continue };
+            if objects[base + i].bounds.is_some() {
+                continue;
+            }
+            let root_field = fields[r].as_deref();
+            if let Some(b) = root_field.and_then(|f| tagged_bounds(&f.root, makepad_csg_sdf::part_id(&p.solids[i].id))) {
+                objects[base + i].bounds = Some(b);
+            } else if let Some((_, shape)) = field_of(graph, nodes[i], &p.solids[i].id) {
+                objects[base + i].bounds = Some((shape.min, shape.max));
+            } else if self.mesh_fields || root_field.is_none() {
+                let bkey = graph.node(nodes[i]).key;
+                if let Some(&cached) = self.brep_bounds_cache.get(&bkey) {
+                    objects[base + i].bounds = Some(cached);
+                } else if let Some(Ok((min, max))) = self.graph.brep_bounds(graph, nodes[i]) {
+                    if self.brep_bounds_cache.len() > 512 {
+                        self.brep_bounds_cache.clear();
+                    }
+                    self.brep_bounds_cache.insert(bkey, (min, max));
                     objects[base + i].bounds = Some((min, max));
-                } else if let Ok(m) = self.graph.mesh(&graph, nodes[i], cancelled) {
+                } else if let Ok(m) = self.graph.mesh(graph, nodes[i], cancelled) {
                     objects[base + i].triangles = m.triangles.len();
                     objects[base + i].bounds = mesh_bounds(&m);
                 }
             }
-            // A mechanism with a missing body cannot be simulated as the complete assembly.
-            let _fitting = steps.enter("fitting the joints", usize::from(crate::mech::jointed(p)))?;
-            if let Some(mut m) = mech.filter(|m| m.solids.iter().all(|s| inst.placed.iter().any(|pl| pl.solid == *s && pl.print))) {
-                let mut finals = Vec::new();
-                for &s in &m.solids {
-                    finals.push(self.graph.mesh(&m.graph, m.nodes[s], cancelled).map_err(|f| fail(s, f))?);
-                }
-                m.finals = finals;
-                // a part bonded to one of a flexible material bends about it
-                for bond in &mut m.plan.bonds {
-                    let solid = m.solids[bond.to];
-                    let material = solid_colors.iter().find(|(s, _)| *s == solid).and_then(|(_, name)| colors.iter().find(|k| k.name == *name)).and_then(|k| k.material.as_deref());
-                    bond.flexible = material.is_some_and(fab_plate::flexible);
-                }
-                // how they bend is measured after the build ([`Mech::measure_flexes`])
-                m.instance = inst.name.clone();
-                m.file = file.to_string();
-                m.names = m.names.iter().map(|n| part_id(&inst.name, n)).collect();
-                mechs.push(m);
+        }
+        // The areas the script marks (`m.no_trees`, `m.settings`): their own boxes, for
+        // their handles and the gizmo.
+        for i in crate::program::area_solids(p) {
+            if objects[base + i].bounds.is_some() {
+                continue;
             }
-            // A flaw belongs to the body handed out, including its placement. A split's
-            // pin note belongs to the cut under its placement, and its pieces say it once.
-            let mut body_notes = Vec::new();
-            for (s, &node) in p.solids.iter().zip(&nodes) {
-                let (line, col) = s.loc.unwrap_or((1, 1));
-                if s.proto == "Split" {
-                    if let Some(StepNote::SplitWithoutPins(no_room)) = self.graph.note(&p.graph, made_node(&p.graph, s.node)) {
-                        let text = format!("{file}:{line}:{col}: {}", split_without_pins(no_room));
-                        if !body_notes.contains(&text) {
-                            body_notes.push(text);
-                        }
+            if let Some((_, shape)) = field_of(graph, nodes[i], &p.solids[i].id) {
+                objects[base + i].bounds = Some((shape.min, shape.max));
+            } else if let Some(Ok((min, max))) = self.graph.brep_bounds(graph, nodes[i]) {
+                objects[base + i].bounds = Some((min, max));
+            } else if let Ok(m) = self.graph.mesh(graph, nodes[i], cancelled) {
+                objects[base + i].triangles = m.triangles.len();
+                objects[base + i].bounds = mesh_bounds(&m);
+            }
+        }
+    }
+
+    /// What the built bodies report of themselves, one line each.
+    fn body_notes(&self, p: &Program, file: &str, graph: &Graph, nodes: &[NodeId]) -> Vec<String> {
+        // A flaw belongs to the body handed out, including its placement. A split's
+        // pin note belongs to the cut under its placement, and its pieces say it once.
+        let mut body_notes = Vec::new();
+        for (s, &node) in p.solids.iter().zip(nodes) {
+            let (line, col) = s.loc.unwrap_or((1, 1));
+            if s.proto == "Split" {
+                if let Some(StepNote::SplitWithoutPins(no_room)) = self.graph.note(&p.graph, made_node(&p.graph, s.node)) {
+                    let text = format!("{file}:{line}:{col}: {}", split_without_pins(no_room));
+                    if !body_notes.contains(&text) {
+                        body_notes.push(text);
                     }
                 }
-                if self.modelling == crate::Modelling::Fast && matches!(graph.node(node).op, makepad_csg_graph::Op::Brep { .. })
-                    && self.graph.note(&graph, node) == Some(StepNote::FailsFullCheck)
-                {
-                    body_notes.push(format!("{file}:{line}:{col}: this shape builds and can be printed, but the modelling kernel's full check reports a small flaw in it, in Fast and in Exact alike. Another CAD tool may reject an export of it."));
-                }
             }
-            warnings.splice(notes_end..notes_end, body_notes);
-            // the person's numbers, judged on what was just built; a failing one is also a warning
-            // at its line (a person's edit commits with it, an AI edit is refused by its caller)
-            let judged = judge_expects(&mut self.graph, &graph, &nodes, inst, cancelled);
-            warnings.extend(judged.iter().filter(|j| j.verdict() == crate::expect::Verdict::Fail).map(|j| j.says()));
-            expects.extend(judged);
-            built.push(Last { graph, nodes, solids: p.solids.iter().map(|s| part_id(&inst.name, &s.id)).collect(), ids: p.solids.iter().map(|s| s.id.clone()).collect(), sides: written_sides(p) });
+            if self.modelling == crate::Modelling::Fast && matches!(graph.node(node).op, makepad_csg_graph::Op::Brep { .. })
+                && self.graph.note(graph, node) == Some(StepNote::FailsFullCheck)
+            {
+                body_notes.push(format!("{file}:{line}:{col}: this shape builds and can be printed, but the modelling kernel's full check reports a small flaw in it, in Fast and in Exact alike. Another CAD tool may reject an export of it."));
+            }
         }
-        if parts.is_empty() && c.instances.iter().any(|i| !i.script.program.solids.is_empty()) {
-            warnings.push("nothing is on the plate: a script emits its objects with object(name)".into());
-        }
-        let build = MeshBuild { objects, built, mechs, expects, pending_clay_tier3, warnings, colors };
-        let meshes = PlacementMeshes { parts, render, handles, printed, visible, links, named, inserts, part_src, part_shapes, part_colors };
-        Ok((build, InstanceMeshes { meshes, placements, part_group, attached, part_fields, part_volumes, part_rests, part_solids }))
+        body_notes
     }
 
     fn plan_and_layout_plate(
         &mut self, c: &Compiled, arrange_gap: Option<f64>, instances: InstanceMeshes, build: &mut MeshBuild,
         mapped: &Mapped, steps: &Steps<'_>, plate_step: Option<&makepad_jobs::JobReporter>,
     ) -> Result<LaidOutPlate, Failure> {
-        let InstanceMeshes { mut meshes, placements, part_group, attached, part_fields, part_volumes, part_rests, part_solids } = instances;
+        let InstanceMeshes { mut meshes, placements, part_group, attached, part_fields, part_volumes, part_rests, part_solids, .. } = instances;
         let PlacementMeshes { parts, render, part_src, part_colors, printed, .. } = &mut meshes;
         let MeshBuild { colors, warnings, built, .. } = build;
         let inks = &mapped.inks;
@@ -5798,7 +5846,7 @@ fn extract_evaluated_seam(
         (lo[2] + hi[2]) * 0.5,
     ];
     let mut spans = [(hi[0] - lo[0]).abs(), (hi[1] - lo[1]).abs(), (hi[2] - lo[2]).abs()];
-    spans.sort_by(|a, b| a.total_cmp(b));
+    spans.sort_by(f64::total_cmp);
     let max_bevel = (spans[1] * 0.5).max(spans[0] * 0.95).clamp(4.0, 200.0);
 
     let mut seam_edges: Vec<&makepad_csg_graph::BrepEntity> = Vec::new();

@@ -458,3 +458,7 @@ pub fn load_dir(dir: &Path) -> Result<Sources, Vec<Diag>> {
         Err(errors)
     }
 }
+
+pub(crate) fn by_name(a: &&Doc, b: &&Doc) -> std::cmp::Ordering {
+    a.name.cmp(&b.name)
+}

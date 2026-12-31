@@ -2098,6 +2098,136 @@ fn unit64(v: P3) -> P3 {
     if n > 0.0 { v.map(|x| x / n) } else { [0., 0., 1.] }
 }
 
+/// Scratch sets by hash: what leaves a plan is sorted.
+type BrickSet = std::collections::HashSet<[i32; 3]>;
+
+/// One dab of a plan being laid out, its bricks by coordinates.
+struct DabDraft {
+    stroke: u32,
+    op: ClayBrushOp,
+    recs: Vec<GpuClayDab>,
+    /// The bricks it makes, each once.
+    born: Vec<[i32; 3]>,
+    write: BrickSet,
+    end: bool,
+    snapshot: bool,
+}
+
+/// The dabs of [`ClayReplayPlan::build`] so far.
+struct PlanDraft {
+    /// The voxel pitch and half the band, mm.
+    h: f64,
+    band: f64,
+    /// The first dab that makes each brick.
+    born: HashMap<[i32; 3], u32>,
+    /// What the sprays paint and read.
+    extra: BrickSet,
+    dabs: Vec<DabDraft>,
+    styled: bool,
+}
+
+/// `b` and its face neighbours. Out of line: a set's growth is much code to repeat at each use.
+#[inline(never)]
+fn add_with_faces(set: &mut BrickSet, b: [i32; 3]) {
+    set.insert(b);
+    set.extend(faces(b));
+}
+
+/// The voxels within `reach` of the box `lo..hi`.
+fn voxels(h: f64, lo: P3, hi: P3, reach: f64) -> ([i32; 3], [i32; 3]) {
+    (std::array::from_fn(|j| ((lo[j] - reach) / h).ceil() as i32), std::array::from_fn(|j| ((hi[j] + reach) / h).floor() as i32))
+}
+
+fn dab_record(a: P3, b: P3, r: f64, s: f64, aux0: P3, aux1: P3, flags: u32, rgba: u32) -> GpuClayDab {
+    let f = |p: P3| p.map(|x| x as f32);
+    let (a, b, x0, x1) = (f(a), f(b), f(aux0), f(aux1));
+    GpuClayDab { a_rad: [a[0], a[1], a[2], r as f32], b_str: [b[0], b[1], b[2], s as f32], aux0: [x0[0], x0[1], x0[2], f32::from_bits(flags)], aux1: [x1[0], x1[1], x1[2], f32::from_bits(rgba)] }
+}
+
+impl PlanDraft {
+    /// The bricks `ClayIsland::materialize` makes round a box, the next dab their first.
+    fn materialize(&mut self, draft: &mut DabDraft, lo: P3, hi: P3) {
+        let (h, k) = (self.h, self.dabs.len() as u32);
+        let lower = lo.map(|x| (x / (8. * h)).floor() as i32 - 1);
+        let upper = hi.map(|x| (x / (8. * h)).floor() as i32 + 1);
+        for b in bricks(lower, upper) {
+            if let std::collections::hash_map::Entry::Vacant(e) = self.born.entry(b) { e.insert(k); draft.born.push(b); }
+        }
+    }
+
+    /// Append a dab of the gesture `stroke` (from 1); one that does nothing is left out.
+    fn push_dab(&mut self, stroke: u32, dab: &ClayDab, base: &dyn Fn(P3) -> f64) {
+        let (h, band, r) = (self.h, self.band, dab.radius);
+        if !(r > 0. && r.is_finite()) { return; }
+        let mut draft = DabDraft { stroke, op: dab.op, recs: Vec::new(), born: Vec::new(), write: BrickSet::new(), end: false, snapshot: false };
+        let lo: P3 = std::array::from_fn(|j| dab.a[j].min(dab.b[j]));
+        let hi: P3 = std::array::from_fn(|j| dab.a[j].max(dab.b[j]));
+        let op = op_code(dab.op);
+        match dab.op {
+            ClayBrushOp::Spraypaint => {
+                let Some(color) = dab.color.filter(|c| c[3] > 0) else { return };
+                let (lower, upper) = voxels(h, lo, hi, r);
+                for b in bricks(brick_of(lower), brick_of(upper)) {
+                    if !self.born.contains_key(&b) {
+                        // a brick of the base alone, far from its surface, is not painted
+                        let centre = b.map(|c| (f64::from(c * 8) + 3.5) * h);
+                        if base(centre).abs() > 2. * (3.5 * 3f64.sqrt() + 2.) * h { continue; }
+                    }
+                    draft.write.insert(b);
+                    add_with_faces(&mut self.extra, b);
+                }
+                let mut flags = op | FLAG_COLOR;
+                let mut normal = [0.; 3];
+                if let Some((_, n)) = dab.plane {
+                    flags |= FLAG_PLANE;
+                    normal = unit64(n);
+                    // the occlusion samples lie between the brush's contact and the voxels
+                    let reach = r.max(2. * h) + h;
+                    let (lower, upper) = (lo.map(|x| ((x - reach) / h).floor() as i32), hi.map(|x| ((x + reach) / h).floor() as i32 + 1));
+                    self.extra.extend(bricks(brick_of(lower), brick_of(upper)));
+                }
+                if let Some(finish) = dab.finish { flags |= FLAG_FINISH | u32::from(finish[0]) << 16 | u32::from(finish[1]) << 24; }
+                draft.recs.push(dab_record(dab.a, dab.b, r, dab.strength, [0.; 3], normal, flags, u32::from_le_bytes(color)));
+                self.styled = true;
+            }
+            ClayBrushOp::Grab => {
+                let delta: P3 = std::array::from_fn(|j| dab.b[j] - dab.a[j]);
+                let length = delta.iter().map(|x| x * x).sum::<f64>().sqrt();
+                if length < 1e-9 { return; }
+                let steps = ((length / (0.25 * r)).ceil() as usize).clamp(1, 32);
+                let pull = dab.strength.clamp(0., 1.);
+                let step = delta.map(|x| x / steps as f64);
+                let centre = |i: usize| -> P3 { std::array::from_fn(|j| dab.a[j] + delta[j] * (i as f64 / steps as f64)) };
+                for i in 0..steps {
+                    let (c0, c) = (centre(i), centre(i + 1));
+                    self.materialize(&mut draft, std::array::from_fn(|j| c0[j].min(c[j]) - (r + band)), std::array::from_fn(|j| c0[j].max(c[j]) + (r + band)));
+                    let (lower, upper) = voxels(h, c, c, r);
+                    draft.write.extend(bricks(brick_of(lower), brick_of(upper)));
+                    draft.recs.push(dab_record(c, c0, r, pull, step, [0.; 3], op, 0));
+                }
+            }
+            _ => {
+                let cap_r = r * (0.35 + 0.65 * dab.strength.clamp(0.05, 1.));
+                let blend = r * 0.45;
+                let reach = if matches!(dab.op, ClayBrushOp::ClayAdd | ClayBrushOp::ClayCarve) { cap_r + blend + band } else { r };
+                let extent = reach.max(r + band);
+                self.materialize(&mut draft, lo.map(|x| x - extent), hi.map(|x| x + extent));
+                let (lower, upper) = voxels(h, lo, hi, reach);
+                draft.write.extend(bricks(brick_of(lower), brick_of(upper)));
+                let styles = !matches!(dab.op, ClayBrushOp::Smooth | ClayBrushOp::Flatten);
+                let mut flags = op;
+                let mut rgba = 0;
+                if let Some(c) = dab.color.filter(|c| c[3] > 0 && styles) { flags |= FLAG_COLOR; rgba = u32::from_le_bytes(c); self.styled = true; }
+                if let Some(finish) = dab.finish.filter(|_| styles) { flags |= FLAG_FINISH | u32::from(finish[0]) << 16 | u32::from(finish[1]) << 24; self.styled = true; }
+                let (mut origin, mut normal) = ([0.; 3], [0.; 3]);
+                if let (ClayBrushOp::Flatten, Some((o, n))) = (dab.op, dab.plane) { flags |= FLAG_PLANE; origin = o; normal = unit64(n); }
+                draft.recs.push(dab_record(dab.a, dab.b, r, dab.strength, origin, normal, flags, rgba));
+            }
+        }
+        self.dabs.push(draft);
+    }
+}
+
 impl ClayReplayPlan {
     /// The plan of `ClayIsland::from_strokes(pitch, strokes, base)`.
     pub fn from_strokes(pitch: f32, strokes: &Strokes, base: &dyn Fn(P3) -> f64) -> Self {
@@ -2134,135 +2264,39 @@ impl ClayReplayPlan {
     /// `base` (canonical mm) is asked once per brick a spray would paint before any dab made
     /// it, as `ClayIsland::apply_spraypaint_dab` asks.
     pub fn build(pitch: f32, strokes: &[ClayReplayStroke], base: &dyn Fn(P3) -> f64) -> Self {
-        use std::collections::HashSet;
-        // Scratch sets by hash: what leaves here is sorted (`coords`, and each list by index).
-        type Set = HashSet<[i32; 3]>;
         let h = pitch as f64;
-        let band = BAND_HALF_CELLS as f64 * h;
-        struct Draft { stroke: u32, op: ClayBrushOp, recs: Vec<GpuClayDab>, born: Vec<[i32; 3]>, write: Set, end: bool, snapshot: bool }
-        let mut born: HashMap<[i32; 3], u32> = HashMap::new();
-        let mut extra: Set = Set::new();
-        let mut drafts: Vec<Draft> = Vec::new();
-        let mut styled = false;
-        let f = |p: P3| p.map(|x| x as f32);
-        let record = |a: P3, b: P3, r: f64, s: f64, aux0: P3, aux1: P3, flags: u32, rgba: u32| {
-            let (a, b, x0, x1) = (f(a), f(b), f(aux0), f(aux1));
-            GpuClayDab { a_rad: [a[0], a[1], a[2], r as f32], b_str: [b[0], b[1], b[2], s as f32], aux0: [x0[0], x0[1], x0[2], f32::from_bits(flags)], aux1: [x1[0], x1[1], x1[2], f32::from_bits(rgba)] }
-        };
+        let mut plan = PlanDraft { h, band: BAND_HALF_CELLS as f64 * h, born: HashMap::new(), extra: BrickSet::new(), dabs: Vec::new(), styled: false };
         for (s, stroke) in strokes.iter().enumerate() {
-            let first = drafts.len();
-            for dab in &stroke.dabs {
-                let r = dab.radius;
-                if !(r > 0. && r.is_finite()) { continue; }
-                let k = drafts.len() as u32;
-                let mut draft = Draft { stroke: s as u32 + 1, op: dab.op, recs: Vec::new(), born: Vec::new(), write: Set::new(), end: false, snapshot: false };
-                // the bricks ClayIsland::materialize makes round a box, this dab their first
-                let mut materialize = |draft: &mut Draft, lo: P3, hi: P3| {
-                    let lower = lo.map(|x| (x / (8. * h)).floor() as i32 - 1);
-                    let upper = hi.map(|x| (x / (8. * h)).floor() as i32 + 1);
-                    for b in bricks(lower, upper) {
-                        if let std::collections::hash_map::Entry::Vacant(e) = born.entry(b) { e.insert(k); draft.born.push(b); }
-                    }
-                };
-                let voxels = |lo: P3, hi: P3, reach: f64| -> ([i32; 3], [i32; 3]) {
-                    (std::array::from_fn(|j| ((lo[j] - reach) / h).ceil() as i32), std::array::from_fn(|j| ((hi[j] + reach) / h).floor() as i32))
-                };
-                let lo: P3 = std::array::from_fn(|j| dab.a[j].min(dab.b[j]));
-                let hi: P3 = std::array::from_fn(|j| dab.a[j].max(dab.b[j]));
-                let op = op_code(dab.op);
-                match dab.op {
-                    ClayBrushOp::Spraypaint => {
-                        let Some(color) = dab.color.filter(|c| c[3] > 0) else { continue };
-                        drop(materialize);
-                        let (lower, upper) = voxels(lo, hi, r);
-                        for b in bricks(brick_of(lower), brick_of(upper)) {
-                            if !born.contains_key(&b) {
-                                // a brick of the base alone, far from its surface, is not painted
-                                let centre = b.map(|c| (f64::from(c * 8) + 3.5) * h);
-                                if base(centre).abs() > 2. * (3.5 * 3f64.sqrt() + 2.) * h { continue; }
-                            }
-                            draft.write.insert(b);
-                            extra.insert(b);
-                            extra.extend(faces(b));
-                        }
-                        let mut flags = op | FLAG_COLOR;
-                        let mut normal = [0.; 3];
-                        if let Some((_, n)) = dab.plane {
-                            flags |= FLAG_PLANE;
-                            normal = unit64(n);
-                            // the occlusion samples lie between the brush's contact and the voxels
-                            let reach = r.max(2. * h) + h;
-                            let (lower, upper) = (lo.map(|x| ((x - reach) / h).floor() as i32), hi.map(|x| ((x + reach) / h).floor() as i32 + 1));
-                            extra.extend(bricks(brick_of(lower), brick_of(upper)));
-                        }
-                        if let Some(finish) = dab.finish { flags |= FLAG_FINISH | u32::from(finish[0]) << 16 | u32::from(finish[1]) << 24; }
-                        draft.recs.push(record(dab.a, dab.b, r, dab.strength, [0.; 3], normal, flags, u32::from_le_bytes(color)));
-                        styled = true;
-                    }
-                    ClayBrushOp::Grab => {
-                        let delta: P3 = std::array::from_fn(|j| dab.b[j] - dab.a[j]);
-                        let length = delta.iter().map(|x| x * x).sum::<f64>().sqrt();
-                        if length < 1e-9 { continue; }
-                        let steps = ((length / (0.25 * r)).ceil() as usize).clamp(1, 32);
-                        let pull = dab.strength.clamp(0., 1.);
-                        let step = delta.map(|x| x / steps as f64);
-                        let centre = |i: usize| -> P3 { std::array::from_fn(|j| dab.a[j] + delta[j] * (i as f64 / steps as f64)) };
-                        for i in 0..steps {
-                            let (c0, c) = (centre(i), centre(i + 1));
-                            materialize(&mut draft, std::array::from_fn(|j| c0[j].min(c[j]) - (r + band)), std::array::from_fn(|j| c0[j].max(c[j]) + (r + band)));
-                            let (lower, upper) = voxels(c, c, r);
-                            draft.write.extend(bricks(brick_of(lower), brick_of(upper)));
-                            draft.recs.push(record(c, c0, r, pull, step, [0.; 3], op, 0));
-                        }
-                    }
-                    _ => {
-                        let cap_r = r * (0.35 + 0.65 * dab.strength.clamp(0.05, 1.));
-                        let blend = r * 0.45;
-                        let reach = if matches!(dab.op, ClayBrushOp::ClayAdd | ClayBrushOp::ClayCarve) { cap_r + blend + band } else { r };
-                        let extent = reach.max(r + band);
-                        materialize(&mut draft, lo.map(|x| x - extent), hi.map(|x| x + extent));
-                        let (lower, upper) = voxels(lo, hi, reach);
-                        draft.write.extend(bricks(brick_of(lower), brick_of(upper)));
-                        let styles = !matches!(dab.op, ClayBrushOp::Smooth | ClayBrushOp::Flatten);
-                        let mut flags = op;
-                        let mut rgba = 0;
-                        if let Some(c) = dab.color.filter(|c| c[3] > 0 && styles) { flags |= FLAG_COLOR; rgba = u32::from_le_bytes(c); styled = true; }
-                        if let Some(finish) = dab.finish.filter(|_| styles) { flags |= FLAG_FINISH | u32::from(finish[0]) << 16 | u32::from(finish[1]) << 24; styled = true; }
-                        let (mut origin, mut normal) = ([0.; 3], [0.; 3]);
-                        if let (ClayBrushOp::Flatten, Some((o, n))) = (dab.op, dab.plane) { flags |= FLAG_PLANE; origin = o; normal = unit64(n); }
-                        draft.recs.push(record(dab.a, dab.b, r, dab.strength, origin, normal, flags, rgba));
-                    }
-                }
-                drafts.push(draft);
-            }
-            if drafts.len() > first {
-                drafts.last_mut().unwrap().end = true;
+            let first = plan.dabs.len();
+            for dab in &stroke.dabs { plan.push_dab(s as u32 + 1, dab, base); }
+            if let Some(last) = plan.dabs[first..].last_mut() {
+                last.end = true;
                 // the gesture's first dab that runs (one before it may have been skipped)
-                drafts[first].snapshot = drafts[first].op == ClayBrushOp::SurfaceFollow;
+                plan.dabs[first].snapshot = plan.dabs[first].op == ClayBrushOp::SurfaceFollow;
             }
         }
+        let PlanDraft { born, extra: mut all, dabs, styled, .. } = plan;
         // every brick a dab makes, their face neighbours (a smooth or a redistance reads them),
         // and what the sprays paint and read
-        let mut all: Set = extra;
-        for b in born.keys() { all.insert(*b); all.extend(faces(*b)); }
+        for b in born.keys() { add_with_faces(&mut all, *b); }
         let mut coords: Vec<[i32; 3]> = all.into_iter().filter(|b| b.iter().all(|c| (-COORD_BIAS..COORD_BIAS).contains(c))).collect();
         coords.sort_unstable();
         let index: HashMap<[i32; 3], u32> = coords.iter().enumerate().map(|(i, b)| (*b, i as u32)).collect();
         // `coords` is sorted, so a list sorted by index is the set in brick order.
-        let listed = |set: &Set| -> Vec<u32> {
-            let mut list: Vec<u32> = set.iter().filter_map(|b| index.get(b).copied()).collect();
+        let listed = |set: &mut dyn Iterator<Item = &[i32; 3]>| -> Vec<u32> {
+            let mut list: Vec<u32> = set.filter_map(|b| index.get(b).copied()).collect();
             list.sort_unstable();
             list
         };
-        let mut batches = Vec::with_capacity(drafts.len());
-        let mut gesture: Set = Set::new();
-        for d in drafts {
-            let mut refresh = Set::new();
+        let mut batches = Vec::with_capacity(dabs.len());
+        let mut gesture = BrickSet::new();
+        for d in dabs {
+            let mut refresh = BrickSet::new();
             if d.op != ClayBrushOp::Spraypaint {
-                for b in d.born.iter().chain(&d.write) { refresh.insert(*b); refresh.extend(faces(*b)); }
+                for b in d.born.iter().chain(&d.write) { add_with_faces(&mut refresh, *b); }
             }
             gesture.extend(refresh.iter().copied());
-            let mut redistance = Set::new();
+            let mut redistance = BrickSet::new();
             if d.end {
                 // a redistance writes the bricks beside a dirty one and regrades their neighbours
                 for b in &gesture { redistance.extend(bricks(b.map(|c| c - 1), b.map(|c| c + 1))); }
@@ -2270,8 +2304,8 @@ impl ClayReplayPlan {
                 gesture.clear();
             }
             batches.push(GpuClayDabBatch {
-                stroke_id: d.stroke, op: d.op, dabs: d.recs, born_bricks: listed(&d.born.iter().copied().collect()), active_bricks: listed(&d.write),
-                refresh_bricks: listed(&refresh), is_stroke_end: d.end, needs_surface_follow_snapshot: d.snapshot, redistance_bricks: listed(&redistance),
+                stroke_id: d.stroke, op: d.op, dabs: d.recs, born_bricks: listed(&mut d.born.iter()), active_bricks: listed(&mut d.write.iter()),
+                refresh_bricks: listed(&mut refresh.iter()), is_stroke_end: d.end, needs_surface_follow_snapshot: d.snapshot, redistance_bricks: listed(&mut redistance.iter()),
             });
         }
         let born_dab = coords.iter().map(|b| born.get(b).copied().unwrap_or(u32::MAX)).collect();

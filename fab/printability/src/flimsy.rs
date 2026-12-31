@@ -359,7 +359,7 @@ fn detect_flimsy_details(
             continue;
         }
         mean = mean * (1.0 / total_area);
-        thick_samples.sort_by(|a, b| a.total_cmp(b));
+        thick_samples.sort_by(f64::total_cmp);
         let median_d = thick_samples[thick_samples.len() / 2].max(0.05);
 
         // 3x3 symmetric covariance matrix of area-weighted triangle centroids.

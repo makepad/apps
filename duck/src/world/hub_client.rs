@@ -7,11 +7,11 @@
 //! models' own formats. [`Perception`] decides what is asked next. It never waits for an answer.
 use super::entities::{EntityKind, Label, Sighting};
 use super::voxel_map::VOXEL_M;
-use super::{add, median, scale, DuckWorldMap, Lens, Point, Pose, Sensed, ViewFix, WorldUpdate, TOF_RANGE};
+use super::{add, length, median, scale, DuckWorldMap, Lens, Point, sub, Pose, Sensed, ViewFix, WorldUpdate, TOF_RANGE};
 use crate::link::CameraFrame;
 use crate::scene::Picture;
 use makepad_ai_hub::client::{ContentProvider, LocalService};
-use makepad_ai_hub::hub_order::{order, pinned_bases, APP_PORT};
+use makepad_ai_hub::hub_order::{is_this_machine, order, pinned_bases, APP_PORT};
 use makepad_ai_hub::makepad_base64::{base64_encode, BASE64_STANDARD};
 use makepad_ai_hub::node_conf::NodeConf;
 use makepad_ai_hub::protocol::{GenerateRequestJson, NamedInputJson};
@@ -19,13 +19,15 @@ use makepad_ai_hub::registry::Domain;
 use makepad_ai_hub::testpattern::encode_png_rgb8;
 use makepad_strict_json::{obj, parse, Value};
 use makepad_widgets::makepad_platform::thread::{SignalToUI, SpawnError, ThreadOptions, ThreadSpawner};
+use makepad_widgets::makepad_zune_png::makepad_zune_core::bit_depth::{BitDepth, ByteEndian};
 use makepad_widgets::makepad_zune_png::makepad_zune_core::bytestream::ZCursor;
+use makepad_widgets::makepad_zune_png::makepad_zune_core::colorspace::ColorSpace;
 use makepad_widgets::makepad_zune_png::PngDecoder;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const DEPTH_MODEL: &str = "da3-metric-large";
 pub const VIEWS_MODEL: &str = "mapanything-apache";
@@ -39,6 +41,14 @@ pub const VIEW_SIZE: usize = 518;
 const DEPTH_FIELD: f32 = 60.;
 /// Fewer range finder zones than this say nothing about the depth's scale.
 const ANCHORS: usize = 6;
+/// No answer's picture has more pixels than this.
+const MOST_PIXELS: usize = 3840 * 2160;
+/// How long a hub may take to let a job in, and how long to answer it: a model that is not loaded yet
+/// takes its time. After that the lane is free for a newer picture.
+const ADMISSION: Duration = Duration::from_secs(20);
+const ANSWER: Duration = Duration::from_secs(120);
+/// Nobody is farther away than this, m.
+const FARTHEST: f32 = 50.;
 /// The fewest keyframes worth solving together.
 const FEWEST_VIEWS: usize = 4;
 
@@ -125,7 +135,21 @@ pub struct KeyShot {
     pub view: Arc<DepthFrame>,
 }
 
-pub enum Job {
+/// What was known when a question was asked. An answer counts for that alone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Asked {
+    /// Counts the rooms: another duck, or the same after it was away.
+    pub session_gen: u64,
+    /// [`DuckWorldMap::scale_epoch`].
+    pub scale_epoch: u64,
+}
+
+pub struct Job {
+    pub asked: Asked,
+    pub question: Question,
+}
+
+pub enum Question {
     /// How wide the answer is wanted, and the scale to use where the range finder sees nothing.
     Depth { shot: Arc<Shot>, width: usize, scale: f32 },
     Views(Vec<KeyShot>),
@@ -133,7 +157,7 @@ pub enum Job {
     Body { shot: Arc<Shot>, view: Arc<DepthFrame> },
 }
 
-impl Job {
+impl Question {
     pub fn lane(&self) -> Lane {
         match self {
             Self::Depth { .. } => Lane::Depth,
@@ -146,6 +170,7 @@ impl Job {
 
 pub struct Answer {
     pub lane: Lane,
+    pub asked: Asked,
     /// The picture whose depth it is: the other models look at the same one.
     pub shot: Option<Arc<Shot>>,
     pub result: Result<WorldUpdate, String>,
@@ -180,11 +205,12 @@ impl AiHub {
         Ok(service)
     }
 
-    fn finish(service: &LocalService, job: &str, quit: &AtomicBool) -> Result<Vec<Vec<u8>>, String> {
+    fn finish(service: &LocalService, job: &str, until: Instant, quit: &AtomicBool) -> Result<Vec<Vec<u8>>, String> {
         let status = loop {
-            if quit.load(Ordering::Acquire) {
+            let ends = quit.load(Ordering::Acquire);
+            if ends || Instant::now() >= until {
                 let _ = service.cancel(job);
-                return Err("the app ends".into());
+                return Err(if ends { "the app ends" } else { "the hub took too long" }.into());
             }
             let status = service.poll(job).map_err(|why| why.to_string())?;
             match status.state.as_str() {
@@ -201,17 +227,20 @@ impl AiHub {
 impl VisionHub for AiHub {
     fn run(&self, domain: Domain, request: GenerateRequestJson, quit: &AtomicBool) -> Result<Vec<Vec<u8>>, String> {
         let service = self.service()?;
+        // A hub only hands jobs on for the apps of its own machine. A pinned one elsewhere does them itself.
+        let is_ours = is_this_machine(service.base_url());
         let request = GenerateRequestJson {
             // It may be a child's room: nothing of it stays on a disk.
             memory_only: Some(true),
             queue_class: Some("interactive".into()),
-            route: Some("fleet".into()),
-            route_domain: Some(domain.as_str().into()),
+            route: is_ours.then(|| "fleet".into()),
+            route_domain: is_ours.then(|| domain.as_str().into()),
             ..request
         };
-        let job = service.request_pending(domain, &request, &|| quit.load(Ordering::Acquire), &mut |_| {});
+        let began = Instant::now();
+        let job = service.request_pending(domain, &request, &|| quit.load(Ordering::Acquire) || began.elapsed() >= ADMISSION, &mut |_| {});
         let result = job.map_err(|why| why.to_string()).and_then(|job| {
-            let result = Self::finish(&service, &job, quit);
+            let result = Self::finish(&service, &job, began + ANSWER, quit);
             let _ = service.discard(&job);
             result
         });
@@ -233,48 +262,55 @@ fn ask(model: &str, png: &[u8], prompt: Option<String>) -> GenerateRequestJson {
 
 /// Asks one question and works out what the answer says about the room.
 pub fn perform(job: Job, hub: &dyn VisionHub, quit: &AtomicBool) -> Answer {
-    let lane = job.lane();
-    let (shot, result) = match job {
-        Job::Depth { shot, width, scale } => {
+    let Job { asked, question } = job;
+    let lane = question.lane();
+    let (shot, result) = match question {
+        Question::Depth { shot, width, scale } => {
             let depth = shot.png().and_then(|png| hub.run(Domain::Depth, ask(DEPTH_MODEL, png, None), quit)).and_then(|answer| read_depth(&shot, &answer, width, scale));
             (Some(shot), depth.map(|depth| WorldUpdate::Depth(Arc::new(depth))))
         }
-        Job::Views(views) => {
+        Question::Views(views) => {
             let request = ask_views(&views);
             (None, request.and_then(|request| hub.run(Domain::Multiview, request, quit)).and_then(|answer| read_views(&views, &answer)).map(WorldUpdate::Views))
         }
-        Job::Segment { shot, view, label } => {
+        Question::Segment { shot, view, label } => {
             let request = shot.png().map(|png| ask(SEGMENT_MODEL, png, Some(format!("{}:4", label.as_str()))));
             let found = request.and_then(|request| hub.run(Domain::Segment, request, quit)).and_then(|answer| read_masks(&shot, &view, label, &answer));
             (None, found.map(|sightings| WorldUpdate::Seen { query: label, sightings, view }))
         }
-        Job::Body { shot, view } => {
+        Question::Body { shot, view } => {
             let request = shot.png().map(|png| ask(BODY_MODEL, png, Some("detect persons=2".into())));
             let found = request.and_then(|request| hub.run(Domain::Body, request, quit)).and_then(|answer| read_bodies(&shot, &view, &answer));
             // The segmenter says when nobody is there: this model may miss who stands too near.
             (None, found.map(|sightings| WorldUpdate::Seen { query: Label::default(), sightings, view }))
         }
     };
-    Answer { lane, shot, result }
+    Answer { lane, asked, shot, result }
 }
 
-/// A PNG of one channel: its size, its samples, and the most that one can be.
+/// A PNG of one channel: its size, its samples, and the most that one can be. What it says of itself is
+/// checked before there is room made for it.
 fn read_grey(png: &[u8]) -> Result<(usize, usize, Vec<u16>, u16), String> {
     let mut decoder = PngDecoder::new(ZCursor::new(png));
-    let bytes = decoder.decode_raw().map_err(|why| format!("the answer is no PNG: {why:?}"))?;
+    let broken = |why| format!("the answer is no PNG: {why:?}");
+    decoder.decode_headers().map_err(broken)?;
     let (width, height) = decoder.dimensions().ok_or("the answer's PNG has no size")?;
-    // The order that the decoder has put 16 bits in.
-    let is_big = decoder.byte_endian() == makepad_widgets::makepad_zune_png::makepad_zune_core::bit_depth::ByteEndian::BE;
-    let pixels = width * height;
-    if pixels > 0 && bytes.len() == pixels * 2 {
-        let word = if is_big { u16::from_be_bytes } else { u16::from_le_bytes };
-        Ok((width, height, bytes.as_chunks::<2>().0.iter().map(|pair| word(*pair)).collect(), u16::MAX))
-    } else if pixels > 0 && bytes.len() % pixels == 0 && !bytes.is_empty() {
-        // Grey, or the first channel of more: a mask is the same in all.
-        Ok((width, height, bytes.chunks_exact(bytes.len() / pixels).map(|pixel| pixel[0].into()).collect(), u8::MAX.into()))
-    } else {
-        Err("the answer's PNG has another shape than it says".into())
+    let pixels = width.checked_mul(height).filter(|pixels| (1..=MOST_PIXELS).contains(pixels)).ok_or_else(|| format!("the answer's PNG is {width}×{height}"))?;
+    if decoder.colorspace() != Some(ColorSpace::Luma) || decoder.is_animated() {
+        return Err("the answer's PNG is not grey alone".into());
     }
+    let is_deep = decoder.depth() == Some(BitDepth::Sixteen);
+    let bytes = decoder.decode_raw().map_err(broken)?;
+    if bytes.len() != pixels * if is_deep { 2 } else { 1 } {
+        return Err("the answer's PNG has another shape than it says".into());
+    }
+    // The order that the decoder has put 16 bits in.
+    let word = if decoder.byte_endian() == ByteEndian::BE { u16::from_be_bytes } else { u16::from_le_bytes };
+    Ok(if is_deep {
+        (width, height, bytes.as_chunks::<2>().0.iter().map(|pair| word(*pair)).collect(), u16::MAX)
+    } else {
+        (width, height, bytes.into_iter().map(u16::from).collect(), u8::MAX.into())
+    })
 }
 
 fn read_json(bytes: &[u8]) -> Result<Value, String> {
@@ -410,7 +446,8 @@ fn ask_views(views: &[KeyShot]) -> Result<GenerateRequestJson, String> {
 fn read_views(views: &[KeyShot], answer: &[Vec<u8>]) -> Result<Vec<ViewFix>, String> {
     let [json, maps, ..] = answer else { return Err("the multi-view model sent no poses and maps".into()) };
     let json = read_json(json)?;
-    if json.get("frame").and_then(Value::as_str) != Some("input") || json.get("width").and_then(Value::as_u64) != Some(VIEW_SIZE as u64) {
+    let is_square = ["width", "height"].iter().all(|side| json.get(side).and_then(Value::as_u64) == Some(VIEW_SIZE as u64));
+    if json.get("frame").and_then(Value::as_str) != Some("input") || !is_square {
         return Err("the views are in another frame or size than asked for".into());
     }
     let found = json.get("views").and_then(Value::as_arr).filter(|found| found.len() == views.len()).ok_or("not every view was answered")?;
@@ -552,7 +589,8 @@ fn read_bodies(shot: &Shot, view: &DepthFrame, answer: &[Vec<u8>]) -> Result<Vec
         let place = |p: Point| view.sensed.odom_from_cam.apply(add(p, shift));
         let points: Vec<_> = points.iter().map(|p| place(add(*p, at))).collect();
         let [head, trunk_at] = [mean(&FACE), trunk].map(place);
-        if at[2] <= 0.1 || !points.iter().flatten().all(|v| v.is_finite()) {
+        let is_near = |p: &Point| length(sub(*p, view.sensed.odom_from_cam.pos)) < FARTHEST;
+        if at[2] <= 0.1 || !points.iter().chain([&head, &trunk_at]).all(is_near) {
             continue;
         }
         let rgb = shot.lens.project(trunk).map_or([128; 3], |at| shot.pixel(at));
@@ -587,8 +625,8 @@ pub struct Perception {
     /// Standing questions that are due, and the next one.
     due: usize,
     next: usize,
-    /// Answers of an older map than this one do not count.
-    epoch_at: f64,
+    /// See [`Asked`].
+    session_gen: u64,
     now: f64,
 }
 
@@ -599,8 +637,8 @@ impl Perception {
 
     /// Another duck, another room.
     pub fn start_over(&mut self) {
-        let lanes = self.lanes;
-        *self = Self { lanes, epoch_at: f64::INFINITY, now: self.now, ..Self::default() };
+        // Their threads are still busy with the old one's questions.
+        *self = Self { lanes: self.lanes, session_gen: self.session_gen + 1, now: self.now, ..Self::default() };
     }
 
     /// The lanes whose last question was answered, a bit for each.
@@ -615,24 +653,21 @@ impl Perception {
         !state.is_busy && state.asked.is_none_or(|asked| self.now - asked >= every)
     }
 
-    fn ask(&mut self, job: Job, jobs: &mut Vec<Job>) {
-        let state = &mut self.lanes[job.lane() as usize];
+    fn ask(&mut self, question: Question, map: &DuckWorldMap, jobs: &mut Vec<Job>) {
+        let state = &mut self.lanes[question.lane() as usize];
         (state.is_busy, state.asked) = (true, Some(self.now));
-        jobs.push(job);
+        jobs.push(Job { asked: Asked { session_gen: self.session_gen, scale_epoch: map.scale_epoch }, question });
     }
 
     /// `query` is what the duck looks for just now.
-    pub fn plan(&mut self, now: f64, map: &mut DuckWorldMap, query: Option<Label>, jobs: &mut Vec<Job>) {
+    pub fn plan(&mut self, now: f64, map: &DuckWorldMap, query: Option<Label>, jobs: &mut Vec<Job>) {
         self.now = now;
-        if self.epoch_at == f64::INFINITY {
-            self.epoch_at = now;
-        }
         let config = map.config;
         if let Some(shot) = &self.shot {
             let is_calm = query.is_none() && !map.wants_keyframe(&shot.sensed.odom_from_cam);
             if self.is_free(Lane::Depth, config.depth_every * if is_calm { CALM } else { 1. }) {
                 if let Some(shot) = self.shot.take() {
-                    self.ask(Job::Depth { shot, width: config.depth_width, scale: map.depth_scale }, jobs);
+                    self.ask(Question::Depth { shot, width: config.depth_width, scale: map.depth_scale }, map, jobs);
                 }
             }
         }
@@ -643,7 +678,7 @@ impl Perception {
                 }
             }
             self.has_new_view = false;
-            self.ask(Job::Views(self.window.iter().cloned().collect()), jobs);
+            self.ask(Question::Views(self.window.iter().cloned().collect()), map, jobs);
         }
         let Some((shot, view)) = self.ready.clone() else { return };
         let is_new = |state: &LaneState| state.asked.is_none_or(|asked| view.sensed.at > asked - 2. * config.depth_every);
@@ -659,11 +694,11 @@ impl Perception {
                     Label::of(STANDING[self.next % STANDING.len()])
                 }
             };
-            self.ask(Job::Segment { shot: shot.clone(), view: view.clone(), label }, jobs);
+            self.ask(Question::Segment { shot: shot.clone(), view: view.clone(), label }, map, jobs);
         }
         let is_for_person = query.is_some_and(|label| EntityKind::of(label.as_str()) == EntityKind::Person);
         if is_for_person && self.is_free(Lane::Body, config.body_every) && is_new(&self.lanes[Lane::Body as usize]) {
-            self.ask(Job::Body { shot, view }, jobs);
+            self.ask(Question::Body { shot, view }, map, jobs);
         }
     }
 
@@ -671,7 +706,7 @@ impl Perception {
         let state = &mut self.lanes[answer.lane as usize];
         (state.is_busy, state.has_answered) = (false, answer.result.is_ok());
         state.failures = if answer.result.is_ok() { 0 } else { state.failures + 1 };
-        let update = match answer.result {
+        let mut update = match answer.result {
             Ok(update) => update,
             Err(why) => {
                 // Once for a row of failures.
@@ -681,12 +716,18 @@ impl Perception {
                 return;
             }
         };
-        let is_of_before = match &update {
-            WorldUpdate::Depth(view) | WorldUpdate::Seen { view, .. } => view.sensed.at < self.epoch_at,
-            WorldUpdate::Views(_) => self.window.is_empty(),
-        };
-        if is_of_before {
+        // It is about another room.
+        if answer.asked.session_gen != self.session_gen {
             return;
+        }
+        if answer.asked.scale_epoch != map.scale_epoch {
+            match &mut update {
+                // Its metres come from a scale that was found wrong meanwhile. The next picture has the new one.
+                WorldUpdate::Depth(view) if !view.is_anchored => return,
+                // The poses count; how far things are is known better since.
+                WorldUpdate::Views(fixes) => fixes.iter_mut().for_each(|fix| fix.scale = 1.),
+                _ => {}
+            }
         }
         if let (WorldUpdate::Depth(view), Some(shot)) = (&update, answer.shot) {
             // First the keyframe: what is new in this picture belongs to it.
@@ -726,8 +767,8 @@ impl HubWorkers {
 
     /// Hands a job to its thread. One that is not free gives the answer that there is none.
     pub fn send(&self, job: Job) -> Result<(), Answer> {
-        let lane = job.lane();
-        self.lanes[lane as usize].try_send(job).map_err(|_| Answer { lane, shot: None, result: Err("its thread is not free".into()) })
+        let (lane, asked) = (job.question.lane(), job.asked);
+        self.lanes[lane as usize].try_send(job).map_err(|_| Answer { lane, asked, shot: None, result: Err("its thread is not free".into()) })
     }
 
     pub fn take(&mut self) -> Option<Answer> {

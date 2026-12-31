@@ -20,7 +20,7 @@ const SAY_CHARS: usize = 400;
 /// The fastest walk: forward, left (m/s), turning left (rad/s), either way. A real robot can fall off a
 /// table, so it is asked for less.
 const WALK_MOST: [f32; 3] = [0.45, 0.25, 1.2];
-const LIVE_WALK_MOST: [f32; 3] = [0.15, 0.08, 0.8];
+pub const LIVE_WALK_MOST: [f32; 3] = [0.15, 0.08, 0.8];
 /// How often a walk is told again, s: well inside the duck's own deadman.
 const DRIVE_EVERY: f64 = 0.05;
 /// How long the duck has to object to a command, s.

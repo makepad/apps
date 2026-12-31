@@ -17,7 +17,7 @@ mod sim_tests;
 pub mod tools;
 pub mod voxel_map;
 
-use crate::daemon::tof::{direction, place, turn, HEAD_LINK, SENSOR_M};
+use crate::daemon::tof::{direction, place, sensor_m, turn, HEAD_LINK};
 use crate::link::TOF_ZONES;
 use crate::types::{tof_is_usable, DuckSnapshot, DuckSource, TOF_NO_TARGET};
 use costmap::{Costmap, Errand, Navigator, Steering};
@@ -271,6 +271,8 @@ pub struct Sensed {
     pub stance: Stance,
     pub odom_from_cam: Pose,
     pub beams: [Beam; TOF_ZONES],
+    /// When the beams were measured, `None` for none. The same ones are still in what is sensed after them.
+    pub ranged: Option<Instant>,
     /// The [`DuckSnapshot::session`] it comes from: another one has an odometry of its own.
     pub session: u32,
     pub source: DuckSource,
@@ -283,6 +285,8 @@ const EYE_M: [f64; 3] = [0.047, 0., 0.024];
 const STOCK_EYE_M: [f64; 3] = [0.057, 0., 0.012];
 /// Between these the range finder tells where a surface is. From farther away it only tells that nothing is nearer, m.
 pub const TOF_RANGE: [f32; 2] = [0.05, 2.];
+/// Ranges that are older than this were measured from somewhere else.
+const TOF_FRESH: Duration = Duration::from_millis(200);
 
 impl Sensed {
     pub fn of(duck: &DuckSnapshot, at: f64) -> Self {
@@ -293,12 +297,16 @@ impl Sensed {
         let axes = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]].map(|axis| narrow(turn(head.quat, axis)));
         let odom_from_head = Pose { rot: std::array::from_fn(|r| std::array::from_fn(|c| axes[c][r])), pos: eye };
         let cam_from_head = Pose { rot: HEAD_FROM_CAM, pos: [0.; 3] }.inverse();
+        // A sensor that fell silent, or was never there, says nothing: not even that nothing is in sight.
+        let ranged = duck.tof_at.filter(|at| at.elapsed() < TOF_FRESH);
+        let sensor = narrow(sensor_m(duck.is_stock_body));
         let beams = std::array::from_fn(|zone| {
             let far = f32::from(duck.tof_dist_mm[zone]) * 1e-3;
             Beam {
-                from: cam_from_head.turn(sub(narrow(SENSOR_M), narrow(eye_m))),
+                from: cam_from_head.turn(sub(sensor, narrow(eye_m))),
                 along: cam_from_head.turn(narrow(direction(zone))),
                 far: match duck.tof_status[zone] {
+                    _ if ranged.is_none() => 0.,
                     status if tof_is_usable(status) && far >= TOF_RANGE[0] => far,
                     TOF_NO_TARGET => f32::INFINITY,
                     _ => 0.,
@@ -311,9 +319,17 @@ impl Sensed {
             stance: Stance { at: [torso.pos[0] as f32, torso.pos[1] as f32], yaw: ahead[1].atan2(ahead[0]), eye_height: eye[2] },
             odom_from_cam: odom_from_head.after(&Pose { rot: HEAD_FROM_CAM, pos: [0.; 3] }),
             beams,
+            ranged,
             session: duck.session,
             source: duck.source,
         }
+    }
+
+    /// Whether every number in it is one.
+    fn is_finite(&self) -> bool {
+        let Stance { at, yaw, eye_height } = self.stance;
+        let numbers = at.iter().chain([&yaw, &eye_height]).chain(self.odom_from_cam.rot.iter().flatten()).chain(&self.odom_from_cam.pos);
+        self.at.is_finite() && numbers.into_iter().all(|v| v.is_finite())
     }
 }
 
@@ -368,8 +384,12 @@ pub struct DuckWorldMap {
     world_from_odom: Pose,
     /// What the depth model's metres were worth when they were last measured.
     pub depth_scale: f32,
+    /// Counts what was learned about that scale: what was worked out with an older one does not change it.
+    pub scale_epoch: u64,
     pub at: f64,
+    /// When the range finder last went into the map, and the last beams that were seen.
     ranged: f64,
+    beams: Option<Instant>,
     next_keyframe: u32,
 }
 
@@ -386,8 +406,10 @@ impl DuckWorldMap {
             world_from_cam: Pose::IDENTITY,
             world_from_odom: Pose::IDENTITY,
             depth_scale: 1.,
+            scale_epoch: 0,
             at: 0.,
             ranged: f64::NEG_INFINITY,
+            beams: None,
             next_keyframe: 1,
         }
     }
@@ -409,11 +431,30 @@ impl DuckWorldMap {
             }
             self.trail.push_back([x, y]);
         }
-        if sensed.at - self.ranged >= RANGE_EVERY {
+        // Beams count at the moment they are new, and never from where the duck went since.
+        let are_new = sensed.ranged.is_some() && sensed.ranged != self.beams;
+        self.beams = sensed.ranged;
+        if are_new && sensed.at - self.ranged >= RANGE_EVERY {
             self.ranged = sensed.at;
             self.voxels.fuse_beams(&self.world_from_cam, &sensed.beams, self.anchor());
         }
+        self.settle();
+    }
+
+    /// Brings the grid up to date, and then gives back what the voxels need no more.
+    fn settle(&mut self) {
         self.costmap.refresh(&self.voxels, self.stance.at);
+        if self.voxels.tidy(self.stance.at) {
+            self.costmap.forget();
+            self.costmap.refresh(&self.voxels, self.stance.at);
+        }
+    }
+
+    /// Another room. The voxels' clock goes on, as whoever draws them compares it.
+    fn start_over(&mut self) {
+        let mut voxels = std::mem::take(&mut self.voxels);
+        voxels.clear();
+        *self = Self { voxels, ..Self::new(self.config) };
     }
 
     fn anchor(&self) -> u32 {
@@ -442,6 +483,7 @@ impl DuckWorldMap {
         match update {
             WorldUpdate::Depth(frame) => {
                 self.depth_scale = frame.scale;
+                self.scale_epoch += u64::from(frame.is_anchored);
                 let world_from_cam = self.to_world(&frame.sensed.odom_from_cam);
                 self.voxels.fuse(&world_from_cam, frame, self.config.range, self.anchor());
             }
@@ -454,7 +496,7 @@ impl DuckWorldMap {
                 }
             }
         }
-        self.costmap.refresh(&self.voxels, self.stance.at);
+        self.settle();
     }
 
     /// Takes back the drift of the odometry: the views, what was seen from them, and the duck itself.
@@ -488,8 +530,9 @@ impl DuckWorldMap {
             keyframe.world_from_cam = flat.after(&keyframe.world_from_cam);
             moves.push(Move { anchor: keyframe.id, scale: 1., ..last });
         }
-        if !was_anchored {
+        if !was_anchored && scale != 1. {
             self.depth_scale *= scale;
+            self.scale_epoch += 1;
         }
         self.voxels.reanchor(&moves);
         self.entities.reanchor(&moves);
@@ -520,6 +563,8 @@ pub struct WorldSnapshot {
     pub keyframes: u32,
     /// Which models answered the last time they were asked, a bit for each [`hub_client::Lane`].
     pub answered: u8,
+    /// Whose room it is.
+    pub source: DuckSource,
     pub session: u32,
 }
 const _: () = assert!(size_of::<WorldSnapshot>() <= 8192 && !std::mem::needs_drop::<WorldSnapshot>());
@@ -537,6 +582,7 @@ impl Default for WorldSnapshot {
             voxels: 0,
             keyframes: 0,
             answered: 0,
+            source: DuckSource::Sim,
             session: 0,
         }
     }
@@ -548,6 +594,8 @@ pub enum Order {
     /// Its number, which the snapshot repeats.
     Begin(u32, Errand),
     Halt,
+    /// Another robot is linked, whose first session may have the number of the one before.
+    StartOver,
 }
 
 enum Input {
@@ -571,19 +619,32 @@ impl WorldEngine {
     }
 
     pub fn sense(&mut self, sensed: &Sensed) {
-        let session = (sensed.source, sensed.session);
-        if self.session.replace(session).is_some_and(|before| before != session) {
-            // Another duck, or one that was switched off meanwhile: its odometry begins somewhere else.
-            self.map = DuckWorldMap::new(self.map.config);
-            self.navigator.halt();
-            self.perception.start_over();
+        if !sensed.is_finite() {
+            // Nobody knows where it is. Without news it stands still.
+            return;
         }
+        let session = (sensed.source, sensed.session);
+        if self.session.is_some_and(|before| before != session) {
+            // Another duck, or one that was switched off meanwhile: its odometry begins somewhere else.
+            self.start_over();
+        }
+        self.session = Some(session);
         self.navigator.limits = costmap::Gait::of(sensed.source);
         self.map.sense(sensed);
     }
 
+    fn start_over(&mut self) {
+        self.map.start_over();
+        self.navigator.halt();
+        self.perception.start_over();
+        self.session = None;
+    }
+
+    /// A picture of another session than the duck's shows another room.
     pub fn see(&mut self, shot: Arc<Shot>) {
-        self.perception.offer(shot);
+        if self.session == Some((shot.sensed.source, shot.sensed.session)) && shot.sensed.is_finite() {
+            self.perception.offer(shot);
+        }
     }
 
     pub fn order(&mut self, order: Order) {
@@ -593,6 +654,7 @@ impl WorldEngine {
                 self.navigator.begin(errand, self.map.at);
             }
             Order::Halt => self.navigator.halt(),
+            Order::StartOver => self.start_over(),
         }
     }
 
@@ -603,7 +665,9 @@ impl WorldEngine {
     /// One step of walking, and the questions for the models.
     pub fn tick(&mut self, now: f64, jobs: &mut Vec<Job>) -> Steering {
         self.map.entities.fade(now);
-        self.perception.plan(now, &mut self.map, self.navigator.query(), jobs);
+        // The segmenter knows things by their names, not by our numbers.
+        let query = self.navigator.query().and_then(|label| self.map.entities.name_of(label));
+        self.perception.plan(now, &self.map, query, jobs);
         self.navigator.step(&self.map, now)
     }
 
@@ -625,7 +689,8 @@ impl WorldEngine {
             voxels: map.voxels.occupied(),
             keyframes: map.keyframes.len() as u32,
             answered: self.perception.answered(),
-            session: self.session.map_or(0, |(_, session)| session),
+            source: self.session.unwrap_or_default().0,
+            session: self.session.unwrap_or_default().1,
         }
     }
 }
@@ -661,13 +726,19 @@ impl World {
 
     /// What does not fit is dropped, as newer ones follow.
     pub fn sense(&mut self, sensed: Sensed) {
-        self.flush();
-        let _ = self.inputs.push(Input::Sensed(sensed));
+        self.offer(Input::Sensed(sensed));
     }
 
     pub fn see(&mut self, shot: Shot) {
+        self.offer(Input::Shot(Arc::new(shot)));
+    }
+
+    /// Never before an order that still waits.
+    fn offer(&mut self, input: Input) {
         self.flush();
-        let _ = self.inputs.push(Input::Shot(Arc::new(shot)));
+        if self.waiting.is_empty() {
+            let _ = self.inputs.push(input);
+        }
     }
 
     pub fn order(&mut self, order: Order) {

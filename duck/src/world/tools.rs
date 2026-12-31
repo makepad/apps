@@ -6,7 +6,7 @@ use super::costmap::{Errand, Outcome, Phase};
 use super::entities::{describe, label_of, to_llm_context, Label, WorldEntity};
 use super::hub_client::Lane;
 use super::{Order, WorldSnapshot};
-use crate::ai::tools::{stand_still, Act, Now, Reply, STOPPED};
+use crate::ai::tools::{stand_still, Act, Now, Reply, LIVE_WALK_MOST, STOPPED};
 use crate::types::{DuckSource, Motion, OperatorStop, Stick, UiCmd};
 use makepad_ai_hub::local_llm::ToolSpec;
 use makepad_strict_json::{obj, s, Value};
@@ -121,9 +121,20 @@ fn refusal(now: &Now) -> Option<&'static str> {
         _ if now.paused => "the simulator is paused; the operator can start it again",
         _ if now.hands => "the operator is driving",
         _ if duck.picked_up => "the duck is held in a hand",
+        _ if duck.fallen => "the duck has fallen",
+        _ if !duck.link_poses.iter().all(|pose| pose.pos.iter().chain(&pose.quat).all(|v| v.is_finite())) => "the duck does not tell how it stands",
         _ if !duck.mode.is_balancing() => "the duck is not standing; the operator must press Init, then Enable",
         _ => return None,
     })
+}
+
+/// Why the world's word does not count for the duck now.
+fn silence(now: &Now, world: &WorldSnapshot) -> Option<&'static str> {
+    if (world.source, world.session) != (now.duck.source, now.duck.session) {
+        return Some("the map is of another duck, or from before this one was away");
+    }
+    // Also when either is no number.
+    (!(now.at - world.at <= QUIET)).then_some("the map of the room does not follow the duck")
 }
 
 impl WorldTools {
@@ -139,11 +150,8 @@ impl WorldTools {
             }
             Ok(WorldCall::Do(errand)) => errand,
         };
-        if let Some(why) = refusal(now) {
+        if let Some(why) = refusal(now).or_else(|| silence(now, world)) {
             return Some(failed(name, why));
-        }
-        if now.at - world.at > QUIET {
-            return Some(failed(name, "the map of the room is not running"));
         }
         self.halt(orders, acts);
         self.number = self.number.wrapping_add(1).max(1);
@@ -173,10 +181,12 @@ impl WorldTools {
     pub fn tick(&mut self, now: &Now, world: &WorldSnapshot, orders: &mut Vec<Order>, acts: &mut Vec<Act>) -> Option<Reply> {
         let running = self.running.as_mut()?;
         let (name, is_answered) = (running.name, running.is_answered);
-        let is_quiet = now.at - world.at > QUIET;
+        let steering = &world.steering;
+        let is_number = steering.drive.iter().chain(steering.head.iter().flatten()).all(|v| v.is_finite());
         let why = refusal(now)
             .or((running.duck != (now.duck.source, now.duck.session)).then_some("the robot was away meanwhile; ask for it anew"))
-            .or(is_quiet.then_some("the map of the room stopped"))
+            .or_else(|| silence(now, world))
+            .or((!is_number).then_some("the map of the room gave no way to go"))
             .or((!is_answered && now.at - running.began > LONGEST).then_some("it took too long"));
         if let Some(why) = why {
             self.running = None;
@@ -191,7 +201,6 @@ impl WorldTools {
         if world.errand != running.number || world.steering.phase == Phase::Idle && world.steering.outcome.is_none() {
             return None;
         }
-        let steering = &world.steering;
         let session = running.duck.1;
         if let Some(head) = steering.head {
             let off = head.iter().zip(running.head).any(|(new, old)| (new - old).abs() > HEAD_OFF);
@@ -203,7 +212,10 @@ impl WorldTools {
         let Some(outcome) = steering.outcome else {
             if now.at - running.driven >= DRIVE_EVERY {
                 running.driven = now.at;
-                acts.push(Act::Send(UiCmd::Drive(Stick::now(steering.drive, session))));
+                // A real one can fall off a table, whoever asks it to walk.
+                let most = if running.duck.0 == DuckSource::LiveLink { LIVE_WALK_MOST } else { [f32::INFINITY; 3] };
+                let drive = std::array::from_fn(|axis| steering.drive[axis].clamp(-most[axis], most[axis]));
+                acts.push(Act::Send(UiCmd::Drive(Stick::now(drive, session))));
             }
             return None;
         };
@@ -242,6 +254,7 @@ fn ended(name: &str, errand: Errand, outcome: Outcome, world: &WorldSnapshot) ->
 mod tests {
     use super::super::costmap::Steering;
     use super::*;
+    use crate::daemon::tof::HEAD_LINK;
     use crate::link::SkillRequest;
     use crate::types::DuckSnapshot;
     use fab_microduck::behavior::DuckMode;
@@ -262,7 +275,7 @@ mod tests {
     }
 
     fn world(at: f64, errand: u32, steering: Steering) -> WorldSnapshot {
-        WorldSnapshot { at, errand, steering, ..WorldSnapshot::default() }
+        WorldSnapshot { at, errand, steering, source: DuckSource::LiveLink, session: 3, ..WorldSnapshot::default() }
     }
 
     const WALKS: Steering = Steering { drive: [0.15, 0., 0.2], head: Some([0., 0.1, 0., 0.]), skill: None, phase: Phase::Walk, outcome: None };
@@ -324,10 +337,12 @@ mod tests {
             change(&mut duck);
             duck
         };
-        let ducks = [with(|duck| duck.operator_stop = OperatorStop::Unsent), with(|duck| duck.connected = false), with(|duck| duck.picked_up = true), with(|duck| duck.session = 4), with(|duck| duck.mode = DuckMode::Limp)];
+        let ducks = [with(|duck| duck.operator_stop = OperatorStop::Unsent), with(|duck| duck.connected = false), with(|duck| duck.picked_up = true), with(|duck| duck.session = 4), with(|duck| duck.mode = DuckMode::Limp),
+            with(|duck| duck.source = DuckSource::Sim), with(|duck| duck.fallen = true), with(|duck| duck.link_poses[HEAD_LINK].pos[1] = f64::NAN)];
         let mut cases: Vec<(Now, f64)> = ducks.iter().map(|duck| (now(1., duck), 1.)).collect();
         cases.push((Now { stopped: true, ..now(1., &duck) }, 1.));
         cases.push((now(1., &duck), 0.5));
+        cases.push((now(1., &duck), f64::NAN));
         for (i, (now_, world_at)) in cases.iter().enumerate() {
             for name in ["come_over", "follow_me"] {
                 let (mut tools, mut orders, mut acts) = (WorldTools::default(), vec![], vec![]);
@@ -341,6 +356,22 @@ mod tests {
                 assert_eq!(acts.len(), 1);
             }
         }
+        // Nor does one walk by the map of another duck, or by numbers that are none.
+        let before = WorldSnapshot { session: 2, ..world(1., 1, WALKS) };
+        let sim = WorldSnapshot { source: DuckSource::Sim, ..world(1., 1, WALKS) };
+        let lost = world(1., 1, Steering { drive: [f32::NAN, 0., 0.], ..WALKS });
+        for told in [before, sim, lost] {
+            let (mut tools, mut orders, mut acts) = (WorldTools::default(), vec![], vec![]);
+            assert_eq!(tools.call("come_over", &[], &now(0., &duck), &world(0., 0, Steering::default()), &mut orders, &mut acts), None);
+            assert!(tools.tick(&now(1., &duck), &told, &mut orders, &mut acts).is_some_and(|(_, is_error)| is_error));
+            assert!(matches!(acts[..], [Act::Send(UiCmd::Drive(stick))] if stick.speeds == [0.; 3]), "{acts:?}");
+            assert!(told.steering.drive[0].is_nan() || tools.call("come_over", &[], &now(1., &duck), &told, &mut orders, &mut acts).is_some_and(|(_, is_error)| is_error));
+        }
+        // A real one is never asked for more than its most.
+        let (mut tools, mut orders, mut acts) = (WorldTools::default(), vec![], vec![]);
+        tools.call("come_over", &[], &now(0., &duck), &world(0., 0, Steering::default()), &mut orders, &mut acts);
+        tools.tick(&now(0.1, &duck), &world(0.1, 1, Steering { drive: [9., -9., 9.], head: None, ..WALKS }), &mut orders, &mut acts);
+        assert!(matches!(acts[..], [Act::Send(UiCmd::Drive(stick))] if stick.speeds == [LIVE_WALK_MOST[0], -LIVE_WALK_MOST[1], LIVE_WALK_MOST[2]]), "{acts:?}");
         // And none begins.
         let (mut tools, mut orders, mut acts) = (WorldTools::default(), vec![], vec![]);
         let (reply, is_error) = tools.call("come_over", &[], &Now { stopped: true, ..now(0., &duck) }, &world(0., 0, WALKS), &mut orders, &mut acts).unwrap();

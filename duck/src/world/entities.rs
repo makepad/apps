@@ -2,7 +2,7 @@
 //! when the camera looks at its place and it is not there.
 use super::hub_client::DepthFrame;
 use super::voxel_map::Move;
-use super::{add, length, scale, sub, Class, Point, Pose, Stance};
+use super::{add, dot, length, scale, sub, Class, Point, Pose, Stance};
 use crate::link::ShortStr;
 use makepad_strict_json::{obj, s, Value};
 
@@ -194,6 +194,14 @@ impl EntityGraph {
         self.entities.iter().find(|entity| kind.is_none_or(|kind| kind == entity.kind) && entity.fits(words))
     }
 
+    /// What to look for when these words are asked for: a number means the thing that has it.
+    pub fn name_of(&self, words: Label) -> Option<Label> {
+        match words.as_str().parse::<EntityId>() {
+            Ok(id) => self.entities.iter().find(|entity| entity.id == id).map(|entity| entity.label),
+            Err(_) => Some(words),
+        }
+    }
+
     /// Lets time pass.
     pub fn fade(&mut self, now: f64) {
         let passed = now - *self.faded.get_or_insert(now);
@@ -238,7 +246,7 @@ impl EntityGraph {
             let center = world_from_odom.apply(sighting.center);
             let bounds = self.bounds(sighting, world_from_odom);
             let known = self.entities.iter().enumerate().filter(|(i, entity)| {
-                let passed = (at - entity.last_seen_s).clamp(0., 60.) as f32;
+                let passed = (at - entity.last_seen_s).abs().min(60.) as f32;
                 let gate = match entity.kind {
                     // As far as it may have gone meanwhile.
                     EntityKind::Person => (0.6 + passed).min(3.),
@@ -253,7 +261,16 @@ impl EntityGraph {
             if let Some(i) = known {
                 met |= 1 << i;
                 let entity = &mut self.entities[i];
-                let has_moved = entity.kind.is_mobile() && length(sub(entity.center, center)) > 0.1;
+                if at < entity.last_seen_s {
+                    // A slower model tells of an older picture. Where the thing is now is known better; only
+                    // how high the head is may still be news.
+                    if entity.head.is_none() {
+                        entity.head = head.map(|p| [p[0] + entity.center[0] - center[0], p[1] + entity.center[1] - center[1], p[2]]);
+                    }
+                    continue;
+                }
+                // A ball is small and measured well: a kick depends on where it is now.
+                let has_moved = entity.kind.is_mobile() && length(sub(entity.center, center)) > if entity.kind == EntityKind::Ball { 0.04 } else { 0.1 };
                 let share = if has_moved { 0.85 } else { (1. / (entity.observations as f32 + 1.)).max(0.25) };
                 let blend = |a: Point, b: Point| add(a, scale(sub(b, a), share));
                 (entity.center, entity.low, entity.high) = (blend(entity.center, center), blend(entity.low, bounds.0), blend(entity.high, bounds.1));
@@ -265,7 +282,7 @@ impl EntityGraph {
                     *have = (f32::from(*have) + (f32::from(new) - f32::from(*have)) * share).round() as u8;
                 }
                 entity.confidence += (1. - entity.confidence) * 0.5 * sighting.score;
-                (entity.observations, entity.last_seen_s) = (entity.observations + 1, at.max(entity.last_seen_s));
+                (entity.observations, entity.last_seen_s) = (entity.observations + 1, at);
                 if sighting.label.as_str().len() > entity.label.as_str().len() {
                     entity.label = sighting.label;
                 }
@@ -284,7 +301,7 @@ impl EntityGraph {
             });
         }
         let cam_from_world = world_from_cam.inverse();
-        for (_, entity) in self.entities.iter_mut().enumerate().filter(|(i, entity)| met >> i & 1 == 0 && agree(entity.label.as_str(), query.as_str())) {
+        for (_, entity) in self.entities.iter_mut().enumerate().filter(|(i, entity)| met >> i & 1 == 0 && at >= entity.last_seen_s && agree(entity.label.as_str(), query.as_str())) {
             let p = cam_from_world.apply(entity.center);
             let Some([x, y]) = view.lens.project(p).filter(|_| (0.12..2.5).contains(&p[2])) else { continue };
             let is_inside = |v: f32, size: usize| (0.08..0.92).contains(&(v / size as f32));
@@ -301,9 +318,13 @@ impl EntityGraph {
     pub fn reanchor(&mut self, moves: &[Move]) {
         for entity in &mut self.entities {
             let Some(step) = moves.iter().find(|step| step.anchor == entity.anchor) else { continue };
-            let shift = sub(step.apply(entity.center), entity.center);
-            for p in [&mut entity.center, &mut entity.low, &mut entity.high].into_iter().chain(&mut entity.head).chain(&mut entity.torso) {
-                *p = add(*p, shift);
+            let half = scale(sub(entity.high, entity.low), 0.5 * step.scale);
+            // The box around the turned box. A ball is as wide whichever way it is turned.
+            let half = if entity.kind == EntityKind::Ball { half } else { step.delta.rot.map(|row| dot(row.map(f32::abs), half)) };
+            let middle = step.apply(scale(add(entity.low, entity.high), 0.5));
+            (entity.low, entity.high) = (sub(middle, half), add(middle, half));
+            for p in [&mut entity.center].into_iter().chain(&mut entity.head).chain(&mut entity.torso) {
+                *p = step.apply(*p);
             }
         }
     }

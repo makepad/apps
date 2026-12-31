@@ -13,7 +13,7 @@ use crate::types::{Stick, UiCmd, TOF_VALID};
 use makepad_ai_hub::makepad_base64::base64_decode;
 use makepad_ai_hub::protocol::GenerateRequestJson;
 use makepad_ai_hub::registry::Domain;
-use makepad_ai_hub::testpattern::{decode_png_rgb8, encode_png_gray16, encode_png_rgb8};
+use makepad_ai_hub::testpattern::{decode_png_rgb8, encode_png_gray16, encode_png_rgba};
 use makepad_strict_json::{obj, parse, s, Value};
 use std::f32::consts::{FRAC_PI_2, PI};
 use std::sync::Mutex;
@@ -155,9 +155,8 @@ impl Mock {
             "box" => Some(Thing::Box),
             _ => None,
         };
-        let mut rgb = Vec::with_capacity(WIDTH * HEIGHT * 3);
-        pixels(room, truth).for_each(|(_, _, thing)| rgb.extend([if Some(thing) == wanted { 240 } else { 3 }; 3]));
-        vec![encode_png_rgb8(&rgb, WIDTH, HEIGHT).unwrap(), vec![]]
+        let grey: Vec<u16> = pixels(room, truth).map(|(_, _, thing)| if Some(thing) == wanted { 61_000 } else { 800 }).collect();
+        vec![encode_png_gray16(&grey, WIDTH, HEIGHT).unwrap(), vec![]]
     }
 
     /// The body model guesses its focal length from the picture's size.
@@ -291,6 +290,8 @@ struct Life {
     has_views: bool,
     answers: VecDeque<(f64, Answer)>,
     shot_at: f64,
+    /// The clock that the range finder's frames are stamped with.
+    began: Instant,
     /// The least room to the table's edge and to the blocks on the way.
     edge_room: f32,
     block_room: f32,
@@ -300,7 +301,7 @@ impl Life {
     fn new(room: Room) -> Self {
         Self {
             room, mock: Mock::new(), engine: WorldEngine::new(WorldConfig::default()), now: 0., at: [0.; 2], yaw: 0., speed: [0.; 3], head: [0.; 2],
-            wanted: Steering::default(), slip: 0., odom: ([0.; 2], 0.), has_beams: true, has_views: false, answers: VecDeque::new(), shot_at: -1., edge_room: 9., block_room: 9.,
+            wanted: Steering::default(), slip: 0., odom: ([0.; 2], 0.), has_beams: true, has_views: false, answers: VecDeque::new(), shot_at: -1., began: Instant::now(), edge_room: 9., block_room: 9.,
         }
     }
 
@@ -313,7 +314,7 @@ impl Life {
             let far = self.room.cast(truth.pos, truth.turn(along)).0;
             Beam { from: [0.; 3], along, far: if !self.has_beams { 0. } else if far > 4. { f32::INFINITY } else { far } }
         });
-        Sensed { at: self.now, stance: Stance { at: self.odom.0, yaw: self.odom.1, eye_height: EYE_HEIGHT }, odom_from_cam, beams, session: 1, source: DuckSource::Sim }
+        Sensed { at: self.now, stance: Stance { at: self.odom.0, yaw: self.odom.1, eye_height: EYE_HEIGHT }, odom_from_cam, beams, ranged: self.has_beams.then(|| self.began + Duration::from_secs_f64(self.now)), session: 1, source: DuckSource::Sim }
     }
 
     /// 20 ms.
@@ -357,7 +358,7 @@ impl Life {
         }
         let mut jobs = Vec::new();
         self.wanted = self.engine.tick(self.now, &mut jobs);
-        for job in jobs.into_iter().filter(|job| self.has_views || job.lane() != Lane::Views) {
+        for job in jobs.into_iter().filter(|job| self.has_views || job.question.lane() != Lane::Views) {
             self.answers.push_back((self.now + 0.2, perform(job, &self.mock, &AtomicBool::new(false))));
         }
     }
@@ -554,26 +555,72 @@ fn it_lines_up_behind_the_ball_and_kicks_with_the_right_foot_for_it() {
     assert_eq!(feet[..2], [SkillRequest::KickLeft, SkillRequest::KickRight]);
 }
 
+/// The ball lies 10 cm from the table's edge, which it has looked at before, or not.
+#[test]
+fn no_ball_at_a_tables_edge_is_worth_a_fall() {
+    for (yaw, is_scanned) in [(0., true), (0., false), (FRAC_PI_2, true), (FRAC_PI_2, false)] {
+        let mut life = Life::new(Room { table: ([-0.9, -0.9], [1.2, 0.55]), ball: Some([0.5, 0.45, BALL_M]), ..Room::default() });
+        (life.yaw, life.odom.1) = (yaw, yaw);
+        if is_scanned {
+            assert_eq!(life.carry_out(Errand::Scan, 40.), Some(Outcome::Scanned));
+        }
+        let outcome = life.carry_out(Errand::AlignAndKickBall(label_of("ball")), 120.);
+        assert!(matches!(outcome, Some(Outcome::Kicked(_) | Outcome::Blocked | Outcome::NoFloor | Outcome::Misaligned)), "{outcome:?}");
+        // Its middle keeps the distance that every walk keeps, less what the map's cells are wide.
+        assert!(life.edge_room > 0.12 - CELL_M, "{yaw} {is_scanned}: {} and {outcome:?}", life.edge_room);
+    }
+}
+
+#[test]
+fn a_ball_that_rolls_aside_before_the_kick_is_not_kicked_at() {
+    let mut life = Life::new(Room { ball: Some([0.8, 0.1, BALL_M]), ..Room::default() });
+    life.engine.order(Order::Begin(1, Errand::AlignAndKickBall(label_of("ball"))));
+    let mut stands = 0.;
+    let mut has_rolled = false;
+    while life.wanted.outcome.is_none() {
+        life.step();
+        assert!(life.now < 120., "{:?}", life.wanted);
+        let far = (life.at[0] - 0.8).hypot(life.at[1] - 0.1);
+        stands = if life.wanted.phase == Phase::LineUp && life.wanted.drive == [0.; 3] && far < 0.2 { stands + 0.02 } else { 0. };
+        if stands > 0.1 && !has_rolled {
+            has_rolled = true;
+            life.room.ball = Some([0.8, 0.17, BALL_M]);
+        }
+    }
+    assert!(has_rolled);
+    let Some(Outcome::Kicked(skill)) = life.wanted.outcome else { panic!("{:?}", life.wanted) };
+    let (far, bearing) = Stance { at: life.at, yaw: life.yaw, eye_height: 0.2 }.to([0.8, 0.17]);
+    let side = if skill == SkillRequest::KickLeft { FOOT_M } else { -FOOT_M };
+    assert!((far * bearing.sin() - side).abs() < 0.035 && far * bearing.cos() > 0., "{far} {bearing} {skill:?}");
+}
+
 /// The walking and the kicking of the app's own simulator, whose body takes real steps. Nothing but the
-/// ball's place is given: the floor is what its range finder sees.
+/// ball's place is given: the floor is what its range finder sees, and right before the feet, where that
+/// one does not reach, its camera. No pose of the head shows the floor nearer than 0.12 m, so from where it
+/// was put down it does not set off: somebody drives it a little first, with its head down.
 #[test]
 fn the_simulated_duck_walks_up_to_its_ball_and_kicks_it_away() {
-    // From where it wakes up, and from a little way off, turned aside.
-    for (start, steps) in [([0.; 3], 0), ([0.1, 0., 0.5], 100)] {
+    // From where it wakes up, and after a little way, straight and turned aside.
+    for (start, driven) in [([0.; 3], 0), ([0.1, 0., 0.], 125), ([0.1, 0., 0.5], 125)] {
         let mut sim = SimTransport::new(Arc::default(), std::path::PathBuf::new()).unwrap();
-        for _ in 0..steps {
-            sim.command(UiCmd::Drive(Stick::now(start, 0)));
-            sim.step();
-        }
         sim.command(UiCmd::Drive(Stick::now([0.; 3], 0)));
         (0..50).for_each(|_| sim.step());
         let mut engine = WorldEngine::new(WorldConfig::default());
-        engine.order(Order::Begin(1, Errand::AlignAndKickBall(label_of("ball"))));
-        let (mut now, mut jobs, mut kicked) = (0., Vec::new(), None);
+        let woke_at = Sensed::of(&sim.snapshot, 0.).stance.at;
+        let (mut now, mut jobs, mut kicked, mut refused) = (0., Vec::new(), None, false);
+        let floor = Room { table: ([-9., -9.], [9., 9.]), ..Room::default() };
         for step in 0..6000 {
+            if step == driven {
+                engine.order(Order::Begin(1, Errand::AlignAndKickBall(label_of("ball"))));
+            }
             now += 0.02;
             let sensed = Sensed::of(&sim.snapshot, now);
             engine.sense(&sensed);
+            if step % 15 == 0 {
+                let near: Vec<_> = pixels(&floor, &sensed.odom_from_cam).map(|(far, z, _)| if far < 0.5 { z } else { 0. }).collect();
+                let view = DepthFrame { sensed, lens: Mock::lens(), rgb: vec![[90; 3]; near.len()], z: near, scale: 1., is_anchored: true };
+                engine.map.apply(&WorldUpdate::Depth(Arc::new(view)));
+            }
             if step % 25 == 0 && kicked.is_none() {
                 let [x, y, z] = sim.snapshot.ball;
                 let sighting = Sighting { label: label_of("ball"), kind: EntityKind::Ball, score: 1., center: [x, y, z], radius: z, rgb: RED, ..Sighting::default() };
@@ -581,10 +628,17 @@ fn the_simulated_duck_walks_up_to_its_ball_and_kicks_it_away() {
                 engine.map.apply(&WorldUpdate::Seen { query: label_of("ball"), sightings: vec![sighting], view });
             }
             let steering = engine.tick(now, &mut jobs);
-            if kicked.is_none() {
+            if step < driven {
+                sim.command(UiCmd::Drive(Stick::now(start, 0)));
+                sim.command(UiCmd::Head([0.5, 0.5, 0., 0.]));
+            } else if kicked.is_none() {
                 sim.command(UiCmd::Drive(Stick::now(steering.drive, 0)));
                 if let Some(head) = steering.head {
                     sim.command(UiCmd::Head(head));
+                }
+                if driven == 0 && steering.outcome == Some(Outcome::NoFloor) {
+                    refused = true;
+                    break;
                 }
                 if let Some(outcome) = steering.outcome {
                     let Outcome::Kicked(skill) = outcome else { panic!("{outcome:?} at {:?} after {now:.1} s", engine.map.stance) };
@@ -597,6 +651,11 @@ fn the_simulated_duck_walks_up_to_its_ball_and_kicks_it_away() {
             if kicked.is_some_and(|(at, _)| step > at + 75) {
                 break;
             }
+        }
+        if driven == 0 {
+            let at = engine.map.stance.at;
+            assert!(refused && (at[0] - woke_at[0]).hypot(at[1] - woke_at[1]) < 0.05, "{:?} at {at:?} from {woke_at:?}", engine.navigator.last);
+            continue;
         }
         let (_, before) = kicked.unwrap_or_else(|| panic!("no kick; {:?} at {:?}", engine.navigator.last, engine.map.stance));
         let after = sim.snapshot.ball;
@@ -623,6 +682,137 @@ fn the_ducks_own_poses_put_its_range_finder_on_the_floor() {
     snapshot.set_tof(&TofFrame { dist_mm: [1000; TOF_ZONES], status: std::array::from_fn(|zone| [TOF_VALID, TOF_NO_TARGET, 0][zone % 3]) });
     let beams = Sensed::of(&snapshot, 1.).beams;
     assert_eq!([beams[0].far, beams[1].far, beams[2].far], [1., f32::INFINITY, 0.]);
+}
+
+#[test]
+fn a_range_finder_that_fell_silent_makes_no_floor_and_no_cliff() {
+    let mut life = Life::new(Room::default());
+    life.mock.is_dead = true;
+    life.head = [0.4, 0.];
+    let still = life.sensed();
+    life.engine.sense(&still);
+    let clock = life.map().voxels.clock();
+    let mut walked = still;
+    // The duck goes on, and its last ranges with it.
+    for i in 1..200 {
+        walked.at = still.at + f64::from(i) * 0.02;
+        walked.stance.at[0] = i as f32 * 0.01;
+        walked.odom_from_cam.pos[0] = i as f32 * 0.01;
+        life.engine.sense(&walked);
+    }
+    assert_eq!(life.map().voxels.clock(), clock, "ranges count once");
+    assert_eq!(life.map().costmap.ground([1.8, 0.]), Ground::Unknown);
+    // What a robot without the sensor says, or one that was away, is nothing: also not that all is open.
+    let mut duck = DuckSnapshot::new(DuckSource::LiveLink);
+    assert!(Sensed::of(&duck, 0.).beams.iter().all(|beam| beam.far == 0.));
+    let frame = TofFrame { dist_mm: [500; TOF_ZONES], status: [TOF_VALID; TOF_ZONES] };
+    duck.set_tof(&frame);
+    let sensed = Sensed::of(&duck, 0.);
+    assert!(sensed.ranged.is_some() && sensed.beams.iter().all(|beam| beam.far == 0.5));
+    duck.tof_at = duck.tof_at.and_then(|at| at.checked_sub(TOF_FRESH));
+    assert!(Sensed::of(&duck, 0.).ranged.is_none() && Sensed::of(&duck, 0.).beams.iter().all(|beam| beam.far == 0.));
+    duck.set_tof(&frame);
+    duck.forget_tof();
+    assert!(Sensed::of(&duck, 0.).ranged.is_none());
+}
+
+/// Answers that took longer than what they were asked about lasted.
+#[test]
+fn an_answer_counts_for_its_own_room_and_its_own_scale() {
+    let mut life = Life::new(Room::default());
+    let mut jobs = Vec::new();
+    life.now = 1.;
+    let sensed = life.sensed();
+    life.engine.sense(&sensed);
+    let see = |life: &mut Life, sensed: Sensed| {
+        let shot = life.mock.shoot(&life.room, sensed.odom_from_cam, sensed);
+        life.engine.see(Arc::new(shot));
+    };
+    let quit = AtomicBool::new(false);
+    see(&mut life, sensed);
+    life.engine.tick(1., &mut jobs);
+    let late = perform(jobs.pop().unwrap(), &life.mock, &quit);
+    assert!(jobs.is_empty() && late.result.is_ok());
+    let old = life.engine.map.voxels.clock();
+    // Another robot whose session has the same number: only the order tells.
+    life.engine.order(Order::StartOver);
+    see(&mut life, sensed);
+    life.engine.sense(&Sensed { at: 1.1, ranged: None, ..sensed });
+    life.engine.learn(late);
+    assert_eq!((life.map().voxels.occupied(), life.map().keyframes.len()), (0, 0));
+    assert!(life.map().voxels.clock() > old, "whoever draws it sees that it is another one");
+    // The next session, and a picture that was still on its way from the one before.
+    life.engine.sense(&Sensed { at: 1.2, ranged: None, session: 2, ..sensed });
+    see(&mut life, sensed);
+    life.engine.tick(5., &mut jobs);
+    assert!(jobs.is_empty());
+    // A depth without ranges is asked for, and the views find another scale before it is there.
+    let blind = Sensed { at: 5.1, ranged: None, beams: [Beam::default(); TOF_ZONES], session: 2, ..sensed };
+    let keyframe = life.engine.map.add_keyframe(&blind.odom_from_cam, false);
+    life.engine.sense(&blind);
+    see(&mut life, blind);
+    life.engine.tick(5.2, &mut jobs);
+    let late = perform(jobs.pop().unwrap(), &life.mock, &quit);
+    let views = |scale: f32, scale_epoch: u64| {
+        let fix = ViewFix { id: keyframe.id, world_from_cam: keyframe.world_from_cam, scale };
+        Answer { lane: Lane::Views, asked: Asked { session_gen: 2, scale_epoch }, shot: None, result: Ok(WorldUpdate::Views(vec![fix])) }
+    };
+    let answer = views(0.8, life.map().scale_epoch);
+    life.engine.learn(answer);
+    assert!((life.map().depth_scale - 0.8).abs() < 1e-6);
+    life.engine.learn(late);
+    assert!((life.map().depth_scale - 0.8).abs() < 1e-6 && life.map().voxels.occupied() == 0);
+    // The range finder says how far things are, and views that were asked for before it do not object.
+    let epoch = life.map().scale_epoch;
+    let next = life.engine.map.add_keyframe(&blind.odom_from_cam, false);
+    let seeing = Sensed { at: 9., session: 2, ..sensed };
+    life.engine.sense(&seeing);
+    see(&mut life, seeing);
+    life.engine.tick(9., &mut jobs);
+    let answer = perform(jobs.pop().unwrap(), &life.mock, &quit);
+    life.engine.learn(answer);
+    let anchored = life.map().depth_scale;
+    assert!(life.map().scale_epoch > epoch && anchored != 1.);
+    let fix = ViewFix { id: next.id, world_from_cam: next.world_from_cam, scale: 1.5 };
+    life.engine.learn(Answer { lane: Lane::Views, asked: Asked { session_gen: 2, scale_epoch: epoch }, shot: None, result: Ok(WorldUpdate::Views(vec![fix])) });
+    assert_eq!(life.map().depth_scale, anchored);
+}
+
+#[test]
+fn a_thing_is_looked_for_by_its_name_and_an_old_picture_moves_nobody() {
+    let mut life = Life::new(Room { ball: Some([0.6, 0.15, BALL_M]), ..Room::default() });
+    assert_eq!(life.carry_out(Errand::Find(label_of("red ball")), 10.), Some(Outcome::Found));
+    let id = life.map().entities.best(None, "red ball").unwrap().id;
+    life.mock.asked.lock().unwrap().clear();
+    life.carry_out(Errand::GoTo(label_of(&format!("#{id}"))), 3.);
+    let asked = life.mock.asked.lock().unwrap().iter().filter(|(domain, _)| *domain == Domain::Segment).map(|(_, prompt)| prompt.clone()).collect::<Vec<_>>();
+    assert!(asked.iter().any(|prompt| prompt == "red ball:4") && !asked.iter().any(|prompt| prompt.starts_with(char::is_numeric)), "{asked:?}");
+    // Two models tell of a person, the slower one of an older picture.
+    let sensed = life.sensed();
+    let mut tell = |at: f64, x: f32, head: Option<Point>| {
+        let view = Arc::new(DepthFrame { sensed: Sensed { at, ..sensed }, lens: Lens::of_field(16, 9, FIELD), z: vec![0.; 144], rgb: vec![[0; 3]; 144], scale: 1., is_anchored: true });
+        let sighting = Sighting { label: label_of("person"), kind: EntityKind::Person, score: 1., center: [x, 0., 0.6], head, torso: head.map(|_| [x, 0., 0.6]), ..Sighting::default() };
+        life.engine.map.apply(&WorldUpdate::Seen { query: Label::default(), sightings: vec![sighting], view });
+        *life.engine.map.entities.best(Some(EntityKind::Person), "").unwrap()
+    };
+    tell(100., 1.5, None);
+    let person = tell(99.5, 1.2, Some([1.2, 0., 1.1]));
+    assert_eq!((person.center[0], person.last_seen_s, person.observations), (1.5, 100., 1));
+    assert!(length(sub(person.head.unwrap(), [1.5, 0., 1.1])) < 1e-5, "its height is news: {person:?}");
+    // A corrected keyframe turns and scales the box with the thing.
+    let before = *life.map().entities.best(None, "red ball").unwrap();
+    let mut graph = EntityGraph::default();
+    let view = DepthFrame { sensed, lens: Lens::of_field(16, 9, FIELD), z: vec![0.; 144], rgb: vec![[0; 3]; 144], scale: 1., is_anchored: true };
+    let points: Vec<_> = (0..50).flat_map(|i| [[1. + 0.01 * i as f32, 0., 0.1], [1. + 0.01 * i as f32, 0.1, 0.1]]).collect();
+    let table = Sighting { label: label_of("table"), kind: EntityKind::Furniture, score: 1., center: [1.25, 0.05, 0.1], points, ..Sighting::default() };
+    let ball = Sighting { label: label_of("ball"), kind: EntityKind::Ball, score: 1., center: before.center, radius: 0.04, ..Sighting::default() };
+    graph.observe(Label::default(), &[table, ball], &Pose::IDENTITY, &Pose::IDENTITY, &view, 7);
+    let size = |graph: &EntityGraph, kind| graph.best(Some(kind), "").map(|thing| sub(thing.high, thing.low)).unwrap();
+    let old = size(&graph, EntityKind::Furniture);
+    graph.reanchor(&[voxel_map::Move { anchor: 7, delta: Pose::flat(0., 0., FRAC_PI_2), about: [0.; 3], scale: 2. }]);
+    let new = size(&graph, EntityKind::Furniture);
+    assert!((new[0] - 2. * old[1]).abs() < 1e-4 && (new[1] - 2. * old[0]).abs() < 1e-4, "{old:?} {new:?}");
+    assert!(length(sub(size(&graph, EntityKind::Ball), [0.16; 3])) < 1e-4);
 }
 
 #[test]
@@ -678,6 +868,8 @@ fn walking_and_drawing_allocate_nothing() {
     life.carry_out(Errand::Scan, 30.);
     life.engine.order(Order::Begin(2, Errand::FollowPerson));
     (0..150).for_each(|_| life.step());
+    // A thing that stays known, so that it walks and plans all the time.
+    life.engine.order(Order::Begin(3, Errand::GoTo(label_of("box"))));
     let mut overlay = WorldOverlayMesh::default();
     overlay.rebuild(life.map(), life.engine.navigator.path());
     assert!(overlay.chunks.iter().map(|mesh| mesh.vertices.len()).sum::<usize>() > 4000);
@@ -685,30 +877,39 @@ fn walking_and_drawing_allocate_nothing() {
     assert!(overlay.tags.iter().any(|tag| tag.label.as_str() == "person") && overlay.lines.len() > 60);
     let at_edge = |line: &&render_data::Line| line.width == 3. && (line.from[1].abs() - 1.).abs() < 0.1;
     assert!(overlay.lines.iter().filter(at_edge).count() > 10, "the table's edge is drawn");
-    // The same places again and again: the room is there already.
-    let mut senses: Vec<_> = (0..200).map(|_| {
+    // It nods where it stands, again and again: the same surfaces, each time measured anew.
+    const TICKS: usize = 200;
+    let mut senses: Vec<_> = (0..TICKS).map(|i| {
         life.now += 0.02;
+        life.head = [0.3 + 0.25 * (i as f32 / TICKS as f32 * 4. * PI).sin(), 0.];
         life.sensed()
     }).collect();
     let engine = &mut life.engine;
-    let mut lap = |senses: &[Sensed]| {
-        let mut walked = 0;
-        for (i, sensed) in senses.iter().enumerate() {
-            engine.map.sense(sensed);
-            walked += usize::from(engine.navigator.step(&engine.map, sensed.at).drive != [0.; 3]);
+    let mut lap = |senses: &mut [Sensed]| {
+        let (mut walked, mut ranged, mut drawn) = (0, 0, 0);
+        let mut allocations = [0; 4];
+        for (i, sensed) in senses.iter_mut().enumerate() {
+            let before = engine.map.voxels.clock();
+            allocations[0] += measured(|| engine.map.sense(sensed));
+            ranged += usize::from(engine.map.voxels.clock() != before);
+            allocations[1] += measured(|| walked += usize::from(engine.navigator.step(&engine.map, sensed.at).drive != [0.; 3]));
             if i % 6 == 0 {
-                overlay.rebuild(&engine.map, engine.navigator.path());
+                let newest = overlay.chunks.iter().map(|mesh| mesh.version).max();
+                allocations[2] += measured(|| overlay.rebuild(&engine.map, engine.navigator.path()));
+                drawn += usize::from(overlay.chunks.iter().map(|mesh| mesh.version).max() != newest);
             }
-            assert!(engine.snapshot().at > 0.);
+            allocations[3] += measured(|| assert!(engine.snapshot().at > 0.));
+            // The next lap goes on where this one ends.
+            sensed.at += TICKS as f64 * 0.02;
+            sensed.ranged = sensed.ranged.map(|at| at + Duration::from_millis(20) * TICKS as u32);
         }
-        walked
+        (allocations, [walked, ranged, drawn])
     };
-    lap(&senses);
-    senses.iter_mut().for_each(|sensed| sensed.at += 0.001);
-    let mut walked = 0;
-    let allocations = measured(|| walked = lap(&senses));
-    assert_eq!(allocations, 0);
-    assert!(walked > 0);
+    (0..3).for_each(|_| _ = lap(&mut senses));
+    let (allocations, did) = lap(&mut senses);
+    assert_eq!(allocations, [0; 4], "sensing, steering, drawing, telling");
+    // It steered, took in ranges and drew them in the lap that was measured.
+    assert!(did[0] > TICKS / 2 && did[1] >= 18 && did[2] >= 15, "{did:?}");
 }
 
 #[test]
@@ -779,14 +980,23 @@ fn broken_answers_are_told_and_change_nothing() {
     let sensed = life.sensed();
     let shot = Arc::new(life.mock.shoot(&life.room, sensed.odom_from_cam, sensed));
     let quit = AtomicBool::new(false);
-    let answer = perform(Job::Depth { shot: shot.clone(), width: 160, scale: 1. }, &life.mock, &quit);
-    let Ok(WorldUpdate::Depth(view)) = answer.result else { panic!() };
+    let ask = |question, hub: &dyn VisionHub| perform(Job { asked: Asked::default(), question }, hub, &quit).result;
+    let answer = ask(Question::Depth { shot: shot.clone(), width: 160, scale: 1. }, &life.mock);
+    let Ok(WorldUpdate::Depth(view)) = answer else { panic!() };
     assert_eq!((view.lens.width, view.lens.height, view.is_anchored), (160, 90, true));
     let small = encode_png_gray16(&[5; 64], 8, 8).unwrap();
+    // Colours and an alpha are no depth and no mask, and a size that no picture has gets no room.
+    let rgba = encode_png_rgba(&vec![200; WIDTH * HEIGHT * 4], WIDTH, HEIGHT).unwrap();
+    let mut huge = small.clone();
+    huge[16..24].copy_from_slice(&[0, 0, 0x3f, 0, 0, 0, 0x3f, 0]);
+    for mask in [&rgba, &huge, &small] {
+        let question = Question::Segment { shot: shot.clone(), view: view.clone(), label: label_of("ball") };
+        assert!(ask(question, &Says(vec![mask.clone(), vec![]])).is_err());
+    }
     let whole = encode_png_gray16(&vec![700; WIDTH * HEIGHT], WIDTH, HEIGHT).unwrap();
     let [good, inches] = ["mm", "in"].map(|unit| format!(r#"{{"metric":true,"unit":"{unit}","min":1,"max":2,"focal_px":null}}"#).into_bytes());
     let bad: Vec<Vec<Vec<u8>>> = vec![
-        vec![], vec![vec![]], vec![b"no picture".to_vec(), good.clone()], vec![small, good.clone()], vec![whole.clone(), inches], vec![whole[..whole.len() / 2].to_vec(), good],
+        vec![], vec![vec![]], vec![b"no picture".to_vec(), good.clone()], vec![small, good.clone()], vec![rgba, good.clone()], vec![huge, good.clone()], vec![whole.clone(), inches], vec![whole[..whole.len() / 2].to_vec(), good],
         vec![br#"{"frame":"view0","views":[]}"#.to_vec(), vec![]], vec![br#"{"frame":"input","width":518,"views":[{"pose":{"quat":[0,0,0,0],"trans":[0,0,0]}}]}"#.to_vec(), vec![]],
         vec![br#"{"frame":"input","width":518,"views":[{"pose":{"quat":[0,0,0,1],"trans":[0,0,0]},"depth_offset":18446744073709551615,"mask_offset":0}]}"#.to_vec(), vec![0; 9]],
     ];
@@ -794,17 +1004,19 @@ fn broken_answers_are_told_and_change_nothing() {
     for (i, bad) in bad.into_iter().enumerate() {
         let hub = Says(bad);
         let jobs = [
-            Job::Depth { shot: shot.clone(), width: 160, scale: 1. }, Job::Views(vec![key.clone()]),
-            Job::Body { shot: shot.clone(), view: view.clone() },
+            Question::Depth { shot: shot.clone(), width: 160, scale: 1. }, Question::Views(vec![key.clone()]),
+            Question::Body { shot: shot.clone(), view: view.clone() },
         ];
-        for job in jobs {
-            let lane = job.lane();
-            assert!(perform(job, &hub, &quit).result.is_err(), "case {i}, {lane:?}");
+        for question in jobs {
+            let lane = question.lane();
+            assert!(ask(question, &hub).is_err(), "case {i}, {lane:?}");
         }
     }
-    for person in [r#"{}"#, r#"{"cam_t":[0,0,1],"focal":0,"kp3d":[]}"#, r#"{"cam_t":[0,0,1],"focal":300,"kp3d":[1,2]}"#, r#"{"cam_t":[null,0,1],"focal":300,"kp3d":[1,2]}"#] {
+    // Finite, and farther away than any room is wide.
+    let far = format!(r#"{{"cam_t":[1e30,0,1],"focal":300,"kp3d":{:?}}}"#, [0.5; 210]);
+    for person in [r#"{}"#, r#"{"cam_t":[0,0,1],"focal":0,"kp3d":[]}"#, r#"{"cam_t":[0,0,1],"focal":300,"kp3d":[1,2]}"#, r#"{"cam_t":[null,0,1],"focal":300,"kp3d":[1,2]}"#, &far] {
         let hub = Says(vec![format!(r#"{{"n_people":1,"people":[{person}]}}"#).into_bytes()]);
-        let Ok(WorldUpdate::Seen { sightings, .. }) = perform(Job::Body { shot: shot.clone(), view: view.clone() }, &hub, &quit).result else { panic!("{person}") };
+        let Ok(WorldUpdate::Seen { sightings, .. }) = ask(Question::Body { shot: shot.clone(), view: view.clone() }, &hub) else { panic!("{person}") };
         assert!(sightings.is_empty());
     }
     // Pictures that are not whole never become a question.

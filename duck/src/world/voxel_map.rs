@@ -15,7 +15,13 @@ pub const FLOOR_M: f32 = 0.025;
 /// What is lower than this is not the floor any more, m.
 pub const DROP_M: f32 = -0.035;
 /// More hits than this make a cell no surer, so that what was taken away disappears in a few looks.
-const MOST_HITS: u8 = 40;
+pub const MOST_HITS: u8 = 40;
+/// More chunks than this are not kept, some 100 MB. Then the farthest go, a few more than needed, so that
+/// it does not happen with every look.
+pub const MOST_CHUNKS: usize = 2048;
+const ROOM_CHUNKS: usize = 256;
+/// The cells of chunks that went are kept for the next ones, up to so many.
+const SPARE: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ChunkKey(pub i16, pub i16, pub i16);
@@ -42,8 +48,9 @@ pub struct Chunk {
     pub version: u32,
     /// The keyframe it was first seen from: it moves along when that one is corrected.
     anchor: u32,
-    /// Cells with a surface.
+    /// Cells with a surface, and cells that were looked through.
     pub filled: u16,
+    voids: u16,
 }
 
 impl Chunk {
@@ -56,6 +63,16 @@ impl Chunk {
 
     fn middle(&self) -> Point {
         [self.key.0, self.key.1, self.key.2].map(|k| (f32::from(k) + 0.5) * CHUNK_M)
+    }
+
+    /// Something says that this surface is not there: a few times, and it is gone.
+    fn weaken(&mut self, cell: usize) {
+        let cell = &mut self.cells[cell];
+        cell.hits = cell.hits.saturating_sub(2 + cell.hits / 4);
+        if cell.hits == 0 {
+            *cell = VoxelCell { voids: cell.voids, ..VoxelCell::default() };
+            self.filled -= 1;
+        }
     }
 }
 
@@ -100,6 +117,10 @@ pub struct SparseVoxelMap {
     recent: Option<(ChunkKey, u32)>,
     clock: u32,
     moving: Vec<(Point, VoxelCell, u32)>,
+    /// Empty cells for the next chunks.
+    spare: Vec<Box<[VoxelCell]>>,
+    distances: Vec<f32>,
+    has_told: bool,
 }
 
 /// The chunk and the cell of a point; `None` outside of the 10 km that can be counted.
@@ -117,6 +138,52 @@ fn locate(p: Point) -> Option<(ChunkKey, usize, [i8; 3])> {
 }
 
 impl SparseVoxelMap {
+    /// Forgets everything. The clock goes on, so that nobody takes a new chunk for an old one.
+    pub fn clear(&mut self) {
+        *self = Self { clock: self.clock + 1, ..Self::default() };
+    }
+
+    /// Gives back the chunks that hold nothing any more, and the farthest ones where there are too many.
+    /// Call it when what is derived from the map has seen them empty. Returns whether something that was
+    /// known is not any more.
+    pub fn tidy(&mut self, at: [f32; 2]) -> bool {
+        let far = |chunk: &Chunk| {
+            let [x, y, _] = chunk.middle();
+            (x - at[0]).hypot(y - at[1])
+        };
+        let filled = self.chunks.iter().filter(|chunk| chunk.filled > 0 || chunk.voids > 0).count();
+        let must_forget = filled > MOST_CHUNKS;
+        let mut most = f32::INFINITY;
+        if must_forget {
+            self.distances.clear();
+            self.distances.extend(self.chunks.iter().filter(|chunk| chunk.filled > 0 || chunk.voids > 0).map(far));
+            most = *self.distances.select_nth_unstable_by(MOST_CHUNKS - ROOM_CHUNKS, f32::total_cmp).1;
+            if !self.has_told {
+                self.has_told = true;
+                makepad_widgets::log!("The duck's map is full: it forgets what is farther than {most:.1} m");
+            }
+        }
+        let mut i = 0;
+        while i < self.chunks.len() {
+            let chunk = &self.chunks[i];
+            if (chunk.filled > 0 || chunk.voids > 0) && far(chunk) < most {
+                i += 1;
+                continue;
+            }
+            let mut gone = self.chunks.swap_remove(i);
+            self.index.remove(&gone.key);
+            if let Some(moved) = self.chunks.get(i) {
+                self.index.insert(moved.key, i as u32);
+            }
+            self.recent = None;
+            if self.spare.len() < SPARE {
+                gone.cells.fill(VoxelCell::default());
+                self.spare.push(gone.cells);
+            }
+        }
+        must_forget
+    }
+
     pub fn chunks(&self) -> &[Chunk] {
         &self.chunks
     }
@@ -143,7 +210,8 @@ impl SparseVoxelMap {
         let at = match self.recent {
             Some((recent, at)) if recent == key => at,
             _ => *self.index.entry(key).or_insert_with(|| {
-                self.chunks.push(Chunk { key, cells: vec![VoxelCell::default(); CELLS].into(), version: 0, anchor, filled: 0 });
+                let cells = self.spare.pop().unwrap_or_else(|| vec![VoxelCell::default(); CELLS].into());
+                self.chunks.push(Chunk { key, cells, version: 0, anchor, filled: 0, voids: 0 });
                 self.chunks.len() as u32 - 1
             }),
         };
@@ -161,7 +229,8 @@ impl SparseVoxelMap {
         let Some((key, at, offset)) = locate(p) else { return };
         let chunk = self.chunk_mut(key, anchor);
         let cell = &mut chunk.cells[at];
-        cell.voids = cell.voids.saturating_add(new.voids);
+        chunk.voids += u16::from(cell.voids == 0 && new.voids > 0);
+        cell.voids = cell.voids.saturating_add(new.voids).min(MOST_HITS);
         if new.hits == 0 {
             return;
         }
@@ -183,18 +252,32 @@ impl SparseVoxelMap {
         }
     }
 
-    /// The floor was measured at a place, or it was looked through.
+    /// The floor was measured at a place, or it was looked through. Each takes from the other, so that
+    /// however sure the map was of a floor, a few looks into the depth undo it.
     fn weigh_floor(&mut self, x: f32, y: f32, is_there: bool, anchor: u32) {
         let Some((key, at, _)) = locate([x, y, VOXEL_M * 0.5]) else { return };
         if !is_there {
-            let cell = &mut self.chunk_mut(key, anchor).cells[at];
+            let chunk = self.chunk_mut(key, anchor);
+            let cell = &mut chunk.cells[at];
+            chunk.voids += u16::from(cell.voids == 0);
             cell.voids = (cell.voids + 1).min(MOST_HITS);
+            // Every layer that can hold the floor's surface.
+            for layer in -2..2 {
+                let Some((key, at, _)) = locate([x, y, (layer as f32 + 0.5) * VOXEL_M]) else { continue };
+                let Some(chunk) = self.index.get(&key).copied() else { continue };
+                let chunk = &mut self.chunks[chunk as usize];
+                if chunk.cells[at].hits > 0 && chunk.point(at)[2].abs() < FLOOR_M {
+                    chunk.weaken(at);
+                    chunk.version = self.clock;
+                }
+            }
         } else if let Some(chunk) = self.index.get(&key).map(|at| *at as usize) {
             // Most floor was never looked through, and then nothing changes.
-            let cell = &mut self.chunks[chunk].cells[at];
-            if cell.voids > 0 {
-                cell.voids -= 1;
-                self.chunks[chunk].version = self.clock;
+            let chunk = &mut self.chunks[chunk];
+            if chunk.cells[at].voids > 0 {
+                chunk.cells[at].voids -= 1;
+                chunk.voids -= u16::from(chunk.cells[at].voids == 0);
+                chunk.version = self.clock;
             }
         }
     }
@@ -293,12 +376,7 @@ impl SparseVoxelMap {
                 if near <= p[2] + (0.04 * p[2]).max(0.04) {
                     continue;
                 }
-                let cell = &mut chunk.cells[cell];
-                cell.hits = cell.hits.saturating_sub(2 + cell.hits / 4);
-                if cell.hits == 0 {
-                    *cell = VoxelCell { voids: cell.voids, ..VoxelCell::default() };
-                    chunk.filled -= 1;
-                }
+                chunk.weaken(cell);
                 changed = true;
             }
             if changed {
@@ -343,7 +421,7 @@ impl SparseVoxelMap {
                 }
             }
             chunk.cells.fill(VoxelCell::default());
-            chunk.filled = 0;
+            (chunk.filled, chunk.voids) = (0, 0);
         }
         for (at, cell, anchor) in moving.drain(..) {
             self.put(at, &cell, anchor);
@@ -380,6 +458,34 @@ mod tests {
         for p in [[f32::NAN, 0., 0.], [f32::INFINITY, 0., 0.], [0., -1e9, 0.]] {
             assert!(locate(p).is_none());
         }
+    }
+
+    #[test]
+    fn what_is_empty_or_too_far_away_is_given_back() {
+        let mut map = SparseVoxelMap::default();
+        let seen = VoxelCell { hits: 1, ..VoxelCell::default() };
+        let place = |i: usize| [(i % 64) as f32 * CHUNK_M + 0.01, (i / 64) as f32 * CHUNK_M + 0.01, 0.01];
+        (0..MOST_CHUNKS).for_each(|i| map.put(place(i), &seen, 0));
+        assert!(!map.tidy([0.; 2]) && map.chunks().len() == MOST_CHUNKS);
+        map.put(place(MOST_CHUNKS), &seen, 0);
+        assert!(map.tidy([0.; 2]), "it had to forget something");
+        assert!(map.chunks().len() <= MOST_CHUNKS - ROOM_CHUNKS && map.chunks().len() > MOST_CHUNKS / 2);
+        let far = |p: Point| p[0].hypot(p[1]);
+        let kept = map.chunks().iter().map(|chunk| far(chunk.middle())).fold(0., f32::max);
+        assert!((0..=MOST_CHUNKS).filter(|i| map.cell(place(*i)).is_none()).all(|i| far(place(i)) > kept - CHUNK_M));
+        // Each is still found where it is.
+        assert!(map.chunks().iter().all(|chunk| map.chunk(chunk.key).is_some_and(|found| found.key == chunk.key && found.filled == 1)));
+        // What nobody sees any more leaves nothing behind, and one that was looked through stays.
+        for i in 0..map.chunks.len() {
+            let cell = map.chunks[i].cells.iter().position(|cell| cell.hits > 0).unwrap();
+            map.chunks[i].weaken(cell);
+        }
+        map.weigh_floor(0.01, 0.01, false, 0);
+        assert!(!map.tidy([0.; 2]) && map.chunks().len() == 1 && map.spare.len() == SPARE);
+        map.weigh_floor(0.01, 0.01, true, 0);
+        assert!(!map.tidy([0.; 2]) && map.chunks().is_empty() && map.index.is_empty());
+        map.put(place(0), &seen, 0);
+        assert_eq!((map.occupied(), map.chunks()[0].cells.iter().filter(|cell| cell.hits > 0).count()), (1, 1));
     }
 
     #[test]

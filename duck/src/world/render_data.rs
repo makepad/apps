@@ -60,10 +60,15 @@ fn tint(kind: EntityKind) -> [u8; 4] {
     }
 }
 
+/// So many of them are kept.
+const SPARE: usize = 64;
+
 #[derive(Clone, Debug, Default)]
 pub struct WorldOverlayMesh {
-    /// In the order of the map's chunks. Empty ones stay in their place.
+    /// In the order of the map's chunks. A place can go over to another chunk: compare its key as well.
     pub chunks: Vec<ChunkMesh>,
+    /// Meshes of chunks that went, for the room that they have.
+    spare: Vec<ChunkMesh>,
     pub lines: Vec<Line>,
     pub tags: Vec<Tag>,
 }
@@ -72,21 +77,33 @@ impl WorldOverlayMesh {
     /// Catches up with the map. Where nothing grew, it allocates nothing.
     pub fn rebuild(&mut self, map: &DuckWorldMap, path: &[[f32; 2]]) {
         let chunks = map.voxels.chunks();
-        // Fewer or others: it is a new map.
-        if self.chunks.len() > chunks.len() || self.chunks.iter().zip(chunks).any(|(mesh, chunk)| mesh.key != chunk.key || mesh.version > chunk.version) {
-            self.chunks.clear();
+        // One that went has moved another to its place: that one's mesh goes along, and is as good as before.
+        for (i, chunk) in chunks.iter().enumerate().take(self.chunks.len()) {
+            if self.chunks[i].key != chunk.key {
+                if let Some(from) = self.chunks[i..].iter().position(|mesh| mesh.key == chunk.key) {
+                    self.chunks.swap(i, i + from);
+                }
+            }
         }
+        self.spare.extend(self.chunks.drain(chunks.len().min(self.chunks.len())..));
+        self.spare.truncate(SPARE);
         for (i, chunk) in chunks.iter().enumerate() {
             if i == self.chunks.len() {
-                self.chunks.push(ChunkMesh { key: chunk.key, version: 0, vertices: Vec::new(), indices: Vec::new() });
+                let mesh = self.spare.pop().map(|mesh| ChunkMesh { version: 0, ..mesh });
+                self.chunks.push(mesh.unwrap_or(ChunkMesh { key: chunk.key, version: 0, vertices: Vec::new(), indices: Vec::new() }));
             }
             let mesh = &mut self.chunks[i];
-            if mesh.version == chunk.version {
+            // The map's clock never goes back, also not for another room.
+            if (mesh.key, mesh.version) == (chunk.key, chunk.version) {
                 continue;
             }
-            mesh.version = chunk.version;
+            (mesh.key, mesh.version) = (chunk.key, chunk.version);
             mesh.vertices.clear();
             mesh.indices.clear();
+            // Room for some more than there are, so that a surface that comes and goes needs no new one.
+            let squares = usize::from(chunk.filled).next_multiple_of(128);
+            mesh.vertices.reserve(squares * 4);
+            mesh.indices.reserve(squares * 6);
             for cell in 0..CELLS {
                 let voxel = &chunk.cells[cell];
                 // What was seen only once may be noise.

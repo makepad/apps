@@ -36,6 +36,8 @@ pub struct Costmap {
     ground: Vec<Ground>,
     /// How far the duck's middle may still go towards the nearest hazard, m; below zero it is too near.
     room: Vec<f32>,
+    /// The same towards the nearest drop alone, which nothing excuses.
+    cliff_room: Vec<f32>,
     /// The first cell's chunk.
     origin: Option<[i16; 2]>,
     /// The voxels' clock at the last refresh.
@@ -47,7 +49,7 @@ pub struct Costmap {
 
 impl Default for Costmap {
     fn default() -> Self {
-        Self { ground: vec![Ground::Unknown; ACROSS * ACROSS], room: vec![1.; ACROSS * ACROSS], origin: None, seen: 0, revision: 0, columns: Vec::new() }
+        Self { ground: vec![Ground::Unknown; ACROSS * ACROSS], room: vec![1.; ACROSS * ACROSS], cliff_room: vec![1.; ACROSS * ACROSS], origin: None, seen: 0, revision: 0, columns: Vec::new() }
     }
 }
 
@@ -79,10 +81,38 @@ impl Costmap {
         self.cell(at).map_or(0., |cell| self.room[cell])
     }
 
+    /// The same for drops alone.
+    pub fn cliff_room(&self, at: [f32; 2]) -> f32 {
+        self.cell(at).map_or(0., |cell| self.cliff_room[cell])
+    }
+
+    /// The same for the obstacles nearby alone, without those that are the spared thing itself.
+    fn obstacle_room(&self, at: [f32; 2], spared: Spared) -> f32 {
+        const REACH: isize = (OBSTACLE_KEEP / CELL_M) as isize + 1;
+        let Some(middle) = self.cell(at) else { return 0. };
+        let (cx, cy) = ((middle % ACROSS) as isize, (middle / ACROSS) as isize);
+        let mut room = 1f32;
+        for y in (cy - REACH).max(0)..=(cy + REACH).min(ACROSS as isize - 1) {
+            for x in (cx - REACH).max(0)..=(cx + REACH).min(ACROSS as isize - 1) {
+                let cell = y as usize * ACROSS + x as usize;
+                let [x, y] = self.place(cell);
+                if self.ground[cell] == Ground::Obstacle && !spared.covers([x, y]) {
+                    room = room.min((x - at[0]).hypot(y - at[1]) - CELL_M * 0.5 - OBSTACLE_KEEP);
+                }
+            }
+        }
+        room
+    }
+
+    /// Reads everything anew at the next refresh: the map has dropped some of what this was read from.
+    pub fn forget(&mut self) {
+        self.origin = None;
+    }
+
     /// Catches up with the voxels. It costs nothing where nothing changed.
     pub fn refresh(&mut self, voxels: &SparseVoxelMap, at: [f32; 2]) {
         let middle = at.map(|v| (v / CHUNK_M).floor().clamp(-30_000., 30_000.) as i16 - CHUNKS as i16 / 2);
-        let is_near = |origin: [i16; 2]| (0..2).all(|i| (origin[i] - middle[i]).abs() <= 4);
+        let is_near = |origin: [i16; 2]| (0..2).all(|i| origin[i].abs_diff(middle[i]) <= 4);
         let has_moved = !self.origin.is_some_and(is_near);
         if has_moved {
             self.origin = Some(middle);
@@ -95,7 +125,7 @@ impl Costmap {
         columns.clear();
         for chunk in voxels.chunks().iter().filter(|chunk| has_moved || chunk.version > self.seen) {
             let ChunkKey(x, y, z) = chunk.key;
-            let is_inside = (0..CHUNKS as i16).contains(&(x - origin[0])) && (0..CHUNKS as i16).contains(&(y - origin[1]));
+            let is_inside = [(x, origin[0]), (y, origin[1])].iter().all(|(key, first)| (0..CHUNKS as i32).contains(&(i32::from(*key) - i32::from(*first))));
             if is_inside && (DEEPEST..=0).contains(&z) {
                 columns.push([x, y]);
             }
@@ -118,8 +148,12 @@ impl Costmap {
             obstacle: u16,
             below: u16,
             voids: u16,
+            /// A part of the cell where more looks went through the floor than met it.
+            is_open: bool,
         }
         let mut tallies = [Tally::default(); PER_CHUNK * PER_CHUNK];
+        // Floor and voids of each voxel's own column: the floor beside a drop does not fill it.
+        let mut parts = [(0u16, 0u16); SIDE * SIDE];
         for z in DEEPEST..=0 {
             let Some(chunk) = voxels.chunk(ChunkKey(x, y, z)) else { continue };
             for cell in 0..CELLS {
@@ -128,21 +162,26 @@ impl Costmap {
                     continue;
                 }
                 let tally = &mut tallies[cell / SIDE % SIDE / 2 * PER_CHUNK + cell % SIDE / 2];
+                let part = &mut parts[cell % (SIDE * SIDE)];
                 tally.voids += u16::from(voxel.voids);
+                part.1 += u16::from(voxel.voids);
                 let hits = u16::from(voxel.hits);
                 match chunk.point(cell)[2] {
-                    height if height.abs() < FLOOR_M => tally.floor += hits,
+                    height if height.abs() < FLOOR_M => (tally.floor, part.0) = (tally.floor + hits, part.0 + hits),
                     height if (FLOOR_M..OVERHEAD_M).contains(&height) => tally.obstacle += hits,
                     height if height < DROP_M => tally.below += hits,
                     _ => {}
                 }
             }
         }
+        for (i, (floor, voids)) in parts.iter().enumerate() {
+            tallies[i / SIDE / 2 * PER_CHUNK + i % SIDE / 2].is_open |= *voids >= 2 && voids > floor;
+        }
         let corner = [x - origin[0], y - origin[1]].map(|v| v as usize * PER_CHUNK);
         for (i, tally) in tallies.iter().enumerate() {
             let ground = if tally.obstacle >= 2 {
                 Ground::Obstacle
-            } else if tally.voids >= 2 && tally.voids > tally.floor || tally.floor == 0 && tally.below >= 2 {
+            } else if tally.is_open || tally.voids >= 2 && tally.voids > tally.floor || tally.floor == 0 && tally.below >= 2 {
                 Ground::Cliff
             } else if tally.floor > 0 {
                 Ground::Floor
@@ -155,28 +194,30 @@ impl Costmap {
 
     /// The distance to the nearest hazard for every cell, in two passes.
     fn measure_room(&mut self) {
-        for (room, ground) in self.room.iter_mut().zip(&self.ground) {
-            *room = match ground {
-                // From its edge, which is half a cell nearer than its middle.
-                Ground::Obstacle => -OBSTACLE_KEEP - CELL_M * 0.5,
-                Ground::Cliff => -CLIFF_KEEP - CELL_M * 0.5,
-                _ => 1.,
-            };
+        for ((room, cliff_room), ground) in self.room.iter_mut().zip(&mut self.cliff_room).zip(&self.ground) {
+            // From its edge, which is half a cell nearer than its middle.
+            *room = if *ground == Ground::Obstacle { -OBSTACLE_KEEP - CELL_M * 0.5 } else { 1. };
+            *cliff_room = if *ground == Ground::Cliff { -CLIFF_KEEP - CELL_M * 0.5 } else { 1. };
         }
-        (0..ACROSS * ACROSS).for_each(|at| self.settle(at, true));
-        (0..ACROSS * ACROSS).rev().for_each(|at| self.settle(at, false));
+        for room in [&mut self.room, &mut self.cliff_room] {
+            (0..ACROSS * ACROSS).for_each(|at| Self::settle(room, at, true));
+            (0..ACROSS * ACROSS).rev().for_each(|at| Self::settle(room, at, false));
+        }
+        for (room, cliff_room) in self.room.iter_mut().zip(&self.cliff_room) {
+            *room = room.min(*cliff_room);
+        }
     }
 
-    fn settle(&mut self, at: usize, is_forward: bool) {
+    fn settle(room: &mut [f32], at: usize, is_forward: bool) {
         const DIAGONAL: f32 = CELL_M * std::f32::consts::SQRT_2;
         let (x, y) = (at % ACROSS, at / ACROSS);
         if x == 0 || y == 0 || x == ACROSS - 1 || y == ACROSS - 1 {
             return;
         }
         let near = if is_forward { [at - 1, at - ACROSS, at - ACROSS - 1, at - ACROSS + 1] } else { [at + 1, at + ACROSS, at + ACROSS + 1, at + ACROSS - 1] };
-        let straight = self.room[near[0]].min(self.room[near[1]]) + CELL_M;
-        let across = self.room[near[2]].min(self.room[near[3]]) + DIAGONAL;
-        self.room[at] = self.room[at].min(straight).min(across);
+        let straight = room[near[0]].min(room[near[1]]) + CELL_M;
+        let across = room[near[2]].min(room[near[3]]) + DIAGONAL;
+        room[at] = room[at].min(straight).min(across);
     }
 
     /// The nearest cell of that ground within 1.5 m: how far, and which way from ahead.
@@ -208,6 +249,19 @@ impl Costmap {
     }
 }
 
+/// A thing that the duck means to touch: its place, and how far around that it reaches.
+#[derive(Clone, Copy, Debug)]
+struct Spared {
+    at: [f32; 2],
+    reach: f32,
+}
+
+impl Spared {
+    fn covers(&self, place: [f32; 2]) -> bool {
+        (place[0] - self.at[0]).hypot(place[1] - self.at[1]) < self.reach
+    }
+}
+
 /// Where to go: any place within `within` of `at`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Goal {
@@ -236,7 +290,8 @@ impl Planner {
     /// The cheapest way there, from the start to the goal, or false if there is none.
     pub fn plan(&mut self, map: &Costmap, start: [f32; 2], goal: Goal, path: &mut Vec<[f32; 2]>) -> bool {
         path.clear();
-        let Some(start) = map.cell(start) else { return false };
+        // What is not finite is nowhere.
+        let Some(start) = map.cell(start).filter(|_| goal.at.iter().chain([&goal.within]).all(|v| v.is_finite())) else { return false };
         self.search = self.search.wrapping_add(1);
         if self.search == 0 {
             self.stamp.fill(0);
@@ -248,7 +303,8 @@ impl Planner {
             ((x - goal.at[0]).hypot(y - goal.at[1]) - goal.within).max(0.)
         };
         // Ten for a cell's side. A little less than the distance, as a diagonal counts 14.
-        let ahead = |cell: usize| (left(cell) / CELL_M * 9.8) as u32;
+        // A goal that no way leads to must not run over either: no way in the grid costs a billion.
+        let ahead = |cell: usize| (left(cell) / CELL_M * 9.8).min(1e9) as u32;
         (self.cost[start], self.from[start], self.stamp[start]) = (0, start as u32, self.search);
         self.open.push(Reverse((ahead(start), start as u32)));
         while let Some(Reverse((rank, at))) = self.open.pop() {
@@ -387,8 +443,11 @@ const RUN_UP_M: f32 = 0.2;
 /// The most that the head turns: down or up, and to a side.
 const NOD: f32 = 0.5;
 const LOOK: f32 = 0.85;
-/// The floor so near is taken for granted: the duck stands on it. The camera cannot see it either.
-const UNDERFOOT_M: f32 = 0.16;
+/// The floor so near is taken for granted: the duck's feet are on it. All other floor it must have seen.
+/// No pose of its head shows what is nearer than 0.12 m, so it does not set off from where it was put down.
+const UNDERFOOT_M: f32 = 0.08;
+/// How far ahead of its middle nothing may be in the way for the next step, m.
+const STEP_M: f32 = 0.12;
 /// After so long without a sight, s, it looks for a person, for a ball. Near a ball it cannot see it.
 const PERSON_LOST: f64 = 2.5;
 const BALL_LOST: f64 = 12.;
@@ -397,6 +456,9 @@ const BALL_LOST: f64 = 12.;
 const SEEK: f64 = 18.;
 const PEEK: f64 = 6.;
 const WAIT: f64 = 5.;
+/// It stands so long before it kicks, and waits so long for a look at the ball from there, s.
+const SETTLE: f64 = 0.4;
+const LOOK_AGAIN: f64 = 2.;
 /// Without news of the duck for so long, s, it stands still.
 const STALE: f64 = 0.3;
 /// The steps of a look around, and how long each is, s.
@@ -492,7 +554,8 @@ fn gaze(stance: &Stance, at: [f32; 2], height: f32) -> [f32; 4] {
     let (far, bearing) = stance.to(at);
     // Positive looks down.
     let pitch = (stance.eye_height - height).atan2(far.max(0.05));
-    [0., pitch.clamp(-NOD, NOD), bearing.clamp(-LOOK, LOOK), 0.]
+    // What lies before the feet takes the neck too.
+    [(pitch - NOD).clamp(0., NOD), pitch.clamp(-NOD, NOD), bearing.clamp(-LOOK, LOOK), 0.]
 }
 
 impl Navigator {
@@ -528,7 +591,8 @@ impl Navigator {
     /// One step. It allocates nothing once a way was found before.
     pub fn step(&mut self, map: &DuckWorldMap, now: f64) -> Steering {
         let Some(errand) = self.errand else { return self.last };
-        if now - map.at > STALE {
+        // Also when either is no number.
+        if !(now - map.at <= STALE) {
             // Nobody walks blind: it goes on when the duck is heard again.
             self.last = Steering { drive: [0.; 3], ..self.last };
             return self.last;
@@ -643,26 +707,34 @@ impl Navigator {
             (self.strike, self.waiting.0) = (Some(strike), None);
             self.path.clear();
         }
-        let (behind, aside) = strike.measure(stance.at);
+        // Where the ball lies now, not where it lay when the line was chosen.
+        let (behind, aside) = Strike { ball: at, ..strike }.measure(stance.at);
         let off = wrap(strike.heading - stance.yaw);
-        let is_true = off.abs() <= KICK_TRUE.0 && aside.abs() <= KICK_TRUE.1;
-        if behind <= self.limits.strike {
-            // It stands still first: a kick begins from standing.
-            if self.settling.lasts(now) < 0.4 {
+        let is_true = off.abs() <= KICK_TRUE.0 && aside.abs() <= KICK_TRUE.1 && behind >= 0.;
+        let is_near = behind <= self.limits.strike;
+        if is_near {
+            // It stands still first: a kick begins from standing. Meanwhile the ball may roll on, so then
+            // it must be seen once more, unless it lies where the eye cannot see it.
+            let stood = self.settling.lasts(now);
+            if stood < SETTLE || ball.last_seen_s < now - stood + SETTLE && stood < LOOK_AGAIN {
                 return Steering { head, phase: Phase::LineUp, ..Steering::default() };
             }
-            if is_true {
-                return Steering { head, skill: Some(strike.skill), phase: Phase::Kick, outcome: Some(Outcome::Kicked(strike.skill)), ..Steering::default() };
-            }
         }
-        // Too far off to the side to be true at the ball: once more from behind.
+        // Too far off to the side to be true at the ball, or past it: once more from behind.
         if behind <= STAGE_M && !is_true {
             self.tries += 1;
             (self.strike, self.settling.0) = (None, None);
             return if self.tries > 4 { self.ended(Outcome::Misaligned) } else { Steering { head, phase: Phase::LineUp, ..Steering::default() } };
         }
-        if let Some(refused) = self.guard(map, now, Some((at, ball.reach().max(0.02) + OBSTACLE_KEEP + 2. * CELL_M))) {
+        // A kick needs the same safe floor as a step does.
+        if let Some(refused) = self.guard(map, now, Some(Spared { at, reach: ball.reach() + CELL_M })) {
             return refused;
+        }
+        if is_near {
+            if map.costmap.cliff_room(stance.at) < 0. {
+                return self.ended(Outcome::Blocked);
+            }
+            return Steering { head, skill: Some(strike.skill), phase: Phase::Kick, outcome: Some(Outcome::Kicked(strike.skill)), ..Steering::default() };
         }
         // Back onto the line without swinging over it, however fast it walks.
         let turn = (2.5 * off - 1.5 / self.limits.walk * aside).clamp(-self.limits.turn, self.limits.turn);
@@ -682,7 +754,10 @@ impl Navigator {
             let strike = Strike { skill, ball, heading, beside, is_lined_up: false };
             let [run_up, stage] = [STAGE_M + RUN_UP_M, STAGE_M].map(|behind| strike.place(behind));
             let is_free = |at| map.costmap.room(at) >= 0. && !matches!(map.costmap.ground(at), Ground::Cliff | Ground::Obstacle);
-            if is_free(run_up) && is_free(stage) {
+            // All the way to the kick, and the step that it looks ahead from there.
+            let reach = STAGE_M + RUN_UP_M + STEP_M - self.limits.strike;
+            let is_firm = (0..=(reach / CELL_M).ceil() as usize).all(|i| map.costmap.cliff_room(strike.place(STAGE_M + RUN_UP_M - (i as f32 * CELL_M).min(reach))) >= 0.);
+            if is_free(run_up) && is_free(stage) && is_firm {
                 let (far, bearing) = stance.to(run_up);
                 let turns = if far > 0.05 { bearing.abs() + wrap(heading - stance.yaw - bearing).abs() } else { wrap(heading - stance.yaw).abs() };
                 *way = (far + 0.15 * turns, Some(strike));
@@ -734,26 +809,28 @@ impl Navigator {
         Steering { drive: [self.limits.walk, 0., (2.5 * bearing).clamp(-self.limits.turn, self.limits.turn)], head, phase: Phase::Walk, ..Steering::default() }
     }
 
-    /// Looks at the next steps: nothing to stop for, or what to do instead of walking. What is `spared`, a
-    /// place and how far around it, is no obstacle.
-    fn guard(&mut self, map: &DuckWorldMap, now: f64, spared: Option<([f32; 2], f32)>) -> Option<Steering> {
+    /// Looks at the next steps: nothing to stop for, or what to do instead of walking. What is `spared` is
+    /// no obstacle, and hides the floor under it. It excuses no drop and nothing beside it.
+    fn guard(&mut self, map: &DuckWorldMap, now: f64, spared: Option<Spared>) -> Option<Steering> {
         let (at, ahead) = (map.stance.at, map.stance.ahead());
-        let here = map.costmap.room(at);
+        let room_at = |place| match spared {
+            None => map.costmap.room(place),
+            Some(spared) => map.costmap.obstacle_room(place, spared),
+        };
+        let (here, cliff_here) = (room_at(at), map.costmap.cliff_room(at));
         // Once it peeks, it wants to know a little more than the next step.
         let reach = if self.peeking.0.is_some() { 0.36 } else { 0.24 };
         let mut is_dark = false;
         for i in 1..=(reach / CELL_M * 2.) as usize {
             let far = i as f32 * CELL_M * 0.5;
             let next = [0, 1].map(|axis| at[axis] + ahead[axis] * far);
-            let ground = map.costmap.ground(next);
-            let is_spared = ground != Ground::Cliff && spared.is_some_and(|(place, around)| (place[0] - next[0]).hypot(place[1] - next[1]) < around);
-            let room = map.costmap.room(next);
-            if far <= 0.12 && !is_spared && room < 0. && room < here - 0.005 {
+            let nears = |room: f32, here: f32| room < 0. && room < here - 0.005;
+            if far <= STEP_M && (nears(room_at(next), here) || nears(map.costmap.cliff_room(next), cliff_here)) {
                 self.planned = None;
                 let is_over = self.waiting.lasts(now) > WAIT;
                 return Some(if is_over { self.ended(Outcome::Blocked) } else { Steering { phase: Phase::Walk, ..Steering::default() } });
             }
-            is_dark |= far > UNDERFOOT_M && !is_spared && ground == Ground::Unknown;
+            is_dark |= far > UNDERFOOT_M && map.costmap.ground(next) == Ground::Unknown && !spared.is_some_and(|spared| spared.covers(next));
         }
         if !is_dark {
             self.peeking.0 = None;
@@ -817,7 +894,7 @@ fn face(stance: &Stance, person: &WorldEntity) -> [f32; 4] {
 
 #[cfg(test)]
 mod tests {
-    use super::super::voxel_map::VOXEL_M;
+    use super::super::voxel_map::{MOST_HITS, VOXEL_M};
     use super::super::{Beam, Pose};
     use super::*;
 
@@ -856,6 +933,97 @@ mod tests {
         let (far, bearing) = map.nearest(Ground::Cliff, &stance).unwrap();
         assert!((far - 0.82).abs() < 0.05 && bearing.abs() < 0.1, "{far} {bearing}");
         assert!(map.nearest(Ground::Obstacle, &stance).unwrap().1 > 1.);
+    }
+
+    /// One range from right above.
+    fn look_down(voxels: &mut SparseVoxelMap, x: f32, y: f32, z: f32) {
+        voxels.fuse_beams(&Pose::IDENTITY, &[Beam { from: [x, y, 0.5], along: [0., 0., -1.], far: 0.5 - z }], 0);
+    }
+
+    #[test]
+    fn however_sure_a_floor_was_a_few_looks_into_the_depth_make_it_a_cliff() {
+        let mut voxels = SparseVoxelMap::default();
+        let cell = [[0.01, 0.01], [0.03, 0.01], [0.01, 0.03], [0.03, 0.03]];
+        for _ in 0..3 * MOST_HITS {
+            cell.iter().for_each(|[x, y]| look_down(&mut voxels, *x, *y, 0.004));
+        }
+        let mut map = Costmap::default();
+        map.refresh(&voxels, [0.; 2]);
+        assert_eq!((map.ground([0.02; 2]), voxels.cell([0.01, 0.01, 0.004]).unwrap().hits), (Ground::Floor, MOST_HITS));
+        // Only one part of the cell is looked at again.
+        let looks = (1..).find(|_| {
+            look_down(&mut voxels, 0.01, 0.01, -0.6);
+            map.refresh(&voxels, [0.; 2]);
+            map.ground([0.02; 2]) == Ground::Cliff
+        });
+        assert!(looks.is_some_and(|looks| looks <= 8), "{looks:?}");
+        assert!(map.cliff_room([0.02; 2]) < 0. && map.cliff_room([0.3, 0.]) > 0.);
+        // And back, when somebody puts a board there.
+        (0..3 * MOST_HITS).for_each(|_| look_down(&mut voxels, 0.01, 0.01, 0.004));
+        map.refresh(&voxels, [0.; 2]);
+        assert_eq!(map.ground([0.02; 2]), Ground::Floor);
+    }
+
+    #[test]
+    fn a_strip_that_nobody_saw_is_not_walked_over_wherever_it_is() {
+        // Known floor everywhere, but for 4 cm across the way.
+        for near in [0.1f32, 0.14, 0.18] {
+            let mut world = DuckWorldMap::new(Default::default());
+            for (x, y) in (-20..60).flat_map(|x| (-20..20).map(move |y| ((x as f32 + 0.5) * VOXEL_M, (y as f32 + 0.5) * VOXEL_M))) {
+                let strip = (near / CELL_M).round() * CELL_M;
+                if !(strip..strip + CELL_M).contains(&x) {
+                    look_down(&mut world.voxels, x, y, 0.004);
+                }
+            }
+            world.costmap.refresh(&world.voxels, [0.; 2]);
+            let mut navigator = Navigator::default();
+            let mut last = Steering::default();
+            for i in 0..400 {
+                world.at = f64::from(i) * 0.02;
+                last = navigator.walk(&world, Goal { at: [0.9, 0.], within: 0. }, world.at);
+                assert_eq!(last.drive, [0.; 3], "{near}");
+                if last.outcome.is_some() {
+                    break;
+                }
+                assert_eq!(last.phase, Phase::Peek, "{near}");
+            }
+            assert_eq!(last.outcome, Some(Outcome::NoFloor));
+        }
+    }
+
+    #[test]
+    fn a_ball_excuses_neither_a_drop_nor_a_wall_nor_the_dark_beside_it() {
+        let ball = Spared { at: [0.16, 0.], reach: 0.035 + CELL_M };
+        // What the ground is like past the ball, and what the guard says to a duck that stands before it.
+        let guarded = |beyond: Option<f32>, from: f32| {
+            let mut world = DuckWorldMap::new(Default::default());
+            for (x, y) in (-30..30).flat_map(|x| (-30..30).map(move |y| ((x as f32 + 0.5) * VOXEL_M, (y as f32 + 0.5) * VOXEL_M))) {
+                let height = if x > from { beyond } else if (x - 0.16).hypot(y) < 0.035 { Some(0.05) } else { Some(0.) };
+                if let Some(z) = height {
+                    (0..3).for_each(|_| look_down(&mut world.voxels, x, y, z));
+                }
+            }
+            world.costmap.refresh(&world.voxels, [0.; 2]);
+            let mut navigator = Navigator::default();
+            navigator.guard(&world, 0., Some(ball)).map(|steering| steering.phase)
+        };
+        assert_eq!(guarded(Some(0.), 0.2), None, "the ball itself is in nobody's way");
+        assert_eq!(guarded(Some(-0.6), 0.2), Some(Phase::Walk), "a drop");
+        assert_eq!(guarded(Some(0.2), 0.2), None, "a wall behind it is beyond the next step");
+        assert_eq!(guarded(Some(0.2), 0.12), Some(Phase::Walk), "a wall");
+        assert_eq!(guarded(None, 0.2), Some(Phase::Peek), "nobody saw the floor there");
+    }
+
+    #[test]
+    fn a_goal_that_is_nowhere_has_no_way() {
+        let map = room(|_, _| Some(0.));
+        let (mut planner, mut path) = (Planner::default(), Vec::new());
+        for at in [[f32::NAN, 0.], [f32::INFINITY, 0.], [1e30, -1e30], [f32::MAX, f32::MAX]] {
+            assert!(!planner.plan(&map, [0.; 2], Goal { at, within: 0. }, &mut path), "{at:?}");
+        }
+        // The grid follows the duck to the end of what can be counted.
+        let mut far = Costmap::default();
+        [[9e9, -9e9], [-9e9, 9e9], [f32::NAN; 2]].iter().for_each(|at| far.refresh(&SparseVoxelMap::default(), *at));
     }
 
     #[test]

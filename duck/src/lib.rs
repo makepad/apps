@@ -1210,12 +1210,11 @@ impl App {
 
     fn connect(&mut self, cx: &mut Cx) {
         let host = self.ui.widget(cx, ids!(host)).text().trim().to_string();
-        let port = host.rsplit_once(':').filter(|(name, _)| !name.is_empty()).and_then(|(_, port)| port.parse::<u16>().ok());
         self.set_source(cx, DuckSource::LiveLink);
-        if port.is_none_or(|port| port == 0) {
-            self.own_notice = "Enter the robot's address and port, as in name:7788.".into();
+        let Some(robot) = live::RobotAddress::parse(&host) else {
+            self.own_notice = "Enter the robot's IP or name, as in 192.0.2.2 or name:7788.".into();
             return;
-        }
+        };
         if let Some(dir) = data_dir() {
             if let Err(why) = home::store::save(&dir, LAST_HOST, &host) {
                 log!("duck: the robot's address is not kept: {why}");
@@ -1223,7 +1222,7 @@ impl App {
         }
         self.disconnect(cx);
         self.own_notice.clear();
-        self.host.clone_from(&host);
+        self.host = robot.host;
         let router = FrameRouter::default();
         self.eye = Some(Eye { pictures: router.subscribe(), session: 0 });
         self.watch_web();
@@ -1549,7 +1548,7 @@ impl App {
                 (true, _) | (_, true) if self.may.goes[self.source as usize] => "Click the floor to walk there  ·  WASD, QE drive  ·  Drag to orbit",
                 _ if shown.is_bridge => "Drag to orbit, scroll to zoom, shift-drag to pan",
                 (true, _) | (_, true) => "WASD, QE drive  ·  Drag to orbit, scroll to zoom, shift-drag to pan",
-                _ => "Not connected. Enter the robot's host and port, then press Connect.",
+                _ => "Not connected. Enter the robot's IP, then press Connect.",
             });
         }
         self.ui.label(cx, ids!(notice)).set_text(cx, &words);

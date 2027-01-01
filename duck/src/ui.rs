@@ -68,7 +68,7 @@ script_mod! {
                             }
                             mode := Tabs{options: ["Live" "Train"]}
                             source := Tabs{options: ["Sim 500 Hz" "MakepadOS Link"]}
-                            host := TextInput{width: 170 height: 32 margin: 0. empty_text: "Robot's host:port" draw_text.text_style.font_size: 11}
+                            host := TextInput{width: 190 height: 32 margin: 0. empty_text: "Robot IP (e.g. 192.0.2.2)" draw_text.text_style.font_size: 11}
                             connect := Action{width: 98 text: "Connect"}
                         }
                         Group{

@@ -1,5 +1,5 @@
-//! The link to a real duck, MakepadOS or the bridge on its stock system: a TCP client that speaks
-//! [`crate::link`], connects again by itself, and never leaves a robot walking.
+//! The link to a real duck, MakepadOS over UDP or the bridge on its stock system over TCP: a client that
+//! speaks [`crate::link`], connects again by itself, and never leaves a robot walking.
 //!
 //! Commands count only while the link is up. What was asked for before it came up is forgotten, but
 //! for an emergency stop: it is told first on every link until the robot says that it stopped, and
@@ -7,9 +7,13 @@
 //!
 //! The socket never blocks, and looking the robot up and connecting, which do, have a thread of their
 //! own. So a stop and the end of the link are seen within a few ms, whatever the network does.
+//!
+//! A datagram may get lost. So over UDP a stop is told again until the robot says that it stopped, the
+//! last word is said more than once, and an empty datagram tells a silent operator's robot that the link
+//! is there: without one it gives up its torque after 220 ms.
 use super::tof::HEAD_LINK;
 use super::Ends;
-use crate::link::{hear, kind, CameraPose, FrameReader, Heard, LinkError, Message, Outbox, RobotState, WireMode, HEADER};
+use crate::link::{hear, kind, CameraPose, FrameReader, Heard, LinkError, Message, Outbox, RobotState, WireMode, HEADER, MAX_PAYLOAD, VERSION};
 use crate::stream::video_router::{stamp_from, stock_camera, Arrived};
 use crate::types::{DuckSnapshot, DuckSource, FallRecoveryBadge, Feed, Notice, OperatorStop, Stick, UiCmd, DEADMAN_MS};
 use fab_microduck::alpha;
@@ -20,7 +24,7 @@ use fab_microduck::sim::{Physics, Simulator};
 use fab_microduck::JOINTS;
 use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{channel, Receiver, Sender, SyncSender, TryRecvError, TrySendError};
 use std::time::{Duration, Instant};
@@ -49,6 +53,18 @@ const RETRY_FIRST: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 
 const RETRY_MOST: Duration = Duration::from_secs(4);
 /// The last word to a robot gets this long to leave.
 const FAREWELL: Duration = Duration::from_millis(300);
+/// Where a robot listens, unless its address says otherwise.
+const DEFAULT_PORT: u16 = 7788;
+/// The most that is sent in one datagram. What comes may be a little longer.
+const UDP_DATAGRAM_MAX: usize = 1400;
+/// How often a robot is asked over UDP whether it is there.
+const PROBE_EVERY: Duration = Duration::from_millis(100);
+/// Over UDP the robot hears something at least this often, and a stop that it has not confirmed.
+const KEEP_ALIVE: Duration = Duration::from_millis(70);
+const ESTOP_AGAIN: Duration = Duration::from_millis(60);
+/// How many times the last word is said over UDP, and the time between them.
+const LAST_WORDS: usize = 3;
+const LAST_WORDS_APART: Duration = Duration::from_millis(15);
 
 /// The frame of a command for the wire; `None` for what only the simulator does.
 fn message(command: UiCmd) -> Option<Message> {
@@ -130,20 +146,314 @@ fn take_state(state: &RobotState, now_us: u64, twin: &mut Twin, out: &mut DuckSn
     out.remember(normalized(state.quat_wxyz).map_or(0., tilt));
 }
 
-/// Tries every address of the host once.
-fn connect(host: &str) -> Option<TcpStream> {
-    let stream = host.to_socket_addrs().ok()?.find_map(|address| TcpStream::connect_timeout(&address, CONNECT_TIMEOUT).ok())?;
+/// By which way a robot is to be reached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scheme {
+    /// Whichever answers first.
+    Any,
+    Tcp,
+    Udp,
+}
+
+/// Where a robot is, from what was typed: a name or an IP, with `udp://` or `tcp://` before it and a port
+/// behind it where they matter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RobotAddress {
+    scheme: Scheme,
+    /// Always with a port, so that it is the same for the same robot.
+    pub host: String,
+}
+
+impl RobotAddress {
+    /// `None` for what cannot be an address.
+    pub fn parse(typed: &str) -> Option<Self> {
+        let typed = typed.trim();
+        let (scheme, rest) = if let Some(rest) = typed.strip_prefix("udp://") {
+            (Scheme::Udp, rest)
+        } else if let Some(rest) = typed.strip_prefix("tcp://") {
+            (Scheme::Tcp, rest)
+        } else {
+            (Scheme::Any, typed)
+        };
+        if let Ok(ip) = rest.parse::<Ipv6Addr>() {
+            return Some(Self { scheme, host: SocketAddr::from((ip, DEFAULT_PORT)).to_string() });
+        }
+        // The colons in brackets are the address's own.
+        let (name, port) = match rest.rsplit_once(':') {
+            Some((name, port)) if !port.ends_with(']') => (name, port.parse().ok().filter(|port| *port != 0)?),
+            _ => (rest, DEFAULT_PORT),
+        };
+        let is_name = match name.strip_prefix('[') {
+            Some(ip) => ip.strip_suffix(']').is_some_and(|ip| ip.parse::<Ipv6Addr>().is_ok()),
+            None => !name.is_empty() && !name.contains(|c: char| c.is_whitespace() || matches!(c, ':' | '/' | ']')),
+        };
+        is_name.then(|| Self { scheme, host: format!("{name}:{port}") })
+    }
+}
+
+/// How a whole frame begins, and a part of one that is longer than a datagram.
+const FRAME: [u8; 3] = [b'D', b'K', VERSION];
+const PART: [u8; 4] = [b'D', b'F', 1, 0];
+
+/// The length of the frame at the front of `bytes`, or `None` if it is not all there.
+fn frame_len(bytes: &[u8]) -> Option<usize> {
+    let [_, _, _, _, a, b, c, d] = *bytes.first_chunk::<HEADER>()?;
+    HEADER.checked_add(u32::from_le_bytes([a, b, c, d]) as usize).filter(|len| *len <= bytes.len())
+}
+
+/// Puts a message together that came in numbered parts: after [`PART`] the message's number, its whole
+/// length and this part's place in it, each a little-endian `u32`, then the bytes. Parts come in order, and
+/// a message that misses one is dropped whole.
+#[derive(Default)]
+struct Reassembler {
+    /// As much of the message under way as is here. It keeps its room for the next one.
+    bytes: Vec<u8>,
+    /// Its number and whole length.
+    current: Option<(u32, usize)>,
+    /// The newest message that began, complete or not.
+    newest: Option<u32>,
+}
+
+impl Reassembler {
+    /// Takes a part, and returns the message that it completes.
+    fn push(&mut self, datagram: &[u8]) -> Option<&[u8]> {
+        let (header, part) = datagram.split_first_chunk::<16>()?;
+        let word = |at: usize| u32::from_le_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]]);
+        let (id, total, at) = (word(4), word(8) as usize, word(12) as usize);
+        if part.is_empty() || total > HEADER + MAX_PAYLOAD {
+            return None;
+        }
+        // The numbers wrap. A late first part must neither end a newer message nor follow one.
+        let is_late = self.newest.is_some_and(|newest| (id.wrapping_sub(newest) as i32) < 0);
+        if at == 0 && !is_late {
+            self.bytes.clear();
+            self.bytes.reserve(total);
+            (self.current, self.newest) = (Some((id, total)), Some(id));
+        }
+        // A part of an older message changes nothing.
+        self.current.filter(|(current, _)| *current == id)?;
+        if self.current != Some((id, total)) || at != self.bytes.len() || part.len() > total - at {
+            self.current = None;
+            return None;
+        }
+        self.bytes.extend_from_slice(part);
+        if self.bytes.len() < total {
+            return None;
+        }
+        self.current = None;
+        Some(&self.bytes)
+    }
+}
+
+/// A robot that answered over UDP. Writing to it sends whole frames, as many as fit in a datagram.
+struct UdpTransport {
+    socket: UdpSocket,
+    /// What it answered first, until that is heard.
+    first: Vec<u8>,
+    parts: Reassembler,
+    /// When anything was last sent.
+    sent_at: Instant,
+}
+
+impl UdpTransport {
+    fn new(socket: UdpSocket, first: Vec<u8>, sent_at: Instant) -> Self {
+        Self { socket, first, parts: Reassembler::default(), sent_at }
+    }
+
+    /// Takes one datagram, by way of `input`.
+    fn hear(&mut self, input: &mut [u8], reader: &mut FrameReader) -> std::io::Result<Heard> {
+        if !self.first.is_empty() {
+            let first = std::mem::take(&mut self.first);
+            self.take_in(&first, reader);
+            return Ok(Heard::Bytes);
+        }
+        match self.socket.recv(input) {
+            Ok(len) => {
+                self.take_in(&input[..len], reader);
+                Ok(Heard::Bytes)
+            }
+            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => Ok(Heard::Nothing),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The reader gets whole frames alone: the rest of a cut one never comes. But it sees what is none of this
+    /// protocol, and says so.
+    fn take_in(&mut self, datagram: &[u8], reader: &mut FrameReader) {
+        let message = if datagram.starts_with(&PART) {
+            let Some(message) = self.parts.push(datagram) else { return };
+            message
+        } else {
+            datagram
+        };
+        if message.len() >= HEADER && !message.starts_with(&FRAME) {
+            return reader.push(message);
+        }
+        let mut end = 0;
+        while let Some(len) = frame_len(&message[end..]) {
+            end += len;
+        }
+        reader.push(&message[..end]);
+    }
+
+    /// Says that this side is still there, if it has said nothing for a while.
+    fn keep_alive(&mut self) -> std::io::Result<()> {
+        if self.sent_at.elapsed() < KEEP_ALIVE {
+            return Ok(());
+        }
+        match self.send(&[]) {
+            Err(error) if !matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => Err(error),
+            _ => Ok(()),
+        }
+    }
+
+    fn send(&mut self, datagram: &[u8]) -> std::io::Result<usize> {
+        let len = self.socket.send(datagram)?;
+        self.sent_at = Instant::now();
+        Ok(len)
+    }
+}
+
+impl Write for UdpTransport {
+    /// `frames` begins with a whole one. One that fits in no datagram counts as written, but is left out.
+    fn write(&mut self, frames: &[u8]) -> std::io::Result<usize> {
+        let mut end = 0;
+        while let Some(len) = frame_len(&frames[end..]) {
+            if end == 0 && len > UDP_DATAGRAM_MAX {
+                return Ok(len);
+            }
+            if end + len > UDP_DATAGRAM_MAX {
+                break;
+            }
+            let of = frames[end + 3];
+            end += len;
+            // MakepadOS knows no later kinds, and drops what follows one in its datagram: that may be the word
+            // to stand still.
+            if of > kind::REQUEST_CAMERA {
+                break;
+            }
+        }
+        self.send(&frames[..end])
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The way to a robot that is there. It never blocks.
+enum Transport {
+    Tcp(TcpStream),
+    Udp(UdpTransport),
+}
+
+impl Transport {
+    fn hear(&mut self, input: &mut [u8], reader: &mut FrameReader) -> std::io::Result<Heard> {
+        match self {
+            Self::Tcp(stream) => hear(stream, input, reader),
+            Self::Udp(link) => link.hear(input, reader),
+        }
+    }
+}
+
+impl Write for Transport {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Tcp(stream) => stream.write(bytes),
+            Self::Udp(link) => link.write(bytes),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Tries every address once.
+fn connect_tcp(addresses: &[SocketAddr]) -> Option<TcpStream> {
+    let stream = addresses.iter().find_map(|address| TcpStream::connect_timeout(address, CONNECT_TIMEOUT).ok())?;
     stream.set_nodelay(true).ok()?;
     stream.set_nonblocking(true).ok()?;
     Some(stream)
 }
 
-/// Connects on a thread of its own each time it is asked, until nobody can ask any more.
-fn connector(host: String) -> std::io::Result<(Sender<()>, Receiver<Option<TcpStream>>)> {
+/// A socket that hears that address alone.
+fn open_udp(address: &SocketAddr) -> std::io::Result<UdpSocket> {
+    let any = if address.is_ipv4() { SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)) } else { SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)) };
+    let socket = UdpSocket::bind(any)?;
+    socket.connect(address)?;
+    socket.set_nonblocking(true)?;
+    Ok(socket)
+}
+
+/// The addresses to try over TCP, and who wants to know.
+type Dial = (Vec<SocketAddr>, Sender<Option<TcpStream>>);
+
+/// Asks every address of the robot at once over UDP, while `dialer` tries them over TCP. The first that
+/// answers is it.
+fn connect(robot: &RobotAddress, dialer: &Sender<Dial>) -> Result<Transport, Notice> {
+    let addresses: Vec<_> = robot.host.to_socket_addrs().map_err(|_| Notice::CannotReach)?.collect();
+    let mut probes: Vec<_> = if robot.scheme == Scheme::Tcp { Vec::new() } else { addresses.iter().filter_map(|address| open_udp(address).ok()).collect() };
+    let mut dialed = (robot.scheme != Scheme::Udp).then(|| {
+        let (answer, answers) = channel();
+        // If the dialer is gone so is `answer`, which ends the wait.
+        let _ = dialer.send((addresses, answer));
+        answers
+    });
+    let mut input = vec![0; 64 * 1024];
+    let (began, mut asked_at, mut notice) = (Instant::now(), None::<Instant>, Notice::CannotReach);
+    loop {
+        match dialed.as_ref().map(Receiver::try_recv) {
+            Some(Ok(Some(stream))) => return Ok(Transport::Tcp(stream)),
+            Some(Ok(None) | Err(TryRecvError::Disconnected)) => dialed = None,
+            Some(Err(TryRecvError::Empty)) | None => {}
+        }
+        if began.elapsed() > CONNECT_TIMEOUT {
+            probes.clear();
+        }
+        if dialed.is_none() && probes.is_empty() {
+            return Err(notice);
+        }
+        let now = Instant::now();
+        let asks = asked_at.is_none_or(|at| now - at >= PROBE_EVERY);
+        let sent_at = if asks { now } else { asked_at.unwrap_or(now) };
+        asked_at = Some(sent_at);
+        let mut i = 0;
+        while i < probes.len() {
+            let asked = if asks { probes[i].send(&[]) } else { Ok(0) };
+            match asked.and_then(|_| probes[i].recv(&mut input)) {
+                Ok(len) if input[..len].starts_with(&FRAME) || input[..len].starts_with(&PART) => {
+                    return Ok(Transport::Udp(UdpTransport::new(probes.swap_remove(i), input[..len].to_vec(), sent_at)));
+                }
+                Ok(0) => {}
+                Ok(_) => notice = Notice::WrongProtocol,
+                Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+                // Nobody listens there, or there is no way to it.
+                Err(_) => {
+                    probes.swap_remove(i);
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        std::thread::sleep(REST);
+    }
+}
+
+/// Connects on a thread of its own each time it is asked, until nobody can ask any more. Another one
+/// waits for TCP, which blocks.
+fn connector(robot: RobotAddress) -> std::io::Result<(Sender<()>, Receiver<Result<Transport, Notice>>)> {
+    let (dialer, dials) = channel::<Dial>();
+    std::thread::Builder::new().name("duck-dial".into()).spawn(move || {
+        for (addresses, answer) in dials {
+            // Nobody waits for it any more if the robot has answered over UDP.
+            let _ = answer.send(connect_tcp(&addresses));
+        }
+    })?;
     let (ask, asked) = channel();
     let (answer, answers) = channel();
     std::thread::Builder::new().name("duck-connect".into()).spawn(move || {
-        while asked.recv().is_ok() && answer.send(connect(&host)).is_ok() {}
+        while asked.recv().is_ok() && answer.send(connect(&robot, &dialer)).is_ok() {}
     })?;
     Ok((ask, answers))
 }
@@ -222,6 +532,8 @@ struct Going {
     inits: u32,
     /// The stop waits in `out`, or the rest of it.
     estop: bool,
+    /// When a stop last left.
+    estop_at: Option<Instant>,
     voice: Voice,
     /// The [`crate::daemon::Control::sound_from`] up to which the tune was cut off.
     sound_from: u64,
@@ -698,6 +1010,9 @@ impl Link {
             kind::INIT if going.inits > 0 => (going.inits, inits) = (going.inits - 1, inits + 1),
             _ => {}
         });
+        if told {
+            going.estop_at = Some(Instant::now());
+        }
         self.inits += inits;
         match self.stop {
             Stop::Owed if told => self.set_stop(Stop::Told),
@@ -708,7 +1023,7 @@ impl Link {
     }
 
     /// One connection, from its first byte to its end, and what to say about that end.
-    fn session(&mut self, mut stream: TcpStream) -> Notice {
+    fn session(&mut self, mut stream: Transport) -> Notice {
         self.ends.forget_commands();
         (self.state_at, self.inits) = (None, 0);
         // What an earlier connection was asked for is not refused on this one.
@@ -726,8 +1041,16 @@ impl Link {
             if self.ends.must_quit() {
                 break Notice::None;
             }
+            if matches!(stream, Transport::Udp(_)) && self.stop == Stop::Told && going.estop_at.is_none_or(|at| at.elapsed() >= ESTOP_AGAIN) {
+                going.push_stop();
+            }
             let Ok(wrote) = self.send(&mut going, &mut stream) else { break Notice::LinkLost };
-            let heard = match hear(&mut stream, &mut input, &mut reader) {
+            if let Transport::Udp(link) = &mut stream {
+                if link.keep_alive().is_err() {
+                    break Notice::LinkLost;
+                }
+            }
+            let heard = match stream.hear(&mut input, &mut reader) {
                 Ok(Heard::End) | Err(_) => break Notice::LinkLost,
                 Ok(heard) => heard == Heard::Bytes,
             };
@@ -752,7 +1075,10 @@ impl Link {
             }
         };
         self.ends.control.speaks.store(false, Ordering::Release);
-        self.farewell(stream, going);
+        match stream {
+            Transport::Tcp(stream) => self.farewell(stream, going),
+            Transport::Udp(link) => self.farewell_udp(link, going),
+        }
         // A stop without an answer may not have reached the robot. An Init may have: `Leaving` stays,
         // so that a robot found standing on the next link is not stopped for having obeyed it.
         if self.stop == Stop::Told {
@@ -761,20 +1087,42 @@ impl Link {
         notice
     }
 
-    /// Leaves the robot standing, or stopped if that is what it was last asked. It may still hear
-    /// this when it is not heard any more.
-    fn farewell(&mut self, mut stream: TcpStream, mut going: Going) {
+    /// What is still to be sent at the end, and the last word in it: to stand still, or to stop if that is
+    /// what the robot was last asked. `None` if nothing may follow.
+    fn last_words(&mut self, mut going: Going) -> Option<(Outbox, Message)> {
         self.take_stop();
         going.out.withdraw(|of| of == kind::SPEAKER);
         if matches!(self.stop, Stop::Owed | Stop::Told) {
             going.push_stop();
-        } else if going.out.has_cut_motion() {
-            // Any more bytes would complete it. The robot stops by itself when the link ends.
-            return;
-        } else {
-            going.out.push_still(is_motion);
+            return Some((going.out, Message::EStop));
         }
-        let mut out = going.out;
+        if going.out.has_cut_motion() {
+            // Any more bytes would complete it. The robot stops by itself when the link ends.
+            return None;
+        }
+        going.out.push_still(is_motion);
+        Some((going.out, Message::Drive([0.; 3])))
+    }
+
+    /// Says the last word a few times, as each may get lost. An error may be about an earlier datagram, so it
+    /// ends nothing.
+    fn farewell_udp(&mut self, mut link: UdpTransport, going: Going) {
+        let Some((mut out, last)) = self.last_words(going) else { return };
+        for i in 0..LAST_WORDS {
+            if i > 0 {
+                std::thread::sleep(LAST_WORDS_APART);
+                if out.is_empty() {
+                    out.push(&last);
+                }
+            }
+            let _ = out.flush(&mut link, |_| {});
+        }
+    }
+
+    /// Leaves the robot standing, or stopped if that is what it was last asked. It may still hear
+    /// this when it is not heard any more.
+    fn farewell(&mut self, mut stream: TcpStream, going: Going) {
+        let Some((mut out, _)) = self.last_words(going) else { return };
         let since = Instant::now();
         let mut ended = false;
         let mut input = [0; 4096];
@@ -881,18 +1229,19 @@ impl Link {
     }
 }
 
+/// `host`: what [`RobotAddress::parse`] takes.
 pub fn run(host: String, ends: Ends, video: SyncSender<Arrived>) {
     let mut link = Link::new(ends, video);
     // Standing, until the robot tells how it is.
     link.twin.place(&mut link.snapshot);
     let mut wait = RETRY_FIRST;
     link.tell(Notice::Connecting);
-    let Ok((ask, answers)) = connector(host) else { return link.tell(Notice::CannotReach) };
+    let Some(Ok((ask, answers))) = RobotAddress::parse(&host).map(connector) else { return link.tell(Notice::CannotReach) };
     while !link.ends.must_quit() && ask.send(()).is_ok() {
         let stream = loop {
             match answers.try_recv() {
                 Ok(stream) => break stream,
-                Err(TryRecvError::Disconnected) => break None,
+                Err(TryRecvError::Disconnected) => break Err(Notice::CannotReach),
                 Err(TryRecvError::Empty) => {}
             }
             // The connector lets go of a connection that comes too late.
@@ -903,7 +1252,7 @@ pub fn run(host: String, ends: Ends, video: SyncSender<Arrived>) {
             std::thread::sleep(REST);
         };
         let notice = match stream {
-            Some(stream) => {
+            Ok(stream) => {
                 let sessions = link.snapshot.session;
                 let notice = link.session(stream);
                 if link.snapshot.session != sessions {
@@ -911,7 +1260,7 @@ pub fn run(host: String, ends: Ends, video: SyncSender<Arrived>) {
                 }
                 notice
             }
-            None => Notice::CannotReach,
+            Err(notice) => notice,
         };
         link.tell(notice);
         let since = Instant::now();
@@ -2199,5 +2548,217 @@ mod tests {
         assert_eq!((took(&mut socket), link.stop), (vec![Message::EStop], Stop::Told));
         // A later stop is a new one.
         stop(&mut worker, &mut link, &mut going, &mut socket);
+    }
+
+    #[test]
+    fn a_bare_ip_or_name_is_an_address() {
+        for (typed, scheme, host) in [
+            ("192.0.2.2", Scheme::Any, "192.0.2.2:7788"),
+            (" 192.0.2.2:9000 ", Scheme::Any, "192.0.2.2:9000"),
+            ("duck.local", Scheme::Any, "duck.local:7788"),
+            ("[::1]", Scheme::Any, "[::1]:7788"),
+            ("::1", Scheme::Any, "[::1]:7788"),
+            ("udp://[::1]:9000", Scheme::Udp, "[::1]:9000"),
+            ("udp://192.0.2.2", Scheme::Udp, "192.0.2.2:7788"),
+            ("tcp://192.0.2.2:7788", Scheme::Tcp, "192.0.2.2:7788"),
+        ] {
+            assert_eq!(RobotAddress::parse(typed), Some(RobotAddress { scheme, host: host.into() }), "{typed}");
+        }
+        for typed in ["", "udp://", ":7788", "duck:", "duck:0", "duck:70000", "http://duck", "a duck", "duck/7788", "[::1", "[duck]", "1:2:3"] {
+            assert_eq!(RobotAddress::parse(typed), None, "{typed}");
+        }
+    }
+
+    /// MakepadOS's end of a link on this machine.
+    struct UdpRobot {
+        socket: UdpSocket,
+        heard_at: Instant,
+        /// The longest time without a datagram.
+        silence: Duration,
+    }
+
+    impl UdpRobot {
+        /// Binds it, and starts a link to it that is told no scheme. It is there once the link asks for it.
+        fn start(pictures: usize) -> (Self, Worker, Receiver<Arrived>, std::thread::JoinHandle<()>) {
+            let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let host = socket.local_addr().unwrap().to_string();
+            let (worker, ends) = channels(DuckSource::LiveLink);
+            let (video, arrivals) = sync_channel(pictures);
+            let thread = std::thread::spawn(move || run(host, ends, video));
+            let (len, operator) = socket.recv_from(&mut [0; 8]).unwrap();
+            assert_eq!(len, 0, "it is asked with nothing that it could obey");
+            socket.connect(operator).unwrap();
+            (Self { socket, heard_at: Instant::now(), silence: Duration::ZERO }, worker, arrivals, thread)
+        }
+
+        fn say(&self, message: Message) {
+            self.socket.send(&frame(&message)).unwrap();
+        }
+
+        /// The messages of the next datagram, or `None` if none comes for so long.
+        fn next(&mut self, within: Duration) -> Option<Vec<Message>> {
+            let mut input = [0; 2048];
+            self.socket.set_read_timeout(Some(within)).unwrap();
+            let len = self.socket.recv(&mut input).ok()?;
+            self.silence = self.silence.max(self.heard_at.elapsed());
+            self.heard_at = Instant::now();
+            let mut reader = FrameReader::default();
+            reader.push(&input[..len]);
+            let messages: Vec<_> = std::iter::from_fn(|| reader.next().unwrap()).collect();
+            assert_eq!(messages.iter().map(|message| frame(message).len()).sum::<usize>(), len, "whole frames alone");
+            Some(messages)
+        }
+
+        /// Tells its state for so long, and returns what it heard.
+        fn converse(&mut self, state: RobotState, time: Duration) -> Vec<Message> {
+            let (since, mut heard) = (Instant::now(), Vec::new());
+            while since.elapsed() < time {
+                self.say(Message::State(state));
+                heard.extend(self.next(Duration::from_millis(10)).into_iter().flatten());
+            }
+            heard
+        }
+
+        /// The same until it hears that message.
+        fn wait_for(&mut self, state: RobotState, message: &Message) {
+            let since = Instant::now();
+            while !self.converse(state, Duration::from_millis(1)).contains(message) {
+                assert!(since.elapsed() < Duration::from_secs(5), "no {message:?}");
+            }
+        }
+
+        /// What it hears until nothing has come for twice as long as the link may be silent.
+        fn hear_the_end(&mut self) -> Vec<Message> {
+            std::iter::from_fn(|| self.next(KEEP_ALIVE * 2)).flatten().collect()
+        }
+    }
+
+    fn frame(message: &Message) -> Vec<u8> {
+        let mut out = Vec::new();
+        assert!(message.encode_into(&mut out));
+        out
+    }
+
+    #[test]
+    fn a_robot_over_udp_is_found_kept_and_stopped_though_datagrams_get_lost() {
+        let (mut robot, mut worker, _arrivals, thread) = UdpRobot::start(2);
+        // Its first answer is not lost on the way from looking for it.
+        robot.say(Message::State(RobotState { battery_v: 7.2, ..standing() }));
+        assert_eq!(wait_for(&mut worker, |s| s.connected).battery_v, 7.2);
+
+        // Nobody does anything, and it still hears that somebody is there.
+        robot.silence = Duration::ZERO;
+        let heard = robot.converse(standing(), Duration::from_millis(250));
+        assert!(heard.iter().all(|message| *message == Message::RequestCamera), "{heard:?}");
+        assert!(robot.silence < Duration::from_millis(120), "{:?}", robot.silence);
+
+        let command = stick(&mut worker);
+        worker.send(command);
+        robot.wait_for(standing(), &Message::Drive([0.1, 0., 0.]));
+
+        // It misses the stop, so it goes on telling that it stands, and is told again until it stops.
+        worker.emergency_stop();
+        let stops = robot.converse(standing(), ESTOP_AGAIN * 4).iter().filter(|message| **message == Message::EStop).count();
+        assert!((2..=5).contains(&stops), "{stops}");
+        robot.say(Message::State(stopped()));
+        wait_for(&mut worker, |s| s.operator_stop == OperatorStop::Holds);
+        // What was sent before that is read, then no more come.
+        robot.converse(stopped(), Duration::from_millis(20));
+        assert!(!robot.converse(stopped(), ESTOP_AGAIN * 2).contains(&Message::EStop));
+        worker.send(UiCmd::Init);
+        robot.wait_for(stopped(), &Message::Init);
+        robot.say(Message::State(standing()));
+        wait_for(&mut worker, |s| s.operator_stop == OperatorStop::None);
+
+        let command = stick(&mut worker);
+        worker.send(command);
+        robot.wait_for(standing(), &Message::Drive([0.1, 0., 0.]));
+        drop(worker);
+        let heard = robot.hear_the_end();
+        assert!(heard.ends_with(&vec![Message::Drive([0.; 3]); LAST_WORDS]), "{heard:?}");
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn a_stop_is_the_last_word_over_udp() {
+        let (mut robot, mut worker, _arrivals, thread) = UdpRobot::start(2);
+        robot.say(Message::State(standing()));
+        wait_for(&mut worker, |s| s.connected);
+        worker.emergency_stop();
+        drop(worker);
+        let heard = robot.hear_the_end();
+        assert!(heard.ends_with(&vec![Message::EStop; LAST_WORDS]), "{heard:?}");
+        thread.join().unwrap();
+    }
+
+    /// A message in parts as long as MakepadOS's.
+    fn parts(id: u32, message: &Message) -> Vec<Vec<u8>> {
+        let whole = frame(message);
+        let part = |(i, bytes): (usize, &[u8])| [&PART[..], &id.to_le_bytes(), &(whole.len() as u32).to_le_bytes(), &((i * 1456) as u32).to_le_bytes(), bytes].concat();
+        whole.chunks(1456).enumerate().map(part).collect()
+    }
+
+    #[test]
+    fn pictures_in_parts_arrive_whole_or_not_at_all_over_udp() {
+        let (robot, mut worker, arrivals, thread) = UdpRobot::start(8);
+        robot.say(Message::State(standing()));
+        wait_for(&mut worker, |s| s.connected);
+        let picture = |shade| Message::Camera(CameraFrame { width: 40, height: 40, rgb: vec![shade; 4800] });
+        let jpeg = [vec![0xff, 0xd8], vec![7; 5000], vec![0xff, 0xd9]].concat();
+        let video = Message::Video(VideoFrame { width: 40, height: 40, stamp: FrameStamp { timestamp_ms: 77, ..Default::default() }, jpeg: jpeg.clone() });
+        let (mut cut, late) = (parts(8, &picture(1)), parts(7, &picture(2)));
+        cut.remove(1);
+        let (mut whole, video) = (parts(9, &picture(3)), parts(10, &video));
+        assert!(whole.len() > 2 && video.len() > 2);
+        // One of an older picture comes between, and one of this picture twice at its end.
+        whole.insert(1, late[0].clone());
+        whole.push(whole[whole.len() - 1].clone());
+        // A frame that is cut by the end of its datagram takes nothing with it.
+        let torn = frame(&Message::State(standing()))[..100].to_vec();
+        cut.iter().chain([&torn]).chain(&whole).chain(&video).for_each(|datagram| _ = robot.socket.send(datagram).unwrap());
+        let mut pictures = std::iter::from_fn(|| arrivals.recv_timeout(Duration::from_secs(5)).ok()).filter(|arrived| !matches!(arrived, Arrived::Gone));
+        assert!(matches!(pictures.next(), Some(Arrived::Raw(frame, ..)) if frame.rgb == [3; 4800]));
+        assert!(matches!(pictures.next(), Some(Arrived::Video(frame, _)) if frame.jpeg == jpeg));
+        assert!(worker.latest().connected);
+        // Another protocol ends the link.
+        robot.socket.send(b"HTTP/1.1 400 Bad Request").unwrap();
+        wait_for(&mut worker, |s| s.notice == Notice::WrongProtocol);
+        drop(worker);
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn datagrams_hold_whole_frames_and_cost_no_allocation() {
+        let robot = UdpSocket::bind("127.0.0.1:0").unwrap();
+        robot.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let socket = open_udp(&robot.local_addr().unwrap()).unwrap();
+        robot.connect(socket.local_addr().unwrap()).unwrap();
+        socket.set_nonblocking(false).unwrap();
+        let mut link = UdpTransport::new(socket, Vec::new(), Instant::now());
+        let (speech, hush, drive) = (Message::Speaker24k(vec![1; SPOKEN]), Message::HushSpeaker, Message::Drive([0.; 3]));
+        let too_long = Message::Speaker24k(vec![1; 700]);
+        let sent = [frame(&speech), [frame(&speech), frame(&hush)].concat(), [frame(&drive), frame(&drive)].concat()];
+        let (mut out, mut input, mut reader) = (Outbox::default(), vec![0; 2048], FrameReader::default());
+        let picture = parts(1, &Message::Camera(CameraFrame { width: 40, height: 40, rgb: vec![1; 4800] }));
+        for round in 0..3 {
+            [&speech, &speech, &hush, &too_long, &drive, &drive].into_iter().for_each(|message| out.push(message));
+            let (mut left, mut heard) = (0, 0);
+            let allocated = crate::test_alloc::measured(|| _ = out.flush(&mut link, |_| left += 1).unwrap());
+            assert_eq!(left, 6);
+            for datagram in &sent {
+                let len = robot.recv(&mut input).unwrap();
+                assert_eq!(input[..len], datagram[..]);
+            }
+            for part in &picture {
+                // Each time it is a newer one.
+                let mut part = part.clone();
+                part[4] = round;
+                robot.send(&part).unwrap();
+                heard += crate::test_alloc::measured(|| _ = link.hear(&mut input, &mut reader).unwrap());
+            }
+            assert!(matches!(reader.next(), Ok(Some(Message::Camera(_)))) && matches!(reader.next(), Ok(None)));
+            assert!(round == 0 || (allocated, heard) == (0, 0), "{allocated} {heard}");
+        }
     }
 }

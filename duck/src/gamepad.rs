@@ -136,10 +136,10 @@ const WIGGLE_S: f64 = 0.9;
 const WIGGLE: f32 = 0.22;
 const WIGGLE_HZ: f32 = 2.8;
 
-/// The gears' shares of the full speeds. The simulator's policy stands still when asked for much less than
-/// the full turn or side-step, so there only the walk ahead has gears.
+/// The gears' shares of the full speeds. The walking policy, the same in the simulator and on the robot, stands
+/// still when asked for much less than the full turn or side-step, so only the walk ahead has gears.
 const SIM_GEARS: [[f32; 3]; 3] = [[0.7, 1., 1.], [0.85, 1., 1.], [1.; 3]];
-const LIVE_GEARS: [[f32; 3]; 3] = [[0.5; 3], [0.75; 3], [1.; 3]];
+const LIVE_GEARS: [[f32; 3]; 3] = [[0.7, 1., 1.], [0.85, 1., 1.], [1.; 3]];
 pub const GEAR_NAMES: [&str; 3] = ["slow", "normal", "fast"];
 
 /// Forward, left (m/s) and turning left (rad/s) at full travel: never more than the keys ask for.

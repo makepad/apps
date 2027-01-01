@@ -19,7 +19,7 @@ use crate::error::{EntityRef, Result};
 use crate::geom::object::ObjectRef;
 use crate::intersect::curve_class::p1::CurveClassification;
 use crate::intersect::curve_class::p5::ClassGeometryMut;
-use crate::intersect::point_class::{ClassGeometry, ClassObject, ClassObjectKind, PointClassType};
+use crate::intersect::point_class::{ClassGeometry, PointClassType};
 use crate::kernel::Kernel;
 use crate::math::Point3;
 use crate::query::face::p2::{
@@ -27,26 +27,13 @@ use crate::query::face::p2::{
 };
 use crate::surface::surface::Surface;
 use crate::surface::volume::Volume;
+use crate::topology::face::p3::IntersectObject;
 use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId, LoopId, VertexId, VertexuseId};
 
-#[derive(Clone, Copy, PartialEq)]
-enum Handle {
-    Topology(EntityRef),
-    Axis,
-    EdgeCurve(EdgeId),
-    Trim(EdgeuseId),
-    Surface(FaceId),
-}
+/// The B-rep's topology and geometry, and the axis as [`AXIS`].
+type Handle = IntersectObject;
 
-impl ClassObject for Handle {
-    fn class_kind(&self) -> ClassObjectKind {
-        match self {
-            Self::Topology(e) => e.class_kind(),
-            Self::Axis | Self::EdgeCurve(_) | Self::Trim(_) => ClassObjectKind::Curve,
-            Self::Surface(_) => ClassObjectKind::Surface,
-        }
-    }
-}
+const AXIS: Handle = Handle::Curve(0);
 
 struct Geometry<'a> {
     kernel: &'a Kernel,
@@ -57,9 +44,9 @@ struct Geometry<'a> {
 impl ClassGeometry<Handle> for Geometry<'_> {
     fn curve(&self, o: Handle) -> Option<&Curve> {
         match o {
-            Handle::Axis => Some(self.axis),
-            Handle::EdgeCurve(e) => self.brep.edge(e).ok()?.curve.as_ref(),
-            Handle::Trim(eu) => {
+            AXIS => Some(self.axis),
+            Handle::EdgeCurve(e, false) => self.brep.edge(e).ok()?.curve.as_ref(),
+            Handle::Trim(eu, false) => {
                 crate::topology::edgeuse::p1::uv_trim_curve(&*self.brep, eu)
                     .ok()?
                     .0
@@ -68,7 +55,7 @@ impl ClassGeometry<Handle> for Geometry<'_> {
         }
     }
     fn surface(&self, o: Handle) -> Option<&Surface> {
-        if let Handle::Surface(f) = o {
+        if let Handle::Surface(f, false) = o {
             self.brep.face(f).ok()?.surface.as_ref()
         } else {
             None
@@ -81,7 +68,7 @@ impl ClassGeometry<Handle> for Geometry<'_> {
         None
     }
     fn classification_vertex_point(&self, o: Handle) -> Option<Point3> {
-        if let Handle::Topology(EntityRef::Vertex(v)) = o {
+        if let Handle::Topology(EntityRef::Vertex(v), false) = o {
             Some(self.brep.vertex(v).ok()?.point)
         } else {
             None
@@ -89,21 +76,23 @@ impl ClassGeometry<Handle> for Geometry<'_> {
     }
     fn topology_zone_tol_3d(&self, o: Handle) -> Option<f64> {
         match o {
-            Handle::Topology(EntityRef::Vertex(v)) => Some(self.brep.vertex(v).ok()?.tolerance),
-            Handle::Topology(EntityRef::Edge(e)) => Some(self.brep.edge(e).ok()?.tolerance),
-            Handle::Topology(EntityRef::Face(f)) => Some(self.brep.face(f).ok()?.tolerance),
+            Handle::Topology(EntityRef::Vertex(v), false) => {
+                Some(self.brep.vertex(v).ok()?.tolerance)
+            }
+            Handle::Topology(EntityRef::Edge(e), false) => Some(self.brep.edge(e).ok()?.tolerance),
+            Handle::Topology(EntityRef::Face(f), false) => Some(self.brep.face(f).ok()?.tolerance),
             _ => None,
         }
     }
     fn topology_entity(&self, o: Handle) -> Option<(&Brep, EntityRef)> {
-        if let Handle::Topology(e) = o {
+        if let Handle::Topology(e, false) = o {
             Some((&*self.brep, e))
         } else {
             None
         }
     }
     fn topology_handle(&self, e: EntityRef) -> Option<Handle> {
-        Some(Handle::Topology(e))
+        Some(Handle::Topology(e, false))
     }
     fn owner_of(&self, owner: ObjectRef) -> Option<ObjectRef> {
         // Owner topology resolves directly through topology_entity/handle. Curves
@@ -112,10 +101,10 @@ impl ClassGeometry<Handle> for Geometry<'_> {
         None
     }
     fn vertex_face_gap(&self, vertex: Handle, _: &Surface, face: Option<Handle>) -> Option<f64> {
-        let Handle::Topology(EntityRef::Vertex(v)) = vertex else {
+        let Handle::Topology(EntityRef::Vertex(v), false) = vertex else {
             return None;
         };
-        let Handle::Topology(EntityRef::Face(f)) = face? else {
+        let Handle::Topology(EntityRef::Face(f), false) = face? else {
             return None;
         };
         for &vu in &self.brep.vertex(v).ok()?.vertexuses {
@@ -143,25 +132,25 @@ impl ClassGeometry<Handle> for Geometry<'_> {
 
 impl CurveOnClassifyObjects<Handle> for Geometry<'_> {
     fn face(&self, f: FaceId) -> Handle {
-        Handle::Topology(EntityRef::Face(f))
+        Handle::Topology(EntityRef::Face(f), false)
     }
     fn vertex(&self, v: VertexId) -> Handle {
-        Handle::Topology(EntityRef::Vertex(v))
+        Handle::Topology(EntityRef::Vertex(v), false)
     }
     fn edge(&self, e: EdgeId) -> Handle {
-        Handle::Topology(EntityRef::Edge(e))
+        Handle::Topology(EntityRef::Edge(e), false)
     }
     fn vertexuse(&self, v: VertexuseId) -> Handle {
-        Handle::Topology(EntityRef::Vertexuse(v))
+        Handle::Topology(EntityRef::Vertexuse(v), false)
     }
     fn edgeuse(&self, e: EdgeuseId) -> Handle {
-        Handle::Topology(EntityRef::Edgeuse(e))
+        Handle::Topology(EntityRef::Edgeuse(e), false)
     }
     fn edge_curve(&self, e: EdgeId) -> Handle {
-        Handle::EdgeCurve(e)
+        Handle::EdgeCurve(e, false)
     }
     fn trim_curve(&self, e: EdgeuseId) -> Handle {
-        Handle::Trim(e)
+        Handle::Trim(e, false)
     }
     fn face_surface(&self, f: FaceId) -> Option<Handle> {
         self.brep
@@ -169,10 +158,10 @@ impl CurveOnClassifyObjects<Handle> for Geometry<'_> {
             .ok()?
             .surface
             .as_ref()
-            .map(|_| Handle::Surface(f))
+            .map(|_| Handle::Surface(f, false))
     }
     fn loop_id(&self, o: Handle) -> Option<LoopId> {
-        if let Handle::Topology(EntityRef::Loop(l)) = o {
+        if let Handle::Topology(EntityRef::Loop(l), false) = o {
             Some(l)
         } else {
             None
@@ -217,7 +206,7 @@ pub(crate) fn axis_inside_face(
     };
     let mut cc = CurveClassification::with_curve_interval(
         k,
-        Handle::Axis,
+        AXIS,
         axis.natural_interval(),
         tolerance,
     );
@@ -227,3 +216,4 @@ pub(crate) fn axis_inside_face(
         .iter()
         .any(|i| i.mid.point_class() == PointClassType::Face))
 }
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0048.

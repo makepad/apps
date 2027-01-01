@@ -379,7 +379,7 @@
         caches = intersection_surface_caches(
             k,
             &ssi.base,
-            [IntersectionSurface::First, IntersectionSurface::Second],
+            INTERSECTION_SURFACES,
         )
         .unwrap();
         ssi.do_intersection_with_caches(k, &mut caches, None, None)

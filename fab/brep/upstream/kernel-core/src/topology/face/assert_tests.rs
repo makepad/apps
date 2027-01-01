@@ -45,7 +45,7 @@ use crate::curve::curve::{Curve, CurveKind};
 use crate::error::{Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent3d::Extent3d;
-use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
+use crate::geom::solution_array::SolutionType;
 use crate::geom::tol::xsect_tol_3d_from_zones;
 use crate::intersect::curve_class::p3::curve_runs_along;
 use crate::kernel::Kernel;
@@ -183,17 +183,7 @@ pub fn find_coincident_verts(
 
 /// The curve objects of the coincidence solutions (upstream names the edge curves):
 /// their natural intervals.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct CurveHandle(pub Extent1d);
-
-impl SolutionObject for CurveHandle {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Curve
-    }
-    fn natural_interval(&self) -> Option<Extent1d> {
-        Some(self.0)
-    }
-}
+use crate::geom::solution_array::ObjRef as CurveHandle;
 
 /// The edge curve (`GetCurve()`), dereferenced only by the coincidence check.
 fn edge_curve(b: &Brep, e: EdgeId) -> Result<Option<&Curve>> {
@@ -305,8 +295,8 @@ pub fn has_coincident_edges(
                     xsect_tol,
                     true,
                     [
-                        Some(CurveHandle(survive_curve.natural_interval())),
-                        Some(CurveHandle(delete_curve.natural_interval())),
+                        Some(CurveHandle::curve(0, survive_curve.natural_interval())),
+                        Some(CurveHandle::curve(0, delete_curve.natural_interval())),
                     ],
                 ))?;
                 // status ignored: a failed check leaves bAdditionalWorkNeeded FALSE
@@ -913,4 +903,4 @@ pub fn loop_crosses_itself(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<bool> 
 #[cfg(test)]
 #[path = "assert_tests_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0047, T1.

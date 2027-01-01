@@ -112,8 +112,8 @@ use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
 use crate::topology::{
-    topology as topo, Brep, EdgeId, EdgeuseId, EdgeuseOwner, FaceId, FaceuseId, LoopId, LoopuseId,
-    ObjectHandle, RegionId, ShellId, VertexId, VertexuseId, VertexuseOwner,
+    object_handle, topology as topo, Brep, EdgeId, EdgeuseId, EdgeuseOwner, FaceId, FaceuseId,
+    LoopId, LoopuseId, ObjectHandle, RegionId, ShellId, VertexId, VertexuseId, VertexuseOwner,
 };
 
 const OP: &str = "topology::edgeuse::p1";
@@ -710,10 +710,7 @@ pub enum UvTrimCurveArg {
 
 /// The handle a drop-curve record keeps for the edge use's B-rep (`GetBrep()`).
 pub(crate) fn brep_handle(b: &Brep, eu: EdgeuseId) -> Result<Option<ObjectHandle>> {
-    Ok(brep(b, eu)?.map(|x| ObjectHandle {
-        kind: ObjectKind::Other,
-        key: x.key(),
-    }))
+    Ok(brep(b, eu)?.map(|x| object_handle(ObjectKind::Other, x.key())))
 }
 
 fn invalidate_face_tree(b: &Brep, eu: EdgeuseId) -> Result<()> {
@@ -2090,4 +2087,4 @@ impl EvalNFunctions for FindStepOff<'_> {
 #[cfg(test)]
 #[path = "p1_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0047, T1.

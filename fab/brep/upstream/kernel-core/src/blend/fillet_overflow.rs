@@ -67,7 +67,7 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
-use crate::query::brep::{BrepFaceServices, BrepQuery, SideObject, SidedFaceServices};
+use crate::query::brep::{BrepFaceServices, BrepQuery, SidedFaceServices};
 use crate::surface::implicit::{AnalyticSupport, Implicit};
 use crate::surface::offset_surface::OffsetSurface;
 use crate::surface::plane::Plane;
@@ -575,8 +575,8 @@ pub fn creases(
     let all = sheet_surface.global_surface_intersect_with_context(
         k,
         [
-            Some(SideObject(0, CacheObject::Surface(sheet))),
-            Some(SideObject(1, CacheObject::Surface(f))),
+            Some(CacheObject::Surface(sheet).of_owner(0)),
+            Some(CacheObject::Surface(f).of_owner(1)),
         ],
         &mut sided,
         &sheet_domain,
@@ -617,7 +617,7 @@ pub fn creases_with_surface(
     let mut sided = SidedFaceServices(vec![BrepFaceServices::new(sheet_b)]);
     let all = sheet_surface.global_surface_intersect_with_context(
         k,
-        [Some(SideObject(0, CacheObject::Surface(sheet))), None],
+        [Some(CacheObject::Surface(sheet).of_owner(0)), None],
         &mut sided,
         &sheet_domain,
         other,
@@ -2707,4 +2707,4 @@ pub fn make_extension_face(
 #[cfg(test)]
 #[path = "fillet_overflow_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0047, T1.

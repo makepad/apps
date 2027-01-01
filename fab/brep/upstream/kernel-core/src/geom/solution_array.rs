@@ -115,12 +115,18 @@
 //!   (impossible with the [`SortKey`] enum) have no counterpart.
 
 use crate::blend::fillet_section::interval::{round_down, round_up};
-use crate::error::{Result, SolidError};
+use crate::error::{EntityRef, Result, SolidError};
+use crate::geom::attribute::ObjectKey;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::object;
 use crate::geom::tree::{NodeId, TreeNode};
 use crate::limits::try_reserve_total;
 use crate::math::{max3, Point3, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQRT};
+use crate::query::poly::{PolyEdgeId, PolyFaceId, PolyVertexId};
+use crate::topology::{
+    BrepId, EdgeId, EdgeuseId, FaceId, FaceuseId, LoopId, LoopuseId, RegionId, ShellId, VertexId,
+    VertexuseId,
+};
 
 /// `SM_SA_MAX_TREES`: most objects (and tree nodes) a solution refers to.
 pub const MAX_TREES: usize = 5;
@@ -395,7 +401,7 @@ impl EndClass {
 }
 
 /// What a solution object is, as far as the `IsKindOf` tests of this module go.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ObjectKind {
     /// An `SmCurve` (any curve type).
     Curve,
@@ -545,14 +551,102 @@ pub struct OwnDomains;
 
 impl<O: SolutionObject> ParameterDomains<O> for OwnDomains {}
 
-/// The handle of an object a solve only tells apart from its other operands: its kind,
-/// a number, and a curve's natural interval. One type for every private solve, so the
-/// generic solvers are compiled once for all of them.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ObjRef {
-    interval: Extent1d,
+/// What an [`ObjRef`] names. Handles of one owner order by this first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum Named {
+    /// A vertex.
+    Vertex,
+    /// An edge.
+    Edge,
+    /// A face.
+    Face,
+    /// The curve of an edge.
+    EdgeCurve,
+    /// The surface of a face.
+    FaceSurface,
+    /// A curve of the caller's store.
+    Curve,
+    /// A B-rep.
+    Brep,
+    /// A curve of the caller's second store.
+    ExtraCurve,
+    /// An edge use.
+    Edgeuse,
+    /// A vertex use.
+    Vertexuse,
+    /// A loop.
+    Loop,
+    /// The topology intersector.
+    Intersector,
+    /// The UV trim curve of an edge use.
+    TrimCurve,
+    /// No object.
+    Null,
+    /// A region.
+    Region,
+    /// A loop use.
+    Loopuse,
+    /// A face use.
+    Faceuse,
+    /// A shell.
+    Shell,
+    /// A surface of the caller's store.
+    Surface,
+    /// A poly vertex.
+    PolyVertex,
+    /// A poly edge.
+    PolyEdge,
+    /// A poly face.
+    PolyFace,
+    /// A curve operand: its natural interval is part of its identity.
+    OperandCurve,
+    /// An object of this kind known by its number alone.
+    Plain(ObjectKind),
+    /// An object of this kind known by a key wider than the number.
+    Keyed(ObjectKind),
+}
+
+/// The handle of an object a solve only tells apart from its other operands. One type for
+/// every caller, so the generic solvers are compiled once for all of them.
+///
+/// The objects of a solve over one B-rep are named by the topology variants (a curve and a
+/// surface by their owning records); [`ObjRef::Owned`] names the objects of several owners.
+/// The two never equal each other: a caller keeps to one of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ObjRef {
+    /// An owner outside the B-rep's own records.
+    Other(object::ObjectRef),
+    /// The B-rep.
+    Brep,
+    /// An edge record (distinct from its curve).
+    Edge(EdgeId),
+    /// A face record (distinct from its surface).
+    Face(FaceId),
+    /// A vertex.
+    Vertex(VertexId),
+    /// The curve of an edge.
+    Curve(EdgeId),
+    /// The surface of a face.
+    Surface(FaceId),
+    /// A polygon vertex.
+    PolyVertex(PolyVertexId),
+    /// A polygon edge.
+    PolyEdge(PolyEdgeId),
+    /// A polygon face.
+    PolyFace(PolyFaceId),
+    /// An object of a numbered owner.
+    Owned(OwnedRef),
+}
+
+/// An object by what it is, its owner, a number, and a curve's natural interval.
+#[derive(Debug, Clone, Copy)]
+pub struct OwnedRef {
+    /// The bits of the natural interval's ends, or the key of a [`Named::Keyed`] object.
+    data: [u64; 2],
     id: u32,
-    kind: ObjectKind,
+    owner: i8,
+    named: Named,
     has_interval: bool,
 }
 
@@ -562,43 +656,236 @@ const _: () = assert!(size_of::<ObjRef>() <= 24);
 const _: () = assert!(size_of::<Solution<ObjRef>>() <= 448);
 const _: () = assert!(size_of::<TreeNode<ObjRef>>() <= 176);
 
+impl OwnedRef {
+    const fn new(owner: i8, named: Named, id: u32) -> Self {
+        Self {
+            data: [0; 2],
+            id,
+            owner,
+            named,
+            has_interval: false,
+        }
+    }
+
+    /// What makes two handles the same object, in the order handles sort by.
+    fn identity(&self) -> (i8, Named, u32, [u64; 2]) {
+        let data = match self.named {
+            // both zeros are one end
+            Named::OperandCurve => self.data.map(|end| (f64::from_bits(end) + 0.0).to_bits()),
+            Named::Keyed(_) => self.data,
+            _ => [0; 2],
+        };
+        (self.owner, self.named, self.id, data)
+    }
+}
+
+impl PartialEq for OwnedRef {
+    fn eq(&self, other: &Self) -> bool {
+        (self.id, self.owner, self.named) == (other.id, other.owner, other.named)
+            && (!matches!(self.named, Named::OperandCurve | Named::Keyed(_))
+                || self.identity() == other.identity())
+    }
+}
+
+impl Eq for OwnedRef {}
+
+impl PartialOrd for OwnedRef {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for OwnedRef {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        self.identity().cmp(&other.identity())
+    }
+}
+
 impl ObjRef {
-    /// Curve `id` with its natural interval.
+    /// Curve `id` with its natural interval, which tells it apart too.
     #[must_use]
     pub const fn curve(id: u32, interval: Extent1d) -> Self {
-        Self {
-            interval,
-            id,
-            kind: ObjectKind::Curve,
-            has_interval: true,
-        }
+        Self::of(0, Named::OperandCurve, id).with_interval(interval)
     }
 
     /// Object `id` of `kind`, whose parameter range the solve cannot read.
     #[must_use]
     pub const fn plain(kind: ObjectKind, id: u32) -> Self {
-        Self {
-            interval: Extent1d::from_raw(0.0, 0.0),
-            id,
-            kind,
-            has_interval: false,
-        }
+        Self::of(0, Named::Plain(kind), id)
     }
 
-    /// The number the solve gave the object.
+    /// The object of `kind` its owner identifies by `key`.
+    #[must_use]
+    pub const fn keyed(kind: ObjectKind, key: [u64; 2]) -> Self {
+        let mut object = OwnedRef::new(0, Named::Keyed(kind), 0);
+        object.data = key;
+        Self::Owned(object)
+    }
+
+    /// Object `id` of `owner` (a B-rep or a store the caller numbers).
+    #[must_use]
+    pub const fn of(owner: i8, named: Named, id: u32) -> Self {
+        Self::Owned(OwnedRef::new(owner, named, id))
+    }
+
+    /// The topology entity `entity` of `owner`.
+    #[must_use]
+    pub const fn entity(owner: i8, entity: EntityRef) -> Self {
+        let (named, id) = match entity {
+            EntityRef::Brep(id) => (Named::Brep, id.index()),
+            EntityRef::Shell(id) => (Named::Shell, id.index()),
+            EntityRef::Face(id) => (Named::Face, id.index()),
+            EntityRef::Loop(id) => (Named::Loop, id.index()),
+            EntityRef::Edge(id) => (Named::Edge, id.index()),
+            EntityRef::Vertex(id) => (Named::Vertex, id.index()),
+            EntityRef::Region(id) => (Named::Region, id.index()),
+            EntityRef::Faceuse(id) => (Named::Faceuse, id.index()),
+            EntityRef::Loopuse(id) => (Named::Loopuse, id.index()),
+            EntityRef::Edgeuse(id) => (Named::Edgeuse, id.index()),
+            EntityRef::Vertexuse(id) => (Named::Vertexuse, id.index()),
+        };
+        Self::of(owner, named, id)
+    }
+
+    /// The topology entity it names, if it names one.
+    #[must_use]
+    pub const fn as_entity(&self) -> Option<EntityRef> {
+        let OwnedRef { id, named, .. } = self.owned();
+        Some(match named {
+            Named::Brep => EntityRef::Brep(BrepId::from_index(id)),
+            Named::Shell => EntityRef::Shell(ShellId::from_index(id)),
+            Named::Face => EntityRef::Face(FaceId::from_index(id)),
+            Named::Loop => EntityRef::Loop(LoopId::from_index(id)),
+            Named::Edge => EntityRef::Edge(EdgeId::from_index(id)),
+            Named::Vertex => EntityRef::Vertex(VertexId::from_index(id)),
+            Named::Region => EntityRef::Region(RegionId::from_index(id)),
+            Named::Faceuse => EntityRef::Faceuse(FaceuseId::from_index(id)),
+            Named::Loopuse => EntityRef::Loopuse(LoopuseId::from_index(id)),
+            Named::Edgeuse => EntityRef::Edgeuse(EdgeuseId::from_index(id)),
+            Named::Vertexuse => EntityRef::Vertexuse(VertexuseId::from_index(id)),
+            _ => return None,
+        })
+    }
+
+    /// This object as one of B-rep `owner`.
+    #[must_use]
+    pub const fn of_owner(self, owner: i8) -> Self {
+        let mut object = self.owned();
+        object.owner = owner;
+        Self::Owned(object)
+    }
+
+    /// The object of its own B-rep `handle` names, `None` for a handle that names none.
+    #[must_use]
+    pub const fn of_handle(handle: Self) -> Option<Self> {
+        let OwnedRef {
+            id, named, data, ..
+        } = handle.owned();
+        Some(match named {
+            Named::Brep => Self::Brep,
+            Named::Edge => Self::Edge(EdgeId::from_index(id)),
+            Named::Face => Self::Face(FaceId::from_index(id)),
+            Named::Vertex => Self::Vertex(VertexId::from_index(id)),
+            Named::EdgeCurve => Self::Curve(EdgeId::from_index(id)),
+            Named::FaceSurface => Self::Surface(FaceId::from_index(id)),
+            Named::PolyVertex => Self::PolyVertex(PolyVertexId::from_index(id)),
+            Named::PolyEdge => Self::PolyEdge(PolyEdgeId::from_index(id)),
+            Named::PolyFace => Self::PolyFace(PolyFaceId::from_index(id)),
+            Named::Keyed(_) => Self::Other(object::ObjectRef {
+                type_code: data[0].cast_signed(),
+                key: ObjectKey(data[1]),
+            }),
+            _ => return None,
+        })
+    }
+
+    const fn owned(self) -> OwnedRef {
+        let (named, id) = match self {
+            Self::Owned(object) => return object,
+            Self::Other(object) => {
+                let mut owned = OwnedRef::new(0, Named::Keyed(ObjectKind::Other), 0);
+                owned.data = [object.type_code.cast_unsigned(), object.key.0];
+                return owned;
+            }
+            Self::Brep => (Named::Brep, 0),
+            Self::Edge(e) => (Named::Edge, e.index()),
+            Self::Face(f) => (Named::Face, f.index()),
+            Self::Vertex(v) => (Named::Vertex, v.index()),
+            Self::Curve(e) => (Named::EdgeCurve, e.index()),
+            Self::Surface(f) => (Named::FaceSurface, f.index()),
+            Self::PolyVertex(v) => (Named::PolyVertex, v.index()),
+            Self::PolyEdge(e) => (Named::PolyEdge, e.index()),
+            Self::PolyFace(f) => (Named::PolyFace, f.index()),
+        };
+        OwnedRef::new(0, named, id)
+    }
+
+    /// This curve carrying its natural interval.
+    #[must_use]
+    pub const fn with_interval(self, interval: Extent1d) -> Self {
+        let mut object = self.owned();
+        object.data = [interval.min().to_bits(), interval.max().to_bits()];
+        object.has_interval = true;
+        Self::Owned(object)
+    }
+
+    /// The number of the object.
     #[must_use]
     pub const fn id(&self) -> u32 {
-        self.id
+        self.owned().id
+    }
+
+    /// Whose object it is.
+    #[must_use]
+    pub const fn owner(&self) -> i8 {
+        self.owned().owner
+    }
+
+    /// What it names.
+    #[must_use]
+    pub const fn named(&self) -> Named {
+        self.owned().named
+    }
+
+    /// The key of a [`Named::Keyed`] object.
+    #[must_use]
+    pub const fn key(&self) -> Option<[u64; 2]> {
+        let object = self.owned();
+        match object.named {
+            Named::Keyed(_) => Some(object.data),
+            _ => None,
+        }
     }
 }
 
 impl SolutionObject for ObjRef {
     fn kind(&self) -> ObjectKind {
-        self.kind
+        match self.named() {
+            Named::Vertex => ObjectKind::Vertex,
+            Named::Edge => ObjectKind::Edge,
+            Named::Face => ObjectKind::Face,
+            Named::EdgeCurve
+            | Named::Curve
+            | Named::ExtraCurve
+            | Named::TrimCurve
+            | Named::OperandCurve => ObjectKind::Curve,
+            Named::FaceSurface | Named::Surface => ObjectKind::Surface,
+            Named::PolyVertex => ObjectKind::PolyVertex,
+            Named::PolyEdge => ObjectKind::PolyEdge,
+            Named::PolyFace => ObjectKind::PolyFace,
+            Named::Plain(kind) | Named::Keyed(kind) => kind,
+            _ => ObjectKind::Other,
+        }
     }
 
     fn natural_interval(&self) -> Option<Extent1d> {
-        self.has_interval.then_some(self.interval)
+        match self {
+            Self::Owned(object) if object.has_interval => {
+                let [min, max] = object.data.map(f64::from_bits);
+                Some(Extent1d::from_raw(min, max))
+            }
+            _ => None,
+        }
     }
 }
 
@@ -2217,4 +2504,4 @@ fn bad_index(operation: &'static str) -> SolidError {
 #[cfg(test)]
 #[path = "solution_array_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, patch 0044, T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, patch 0044, patch 0047, T1.

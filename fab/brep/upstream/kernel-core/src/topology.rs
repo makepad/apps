@@ -81,7 +81,7 @@ use crate::geom::context::IdentitySlot;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
-use crate::geom::solution_array::{ObjectKind, SolutionObject};
+use crate::geom::solution_array::{ObjRef, ObjectKind};
 use crate::geom::tol::{USE_DEFAULT, ZONE_TOL_3D};
 use crate::geom::vector2d::Point2;
 use crate::heal::gap::{EdgeEdgeGap, EdgeFaceGap, VertexEdgeGap, VertexFaceGap};
@@ -302,19 +302,13 @@ impl<I: ArenaId, T> ExactSizeIterator for ArenaIter<'_, I, T> {}
 
 /// An `SmObject*` a topology record keeps but never dereferences (the surface,
 /// curve and B-rep pointers of an `SmDropCurveFail`): the object's kind and the
-/// identity it is attributed and notified under.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ObjectHandle {
-    /// What the object is.
-    pub kind: ObjectKind,
-    /// Its identity.
-    pub key: ObjectKey,
-}
+/// identity it is attributed and notified under ([`object_handle`]).
+pub type ObjectHandle = ObjRef;
 
-impl SolutionObject for ObjectHandle {
-    fn kind(&self) -> ObjectKind {
-        self.kind
-    }
+/// The handle of the object of `kind` whose identity is `key`.
+#[must_use]
+pub const fn object_handle(kind: ObjectKind, key: ObjectKey) -> ObjectHandle {
+    ObjRef::keyed(kind, [key.0, 0])
 }
 
 /// A vertex (`SmVertex`): a point where edges meet (the methods are in unit
@@ -2751,4 +2745,4 @@ impl Brep {
 #[cfg(test)]
 #[path = "topology_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0047, T1.

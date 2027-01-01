@@ -31,12 +31,13 @@ use crate::error::{Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::a_object::{BREP_TYPE, POLY_BREP_TYPE};
 use crate::geom::extent3d::Extent3d;
 use crate::geom::object;
+use crate::geom::solution_array::ObjRef;
 use crate::geom::tree::{NodeGeomType, Tree, TreeOwner};
 use crate::kernel::Kernel;
 use crate::math::EFF_ZERO;
 use crate::nurbs::b_spline_curve::BoundingBoxRequest;
 use crate::query::brep::{self as qbrep, BoundingBoxOptions};
-use crate::query::poly::{PolyBrep, PolyEdgeId, PolyFaceId, PolyVertexId};
+use crate::query::poly::PolyBrep;
 use crate::topology::{edge, Brep, EdgeId, FaceId, VertexId};
 
 const OP: &str = "topology::brep_cache";
@@ -66,30 +67,9 @@ pub const fn is_kind_of(t: i64) -> bool {
     t == TYPE || object::is_kind_of(t)
 }
 
-/// Geometry held in a B-rep cache; curve and surface ids name their owning records.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CacheObject {
-    /// An owner outside the adapter's exact topology records.
-    Other(object::ObjectRef),
-    /// The source B-rep of a topology solver.
-    Brep,
-    /// An edge record (distinct from its curve).
-    Edge(EdgeId),
-    /// A face record (distinct from its surface).
-    Face(FaceId),
-    /// An exact vertex.
-    Vertex(VertexId),
-    /// A curve belonging to an edge.
-    Curve(EdgeId),
-    /// A surface belonging to a face.
-    Surface(FaceId),
-    /// A polygon vertex.
-    PolyVertex(PolyVertexId),
-    /// A polygon edge.
-    PolyEdge(PolyEdgeId),
-    /// A polygon face.
-    PolyFace(PolyFaceId),
-}
+/// Geometry held in a B-rep cache: an [`ObjRef`] of the one B-rep the cache is of, its
+/// curve and surface ids naming their owning records.
+pub type CacheObject = ObjRef;
 
 /// The source object of `BuildTrees`.
 #[derive(Clone, Copy)]
@@ -531,23 +511,6 @@ pub fn make_brep_cache(
     Ok(cache)
 }
 
-impl crate::geom::solution_array::SolutionObject for CacheObject {
-    fn kind(&self) -> crate::geom::solution_array::ObjectKind {
-        use crate::geom::solution_array::ObjectKind;
-        match self {
-            Self::Vertex(_) => ObjectKind::Vertex,
-            Self::Curve(_) => ObjectKind::Curve,
-            Self::Surface(_) => ObjectKind::Surface,
-            Self::Edge(_) => ObjectKind::Edge,
-            Self::Face(_) => ObjectKind::Face,
-            Self::PolyVertex(_) => ObjectKind::PolyVertex,
-            Self::PolyEdge(_) => ObjectKind::PolyEdge,
-            Self::PolyFace(_) => ObjectKind::PolyFace,
-            Self::Brep | Self::Other(_) => ObjectKind::Other,
-        }
-    }
-}
-
 /// Exact B-rep geometry and its cache as seen by the topology solver. Cache
 /// invalidation is the caller's responsibility; both borrows must name one B-rep.
 pub struct BrepObjects<'a> {
@@ -742,7 +705,7 @@ impl crate::intersect::topology_solver::p1::TopologyObjects<CacheObject> for Bre
             // this view's topology records
             // Proof (unreachable): an owner outside this view's topology records has no library
             // path; 0 hits in the green difftest sweep.
-            CacheObject::Other(_) => Err(SolidError::unported(
+            CacheObject::Other(_) | CacheObject::Owned(_) => Err(SolidError::unported(
                 "SmTol::GetZoneTol3d(const SmObject*)",
                 "geom.tol",
             )),
@@ -775,24 +738,6 @@ impl crate::intersect::topology_solver::p1::TopologyObjects<CacheObject> for Bre
             ));
         }
         Ok(object)
-    }
-}
-
-impl crate::intersect::point_class::ClassObject for CacheObject {
-    fn class_kind(&self) -> crate::intersect::point_class::ClassObjectKind {
-        use crate::intersect::point_class::ClassObjectKind;
-        match self {
-            Self::Vertex(_) => ClassObjectKind::Vertex,
-            Self::Curve(_) => ClassObjectKind::Curve,
-            Self::Surface(_) => ClassObjectKind::Surface,
-            Self::Edge(_) => ClassObjectKind::Edge,
-            Self::Face(_) => ClassObjectKind::Face,
-            Self::Brep
-            | Self::Other(_)
-            | Self::PolyVertex(_)
-            | Self::PolyEdge(_)
-            | Self::PolyFace(_) => ClassObjectKind::Other,
-        }
     }
 }
 
@@ -840,4 +785,4 @@ fn face_id(
 #[cfg(test)]
 #[path = "brep_cache_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0047, T1.

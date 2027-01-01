@@ -1,11 +1,11 @@
 //! The model's mouth and ears: text to speech into the duck's voice, and the computer's microphone to
-//! text, and the robot's while one is linked. The engines run in this process, in the system or, for the ears, on
+//! text, or the robot's alone while one is linked. The engines run in this process, in the system or, for the ears, on
 //! this computer's hub: neither what is heard in the room nor whose name is said leaves the machine. They have
 //! threads of their own; the screen hands over and collects, and never waits.
 use super::wake::names_duck;
 use crate::audio::{rms, Meter, Resampler, Voice, SPEECH_RATE};
 use crate::home::store;
-use crate::stream::audio_duplex::{from_robot, BeakEnvelope};
+use crate::stream::audio_duplex::{from_robot, BeakEnvelope, DcBlock, RobotLevel, BLOCK};
 use makepad_ai_speech::doa::{estimate_azimuth_rad, DOA_MAX_FRAME};
 use makepad_ai_hub::speech::weights::{is_kokoro_voice_id, kokoro_voice, kokoro_voice_catalogue};
 use makepad_ai_hub::speech::{PcmSpscRing, RtMonoDecimator, SayOptions, SpeechAudio, SpeechReach, SttConfig, SttEngine, SttEvent, SttSession, TtsConfig, TtsEngineInfo, TtsEvent, TtsSession, WakeHook, STT_SAMPLE_RATE};
@@ -710,8 +710,7 @@ impl Mouth {
     }
 }
 
-/// Samples in one block that is judged loud or quiet: 20 ms.
-const BLOCK: usize = 320;
+/// How loud a voice begins and goes on in the computer's microphone, RMS. The robot's has a [`RobotLevel`].
 const LOUD_RMS: f32 = 0.003;
 const QUIET_RMS: f32 = 0.0024;
 /// Blocks: of quiet that end a call or an order, and that end a longer sentence, whose speaker thinks in
@@ -744,10 +743,10 @@ enum Gated {
 }
 
 impl Gate {
-    fn pass(&mut self, block: &[f32; BLOCK], out: &mut Vec<f32>) -> Gated {
-        let rms = (block.iter().map(|v| v * v).sum::<f32>() / BLOCK as f32).sqrt();
+    /// `rms` is how loud the block is, against the loudness at which a voice begins and that at which it goes on.
+    fn pass(&mut self, block: &[f32; BLOCK], rms: f32, [begins, goes_on]: [f32; 2], out: &mut Vec<f32>) -> Gated {
         if !self.talks {
-            if rms < LOUD_RMS {
+            if rms < begins {
                 self.before.extend(block);
                 let over = self.before.len().saturating_sub(BEFORE_BLOCKS * BLOCK);
                 self.before.drain(..over);
@@ -758,7 +757,7 @@ impl Gate {
         }
         out.extend_from_slice(block);
         self.long += 1;
-        if rms > QUIET_RMS {
+        if rms > goes_on {
             (self.loud, self.quiet) = (self.loud + 1, 0);
             return Gated::Talk;
         }
@@ -849,21 +848,64 @@ const ROBOT_FORGETS: Duration = Duration::from_secs(60);
 /// A robot that sends no sound for this long hears nobody any more.
 const ROBOT_GONE: Duration = Duration::from_millis(500);
 
-/// The robot's microphones.
+/// How long it may still ring after it was told to fall silent because somebody wants to talk.
+const ROBOT_RINGS: Duration = Duration::from_millis(120);
+/// Blocks of the robot's sound that are kept from before the key was pressed: 200 ms.
+const KEPT_BLOCKS: usize = 10;
+
+/// The last blocks that nobody has listened to, in room that is there from the start.
+struct Kept {
+    blocks: [[f32; BLOCK]; KEPT_BLOCKS],
+    /// Where the next one goes, and how many there are.
+    next: usize,
+    count: usize,
+}
+
+impl Default for Kept {
+    fn default() -> Self {
+        Self { blocks: [[0.; BLOCK]; KEPT_BLOCKS], next: 0, count: 0 }
+    }
+}
+
+impl Kept {
+    fn push(&mut self, block: &[f32; BLOCK]) {
+        self.blocks[self.next] = *block;
+        (self.next, self.count) = ((self.next + 1) % KEPT_BLOCKS, (self.count + 1).min(KEPT_BLOCKS));
+    }
+
+    /// All of them, the oldest first.
+    fn take(&mut self) -> Vec<f32> {
+        let (first, count) = (self.next + KEPT_BLOCKS - self.count, std::mem::take(&mut self.count));
+        (first..first + count).flat_map(|i| self.blocks[i % KEPT_BLOCKS]).collect()
+    }
+}
+
+/// The robot's microphones. They are open all the time while it is linked, and stay warm whoever listens.
 #[derive(Default)]
 struct RobotEar {
     gate: Gate,
     meter: Meter,
+    /// What each side needs, and what both together do.
+    dc: [DcBlock; 2],
+    level: RobotLevel,
+    kept: Kept,
     /// What does not fill a block yet, and the newest of both sides for the direction.
     mono: Vec<f32>,
     sides: [Vec<f32>; 2],
-    /// The open microphone's utterance under way is heard through these, and not through the computer's.
-    carries: bool,
     blocks: usize,
     /// The direction of the one who talks was told.
     is_placed: bool,
     /// When it last sent any.
     fed: Option<Instant>,
+}
+
+impl RobotEar {
+    /// Nothing that was heard until now goes on. How loud the room is stays known.
+    fn cut(&mut self) {
+        (self.gate, self.kept.count, self.blocks, self.is_placed) = (Gate::default(), 0, 0, false);
+        self.mono.clear();
+        self.sides.iter_mut().for_each(Vec::clear);
+    }
 }
 
 /// Words the duck will hear, so that Whisper writes them so.
@@ -874,6 +916,9 @@ const HINT: &str = "Elvis, hey Elvis, yes, my name is, I'm, come here, come over
 pub struct Ears {
     session: Option<SttSession>,
     pub mic: Mic,
+    /// A robot is linked: its microphones are the only ones, and the computer's is never opened. See
+    /// [`Self::listen_through`].
+    through_robot: bool,
     device: Option<AudioDeviceId>,
     permission: Option<i32>,
     /// One for each capture: a late callback of the last one cannot write into it.
@@ -881,8 +926,9 @@ pub struct Ears {
     live: Arc<AtomicBool>,
     meter: Meter,
     gate: Gate,
-    /// Samples passed on for the utterance under way.
+    /// Samples passed on for the utterance under way, and how many of them are from before the key was pressed.
     fed: usize,
+    early: usize,
     /// Counts the times all was thrown away, and how often that was when the utterance under way
     /// began. If it has happened since, the rest of that utterance is not heard either: "do not walk"
     /// must not become "walk".
@@ -910,13 +956,60 @@ pub struct Ears {
 }
 
 impl Ears {
+    /// Listens through the robot's microphones alone from now on, or through the computer's. What was heard by the
+    /// others is forgotten. The engine is looked for right away, so that the first word does not wait for it.
+    pub fn listen_through(&mut self, cx: &mut Cx, robot: bool, wake: &WakeHook) {
+        if self.through_robot == robot {
+            return;
+        }
+        let mic = self.mic;
+        self.forget();
+        self.close(cx);
+        (self.through_robot, self.robot) = (robot, RobotEar::default());
+        if robot {
+            self.wake = Some(wake.clone());
+            self.look_for_engine();
+        }
+        if mic != Mic::Off {
+            self.open(cx, mic, wake);
+        }
+    }
+
     pub fn open(&mut self, cx: &mut Cx, mic: Mic, wake: &WakeHook) {
         self.hand_in();
         self.close(cx);
         self.trouble = None;
         self.wake = Some(wake.clone());
         self.look_for_engine();
+        self.begin(mic);
+        if !self.through_robot {
+            self.open_computer(cx);
+        }
+    }
+
+    /// Whoever talks is listened to from now on. The robot's microphones are open already: what they heard just
+    /// before is the beginning of the first word.
+    fn begin(&mut self, mic: Mic) {
         (self.mic, self.begun) = (mic, self.generation);
+        if !self.through_robot {
+            return;
+        }
+        if mic == Mic::Held {
+            self.undeafen_robot(ROBOT_RINGS);
+        }
+        if !self.robot_feeds() {
+            return self.robot.cut();
+        }
+        let before = self.robot.kept.take();
+        if mic == Mic::Held {
+            self.early = before.len();
+            self.feed(before);
+        } else {
+            self.robot.gate.before.extend(before);
+        }
+    }
+
+    fn open_computer(&mut self, cx: &mut Cx) {
         let ring = Arc::new(MicRing::new());
         self.ring = Some(ring.clone());
         self.live.store(true, Ordering::Relaxed);
@@ -950,7 +1043,7 @@ impl Ears {
     }
 
     fn arm(&mut self, cx: &mut Cx) {
-        if let (true, Some(device)) = (self.mic != Mic::Off, self.device) {
+        if let (true, Some(device)) = (self.ring.is_some(), self.device) {
             // An open microphone would hear the duck itself.
             cx.use_audio_inputs_with_options(&[device], AudioInputOptions { echo_cancellation: self.mic == Mic::Open });
         }
@@ -967,7 +1060,7 @@ impl Ears {
         }
         if result.status == PermissionStatus::Granted {
             self.arm(cx);
-        } else {
+        } else if !self.through_robot {
             self.forget();
             self.close(cx);
             self.trouble = Some("The microphone may not be used: allow it in the system's settings.".into());
@@ -975,12 +1068,16 @@ impl Ears {
     }
 
     fn close(&mut self, cx: &mut Cx) {
-        if self.mic != Mic::Off {
-            self.mic = Mic::Off;
+        if self.ring.take().is_some() {
             self.live.store(false, Ordering::Relaxed);
             cx.use_audio_inputs(&[]);
         }
-        (self.ring, self.gate, self.robot, self.direction, self.over_speech) = (None, Gate::default(), RobotEar::default(), None, false);
+        self.rest();
+    }
+
+    /// Nobody is listened to any more. The robot's microphones stay warm.
+    fn rest(&mut self) {
+        (self.mic, self.gate, self.robot.gate, self.direction, self.over_speech) = (Mic::Off, Gate::default(), Gate::default(), None, false);
     }
 
     /// Ends the utterance under way as what it was heard as: what the open microphone heard of a room is no word
@@ -1007,9 +1104,11 @@ impl Ears {
             session.cancel();
         }
         self.generation += 1;
-        self.fed = 0;
+        (self.fed, self.early) = (0, 0);
         self.gate.before.clear();
         self.robot.gate.before.clear();
+        self.robot.kept.count = 0;
+        self.robot.mono.clear();
         self.recording.clear();
         self.clips.clear();
         (self.direction, self.over_speech) = (None, false);
@@ -1034,11 +1133,11 @@ impl Ears {
     /// is left for the next one.
     fn await_final(&mut self, utterance: Option<u64>) {
         let over_speech = std::mem::take(&mut self.over_speech);
-        let (fed, pcm) = (std::mem::take(&mut self.fed), std::mem::take(&mut self.recording));
+        let (fed, pcm) = (std::mem::take(&mut self.fed).saturating_sub(std::mem::take(&mut self.early)), std::mem::take(&mut self.recording));
         let Some(utterance) = utterance.filter(|_| fed >= STT_SAMPLE_RATE as usize / 4) else { return };
         self.awaited.push(utterance);
         let source = match self.mic {
-            Mic::Open if self.robot.carries => Source::Robot,
+            Mic::Open if self.through_robot => Source::Robot,
             Mic::Open => Source::Room,
             _ => Source::Key,
         };
@@ -1047,11 +1146,11 @@ impl Ears {
 
     /// Passes on what the microphone heard since the last time.
     fn listen(&mut self) {
-        if self.robot.fed.is_some() && !self.robot_feeds() {
-            self.leave_robot();
-        }
-        // What the computer hears meanwhile waits in the ring, in case the robot sends no more.
-        if self.hears_through_robot() {
+        if self.through_robot {
+            if self.robot.fed.is_some() && !self.robot_feeds() {
+                self.robot.fed = None;
+                self.cut_robot();
+            }
             return;
         }
         let Some(ring) = self.ring.clone() else { return };
@@ -1060,7 +1159,7 @@ impl Ears {
             ring.pop_slice(&mut block);
             let gated = if self.mic == Mic::Open {
                 let talked = self.gate.talks;
-                let gated = self.gate.pass(&block, &mut heard);
+                let gated = self.gate.pass(&block, rms(block.iter().copied()), [LOUD_RMS, QUIET_RMS], &mut heard);
                 if !talked && gated != Gated::Quiet {
                     (self.begun, self.over_speech) = (self.generation, self.speaks);
                 }
@@ -1075,23 +1174,19 @@ impl Ears {
                     self.fed = 0;
                 }
                 self.end();
-                // The next one is the robot's, if it listens.
-                if self.robot_feeds() {
-                    return;
-                }
             }
         }
         self.feed(heard);
     }
 
-    fn robot_feeds(&self) -> bool {
+    /// The robot's microphones send sound.
+    pub fn robot_feeds(&self) -> bool {
         self.robot.fed.is_some_and(|at| at.elapsed() <= ROBOT_GONE)
     }
 
-    /// Whether the robot's microphones are the ones that count now: always while they send sound, but for the end
-    /// of an utterance that the computer's open one heard before. One mouth, two microphones.
-    pub fn hears_through_robot(&self) -> bool {
-        self.robot_feeds() && !self.gate.talks
+    /// Somebody is to be listened to, and the robot sends no sound: no other microphone takes its place.
+    pub fn lacks_sound(&self) -> bool {
+        self.through_robot && self.mic != Mic::Off && !self.robot_feeds()
     }
 
     fn feed(&mut self, heard: Vec<f32>) {
@@ -1106,85 +1201,96 @@ impl Ears {
         }
     }
 
-    /// Takes what the robot's microphones heard, interleaved at 16 kHz. While they send sound they come before the
-    /// computer's. Where two hear somebody talk to an open microphone, they tell from where. `at` is when it came from the robot:
-    /// what it heard of the duck itself is nobody else, however late it is looked at.
+    /// Takes what the robot's microphones heard, interleaved at 16 kHz. While nobody is to be listened to, only the
+    /// last moment of it is kept. Where two hear somebody talk while the microphone is open, they tell from where.
+    /// `at` is when it came from the robot: what it heard of the duck itself is nobody else, however late it is
+    /// looked at.
     pub fn feed_robot_pcm(&mut self, pcm: &[i16], channels: u8, at: Instant) {
+        if !self.through_robot {
+            return;
+        }
         // It comes in order.
         while self.robot_deaf.front().is_some_and(|(_, until)| *until <= at) {
             self.robot_deaf.pop_front();
         }
-        if self.mic == Mic::Off || self.robot_deaf.front().is_some_and(|(from, _)| *from <= at) {
-            self.leave_robot();
-            return;
-        }
         self.robot.fed = Some(Instant::now());
-        let start = self.robot.mono.len();
+        let RobotEar { dc, mono, sides, .. } = &mut self.robot;
         match channels {
-            1 => self.robot.mono.extend(from_robot(pcm)),
+            1 => mono.extend(from_robot(pcm).map(|v| dc[0].step(v))),
             2 => {
                 for pair in pcm.as_chunks::<2>().0 {
                     let [left, right] = pair.map(|v| f32::from(v) / 32768.);
-                    self.robot.mono.push((left + right) * 0.5);
-                    self.robot.sides[0].push(left);
-                    self.robot.sides[1].push(right);
+                    let (left, right) = (dc[0].step(left), dc[1].step(right));
+                    mono.push((left + right) * 0.5);
+                    sides[0].push(left);
+                    sides[1].push(right);
                 }
-                let over = self.robot.sides[0].len().saturating_sub(DOA_MAX_FRAME);
-                self.robot.sides.iter_mut().for_each(|side| _ = side.drain(..over));
+                let over = sides[0].len().saturating_sub(DOA_MAX_FRAME);
+                sides.iter_mut().for_each(|side| _ = side.drain(..over));
             }
             _ => return,
         }
-        if self.robot.mono.len() > start {
-            let added = &self.robot.mono[start..];
-            self.robot.meter.hear(rms(added.iter().copied()), added.len() as f32 / STT_SAMPLE_RATE as f32);
+        if self.robot_deaf.front().is_some_and(|(from, _)| *from <= at) {
+            return self.cut_robot();
         }
-        if self.hears_through_robot() {
-            // The computer heard the same.
-            self.drain();
-        }
-        let (mono, mut heard) = (std::mem::take(&mut self.robot.mono), Vec::new());
-        if self.mic == Mic::Held {
-            return self.feed(mono);
-        }
-        let (blocks, rest) = mono.as_chunks::<BLOCK>();
+        // Taken out and put back: its room is used again.
+        let (mut mono, mut heard) = (std::mem::take(&mut self.robot.mono), Vec::new());
+        let (blocks, rest) = mono.as_chunks_mut::<BLOCK>();
         for block in blocks {
-            let talked = self.robot.gate.talks;
-            let gated = self.robot.gate.pass(block, &mut heard);
-            if !talked && gated != Gated::Quiet {
-                (self.robot.carries, self.robot.blocks, self.robot.is_placed) = (!self.gate.talks, 0, false);
-                if self.robot.carries {
-                    (self.begun, self.over_speech) = (self.generation, false);
-                }
-            }
-            self.robot.blocks = self.robot.blocks.wrapping_add(1);
-            // In a pause it is the room that would be placed.
-            let is_voice = gated == Gated::Talk && self.robot.gate.quiet == 0;
-            if is_voice && channels == 2 && self.robot.blocks % DIRECTION_EVERY == 0 {
-                let [left, right] = &self.robot.sides;
-                if let Some(from) = estimate_azimuth_rad(left, right, STT_SAMPLE_RATE, ROBOT_MICS_M).filter(|from| from.confidence >= SURE) {
-                    let is_onset = !std::mem::replace(&mut self.robot.is_placed, true) || self.direction.is_some_and(|direction| direction.is_onset);
-                    // The duck counts to its left.
-                    self.direction = Some(Direction { left: -from.azimuth_rad, is_onset });
-                }
-            }
-            if !self.robot.carries {
-                heard.clear();
-            } else if matches!(gated, Gated::End | Gated::Noise) {
-                self.feed(std::mem::take(&mut heard));
-                if gated == Gated::Noise {
-                    self.fed = 0;
-                }
-                self.end();
-                self.robot.carries = false;
-            }
+            self.hear_robot(block, channels, &mut heard);
         }
-        self.robot.mono.extend_from_slice(rest);
+        let rest = rest.len();
+        mono.drain(..mono.len() - rest);
+        self.robot.mono = mono;
         self.feed(heard);
     }
 
+    /// Takes the next block of the robot's sound. What belongs to an utterance goes to `heard`.
+    fn hear_robot(&mut self, block: &mut [f32; BLOCK], channels: u8, heard: &mut Vec<f32>) {
+        let (loud, bars) = self.robot.level.step(block);
+        self.robot.meter.hear(rms(block.iter().copied()), BLOCK as f32 / STT_SAMPLE_RATE as f32);
+        match self.mic {
+            Mic::Off => return self.robot.kept.push(block),
+            Mic::Held => return heard.extend_from_slice(block),
+            Mic::Open => {}
+        }
+        let talked = self.robot.gate.talks;
+        let gated = self.robot.gate.pass(block, loud, bars, heard);
+        if gated == Gated::Quiet {
+            // The key may be pressed next.
+            return self.robot.kept.push(block);
+        }
+        self.robot.kept.count = 0;
+        if !talked {
+            (self.robot.blocks, self.robot.is_placed) = (0, false);
+            (self.begun, self.over_speech) = (self.generation, false);
+        }
+        self.robot.blocks = self.robot.blocks.wrapping_add(1);
+        // In a pause it is the room that would be placed.
+        let is_voice = gated == Gated::Talk && self.robot.gate.quiet == 0;
+        if is_voice && channels == 2 && self.robot.blocks % DIRECTION_EVERY == 0 {
+            let [left, right] = &self.robot.sides;
+            if let Some(from) = estimate_azimuth_rad(left, right, STT_SAMPLE_RATE, ROBOT_MICS_M).filter(|from| from.confidence >= SURE) {
+                let is_onset = !std::mem::replace(&mut self.robot.is_placed, true) || self.direction.is_some_and(|direction| direction.is_onset);
+                // The duck counts to its left.
+                self.direction = Some(Direction { left: -from.azimuth_rad, is_onset });
+            }
+        }
+        if matches!(gated, Gated::End | Gated::Noise) {
+            self.feed(std::mem::take(heard));
+            if gated == Gated::Noise {
+                self.fed = 0;
+            }
+            self.end();
+        }
+    }
+
     /// The robot makes a sound of its own for that long from now: what its microphones hear is nobody else, and
-    /// comes from nowhere.
+    /// comes from nowhere. Not while the key is held: the duck was told to fall silent, and whoever holds it talks.
     pub fn deafen_robot(&mut self, for_duration: Duration) {
+        if self.mic == Mic::Held {
+            return;
+        }
         let now = Instant::now();
         let until = now + for_duration;
         // One that says nothing takes none of them away.
@@ -1205,14 +1311,21 @@ impl Ears {
         }
     }
 
-    /// What the robot heard so far of an utterance is its own voice, or nobody listens, or it is gone: the
-    /// computer's microphone counts again.
-    pub fn leave_robot(&mut self) {
-        let drop = self.robot.carries && self.fed > 0;
-        (self.robot, self.direction) = (RobotEar::default(), None);
+    /// What the robot heard so far to the open microphone is its own voice, or the rest of it is missing. Under a held
+    /// key the sentence goes on with what comes next.
+    fn cut_robot(&mut self) {
+        let drop = self.mic == Mic::Open && self.fed > 0;
+        self.robot.cut();
+        self.direction = None;
         if drop {
             self.forget();
         }
+    }
+
+    /// The robot is gone, or another one.
+    pub fn leave_robot(&mut self) {
+        self.cut_robot();
+        self.robot = RobotEar::default();
     }
 
     /// Where somebody talks now, once. Ask in every frame: an old one is of a head that was turned otherwise.
@@ -1253,7 +1366,7 @@ impl Ears {
                 self.session = None;
                 self.awaited.clear();
                 self.clips.clear();
-                if !std::mem::replace(&mut self.small_failed, true) && self.mic != Mic::Off {
+                if !std::mem::replace(&mut self.small_failed, true) && (self.mic != Mic::Off || self.through_robot) {
                     log!("duck: the small speech model does not work here: {why}");
                     self.look_for_engine();
                     return None;
@@ -1266,8 +1379,8 @@ impl Ears {
     }
 
     /// Goes on listening. Returns what was understood since the last time, each text with its own sound. While
-    /// the duck speaks an open microphone hears nothing else, unless `may_interrupt`: then the computer's still
-    /// hears a stop, see [`Clip::over_speech`].
+    /// the duck speaks an open microphone hears nothing else, unless `may_interrupt`: then the computer's, which
+    /// takes out its own loudspeaker, still hears a stop, see [`Clip::over_speech`].
     pub fn tick(&mut self, speaking: bool, may_interrupt: bool) -> Vec<Utterance> {
         self.speaks = speaking;
         if speaking {
@@ -1293,7 +1406,7 @@ impl Ears {
 
     /// How loud the microphone hears it now, while it is open.
     pub fn loudness(&self) -> Option<f32> {
-        (self.mic != Mic::Off).then(|| if self.hears_through_robot() { self.robot.meter.rms() } else { self.meter.rms() })
+        (self.mic != Mic::Off).then(|| if self.through_robot { self.robot.meter.rms() } else { self.meter.rms() })
     }
 
     /// Whether someone is talking to it just now: known within a block of sound, long before the words.
@@ -1429,7 +1542,7 @@ mod tests {
     #[test]
     fn a_pause_ends_an_utterance_and_a_click_is_none() {
         let (mut gate, mut out) = (Gate::default(), vec![]);
-        let mut hear = |level: f32, blocks: usize, out: &mut Vec<f32>| (0..blocks).map(|_| gate.pass(&[level; BLOCK], out)).last().unwrap();
+        let mut hear = |level: f32, blocks: usize, out: &mut Vec<f32>| (0..blocks).map(|_| gate.pass(&[level; BLOCK], level, [LOUD_RMS, QUIET_RMS], out)).last().unwrap();
         assert_eq!((hear(0.001, 100, &mut out), out.len()), (Gated::Quiet, 0));
         assert_eq!(hear(0.1, 50, &mut out), Gated::Talk);
         assert_eq!(out.len(), (BEFORE_BLOCKS + 50) * BLOCK, "with a little from before");
@@ -1824,6 +1937,10 @@ mod tests {
         assert!(mouth.primed.coming.is_empty() && mouth.primed.has(&QuickReply::Yes) && !mouth.primed.has(&QuickReply::YesTo("Bob".into())));
     }
 
+    fn robot_ears(mic: Mic) -> Ears {
+        Ears { mic, through_robot: true, ..Ears::default() }
+    }
+
     /// Noise from the side of `lag` samples: positive reaches the left microphone first.
     fn robot_hears(ears: &mut Ears, lag: isize, blocks: usize) {
         let mut state = 1u32;
@@ -1839,7 +1956,7 @@ mod tests {
     #[test]
     fn the_robot_hears_from_where_it_is_called_but_never_itself() {
         for (lag, side) in [(1, 1.), (-1, -1.)] {
-            let mut ears = Ears { mic: Mic::Open, ..Ears::default() };
+            let mut ears = robot_ears(Mic::Open);
             robot_hears(&mut ears, lag, 8);
             let from = ears.take_direction().expect("a direction");
             assert!(from.is_onset && from.left * side > 0.3 && from.left.abs() < 1.6, "{from:?}");
@@ -1856,14 +1973,14 @@ mod tests {
             robot_hears(&mut ears, lag, 8);
             assert_eq!((ears.fed, ears.take_direction(), ears.robot.gate.talks), (0, None, false));
         }
-        let mut ears = Ears::default();
+        let mut ears = robot_ears(Mic::Off);
         robot_hears(&mut ears, 1, 8);
         assert_eq!((ears.fed, ears.take_direction()), (0, None), "it listens only where the operator lets it");
     }
 
     #[test]
     fn a_sound_that_the_robot_makes_itself_comes_from_nowhere() {
-        let mut ears = Ears { mic: Mic::Open, ..Ears::default() };
+        let mut ears = robot_ears(Mic::Open);
         ears.deafen_robot(ROBOT_QUACKS);
         // A shorter one does not end it sooner.
         ears.deafen_robot(Duration::ZERO);
@@ -1878,7 +1995,7 @@ mod tests {
     fn the_robot_hears_a_reply_of_this_computer_alone_and_takes_it_for_nobody_however_late() {
         let (mut brain, _script, _, mut voice) = super::super::tests::brain();
         let wake: WakeHook = Arc::new(|| {});
-        brain.ears.mic = Mic::Open;
+        (brain.ears.mic, brain.ears.through_robot) = (Mic::Open, true);
         brain.mouth.primed.ready = vec![made(QuickReply::Yes)];
         brain.cover_own_voice(false, Some(&voice));
         assert!(brain.ears.robot_deaf.is_empty(), "nothing was said");
@@ -1906,7 +2023,7 @@ mod tests {
     #[test]
     fn a_long_reply_of_this_computer_is_covered_to_its_end_though_the_screen_stands_still() {
         let (mut brain, _script, _, mut voice) = super::super::tests::brain();
-        brain.ears.mic = Mic::Open;
+        (brain.ears.mic, brain.ears.through_robot) = (Mic::Open, true);
         // Five seconds, of which two find room with the loudspeaker.
         brain.mouth.play(vec![0.4; 5 * SPEECH_RATE as usize]);
         brain.mouth.hand_over(&mut voice);
@@ -1958,97 +2075,129 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_robot_that_falls_silent_leaves_the_word_to_the_computers_microphone() {
-        let ring = Arc::new(MicRing::new());
-        let mut ears = Ears { mic: Mic::Open, ring: Some(ring.clone()), ..Ears::default() };
-        robot_hears(&mut ears, 0, 8);
-        assert!(ears.robot.carries);
-        ears.robot.fed = Instant::now().checked_sub(ROBOT_GONE * 2);
-        ears.tick(false, false);
-        assert!(!ears.robot.carries && ears.fed == 0);
-        (0..8 * BLOCK).for_each(|_| _ = ring.push(0.1));
-        ears.tick(false, false);
-        assert_eq!(ears.fed, 8 * BLOCK);
+    /// An engine that hears nothing, in the place of one that would be looked for.
+    fn deaf_engine() -> Option<SttSession> {
+        Some(SttSession::start(SttConfig { engine: SttEngine::Moonshine, hubs: vec!["none".into()], reach: SpeechReach::Local, ..SttConfig::default() }))
     }
 
     #[test]
-    fn the_robots_microphones_come_before_the_computers_while_they_send_sound() {
-        for mic in [Mic::Held, Mic::Open] {
-            let ring = Arc::new(MicRing::new());
-            let mut ears = Ears { mic, ring: Some(ring.clone()), ..Ears::default() };
-            let computer_hears = |ears: &mut Ears, level: f32, blocks: usize| {
-                (0..blocks * BLOCK).for_each(|_| _ = ring.push(level));
-                ears.tick(false, false);
-            };
-            // It sends sound, and nobody talks near it.
-            ears.feed_robot_pcm(&[0; 2 * BLOCK], 1, Instant::now());
-            let quiet = ears.fed;
-            assert_eq!(quiet, if mic == Mic::Held { 2 * BLOCK } else { 0 }, "a held key passes everything on");
-            computer_hears(&mut ears, 0.1, 10);
-            assert!(ears.fed == quiet && ears.hears_through_robot(), "{mic:?}");
+    fn while_a_robot_is_linked_the_computers_microphone_stays_closed() {
+        let (mut cx, wake) = (Cx::new(Box::new(|_, _| {})), Arc::new(|| {}) as WakeHook);
+        let mut ears = Ears { session: deaf_engine(), ..Ears::default() };
+        ears.set_device(&mut cx, Some(AudioDeviceId(LiveId(1))));
+        ears.listen_through(&mut cx, true, &wake);
+        let is_closed = |ears: &Ears| ears.ring.is_none() && ears.permission.is_none() && !ears.live.load(Ordering::Relaxed);
+        for mic in [Mic::Held, Mic::Open, Mic::Held] {
+            // Not before its first sound either.
+            ears.robot.fed = None;
+            ears.open(&mut cx, mic, &wake);
+            ears.listen();
+            assert!(is_closed(&ears) && ears.lacks_sound() && ears.fed == 0, "{mic:?}");
             robot_hears(&mut ears, 0, 8);
+            assert!(is_closed(&ears) && !ears.lacks_sound() && ears.fed >= 7 * BLOCK, "{mic:?}");
+            // It hears itself, or its sound stays away for long: nothing else takes its place. Under a held key the
+            // sentence goes on; of one to an open microphone the beginning is gone, so the rest is not heard either.
             let fed = ears.fed;
-            assert!(fed >= quiet + 7 * BLOCK && ring.available() == 0, "{mic:?}: {fed}");
-            computer_hears(&mut ears, 0.1, 8);
-            assert_eq!(ears.fed, fed, "{mic:?}: not twice");
-            // It falls silent. Under a held key the sentence goes on with what the computer heard since. Of one to an
-            // open microphone the beginning is gone, so the rest is not heard either.
-            ears.robot.fed = Instant::now().checked_sub(ROBOT_GONE * 2);
-            computer_hears(&mut ears, 0.1, 2);
-            assert!(!ears.hears_through_robot());
-            assert_eq!(ears.fed, if mic == Mic::Held { fed + 10 * BLOCK } else { 0 }, "{mic:?}");
-            // After a pause the computer's hears either way.
-            computer_hears(&mut ears, 0., PAUSE_BLOCKS);
-            let before = ears.fed;
-            computer_hears(&mut ears, 0.1, 20);
-            assert!(ears.fed >= before + 20 * BLOCK, "{mic:?}");
+            for is_lost in [false, true] {
+                if is_lost {
+                    ears.robot.fed = Instant::now().checked_sub(ROBOT_GONE * 2);
+                } else {
+                    ears.robot_deaf = [(Instant::now(), Instant::now() + ROBOT_LATE)].into();
+                    robot_hears(&mut ears, 0, 2);
+                    ears.robot_deaf.clear();
+                }
+                ears.listen();
+                assert_eq!((is_closed(&ears), ears.fed), (true, if mic == Mic::Held { fed } else { 0 }), "{mic:?}");
+            }
         }
+        ears.release(&mut cx);
+        assert!(is_closed(&ears) && ears.mic == Mic::Off);
     }
 
     #[test]
-    fn the_robot_takes_over_from_an_utterance_that_the_computer_heard_to_its_end() {
-        let ring = Arc::new(MicRing::new());
-        let mut ears = Ears { mic: Mic::Open, ring: Some(ring.clone()), ..Ears::default() };
-        let computer_hears = |ears: &mut Ears, level: f32| {
-            (0..SHORT_PAUSE * BLOCK).for_each(|_| _ = ring.push(level));
-            ears.tick(false, false);
-        };
-        computer_hears(&mut ears, 0.1);
-        robot_hears(&mut ears, 0, 8);
-        assert!(ears.fed == SHORT_PAUSE * BLOCK && !ears.hears_through_robot());
-        computer_hears(&mut ears, 0.);
-        assert!(ears.fed == 0 && ears.hears_through_robot());
-        // The robot's late tail of that same utterance is ignored, not sent as a second one.
-        robot_hears(&mut ears, 0, 4);
-        assert!(!ears.robot.carries && ears.fed == 0);
-        ears.feed_robot_pcm(&vec![0; SHORT_PAUSE * BLOCK], 1, Instant::now());
-        assert!(!ears.robot.gate.talks && ears.fed == 0);
-        // The next utterance after the pause is the robot's, and loudness follows its microphones.
-        robot_hears(&mut ears, 0, 8);
-        assert!(ears.robot.carries && ears.fed >= 7 * BLOCK && ears.loudness().is_some_and(|v| v > 0.01));
-    }
-
-    #[test]
-    fn deafening_the_robot_mid_utterance_drops_its_tail_on_the_computers_microphone_too() {
-        let ring = Arc::new(MicRing::new());
-        let mut ears = Ears { mic: Mic::Open, ring: Some(ring.clone()), ..Ears::default() };
-        robot_hears(&mut ears, 0, 8);
-        assert!(ears.robot.carries && ears.hears_through_robot() && ears.fed >= 7 * BLOCK);
-        // Ongoing speech waits in the computer's ring while the robot suddenly deafens itself.
-        (0..8 * BLOCK).for_each(|_| _ = ring.push(0.1));
-        ears.deafen_robot(Duration::from_secs(1));
-        ears.feed_robot_pcm(&[0; 2 * BLOCK], 1, Instant::now());
-        assert!(!ears.hears_through_robot() && ears.fed == 0);
-        // The rest of the cut-off utterance on the computer's microphone is dropped until a pause.
-        (0..8 * BLOCK).for_each(|_| _ = ring.push(0.1));
-        ears.tick(false, false);
+    fn what_the_robot_heard_just_before_the_key_was_pressed_is_the_beginning_of_the_word() {
+        // One listened all the time, the other from some moment on, in the middle of a block.
+        let (mut always, mut ears) = (robot_ears(Mic::Held), robot_ears(Mic::Off));
+        let pcm: Vec<i16> = (0..60 * BLOCK as i32).map(|i| ((i * 7_919) % 1_200 - 600 + 300) as i16).collect();
+        let (before, after) = pcm.split_at(30 * BLOCK + 100);
+        let hear = |ears: &mut Ears, pcm: &[i16]| pcm.chunks(271).for_each(|part| ears.feed_robot_pcm(part, 1, Instant::now()));
+        hear(&mut always, &pcm);
+        hear(&mut ears, &before[..20 * BLOCK]);
+        // While nobody listens it costs nothing, and nothing of it is passed on.
+        assert_eq!(measured(|| hear(&mut ears, &before[20 * BLOCK..])), 0);
+        assert!(ears.fed == 0 && ears.recording.is_empty());
+        ears.begin(Mic::Held);
+        assert_eq!((ears.fed, KEPT_BLOCKS * BLOCK * 1000 / STT_SAMPLE_RATE as usize), (KEPT_BLOCKS * BLOCK, 200), "at once");
+        hear(&mut ears, after);
+        assert!(ears.recording.len() == 40 * BLOCK && always.recording.ends_with(&ears.recording), "no sample is lost, and none comes twice");
+        // Let go and pressed again: its microphones are still warm, and only what came since is from before.
+        ears.hand_in();
+        ears.rest();
+        assert!(ears.robot_feeds() && ears.fed == 0 && ears.recording.is_empty());
+        hear(&mut ears, &pcm[..3 * BLOCK]);
+        ears.begin(Mic::Held);
+        assert_eq!(ears.fed, 3 * BLOCK);
+        // A tap of the key is none the longer for it.
+        ears.session = deaf_engine();
+        ears.hand_in();
+        assert!(!ears.awaits() && ears.fed == 0 && ears.early == 0);
+        // The open microphone has it too, and a key pressed then, and the open one again after that.
+        ears.rest();
+        for (mic, from_before) in [(Mic::Open, 0), (Mic::Held, 4), (Mic::Open, 0)] {
+            ears.feed_robot_pcm(&[300; 4 * BLOCK], 1, Instant::now());
+            ears.hand_in();
+            ears.rest();
+            ears.begin(mic);
+            assert_eq!(ears.fed, from_before * BLOCK, "{mic:?}");
+        }
+        // What is thrown away does not come back as a beginning.
+        ears.rest();
+        hear(&mut ears, &pcm);
+        ears.forget();
+        ears.begin(Mic::Held);
         assert_eq!(ears.fed, 0);
-        (0..PAUSE_BLOCKS * BLOCK).for_each(|_| _ = ring.push(0.));
-        ears.tick(false, false);
-        (0..8 * BLOCK).for_each(|_| _ = ring.push(0.1));
-        ears.tick(false, false);
-        assert!(ears.fed >= 8 * BLOCK);
+    }
+
+    #[test]
+    fn a_pressed_key_listens_at_once_though_the_robot_just_spoke() {
+        let (mut ears, now, ms) = (robot_ears(Mic::Off), Instant::now(), Duration::from_millis(1));
+        let loud: Vec<i16> = (0..8 * BLOCK as i32).map(|i| if i % 7 < 3 { 4_000 } else { -3_000 }).collect();
+        ears.deafen_robot(Duration::from_secs(5));
+        ears.feed_robot_pcm(&loud, 1, now + ms);
+        ears.begin(Mic::Held);
+        assert_eq!(ears.fed, 0, "its own voice is no beginning");
+        // It still says so for a moment, and the last of it rings.
+        ears.tick(true, false);
+        ears.deafen_robot(ROBOT_LATE);
+        ears.feed_robot_pcm(&loud, 1, now + ms);
+        assert_eq!(ears.fed, 0);
+        ears.feed_robot_pcm(&loud, 1, Instant::now() + ROBOT_RINGS);
+        assert_eq!(ears.fed, 8 * BLOCK);
+        // Let go, it is not taken for somebody again.
+        ears.rest();
+        ears.tick(true, false);
+        assert!(ears.robot_deaf.back().is_some_and(|(_, until)| *until > Instant::now() + ROBOT_RINGS));
+    }
+
+    #[test]
+    fn a_quiet_voice_near_the_robot_is_an_utterance_and_its_fans_are_none() {
+        let mut ears = robot_ears(Mic::Open);
+        let mut state = 1u32;
+        let mut hear = |ears: &mut Ears, most: i32, blocks: usize| {
+            let pcm: Vec<i16> = (0..blocks * BLOCK).map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                ((state >> 16) as i32 % (2 * most + 1) - most + 300) as i16
+            }).collect();
+            ears.feed_robot_pcm(&pcm, 1, Instant::now());
+        };
+        hear(&mut ears, 168, 250);
+        assert!(ears.fed == 0 && !ears.hears());
+        hear(&mut ears, 600, 20);
+        assert!(ears.hears() && ears.fed >= 20 * BLOCK);
+        let said = &ears.recording[ears.recording.len() - 10 * BLOCK..];
+        assert!(rms(said.iter().copied()) > 0.08 && said.iter().all(|v| v.abs() <= 1.));
+        hear(&mut ears, 168, SHORT_PAUSE);
+        assert!(!ears.hears() && ears.fed == 0, "it is over");
     }
 
     #[test]
@@ -2074,7 +2223,7 @@ mod tests {
             (duck.source, duck.session) = (DuckSource::LiveLink, 1);
             brain.follow(&duck, None);
             brain.companion.idle = crate::companion::host::Idle::HeadOnly;
-            brain.ears.mic = Mic::Open;
+            (brain.ears.mic, brain.ears.through_robot) = (Mic::Open, true);
             let mut yaw = 0f32;
             for frame in 0..90 {
                 robot_hears(&mut brain.ears, lag, 2);
@@ -2090,25 +2239,6 @@ mod tests {
             assert!(yaw * side > 0.1, "{yaw} for a voice at {side}");
             assert!(script.told().is_empty() && !brain.is_busy() && !brain.talk.is_awake(), "nobody called it");
         }
-    }
-
-    #[test]
-    fn one_voice_in_two_microphones_is_one_utterance() {
-        let ring = Arc::new(MicRing::new());
-        let mut ears = Ears { mic: Mic::Open, ring: Some(ring.clone()), ..Ears::default() };
-        robot_hears(&mut ears, 0, 6);
-        let fed = ears.fed;
-        assert!(fed >= 5 * BLOCK);
-        (0..6 * BLOCK).for_each(|_| _ = ring.push(0.1));
-        ears.tick(false, false);
-        assert_eq!(ears.fed, fed, "the computer hears the same");
-        let ring = Arc::new(MicRing::new());
-        let mut ears = Ears { mic: Mic::Open, ring: Some(ring.clone()), ..Ears::default() };
-        (0..6 * BLOCK).for_each(|_| _ = ring.push(0.1));
-        ears.tick(false, false);
-        robot_hears(&mut ears, 1, 8);
-        assert_eq!(ears.fed, 6 * BLOCK);
-        assert!(ears.take_direction().is_some(), "but it turns to where the robot hears it");
     }
 
     #[test]

@@ -10,8 +10,10 @@ fn mind() -> Mind {
     Mind::new(std::env::temp_dir().join(format!("duck-mind-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))))
 }
 
+/// Of the agent `a`, unless they name another one.
 fn args(of: &[(&str, &str)]) -> Args {
-    of.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect()
+    let name = Some(&("agent", "a")).filter(|_| of.iter().all(|(key, _)| *key != "agent"));
+    of.iter().chain(name).map(|(key, value)| (key.to_string(), value.to_string())).collect()
 }
 
 fn duck() -> DuckSnapshot {
@@ -56,7 +58,7 @@ fn nothing_is_told_or_done_until_the_operator_lets_an_agent_in() {
     let refused: Answer = Err(NOT_ENABLED.into());
     for mode in [MindMode::default(), MindMode::LocalDeep26B] {
         mind.choose(mode, 0.);
-        assert_eq!((mind.perceive_now(vec![], 1.), mind.act(args(&[("op", "stop")]), 1.), mind.event_now(vec![], 1.)), (refused.clone(), refused.clone(), refused.clone()));
+        assert_eq!((mind.perceive_now(args(&[]), 1.), mind.act(args(&[("op", "stop")]), 1.), mind.event_now(args(&[]), 1.)), (refused.clone(), refused.clone(), refused.clone()));
         for tool in ["perceive", "act", "wait_event"] {
             mind.ask("1", tool, args(&[("op", "stop")][..usize::from(tool == "act")]), 1.);
         }
@@ -149,7 +151,7 @@ fn a_request_for_an_event_holds_nobody_up_and_is_answered_when_it_comes() {
     assert!(answers[0].0 == "b" && read(&answers[0].1).get("event") == Some(&Value::Null));
     // Who was let go hears so, and who has left is not answered.
     for id in ["c", "d"] {
-        mind.ask(id, "wait_event", vec![], 7.);
+        mind.ask(id, "wait_event", args(&[]), 7.);
     }
     mind.forget_call("c");
     mind.choose(MindMode::LocalFast, 7.);
@@ -177,14 +179,14 @@ fn a_picture_is_taken_only_for_an_agent_that_asks_and_is_gone_with_it() {
     assert_eq!(path(&read(&mind.perceive_now(args(&[("include_image", "false")]), 1.))), None);
     assert!(!mind.wants_picture());
     // At once there is none; it comes with the next answer, and is no older than the first request.
-    assert_eq!(path(&read(&mind.perceive_now(vec![], 1.))), None);
+    assert_eq!(path(&read(&mind.perceive_now(args(&[]), 1.))), None);
     take_picture(&mut mind);
-    let first = path(&read(&mind.perceive_now(vec![], 2.))).unwrap();
+    let first = path(&read(&mind.perceive_now(args(&[]), 2.))).unwrap();
     assert!(first.is_file());
     #[cfg(unix)]
     assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&first).unwrap().permissions()) & 0o777, 0o600);
     // A request that waits gets a new one.
-    mind.ask("a", "perceive", vec![], 3.);
+    mind.ask("a", "perceive", args(&[]), 3.);
     mind.answer_waiting(3.);
     assert!(mind.take_answers().is_empty());
     take_picture(&mut mind);
@@ -194,13 +196,13 @@ fn a_picture_is_taken_only_for_an_agent_that_asks_and_is_gone_with_it() {
     // Vision is switched off: the pictures go, and none is taken.
     mind.let_see(false);
     assert!(!first.exists() && !second.exists());
-    assert!(path(&read(&mind.perceive_now(vec![], 4.))).is_none() && !mind.wants_picture());
+    assert!(path(&read(&mind.perceive_now(args(&[]), 4.))).is_none() && !mind.wants_picture());
     mind.let_see(true);
-    mind.perceive_now(vec![], 5.).unwrap();
+    mind.perceive_now(args(&[]), 5.).unwrap();
     take_picture(&mut mind);
     let third = mind.frame.clone().unwrap().path;
     // One is under way when the agent goes.
-    mind.ask("b", "perceive", vec![], 6.);
+    mind.ask("b", "perceive", args(&[]), 6.);
     mind.answer_waiting(6.);
     mind.picture_is_coming();
     mind.choose(MindMode::LocalFast, 6.);
@@ -238,4 +240,80 @@ fn events_keep_their_numbers_and_what_was_missed_is_told() {
     assert_eq!((mind.events.last, mind.events.after(0)), (last, None), "what one agent was told is not for the next");
     mind.events.push("estop", String::new(), None, 4.);
     assert_eq!(mind.events.tell(0, 4.).unwrap().get("missed"), Some(&Value::Int(0)));
+}
+
+#[test]
+fn an_agent_without_a_name_gets_nothing_and_one_that_leaves_makes_room() {
+    let mut mind = let_in();
+    let nameless = |mind: &mut Mind, at: f64| [vec![], args(&[("agent", " ")])].map(|args| (mind.perceive_now(args.clone(), at), mind.event_now(args, at)));
+    // Neither before somebody holds the duck nor after.
+    for at in [1., 2.] {
+        assert!(nameless(&mut mind, at).iter().all(|(a, b)| a == b && *a == Err(NAMELESS.into())));
+        assert!(mind.act(vec![("op".into(), "scan_room".into())], at).is_err() && !mind.is_acting());
+        assert!(act(&mut mind, &[("op", "speak"), ("text", "Hi")], at).is_ok());
+        mind.drop_skills("", at);
+    }
+    // It calls off one of two requests, and then the last one.
+    for id in ["1", "2"] {
+        mind.ask(id, "wait_event", args(&[]), 3.);
+    }
+    assert!(act(&mut mind, &[("op", "scan_room")], 3.).is_ok());
+    mind.hear("Stop!", None, true, 3.);
+    mind.forget_call("1");
+    mind.forget_call("unknown");
+    assert!(!mind.take_left() && mind.act(args(&[("op", "stop"), ("agent", "b")]), 4.).is_err());
+    mind.forget_call("2");
+    assert!(mind.take_left() && !mind.take_left() && !mind.is_acting() && mind.is_agent());
+    // The next one finds nothing of it, and has to keep to what was said all the same.
+    assert!(mind.perceive_now(args(&[("agent", "b"), ("include_image", "false")]), 4.).is_ok_and(|packet| packet.contains("\"heard\":[]")));
+    assert!(mind.act(args(&[("op", "scan_room"), ("agent", "b")]), 4.).unwrap().contains("just said stop"));
+    assert!(mind.perceive_now(args(&[]), 4.).is_err() && mind.events.after(0).is_none());
+}
+
+#[test]
+fn a_wish_that_was_forbidden_meanwhile_is_not_carried_out() {
+    let duck = duck();
+    let forbid: [fn(&mut Mind); 3] = [|mind| mind.let_walk(false), |mind| mind.hear("Stop!", None, true, 1.), |mind| mind.on_estop(1.)];
+    for forbid in forbid {
+        let mut mind = let_in();
+        publish(&mut mind, &now(1., &duck), &WorldSnapshot::default());
+        let (walk, speak) = (act(&mut mind, &[("op", "scan_room")], 1.).unwrap(), act(&mut mind, &[("op", "speak"), ("text", "Hi")], 1.).unwrap());
+        forbid(&mut mind);
+        assert_eq!(mind.take_orders(1.1).iter().map(|order| order.id as i64).collect::<Vec<_>>(), [speak]);
+        let blocked = mind.events.events.iter().find(|event| event.kind == "skill_blocked").unwrap();
+        assert!(blocked.skill == Some(walk as u64) && mind.running.len() == 1);
+    }
+    // All that was accepted is carried out, also when there is no room for more, and what came after a wish does not forbid it.
+    let mut mind = let_in();
+    assert!(act(&mut mind, &[("op", "look_at"), ("yaw_rad", "0.1")], 1.).is_ok());
+    (1..ORDERS).for_each(|_| assert!(act(&mut mind, &[("op", "scan_room")], 1.).is_ok()));
+    assert!(act(&mut mind, &[("op", "scan_room")], 1.).is_err());
+    assert_eq!(mind.take_orders(1.).len(), ORDERS);
+}
+
+#[test]
+fn a_picture_that_was_lost_before_says_nothing_of_a_later_one() {
+    let mut mind = let_in();
+    mind.ask("old", "perceive", args(&[]), 1.);
+    mind.answer_waiting(1.);
+    mind.picture_is_coming();
+    mind.ask("new", "perceive", args(&[]), 2.);
+    mind.perceive_now(args(&[]), 2.).unwrap();
+    mind.lose_picture("the lens cap is on");
+    assert!(mind.perceive_now(args(&[]), 2.1).unwrap().contains("being taken"));
+    mind.answer_waiting(2.1);
+    let answers = mind.take_answers();
+    assert!(answers.len() == 1 && answers[0].0 == "old" && answers[0].1.as_ref().unwrap().contains("lens cap"), "{answers:?}");
+    take_picture(&mut mind);
+    mind.answer_waiting(2.2);
+    let answers = mind.take_answers();
+    assert!(answers.len() == 1 && answers[0].0 == "new" && answers[0].1.as_ref().unwrap().contains("frame_"), "{answers:?}");
+    // One of its own that is lost is told, in both ways.
+    mind.ask("last", "perceive", args(&[]), 3.);
+    mind.answer_waiting(3.);
+    mind.lose_picture("the lens cap is on");
+    mind.answer_waiting(3.1);
+    assert!(mind.take_answers()[0].1.as_ref().unwrap().contains("lens cap"));
+    mind.choose(MindMode::LocalFast, 4.);
+    std::fs::remove_dir(mind.ring.dir()).unwrap();
 }

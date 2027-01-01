@@ -78,6 +78,11 @@ fn open(path: &Path) -> std::io::Result<File> {
     Ok(file)
 }
 
+/// Whether it is a folder itself: what a link leads to is not ours to write to or to empty.
+pub fn is_folder(dir: &Path) -> bool {
+    std::fs::symlink_metadata(dir).is_ok_and(|seen| seen.is_dir())
+}
+
 /// `None` where there is no such file.
 pub fn read(dir: &Path, name: &str) -> Result<Option<Value>, String> {
     let file = match open(&dir.join(name)) {
@@ -98,7 +103,7 @@ pub fn save(dir: &Path, name: &str, text: &str) -> Result<(), String> {
     save_bytes(dir, name, text.as_bytes())
 }
 
-/// Writes the file beside the old one and then takes its place.
+/// Writes the file beside the old one and then takes its place. Not where a link stands for the folder.
 pub fn save_bytes(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
     let write = || {
         let (mut folder, mut options) = (DirBuilder::new(), OpenOptions::new());
@@ -110,7 +115,11 @@ pub fn save_bytes(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
             folder.mode(0o700);
             options.mode(0o600);
         }
+        // Through a link this makes nothing and touches nothing.
         folder.create(dir)?;
+        if !is_folder(dir) {
+            return Err(std::io::Error::other("its folder is no plain folder"));
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

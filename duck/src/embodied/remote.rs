@@ -15,7 +15,7 @@ use makepad_widgets::{Cx, Event};
 use std::time::Instant;
 
 /// What every request takes, and what those that perceive take besides.
-macro_rules! who { () => { r#""agent":{"type":"string","description":"your name; the first one to ask holds the duck until it stops asking for a minute"}"# } }
+macro_rules! who { () => { r#""agent":{"type":"string","description":"needed: a name of your own, the same one with every request. The first one to ask holds the duck until it asks for nothing for a minute or calls off the last request it waits for, and others are refused"}"# } }
 macro_rules! image { () => { r#""include_image":{"type":"boolean","description":"a fresh picture of the head camera, as the path of a PNG; true if left out"},"max_width":{"type":"integer","description":"its longest side in pixels; 640 if left out"},"annotate_sam":{"type":"boolean","description":"not available yet"}"# } }
 const PERCEIVE: &str = concat!(image!(), ",", who!());
 const WAIT: &str = concat!(r#""after_seq":{"type":"integer","description":"the last event you know, event_seq of elvis.perceive; the newest one if left out"},"timeout_ms":{"type":"integer","description":"15000 if left out, at most 50000"},"#, image!(), ",", who!());
@@ -42,7 +42,7 @@ const ABOUT: [(&str, &str, &str); 3] = [
 
 fn manifest() -> ServiceManifest {
     ABOUT.iter().fold(ServiceManifest::new("elvis", "Elvis", BRIEF), |manifest, (name, about, properties)| {
-        let (required, risk) = if *name == "act" { (r#""op""#, Risk::Act) } else { ("", Risk::Read) };
+        let (required, risk) = if *name == "act" { (r#""op","agent""#, Risk::Act) } else { (r#""agent""#, Risk::Read) };
         manifest.with_tool(ToolDef::new(*name, *about, format!(r#"{{"type":"object","properties":{{{properties}}},"required":[{required}],"additionalProperties":false}}"#), risk))
     })
 }
@@ -88,9 +88,9 @@ pub struct Remote {
 impl Remote {
     pub fn open(cx: &mut Cx, mind: SharedMind, clock: Instant) -> Self {
         cx.set_global(Door { mind: mind.clone(), clock });
-        register_app_query("elvis.perceive", "[include_image=] [max_width=] [agent=]", "the duck's state, with a picture of its head camera", |_| PERCEIVE, |cx, _, args| at_once(cx, |mind, at| mind.perceive_now(args.to_vec(), at)));
-        register_app_command("elvis.act", "op= ..", "has the duck do something: accepted, skill_id, refused_reason", |_| ACT, |cx, _, args| at_once(cx, |mind, at| mind.act(args.to_vec(), at)));
-        register_app_query("elvis.wait_event", "[after_seq=] [timeout_ms=]", "the next event with the duck's state, or pending", |_| WAIT, |cx, _, args| at_once(cx, |mind, at| mind.event_now(args.to_vec(), at)));
+        register_app_query("elvis.perceive", "agent= [include_image=] [max_width=]", "the duck's state, with a picture of its head camera", |_| PERCEIVE, |cx, _, args| at_once(cx, |mind, at| mind.perceive_now(args.to_vec(), at)));
+        register_app_command("elvis.act", "agent= op= ..", "has the duck do something: accepted, skill_id, refused_reason", |_| ACT, |cx, _, args| at_once(cx, |mind, at| mind.act(args.to_vec(), at)));
+        register_app_query("elvis.wait_event", "agent= [after_seq=] [timeout_ms=]", "the next event with the duck's state, or pending", |_| WAIT, |cx, _, args| at_once(cx, |mind, at| mind.event_now(args.to_vec(), at)));
         Self { port: AiServicePort::open(cx, manifest()), mind, clock }
     }
 

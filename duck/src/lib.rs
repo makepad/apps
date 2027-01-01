@@ -39,7 +39,6 @@ use ai::room::{Places, Room};
 use ai::voice::{Mic, ROBOT_QUACKS};
 use ai::Brain;
 use companion::host::Idle;
-use companion::play_modes::Play;
 use embodied::remote::Remote;
 use embodied::MindMode;
 use home::{Action, ElvisOrder, Home, HomeEvent, HomeOrder};
@@ -114,6 +113,8 @@ pub const LAMP_NAMES: [&str; 4] = ["Off", "White", "Amber", "Blue"];
 /// The lamp shines so while an agent from outside is the duck's mind: none of the operator's colours, and not so bright
 /// that it would colour what the duck sees.
 const MIND_LAMP: [u8; 3] = [110, 0, 74];
+/// Why a walk ends where the desk mode begins.
+const ONLY_HEAD: &str = "only its head may move now";
 /// How soon it is lit again where something else has changed it, s.
 const MIND_LAMP_EVERY: f64 = 1.;
 /// Without sound from the robot's microphone for this long, it is not open, s.
@@ -645,7 +646,8 @@ impl App {
         let (lamp, notice) = (self.shown.flashlight_rgb, self.shown.notice);
         match &mut self.own_lamp {
             None if is_agent => {
-                self.own_lamp = Some((lamp, at + MIND_LAMP_EVERY));
+                // A dance may have lit it in its own colours.
+                self.own_lamp = Some((self.ai.companion.give_lamp().unwrap_or(lamp), at + MIND_LAMP_EVERY));
                 self.pass(UiCmd::Flashlight(MIND_LAMP));
             }
             Some((own, _)) if !is_agent => {
@@ -653,8 +655,8 @@ impl App {
                 self.own_lamp = None;
                 self.pass(UiCmd::Flashlight(own));
             }
-            // It has none, or dances by its light.
-            Some((_, due)) if lamp != MIND_LAMP && at >= *due && notice != Notice::Refused(kind::FLASHLIGHT) && self.ai.companion.engine.playing() != Some(Play::Dance) => {
+            // It may have none.
+            Some((_, due)) if lamp != MIND_LAMP && at >= *due && notice != Notice::Refused(kind::FLASHLIGHT) => {
                 *due = at + MIND_LAMP_EVERY;
                 self.pass(UiCmd::Flashlight(MIND_LAMP));
             }
@@ -727,7 +729,7 @@ impl App {
         let shown = self.ducks.of(self.source).copied();
         if self.may.follow(self.ducks.session()) && self.source == DuckSource::LiveLink {
             self.ai.companion.idle = self.may.idle[self.source as usize];
-            self.ai.stop_walking();
+            self.ai.stop_walking(ONLY_HEAD);
         }
         match shown.filter(|snapshot| snapshot.step > 0) {
             // Without a link, or before its thread has published, a standing duck is shown, not what the
@@ -869,7 +871,7 @@ impl App {
         self.may.idle[self.source as usize] = idle;
         self.ai.companion.idle = idle;
         if self.ai.companion.is_docked() {
-            self.ai.stop_walking();
+            self.ai.stop_walking(ONLY_HEAD);
             self.pass(UiCmd::Drive(Stick::now([0.; 3], 0)));
         }
     }
@@ -1504,7 +1506,11 @@ impl MatchEvent for App {
         } else if clicked(cx, ids!(map)) {
             self.maps = !self.maps;
         } else if clicked(cx, ids!(click_go)) {
-            self.may.goes[self.source as usize] ^= true;
+            let goes = &mut self.may.goes[self.source as usize];
+            *goes ^= true;
+            if self.ai.let_walk(*goes) {
+                self.pass(UiCmd::Drive(Stick::now([0.; 3], 0)));
+            }
         } else if let Some(i) = tab(cx, ids!(idle)) {
             self.set_idle(Idle::ALL[i.min(2)]);
         } else if let Some(i) = tab(cx, ids!(mind)).or_else(|| tab(cx, ids!(ai_mind))) {

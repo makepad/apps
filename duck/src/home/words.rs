@@ -174,15 +174,22 @@ pub fn find(view: &HomeView, target: &str) -> Result<(Vec<usize>, String), Strin
     }
 }
 
+/// A [`plain`] name without the word for a light at its end.
+fn stem(name: &str) -> &str {
+    name.rsplit_once(' ').filter(|(_, last)| is_among(&LIGHTS, last)).map_or(name, |(rest, _)| rest)
+}
+
+/// What the duck's own lamp is called besides its name.
+const ELVIS: [&str; 4] = ["elvis", "duck", "elviss", "head"];
+
+/// Whether the words mean the duck's own lamp, for whoever may not switch it.
+pub fn is_elvis(target: &str) -> bool {
+    let name = plain(target);
+    name == "lamp" || stem(&name) == "face" || is_among(&ELVIS, stem(&name))
+}
+
 fn named(view: &HomeView, target: &str) -> Result<(Vec<usize>, String), String> {
     let name = plain(target);
-    let stem = |name: &str| {
-        let words: Vec<_> = name.split(' ').collect();
-        match words.split_last() {
-            Some((last, rest)) if !rest.is_empty() && is_among(&LIGHTS, last) => rest.join(" "),
-            _ => name.to_string(),
-        }
-    };
     if matches!(name.as_str(), "" | "all" | "everything" | "light" | "lights" | "all lights" | "all light" | "home" | "house") {
         let all = view.all_lights();
         return if all.is_empty() { Err(NO_LIGHTS.into()) } else { Ok((all, "Lights".into())) };
@@ -204,9 +211,9 @@ fn named(view: &HomeView, target: &str) -> Result<(Vec<usize>, String), String> 
         return first(alike);
     }
     let of = |backend| view.devices.iter().position(|device| device.backend == backend).map(|i| (vec![i], view.devices[i].name.clone()));
-    let by_kind = match stem(&name).as_str() {
+    let by_kind = match stem(&name) {
         "rig" | "stage" | "disco" | "dmx" | "party" | "washes" | "wash" => of(Backend::ArtNet),
-        "elvis" | "duck" | "elviss" | "head" => of(Backend::Elvis),
+        own if is_among(&ELVIS, own) => of(Backend::Elvis),
         _ => None,
     };
     by_kind.ok_or_else(|| if view.all_lights().is_empty() { NO_LIGHTS.into() } else { format!("I don't know a light called {}.", stem(&name).chars().take(40).collect::<String>()) })

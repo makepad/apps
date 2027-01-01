@@ -16,8 +16,9 @@ pub mod wake;
 
 use crate::audio::Voice;
 use crate::embodied::act::Uses;
-use crate::embodied::{MindMode, Order, SharedMind, Surroundings};
+use crate::embodied::{MindMode, Order, SharedMind, Surroundings, NO_WALK};
 use crate::companion::host::{Around, Companion};
+use crate::companion::play_modes::Play;
 use crate::companion::{Cue, Outcome};
 use makepad_ai_hub::hub_chat::{probe_machine_inventory, stop_fleet_probes, ChatReach, HubChatConfig, HubChatSession};
 use makepad_ai_hub::local_llm::{ChatEvent, LocalLlmConfig};
@@ -608,8 +609,31 @@ impl Brain {
         }
     }
 
+    /// The operator lets a mind walk the duck about by itself, or not any more: then such a walk ends at once.
+    /// Returns whether the duck must be told to stand still.
+    pub fn let_walk(&mut self, may_walk: bool) -> bool {
+        self.may_walk = may_walk;
+        self.mind.borrow_mut().let_walk(may_walk);
+        let walks = || self.talk.going.is_some() || self.runner.walks() || self.room.as_ref().is_some_and(Room::is_busy) || self.companion.engine.playing().is_some_and(|play| play != Play::Dance);
+        if may_walk || self.is_local_fast() && !walks() {
+            return false;
+        }
+        self.stop_walking(NO_WALK);
+        true
+    }
+
+    /// Only the quick model thinks, on what it was just asked: what walks the duck is what somebody there wants.
+    fn is_local_fast(&self) -> bool {
+        !self.plans && self.mind.borrow().mode() == MindMode::LocalFast
+    }
+
     /// The frame for whoever plans, and what an agent wants done in it.
     fn heed_mind(&mut self, now: &Now, voice: &mut Voice) {
+        if self.mind.borrow_mut().take_left() {
+            self.log.add(Who::Note, "The agent has left.");
+            let walked = self.cancel(Some(voice));
+            self.stand_after(walked);
+        }
         if self.mind.borrow().is_over(now.at) {
             self.dismiss_agent("The agent has asked for nothing for a minute.", Some(voice));
         }
@@ -631,7 +655,8 @@ impl Brain {
         if self.mind.borrow().pins_gaze(now.at) {
             self.companion.hold_idle(now.at);
         }
-        let orders = self.mind.borrow_mut().take_orders();
+        // Much may have happened since they were accepted: a stop, or the operator's word.
+        let orders = self.mind.borrow_mut().take_orders(now.at);
         for order in orders {
             self.carry_out_order(order, &now);
         }
@@ -752,9 +777,10 @@ impl Brain {
         self.companion.stop() | self.halt_room("it was stopped")
     }
 
-    /// The duck may not walk any more: whatever walks it ends. Tell it to stand afterwards.
-    pub fn stop_walking(&mut self) {
-        self.runner.stop_walks("only its head may move now", self.talk.at);
+    /// The duck may not walk any more, for that reason: whatever walks it ends. Tell it to stand afterwards.
+    pub fn stop_walking(&mut self, why: &str) {
+        self.runner.stop_walks(why, self.talk.at);
+        self.halt_room(why);
         self.stop_moving();
     }
 
@@ -809,7 +835,7 @@ impl Brain {
     }
 
     /// Another duck is shown from now on, or none: nothing that was said to the one before may move it.
-    /// Returns whether that one was walking for the turn.
+    /// Returns whether that one must be told to stand still, before anything is sent to the next.
     pub fn change_duck(&mut self, voice: Option<&mut Voice>) -> bool {
         self.ears.forget();
         let mut voice = voice;
@@ -817,7 +843,11 @@ impl Brain {
         self.dismiss_agent("The duck is another one now, or was away.", voice.as_deref_mut());
         self.talk.part();
         self.sight = None;
-        self.cancel(voice) | self.companion.change_duck()
+        let walked = self.cancel(voice) | self.companion.change_duck();
+        // The word to stand still that waits for the next frame is for the one before: whoever calls this sends it there.
+        let waits = self.acts.iter().any(tools::stands_still);
+        self.acts.retain(|act| !tools::stands_still(act));
+        walked | waits
     }
 
     /// Call it with the newest state before [`Self::tick`]. A robot that went away or came back by itself
@@ -960,11 +990,14 @@ impl Brain {
             self.stand_after(walked);
             return self.ponder(question.into());
         }
+        // What the packet says of can_walk holds for its reader.
+        if !self.may_walk && (room::FOR_PLANNERS.contains(&name) || tools::WALKS.contains(&name) && !self.is_local_fast()) {
+            let number = self.runner.elsewhere();
+            return self.runner.answer(number, tools::failed(name, NO_WALK));
+        }
         if Room::is_tool(name) {
             let number = self.runner.elsewhere();
             let reply = match &mut self.room {
-                // What the packet says of can_walk holds for its reader.
-                Some(_) if !self.may_walk && room::FOR_PLANNERS.contains(&name) => Some(tools::failed(name, crate::embodied::NO_WALK)),
                 Some(room) => room.call(number, name, args, now, &mut self.acts),
                 None => Some(tools::failed(name, "there is no map of the room")),
             };
@@ -1112,6 +1145,7 @@ impl Brain {
             settles: self.runner.settles(now.at),
         };
         let was_refused = self.is_game_refused();
+        self.companion.lamp_is_taken = self.mind.borrow().is_agent();
         let cue = self.companion.tick(now, &around, &mut self.acts);
         self.note_refusal(was_refused);
         let Some(cue) = cue else { return };
@@ -1186,7 +1220,6 @@ mod mind_tests;
 mod tests {
     use super::*;
     use crate::audio::SPEECH_RATE;
-    use crate::companion::play_modes::Play;
     use crate::test_alloc::measured;
     use crate::types::Motion;
     use fab_microduck::behavior::DuckMode;

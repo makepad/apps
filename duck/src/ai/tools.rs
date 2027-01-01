@@ -21,6 +21,8 @@ use std::path::Path;
 pub const STOPPED: &str = "refused: operator E-STOP is active";
 pub const EMERGENCY_STOP: &str = "emergency_stop";
 pub const DOCKED: &str = "refused: the duck sits on its charger or on a desk, where only its head may move; the operator can switch the desk mode off";
+/// What walks the duck about: an agent and the large model need the operator's "Click to Go" for it.
+pub const WALKS: [&str; 10] = ["walk", "come_over", "follow_me", "kick_ball", "go_to_place", "go_to_point", "explore_frontier", "walk_to_object", "find_object", "scan_surroundings"];
 const NO_PEOPLE: &str = "nothing tells the duck where people are yet; look with look_camera and walk in short steps";
 const NO_BALL: &str = "nothing tells the duck where the ball is yet; look with look_camera and walk in short steps";
 const TOOK_OVER: &str = "the operator took over";
@@ -495,6 +497,8 @@ impl Runner {
             }
             Ok(ToolCall::Stop) => {
                 self.stop_walks("cut short by stop", now.at);
+                // To nod is to turn the head several times.
+                self.queue_out(|call| matches!(call, ToolCall::Head(_)), "cut short by stop");
                 self.asked = Some(None);
                 acts.push(stand_still());
                 self.replies[number] = Some(done(name, vec![]));

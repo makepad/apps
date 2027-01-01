@@ -122,7 +122,7 @@ impl ActSkill {
             }
             "lights" => {
                 let target = take(&mut args, "target").unwrap_or_default();
-                if matches!(target.to_ascii_lowercase().as_str(), "lamp" | "face" | "elvis" | "elvis lamp") {
+                if crate::home::words::is_elvis(&target) {
                     return Err("the duck's own lamp shows that an agent is in charge".into());
                 }
                 let rgb = take(&mut args, "rgb").map(|rgb| color(&rgb)).transpose()?;
@@ -186,6 +186,10 @@ mod tests {
             let skill = read(args).unwrap();
             assert!(skill.calls.iter().all(|(name, _)| *name == tool && tools.iter().any(|known| known == name)) && skill.uses == uses, "{skill:?}");
         }
+        for own in ["lamp", "The Lamp", "face", "Elvis", "elvis lamp", "Elvis's lamp", "Elvis’s light", " your  duck! ", "elviss", "HEAD", "the head lamp"] {
+            assert!(read(&[("op", "lights"), ("target", own), ("on", "true")]).unwrap_err().contains("own lamp"), "{own}");
+        }
+        assert!(read(&[("op", "lights"), ("target", "head of the bed"), ("on", "true")]).is_ok());
         let lights = read(&[("op", "lights"), ("rgb", "[255,200,120]")]).unwrap();
         assert_eq!(lights.calls[0].1.last().unwrap().1, "#ffc878");
     }

@@ -122,15 +122,17 @@ impl Brain {
     /// neither answered nor written down. Returns whether the duck must be told to stand still.
     pub(super) fn hear(&mut self, text: &str, clip: Clip, voice: &mut Voice) -> bool {
         let (heard, is_named) = understand(text, self.talk.awaits_name());
+        // No model is asked first where an agent thinks: whatever begins with a stop is one.
+        let is_stop = heard == Heard::Stop || halt(text) != Halt::No && self.mind.borrow().is_agent();
         // It may be the duck's own voice. A stop in it is obeyed all the same.
-        if clip.over_speech && heard != Heard::Stop {
+        if clip.over_speech && !is_stop {
             return false;
         }
         if clip.is_open() {
             // A small model writes this for a breath or a door.
             let is_noise = matches!(text.trim().trim_end_matches(['.', '!', '?']).to_ascii_lowercase().as_str(), "you" | "thank you" | "bye" | "");
             let is_meant = is_named || self.talk.is_awake() || self.talk.awaits_name() && !matches!(heard, Heard::Ask(_));
-            let stops = heard == Heard::Stop && (self.is_busy() || voice.is_speaking());
+            let stops = is_stop && (self.is_busy() || voice.is_speaking());
             if !stops && (!is_meant || is_noise) {
                 return false;
             }
@@ -141,21 +143,27 @@ impl Brain {
     /// Does what was understood, or hands it to the model.
     pub(super) fn obey(&mut self, heard: Heard, text: &str, look: bool, clip: Clip, voice: Option<&mut Voice>) -> bool {
         self.talk.drop_late_stranger();
+        let halts = heard == Heard::Stop || halt(text) != Halt::No;
         let is_agent = {
             let mut mind = self.mind.borrow_mut();
-            mind.hear(text, self.talk.person(), heard == Heard::Stop, self.talk.at);
+            mind.hear(text, self.talk.person(), halts, self.talk.at);
             mind.is_agent()
         };
         if is_agent && heard != Heard::Stop {
+            if halts {
+                // The rest of what was said is the agent's, but to stand still waits for nobody.
+                self.end_turn(voice);
+                self.stop_moving();
+            }
             // It is for the agent to answer and to act.
             self.log.add(Who::Operator, text);
             (self.talk.is_engaged, self.talk.awake_until) = (true, self.talk.at + AFTER_WAKE);
             if !clip.pcm.is_empty() {
                 self.look_up(Why::Speaker, clip.pcm);
             }
-            return false;
+            return halts;
         }
-        let walked = self.end_turn(voice) | (halt(text) != Halt::No && self.stop_moving());
+        let walked = self.end_turn(voice) | (halts && self.stop_moving());
         self.log.add(Who::Operator, text);
         (self.talk.is_engaged, self.talk.awake_until) = (true, self.talk.at + AFTER_WAKE);
         let is_answer = matches!(heard, Heard::Name(_));

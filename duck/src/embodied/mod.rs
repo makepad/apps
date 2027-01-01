@@ -55,6 +55,7 @@ impl MindMode {
 
 pub const NOT_ENABLED: &str = "embodied mode not enabled in Duck UI";
 pub const NO_WALK: &str = "Click to Go is off in the Duck UI: only the operator can let the duck walk about";
+const NAMELESS: &str = "agent is missing: give a name of your own, the same one with every request";
 /// An agent that asks for nothing for so long has gone, s.
 pub const LEASE_S: f64 = 60.;
 /// The longest that a request for an event waits, s: well within the lease that it renews.
@@ -84,7 +85,7 @@ pub struct MindLease {
     mode: MindMode,
     /// Which of the local ones comes back after an agent.
     local: MindMode,
-    /// The agent that came first, by the name it gives. Another one waits until this lease is over.
+    /// The agent that came first, by the name it gives. Another one waits until this lease is over or that one has left.
     owner: Option<String>,
     until: f64,
 }
@@ -112,6 +113,10 @@ impl MindLease {
     fn renew(&mut self, who: &str, at: f64) -> Result<(), String> {
         if self.mode != MindMode::EmbodiedAgent || self.is_over(at) {
             return Err(NOT_ENABLED.into());
+        }
+        let who = who.trim();
+        if who.is_empty() {
+            return Err(NAMELESS.into());
         }
         if self.owner.get_or_insert_with(|| who.into()) != who {
             return Err("another agent holds the duck".into());
@@ -395,7 +400,8 @@ pub struct Mind {
     frame: Option<Frame>,
     shot: Shot,
     wide: usize,
-    no_picture: Option<String>,
+    /// Why the last picture did not come, and when that one was asked for: it says nothing of a later one.
+    no_picture: Option<(f64, String)>,
     /// When a request that cannot wait asked for a picture.
     owed: Option<f64>,
     waiting: Vec<Waiting>,
@@ -403,6 +409,8 @@ pub struct Mind {
     held_until: f64,
     pinned_until: f64,
     voice: Option<(f32, f64)>,
+    /// The agent has left: what it had the duck do is still to be stopped.
+    has_left: bool,
 }
 
 pub type SharedMind = Rc<RefCell<Mind>>;
@@ -417,7 +425,7 @@ impl Mind {
     pub fn new(dir: PathBuf) -> Self {
         Self {
             lease: MindLease::default(), events: EmbodiedEventLog::default(), heard: VecDeque::new(), view: Box::default(), is_first: true, newest_entity: 0, running: Vec::new(), last: None, skills: 0, orders: Vec::new(),
-            ring: FrameRing::new(dir), frame: None, shot: Shot::None, wide: WIDE, no_picture: None, owed: None, waiting: Vec::new(), answers: Vec::new(), held_until: f64::NEG_INFINITY, pinned_until: f64::NEG_INFINITY, voice: None,
+            ring: FrameRing::new(dir), frame: None, shot: Shot::None, wide: WIDE, no_picture: None, owed: None, waiting: Vec::new(), answers: Vec::new(), held_until: f64::NEG_INFINITY, pinned_until: f64::NEG_INFINITY, voice: None, has_left: false,
         }
     }
 
@@ -450,10 +458,17 @@ impl Mind {
     /// The operator chooses a mind, or an agent's time is over. Nothing of one agent is there for the next.
     pub fn choose(&mut self, mode: MindMode, at: f64) {
         let was_agent = self.is_agent();
+        self.has_left = false;
         self.lease.choose(mode, at);
         if !was_agent && !self.is_agent() {
             return;
         }
+        self.held_until = f64::NEG_INFINITY;
+        self.forget_agent();
+    }
+
+    /// Nothing of this agent is left.
+    fn forget_agent(&mut self) {
         for waiting in self.waiting.drain(..) {
             self.answers.push((waiting.call_id, Err(NOT_ENABLED.into())));
         }
@@ -462,7 +477,7 @@ impl Mind {
         self.running.clear();
         self.orders.clear();
         (self.frame, self.shot, self.last, self.no_picture, self.owed, self.voice, self.is_first) = (None, Shot::None, None, None, None, None, true);
-        (self.held_until, self.pinned_until) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+        self.pinned_until = f64::NEG_INFINITY;
         if self.is_agent() { self.ring.open() } else { self.ring.clear() }
     }
 
@@ -526,6 +541,16 @@ impl Mind {
         }
     }
 
+    /// The operator lets a mind walk the duck about, or not any more: that counts before any frame tells of it.
+    pub fn let_walk(&mut self, may_walk: bool) {
+        self.view.may_walk = may_walk;
+    }
+
+    /// Whether an agent has left since this was last asked. The duck then goes on with nothing of what it wanted.
+    pub fn take_left(&mut self) -> bool {
+        std::mem::take(&mut self.has_left)
+    }
+
     /// Somebody talks there, rad to the left of where the head looks.
     pub fn hear_voice(&mut self, left: f32, at: f64) {
         self.voice = Some((left, at));
@@ -559,8 +584,17 @@ impl Mind {
         self.is_agent() && at < self.pinned_until
     }
 
-    pub fn take_orders(&mut self) -> Vec<Order> {
-        std::mem::take(&mut self.orders)
+    /// The wishes to carry out now. What was forbidden since it was accepted is over, and the agent is told why.
+    pub fn take_orders(&mut self, at: f64) -> Vec<Order> {
+        let mut orders = std::mem::take(&mut self.orders);
+        orders.retain(|order| {
+            let why = self.objection(&order.skill, order.id, at);
+            if let Some(why) = &why {
+                self.settle_skills(at, |skill| (skill.id == order.id).then(|| Err(why.clone())));
+            }
+            why.is_none()
+        });
+        orders
     }
 
     #[cfg(test)]
@@ -630,7 +664,7 @@ impl Mind {
 
     fn want_picture(&mut self, at: f64) {
         if matches!(self.shot, Shot::None) {
-            (self.shot, self.no_picture) = (Shot::Wanted(at), None);
+            self.shot = Shot::Wanted(at);
         }
     }
 
@@ -667,7 +701,9 @@ impl Mind {
     }
 
     pub fn lose_picture(&mut self, why: &str) {
-        (self.shot, self.no_picture) = (Shot::None, Some(why.into()));
+        if let Shot::Wanted(asked) | Shot::Taken(asked) | Shot::Written(asked, ..) = std::mem::take(&mut self.shot) {
+            self.no_picture = Some((asked, why.into()));
+        }
     }
 
     fn take_written(&mut self, at: f64) {
@@ -713,7 +749,10 @@ impl Mind {
             Ok(skill) => skill,
             Err(why) => return Ok(told(None, Some(why))),
         };
-        if let Some(why) = self.objection(&skill, at) {
+        if self.orders.len() >= ORDERS || self.running.len() >= ORDERS {
+            return Ok(told(None, Some("too much is waiting to be done already".into())));
+        }
+        if let Some(why) = self.objection(&skill, self.skills + 1, at) {
             return Ok(told(None, Some(why)));
         }
         if skill.uses == Uses::Stop {
@@ -732,15 +771,12 @@ impl Mind {
         Ok(told(Some(id), None))
     }
 
-    /// Why this would not be done now. It is looked at again when it is done.
-    fn objection(&self, skill: &ActSkill, at: f64) -> Option<String> {
+    /// Why this, with that number, would not be done now.
+    fn objection(&self, skill: &ActSkill, id: u64, at: f64) -> Option<String> {
         if skill.uses == Uses::Stop {
             return None;
         }
-        if self.orders.len() >= ORDERS || self.running.len() >= ORDERS {
-            return Some("too much is waiting to be done already".into());
-        }
-        if skill.uses == Uses::Head && self.running.iter().any(|skill| skill.uses == Uses::Legs) {
+        if skill.uses == Uses::Head && self.running.iter().any(|other| other.uses == Uses::Legs && other.id < id) {
             return Some("the duck needs its head to see where it goes; stop it first".into());
         }
         let now = self.view.now();
@@ -776,8 +812,8 @@ impl Mind {
                 why = Some(BLIND.into());
             } else if self.owed.is_some_and(|owed| self.frame.as_ref().is_some_and(|frame| frame.at >= owed)) {
                 (self.owed, why) = (None, None);
-            } else if let Some(lost) = self.no_picture.take_if(|_| self.owed.is_some()) {
-                (self.owed, why) = (None, Some(lost));
+            } else if let Some(lost) = self.no_picture.take_if(|(failed_at, _)| self.owed.is_some_and(|owed| *failed_at >= owed)) {
+                (self.owed, why) = (None, Some(lost.1));
             } else {
                 self.owed.get_or_insert(at);
                 self.want_picture(at);
@@ -826,17 +862,19 @@ impl Mind {
         if self.waiting.len() >= WAITING {
             return Err("too many requests are waiting already".into());
         }
-        if self.waiting.is_empty() {
-            // It tries anew.
-            self.no_picture = None;
-        }
         self.waiting.push(Waiting { call_id: call_id.into(), wants_image, asked: at, until: at + PICTURE, event: event.map(|(after, wait)| (after, at + wait)), found: None, is_wait });
         Ok(())
     }
 
-    /// Nobody waits for that answer any more.
+    /// Nobody waits for that answer any more. An agent that waited for no other one has left: the next one may come, for
+    /// as long as the operator's leave still lasts.
     pub fn forget_call(&mut self, call_id: &str) {
+        let before = self.waiting.len();
         self.waiting.retain(|waiting| waiting.call_id != call_id);
+        if self.waiting.is_empty() && before > 0 {
+            (self.lease.owner, self.has_left) = (None, true);
+            self.forget_agent();
+        }
     }
 
     /// One frame for the requests that wait. Without any it costs nothing.
@@ -861,7 +899,7 @@ impl Mind {
                 Some(Err(BLIND))
             } else if self.frame.as_ref().is_some_and(|frame| frame.at >= asked) {
                 self.frame.as_ref().map(Ok)
-            } else if let Some(why) = &self.no_picture {
+            } else if let Some((_, why)) = self.no_picture.as_ref().filter(|(failed_at, _)| *failed_at >= asked) {
                 Some(Err(why.as_str()))
             } else if at >= until {
                 Some(Err("the camera gave none in time"))

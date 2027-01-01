@@ -182,7 +182,7 @@ const MARK: Vec4f = ink(0.30, 0.74, 0.70);
 const GOAL: Vec4f = ink(0.94, 0.95, 0.93);
 
 /// Roll and pitch (nose down is positive) of a w-first orientation, rad.
-fn lean([w, x, y, z]: [f32; 4]) -> [f32; 2] {
+pub(crate) fn lean([w, x, y, z]: [f32; 4]) -> [f32; 2] {
     [(2. * (w * x + y * z)).atan2(1. - 2. * (x * x + y * y)), (2. * (w * y - z * x)).clamp(-1., 1.).asin()]
 }
 

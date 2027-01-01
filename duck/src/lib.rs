@@ -33,6 +33,8 @@ pub mod stream;
 mod test_alloc;
 mod types;
 mod ui;
+mod web_panel;
+mod web_remote;
 pub mod world;
 
 use ai::frontier::{Asks, PROVIDERS};
@@ -544,6 +546,8 @@ pub struct App {
     /// What the screen itself has to say, before the duck's own notice.
     #[rust] own_notice: String,
     #[rust] words: String,
+    /// The remote in browsers.
+    #[rust] web: web_panel::Web,
 }
 
 impl App {
@@ -572,6 +576,7 @@ impl App {
         self.ai.mouth.choice.settle(&makepad_ai_hub::speech::weights::kokoro_voices());
         self.ai.mind.borrow_mut().clean_up();
         self.remote = Some(Remote::open(cx, self.ai.mind.clone(), self.clock));
+        self.start_web();
         if let Some(host) = data_dir().and_then(|dir| std::fs::read_to_string(dir.join(LAST_HOST)).ok()) {
             self.ui.widget(cx, ids!(host)).set_text(cx, host.trim());
         }
@@ -631,6 +636,7 @@ impl App {
     /// Stops both ducks: whoever presses it does not look first at which one is shown.
     fn emergency_stop(&mut self) {
         self.hands.clear();
+        self.stop_web();
         for worker in [&mut self.sim, &mut self.link].into_iter().flatten() {
             worker.emergency_stop();
         }
@@ -771,6 +777,7 @@ impl App {
         }
         // Before anything is sent, which would hand over what waits.
         if self.hands.follow(&self.shown) {
+            self.stop_web();
             self.forget_motions();
         }
         if self.ai.follow(&self.shown, self.voice.as_mut()) {
@@ -860,7 +867,7 @@ impl App {
             duck,
             stopped,
             paused: self.source == DuckSource::Sim && SPEEDS[self.speed] == SimSpeed::Paused,
-            hands: self.hands.is_driving(),
+            hands: self.hands.is_driving() || self.web_drives(),
             sees: self.ai.sees,
             mute: None,
             docked: self.ai.companion.is_docked(),
@@ -1157,6 +1164,10 @@ impl App {
         }
         self.part_ai();
         self.release_keys();
+        // A browser's drive ends with the duck it was for.
+        if self.stop_web() {
+            self.send(UiCmd::Drive(Stick::now([0.; 3], self.shown.session)));
+        }
         self.source = source;
         self.ai.companion.idle = self.may.idle[source as usize];
         self.own_notice.clear();
@@ -1195,6 +1206,7 @@ impl App {
         self.host.clone_from(&host);
         let router = FrameRouter::default();
         self.eye = Some(Eye { pictures: router.subscribe(), session: 0 });
+        self.watch_web();
         // Two pictures are on their way at most; the thread ends with the link.
         let (video, arrivals) = std::sync::mpsc::sync_channel(2);
         let options = ThreadOptions { name: Some("duck-video".into()), ..Default::default() };
@@ -1236,6 +1248,7 @@ impl App {
         }
         (self.ducks.robot, self.ducks.stop_asked[DuckSource::LiveLink as usize]) = (None, false);
         self.eye = None;
+        self.watch_web();
         self.scene(cx, |cx, scene| scene.forget_picture(cx));
         // The next one stands somewhere else.
         if let Some(room) = &mut self.ai.room {
@@ -1358,6 +1371,7 @@ impl App {
         }
         self.run_pad(cx, now);
         self.drive(now);
+        self.run_web(cx);
         self.run_home();
         self.run_ai(cx);
         self.light_mind();
@@ -1551,6 +1565,7 @@ impl App {
         self.show_pad(cx);
         self.show_mind_mode(cx);
         self.show_ai_page(cx);
+        self.show_sheet(cx);
         if let Some(panel) = &mut self.panel {
             panel.show(cx, &self.ui, word);
         }
@@ -1584,6 +1599,7 @@ impl MatchEvent for App {
         if let Some(panel) = &mut self.panel {
             panel.handle_actions(cx, &self.ui, actions);
         }
+        self.handle_web(cx, actions);
         let talk = self.ui.button(cx, ids!(ai_talk));
         if talk.pressed(actions) {
             self.listen(cx, Mic::Held);
@@ -1736,6 +1752,7 @@ impl AppMain for App {
         gamepad::script_mod(vm);
         gauges::script_mod(vm);
         panel::script_mod(vm);
+        web_panel::script_mod(vm);
         ui::script_mod(vm)
     }
 
@@ -1771,6 +1788,7 @@ impl AppMain for App {
                         // One picture serves all who asked for it.
                         Ok(picture) => {
                             let copy = || Picture { rgba: picture.rgba.clone(), ..picture };
+                            self.show_web(copy);
                             if shows_mind {
                                 self.show_mind(cx, copy());
                             }
@@ -1802,6 +1820,7 @@ impl AppMain for App {
                     }
                 }
                 // What the hub sent does not wait for the next frame.
+                self.run_web(cx);
                 self.run_ai(cx);
             }
             // Nothing waits here: the screen goes on until the link's thread signals its end.
@@ -1864,6 +1883,7 @@ impl AppMain for App {
             }
             Event::Shutdown => {
                 self.ai.shut_down();
+                self.web = Default::default();
                 // Dropped, their threads end by themselves. A robot whose link had no time to stop it
                 // does so by its own deadman.
                 (self.link, self.sim) = (None, None);

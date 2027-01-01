@@ -75,6 +75,7 @@ script_mod! {
                             Caption{text: "Mind"}
                             mind := Tabs{options: ["Local AI Hub" "Local 26B Deep" "Embodied Agent"]}
                             vitals := Info{width: Fit}
+                            web_open := Action{text: "Remote"}
                         }
                     }
                     Rule{}
@@ -359,6 +360,7 @@ script_mod! {
                             }
                         }
                     }
+                    web_sheet := DuckRemoteSheet{}
                 }
             }
             projector_window := Window{

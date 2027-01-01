@@ -1023,7 +1023,7 @@ fn let_loose_on_a_desk_only_its_head_lives() {
             assert!(!room.acts.iter().any(|act| matches!(act, Act::Send(UiCmd::Drive(_) | UiCmd::Init | UiCmd::Enable))), "{:?}", room.acts);
         }
         assert!(room.skills.is_empty() && yaw[0] < -0.2 && yaw[1] > 0.2 && beak > 0 && !room.cues.is_empty(), "{yaw:?} {beak} {:?}", room.cues);
-        assert!(status(&room).starts_with("Animate (head-only): switch Desk Idle to Full to let Elvis roam & pick up."));
+        assert!(status(&room).starts_with("Animate (head-only): legs are held still."));
     }
 }
 

@@ -54,10 +54,6 @@ pub enum Idle {
     Full,
 }
 
-impl Idle {
-    pub const ALL: [Self; 3] = [Self::HeadOnly, Self::Full, Self::Still];
-}
-
 /// What goes on around the duck that its state does not tell.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Around {
@@ -222,7 +218,7 @@ impl Companion {
             return Err("Animate needs a robot: none is connected.");
         }
         if now.stopped || duck.operator_stop != OperatorStop::None || is_stopped(duck) {
-            return Err("The duck is stopped. Press Init first, then Animate.");
+            return Err("The duck is stopped. Click Get Up or Resume first, then Animate.");
         }
         let seed = (now.at * 1e3) as u64 ^ duck.step.rotate_left(16);
         self.engine.animate(Some((seed ^ seed >> 32) as u32));
@@ -245,7 +241,7 @@ impl Companion {
     /// What the duck does by itself, for the screen. Nothing unless it is let loose.
     pub fn tell_animate(&self, out: &mut String) {
         let Some(animate) = self.engine.animated() else { return };
-        out.push_str(if self.may_roam() { "Animate" } else { "Animate (head-only): switch Desk Idle to Full to let Elvis roam & pick up." });
+        out.push_str(if self.may_roam() { "Animate" } else { "Animate (head-only): legs are held still." });
         if let Some(idea) = animate.chosen() {
             let _ = write!(out, " · AI chose: {}", idea.name());
         }
@@ -278,7 +274,7 @@ impl Companion {
                 self.rouse = Rouse::Enable(now.at);
                 acts.push(Act::Send(UiCmd::Enable));
             }
-            Rouse::Enable(at) if now.at - at >= STANDS => self.give_up("Animate is off: the duck does not stand up. Look at it, then press Init and Enable."),
+            Rouse::Enable(at) if now.at - at >= STANDS => self.give_up("Animate is off: the duck does not stand up. Look at it, then click Get Up."),
             Rouse::Done if now.at - *self.sags.get_or_insert(now.at) >= RELAXED => self.give_up("Animate is off: the duck does not stand any more."),
             _ => {}
         }

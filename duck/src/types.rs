@@ -113,7 +113,7 @@ pub enum Notice {
     NoPolicies,
     /// This skill is still under way.
     Busy(SkillRequest),
-    /// The operator's stop holds: nothing moves before Init.
+    /// The operator's stop holds: nothing moves before Init, or Get Up, which begins with it.
     Stopped,
     /// The duck must stand for this skill.
     MustStand,
@@ -131,7 +131,8 @@ pub enum Notice {
     WrongProtocol,
 }
 
-/// How far the operator's emergency stop is. Only Init takes it back.
+/// How far the operator's emergency stop is. Init takes it back, or the operator with
+/// [`crate::daemon::Worker::clear_stop`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OperatorStop {
     #[default]

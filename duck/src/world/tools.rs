@@ -136,7 +136,7 @@ pub fn refusal(now: &Now) -> Option<&'static str> {
         _ if duck.picked_up => "the duck is held in a hand",
         _ if duck.fallen => "the duck has fallen",
         _ if !duck.link_poses.iter().all(|pose| pose.pos.iter().chain(&pose.quat).all(|v| v.is_finite())) => "the duck does not tell how it stands",
-        _ if !duck.mode.is_balancing() => "the duck is not standing; the operator must press Init, then Enable",
+        _ if !duck.mode.is_balancing() => "the duck is not standing; the operator must click Get Up",
         _ => return None,
     })
 }

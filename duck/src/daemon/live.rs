@@ -3,7 +3,8 @@
 //!
 //! Commands count only while the link is up. What was asked for before it came up is forgotten, but
 //! for an emergency stop: it is told first on every link until the robot says that it stopped, and
-//! nothing that moves the robot goes out before Init has taken it back.
+//! nothing that moves the robot goes out before Init has taken it back, or the operator has with
+//! [`crate::daemon::Worker::clear_stop`].
 //!
 //! The socket never blocks, and looking the robot up and connecting, which do, have a thread of their
 //! own. So a stop and the end of the link are seen within a few ms, whatever the network does.
@@ -669,6 +670,13 @@ impl Going {
         }
     }
 
+    /// The operator took the stop back: it is not told any more, unless a part of it has left.
+    fn drop_stop(&mut self) {
+        self.out.withdraw(|of| of == kind::ESTOP);
+        self.estop = self.out.begun < self.out.sent && self.out.bytes[self.out.begun + 3] == kind::ESTOP;
+        self.inits = 0;
+    }
+
     /// Takes back the speech that the socket has not begun to take, to be handed over again later.
     fn take_speech_back(&mut self) {
         let waits = self.out.carries(kind::SPEAKER);
@@ -994,12 +1002,7 @@ impl Link {
     /// If the last ones are still being decoded this one is left out; the next is newer anyway. Returns whether it
     /// was handed over.
     fn show(&mut self, picture: Seen) -> bool {
-        let shown = self.tell_gone() && self.video.try_send(picture).is_ok();
-        // It sends them again.
-        if matches!(self.snapshot.notice, Notice::Refused(kind::REQUEST_CAMERA | kind::REQUEST_VIDEO)) {
-            self.snapshot.notice = Notice::None;
-        }
-        shown
+        self.tell_gone() && self.video.try_send(picture).is_ok()
     }
 
     fn hear(&mut self, pcm: Vec<i16>, channels: u8) {
@@ -1025,13 +1028,16 @@ impl Link {
         }
     }
 
-    /// Whether the operator asked for a stop since the last look.
-    fn take_stop(&mut self) -> bool {
-        let asked = self.ends.take_emergency_stop();
-        if asked {
+    /// Takes the stop that the operator asked for since the last look, or took back.
+    fn take_stop(&mut self) {
+        if self.ends.take_emergency_stop() {
             self.set_stop(Stop::Owed);
         }
-        asked
+        if self.ends.take_clear_stop() {
+            // No Init that is refused later brings it back.
+            self.inits = 0;
+            self.set_stop(Stop::None);
+        }
     }
 
     /// Whether the robot last told that it is stopped.
@@ -1152,8 +1158,10 @@ impl Link {
         self.take_stop();
         // Speech makes room when the socket is full: nothing waits for its frames.
         going.take_speech_back();
-        if self.stop == Stop::Owed {
-            going.push_stop();
+        match self.stop {
+            Stop::Owed => going.push_stop(),
+            Stop::None if going.estop => going.drop_stop(),
+            _ => {}
         }
         self.hush(going);
         let has_room = going.out.bytes.len() == going.out.sent;
@@ -1448,13 +1456,12 @@ impl Link {
                 // Nobody asked for that by hand. The sound then goes another way.
                 Message::Refused(kind::SPEAKER) => (self.is_mute, self.snapshot.has_speaker) = (true, false),
                 Message::Refused(kind::LISTEN) => (self.is_deaf, self.snapshot.has_mic, self.snapshot.mic_channels) = (true, false, 0),
+                // Nor for these: a robot without a camera or encoder is well, and what it does object to must stay readable.
+                Message::Refused(kind::REQUEST_CAMERA | kind::REQUEST_VIDEO) => answers.refused = answers.refused.saturating_add(1),
                 // It is asked for single pictures instead.
                 Message::Refused(kind::REQUEST_H264) => self.film.may_ask = false,
                 Message::Refused(refused) => {
                     self.snapshot.notice = Notice::Refused(refused);
-                    if matches!(refused, kind::REQUEST_CAMERA | kind::REQUEST_VIDEO) {
-                        answers.refused = answers.refused.saturating_add(1);
-                    }
                     if let Some((before, _)) = self.lamps.pop_if(|_| refused == kind::FLASHLIGHT) {
                         self.snapshot.flashlight_rgb = before;
                     }
@@ -1707,9 +1714,7 @@ mod tests {
         let since = Instant::now();
         converse(&mut robot, state, |message| (*message == Message::RequestVideo).then_some(()));
         assert!((REFUSED..PICTURE * 3 / 4).contains(&since.elapsed()), "{:?}", since.elapsed());
-        wait_for(&mut worker, |s| s.notice == Notice::Refused(kind::REQUEST_VIDEO));
-        robot.say(Message::Video(VideoFrame { width: 1, height: 1, stamp, jpeg: vec![0xff, 0xd8, 0xff, 0xd9] }));
-        wait_for(&mut worker, |s| s.notice == Notice::None);
+        assert_eq!(worker.latest().notice, Notice::Refused(kind::HEAD), "that is no news to the operator");
 
         // The screen freezes with the stick held: the link lets go of it.
         converse(&mut robot, state, |_| Some(()));
@@ -1818,6 +1823,53 @@ mod tests {
             message => (*message == Message::EStop).then_some(()),
         });
         drop(robot);
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn one_click_gets_a_robot_up_that_was_stopped_before_it_was_linked() {
+        use crate::get_up::{GetUp, Goal, Turn};
+        let (listener, mut worker, thread) = start();
+        worker.emergency_stop();
+        let mut robot = Robot::meet(&listener);
+        assert_eq!(robot.hear(|message| Some(message.clone())), Message::EStop);
+        let mut state = stopped();
+        state.telemetry.limited_by.set("emergency_stop");
+        robot.say(Message::State(state));
+        let duck = wait_for(&mut worker, |s| s.operator_stop == OperatorStop::Holds);
+        // The click.
+        worker.clear_stop();
+        let (began, mut up, mut taken) = (Instant::now(), GetUp::new(Goal::Stand, &duck, 0.), Vec::new());
+        // The robot as `DuckController` is: it takes Init alone in a stop, and Enable once it holds itself.
+        converse(&mut robot, state, |message| {
+            if matches!(message, Message::Init | Message::Enable) {
+                taken.push(message.clone());
+            }
+            match up.tick(began.elapsed().as_secs_f64(), worker.latest()) {
+                Turn::Send(command) => worker.send(command.scoped(duck.session)),
+                Turn::Wait => {}
+                end => panic!("{end:?} while it still is stopped"),
+            }
+            (*message == Message::Init).then_some(())
+        });
+        state = RobotState { mode: WireMode::Idle, ..standing() };
+        state.telemetry.limited_by.set("none");
+        // It asks for pictures again and again, so there is always a message to go on with.
+        converse(&mut robot, state, |message| {
+            if *message == Message::RequestCamera {
+                return match up.tick(began.elapsed().as_secs_f64(), worker.latest()) {
+                    Turn::Send(command) => { worker.send(command.scoped(duck.session)); None }
+                    Turn::Wait => None,
+                    end => panic!("{end:?} before it stands"),
+                };
+            }
+            (*message == Message::Enable).then(|| taken.push(message.clone()))
+        });
+        assert_eq!((taken.first(), taken.last()), (Some(&Message::Init), Some(&Message::Enable)));
+        robot.say(Message::State(standing()));
+        let duck = wait_for(&mut worker, |s| s.mode == DuckMode::Stand);
+        assert_eq!((up.tick(began.elapsed().as_secs_f64(), &duck), duck.operator_stop), (Turn::Done(None), OperatorStop::None));
+        drop((worker, robot));
         thread.join().unwrap();
     }
 
@@ -2698,6 +2750,64 @@ mod tests {
         link.send(&mut going, &mut socket).unwrap();
         tell(&mut link, Message::Refused(kind::INIT));
         assert_eq!(link.stop, Stop::None);
+    }
+
+    #[test]
+    fn pictures_that_are_refused_hide_nothing_else() {
+        let (mut worker, mut link, _going, _socket) = linked(0);
+        let mut state = RobotState { mode: WireMode::Limp, limp: true, ..standing() };
+        state.telemetry.limited_by.set("out_of_range: head_yaw");
+        tell(&mut link, Message::State(state));
+        for notice in [Notice::None, Notice::Refused(kind::INIT)] {
+            if let Notice::Refused(of) = notice {
+                tell(&mut link, Message::Refused(of));
+            }
+            [kind::REQUEST_CAMERA, kind::REQUEST_VIDEO, kind::REQUEST_H264].into_iter().for_each(|of| tell(&mut link, Message::Refused(of)));
+            let shown = worker.latest();
+            assert_eq!((shown.notice, shown.telemetry.limited_by.as_str()), (notice, "out_of_range: head_yaw"));
+        }
+    }
+
+    #[test]
+    fn a_stop_is_taken_back_by_the_operator_wherever_it_is() {
+        // Nobody was ever there to tell.
+        let (mut worker, ends) = channels(DuckSource::LiveLink);
+        let mut link = Link::new(ends, sync_channel(2).0, Arc::default());
+        worker.emergency_stop();
+        link.take_stop();
+        assert_eq!((link.stop, worker.latest().operator_stop), (Stop::Owed, OperatorStop::Unsent));
+        worker.clear_stop();
+        link.take_stop();
+        assert_eq!((link.stop, worker.latest().operator_stop, worker.is_stopped()), (Stop::None, OperatorStop::None, false));
+        // The last word counts.
+        (worker.emergency_stop(), worker.clear_stop(), link.take_stop());
+        assert_eq!(link.stop, Stop::None);
+        (worker.clear_stop(), worker.emergency_stop(), link.take_stop());
+        assert_eq!(link.stop, Stop::Owed);
+
+        // A robot that has stopped hears of it by the Init that follows, whose refusal brings no stop back.
+        let (mut worker, mut link, mut going, mut socket) = held();
+        worker.clear_stop();
+        link.send(&mut going, &mut socket).unwrap();
+        assert_eq!((took(&mut socket), link.stop), (vec![], Stop::None));
+        tell(&mut link, Message::State(stopped()));
+        worker.send(UiCmd::Init);
+        link.send(&mut going, &mut socket).unwrap();
+        tell(&mut link, Message::Refused(kind::INIT));
+        assert_eq!((took(&mut socket), link.stop), (vec![Message::Init], Stop::None));
+
+        // One that waits for the socket is not told any more; one that has left in part is finished.
+        for (room, told) in [(0, vec![]), (HEADER - 1, vec![Message::EStop])] {
+            let (mut worker, mut link, mut going, mut socket) = linked(room);
+            worker.emergency_stop();
+            link.send(&mut going, &mut socket).unwrap();
+            worker.clear_stop();
+            socket.room = usize::MAX;
+            link.send(&mut going, &mut socket).unwrap();
+            assert_eq!((took(&mut socket), link.stop), (told, Stop::None));
+            // A later stop is a new one.
+            stop(&mut worker, &mut link, &mut going, &mut socket);
+        }
     }
 
     #[test]

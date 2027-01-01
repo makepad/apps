@@ -45,7 +45,7 @@ fn too_fine(triangles: usize) -> String {
 pub fn build(source: &str, dialect: ModelDialect, control: &PrepareControl) -> Result<Model, String> {
     let model = match dialect {
         ModelDialect::Sandbox => sandbox(source, control)?,
-        ModelDialect::Fab => fab(source, control)?,
+        ModelDialect::Fab => fab(source, MOST_BYTES, control)?,
     };
     let triangles = model.indices.len() / 3;
     let (low, high) = (model.min, model.max);
@@ -68,10 +68,18 @@ fn sandbox(source: &str, control: &PrepareControl) -> Result<StaticModel, String
     if built.compiled.triangles > MOST_TRIANGLES {
         return Err(too_fine(built.compiled.triangles));
     }
-    StaticModel::parse_glb(&built.compiled.glb)
+    finite(StaticModel::parse_glb(&built.compiled.glb)?)
 }
 
-fn fab(source: &str, control: &PrepareControl) -> Result<StaticModel, String> {
+const NOT_FINITE: &str = "the model has a corner at no place at all: a number in it was divided by 0 or grew without end";
+
+/// A model all of whose corners are somewhere. The smallest and largest of some numbers leave out one that is none.
+fn finite(model: StaticModel) -> Result<StaticModel, String> {
+    let is_finite = model.vertices.chunks_exact(MODEL_VERTEX_FLOATS).all(|corner| corner[..3].iter().all(|v| v.is_finite()));
+    if is_finite { Ok(model) } else { Err(NOT_FINITE.into()) }
+}
+
+fn fab(source: &str, most_bytes: usize, control: &PrepareControl) -> Result<StaticModel, String> {
     let options = Options {
         generated: &Default::default(), assets: &Assets::new(), images: &Default::default(), extension: "fab", libraries: &[], inputs: &NO_INPUTS, unit: 1000.,
         roots: ROOTS, overrides: HashMap::new(), weave: None, solved: HashMap::new(),
@@ -86,6 +94,8 @@ fn fab(source: &str, control: &PrepareControl) -> Result<StaticModel, String> {
         return Err("there is no solid in it: make one with m.box or the like, and end with object(it)".into());
     }
     let mut meshes = Evaluator::with_brep(engine_for(Modelling::Fast));
+    // All that it makes on the way to the parts counts, not the parts alone.
+    meshes.most_bytes = most_bytes;
     let (mut vertices, mut triangles) = (Vec::new(), 0);
     for (i, part) in parts.into_iter().enumerate() {
         let mesh = meshes.mesh(&program.graph, program.solids[part].node, Some(&|| control.is_cancelled())).map_err(|why| why.to_string())?;
@@ -93,32 +103,35 @@ fn fab(source: &str, control: &PrepareControl) -> Result<StaticModel, String> {
         if triangles > MOST_TRIANGLES {
             return Err(too_fine(triangles));
         }
+        if !mesh.vertices.iter().all(|p| (p.x + p.y + p.z).is_finite()) {
+            return Err(NOT_FINITE.into());
+        }
         let points: Vec<_> = mesh.vertices.iter().map(|p| [p.x as f32, p.y as f32, p.z as f32]).collect();
         pack(&smoothed(&points, &mesh.triangles), PART_COLORS[i % PART_COLORS.len()], &mut vertices);
     }
-    Ok(static_model(vertices, 0.42))
+    static_model(vertices, 0.42)
 }
 
 /// One mesh whose corners stand in the order of the triangles.
-fn static_model(vertices: Vec<f32>, roughness: f32) -> StaticModel {
+fn static_model(vertices: Vec<f32>, roughness: f32) -> Result<StaticModel, String> {
     let (mut min, mut max) = (vec3(f32::MAX, f32::MAX, f32::MAX), vec3(f32::MIN, f32::MIN, f32::MIN));
     for p in vertices.chunks_exact(MODEL_VERTEX_FLOATS) {
         (min, max) = (vec3(min.x.min(p[0]), min.y.min(p[1]), min.z.min(p[2])), vec3(max.x.max(p[0]), max.y.max(p[1]), max.z.max(p[2])));
     }
     let indices = (0..(vertices.len() / MODEL_VERTEX_FLOATS) as u32).collect();
-    StaticModel {
+    finite(StaticModel {
         material_name: Default::default(), vertices, indices, texture_uri: None, texture_png: None, min, max,
         parts: Vec::new(), ground_ao: None, draw_layers: Vec::new(), detail_png: None, detail_scale: [0.; 2], prelit: false,
         anim_parts: Vec::new(), driven_parts: Vec::new(), sky: None, liquids: Vec::new(), liquid_ranges: Vec::new(),
         pbr: PbrMaterial { surface: None, metallic: 0., roughness, orm_png: None, ..Default::default() },
-    }
+    })
 }
 
 /// A mesh of one colour, ready for the GPU.
 pub fn prepared(mesh: &Mesh, color: [f32; 3], roughness: f32) -> Result<PreparedStaticPreview, String> {
     let mut vertices = Vec::new();
     pack(mesh, color, &mut vertices);
-    PreparedStaticPreview::prepare(static_model(vertices, roughness))
+    PreparedStaticPreview::prepare(static_model(vertices, roughness)?)
 }
 
 fn pack(mesh: &Mesh, [r, g, b]: [f32; 3], out: &mut Vec<f32>) {
@@ -193,5 +206,29 @@ mod tests {
         }
         let imports = "use mod.model.*\nuse mod.fab.*\nlet m = mod.model\nobject(m.import(\"/etc/passwd\"))\n";
         assert!(build(imports, ModelDialect::Fab, &PrepareControl::default()).is_err());
+    }
+
+    #[test]
+    fn a_corner_that_is_nowhere_is_found_wherever_it_hides() {
+        let mesh = |bad: f32, at: usize, axis: usize| {
+            let mut positions = vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]];
+            positions[at][axis] = bad;
+            Mesh { normals: vec![[0., 0., 1.]; 3], positions }
+        };
+        assert!(prepared(&mesh(0., 0, 0), [1.; 3], 0.5).is_ok());
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for (at, axis) in (0..3).flat_map(|at| (0..3).map(move |axis| (at, axis))) {
+                assert_eq!(prepared(&mesh(bad, at, axis), [1.; 3], 0.5).err().as_deref(), Some(NOT_FINITE), "{bad} at {at}, {axis}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_a_part_is_made_from_counts_as_well() {
+        // The part is a small box; what is cut away from it is large.
+        let control = PrepareControl::default();
+        assert!(fab(DUCK_BADGE, MOST_BYTES, &control).is_ok());
+        let why = fab(DUCK_BADGE, 64 << 10, &control).err().unwrap();
+        assert!(why.contains("memory") || why.contains("MB"), "{why}");
     }
 }

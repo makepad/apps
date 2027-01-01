@@ -39,6 +39,7 @@ use fab_microduck::sim::{FootContact, LinkPose, LINK_POSES};
 use gauges::{DuckGauges, GaugesAction, Page};
 use link::kind;
 use projector::panel::Panel;
+use projector::Hold;
 use stream::video_router::{self, FrameRouter, FrameSubscription, StampedFrame};
 use scene::{DuckScene, DuckSceneAction, View3d};
 use types::Feed;
@@ -831,7 +832,9 @@ impl App {
     /// The projector goes on by a frame, with its beam in the scene, and the model hears of its slide.
     fn advance_projector(&mut self, cx: &mut Cx, now: f64) {
         let Some(mut panel) = self.panel.take() else { return };
+        let all = self.worker().is_some_and(Worker::is_stopped);
         let mut link = self.link.as_mut();
+        panel.hold(Hold { all, robot: link.as_mut().is_some_and(|link| link.is_stopped()) });
         let robot = link.as_mut().and_then(|link| {
             let stopped = link.is_stopped();
             let duck = link.latest();
@@ -840,7 +843,11 @@ impl App {
             }
             (!stopped && duck.connected && self.mute_robot != Some(duck.session)).then_some(duck.session)
         });
-        panel.advance(cx, &self.ui, now, robot, |pcm| link.map_or(0, |link| link.play(pcm)));
+        panel.advance(cx, &self.ui, now, robot, |playback, pcm| link.as_mut().map_or(0, |link| link.play(playback, pcm)));
+        // Also when there is nothing to send: what waits of an older one goes.
+        if let Some(link) = link {
+            link.turn_to(panel.playback());
+        }
         let (kind, picture) = {
             let show = panel.show.borrow();
             if let Some(shown) = self.ai_slide.filter(|_| self.ai.projects()).and_then(|id| show.projector.outcome(id)) {

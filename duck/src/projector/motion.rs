@@ -1,14 +1,16 @@
 //! Films: a Splash document that says what is where at every moment, in 2D and with whole 3D scenes.
-use super::{faults, LoopMode};
-use makepad_motion::scene::{scene_diagnostics, SceneFiles, SceneMedia};
-use makepad_motion::MotionDoc;
-use makepad_score_live::PrepareControl;
+//!
+//! Anybody may have written one. So its scripts run on a worker alone, which can be stopped at any time,
+//! and the document has no files: see [`makepad_motion_draw::evaluated`].
+use super::{faults, Cancel, LoopMode};
+use makepad_motion_draw::evaluated::{EvaluatedDoc, EvaluationStop};
 use std::cell::RefCell;
-use std::sync::Arc;
 
 /// A film that was looked through once. Whoever plays it takes the document out.
 pub struct Film {
-    pub doc: RefCell<Option<MotionDoc>>,
+    pub doc: RefCell<Option<EvaluatedDoc>>,
+    /// Ends its scripts, wherever they run.
+    pub stop: EvaluationStop,
     pub seconds: f64,
 }
 
@@ -17,35 +19,27 @@ const LONGEST_S: f64 = 600.;
 /// Where it is looked at, as shares of its length.
 const LOOKS: [f64; 5] = [0., 0.25, 0.5, 0.75, 0.999];
 
-/// Nothing on this computer belongs to a film.
-struct NoFiles;
-
-impl SceneFiles for NoFiles {
-    fn load(&self, _media: &SceneMedia) -> Result<Arc<Vec<u8>>, String> {
-        Err("a projected film has no files".into())
-    }
-}
-
-/// Reads a film and looks at some of its pictures, without drawing them.
-pub fn load(source: &str, seconds: Option<f64>, control: &PrepareControl) -> Result<Film, String> {
-    let doc = MotionDoc::load(source).map_err(|all| faults(all.iter().map(ToString::to_string)))?;
-    let seconds = seconds.unwrap_or(doc.duration);
+/// Reads a film and all that is in it at any time, and looks at some of its pictures without drawing them.
+pub fn load(source: &str, seconds: Option<f64>, cancel: &Cancel) -> Result<Film, String> {
+    let mut doc = EvaluatedDoc::load(source, &cancel.films).map_err(|all| faults(all.iter().map(ToString::to_string)))?;
+    let seconds = seconds.unwrap_or(doc.doc().duration);
     if !(seconds > 0. && seconds <= LONGEST_S) {
         return Err(format!("the film's duration must be more than 0 and at most {LONGEST_S:.0} s"));
     }
-    let times = LOOKS.map(|part| part * seconds);
     let mut found = Vec::new();
-    for t in times {
-        if control.is_cancelled() {
+    for part in LOOKS {
+        match doc.eval(part * seconds) {
+            Ok(shown) => found.extend(shown.frame.errors.iter().filter(|fault| fault.is_error()).map(ToString::to_string)),
+            Err(why) => found.push(why),
+        }
+        if cancel.is_cancelled() {
             return Err("called off".into());
         }
-        found.extend(doc.eval(t).errors.iter().filter(|fault| fault.is_error()).map(ToString::to_string));
     }
-    found.extend(scene_diagnostics(&doc, &times, &NoFiles).iter().filter(|fault| fault.is_error()).map(ToString::to_string));
     // The same fault shows in every picture.
     let mut told = std::collections::HashSet::new();
     found.retain(|fault| told.insert(fault.clone()));
-    if found.is_empty() { Ok(Film { doc: RefCell::new(Some(doc)), seconds }) } else { Err(faults(found)) }
+    if found.is_empty() { Ok(Film { doc: RefCell::new(Some(doc)), stop: cancel.films.clone(), seconds }) } else { Err(faults(found)) }
 }
 
 /// The moment of the film that is shown `at` s after its start.
@@ -64,14 +58,24 @@ mod tests {
     #[test]
     fn the_films_that_come_with_the_app_have_no_fault_and_move() {
         for source in [SOLAR_SYSTEM, HINT_MOTION] {
-            let film = load(source, None, &PrepareControl::default()).unwrap_or_else(|why| panic!("{why}"));
-            let doc = film.doc.take().unwrap();
+            let film = load(source, None, &Cancel::default()).unwrap_or_else(|why| panic!("{why}"));
+            let mut doc = film.doc.take().unwrap();
             // Not even a warning.
-            let warnings: Vec<_> = doc.warnings.iter().chain(&scene_diagnostics(&doc, &[0., 3.], &NoFiles)).map(ToString::to_string).collect();
+            let warnings: Vec<_> = doc.doc().warnings.iter().map(ToString::to_string).collect();
             assert!(warnings.is_empty(), "{warnings:?}");
-            let [a, b] = [0.1, 3.].map(|t| doc.eval(t));
+            let [a, b] = [0.1, 3.].map(|t| doc.eval(t).unwrap().frame);
             assert!(a.errors.is_empty() && b.errors.is_empty() && !b.items.is_empty());
             assert_ne!(format!("{:?}", a.items), format!("{:?}", b.items));
+        }
+    }
+
+    #[test]
+    fn a_film_reaches_for_no_file_at_any_time_of_it() {
+        for path in ["/etc/passwd", "/dev/zero"] {
+            // Between two looks, so that none of them shows it.
+            let source = format!("use mod.motion.*\nuse mod.std.*\nMotion{{size: vec2(320, 180) duration: 12.0 layers: [Scene3D{{\n  path: \"{path}\" size: vec2(320, 180) span: [0.5, 1.5]\n}}]}}");
+            let why = load(&source, None, &Cancel::default()).err().unwrap_or_else(|| panic!("{path} was let in"));
+            assert!(why.contains("a projected film has no files"), "{why}");
         }
     }
 
@@ -81,8 +85,8 @@ mod tests {
         let last = moment(99., 12., LoopMode::Once);
         assert!(last < 12. && last > 11.99 && moment(5., 12., LoopMode::Once) == 5.);
         for seconds in [0., -1., f64::NAN, 1e9] {
-            assert!(load(HINT_MOTION, Some(seconds), &PrepareControl::default()).is_err(), "{seconds}");
+            assert!(load(HINT_MOTION, Some(seconds), &Cancel::default()).is_err(), "{seconds}");
         }
-        assert_eq!(load(HINT_MOTION, Some(2.), &PrepareControl::default()).ok().unwrap().seconds, 2.);
+        assert_eq!(load(HINT_MOTION, Some(2.), &Cancel::default()).ok().unwrap().seconds, 2.);
     }
 }

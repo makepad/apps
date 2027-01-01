@@ -20,6 +20,7 @@ use fab_microduck::sim::{Physics, Simulator};
 use fab_microduck::JOINTS;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{channel, Receiver, Sender, SyncSender, TryRecvError, TrySendError};
 use std::time::{Duration, Instant};
 
@@ -201,6 +202,8 @@ struct Going {
     inits: u32,
     /// The stop waits in `out`, or the rest of it.
     estop: bool,
+    /// [`super::Control::sound_from`] when the sound in `out` was last looked through.
+    sound_from: u64,
 }
 
 /// How the robot answered when it was asked for pictures.
@@ -425,11 +428,18 @@ impl Link {
             (going.asked, going.due) = (Some(Instant::now()), going.due + 1);
             going.out.push(&if self.streams { Message::RequestVideo } else { Message::RequestCamera });
         }
+        // What the socket has not taken of a playback that ended goes the same way as the rest of it.
+        let sound_from = self.ends.control.sound_from.load(Ordering::Acquire);
+        if going.sound_from != sound_from {
+            going.sound_from = sound_from;
+            going.out.withdraw(|of| of == kind::SPEAKER);
+        }
         if !same || self.stop != Stop::None {
             self.ends.forget_sound();
+            going.out.withdraw(|of| of == kind::SPEAKER);
         } else if going.out.bytes.len() < SOUND_BEHIND {
             self.pcm.resize(SOUND, 0);
-            let count = self.ends.sound.pop_slice(&mut self.pcm);
+            let count = self.ends.take_sound(&mut self.pcm);
             self.pcm.truncate(count);
             if count > 0 {
                 let message = Message::Speaker24k(std::mem::take(&mut self.pcm));
@@ -760,7 +770,7 @@ mod tests {
         let mut robot = Robot::meet(&listener);
         converse(&mut robot, standing(), |_| worker.latest().connected.then_some(()));
         let tune: Vec<i16> = (0..5000).collect();
-        assert_eq!(worker.play(&tune), tune.len());
+        assert_eq!(worker.play(1, &tune), tune.len());
         let mut heard: Vec<i16> = Vec::new();
         converse(&mut robot, standing(), |message| {
             if let Message::Speaker24k(pcm) = message {
@@ -772,7 +782,7 @@ mod tests {
         assert_eq!(heard, tune);
         // What plays when it is stopped does not go on after it.
         worker.emergency_stop();
-        worker.play(&tune);
+        worker.play(1, &tune);
         converse(&mut robot, stopped(), |message| {
             assert!(!matches!(message, Message::Speaker24k(_)));
             (worker.latest().operator_stop == OperatorStop::Holds).then_some(())
@@ -781,6 +791,42 @@ mod tests {
         wait_for(&mut worker, |s| s.notice == Notice::Refused(kind::SPEAKER));
         drop(worker);
         thread.join().unwrap();
+    }
+
+    #[test]
+    fn sound_that_waits_for_the_socket_goes_with_its_playback() {
+        /// A socket that is full until it has room.
+        struct Socket(bool, Vec<u8>);
+        impl Write for Socket {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if !self.0 {
+                    return Err(ErrorKind::WouldBlock.into());
+                }
+                self.1.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let (mut worker, ends) = channels(DuckSource::LiveLink);
+        let mut link = Link::new(ends, sync_channel(2).0);
+        link.state_at = Some(Instant::now());
+        let mut going = Going { session: link.snapshot.session, asked: Some(Instant::now()), due: 1, ..Default::default() };
+        let mut socket = Socket(false, Vec::new());
+        worker.play(1, &[1; 300]);
+        link.send(&mut going, &mut socket).unwrap();
+        assert!(!going.out.is_empty(), "it waits for the socket");
+        // Paused, and something else begins.
+        worker.turn_to(2);
+        link.send(&mut going, &mut socket).unwrap();
+        assert!(going.out.is_empty());
+        worker.play(3, &[3; 200]);
+        socket.0 = true;
+        link.send(&mut going, &mut socket).unwrap();
+        let mut expected = Vec::new();
+        Message::Speaker24k(vec![3; 200]).encode_into(&mut expected);
+        assert_eq!(socket.1, expected, "the new one alone, and whole");
     }
 
     #[test]

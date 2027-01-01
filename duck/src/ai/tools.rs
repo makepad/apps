@@ -8,7 +8,7 @@ use crate::companion::host::Trackers;
 use crate::companion::play_modes::Play;
 use crate::companion::Outcome;
 use crate::link::{kind, SkillRequest};
-use crate::projector::{presets, web, LoopMode, ModelDialect, ProjectorContent};
+use crate::projector::{presets, web, LoopMode, ModelDialect, ProjectorContent, ANSWER_S, HELD};
 use crate::types::{tof_is_usable, DuckSnapshot, DuckSource, Emotion, Motion, Notice, OperatorStop, Stick, UiCmd};
 use fab_microduck::behavior::StopCause;
 use fab_microduck::imu::projected_gravity;
@@ -38,7 +38,7 @@ const BEGINS: f64 = 2. * SETTLE;
 const LOOK: f64 = 3.;
 const LOOK_EVERY: f64 = 1.5;
 /// How long a slide may take until it is shown or refused, s: longer than the projector's own limit.
-const PROJECT: f64 = 30.;
+const PROJECT: f64 = ANSWER_S + 5.;
 /// The longest title and caption of a slide, in characters.
 const TITLE_CHARS: usize = 80;
 const CAPTION_CHARS: usize = 300;
@@ -383,6 +383,7 @@ fn refusal(call: &ToolCall, now: &Now) -> Option<String> {
     let why = match call {
         _ if call.moves() && is_stopped(now) => STOPPED,
         ToolCall::Status | ToolCall::Stop | ToolCall::StopPlaying | ToolCall::EmergencyStop => return None,
+        ToolCall::Project(ProjectorContent::Synth { .. } | ProjectorContent::Web { .. }) if is_stopped(now) => HELD,
         // The projector is this app's own: it needs neither a robot nor its motors.
         ToolCall::Project(_) | ToolCall::ClearProjector => return None,
         ToolCall::Say(_) => return now.mute.map(Into::into),
@@ -821,7 +822,7 @@ mod tests {
     #[test]
     fn a_slide_is_answered_once_it_is_shown_or_refused() {
         let film = [("title", "x"), ("splash_code", "Motion{}")];
-        // Neither a missing robot nor a stop keeps the projector dark.
+        // Neither a missing robot nor a stop keeps the projector dark, as long as nothing sounds.
         let duck = DuckSnapshot::new(DuckSource::LiveLink);
         let at = |at| Now { stopped: true, ..now(at, &duck) };
         for (shown, words) in [(Ok(()), "\"ok\":true"), (Err("3:7: no such layer".to_string()), "3:7: no such layer")] {
@@ -845,6 +846,28 @@ mod tests {
         runner.tick(&at(0.), &mut acts);
         runner.tick(&at(PROJECT + 1.), &mut acts);
         assert!(runner.take_replies().unwrap()[0].1, "it never answered");
+    }
+
+    #[test]
+    fn nothing_sounds_while_the_duck_is_stopped() {
+        let duck = DuckSnapshot::new(DuckSource::LiveLink);
+        let calls: [(&str, &[(&str, &str)]); 3] = [
+            ("play_synth", &[("title", "x"), ("splash_score", "x"), ("to_robot", "true")]), ("play_synth", &[("title", "x"), ("splash_score", "x")]),
+            ("project_web", &[("title", "x"), ("url", "https://example.com/")]),
+        ];
+        for (name, arguments) in calls {
+            for stopped in [true, false] {
+                let (mut runner, mut acts) = (Runner::default(), vec![]);
+                let now = Now { stopped, ..now(0., &duck) };
+                runner.call(name, &args(arguments), &now, &mut acts);
+                runner.tick(&now, &mut acts);
+                assert_eq!((acts.is_empty(), runner.projects()), (stopped, !stopped), "{name}: {acts:?}");
+                if stopped {
+                    let replies = runner.take_replies().unwrap();
+                    assert!(replies[0].1 && replies[0].0.contains("E-STOP"), "{replies:?}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -30,6 +30,8 @@ pub mod coverage;
 mod draw2d;
 /// The frame tool (`makepad-motion`, and hosts' pixel tests), on full Scene3D.
 #[cfg(feature = "scene3d")]
+pub mod evaluated;
+#[cfg(feature = "scene3d")]
 pub mod frame_tool;
 mod scene;
 pub mod paint;
@@ -709,6 +711,12 @@ pub struct MotionDraw {
     draw2d: draw2d::Draw2dDraws,
     /// Full three.js-level scenes (motion3d).
     scenes3d: scene3d::Scenes3d,
+    /// The scenes of the frame being drawn, where a worker evaluated them ([`evaluated`]), and
+    /// what draws them.
+    #[cfg(feature = "scene3d")]
+    evaluated: Option<HashMap<String, evaluated::EvaluatedScene>>,
+    #[cfg(feature = "scene3d")]
+    stages: evaluated::Stages,
     /// The canvases 2D layers are drawn into for 3D scenes (`layers:`).
     #[cfg_attr(not(feature = "scene3d"), allow(dead_code))]
     layer_targets: HashMap<String, RenderTarget>,
@@ -823,6 +831,8 @@ impl MotionDraw {
     /// shaders stay.
     pub fn release_gpu(&mut self, cx: &mut Cx) {
         self.scenes3d.release_all(cx);
+        #[cfg(feature = "scene3d")]
+        self.stages.release_all(cx);
         self.pool.release_all(cx);
         for target in self.layer_targets.values_mut().chain(self.data_targets.values_mut()).chain(self.tone_target.iter_mut()) {
             target.release(cx);
@@ -852,6 +862,10 @@ impl MotionDraw {
             draws, pool: RenderTargetPool::new(TARGET_IDLE_FRAMES), spans: Vec::new(), passes: Vec::new(), base: Affine::IDENTITY, pixels: (1, 1), transparent,
             images: HashMap::new(), svgs: HashMap::new(), videos: HashMap::new(),
             shaders: shader::Shaders::default(), widgets: widget::Widgets::default(), scenes: scene::Scenes::default(),
+            #[cfg(feature = "scene3d")]
+            evaluated: None,
+            #[cfg(feature = "scene3d")]
+            stages: Default::default(),
             draw2d: Default::default(), scenes3d: Default::default(), layer_targets: HashMap::new(), vectors: Default::default(), vector_open: false,
             prepared: HashMap::new(), static_cache: None, recorded: None, last: None, output: None, exact: false,
             glyphs_seen: Default::default(), fresh_glyphs: false, fresh_why: "", kinds_seen: Default::default(), inexact: String::new(), missing_at_record: Vec::new(),
@@ -1025,6 +1039,8 @@ impl MotionDraw {
         out.extend(self.widgets.errors());
         out.extend(self.scenes.errors());
         out.extend(self.scenes3d.errors());
+        #[cfg(feature = "scene3d")]
+        out.extend(self.stages.errors());
         out.extend(self.post_errors.iter().cloned());
         out.extend(self.geometry_errors.iter().cloned());
         out
@@ -1035,6 +1051,8 @@ impl MotionDraw {
         self.widgets.handle_event(cx, event);
         self.scenes.handle_event(cx, event);
         self.scenes3d.handle_event(cx, event);
+        #[cfg(feature = "scene3d")]
+        self.stages.handle_event(cx, event);
     }
 
     /// An item's box in document units, `[x0, y0, x1, y1]` (axis-aligned
@@ -1209,10 +1227,15 @@ impl MotionDraw {
     /// Preparation sinks leave the tile to the item's turn in its canvas,
     /// where it has the correct transform, mask and stacking order.
     fn refuse_plain_item(&mut self, item: &Item) -> bool {
-        if !self.plain {
+        #[cfg(feature = "scene3d")]
+        let evaluated = self.evaluated.is_some();
+        #[cfg(not(feature = "scene3d"))]
+        let evaluated = false;
+        if !self.plain && !evaluated {
             return false;
         }
         let what = match item.kind {
+            ItemKind::Scene3dDoc { .. } if evaluated => return false,
             ItemKind::Widget { .. } => "a widget",
             ItemKind::Shader { .. } => "a shader",
             ItemKind::Scene3D { .. } | ItemKind::Scene3dDoc { .. } => "a 3D scene",
@@ -1300,6 +1323,8 @@ impl MotionDraw {
         let posted: std::collections::HashSet<String> = self.group_posts.keys().cloned().collect();
         self.group_graphs.retain(|path, _| posted.contains(path));
         self.scenes3d.begin_frame(cx);
+        #[cfg(feature = "scene3d")]
+        self.stages.begin_frame(cx);
         self.shaders.begin_frame();
         self.kit.begin_frame(cx);
         self.geometry_errors.clear();
@@ -1682,6 +1707,7 @@ impl MotionDraw {
             // frame is done painting, and not exact (record it again).
             && self.kit.painted(cx) != KitPainted::Painting
             && self.scenes3d.painted(cx)
+            && self.stages_painted(cx)
     }
 
     /// A Scene3D the last recorded frame drew has its environment still
@@ -1692,7 +1718,27 @@ impl MotionDraw {
     /// that draws ahead of showing (the player's load warm draws) draws
     /// again until this is false.
     pub fn environment_pending(&self) -> bool {
+        #[cfg(feature = "scene3d")]
+        if self.stages.environment_pending() {
+            return true;
+        }
         self.scenes3d.environment_pending()
+    }
+
+    fn stages_painted(&self, _cx: &Cx) -> bool {
+        #[cfg(feature = "scene3d")]
+        return self.stages.painted(_cx);
+        #[cfg(not(feature = "scene3d"))]
+        true
+    }
+
+    /// Where a scene's node is in the frame being drawn ([`scene3d::Scenes3d::anchor`]).
+    fn scene_anchor(&self, scene: &str, node: &str) -> Option<([f64; 2], bool)> {
+        #[cfg(feature = "scene3d")]
+        if self.evaluated.is_some() {
+            return self.stages.anchor(scene, node);
+        }
+        self.scenes3d.anchor(scene, node)
     }
 
     /// The work and progress of the current frame, for a host watching for a stall.
@@ -1742,11 +1788,13 @@ impl MotionDraw {
     /// Keep the recorded frame attached while it has not painted: every
     /// pass of it, in recording order (the platform drops a pass the host's
     /// list no longer attaches).
-    pub fn reattach(&self, cx: &mut Cx2d) {
+    pub fn reattach(&mut self, cx: &mut Cx2d) {
         if self.recorded.is_none() {
             return;
         }
         self.scenes3d.reattach(cx);
+        #[cfg(feature = "scene3d")]
+        self.stages.reattach(cx);
         let Some((_, passes, _)) = &self.recorded else { return };
         // Every target this frame drew into, the pictures of a Scene3D's
         // 2D `layers:` too: a target left out goes stale when the host
@@ -2126,7 +2174,7 @@ impl MotionDraw {
             }
             if let ItemKind::Anchored { inner, scene, node } = &item.kind {
                 if self.plain { return; } // A plain frame has no scene to project this anchor.
-                if let Some((p, true)) = self.scenes3d.anchor(scene, node) {
+                if let Some((p, true)) = self.scene_anchor(scene, node) {
                     let saved = self.base;
                     self.base = saved.then(&Affine::translate(p[0], p[1]));
                     self.prepare(cx, inner.as_ref());
@@ -2356,7 +2404,7 @@ impl MotionDraw {
             if let ItemKind::Anchored { inner, scene, node } = &item.kind {
                 // Hidden until its scene has drawn, and while behind the camera.
                 if self.plain { return; } // A plain frame has no scene to project this anchor.
-                if let Some((p, true)) = self.scenes3d.anchor(scene, node) {
+                if let Some((p, true)) = self.scene_anchor(scene, node) {
                     let saved = self.base;
                     self.base = saved.then(&Affine::translate(p[0], p[1]));
                     self.draw_item_below(cx, inner.as_ref(), below);

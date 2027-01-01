@@ -7,12 +7,14 @@
 use super::holo::{self, corners, DrawHolo, Glow};
 use super::model3d::{Model, WIRE_FLOATS};
 use super::motion::{moment, Film};
-use super::synth::{music, Music, MusicOut, Spectrum, Track, Tune, BANDS, WAVE};
-use super::{LoopMode, Made, Projector, ProjectorContent, ProjectorSlide};
+use super::playback::{Playback, Speaker};
+use super::synth::{music, MusicOut, Spectrum, Track, BANDS, WAVE};
+use super::{faults, Bench, LoopMode, Made, Playhead, Projector, ProjectorContent, ProjectorSlide};
 use crate::duck_stage::bake_studio;
 use crate::mesh_upload::smoothed;
-use makepad_motion::{Fit, MotionDoc, MotionFrame};
-use makepad_motion_draw::{MotionDraw, SceneLoaded};
+use makepad_motion::Fit;
+use makepad_motion_draw::evaluated::{EvaluatedDoc, EvaluatedFrame, EvaluationStop};
+use makepad_motion_draw::MotionDraw;
 use makepad_render::env_map::GeneratedEnvMap;
 use makepad_render::*;
 use makepad_scene::{Background, Environment, Fog, Ibl, IblSource, KeyReflection, SunConfig, TextureRef, World};
@@ -21,6 +23,7 @@ use makepad_widgets::*;
 use std::cell::RefCell;
 use std::fmt::Write;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 script_mod! {
@@ -69,6 +72,8 @@ script_mod! {
         }
         // Room that stays free under it where its height is its own.
         spare: 0.0
+        // It renders the picture for others and shows none itself.
+        off_screen: false
         page: WebView{width: Fill height: Fill visible: false draw_bg +: {color: #x080c0f}}
         draw_back +: {color: #x080c0f}
         draw_words +: {color: #xd7f4f6 text_style: theme.font_bold{font_size: 13}}
@@ -85,79 +90,139 @@ const MODEL: &str = "projected";
 const PLATE: &str = "plate";
 /// The most pixels that a picture is rendered with, across.
 const WIDEST: f64 = 2560.;
+/// The size of a picture that only the beam shows.
+const OFF_SCREEN: Vec2d = Vec2d { x: 960., y: 540. };
 
-/// What a film needs to be drawn.
+/// How long the scripts of one picture of a film may run, s. The screen goes on meanwhile.
+const FRAME_S: f64 = 2.;
+
+/// One picture of a film under way on the pool: the document comes back with it, unless it was stopped.
+struct Step {
+    task: TaskHandle<Option<(EvaluatedDoc, Result<EvaluatedFrame, String>)>>,
+    began: Arc<AtomicBool>,
+    /// When its time is over; it does not count while the pool is busy with other work.
+    until: Option<f64>,
+}
+
+/// What a film needs to be drawn. Its scripts run on the pool, and a worker alone ever touches its
+/// document; here there are finished pictures.
 #[derive(Default)]
 struct Cinema {
     draw: Option<MotionDraw>,
     /// Away while the pool works out a picture.
-    doc: Option<MotionDoc>,
+    doc: Option<EvaluatedDoc>,
+    stop: EvaluationStop,
     seconds: f64,
     mode: LoopMode,
-    working: Option<TaskHandle<(MotionDoc, MotionFrame)>>,
+    step: Option<Step>,
     /// The moment that was last asked for.
     asked: Option<f64>,
-    frame: Option<MotionFrame>,
-    /// 3D scenes that are read before their first picture.
-    scenes: Vec<TaskHandle<SceneLoaded>>,
+    frame: Option<EvaluatedFrame>,
     is_new: bool,
 }
 
 impl Cinema {
-    fn load(&mut self, film: &Film, mode: LoopMode) {
-        let draw = self.draw.take();
-        *self = Self { draw, doc: film.doc.take(), seconds: film.seconds, mode, ..Self::default() };
+    fn load(&mut self, cx: &mut Cx, film: &Film, mode: LoopMode, bench: &mut Bench) {
+        self.end(cx, bench);
+        (self.doc, self.stop, self.seconds, self.mode) = (film.doc.take(), film.stop.clone(), film.seconds, mode);
     }
 
-    /// Returns whether there is something new to draw.
-    fn advance(&mut self, cx: &mut Cx, at: f64) -> Result<bool, String> {
-        if let Some(done) = self.working.as_mut().and_then(TaskHandle::try_take) {
-            self.working = None;
-            let (doc, frame) = done.map_err(|_| "the film broke off")?;
-            (self.doc, self.frame, self.is_new) = (Some(doc), Some(frame), true);
+    /// Lets go of the film and of all that it has on the GPU.
+    fn end(&mut self, cx: &mut Cx, bench: &mut Bench) {
+        self.stop.stop();
+        let was = std::mem::take(self);
+        if let Some(step) = was.step {
+            bench.retire(step.task);
         }
-        let mut i = 0;
-        while i < self.scenes.len() {
-            let Some(done) = self.scenes[i].try_take() else { i += 1; continue };
-            drop(self.scenes.swap_remove(i));
-            let loaded = done.map_err(|_| "a 3D scene of the film broke off")?;
-            if let Some(rest) = MotionDraw::adopt_scene(loaded) {
-                if let Ok(task) = cx.task_pool().submit(Class::Background, rest) {
-                    task.detach();
-                }
+        if let Some(mut draw) = was.draw {
+            draw.release_gpu(cx);
+        }
+        if was.doc.is_some() || was.frame.is_some() {
+            // They may be large.
+            if let Ok(task) = cx.task_pool().submit(Class::Background, move || drop((was.doc, was.frame))) {
+                task.detach();
             }
-            self.is_new = true;
+        }
+    }
+
+    /// Returns whether there is something new to draw. An error ends the film.
+    fn advance(&mut self, cx: &mut Cx, at: f64, now: f64, bench: &mut Bench) -> Result<bool, String> {
+        if let Some(step) = &mut self.step {
+            if let Some(done) = step.task.try_take() {
+                self.step = None;
+                let (doc, frame) = done.ok().flatten().ok_or("the film broke off")?;
+                self.doc = Some(doc);
+                (self.frame, self.is_new) = (Some(frame?), true);
+            } else if step.began.load(Ordering::Acquire) && now > *step.until.get_or_insert(now + FRAME_S) {
+                self.stop.stop();
+                bench.retire(self.step.take().expect("it is under way").task);
+                return Err(format!("one picture of the film took longer than {FRAME_S:.0} s; make it simpler"));
+            }
         }
         let at = moment(at, self.seconds, self.mode);
         if self.asked != Some(at) {
-            if let Some(doc) = self.doc.take() {
+            if let Some(mut doc) = self.doc.take() {
                 self.asked = Some(at);
-                let work = move || { let frame = doc.eval(at); (doc, frame) };
-                self.working = Some(cx.task_pool().submit_named(Class::Visible, "projector-film", work).map_err(|e| format!("the film stopped: {e:?}"))?);
+                let (began, stop) = (Arc::new(AtomicBool::new(false)), self.stop.clone());
+                let begins = began.clone();
+                let work = move || {
+                    begins.store(true, Ordering::Release);
+                    let frame = doc.eval(at);
+                    (!stop.is_stopped()).then_some((doc, frame))
+                };
+                let task = cx.task_pool().submit_named(Class::Visible, "projector-film", work).map_err(|e| format!("the film stopped: {e:?}"))?;
+                self.step = Some(Step { task, began, until: None });
             }
         }
         // Glyphs, scenes and lights get ready over some frames, also while the film stands still.
         let settles = self.draw.as_ref().is_some_and(|draw| !draw.ready() || draw.environment_pending() || self.frame.is_some() && !draw.exact(cx));
-        Ok(std::mem::take(&mut self.is_new) || settles && self.scenes.is_empty())
+        Ok(std::mem::take(&mut self.is_new) || settles)
     }
 
     /// `None` while its first picture is not ready.
     fn draw(&mut self, cx: &mut Cx2d, pixels: (u32, u32)) -> Option<(Texture, DrawPassId)> {
-        let frame = self.frame.as_ref()?;
-        let draw = self.draw.get_or_insert_with(|| MotionDraw::new(cx.cx));
-        if self.scenes.is_empty() {
-            for load in draw.scene_loads(frame) {
-                match cx.task_pool().submit_named(Class::Visible, "projector-scene", move || load.run()) {
-                    Ok(task) => self.scenes.push(task),
-                    Err(e) => log!("a 3D scene of the film cannot be read: {e:?}"),
-                }
-            }
-        }
-        if !self.scenes.is_empty() {
-            return None;
-        }
-        let drawn = draw.draw_fit(cx, frame, pixels, Fit::Fit);
+        let frame = self.frame.as_mut()?;
+        let drawn = self.draw.get_or_insert_with(|| MotionDraw::new(cx.cx)).draw_evaluated_fit(cx, frame, pixels, Fit::Fit);
         Some((drawn.texture, drawn.last))
+    }
+
+    /// How the picture came out that was drawn; `None` until the GPU has it.
+    fn came_out(&self, cx: &Cx) -> Option<Result<(), String>> {
+        let draw = self.draw.as_ref()?;
+        let errors = draw.errors();
+        if !errors.is_empty() {
+            return Some(Err(faults(errors)));
+        }
+        draw.painted(cx).then_some(Ok(()))
+    }
+}
+
+/// A picture that is drawn with the shapes of the screen, for a beam to show.
+struct Sheet {
+    pass: DrawPass,
+    list: DrawList2d,
+    color: Texture,
+}
+
+impl Sheet {
+    fn new(cx: &mut Cx) -> Self {
+        let pass = DrawPass::new(cx);
+        let color = Texture::new_with_format(cx, TextureFormat::RenderBGRAu8 { size: TextureSize::Auto, initial: true });
+        pass.set_color_texture(cx, &color, DrawPassClearColor::ClearWith(vec4(0.031, 0.047, 0.059, 1.)));
+        Self { pass, list: DrawList2d::new(cx), color }
+    }
+
+    fn draw(&mut self, cx: &mut Cx2d, size: Vec2d, dpi: f64, with: impl FnOnce(&mut Cx2d, Rect)) -> (Texture, DrawPassId) {
+        self.pass.set_size(cx, size);
+        cx.make_child_pass(&self.pass);
+        cx.begin_pass(&self.pass, Some(dpi));
+        self.list.begin_always(cx);
+        cx.begin_root_turtle(size, Layout::default());
+        with(cx, Rect { pos: dvec2(0., 0.), size });
+        cx.end_pass_sized_turtle();
+        self.list.end(cx);
+        cx.end_pass(&self.pass);
+        (self.color.clone(), self.pass.draw_pass_id())
     }
 }
 
@@ -335,29 +400,16 @@ fn key() -> Vec3f {
     vec3(-0.45, 0.76, 0.47).normalize()
 }
 
-/// The robot's loudspeaker, as far as a tune is sent there.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Speaker {
-    /// This computer's.
-    #[default]
-    Here,
-    /// The robot's, in this session of it.
-    Robot(u32),
-}
-
 /// What goes on on the projector.
 pub struct Show {
     pub projector: Projector,
-    pub music: Music,
+    playback: Playback,
     cinema: Cinema,
     table: Option<Table>,
-    track: Option<Arc<Track>>,
-    tune: Option<Tune>,
-    pub speaker: Speaker,
+    sheet: Option<Sheet>,
     spectrum: Box<Spectrum>,
-    /// The slide that was taken in last, and whether the music was last told to go on.
+    /// The slide that was taken in last.
     id: Option<u64>,
-    sounds: bool,
     pub wired: bool,
     touched: f64,
     now: f64,
@@ -378,7 +430,7 @@ impl Show {
     pub fn new() -> (Rc<RefCell<Self>>, MusicOut) {
         let (music, out) = music();
         let show = Self {
-            projector: Projector::default(), music, cinema: Cinema::default(), table: None, track: None, tune: None, speaker: Speaker::Here, spectrum: Default::default(), id: None, sounds: false,
+            projector: Projector::default(), playback: Playback::new(music), cinema: Cinema::default(), table: None, sheet: None, spectrum: Default::default(), id: None,
             wired: false, touched: 0., now: 0., picture: None, drawn: 0, seen: (dvec2(1., 1.), 1.), finest: (dvec2(1., 1.), 1.), pictured: None, words: String::new(), info: String::new(),
         };
         (Rc::new(RefCell::new(show)), out)
@@ -394,18 +446,24 @@ impl Show {
     }
 
     pub fn play_or_pause(&mut self) {
-        let is_over = self.track.as_ref().is_some_and(|track| self.projector.head.at >= track.seconds());
-        if is_over { self.replay() } else { self.projector.head.plays ^= true }
+        let is_over = self.playback.track().is_some_and(|track| self.projector.head.at >= track.seconds());
+        if is_over { self.replay() } else { self.projector.head.plays = !self.projector.head.plays && !self.projector.is_shown_held() }
     }
 
     pub fn replay(&mut self) {
         self.projector.replay();
         if !self.projector.is_building() {
-            self.music.seek(0);
-            if let Some(tune) = &mut self.tune {
-                tune.rewind();
-            }
+            self.playback.rewind();
         }
+    }
+
+    pub fn speaker(&self) -> Speaker {
+        self.playback.speaker()
+    }
+
+    /// What the robot gets has this number, see [`Playback::number`].
+    pub fn playback(&self) -> u64 {
+        self.playback.number()
     }
 
     /// The picture that a beam can show in the air, if the slide is one.
@@ -415,19 +473,21 @@ impl Show {
 
     /// Takes in a slide that is new on the screen. `robot`: the session of a robot that may play it.
     fn take_in(&mut self, cx: &mut Cx, robot: Option<u32>) {
-        (self.track, self.tune, self.speaker) = (None, None, Speaker::Here);
-        let Some(slide) = self.projector.shown().cloned() else {
-            self.cinema.load(&Film { doc: RefCell::new(None), seconds: 1. }, LoopMode::Once);
-            self.music.load(None);
-            self.info.clear();
-            return;
-        };
+        let track = self.projector.shown().and_then(|slide| if let Made::Music(track) = &slide.made { Some(track.clone()) } else { None });
+        self.playback.take_in(track, robot, self.projector.last_order());
+        self.cinema.end(cx, &mut self.projector.bench);
         self.info.clear();
         self.touched = 0.;
+        let Some(slide) = self.projector.shown().cloned() else {
+            // On standby nothing of it stays with the GPU.
+            (self.table, self.sheet, self.picture, self.pictured) = (None, None, None, None);
+            *self.spectrum = Spectrum::default();
+            return;
+        };
         match &slide.made {
             Made::Film(film) => {
                 let mode = if let ProjectorContent::Motion { loop_mode, .. } = slide.content { loop_mode } else { LoopMode::Loop };
-                self.cinema.load(film, mode);
+                self.cinema.load(cx, film, mode, &mut self.projector.bench);
             }
             Made::Model(model) => {
                 self.table.get_or_insert_with(|| Table::new(cx)).load(cx, model);
@@ -436,30 +496,16 @@ impl Show {
                 let (unit, per_m) = match size.x.max(size.y).max(size.z) { most if most < 0.1 => ("mm", 1e3), most if most < 1. => ("cm", 1e2), _ => ("m", 1.) };
                 let _ = write!(self.info, "{} triangles  ·  {:.1} × {:.1} × {:.1} {unit}", grouped(model.triangles), size.x * per_m, size.y * per_m, size.z * per_m);
             }
-            Made::Music(track) => {
-                self.track = Some(track.clone());
-                if let Some(session) = robot.filter(|_| !track.robot.is_empty()) {
-                    (self.tune, self.speaker) = (Some(Tune::new(track.clone())), Speaker::Robot(session));
-                }
-            }
+            // It is heard at once.
+            Made::Music(_) => self.projector.saw(slide.id),
             Made::Page(_) => {}
         }
-        self.music.load(self.track.clone().filter(|_| self.speaker == Speaker::Here));
-        self.sounds = false;
     }
 
-    /// The robot cannot play it, or is gone: it goes on here.
-    fn sound_here(&mut self) {
-        (self.tune, self.speaker, self.sounds) = (None, Speaker::Here, false);
-        if let Some(track) = &self.track {
-            self.music.load(Some(track.clone()));
-            self.music.seek((self.projector.head.at * f64::from(track.rate)) as u64);
-        }
-    }
-
-    /// Goes on by a frame. `robot` as for [`Self::take_in`]; `send` hands samples to it. Returns whether the
+    /// Goes on by a frame. `robot` as for [`Self::take_in`]; `send` hands it samples of the playback with
+    /// that number. Returns whether the
     /// screen is to be drawn again.
-    pub fn advance(&mut self, cx: &mut Cx, now: f64, robot: Option<u32>, send: impl FnOnce(&[i16]) -> usize) -> bool {
+    pub fn advance(&mut self, cx: &mut Cx, now: f64, robot: Option<u32>, send: impl FnOnce(u64, &[i16]) -> usize) -> bool {
         let seconds = (now - self.now).clamp(0., 0.1);
         self.now = now;
         let mut is_new = self.projector.poll(&cx.task_pool(), now);
@@ -469,31 +515,29 @@ impl Show {
             self.take_in(cx, robot);
             is_new = true;
         }
-        if matches!(self.speaker, Speaker::Robot(session) if robot != Some(session)) {
-            self.sound_here();
-        }
-        let plays = self.projector.head.plays;
-        if self.sounds != plays {
-            self.sounds = plays;
-            self.music.play(plays && self.speaker == Speaker::Here);
-        }
-        self.music.flush();
-        let Some(slide) = self.projector.shown().cloned() else { return true };
-        if plays {
+        if self.projector.head.plays {
             self.projector.head.at += seconds;
         }
-        let at = self.projector.head.at;
+        let order = self.projector.last_order();
+        self.playback.advance(&mut self.projector.head, order, robot, send);
+        let Some(slide) = self.projector.shown().cloned() else { return true };
+        let Playhead { at, plays } = self.projector.head;
         let moves = match &slide.made {
-            Made::Film(_) => match self.cinema.advance(cx, at) {
-                Ok(moves) => moves,
-                Err(why) => {
-                    log!("{why}");
-                    self.projector.head.plays = false;
-                    false
+            Made::Film(_) => {
+                let moves = self.cinema.advance(cx, at, now, &mut self.projector.bench);
+                let waits = self.pictured == Some(slide.id) && !self.projector.is_seen();
+                match (&moves, if waits { self.cinema.came_out(cx) } else { None }) {
+                    (Err(why), _) | (_, Some(Err(why))) => self.projector.withdraw(slide.id, why.clone()),
+                    (_, Some(Ok(()))) => self.projector.saw(slide.id),
+                    _ => {}
                 }
-            },
+                moves.unwrap_or(true)
+            }
             Made::Model(_) => {
                 let turns = plays && now - self.touched > RESTS;
+                if self.pictured == Some(slide.id) && !self.projector.is_seen() && self.table.as_ref().is_some_and(|table| table.renderer.items_ready(cx)) {
+                    self.projector.saw(slide.id);
+                }
                 self.table.as_mut().is_some_and(|table| {
                     if turns {
                         table.yaw = (table.yaw + SPIN * seconds as f32) % std::f32::consts::TAU;
@@ -502,19 +546,6 @@ impl Show {
                 })
             }
             Made::Music(track) => {
-                let at = match &mut self.tune {
-                    Some(tune) => {
-                        if plays {
-                            tune.feed(at, send);
-                        }
-                        at.min(track.seconds())
-                    }
-                    None => self.music.at() as f64 / f64::from(track.rate),
-                };
-                self.projector.head.at = at;
-                if at >= track.seconds() {
-                    self.projector.head.plays = false;
-                }
                 self.spectrum.look(track, (at * f64::from(track.rate)) as u64, plays, seconds as f32);
                 plays || self.spectrum.bands.iter().any(|band| *band > 0.01)
             }
@@ -565,6 +596,8 @@ pub struct ProjectorView {
     #[live] draw_sky: DrawSceneSky,
     #[live] draw_models: DrawSceneSkinned,
     #[live] spare: f64,
+    #[live] off_screen: bool,
+    #[visible] #[live(true)] visible: bool,
     #[find] #[redraw] #[live] page: WidgetRef,
     /// This view and not another one shows the page.
     #[rust] has_page: bool,
@@ -624,7 +657,13 @@ impl ProjectorView {
                 table.draw(cx, room, fine, show.wired, &mut self.draw_sky, &mut self.draw_models, &mut self.draw_holo);
                 (table.color.clone(), table.pass.draw_pass_id())
             }),
-            _ => None,
+            Made::Music(track) => {
+                let mut sheet = show.sheet.take().unwrap_or_else(|| Sheet::new(cx));
+                let picture = sheet.draw(cx, room, dpi, |cx, room| self.draw_music(cx, show, track, room));
+                show.sheet = Some(sheet);
+                Some(picture)
+            }
+            Made::Page(_) => None,
         };
         if new.is_some() {
             (show.picture, show.pictured) = (new, Some(slide.id));
@@ -665,6 +704,18 @@ impl ProjectorView {
 
 impl Widget for ProjectorView {
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        if !self.visible {
+            return DrawStep::done();
+        }
+        if self.off_screen {
+            if let Some(show) = self.show.clone() {
+                let show = &mut *show.borrow_mut();
+                if let Some(slide) = show.slide().cloned() {
+                    self.render(cx, show, &slide, Rect { pos: dvec2(0., 0.), size: OFF_SCREEN });
+                }
+            }
+            return DrawStep::done();
+        }
         let mut walk = walk;
         if walk.height.is_fit() {
             let width = cx.peek_walk_turtle(Walk { height: Size::Fixed(1.), ..walk }).size.x;
@@ -689,7 +740,7 @@ impl Widget for ProjectorView {
             return DrawStep::done();
         };
         match &slide.made {
-            Made::Film(_) | Made::Model(_) => {
+            Made::Film(_) | Made::Model(_) | Made::Music(_) => {
                 self.render(cx, show, &slide, room);
                 if show.pictured == Some(slide.id) {
                     if let Some((picture, pass)) = &show.picture {
@@ -702,14 +753,12 @@ impl Widget for ProjectorView {
                     self.draw_info.draw_abs(cx, rect.pos + dvec2(12., 10.), &show.info);
                 }
             }
-            Made::Music(track) => self.draw_music(cx, show, track, room),
             Made::Page(_) if !self.has_page => self.write_middle(cx, room, "The page is on the other screen."),
             Made::Page(_) => {
                 // A page fills whatever shape there is.
                 self.page.draw_walk_all(cx, scope, Walk { abs_pos: Some(rect.pos), ..Walk::fixed(rect.size.x, rect.size.y) });
                 let words = match self.page.as_web_view().state().mode {
-                    WebViewMode::Unsupported => "No web page can be shown here: the browser that Makepad brings along is missing. Films, models and music work without it.",
-                    WebViewMode::Pending => "Opening the page",
+                    WebViewMode::Pending | WebViewMode::Unsupported => "Opening the page",
                     _ => return DrawStep::done(),
                 };
                 self.draw_back.draw_abs(cx, rect);
@@ -781,5 +830,75 @@ mod tests {
             // Nowhere towards its own middle.
             assert!(p[0] * n[0] + (p[1] + 0.03) * n[1] + p[2] * n[2] > 0., "{n:?} at {p:?}");
         }
+    }
+
+    fn show_of(source: &str) -> (Cx, Rc<RefCell<Show>>, u64) {
+        let cx = Cx::new(Box::new(|_, _| {}));
+        let (show, _) = Show::new();
+        let content = ProjectorContent::Motion { title: "x".into(), splash_code: source.into(), caption: String::new(), duration_s: None, loop_mode: LoopMode::Once };
+        let id = show.borrow_mut().projector.show(content);
+        (cx, show, id)
+    }
+
+    /// Goes on by frames until it `is_there`, and returns the longest of them in s.
+    fn frames(cx: &mut Cx, show: &mut Show, now: &mut f64, is_there: impl Fn(&Show) -> bool) -> f64 {
+        let (began, mut longest) = (std::time::Instant::now(), 0f64);
+        while !is_there(show) {
+            assert!(began.elapsed().as_secs() < 60, "{:?}", show.projector.fault());
+            *now += 1e-3;
+            let frame = std::time::Instant::now();
+            show.advance(cx, *now, None, |_, _| 0);
+            longest = longest.max(frame.elapsed().as_secs_f64());
+            std::thread::yield_now();
+        }
+        longest
+    }
+
+    /// Nobody draws here, so the longest frame is what the scripts cost the screen: nothing.
+    #[test]
+    fn a_film_that_never_ends_a_picture_does_not_hold_the_screen() {
+        // Between two of the looks that a film gets before it is shown.
+        let busy = "{ let mut x = 0 for i in 0..1000000000 { x = x + i } x }";
+        let rects = (0..400).map(|_| format!("Rect{{size: vec2(4, 4) fill: #fff x: fn(t) {{ if t > 0.2 && t < 2.9 {busy} else {{ 0.0 }} }}}}")).collect::<Vec<_>>().join("\n");
+        let (mut cx, show, id) = show_of(&format!("use mod.motion.*\nMotion{{size: vec2(320, 180) duration: 12.0 layers: [{rects}]}}"));
+        let show = &mut *show.borrow_mut();
+        let mut now = 0.;
+        frames(&mut cx, show, &mut now, |show| show.slide().is_some());
+        show.projector.head.at = 1.;
+        let longest = frames(&mut cx, show, &mut now, |show| show.cinema.asked.is_some_and(|at| at > 0.2) && show.cinema.step.as_ref().is_some_and(|step| step.until.is_some()));
+        assert!(longest < 0.5, "a frame took {longest} s");
+        now += FRAME_S + 1.;
+        let frame = std::time::Instant::now();
+        show.advance(&mut cx, now, None, |_, _| 0);
+        assert!(frame.elapsed().as_secs_f64() < 0.5 && show.slide().is_none());
+        assert!(show.projector.outcome(id).unwrap().unwrap_err().contains("longer than"));
+        // And its worker is free again.
+        show.projector.show(super::super::presets::Preset::Rocket.content(false));
+        frames(&mut cx, show, &mut now, |show| show.slide().is_some());
+    }
+
+    #[test]
+    fn clearing_lets_go_of_all_that_a_slide_had() {
+        use super::super::presets::Preset;
+        let (mut cx, show, _) = show_of(super::super::presets::HINT_MOTION);
+        let show = &mut *show.borrow_mut();
+        let mut now = 0.;
+        frames(&mut cx, show, &mut now, |show| show.cinema.frame.is_some());
+        let stop = show.cinema.stop.clone();
+        let picture = (Texture::new(&mut cx), DrawPass::new(&mut cx).draw_pass_id());
+        (show.picture, show.pictured) = (Some(picture), show.id);
+        assert!(show.picture().is_some());
+        show.projector.clear();
+        show.advance(&mut cx, now, None, |_, _| 0);
+        assert!(stop.is_stopped() && show.cinema.doc.is_none() && show.cinema.frame.is_none() && show.cinema.step.is_none() && show.cinema.draw.is_none());
+        assert!(show.picture.is_none() && show.pictured.is_none() && show.table.is_none() && show.sheet.is_none() && show.playback.track().is_none());
+        // A tune is heard at once, so it came out well, and it goes as well.
+        let id = show.projector.show(Preset::Chiptune.content(false));
+        frames(&mut cx, show, &mut now, |show| show.id == Some(id));
+        assert_eq!(show.projector.outcome(id), Some(Ok(())));
+        let track = Arc::downgrade(show.playback.track().unwrap());
+        show.projector.clear();
+        show.advance(&mut cx, now, None, |_, _| 0);
+        assert!(track.upgrade().is_none(), "and its memory with it");
     }
 }

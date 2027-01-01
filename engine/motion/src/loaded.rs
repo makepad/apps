@@ -71,36 +71,49 @@ impl LoadedLayers {
     /// Every layer, depth first (groups before their children, masks after
     /// their group's children).
     pub fn all_layers(&self) -> Vec<&Layer> {
-        fn walk<'a>(layers: &'a [Layer], out: &mut Vec<&'a Layer>) {
+        self.walk_layers(false)
+    }
+
+    /// [`Self::all_layers`] and every copy a `Repeat` makes of its layer for a list: whatever a
+    /// frame can show, at any time.
+    pub fn every_layer(&self) -> Vec<&Layer> {
+        self.walk_layers(true)
+    }
+
+    fn walk_layers(&self, copies: bool) -> Vec<&Layer> {
+        fn walk<'a>(layers: &'a [Layer], copies: bool, out: &mut Vec<&'a Layer>) {
             for layer in layers {
                 out.push(layer);
                 if let LayerKind::Bones(rig) = &layer.kind {
-                    walk(&rig.layers, out);
+                    walk(&rig.layers, copies, out);
                 }
                 if let LayerKind::Group { layers, mask, .. } = &layer.kind {
-                    walk(layers, out);
+                    walk(layers, copies, out);
                     if let Some(mask) = mask {
-                        walk(std::slice::from_ref(mask), out);
+                        walk(std::slice::from_ref(mask), copies, out);
                     }
                 }
-                if let LayerKind::Repeat { layer, .. } = &layer.kind {
-                    walk(std::slice::from_ref(layer), out);
+                if let LayerKind::Repeat { layer, items, .. } = &layer.kind {
+                    walk(std::slice::from_ref(layer), copies, out);
+                    if copies {
+                        walk(items, copies, out);
+                    }
                 }
                 if let LayerKind::FlyThrough { layers, .. } = &layer.kind {
-                    walk(layers, out);
+                    walk(layers, copies, out);
                 }
                 if let LayerKind::Anchored { layer, .. } = &layer.kind {
-                    walk(std::slice::from_ref(layer.as_ref()), out);
+                    walk(std::slice::from_ref(layer.as_ref()), copies, out);
                 }
                 if let LayerKind::Scene3dDoc { layers, .. } = &layer.kind {
                     for (_, layer) in layers {
-                        walk(std::slice::from_ref(layer), out);
+                        walk(std::slice::from_ref(layer), copies, out);
                     }
                 }
             }
         }
         let mut out = Vec::new();
-        walk(&self.layers, &mut out);
+        walk(&self.layers, copies, &mut out);
         out
     }
 

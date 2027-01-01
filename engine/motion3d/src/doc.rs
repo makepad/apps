@@ -537,6 +537,12 @@ impl Scene3dDoc {
         old.keys().chain(new.keys()).all(|k| old.get(k) == new.get(k) || self.read_at_load.as_ref().is_some_and(|read| !read.contains(k)))
     }
 
+    /// What stops this scene's evaluations from another thread: a run under its limits bails,
+    /// and so does every later one.
+    pub fn interrupt(&mut self) -> makepad_script::ScriptInterrupt {
+        self.vm.with(None, |vm| vm.bx.interrupt_handle())
+    }
+
     /// The host inputs its closures read from now on (see [`Self::takes_inputs`]).
     pub fn set_inputs(&mut self, inputs: HashMap<String, InputValue>) {
         if let Some(h) = self.vm.own_host() {

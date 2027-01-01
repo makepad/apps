@@ -120,8 +120,9 @@ impl DrawHolo {
 
     pub fn set_picture(&mut self, picture: Option<&Texture>) {
         self.pictured = f32::from(u8::from(picture.is_some()));
-        if let Some(picture) = picture {
-            self.draw_vars.set_texture(0, picture);
+        match picture {
+            Some(picture) => self.draw_vars.set_texture(0, picture),
+            None => self.draw_vars.empty_texture(0),
         }
     }
 }

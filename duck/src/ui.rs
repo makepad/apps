@@ -80,7 +80,7 @@ script_mod! {
                             }
                             middle_parts := View{
                                 width: Fill height: Fill flow: Right
-                                duck_pane := View{width: Fill height: Fill scene := DuckScene{width: Fill height: Fill}}
+                                duck_pane := View{width: Fill height: Fill beam_view := ProjectorView{width: 0 height: 0 off_screen: true} scene := DuckScene{width: Fill height: Fill}}
                                 parts_rule := RectView{visible: false width: 1 height: Fill draw_bg.color: #x394349}
                                 projector_pane := RectView{visible: false width: Fill height: Fill draw_bg.color: #x141c21 ScrollYView{
                                     width: Fill height: Fill flow: Down spacing: 8 padding: Inset{left: 12 right: 12 top: 8 bottom: 6}

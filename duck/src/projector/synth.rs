@@ -6,8 +6,8 @@ use makepad_lock_free::{ring, Consumer, Producer};
 use makepad_score_live::render::{natural_length, render_loaded};
 use makepad_score_live::{load_controlled, NoSamples, PrepareControl, RenderOpts};
 use makepad_widgets::makepad_platform::audio::AudioBuffer;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 /// No piece is longer, s: the rest is cut off.
 pub const LONGEST_S: f64 = 60.;
@@ -75,31 +75,51 @@ pub fn for_robot(track: &Track) -> Vec<i16> {
     }).collect()
 }
 
-enum Cue {
-    /// Another piece, or none.
-    Load(Option<Arc<Track>>),
-    Play(bool),
-    /// On from that sample.
-    Seek(u64),
+/// What is to sound from now on: each one replaces the one before. The piece itself is held by [`Music`]
+/// alone until the audio thread takes it, so that one which was replaced meanwhile is gone at once.
+struct Cue {
+    turn: u32,
+    track: Weak<Track>,
+    /// From that sample.
+    from: u32,
+}
+
+/// What the audio thread is done with: it must not free it itself.
+struct Gone {
+    _track: Option<Arc<Track>>,
+    _cue: Weak<Track>,
+}
+
+/// What both sides see at once, however full the rings are.
+#[derive(Default)]
+struct Shared {
+    /// The newest cue's. A piece of an older one is silent.
+    turn: AtomicU32,
+    plays: AtomicBool,
+    /// The turn, and the sample that sounds in it.
+    at: AtomicU64,
 }
 
 /// The screen's side of the music.
 pub struct Music {
     cues: Producer<Cue>,
-    waiting: std::collections::VecDeque<Cue>,
-    /// Pieces that the audio thread is done with: it must not free them itself.
-    done: Consumer<Arc<Track>>,
-    at: Arc<AtomicU64>,
+    done: Consumer<Gone>,
+    shared: Arc<Shared>,
+    /// The piece that is wanted, and from where.
+    track: Option<Arc<Track>>,
+    from: u32,
+    /// The ring had no room for it yet.
+    waits: bool,
 }
 
 /// The audio thread's side. It takes no lock, and neither allocates nor frees.
 pub struct MusicOut {
     cues: Consumer<Cue>,
-    done: Producer<Arc<Track>>,
-    at: Arc<AtomicU64>,
+    done: Producer<Gone>,
+    shared: Arc<Shared>,
+    turn: u32,
     track: Option<Arc<Track>>,
     next: usize,
-    plays: bool,
     gain: f32,
     ears: [Resampler; 2],
 }
@@ -108,48 +128,51 @@ pub struct MusicOut {
 const FADE_S: f32 = 0.01;
 
 pub fn music() -> (Music, MusicOut) {
-    let ((cues, cued), (gone, done)) = (ring(16), ring(16));
-    let at = Arc::new(AtomicU64::new(0));
+    let ((cues, cued), (gone, done)) = (ring(4), ring(16));
+    let shared = Arc::new(Shared::default());
     (
-        Music { cues, waiting: Default::default(), done, at: at.clone() },
-        MusicOut { cues: cued, done: gone, at, track: None, next: 0, plays: false, gain: 0., ears: Default::default() },
+        Music { cues, done, shared: shared.clone(), track: None, from: 0, waits: false },
+        MusicOut { cues: cued, done: gone, shared, turn: 0, track: None, next: 0, gain: 0., ears: Default::default() },
     )
 }
 
 impl Music {
-    fn cue(&mut self, cue: Cue) {
-        self.waiting.push_back(cue);
+    fn cue(&mut self, from: u64) {
+        self.from = from as u32;
+        self.shared.turn.fetch_add(1, Ordering::Release);
+        self.waits = true;
         self.flush();
     }
 
     /// Hands over what waited for room and frees what is done with; call it every frame.
     pub fn flush(&mut self) {
         while self.done.pop().is_some() {}
-        while let Some(cue) = self.waiting.pop_front() {
-            if let Err(cue) = self.cues.push(cue) {
-                self.waiting.push_front(cue);
-                return;
-            }
+        if self.waits {
+            let track = self.track.as_ref().map_or_else(Weak::new, Arc::downgrade);
+            self.waits = self.cues.push(Cue { turn: self.shared.turn.load(Ordering::Relaxed), track, from: self.from }).is_err();
         }
     }
 
+    /// Another piece, or none. It stands until it is told to play.
     pub fn load(&mut self, track: Option<Arc<Track>>) {
-        self.at.store(0, Ordering::Relaxed);
-        self.cue(Cue::Load(track));
+        self.shared.plays.store(false, Ordering::Release);
+        self.track = track;
+        self.cue(0);
     }
 
+    /// Goes on, or falls silent with the next sound that is asked for.
     pub fn play(&mut self, plays: bool) {
-        self.cue(Cue::Play(plays));
+        self.shared.plays.store(plays, Ordering::Release);
     }
 
     pub fn seek(&mut self, at: u64) {
-        self.at.store(at, Ordering::Relaxed);
-        self.cue(Cue::Seek(at));
+        self.cue(at);
     }
 
     /// The sample that sounds now.
     pub fn at(&self) -> u64 {
-        self.at.load(Ordering::Relaxed)
+        let at = self.shared.at.load(Ordering::Acquire);
+        u64::from(if (at >> 32) as u32 == self.shared.turn.load(Ordering::Relaxed) { at as u32 } else { self.from })
     }
 }
 
@@ -157,30 +180,24 @@ impl MusicOut {
     fn heed_cues(&mut self) {
         // A piece can only be let go of where there is room for it to be freed.
         while self.done.free() > 0 {
-            match self.cues.pop() {
-                Some(Cue::Load(track)) => {
-                    if let Some(old) = std::mem::replace(&mut self.track, track) {
-                        let _ = self.done.push(old);
-                    }
-                    (self.next, self.gain, self.ears) = (0, 0., Default::default());
-                }
-                Some(Cue::Play(plays)) => self.plays = plays,
-                Some(Cue::Seek(at)) => (self.next, self.gain) = (at as usize, 0.),
-                None => return,
-            }
+            let Some(cue) = self.cues.pop() else { return };
+            let old = std::mem::replace(&mut self.track, cue.track.upgrade());
+            (self.turn, self.next, self.gain, self.ears) = (cue.turn, cue.from as usize, 0., Default::default());
+            let _ = self.done.push(Gone { _track: old, _cue: cue.track });
         }
     }
 
     /// Adds the music to what sounds already.
     pub fn mix(&mut self, rate: f32, out: &mut AudioBuffer) {
         self.heed_cues();
+        let plays = self.shared.plays.load(Ordering::Acquire) && self.turn == self.shared.turn.load(Ordering::Acquire);
         let Some(track) = &self.track else { return };
-        if !(rate > 0. && rate.is_finite()) || !self.plays && self.gain < 1e-3 || self.next >= track.left.len() {
+        if !(rate > 0. && rate.is_finite()) || !plays && self.gain < 1e-3 || self.next >= track.left.len() {
             return;
         }
         let (step, fade) = (track.rate / rate, 1. - (-1. / (FADE_S * rate)).exp());
         for frame in 0..out.frame_count() {
-            self.gain += (f32::from(u8::from(self.plays)) - self.gain) * fade;
+            self.gain += (f32::from(u8::from(plays)) - self.gain) * fade;
             let next = self.next;
             let mut sounds = [0f32; 2];
             for ((sound, ear), samples) in sounds.iter_mut().zip(&mut self.ears).zip([&track.left, &track.right]) {
@@ -195,7 +212,7 @@ impl MusicOut {
                 *v = (*v + sound).clamp(-1., 1.);
             }
         }
-        self.at.store(self.next.min(track.left.len()) as u64, Ordering::Relaxed);
+        self.shared.at.store(u64::from(self.turn) << 32 | self.next.min(track.left.len()) as u64, Ordering::Release);
     }
 }
 
@@ -221,8 +238,9 @@ impl Tune {
         }
     }
 
-    pub fn rewind(&mut self) {
-        self.sent = 0;
+    /// Goes on from there: what was sent ahead is thrown away on its way.
+    pub fn seek(&mut self, at: f64) {
+        self.sent = ((at.max(0.) * f64::from(SPEECH_RATE)) as usize).min(self.track.robot.len());
     }
 }
 
@@ -374,6 +392,50 @@ mod tests {
     }
 
     #[test]
+    fn a_stalled_audio_thread_keeps_one_piece_beside_the_wanted_one() {
+        let (mut music, mut out) = music();
+        let mut buffer = AudioBuffer::default();
+        buffer.resize(480, 2);
+        let mut mixed = |out: &mut MusicOut| {
+            buffer.data.fill(0.);
+            assert_eq!(measured(|| out.mix(RATE, &mut buffer)), 0);
+            buffer.data.iter().fold(0f32, |peak, v| peak.max(v.abs()))
+        };
+        let first = Arc::new(tone(1000., 0.5));
+        let mut all = vec![Arc::downgrade(&first)];
+        music.load(Some(first));
+        music.play(true);
+        assert!((0..5).map(|_| mixed(&mut out)).fold(0f32, f32::max) > 0.4);
+        // From here on nobody asks for sound.
+        for i in 0..50 {
+            let track = Arc::new(tone(500. + i as f32, 0.1));
+            all.push(Arc::downgrade(&track));
+            music.load(Some(track));
+            music.play(true);
+            music.seek(480);
+            music.flush();
+            let alive = all.iter().filter(|track| track.strong_count() > 0).count();
+            assert_eq!(alive, 2, "the one that sounds and the newest");
+        }
+        assert_eq!(music.at(), 480);
+        // A stop passes whatever waits, and lets go of the wanted one here.
+        music.load(None);
+        assert_eq!(all.iter().filter(|track| track.strong_count() > 0).count(), 1);
+        assert!((0..20).map(|_| mixed(&mut out)).fold(0f32, f32::max) == 0., "no old piece sounds");
+        (0..20).for_each(|_| { music.flush(); mixed(&mut out); });
+        music.flush();
+        assert!(all.iter().all(|track| track.strong_count() == 0));
+        // The newest sounds once it is asked for again.
+        let track = Arc::new(tone(1000., 0.5));
+        music.load(Some(track.clone()));
+        music.play(true);
+        assert!((0..5).map(|_| mixed(&mut out)).fold(0f32, f32::max) > 0.4);
+        music.play(false);
+        (0..20).for_each(|_| _ = mixed(&mut out));
+        assert_eq!(mixed(&mut out), 0.);
+    }
+
+    #[test]
     fn the_robot_gets_a_tune_as_fast_as_it_sounds() {
         let mut track = tone(440., 1.);
         track.robot = for_robot(&track);
@@ -388,8 +450,11 @@ mod tests {
         assert_eq!(got, 12_000);
         tune.feed(9., |pcm| { got += pcm.len(); pcm.len() });
         assert_eq!(got, 24_000);
-        tune.rewind();
+        tune.seek(0.5);
+        tune.feed(0.5, |pcm| { got += pcm.len(); pcm.len() });
+        assert_eq!(got, 30_000, "again from the middle");
+        tune.seek(0.);
         tune.feed(0., |pcm| { got += pcm.len(); 0 });
-        assert_eq!(got, 30_000);
+        assert_eq!(got, 36_000);
     }
 }

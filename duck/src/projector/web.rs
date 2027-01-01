@@ -1,109 +1,33 @@
 //! Which pages may be shown. A model, or a page that sends the browser elsewhere, gets public addresses
 //! of the web only; what somebody typed into the address bar may also be on the local network.
 //!
-//! This looks at the address alone. A public name that leads to a private address is not seen here.
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+//! [`reach`] holds the browser to that, whatever a page asks it for. Here it is checked before one is
+//! opened at all, also where a model's address leads to when its name is resolved.
+use makepad_widgets::makepad_platform::web_reach::{self, WebAddress, WebLoad, WebReach};
+use std::net::IpAddr;
 
-/// Names that are never public, with everything below them.
-const PRIVATE_NAMES: [&str; 9] = ["localhost", "local", "internal", "intranet", "lan", "home", "corp", "home.arpa", "test"];
-/// A longer address is no address that somebody means.
-const LONGEST: usize = 2048;
+/// Finds the addresses that a name leads to, for that port. It may take seconds.
+pub type Resolve<'a> = &'a dyn Fn(&str, u16) -> std::io::Result<Vec<IpAddr>>;
 
-/// An address in its parts, as far as they matter here.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Address {
-    is_secure: bool,
-    host: Host,
-    port: u16,
-}
+/// As the operating system does it.
+pub const RESOLVE: Resolve<'static> = &web_reach::resolve;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Host {
-    Name(String),
-    Ip(IpAddr),
-}
+const NEAR: &str = "this address is on this computer or its local network; only public pages can be shown";
 
-/// Whether anybody on the internet can reach it.
-fn is_public_v4(ip: Ipv4Addr) -> bool {
-    let [a, b, c, _] = ip.octets();
-    !(ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_broadcast() || ip.is_documentation() || ip.is_multicast()
-        || a == 0 || a >= 240
-        // Shared by a provider's customers, for protocols, and for measuring.
-        || a == 100 && b & 0xc0 == 64 || (a, b, c) == (192, 0, 0) || a == 198 && b & 0xfe == 18)
-}
-
-fn is_public_v6(ip: Ipv6Addr) -> bool {
-    let [a, b, ..] = ip.segments();
-    // Only this block is given out. In it: tunnels, which hide another address, and documentation.
-    a & 0xe000 == 0x2000 && a != 0x2002 && !(a == 0x2001 && (b < 0x200 || b == 0xdb8)) && a & 0xfff0 != 0x3ff0
-}
-
-impl Address {
-    fn read(url: &str) -> Result<Self, String> {
-        if url.len() > LONGEST {
-            return Err("the address is too long".into());
-        }
-        // Browsers drop or turn round some of these, so that they would read another address than this does.
-        if url.chars().any(|c| c.is_whitespace() || c.is_control() || c == '\\') {
-            return Err("the address has a space, a backslash or a hidden character in it".into());
-        }
-        let Some((scheme, rest)) = url.split_once(':') else { return Err("the address must begin with https:// or http://".into()) };
-        let is_secure = scheme.eq_ignore_ascii_case("https");
-        if !is_secure && !scheme.eq_ignore_ascii_case("http") {
-            return Err(format!("only https:// and http:// pages can be shown, not {}:", scheme.chars().take(20).collect::<String>()));
-        }
-        let Some(rest) = rest.strip_prefix("//") else { return Err("the address must begin with https:// or http://".into()) };
-        let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
-        if authority.contains('@') {
-            return Err("an address with a user name in it is not shown".into());
-        }
-        let (host, port) = match authority.strip_prefix('[') {
-            Some(v6) => {
-                let (ip, port) = v6.split_once(']').ok_or("the address has half a bracket")?;
-                (Host::Ip(IpAddr::V6(ip.parse().map_err(|_| "the address is no IPv6 address")?)), port.strip_prefix(':').or(port.is_empty().then_some("")).ok_or("the address has no port that can be read")?)
-            }
-            None => {
-                let (host, port) = authority.split_once(':').unwrap_or((authority, ""));
-                (Host::read(host)?, port)
-            }
-        };
-        let port = match port {
-            "" if is_secure => 443,
-            "" => 80,
-            port => port.bytes().all(|b| b.is_ascii_digit()).then(|| port.parse().ok()).flatten().ok_or("the address has no port that can be read")?,
-        };
-        Ok(Self { is_secure, host, port })
-    }
-
-    fn is_public(&self) -> bool {
-        match &self.host {
-            Host::Ip(IpAddr::V4(ip)) => is_public_v4(*ip),
-            Host::Ip(IpAddr::V6(ip)) => is_public_v6(*ip),
-            Host::Name(name) => name.contains('.') && !PRIVATE_NAMES.iter().any(|private| name.strip_suffix(private).is_some_and(|before| before.is_empty() || before.ends_with('.'))),
-        }
-    }
-}
-
-impl Host {
-    fn read(text: &str) -> Result<Self, String> {
-        let name = text.strip_suffix('.').unwrap_or(text).to_ascii_lowercase();
-        // Letters of other scripts are written in their ASCII form (xn--) where they are meant.
-        if name.is_empty() || name.split('.').any(str::is_empty) || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_')) {
-            return Err("the address has no host that can be read".into());
-        }
-        // A browser reads a last part that is a number as an IPv4 address, in some ways to write one that
-        // look like none (2130706433, 0x7f.1). Only the plain way passes here.
-        let last = name.rsplit('.').next().unwrap_or_default();
-        if last.bytes().all(|b| b.is_ascii_digit()) || last.starts_with("0x") {
-            return name.parse().map(|ip| Self::Ip(IpAddr::V4(ip))).map_err(|_| "the address is a number that is no plain IPv4 address".into());
-        }
-        Ok(Self::Name(name))
-    }
-}
-
-/// Whether a model may show this page: the reason if not.
+/// Whether a model may show this page, by its address alone: the reason if not.
 pub fn check_public(url: &str) -> Result<(), String> {
-    if Address::read(url)?.is_public() { Ok(()) } else { Err("this address is on this computer or its local network; only public pages can be shown".into()) }
+    if WebAddress::read(url)?.is_public() { Ok(()) } else { Err(NEAR.into()) }
+}
+
+/// Whether the name in a public address leads to public hosts only.
+pub fn check_resolved(url: &str, resolve: Resolve) -> Result<(), String> {
+    check_public(url)?;
+    let Some((host, port)) = WebReach::Public.host_to_resolve(url) else { return Ok(()) };
+    match WebReach::Public.allows_resolved(&host, port, resolve) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(NEAR.into()),
+        Err(_) => Err(format!("there is no page: nothing is known of {host}")),
+    }
 }
 
 /// What somebody typed, as an address to open. A name alone means its page over https.
@@ -111,7 +35,7 @@ pub fn read_typed(text: &str) -> Result<String, String> {
     let text = text.trim();
     let has_scheme = text.split_once("://").is_some_and(|(scheme, _)| scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')));
     if has_scheme {
-        return Address::read(text).map(|_| text.into());
+        return WebAddress::read(text).map(|_| text.into());
     }
     // `javascript:`, `data:` and the like are no host with a port.
     let host = text.split(['/', '?', '#']).next().unwrap_or_default();
@@ -119,22 +43,24 @@ pub fn read_typed(text: &str) -> Result<String, String> {
         return Err("only https:// and http:// pages can be shown".into());
     }
     let url = format!("https://{text}");
-    Address::read(&url).map(|_| url)
+    WebAddress::read(&url).map(|_| url)
 }
 
-/// Whether a page that was opened with `opened` may go on to `url`. Where that address was typed, its own
-/// server may be private; nothing else that is private may be reached from there.
+/// Where the browser may go from a page that was opened with `opened`. Where that address was typed, its
+/// own server may be private; nothing else that is private may be reached from there.
+pub fn reach(opened: &str, typed: bool) -> WebReach {
+    if typed { WebReach::PublicAnd { origin: opened.into() } } else { WebReach::Public }
+}
+
+/// Whether that page may go on to `url`.
 pub fn may_follow(opened: &str, typed: bool, url: &str) -> bool {
-    if url == "about:blank" {
-        return true;
-    }
-    let Ok(to) = Address::read(url) else { return false };
-    to.is_public() || typed && Address::read(opened).is_ok_and(|from| from.host == to.host)
+    reach(opened, typed).allows(url, WebLoad::Page)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
 
     fn on(ip: u32) -> String {
         format!("http://{}/", Ipv4Addr::from(ip))
@@ -142,13 +68,13 @@ mod tests {
 
     #[test]
     fn a_model_shows_public_pages_only() {
-        for good in ["https://example.com", "https://example.com/", "http://example.com:8080/a?b=c#d", "HTTPS://Example.COM/x", "https://sub.example.co.uk./", "https://xn--bcher-kva.example/", "https://example.com/?to=http://localhost/", "https://localhost.example.com/", "https://93.184.215.14/", "https://[2606:4700:4700::1111]/"] {
+        for good in ["https://example.com", "https://example.com/", "http://example.com:8080/a?b=c#d", "HTTPS://Example.COM/x", "https://sub.example.co.uk./", "https://xn--bcher-kva.example/", "https://example.com/?to=http://localhost/", "https://93.184.215.14/", "https://[2606:4700:4700::1111]/"] {
             assert_eq!(check_public(good), Ok(()), "{good}");
         }
         for bad in [
             "file:///etc/passwd", "javascript:alert(1)", "JavaScript:alert(1)", "data:text/html,<h1>x</h1>", "about:blank", "blob:https://example.com/1", "ftp://example.com/", "view-source:https://example.com",
             "", "example.com", "https:example.com", "https:/example.com", "https://", "https:///etc/passwd", "https://.", "https://a..b/", "//example.com",
-            "http://localhost", "http://localhost:8080/", "http://LOCALHOST./", "http://a.localhost/", "http://printer.local/", "http://router.lan", "http://intranet/", "http://nas.home.arpa/", "http://metadata.google.internal/",
+            "http://localhost", "http://localhost:8080/", "http://LOCALHOST./", "http://a.localhost/", "http://localhost.localdomain/", "http://a.localdomain/", "http://localhost.example.com/", "http://ip6-localhost/", "http://a.invalid/", "http://printer.local/", "http://router.lan", "http://intranet/", "http://nas.home.arpa/", "http://metadata.google.internal/",
             "http://127.0.0.1/", "http://127.1/", "http://2130706433/", "http://0x7f000001/", "http://0x7f.0.0.1/", "http://0177.0.0.1/", "http://0/", "http://192.0.2.7/",
             "http://[::1]/", "http://[::]/", "http://[::ffff:127.0.0.1]/", "http://[fe80::1]/", "http://[fd00::1]/", "http://[2002:7f00:1::]/", "http://[2001:db8::1]/", "http://[64:ff9b::7f00:1]/", "http://[::1", "http://[::1]x/",
             "https://example.com@localhost/", "https://user:word@example.com/", "https://example.com\\@localhost/", " https://example.com", "https://exa\tmple.com/", "java\nscript:alert(1)", "https://example.com:99999/", "https://example.com:+80/", "https://127%2e0.0.1/", "https://ex\u{200b}ample.com/", "https://①②⑦.⓪.⓪.①/",
@@ -166,7 +92,7 @@ mod tests {
         for ip in [0, 1, 0xe000_0000, u32::MAX] {
             assert!(check_public(&on(ip)).is_err(), "{}", Ipv4Addr::from(ip));
         }
-        assert!(check_public(&format!("https://example.com/{}", "a".repeat(LONGEST))).is_err());
+        assert!(check_public(&format!("https://example.com/{}", "a".repeat(2048))).is_err());
     }
 
     #[test]
@@ -189,8 +115,32 @@ mod tests {
         for bad in [near, "file:///etc/passwd", "data:text/html,x", "chrome://settings", "javascript:alert(1)"] {
             assert!(!may_follow(public, false, bad) && !may_follow(public, true, bad), "{bad}");
         }
-        // Only the server that was typed, whatever its port.
-        assert!(may_follow(near, true, "http://localhost:8010/b") && may_follow(near, true, "http://localhost:9000/") && may_follow(near, true, public));
+        // Only the server that was typed: what else answers on that computer is another one.
+        assert!(may_follow(near, true, "http://localhost:8010/b") && may_follow(near, true, public));
+        assert!(!may_follow(near, true, "http://localhost:9000/") && !may_follow(near, true, "https://localhost:8010/"));
+        let app = "http://127.0.0.1:3000/";
+        assert!(may_follow(app, true, "http://127.0.0.1:3000/x") && !may_follow(app, true, "http://127.0.0.1:8124/"));
         assert!(!may_follow(near, true, "http://printer.local/") && !may_follow(near, false, near));
+    }
+
+    #[test]
+    fn a_public_name_that_leads_to_a_private_host_is_none() {
+        let leads = |ips: &'static [&'static str]| move |host: &str, port: u16| {
+            assert_eq!((host, port), ("rebind.example.com", 443));
+            Ok(ips.iter().map(|ip| ip.parse().unwrap()).collect())
+        };
+        let url = "https://rebind.example.com/a";
+        assert_eq!(check_resolved(url, &leads(&["93.184.215.14", "2606:4700:4700::1111"])), Ok(()));
+        for ips in [&["127.0.0.1"] as &[&str], &["169.254.169.254"], &["0.0.0.0"], &["::1"], &["fd00::1"], &["fe80::1"], &["93.184.215.14", "127.0.0.1"], &[]] {
+            assert!(check_resolved(url, &leads(ips)).is_err(), "{ips:?}");
+        }
+        for block in [[10, 77, 0, 1], [172, 16, 77, 1], [192, 168, 77, 1]] {
+            assert!(check_resolved(url, &|_, _| Ok(vec![Ipv4Addr::from(block).into()])).is_err(), "{block:?}");
+        }
+        assert!(check_resolved(url, &|_, _| Err(std::io::ErrorKind::NotFound.into())).unwrap_err().contains("rebind.example.com"));
+        // Nothing is asked for an address that is none.
+        for bad in ["http://localhost.localdomain/", "http://127.0.0.1/", "file:///etc/passwd"] {
+            assert!(check_resolved(bad, &|_, _| panic!("resolved")).is_err(), "{bad}");
+        }
     }
 }

@@ -3,16 +3,21 @@
 //! [`Projector`] is the one place that knows what is shown. It keeps the last slides, has each built on
 //! the task pool, and hands a slide to the screens ([`sink`]) once it was built without a fault. Until
 //! then, and after a fault, the slide before it stays there.
+//!
+//! Work that is called off ends by itself, at once or after a while. It is kept on a [`Bench`] until it
+//! has, and nothing new begins while that is full.
 pub mod holo;
 pub mod model3d;
 pub mod motion;
 pub mod panel;
+pub mod playback;
 pub mod presets;
 pub mod sink;
 pub mod synth;
 pub mod view;
 pub mod web;
 
+use makepad_motion_draw::evaluated::EvaluationStop;
 use makepad_score_live::PrepareControl;
 use makepad_widgets::makepad_platform::thread::{Class, TaskHandle, TaskPool};
 use sink::{DesktopWindowSink, ProjectorSink};
@@ -25,6 +30,12 @@ const DECK: usize = 32;
 const LONGEST_SOURCE: usize = 64 * 1024;
 /// How long a slide may take to be built, s. The engines' own limits end most programs far sooner.
 const BUILD_S: f64 = 20.;
+/// How long the first picture of a slide that was built may take to be seen, s. A browser may have to be started for it.
+const PRESENT_S: f64 = 15.;
+/// By then it was told how a slide came out, s.
+pub const ANSWER_S: f64 = BUILD_S + PRESENT_S;
+/// The most work that may still be ending when another slide is begun.
+const MOST_ENDING: usize = 3;
 /// The most of an engine's complaints that anybody reads, and that a model is told.
 const MOST_FAULTS: usize = 6;
 
@@ -131,13 +142,66 @@ pub struct ProjectorSlide {
     pub made: Made,
 }
 
+/// Calls a slide's work off, whichever engine is at it and wherever it runs.
+#[derive(Clone, Default)]
+pub struct Cancel {
+    pub prepare: PrepareControl,
+    /// A film is stopped with this as long as it is shown, too.
+    pub films: EvaluationStop,
+}
+
+impl Cancel {
+    pub fn cancel(&self) {
+        self.prepare.cancel();
+        self.films.stop();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.prepare.is_cancelled()
+    }
+}
+
 /// A slide to be built.
 pub struct Order {
     pub id: u64,
     pub content: ProjectorContent,
     /// Called off when another slide is wanted.
-    pub control: PrepareControl,
+    pub control: Cancel,
 }
+
+/// Work that was called off and has not ended yet. It is heard by nobody any more, but it takes memory
+/// and a worker, so it counts until it is over.
+#[derive(Default)]
+pub struct Bench(Vec<Box<dyn Fn() -> bool>>);
+
+impl Bench {
+    pub fn retire<T: 'static>(&mut self, task: TaskHandle<T>) {
+        if !task.is_finished() {
+            self.0.push(Box::new(move || task.is_finished()));
+        }
+    }
+
+    /// Lets go of what has ended.
+    fn sweep(&mut self) {
+        self.0.retain(|has_ended| !has_ended());
+    }
+
+    fn is_full(&self) -> bool {
+        self.0.len() >= MOST_ENDING
+    }
+}
+
+/// Which emergency stops hold. What sounds by itself stands still meanwhile.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Hold {
+    /// That of the duck shown.
+    pub all: bool,
+    /// That of the robot, for tunes that are meant for it.
+    pub robot: bool,
+}
+
+/// Why a slide with sound is not shown meanwhile.
+pub const HELD: &str = "the E-STOP holds: music and web pages are off until the operator takes it back";
 
 /// An engine's complaints as text, no more than are of use, and without the place in the engine's own source.
 fn faults(all: impl IntoIterator<Item = String>) -> String {
@@ -157,6 +221,10 @@ fn faults(all: impl IntoIterator<Item = String>) -> String {
 
 /// Runs a slide's engine. It may take seconds: never on the screen's thread.
 pub fn build(order: &Order) -> Result<Made, String> {
+    build_with(order, web::RESOLVE)
+}
+
+fn build_with(order: &Order, resolve: web::Resolve) -> Result<Made, String> {
     let control = &order.control;
     let source = order.content.source();
     if control.is_cancelled() {
@@ -170,15 +238,15 @@ pub fn build(order: &Order) -> Result<Made, String> {
     }
     match &order.content {
         ProjectorContent::Motion { splash_code, duration_s, .. } => motion::load(splash_code, *duration_s, control).map(Made::Film),
-        ProjectorContent::Model3d { splash_code, dialect, .. } => model3d::build(splash_code, *dialect, control).map(Made::Model),
-        ProjectorContent::Synth { splash_score, to_robot, .. } => synth::render(splash_score, control).map(|mut track| {
+        ProjectorContent::Model3d { splash_code, dialect, .. } => model3d::build(splash_code, *dialect, &control.prepare).map(Made::Model),
+        ProjectorContent::Synth { splash_score, to_robot, .. } => synth::render(splash_score, &control.prepare).map(|mut track| {
             if *to_robot {
                 track.robot = synth::for_robot(&track);
             }
             Made::Music(Arc::new(track))
         }),
         ProjectorContent::Web { url, typed: true, .. } => web::read_typed(url).map(Made::Page),
-        ProjectorContent::Web { url, typed: false, .. } => web::check_public(url).map(|()| Made::Page(url.clone())),
+        ProjectorContent::Web { url, typed: false, .. } => web::check_resolved(url, resolve).map(|()| Made::Page(url.clone())),
     }
 }
 
@@ -204,6 +272,18 @@ pub struct Playhead {
     pub plays: bool,
 }
 
+/// Whether anything has come of the slide on the screens.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Seen {
+    #[default]
+    NotYet,
+    /// Since then it is waited for, s.
+    Since(f64),
+    Yes,
+    /// It took too long. The slide stays: a hidden window draws nothing, and is no fault of it.
+    Late,
+}
+
 #[derive(Default)]
 pub struct Projector {
     deck: VecDeque<Entry>,
@@ -212,8 +292,13 @@ pub struct Projector {
     orders: u64,
     /// Not handed to the pool yet.
     ordered: Option<Order>,
-    building: Option<(u64, PrepareControl)>,
-    job: Option<(TaskHandle<Result<Made, String>>, f64)>,
+    building: Option<(u64, Cancel)>,
+    /// When it has to be built.
+    due: Option<f64>,
+    job: Option<TaskHandle<Result<Made, String>>>,
+    pub bench: Bench,
+    hold: Hold,
+    seen: Seen,
     screen: DesktopWindowSink,
     others: Vec<Box<dyn ProjectorSink>>,
     pub head: Playhead,
@@ -279,7 +364,7 @@ impl Projector {
     /// Shows the slide from its beginning.
     pub fn replay(&mut self) {
         if self.shown().is_some() && !self.is_building() && self.fault().is_none() {
-            self.head = Playhead { at: 0., plays: true };
+            self.head = Playhead { at: 0., plays: !self.is_shown_held() };
         } else if !self.deck.is_empty() {
             self.order();
         }
@@ -307,17 +392,62 @@ impl Projector {
         if let Some((_, control)) = self.building.take() {
             control.cancel();
         }
-        // What is still at work ends by itself and is heard by nobody.
-        (self.ordered, self.job) = (None, None);
+        (self.ordered, self.due) = (None, None);
+        if let Some(job) = self.job.take() {
+            self.bench.retire(job);
+        }
+    }
+
+    /// Calls off the slide that is built, for this reason.
+    fn fail(&mut self, why: String) {
+        self.call_off();
+        if let Some(entry) = self.deck.get_mut(self.at) {
+            entry.outcome = Outcome::Failed(why);
+        }
+    }
+
+    fn is_held(&self, content: &ProjectorContent) -> bool {
+        match content {
+            ProjectorContent::Synth { to_robot, .. } => self.hold.all || self.hold.robot && *to_robot,
+            ProjectorContent::Web { .. } => self.hold.all,
+            _ => false,
+        }
+    }
+
+    /// Whether what is on the screens may not sound now.
+    pub fn is_shown_held(&self) -> bool {
+        self.shown().is_some_and(|slide| self.is_held(&slide.content))
+    }
+
+    /// Tells it which emergency stops hold, each frame and at once when one is pressed. What sounds ends,
+    /// and what would sound once it is built is called off: nothing starts by itself when the stop ends.
+    pub fn hold(&mut self, hold: Hold) {
+        self.hold = hold;
+        if self.is_building() && self.asked().is_some_and(|content| self.is_held(content)) {
+            self.fail(HELD.into());
+        }
+        if self.is_shown_held() {
+            let slide = self.shown().map(|slide| (slide.id, slide.content.kind()));
+            match slide {
+                // A page cannot be told to be silent.
+                Some((id, SlideKind::Web)) => self.withdraw(id, HELD.into()),
+                _ => self.head.plays = false,
+            }
+        }
     }
 
     fn order(&mut self) -> u64 {
         self.call_off();
         self.orders += 1;
         let id = self.orders;
+        let is_held = self.asked().is_some_and(|content| self.is_held(content));
         let Some(entry) = self.deck.get_mut(self.at) else { return id };
         (entry.order, entry.outcome) = (id, Outcome::Building);
-        let control = PrepareControl::default();
+        if is_held {
+            entry.outcome = Outcome::Failed(HELD.into());
+            return id;
+        }
+        let control = Cancel::default();
         self.building = Some((id, control.clone()));
         self.ordered = Some(Order { id, content: entry.content.clone(), control });
         id
@@ -326,6 +456,18 @@ impl Projector {
     /// The number of the order that was given last.
     pub fn last_order(&self) -> u64 {
         self.orders
+    }
+
+    /// Whether the slide on the screens was seen there, or nothing waits for that any more.
+    pub fn is_seen(&self) -> bool {
+        self.shown().is_none() || self.seen == Seen::Yes
+    }
+
+    /// The slide with that order is seen or heard.
+    pub fn saw(&mut self, id: u64) {
+        if self.shown().is_some_and(|slide| slide.id == id) {
+            self.seen = Seen::Yes;
+        }
     }
 
     /// Takes a slide off the screens that turned out not to be fit for them.
@@ -350,14 +492,14 @@ impl Projector {
         if self.building.take_if(|(building, _)| *building == id).is_none() {
             return false;
         }
-        self.job = None;
+        (self.job, self.due) = (None, None);
         let Some(entry) = self.deck.get_mut(self.at).filter(|entry| entry.order == id) else { return false };
         match made {
             Err(why) => entry.outcome = Outcome::Failed(why),
             Ok(made) => {
                 entry.outcome = Outcome::Ready;
                 let slide = Arc::new(ProjectorSlide { id, content: entry.content.clone(), made });
-                self.head = Playhead { at: 0., plays: true };
+                (self.head, self.seen) = (Playhead { at: 0., plays: true }, Seen::NotYet);
                 self.screen.present(&slide);
                 for sink in &mut self.others {
                     if sink.capabilities().takes(slide.content.kind()) { sink.present(&slide) } else { sink.clear() }
@@ -367,11 +509,15 @@ impl Projector {
         true
     }
 
-    /// How the order went; `None` while it is built. One that another slide or a clearing overtook failed.
+    /// How the order went; `None` while it is built and until it is seen. One that another slide or a clearing overtook failed.
     pub fn outcome(&self, id: u64) -> Option<Result<(), String>> {
         match self.deck.iter().find(|entry| entry.order == id).map(|entry| &entry.outcome) {
             Some(Outcome::Building) if self.building.as_ref().is_some_and(|(building, _)| *building == id) => None,
-            Some(Outcome::Ready) if self.shown().is_some_and(|slide| slide.id == id) => Some(Ok(())),
+            Some(Outcome::Ready) if self.shown().is_some_and(|slide| slide.id == id) => match self.seen {
+                Seen::Yes => Some(Ok(())),
+                Seen::Late => Some(Err("it was built, but nothing of it is seen yet: the projector may be hidden, or still load".into())),
+                _ => None,
+            },
             Some(Outcome::Failed(why)) => Some(Err(why.clone())),
             _ => Some(Err("another slide was asked for meanwhile, or the projector was cleared".into())),
         }
@@ -379,25 +525,39 @@ impl Projector {
 
     /// Hands orders to the pool and takes what it has done. Returns whether anything changed.
     pub fn poll(&mut self, pool: &TaskPool, now: f64) -> bool {
-        if let Some(order) = self.take_order() {
-            let id = order.id;
-            match pool.submit_named(Class::Interactive, "projector", move || build(&order)) {
-                Ok(job) => self.job = Some((job, now + BUILD_S)),
-                Err(e) => return self.finish(id, Err(format!("it cannot be built now: {e:?}"))),
+        self.bench.sweep();
+        if self.shown().is_some() {
+            match self.seen {
+                Seen::NotYet => self.seen = Seen::Since(now),
+                Seen::Since(then) if now - then > PRESENT_S => self.seen = Seen::Late,
+                _ => {}
             }
         }
         let Some(&(id, _)) = self.building.as_ref() else { return false };
-        let Some((job, until)) = &mut self.job else { return false };
-        if let Some(done) = job.try_take() {
+        let due = *self.due.get_or_insert(now + BUILD_S);
+        if let Some(done) = self.job.as_mut().and_then(TaskHandle::try_take) {
             return self.finish(id, done.unwrap_or_else(|_| Err("the engine broke off over this program".into())));
         }
-        if now < *until {
+        if let Some(order) = self.ordered.take_if(|_| !self.bench.is_full()) {
+            let work = move || {
+                let made = build(&order);
+                // Nobody waits for it: it goes here, and not on the screen's thread.
+                if order.control.is_cancelled() { Err("called off".into()) } else { made }
+            };
+            match pool.submit_named(Class::Interactive, "projector", work) {
+                Ok(job) => self.job = Some(job),
+                Err(e) => return self.finish(id, Err(format!("it cannot be built now: {e:?}"))),
+            }
+        }
+        if now < due {
             return false;
         }
-        if let Some((_, control)) = &self.building {
-            control.cancel();
-        }
-        self.finish(id, Err(format!("it took longer than {BUILD_S:.0} s; make it simpler")))
+        self.fail(if self.job.is_some() {
+            format!("it took longer than {BUILD_S:.0} s; make it simpler")
+        } else {
+            "the slides before it have not ended yet; try it again in a moment".into()
+        });
+        true
     }
 }
 
@@ -413,9 +573,19 @@ mod tests {
 
     fn settle(projector: &mut Projector) {
         while let Some(order) = projector.take_order() {
-            let made = build(&order);
+            let made = built(&order);
             assert!(projector.finish(order.id, made));
+            projector.saw(order.id);
         }
+    }
+
+    /// As on the pool, in a world where every name leads to a public host.
+    fn built(order: &Order) -> Result<Made, String> {
+        build_with(order, &|_, _| Ok(vec!["93.184.215.14".parse().unwrap()]))
+    }
+
+    fn tune(to_robot: bool) -> ProjectorContent {
+        Preset::Chiptune.content(to_robot)
     }
 
     fn title(projector: &Projector) -> Option<&str> {
@@ -428,7 +598,7 @@ mod tests {
         let text = faults(all);
         assert!(text.starts_with("1:1: Expected expression\n2:1: ") && text.ends_with("\n6:1: Expected expression\nand 3 more"), "{text}");
         for (kind, content) in [("film", Preset::SolarSystem), ("model", Preset::Rocket), ("part", Preset::DuckBadge), ("tune", Preset::Chiptune)] {
-            let order = Order { id: 1, content: content.content(false).with_source("let x = {\n  a: }"), control: PrepareControl::default() };
+            let order = Order { id: 1, content: content.content(false).with_source("let x = {\n  a: }"), control: Cancel::default() };
             let why = build(&order).err().unwrap();
             assert!(!why.is_empty() && !why.contains(".rs") && !why.contains(env!("CARGO_MANIFEST_DIR")), "{kind}: {why}");
         }
@@ -496,12 +666,12 @@ mod tests {
         let first = projector.show(page("https://example.com/1"));
         let old = projector.take_order().unwrap();
         let second = projector.show(page("https://example.com/2"));
-        assert!(old.control.is_cancelled() && matches!(build(&old), Err(why) if why == "called off"));
+        assert!(old.control.is_cancelled() && matches!(built(&old), Err(why) if why == "called off"));
         let new = projector.take_order().unwrap();
         assert!(!projector.finish(first, Ok(Made::Page("https://example.com/1".into()))));
         assert!(projector.shown().is_none() && projector.is_building());
         assert!(matches!(projector.outcome(first), Some(Err(_))) && projector.outcome(second).is_none());
-        let made = build(&new);
+        let made = built(&new);
         assert!(projector.finish(second, made) && !projector.finish(second, Err(String::new())), "once");
         assert_eq!(title(&projector), Some("https://example.com/2"));
         // Clearing calls it off too.
@@ -576,5 +746,144 @@ mod tests {
         projector.clear();
         projector.replay();
         assert!(projector.is_building());
+    }
+
+    const ALL: Hold = Hold { all: true, robot: true };
+
+    #[test]
+    fn an_emergency_stop_ends_what_sounds_and_what_was_about_to() {
+        for content in [tune(false), tune(true), page("https://example.com/")] {
+            // While it is built: done or not, it does not start, and not when the stop is over either.
+            let mut projector = Projector::default();
+            let id = projector.show(content.clone());
+            let order = projector.take_order().unwrap();
+            let made = built(&order);
+            projector.hold(ALL);
+            assert!(order.control.is_cancelled() && !projector.is_building());
+            assert!(!projector.finish(id, made) && projector.shown().is_none() && !projector.head.plays);
+            assert_eq!(projector.outcome(id), Some(Err(HELD.into())));
+            // Nor does another one begin.
+            let id = projector.show(content.clone());
+            assert!(projector.take_order().is_none());
+            assert_eq!((projector.outcome(id), projector.fault()), (Some(Err(HELD.into())), Some(HELD)));
+            projector.hold(Hold::default());
+            assert!(projector.take_order().is_none() && projector.shown().is_none());
+            // Once it is over, somebody can ask for it again.
+            let id = projector.show(content);
+            settle(&mut projector);
+            assert_eq!(projector.outcome(id), Some(Ok(())));
+            assert!(projector.head.plays);
+            // While it sounds.
+            projector.hold(ALL);
+            assert!(!projector.head.plays);
+            assert_eq!(projector.shown().is_some(), !matches!(projector.asked(), Some(ProjectorContent::Web { .. })), "a page is closed, a tune stands");
+            projector.replay();
+            assert!(!projector.head.plays && !projector.is_building());
+        }
+        // What makes no sound goes on, also while the stop holds.
+        let mut projector = Projector::default();
+        projector.hold(ALL);
+        projector.show(Preset::Rocket.content(false));
+        settle(&mut projector);
+        projector.hold(ALL);
+        assert!(projector.shown().is_some() && projector.head.plays);
+    }
+
+    #[test]
+    fn a_stopped_robot_gets_no_tune_and_none_falls_back_to_this_computer() {
+        let mut projector = Projector::default();
+        projector.hold(Hold { all: false, robot: true });
+        let id = projector.show(tune(true));
+        assert!(projector.take_order().is_none());
+        assert_eq!(projector.outcome(id), Some(Err(HELD.into())));
+        projector.show(tune(false));
+        settle(&mut projector);
+        projector.hold(Hold { all: false, robot: true });
+        assert!(projector.shown().is_some() && projector.head.plays, "one that was meant for this computer sounds");
+    }
+
+    #[test]
+    fn a_slide_came_out_well_once_it_is_seen() {
+        let cx = makepad_widgets::Cx::new(Box::new(|_, _| {}));
+        let pool = cx.task_pool();
+        let mut projector = Projector::default();
+        let id = projector.show(Preset::Rocket.content(false));
+        let order = projector.take_order().unwrap();
+        let made = built(&order);
+        assert!(projector.finish(id, made));
+        projector.poll(&pool, 100.);
+        assert_eq!((projector.outcome(id), projector.is_seen()), (None, false));
+        projector.saw(id + 1);
+        assert_eq!(projector.outcome(id), None);
+        projector.poll(&pool, 101. + PRESENT_S);
+        assert!(matches!(projector.outcome(id), Some(Err(_))) && projector.shown().is_some(), "late, but there");
+        projector.saw(id);
+        assert_eq!(projector.outcome(id), Some(Ok(())));
+        // What goes wrong before that is told as well.
+        let id = projector.show(Preset::Rocket.content(false));
+        let order = projector.take_order().unwrap();
+        let made = built(&order);
+        assert!(projector.finish(id, made));
+        projector.withdraw(id, "there is no browser".into());
+        assert_eq!(projector.outcome(id), Some(Err("there is no browser".into())));
+    }
+
+    #[test]
+    fn work_that_was_called_off_counts_until_it_has_ended() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc::channel;
+        let cx = makepad_widgets::Cx::new(Box::new(|_, _| {}));
+        let pool = cx.task_pool();
+        let mut projector = Projector::default();
+        // Work that hears of no end.
+        let running = Arc::new(AtomicUsize::new(0));
+        let mut ends = Vec::new();
+        let mut stubborn = |projector: &mut Projector| {
+            let (end, ended) = channel::<()>();
+            let count = running.clone();
+            count.fetch_add(1, Ordering::AcqRel);
+            let job = cx.spawn_worker(move || {
+                let _ = ended.recv();
+                count.fetch_sub(1, Ordering::AcqRel);
+                Err(String::new())
+            });
+            projector.job = Some(job.unwrap());
+            ends.push(end);
+        };
+        let mut now = 0.;
+        for i in 0..MOST_ENDING {
+            projector.show(page("https://example.com/"));
+            projector.take_order().unwrap();
+            stubborn(&mut projector);
+            projector.poll(&pool, now);
+            now += BUILD_S + 1.;
+            assert!(projector.poll(&pool, now), "its time is over");
+            assert!(projector.fault().unwrap().contains("longer than") && projector.bench.0.len() == i + 1);
+        }
+        // Now nothing begins, and the order waits for as long as any other.
+        let id = projector.show(Preset::Rocket.content(false));
+        for _ in 0..50 {
+            projector.poll(&pool, now);
+        }
+        assert!(projector.job.is_none() && projector.ordered.is_some() && projector.is_building());
+        now += BUILD_S + 1.;
+        assert!(projector.poll(&pool, now) && matches!(projector.outcome(id), Some(Err(why)) if why.contains("not ended")));
+        assert_eq!((projector.bench.0.len(), running.load(Ordering::Acquire)), (MOST_ENDING, MOST_ENDING));
+        // One ends, and the next slide is built.
+        let id = projector.show(Preset::Rocket.content(false));
+        drop(ends.pop());
+        let began = std::time::Instant::now();
+        while projector.shown().is_none() {
+            projector.poll(&pool, now);
+            assert!(began.elapsed().as_secs() < 30, "{:?}", projector.fault());
+            std::thread::yield_now();
+        }
+        assert!(projector.shown().unwrap().id == id && projector.bench.0.len() == MOST_ENDING - 1);
+        drop(ends);
+        while !projector.bench.0.is_empty() {
+            projector.poll(&pool, now);
+            std::thread::yield_now();
+        }
+        assert_eq!(running.load(Ordering::Acquire), 0);
     }
 }

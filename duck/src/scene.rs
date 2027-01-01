@@ -453,9 +453,12 @@ impl DuckScene {
     /// The projector's beam for a slide of that kind, with its picture if it is one; or none any more.
     pub fn set_beam(&mut self, kind: Option<SlideKind>, picture: Option<(Texture, DrawPassId)>) {
         self.beam.set(kind);
-        // Going out, the beam keeps its last picture.
-        if kind.is_some() {
+        // Going out, the beam keeps its last picture, and no longer.
+        if kind.is_some() || self.beam.level == 0. {
             self.picture = picture;
+            if self.picture.is_none() {
+                self.draw_holo.set_picture(None);
+            }
         }
     }
 

@@ -6,6 +6,7 @@
 //! out [`Act`]s for the app to do; it waits for nothing. Between the model's words the duck lives by
 //! itself, see [`crate::companion`]. What must happen at once, and who is talking, is in [`talk`]; no model
 //! is asked for that.
+pub mod director;
 pub mod frontier;
 pub mod room;
 pub mod talk;
@@ -35,6 +36,7 @@ use std::time::Duration;
 use crate::home::Home;
 use crate::people::People;
 use crate::stream::video_router::StampedFrame;
+use director::Director;
 use frontier::{Asks, Provider};
 use makepad_ai_hub::local_llm::ToolSpec;
 use room::Room;
@@ -238,25 +240,60 @@ impl Chat for Choosing {
     }
 }
 
+/// What a conversation is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Part {
+    /// Talking, with the quick model.
+    Talks,
+    /// The same with the large one.
+    Plans,
+    /// Ideas for a duck that is let loose, from the large model or the quick one.
+    Directs { large: bool },
+}
+
+impl Part {
+    fn rather(self) -> [&'static str; 4] {
+        match self {
+            Self::Plans | Self::Directs { large: true } => RATHER_LARGE,
+            Self::Talks | Self::Directs { large: false } => RATHER,
+        }
+    }
+
+    fn prompt(self) -> String {
+        match self {
+            Self::Talks => PROMPT.into(),
+            Self::Plans => [PROMPT, PLANS].concat(),
+            Self::Directs { .. } => director::PROMPT.into(),
+        }
+    }
+
+    fn tools(self) -> Vec<ToolSpec> {
+        match self {
+            Self::Talks => tools_for(false),
+            Self::Plans => tools_for(true),
+            Self::Directs { .. } => Vec::new(),
+        }
+    }
+}
+
 /// Begins a conversation. `skip_preferred`: a model that was chosen here failed, so the hub chooses.
-/// `plans`: it is the large model's.
-fn start_chat(wake: &WakeHook, skip_preferred: bool, plans: bool) -> Box<dyn Chat> {
+fn start_chat(wake: &WakeHook, skip_preferred: bool, part: Part) -> Box<dyn Chat> {
     let required = std::env::var(makepad_ai_hub::hub::REQUIRED_MODEL_ENV).ok().map(|model| model.trim().to_string()).filter(|model| !model.is_empty());
     // Without any model the session says so by itself, and looks for none.
     if required.is_some() || skip_preferred || no_model().is_some() {
-        return Box::new(session(required, wake.clone(), plans));
+        return Box::new(session(required, wake.clone(), part));
     }
     let (ready, coming) = channel();
     let (wake, is_over) = (wake.clone(), Arc::new(AtomicBool::new(false)));
     let over = is_over.clone();
     std::thread::spawn(move || {
         // Over loopback only. Without an offer the session tells by itself why there is none.
-        let model = probe_machine_inventory().ok().and_then(|found| best_of(if plans { RATHER_LARGE } else { RATHER }, found.iter().map(|found| found.model.as_str())));
+        let model = probe_machine_inventory().ok().and_then(|found| best_of(part.rather(), found.iter().map(|found| found.model.as_str())));
         if over.load(Ordering::Relaxed) {
             return;
         }
         // It may have ended in just this moment: then the session does too.
-        let _ = ready.send((session(model.map(Into::into), wake.clone(), plans), model.is_some()));
+        let _ = ready.send((session(model.map(Into::into), wake.clone(), part), model.is_some()));
         wake();
     });
     Box::new(Choosing { coming, state: RefCell::default(), is_over })
@@ -278,7 +315,7 @@ fn tools_for(plans: bool) -> Vec<ToolSpec> {
 /// run on another machine, with a picture or without.
 const REACH: ChatReach = ChatReach::Machine;
 
-fn session(model: Option<String>, wake: WakeHook, plans: bool) -> HubChatSession {
+fn session(model: Option<String>, wake: WakeHook, part: Part) -> HubChatSession {
     HubChatSession::start(HubChatConfig {
         reach: REACH,
         // No weights of its own: this process loads no model.
@@ -287,8 +324,8 @@ fn session(model: Option<String>, wake: WakeHook, plans: bool) -> HubChatSession
         max_tokens: None,
         thinking: Some(false),
         claude_model: None,
-        system_prompt: if plans { [PROMPT, PLANS].concat() } else { PROMPT.into() },
-        tools: tools_for(plans),
+        system_prompt: part.prompt(),
+        tools: part.tools(),
         wake: Some(wake),
     })
 }
@@ -428,6 +465,8 @@ pub struct Brain {
     runner: Runner,
     /// What the duck does by itself.
     pub companion: Companion,
+    /// Who has ideas for it while it is let loose.
+    director: Director,
     pub mouth: Mouth,
     pub ears: Ears,
     /// Counts the pictures asked for; the newest that is still wanted, and the one being made ready.
@@ -445,6 +484,8 @@ pub struct Brain {
     pub sees: bool,
     pub speaks: bool,
     was_stopped: bool,
+    /// Something that the operator should read on the screen, until it was shown.
+    pub notice: Option<&'static str>,
     /// The duck that the turn is for: which one, whether a robot is there, and its session.
     duck: (DuckSource, bool, u32),
     pub wake: WakeHook,
@@ -477,6 +518,7 @@ impl Default for Brain {
             turn: Turn::None,
             runner: Runner::default(),
             companion: Companion::default(),
+            director: Director::default(),
             mouth: Mouth::default(),
             ears: Ears::default(),
             captures: 0,
@@ -490,6 +532,7 @@ impl Default for Brain {
             sees: true,
             speaks: true,
             was_stopped: false,
+            notice: None,
             duck: (DuckSource::Sim, false, 0),
             wake: Arc::new(SignalToUI::set_ui_signal),
         }
@@ -504,7 +547,7 @@ impl Brain {
         if sees {
             return;
         }
-        self.chat.iter().chain(&self.parked.chat).for_each(|chat| chat.forget_pictures());
+        self.chat.iter().chain(&self.parked.chat).chain(&self.director.chat).for_each(|chat| chat.forget_pictures());
         if let Turn::Waits { image, .. } = &mut self.turn {
             *image = None;
         }
@@ -568,7 +611,7 @@ impl Brain {
         if let Some(before) = before {
             question.push_str(&format!("\n\n[Said before this: {before}]"));
         }
-        let chat = self.chat.get_or_insert_with(|| start_chat(&self.wake, self.skip_preferred, plans));
+        let chat = self.chat.get_or_insert_with(|| start_chat(&self.wake, self.skip_preferred, if plans { Part::Plans } else { Part::Talks }));
         if let Some(Err(why)) = image.map(|image| chat.attach(image)) {
             self.log.add(Who::Note, format!("Without a picture: {why}"));
         }
@@ -728,7 +771,7 @@ impl Brain {
 
     /// The number of the picture that the model waits for and that has not come yet.
     pub fn wants_picture(&self) -> Option<u64> {
-        self.capture.filter(|_| self.encoding.is_none() && (matches!(self.turn, Turn::Sees { .. }) || self.runner.looks()))
+        self.capture.filter(|_| self.encoding.is_none() && (matches!(self.turn, Turn::Sees { .. }) || self.runner.looks() || self.director.sees()))
     }
 
     /// The wanted picture is being made ready to send.
@@ -761,6 +804,8 @@ impl Brain {
         } else if self.runner.looks() {
             let seen = picture.and_then(|image| self.chat.as_ref().ok_or("the conversation is over")?.attach(image));
             self.runner.looked(seen);
+        } else if self.director.sees() {
+            self.ask_director(picture.ok());
         }
     }
 
@@ -768,7 +813,7 @@ impl Brain {
     /// walking for it.
     pub fn cancel(&mut self, voice: Option<&mut Voice>) -> bool {
         self.end_trail();
-        self.end_turn(voice) | self.stop_moving()
+        self.end_turn(voice) | self.stop_moving() | self.companion.end_animate()
     }
 
     /// Ends the game and the walk. Returns whether the duck was walking for them.
@@ -881,7 +926,19 @@ impl Brain {
     pub fn yield_walk(&mut self, at: f64) {
         self.runner.yield_to_operator(at);
         self.companion.yield_to_operator();
+        if self.companion.is_animated() {
+            self.companion.hold_idle(at);
+        }
         self.halt_room("the operator took over");
+    }
+
+    /// The operator asks the duck for a skill: one that is let loose walks no further, and lets it finish.
+    pub fn yield_skill(&mut self, at: f64) {
+        if self.companion.is_animated() {
+            let walked = self.companion.stop();
+            self.stand_after(walked);
+            self.companion.hold_idle(at);
+        }
     }
 
     /// Forgets the conversation; the next question begins a new one.
@@ -898,6 +955,7 @@ impl Brain {
         // Its pictures go as well.
         self.mind.borrow_mut().choose(MindMode::LocalFast, self.talk.at);
         self.parked = Parked::default();
+        self.director.end();
         (self.chat, self.big, self.mouth, self.ears) = (None, None, Mouth::default(), Ears::default());
         // Dropped, their threads end by themselves.
         (self.people, self.home, self.room) = (None, None, None);
@@ -1099,10 +1157,11 @@ impl Brain {
                 self.stand_after(walked);
                 self.companion.begin(play);
             }
-            Some(None) if self.stop_moving() => self.acts.push(tools::stand_still()),
+            Some(None) if self.stop_moving() | self.companion.end_animate() => self.acts.push(tools::stand_still()),
             _ => {}
         }
         self.live(now, voice);
+        self.direct(now, voice);
         for number in self.room.as_mut().map(Room::take_displaced).unwrap_or_default() {
             self.runner.answer(number, tools::failed("walk", "it was sent elsewhere"));
         }
@@ -1152,7 +1211,7 @@ impl Brain {
         let (words, call) = cue.words();
         if now.duck.source == DuckSource::Sim {
             self.acts.push(Act::Call(call));
-        } else if matches!(cue, Cue::Greets | Cue::Goal | Cue::PickedUp | Cue::Recovered) {
+        } else if matches!(cue, Cue::Greets | Cue::Goal | Cue::PickedUp | Cue::Recovered | Cue::Quacks) {
             // The robot has one sound of its own, and it is loud.
             self.acts.push(Act::Send(UiCmd::Quack));
         }
@@ -1161,6 +1220,58 @@ impl Brain {
         if self.speaks && !words.is_empty() && !is_said {
             self.acts.push(Act::Say(words.into()));
         }
+    }
+
+    /// Lets the local model choose what a duck does next that is let loose, now and then and without waiting for it.
+    fn direct(&mut self, now: &Now, voice: &Voice) {
+        if let Some(why) = self.companion.gave_up.take() {
+            self.log.add(Who::Note, why);
+            self.notice = Some(why);
+        }
+        if !self.companion.is_animated() {
+            return self.director.end();
+        }
+        let is_needed = !self.turn.is_none() || self.ears.hears() || self.ears.awaits() || self.companion.engine.playing().is_some();
+        if is_needed || now.stopped || now.paused || now.hands || self.mind.borrow().is_agent() {
+            // A picture that is under way by now may be the operator's.
+            return self.director.rest(now.at);
+        }
+        if let Some((idea, line)) = self.director.poll(now.at) {
+            self.log.add(Who::Tool, format!("animate: {} {line}", idea.name()));
+            self.companion.engine.animated_mut().into_iter().for_each(|animate| animate.suggest(idea));
+            if self.speaks && !line.is_empty() {
+                self.acts.push(Act::Say(line));
+            }
+        }
+        if self.director.is_blind(now.at) {
+            (self.capture, self.encoding) = (None, None);
+            self.ask_director(None);
+        }
+        let large = self.mind.borrow().mode() == MindMode::LocalDeep26B;
+        if !self.mouth.is_speaking(voice) && self.director.is_due(now.at, large) {
+            if self.sees {
+                self.director.wait_for_picture(now.at);
+                self.acts.push(Act::Look);
+            } else {
+                self.ask_director(None);
+            }
+        }
+    }
+
+    fn ask_director(&mut self, image: Option<ToolImage>) {
+        let (at, large) = (self.talk.at, self.mind.borrow().mode() == MindMode::LocalDeep26B);
+        let around = self.room.as_ref().zip(self.shown.as_ref()).and_then(|(room, duck)| Some((room.summary(duck, at)?, room.world().frontiers.targets.iter().flatten().count())));
+        let (around, frontiers) = around.unwrap_or_else(|| ("nothing is known of it yet".into(), 0));
+        let question = format!(
+            "{} Legs: {}. Somebody near: {}. Ball seen: {}. Unexplored places: {frontiers}. He has just done: {}. The room: {around}. What next?",
+            if image.is_some() { "The picture is what his eye sees now." } else { "There is no picture now." },
+            if self.companion.may_roam() { "free" } else { "must rest, so only look or greet" },
+            self.companion.person.is_some(), self.companion.ball.is_some(), self.companion.engine.animated().map_or("look", |animate| animate.last().name()),
+        );
+        if self.director.chat.is_none() {
+            self.director.chat = Some(start_chat(&self.wake, self.director.skip_preferred, Part::Directs { large }));
+        }
+        self.director.ask(at, question, image);
     }
 
     /// Where the model runs, or what is being done to reach it.
@@ -1325,6 +1436,74 @@ mod tests {
         assert!(!brain.take_log(&mut log));
         brain.acts.clear();
         assert_eq!(measured(|| brain.tick(&now(3., &duck), &mut voice)), 0, "a resting brain costs nothing");
+    }
+
+    #[test]
+    fn the_model_has_ideas_for_a_loose_duck_that_does_not_wait_for_them() {
+        use crate::companion::animate::Idea;
+        use crate::companion::host::Idle;
+        let read = director::read;
+        assert_eq!(read("Sure!\n```json\n{\"do\": \"Pick\", \"say\": \"*Ooh*, a crumb!\"}\n```"), Some((Idea::Pick, "Ooh, a crumb!".into())));
+        assert_eq!(read("{\"do\":\"wander\"}"), Some((Idea::Wander, String::new())));
+        assert_eq!(read(&format!("{{\"do\":\"sit\",\"say\":\"{}\"}}", "quack ".repeat(40))), Some((Idea::Sit, String::new())));
+        for nothing in ["", "I would kick it", "{\"do\":\"explode\"}", "{\"do\":", "}{", "{\"do\":3}"] {
+            assert_eq!(read(nothing), None, "{nothing}");
+        }
+
+        let (mut brain, _, mut duck, mut voice) = brain();
+        duck.policy.loaded = 1;
+        brain.companion.idle = Idle::Full;
+        let director = Script::default();
+        brain.companion.animate(&now(0., &duck)).unwrap();
+        let mut run = |brain: &mut Brain, from: u32, to: u32, answer: Option<&str>| {
+            let (mut asks, mut chosen, mut acts) = (0, false, 0);
+            for frame in from * 60..to * 60 {
+                if brain.director.chat.is_none() {
+                    brain.director.chat = Some(Box::new(director.clone()));
+                }
+                brain.tick(&now(f64::from(frame) / 60., &duck), &mut voice);
+                for told in director.told() {
+                    if let Told::Ask(text) = told {
+                        asks += 1;
+                        assert!(text.contains("There is no picture now.") && text.contains("Legs: free"), "{text}");
+                        director.says(answer.map(|text| ChatEvent::Delta(text.into())).into_iter().chain([if answer.is_some() { done(0) } else { ChatEvent::Failed("gone".into()) }]));
+                    }
+                }
+                chosen |= brain.companion.engine.animated().is_some_and(|animate| animate.chosen() == Some(Idea::Greet));
+                acts += brain.acts.drain(..).count();
+            }
+            (asks, chosen, acts)
+        };
+        let (asks, chosen, _) = run(&mut brain, 0, 60, Some("{\"do\":\"greet\",\"say\":\"\"}"));
+        assert!((2..=5).contains(&asks) && chosen, "{asks} {chosen}");
+        // Without a model it lives on, and that one is left alone for a while.
+        let (asks, _, acts) = run(&mut brain, 60, 120, None);
+        assert!((1..=2).contains(&asks) && acts > 100, "{asks} {acts}");
+        brain.cancel(None);
+        assert!(!brain.companion.is_animated());
+        assert_eq!(run(&mut brain, 120, 160, None).0, 0);
+    }
+
+    #[test]
+    fn the_operators_question_gets_its_picture_though_the_loose_duck_wanted_one() {
+        let (mut brain, script, duck, mut voice) = brain();
+        brain.companion.animate(&now(0., &duck)).unwrap();
+        let mut frame = 0;
+        while !brain.acts.contains(&Act::Look) {
+            assert!(frame < 1200, "it never looks");
+            brain.acts.clear();
+            brain.tick(&now(f64::from(frame) / 60., &duck), &mut voice);
+            frame += 1;
+        }
+        let own = brain.begin_capture();
+        assert!(brain.director.sees() && brain.wants_picture() == Some(own));
+        brain.acts.clear();
+        brain.ask("What is this?", true, None);
+        let asked = brain.begin_capture();
+        brain.tick(&now(f64::from(frame) / 60., &duck), &mut voice);
+        assert!(!brain.director.sees() && brain.wants_picture() == Some(asked));
+        brain.see(own, Err("late".into()));
+        assert!(script.told().is_empty() && brain.wants_picture() == Some(asked));
     }
 
     #[test]

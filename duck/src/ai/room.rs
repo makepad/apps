@@ -190,6 +190,10 @@ const EXPLORE: &str = "explore_frontier";
 pub const FOR_PLANNERS: [&str; 2] = [GO_TO_POINT, EXPLORE];
 /// How far one exploring walk goes where nobody says otherwise, m.
 const EXPLORE_M: f32 = 3.;
+/// A thing to peck at is no larger than that, m, was seen this recently, s, and is no farther away, m.
+const THING_M: f32 = 0.12;
+const THING_S: f64 = 20.;
+const THING_FAR_M: f32 = 1.5;
 
 pub fn specs() -> Vec<ToolSpec> {
     let name = |what: &str| format!(r#"{{"type":"object","properties":{{"name":{{"type":"string","description":"{what}"}}}},"required":["name"],"additionalProperties":false}}"#);
@@ -354,6 +358,11 @@ impl Room {
     /// See [`sightings_of`].
     pub fn sightings(&self, duck: &DuckSnapshot, at: f64) -> (Option<Sighting>, Option<Sighting>, Trackers) {
         sightings_of(&self.now, duck, at)
+    }
+
+    /// See [`wonders_of`].
+    pub fn wonders(&self, duck: &DuckSnapshot, at: f64) -> (Option<Sighting>, Option<Sighting>) {
+        wonders_of(&self.now, duck, at)
     }
 
     /// The room in words for the model, small enough to go along with every question.
@@ -565,6 +574,27 @@ pub fn sightings_of(world: &WorldSnapshot, duck: &DuckSnapshot, at: f64) -> (Opt
     let ball = newest(EntityKind::Ball).map(|entity| sighting(entity, entity.center));
     let finds = Lane::ALL.iter().any(|(lane, _)| *lane == Lane::Segment && world.answered >> *lane as usize & 1 != 0);
     (person, ball, Trackers { person: finds || person.is_some(), ball: finds || ball.is_some() })
+}
+
+/// Where a duck that is let loose could go, in its own frame: the place with the most to discover, and the nearest
+/// small thing that lies on the floor.
+pub fn wonders_of(world: &WorldSnapshot, duck: &DuckSnapshot, at: f64) -> (Option<Sighting>, Option<Sighting>) {
+    if !is_of(world, duck, at) {
+        return Default::default();
+    }
+    let shift = shift_of(world, duck);
+    let sighting = |[x, y]: [f32; 2], z: f32, age: f64| {
+        let [x, y] = shift.apply([x, y]);
+        Sighting { at: [x, y, z], age_s: age.max(0.) as f32 }
+    };
+    let far = |entity: &WorldEntity| (entity.center[0] - world.stance.at[0]).hypot(entity.center[1] - world.stance.at[1]);
+    let is_small = |entity: &&WorldEntity| {
+        let size = (0..3).map(|axis| entity.high[axis] - entity.low[axis]).fold(0., f32::max);
+        entity.kind == EntityKind::Object && size < THING_M && entity.high[2] < THING_M && at - entity.last_seen_s < THING_S && far(entity) < THING_FAR_M
+    };
+    let thing = world.entities.iter().flatten().filter(is_small).min_by(|a, b| far(a).total_cmp(&far(b)));
+    let frontier = world.frontiers.best(EXPLORE_M).map(|target| sighting([target.x, target.y], 0., 0.));
+    (frontier, thing.map(|thing| sighting([thing.center[0], thing.center[1]], thing.center[2], at - thing.last_seen_s)))
 }
 
 /// What a tool's answer says went wrong.

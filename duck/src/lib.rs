@@ -642,8 +642,36 @@ impl App {
         if self.source == DuckSource::LiveLink && command.unscoped() == UiCmd::Quack {
             self.ai.ears.deafen_robot(ROBOT_QUACKS);
         }
+        // Whoever relaxes the duck wants it to lie still.
+        if command == UiCmd::Relax {
+            self.ai.companion.end_animate();
+        }
         if let Some(worker) = self.worker() {
             worker.send(command);
+        }
+    }
+
+    /// Lets the duck live by itself, or takes that back.
+    fn toggle_animate(&mut self) {
+        self.own_notice.clear();
+        if self.ai.companion.is_animated() {
+            if self.ai.companion.end_animate() {
+                self.pass(UiCmd::Drive(Stick::now([0.; 3], self.shown.session)));
+            }
+            return;
+        }
+        if self.ai.mind.borrow().is_agent() {
+            self.own_notice = "An agent is Elvis's mind now. Press Take back first, then Animate.".into();
+            return;
+        }
+        if self.is_duck_hidden() {
+            self.own_notice = "Go back to Live first: nobody lets a duck loose that cannot be seen.".into();
+            return;
+        }
+        let duck = self.shown;
+        let now = self.now(&duck, self.is_stopped());
+        if let Err(why) = self.ai.companion.animate(&now) {
+            self.own_notice = why.into();
         }
     }
 
@@ -836,8 +864,15 @@ impl App {
         self.ai.mouth.robot_sounds = self.link.as_ref().is_some_and(Worker::is_speaking);
         let duck = self.shown;
         let now = self.now(&duck, stopped);
+        if self.is_duck_hidden() {
+            // Nothing walks by itself that cannot be seen.
+            self.ai.companion.hold_idle(now.at);
+        }
         self.ai.tick(&now, &mut voice);
         self.voice = Some(voice);
+        if let Some(why) = self.ai.notice.take() {
+            self.own_notice = why.into();
+        }
         let idles = self.ai.companion.idles();
         let mut acts = std::mem::take(&mut self.ai.acts);
         for act in acts.drain(..) {
@@ -1529,10 +1564,20 @@ impl App {
             _ => "",
         });
         if words.is_empty() {
+            // What it does by itself stands beside what else there is to tell.
+            self.ai.companion.tell_animate(&mut words);
+            let own = words.len();
+            if own > 0 {
+                words.push_str("   |   ");
+            }
+            let bare = words.len();
             words.push_str(&self.own_notice);
-        }
-        if words.is_empty() {
-            notice_text(shown.notice, &self.models, &mut words);
+            if words.len() == bare {
+                notice_text(shown.notice, &self.models, &mut words);
+            }
+            if words.len() == bare {
+                words.truncate(own);
+            }
         }
         if words.is_empty() && (sim || shown.connected) && shown.mode == DuckMode::EmergencyStop {
             // Other commands clear the notice, but not the stop.
@@ -1606,7 +1651,7 @@ impl App {
         for (i, (id, _, _)) in DRIVE.into_iter().enumerate() {
             self.ui.button(cx, id).set_active(cx, self.hands.held() & 1 << i != 0);
         }
-        for (id, on) in [(ids!(balance), self.balance), (ids!(rays), self.rays), (ids!(listen), self.listens), (ids!(map), self.maps), (ids!(click_go), self.may.goes[self.source as usize])] {
+        for (id, on) in [(ids!(balance), self.balance), (ids!(rays), self.rays), (ids!(listen), self.listens), (ids!(map), self.maps), (ids!(click_go), self.may.goes[self.source as usize]), (ids!(animate), self.ai.companion.is_animated())] {
             self.ui.button(cx, id).set_active(cx, on);
         }
         self.ui.button(cx, ids!(listen)).set_enabled(cx, self.listens || !sim && shown.has_mic);
@@ -1695,6 +1740,8 @@ impl MatchEvent for App {
                 self.centre(cx);
             }
         } else if let Some(&(_, skill)) = SKILLS.iter().find(|(id, _)| clicked(cx, id)) {
+            // What it does by itself waits until that is over.
+            self.ai.yield_skill(self.clock.elapsed().as_secs_f64());
             self.send(UiCmd::Skill(skill));
         } else if let Some(&(_, emotion, call)) = EMOTIONS.iter().find(|(id, _, _)| clicked(cx, id)) {
             self.express(emotion, call);
@@ -1727,6 +1774,8 @@ impl MatchEvent for App {
             if self.ai.let_walk(*goes) {
                 self.pass(UiCmd::Drive(Stick::now([0.; 3], 0)));
             }
+        } else if clicked(cx, ids!(animate)) {
+            self.toggle_animate();
         } else if let Some(i) = tab(cx, ids!(idle)) {
             self.set_idle(Idle::ALL[i.min(2)]);
         } else if let Some(i) = tab(cx, ids!(mind)).or_else(|| tab(cx, ids!(ai_mind))) {

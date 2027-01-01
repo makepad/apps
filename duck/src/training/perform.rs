@@ -29,9 +29,10 @@ pub struct Performance {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Step {
     Wait,
-    Pose(UiCmd, UiCmd),
+    /// The head's pose, and the body's where the duck takes one.
+    Pose(UiCmd, Option<UiCmd>),
     /// It is through: back to the middle.
-    Ends(UiCmd, UiCmd),
+    Ends(UiCmd, Option<UiCmd>),
     /// The duck is not as it was, or is stopped. Nothing more is sent.
     Breaks(&'static str),
 }
@@ -85,7 +86,14 @@ impl Performance {
         if let Some(why) = objection(duck, stopped, docked) {
             return Step::Breaks(why);
         }
-        let pose = |head, body: [f32; 3]| (UiCmd::Head(for_body(clamped(head), duck.is_stock_body)), UiCmd::BodyPose([0, 1, 2].map(|i| body[i].clamp(BODY_LOW[i], BODY_HIGH[i]))));
+        // Elvis's stock system refuses poses of the body, and takes no roll of the head.
+        let pose = |mut head: [f32; 4], body: [f32; 3]| {
+            if duck.is_bridge {
+                head[3] = 0.;
+            }
+            let body = [0, 1, 2].map(|i| if body[i].is_finite() { body[i].clamp(BODY_LOW[i], BODY_HIGH[i]) } else { 0. });
+            (UiCmd::Head(for_body(clamped(head), duck.is_stock_body)), (!duck.is_bridge).then_some(UiCmd::BodyPose(body)))
+        };
         let at = ((now - self.began).max(0.) / f64::from(CONTROL_PERIOD)) as usize;
         let Some(frame) = self.proof.tape.get(at).filter(|_| !hands) else {
             let (head, body) = pose([0.; 4], [0.; 3]);

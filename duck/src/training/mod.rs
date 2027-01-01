@@ -572,14 +572,14 @@ impl Training {
         }
     }
 
-    /// What the performing duck is to be sent now.
-    pub fn performed(&mut self, now: f64, duck: &DuckSnapshot, stopped: bool, docked: bool, hands: bool) -> Option<[UiCmd; 2]> {
+    /// What the performing duck is to be sent now: poses of the head, and of the body if it takes them.
+    pub fn performed(&mut self, now: f64, duck: &DuckSnapshot, stopped: bool, docked: bool, hands: bool) -> Option<(UiCmd, Option<UiCmd>)> {
         match self.performance.as_mut()?.step(now, duck, stopped, docked, hands) {
             Step::Wait => None,
-            Step::Pose(head, body) => Some([head, body]),
+            Step::Pose(head, body) => Some((head, body)),
             Step::Ends(head, body) => {
                 self.performance = None;
-                Some([head, body])
+                Some((head, body))
             }
             Step::Breaks(why) => {
                 (self.performance, self.said) = (None, why.into());

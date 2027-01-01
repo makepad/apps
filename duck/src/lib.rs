@@ -231,6 +231,12 @@ impl Hands {
     }
 }
 
+/// Somebody moves the duck themselves, with keys, a controller or a browser, or an agent is its mind: a
+/// behavior that it performs gives way to them.
+fn is_taken_over(hands: &Hands, pad: &gamepad::Controller, web_drives: bool, is_agent: bool) -> bool {
+    is_agent || hands.is_driving() || pad.is_posing() || web_drives
+}
+
 /// The robot's beak follows the speech made here.
 #[derive(Default)]
 struct BeakSync {
@@ -1174,6 +1180,8 @@ impl App {
         if source == self.source {
             return;
         }
+        // A behavior was asked of the duck shown until now.
+        self.studio.iter_mut().for_each(Studio::stop);
         self.part_ai();
         self.release_keys();
         // A browser's drive ends with the duck it was for.
@@ -1239,6 +1247,7 @@ impl App {
     }
 
     fn disconnect(&mut self, cx: &mut Cx) {
+        self.studio.iter_mut().for_each(Studio::stop);
         if self.source == DuckSource::LiveLink {
             self.part_ai();
             // The next link knows of no lamp yet.
@@ -1438,10 +1447,11 @@ impl App {
     fn advance_training(&mut self, cx: &mut Cx, now: f64) -> Option<DuckSnapshot> {
         let mut studio = self.studio.take()?;
         let (stopped, docked, agent) = (self.is_stopped(), self.ai.companion.is_docked(), self.ai.mind.borrow().is_agent());
-        if let Some(poses) = studio.advance(now, &self.shown, stopped, docked, agent || self.hands.held() != 0) {
+        let taken = is_taken_over(&self.hands, &self.pad.controller, self.web_drives(), agent);
+        if let Some((head, body)) = studio.advance(now, &self.shown, stopped, docked, taken) {
             // His own life waits meanwhile.
             self.ai.companion.hold_idle(self.clock.elapsed().as_secs_f64());
-            for pose in poses {
+            for pose in std::iter::once(head).chain(body) {
                 self.pass(pose);
                 self.show_pose(cx, pose);
             }
@@ -1644,10 +1654,13 @@ impl MatchEvent for App {
         if let Some(panel) = &mut self.panel {
             panel.handle_actions(cx, &self.ui, actions);
         }
+        let mode = tab(cx, ids!(mode));
+        if mode.is_some() {
+            // What was held is let go of: the duck goes out of sight.
+            self.release_keys();
+        }
         if let Some(studio) = &mut self.studio {
-            if let Some(i) = tab(cx, ids!(mode)) {
-                // What was held is let go of: the duck goes out of sight.
-                (self.hands.keys, self.hands.pads) = (0, 0);
+            if let Some(i) = mode {
                 studio.open(cx, &self.ui, i == 1);
             }
             studio.handle_actions(cx, &self.ui, actions);
@@ -1943,6 +1956,8 @@ impl AppMain for App {
             Event::Shutdown => {
                 self.ai.shut_down();
                 self.web = Default::default();
+                // The trainer's threads end with their queues.
+                self.studio = None;
                 // Dropped, their threads end by themselves. A robot whose link had no time to stop it
                 // does so by its own deadman.
                 (self.link, self.sim) = (None, None);
@@ -2117,6 +2132,21 @@ mod tests {
             }
         }
         assert_eq!(most, [[0.4, 0.3, 1.2], [0.1, 0.05, 0.8]]);
+    }
+
+    #[test]
+    fn keys_a_controller_a_browser_and_an_agent_all_take_over_from_a_behavior() {
+        let rests = gamepad::Controller::default();
+        let taken = |hands: &Hands, web, agent| is_taken_over(hands, &rests, web, agent);
+        assert!(!taken(&Hands::default(), false, false));
+        assert!(taken(&Hands { keys: 1, ..Hands::default() }, false, false) && taken(&Hands { pads: 1, ..Hands::default() }, false, false));
+        let mut hands = Hands { stick: [0., 0., 0.1], ..Hands::default() };
+        assert!(taken(&hands, false, false) && taken(&Hands::default(), true, false) && taken(&Hands::default(), false, true));
+        // As the training view opens, a stick that is still held is let go of as well.
+        assert!(hands.drive(1., DuckSource::Sim).is_some());
+        hands.let_go();
+        assert!(!taken(&hands, false, false));
+        assert_eq!(hands.drive(f64::INFINITY, DuckSource::Sim).map(|stick| stick.speeds), Some([0.; 3]));
     }
 
     #[test]

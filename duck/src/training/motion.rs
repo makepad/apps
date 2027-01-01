@@ -195,10 +195,11 @@ impl Stance {
     }
 
     /// The pose of the head and the body (height in m, roll and pitch in rad), as a robot that balances
-    /// by itself is asked for it.
+    /// by itself is asked for it. What is no number any more, after arguments beyond all measure, rests.
     fn pose(&self) -> ([f32; 4], [f32; 3]) {
         let [left, right] = &self.legs;
-        (self.head, [-(left.drop + right.drop) / 2., -(left.roll + right.roll) / 2., self.pitch])
+        let number = |value: f32| if value.is_finite() { value } else { 0. };
+        (self.head.map(number), [-(left.drop + right.drop) / 2., -(left.roll + right.roll) / 2., self.pitch].map(number))
     }
 }
 
@@ -325,8 +326,10 @@ impl Mover {
             MotionKind::Lean => self.from.blend(&Stance { legs: [Leg { roll: -a, swing: -0.5 * b, ..Leg::default() }; 2], pitch: b, ..Stance::default() }, smooth(share)),
             MotionKind::Bow => self.from.blend(&Stance { legs: [Leg { swing: -0.5 * a, ..Leg::default() }; 2], pitch: a, head: [b * 0.5, b, 0., 0.], ..Stance::default() }, smooth(share)),
             MotionKind::Dance => {
-                let wave = (TAU * b * seconds).sin();
-                let to = Stance { head: [0., 0.25 * wave, 0.35 * (TAU * b * seconds / 2.).sin(), 0.], ..Stance::even(Leg { drop: a * (0.5 - 0.5 * (TAU * b * seconds).cos()), ..Leg::default() }) };
+                let cycles = b * seconds;
+                let phase = |cycles: f32| if cycles.is_finite() { cycles.rem_euclid(1.) * TAU } else { 0. };
+                let (beat, half) = (phase(cycles), phase(cycles / 2.));
+                let to = Stance { head: [0., 0.25 * beat.sin(), 0.35 * half.sin(), 0.], ..Stance::even(Leg { drop: a * (0.5 - 0.5 * beat.cos()), ..Leg::default() }) };
                 self.from.blend(&to, quick)
             }
             MotionKind::Kick => {

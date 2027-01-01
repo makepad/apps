@@ -386,7 +386,7 @@ impl Studio {
     }
 
     /// What the duck on the screen is to be sent for the behavior that it performs.
-    pub fn advance(&mut self, now: f64, duck: &DuckSnapshot, stopped: bool, docked: bool, hands: bool) -> Option<[UiCmd; 2]> {
+    pub fn advance(&mut self, now: f64, duck: &DuckSnapshot, stopped: bool, docked: bool, hands: bool) -> Option<(UiCmd, Option<UiCmd>)> {
         self.training.poll();
         if self.performs && (self.training.program.is_err() || self.training.current().is_some_and(|report| report.proof.is_some())) {
             self.performs = false;

@@ -170,7 +170,7 @@ fn only_a_proven_pose_behavior_is_performed_and_a_stop_ends_it() {
     let (mut now, mut poses) = (10., 0);
     let last = loop {
         match performance.step(now, &duck, false, false, false) {
-            Step::Pose(UiCmd::Head(head), UiCmd::BodyPose([height, roll, pitch])) => {
+            Step::Pose(UiCmd::Head(head), Some(UiCmd::BodyPose([height, roll, pitch]))) => {
                 assert!(head.iter().all(|rad| rad.abs() < 0.9) && (-0.0301..=0.0081).contains(&height) && roll.abs() < 0.088 && pitch.abs() < 0.123);
                 poses += 1;
             }
@@ -180,11 +180,73 @@ fn only_a_proven_pose_behavior_is_performed_and_a_stop_ends_it() {
         now += 0.008;
     };
     assert!(poses > 50 && poses <= proof.tape.len(), "{poses} poses");
-    assert!(matches!(last, Step::Ends(_, UiCmd::BodyPose(middle)) if middle == [0.; 3]));
+    assert!(matches!(last, Step::Ends(_, Some(UiCmd::BodyPose(middle))) if middle == [0.; 3]));
     let begun = || Performance::new(proof.clone(), &duck, 10.);
     assert!(matches!(begun().step(10.1, &duck, true, false, false), Step::Breaks(_)));
     assert!(matches!(begun().step(10.1, &DuckSnapshot { session: 4, ..duck }, false, false, false), Step::Breaks(_)), "it is for one session alone");
     assert!(matches!(begun().step(10.1, &duck, false, false, true), Step::Ends(..)), "the operator takes over");
+}
+
+/// What a performance of it sends, to its end.
+fn sent(proof: Arc<Proof>, duck: &DuckSnapshot) -> Vec<(UiCmd, Option<UiCmd>)> {
+    let mut performance = Performance::new(proof, duck, 0.);
+    let mut sent = Vec::new();
+    for tick in 0.. {
+        match performance.step((f64::from(tick) + 0.5) * f64::from(CONTROL_PERIOD), duck, false, false, false) {
+            Step::Pose(head, body) => sent.push((head, body)),
+            Step::Ends(head, body) => {
+                sent.push((head, body));
+                break;
+            }
+            other => panic!("{other:?} in tick {tick}"),
+        }
+    }
+    sent
+}
+
+#[test]
+fn numbers_beyond_all_measure_never_reach_a_joint_or_a_pose() {
+    let mut pool = Pool::new(0, &mut |_, _| Ok(()));
+    let is_sound = |(head, body): &(UiCmd, Option<UiCmd>)| match (head, body) {
+        (UiCmd::Head(head), Some(UiCmd::BodyPose(body))) => head.iter().chain(body).all(|value| value.is_finite()),
+        other => panic!("{other:?}"),
+    };
+    // The phase of the first two overflows; the others blend from one end of all numbers to the other.
+    for text in ["yield dance(0.01, 1e38, 10)", "yield dance(0.01, 3e38, 200)", "yield lean(-3e38, -3e38, 5)\nyield lean(3e38, 3e38, 10)", "yield head(-3e38, 0, 0, -3e38, 5)\nyield head(3e38, 0, 0, 3e38, 10)"] {
+        // A script has its numbers written out.
+        let program = compiled(&text.replace("e38", &"0".repeat(38)));
+        let (numbers, mut vm) = (values(&program), Vm::default());
+        for tick in 0..220 {
+            let goals = vm.step(&program, &numbers, &STANDS);
+            assert!(goals.joints.unwrap().iter().chain(&goals.head).chain(&goals.body).all(|value| value.is_finite()), "{text} in tick {tick}: {goals:?}");
+        }
+        let proof = Proof::of(&program, &[], &mut pool);
+        assert!(!proof.tape.is_empty() && proof.tape.iter().all(|frame| frame.head.iter().chain(&frame.body).all(|value| value.is_finite())), "{text}");
+        assert!(sent(Arc::new(proof), &elvis()).iter().all(is_sound), "{text}");
+    }
+    // Nor do they where a tape has them all the same.
+    let bow = preset("Victory Bow");
+    let mut proof = Proof::of(&bow, &bow.defaults(), &mut pool);
+    for (frame, wild) in proof.tape.iter_mut().zip([f32::NAN, f32::INFINITY, f32::NEG_INFINITY].into_iter().cycle()) {
+        (frame.head, frame.body) = ([wild; 4], [wild; 3]);
+    }
+    assert!(sent(Arc::new(proof), &elvis()).iter().all(|poses| is_sound(poses) && poses.1 == Some(UiCmd::BodyPose([0.; 3]))));
+}
+
+#[test]
+fn elvis_on_his_stock_system_gets_poses_of_his_head_alone_and_no_roll() {
+    let mut pool = Pool::new(0, &mut |_, _| Ok(()));
+    let nod = compiled("yield head(0.1, 0.2, 0.3, 0.2, 10)\nyield balance(10, 1)");
+    let proof = Arc::new(Proof::of(&nod, &[], &mut pool));
+    let duck = DuckSnapshot { is_bridge: true, ..elvis() };
+    assert_eq!(Performance::check(&nod, Some(&proof), &duck, false, false), Ok(()));
+    let heads = |duck: &DuckSnapshot| sent(proof.clone(), duck).into_iter().map(|(head, body)| match head {
+        UiCmd::Head(head) => (head, body.is_some()),
+        other => panic!("{other:?}"),
+    }).collect::<Vec<_>>();
+    let stock = heads(&duck);
+    assert!(stock.iter().all(|(head, has_body)| head[3] == 0. && !has_body) && stock.iter().any(|(head, _)| head[2] > 0.2));
+    assert!(heads(&elvis()).iter().any(|(head, has_body)| head[3].abs() > 0.1 && *has_body), "MakepadOS takes all of it");
 }
 
 /// Waits for the trainer, but not for ever.

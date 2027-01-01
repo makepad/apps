@@ -1294,6 +1294,7 @@ impl Brain {
         match (&self.turn, self.ears.mic) {
             _ if !self.ears.partial.is_empty() => &self.ears.partial,
             _ if self.ears.awaits() => "Understanding…",
+            _ if self.ears.lacks_sound() => "Elvis's microphone sends no sound",
             (_, Mic::Held) => "Listening: let go when you are done",
             (Turn::Sees { .. }, _) => "Looking…",
             (Turn::Thinks | Turn::Waits { .. }, _) => "Thinking…",

@@ -171,6 +171,97 @@ pub fn from_robot(pcm: &[i16]) -> impl Iterator<Item = f32> + '_ {
     pcm.iter().map(|v| f32::from(*v) / 32768.)
 }
 
+/// Takes what does not sound out of a microphone's samples: a constant offset, and the rumble of fans and servos
+/// below speech.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DcBlock {
+    /// The last sample that came; the first one of all makes no step.
+    last: Option<f32>,
+    out: f32,
+}
+
+impl DcBlock {
+    /// One pole at 80 Hz, at 16 kHz.
+    const POLE: f32 = 0.969;
+
+    pub fn step(&mut self, sample: f32) -> f32 {
+        if !sample.is_finite() {
+            return 0.;
+        }
+        self.out = sample - self.last.replace(sample).unwrap_or(sample) + Self::POLE * self.out;
+        self.out
+    }
+}
+
+/// Brings the robot's quiet microphones to the level of speech from nearby, block by block, and tells a voice from
+/// the room by how far it stands out. It judges what came, not what it made of it.
+#[derive(Clone, Copy, Debug)]
+pub struct RobotLevel {
+    /// How loud the room is by itself, and whoever talks in it, RMS.
+    room: f32,
+    voice: f32,
+    gain: f32,
+}
+
+impl Default for RobotLevel {
+    fn default() -> Self {
+        Self { room: 0.003, voice: 0.015, gain: 8. }
+    }
+}
+
+impl RobotLevel {
+    const STILL: f32 = 0.0003;
+    /// How far above the room a voice begins and goes on, and the least for either, RMS.
+    const BEGINS: (f32, f32) = (2.2, 0.0035);
+    const GOES_ON: (f32, f32) = (1.5, 0.0024);
+    /// How loud a voice is to be and how loud the room may become, RMS, and the most it is amplified.
+    const SPEECH: f32 = 0.12;
+    const HUM: f32 = 0.03;
+    const MOST: f32 = 16.;
+    /// Up to here a sample stays as it is. Louder ones come near 1 and never pass it.
+    const KNEE: f32 = 0.8;
+
+    /// The loudness at which a voice begins, and that at which it goes on.
+    pub fn bars(&self) -> [f32; 2] {
+        [Self::BEGINS, Self::GOES_ON].map(|(times, least)| (self.room * times).max(least))
+    }
+
+    /// Amplifies the block. Returns how loud it was before, and the [bars](Self::bars) that held for it.
+    pub fn step(&mut self, block: &mut [f32; BLOCK]) -> (f32, [f32; 2]) {
+        let (sum, peak) = block.iter_mut().fold((0., 0f32), |(sum, peak), v| {
+            if !v.is_finite() {
+                *v = 0.;
+            }
+            (sum + *v * *v, peak.max(v.abs()))
+        });
+        let (rms, bars) = ((sum / BLOCK as f32).sqrt(), self.bars());
+        // Found at once between two words, and forgotten slowly: a fan is a voice for seconds only.
+        self.room = if rms < self.room { self.room + (rms - self.room) * 0.3 } else { (self.room * 1.006).min(rms) }.max(Self::STILL);
+        if rms >= bars[0] {
+            let capped = rms.min(Self::SPEECH);
+            self.voice += (capped - self.voice) * if capped > self.voice { 0.3 } else { 0.08 };
+        } else {
+            let rest = (self.room * 5.).max(0.015);
+            self.voice += (rest - self.voice) * 0.02;
+        }
+        let goal = (Self::SPEECH / self.voice).min(Self::HUM / self.room).clamp(1., Self::MOST);
+        // Louder by and by, softer at once.
+        let to = goal.min(self.gain * 1.05).min(0.95 / peak.max(1e-6));
+        let step = (to - self.gain) / BLOCK as f32;
+        for sample in block {
+            self.gain += step;
+            *sample = Self::limited(*sample * self.gain);
+        }
+        self.gain = to;
+        (rms, bars)
+    }
+
+    fn limited(v: f32) -> f32 {
+        let over = v.abs() - Self::KNEE;
+        if over <= 0. { v } else { (Self::KNEE + (1. - Self::KNEE) * (over / (1. - Self::KNEE)).tanh()).copysign(v) }
+    }
+}
+
 /// Samples in one block that an [`Ear`] judges: 20 ms at 16 kHz, the rate of the robot's microphone and
 /// of speech recognition.
 pub const BLOCK: usize = 320;
@@ -395,5 +486,58 @@ mod tests {
             heard.extend(hear(&mut ear, 0.002, 5, false));
             assert!(word == 0 || heard.iter().all(|heard| *heard == Heard::Talk), "word {word}");
         }
+    }
+
+    /// Noise up to that many steps of an i16, around `offset`.
+    fn noise(state: &mut u32, most: i32, offset: i32) -> i16 {
+        *state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        ((*state >> 16) as i32 % (2 * most + 1) - most + offset) as i16
+    }
+
+    /// What becomes of `blocks` blocks: how loud the last half is, its peak, and whether the last one is a voice.
+    fn level(dc: &mut DcBlock, level: &mut RobotLevel, blocks: usize, mut sample: impl FnMut() -> i16) -> (f32, f32, bool) {
+        let (mut sum, mut peak, mut is_voice) = (0., 0f32, false);
+        let allocations = measured(|| {
+            for i in 0..blocks {
+                let mut block = [0i16; BLOCK].map(|_| dc.step(f32::from(sample()) / 32768.));
+                let (rms, [begins, _]) = level.step(&mut block);
+                is_voice = rms >= begins;
+                peak = block.iter().fold(peak, |peak, v| peak.max(v.abs()));
+                if i >= blocks / 2 {
+                    sum += block.iter().map(|v| v * v).sum::<f32>();
+                }
+            }
+        });
+        assert_eq!(allocations, 0);
+        ((sum / ((blocks - blocks / 2) * BLOCK) as f32).sqrt(), peak, is_voice)
+    }
+
+    #[test]
+    fn the_robots_quiet_microphone_becomes_clear_speech_and_its_room_stays_quiet() {
+        let (mut dc, mut robot, mut state) = (DcBlock::default(), RobotLevel::default(), 1);
+        // A room as loud as the robot measured one: 84 steps on average. An offset changes nothing.
+        let (room, _, is_voice) = level(&mut dc, &mut robot, 250, || noise(&mut state, 168, 900));
+        assert!(!is_voice && room < 0.035, "{room}");
+        // Somebody 2 m away, in a room that is a little quieter.
+        level(&mut dc, &mut robot, 100, || noise(&mut state, 60, 900));
+        let (speech, peak, is_voice) = level(&mut dc, &mut robot, 50, || noise(&mut state, 600, 900));
+        assert!(is_voice && (0.08..0.25).contains(&speech) && peak < 1., "{speech}, {peak}");
+        // And right in front of it: softer at once, and never cut off.
+        let (close, peak, is_voice) = level(&mut dc, &mut robot, 50, || noise(&mut state, 30_000, 900));
+        assert!(is_voice && close < 0.7 && peak <= 1., "{close}, {peak}");
+        // After a brief loud burst and 3 s of quiet room, a 600 ms distant command recovers full gain at once.
+        level(&mut dc, &mut robot, 150, || noise(&mut state, 60, 900));
+        let (recovered, peak, is_voice) = level(&mut dc, &mut robot, 30, || noise(&mut state, 600, 900));
+        assert!(is_voice && (0.08..0.25).contains(&recovered) && peak < 1., "{recovered}, {peak}");
+        // Non-finite inputs never poison the DC blocker or AGC state.
+        assert_eq!(dc.step(f32::NAN), 0.);
+        assert_eq!(dc.step(f32::INFINITY), 0.);
+        let mut bad = [f32::NAN; BLOCK];
+        let (rms, _) = robot.step(&mut bad);
+        assert!(rms.is_finite() && bad.iter().all(|v| v.is_finite()));
+        // A fan that begins is a voice for seconds only, and one above it still counts.
+        assert!(level(&mut dc, &mut robot, 1, || noise(&mut state, 1_000, 900)).2);
+        assert!(!level(&mut dc, &mut robot, 500, || noise(&mut state, 1_000, 900)).2);
+        assert!(level(&mut dc, &mut robot, 3, || noise(&mut state, 5_000, 900)).2);
     }
 }

@@ -924,6 +924,8 @@ impl App {
 
     /// Opens the microphone, or closes it. Whoever talks is not talked over.
     fn listen(&mut self, cx: &mut Cx, mic: Mic) {
+        // What came since the last frame was heard before the key was pressed, or let go.
+        self.hear_robot();
         if mic == Mic::Off {
             return self.ai.ears.release(cx);
         }
@@ -1013,6 +1015,10 @@ impl App {
     fn speak_on_robot(&mut self) {
         self.ai.cover_own_voice(self.link.as_ref().is_some_and(Worker::is_speaking), self.voice.as_ref());
         let mouth = &mut self.ai.mouth;
+        if self.ai.ears.mic == Mic::Held && !mouth.for_robot.is_empty() {
+            // Whoever talks is not talked over, and its microphones would hear it.
+            mouth.hush(self.voice.as_mut());
+        }
         // Without a link it waits, as the mouth counts it, until the mouth is told of another loudspeaker.
         let (Some(link), Some(robot)) = (&mut self.link, &self.ducks.robot) else { return };
         let (hushes, pcm) = (std::mem::take(&mut mouth.hushes_robot), std::mem::take(&mut mouth.for_robot));
@@ -1246,13 +1252,14 @@ impl App {
             false if cfg!(target_os = "macos") => "Mac speaker",
             false => "Computer speaker",
         });
-        if self.ai.ears.mic != Mic::Off {
-            words.push_str(match self.ai.ears.hears_through_robot() {
-                true => " · Robot mic",
-                false if cfg!(target_os = "macos") => " · Mac mic",
-                false => " · Computer mic",
-            });
-        }
+        // The robot's sends sound all the time, whoever listens.
+        words.push_str(match (self.source, self.ai.ears.mic) {
+            (DuckSource::LiveLink, _) if self.ai.ears.robot_feeds() => " · Robot mic (live)",
+            (DuckSource::LiveLink, _) => " · Robot mic (no sound)",
+            (DuckSource::Sim, Mic::Off) => "",
+            (DuckSource::Sim, _) if cfg!(target_os = "macos") => " · Mac mic",
+            (DuckSource::Sim, _) => " · Computer mic",
+        });
         self.ui.label(cx, ids!(ai_voice_from)).set_text(cx, &words);
         self.words = words;
     }
@@ -1312,6 +1319,9 @@ impl App {
             self.send(UiCmd::Drive(Stick::now([0.; 3], self.shown.session)));
         }
         self.source = source;
+        // Before any key can be pressed for it: a robot is heard with its own microphones alone.
+        let wake = self.ai.wake.clone();
+        self.ai.ears.listen_through(cx, source == DuckSource::LiveLink, &wake);
         self.ai.companion.idle = self.may.idle[source as usize];
         self.own_notice.clear();
         // The simulator rests while a robot is shown.
@@ -1516,7 +1526,8 @@ impl App {
         });
         self.ai.viewer = if self.source == DuckSource::Sim { self.scene(cx, |_, scene| scene.viewer()).flatten() } else { None };
         if let Some(link) = &self.link {
-            link.listen(self.source == DuckSource::LiveLink && (self.listens || self.ai.ears.mic != Mic::Off));
+            // Always: to open it takes the robot a word or two.
+            link.listen(self.source == DuckSource::LiveLink);
         }
         self.run_pad(cx, now);
         self.drive(now);
@@ -1531,21 +1542,7 @@ impl App {
         for worker in [&mut self.sim, &mut self.link].into_iter().flatten() {
             worker.flush();
         }
-        while let Some(feed) = self.link.as_mut().and_then(Worker::take_feed) {
-            match (feed, robot) {
-                (Feed::Mic { pcm, channels, at }, Some(session)) => {
-                    if self.source == DuckSource::LiveLink {
-                        self.ai.ears.feed_robot_pcm(&pcm, channels, at);
-                    }
-                    let pcm = types::mono(pcm, channels);
-                    self.robot_mic.hear(&pcm, session, self.clock.elapsed().as_secs_f64());
-                    if let Some(voice) = self.voice.as_mut().filter(|_| self.listens && self.source == DuckSource::LiveLink && !self.ai.mouth.echoes_afar(at)) {
-                        voice.hear(&pcm);
-                    }
-                }
-                _ => {}
-            }
-        }
+        self.hear_robot();
         self.keep_voice(cx);
         self.advance_projector(cx, now);
         let replayed = self.advance_training(cx, now);
@@ -1563,6 +1560,26 @@ impl App {
                 Ok(Err(e)) => format!("The picture was not saved: {e}"),
                 Err(e) => format!("The picture was not saved: {e:?}"),
             };
+        }
+    }
+
+    /// Takes what came from the robot's microphones.
+    fn hear_robot(&mut self) {
+        let robot = self.ducks.session();
+        while let Some(feed) = self.link.as_mut().and_then(Worker::take_feed) {
+            match (feed, robot) {
+                (Feed::Mic { pcm, channels, at }, Some(session)) => {
+                    if self.source == DuckSource::LiveLink {
+                        self.ai.ears.feed_robot_pcm(&pcm, channels, at);
+                    }
+                    let pcm = types::mono(pcm, channels);
+                    self.robot_mic.hear(&pcm, session, self.clock.elapsed().as_secs_f64());
+                    if let Some(voice) = self.voice.as_mut().filter(|_| self.listens && self.source == DuckSource::LiveLink && !self.ai.mouth.echoes_afar(at)) {
+                        voice.hear(&pcm);
+                    }
+                }
+                _ => {}
+            }
         }
     }
 

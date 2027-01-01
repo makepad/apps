@@ -58,8 +58,14 @@ script_mod! {
                             // These first, so that a narrow window never hides them.
                             estop := Action{
                                 width: 128 height: 36 text: "E-STOP (Esc)"
-                                draw_bg +: {color: #xb52a2a color_hover: #xd13838 color_down: #x8a1f1f}
-                                draw_text +: {color: #xffffff color_hover: #xffffff text_style: theme.font_bold{font_size: 12}}
+                                draw_bg +: {color: #xb52a2a color_focus: #xb52a2a color_hover: #xd13838 color_down: #x8a1f1f}
+                                draw_text +: {color: #xffffff color_focus: #xffffff color_hover: #xffffff text_style: theme.font_bold{font_size: 12}}
+                            }
+                            // In its place while the duck is stopped.
+                            resume := Action{
+                                visible: false width: 128 height: 36 text: "Resume"
+                                draw_bg +: {color: #x1f8a4c color_focus: #x1f8a4c color_hover: #x27a65c color_down: #x176a3a}
+                                draw_text +: {color: #xffffff color_focus: #xffffff color_hover: #xffffff text_style: theme.font_bold{font_size: 12}}
                             }
                             RoundedView{
                                 width: 118 height: 26 align: Center
@@ -73,8 +79,6 @@ script_mod! {
                         }
                         Group{
                             padding: 0. height: 36 spacing: 10
-                            Caption{text: "Mind"}
-                            mind := Tabs{options: ["Local AI Hub" "Local 26B Deep" "Embodied Agent"]}
                             vitals := Info{width: Fit}
                             web_open := Action{text: "Remote"}
                         }
@@ -99,7 +103,7 @@ script_mod! {
                                 width: Fill height: Fit flow: Flow.Right{wrap: true} align: Align{y: 0.5} spacing: 6 padding: Inset{left: 14 right: 14 top: 7 bottom: 7}
                                 middle := Tabs{options: ["Duck" "Duck + Projector" "Projector"]}
                                 pop_out := Action{
-                                    text: "Pop Out Screen"
+                                    text: "Pop Out"
                                     draw_bg +: {color: #x1f4d5c color_hover: #x286476 color_down: #x173c48}
                                     draw_text +: {color: #xe6fbff color_hover: #xffffff text_style: theme.font_bold{font_size: 11}}
                                 }
@@ -112,11 +116,6 @@ script_mod! {
                                 colors := Tabs{options: ["Cream" "Yellow" "Graphite" "Lavender" "Sky"]}
                                 map := Action{text: "SLAM Overlay"}
                                 click_go := Action{text: "Click to Go"}
-                                Group{
-                                    padding: 0.
-                                    Caption{text: "Desk Idle"}
-                                    idle := Tabs{options: ["Head-Only" "Full" "Still"]}
-                                }
                             }
                             middle_parts := View{
                                 width: Fill height: Fill flow: Right
@@ -331,12 +330,14 @@ script_mod! {
                             // Groups wrap as wholes, each with its own middle line.
                             Tools{
                                 Group{
-                                    init := Action{text: "Init"}
-                                    enable := Action{text: "Enable"}
+                                    stand_up := Action{
+                                        width: 104 text: "Get Up"
+                                        draw_bg +: {color: #x1d7c74 color_focus: #x1d7c74 color_hover: #x26958b color_down: #x166159}
+                                        draw_text +: {color: #xffffff color_focus: #xffffff color_hover: #xffffff text_style: theme.font_bold{font_size: 12}}
+                                    }
                                     relax := Action{text: "Relax"}
                                 }
                                 Group{
-                                    stand_up := Action{text: "Get Up"}
                                     sit := Action{text: "Sit/Stand"}
                                     pick := Action{text: "Ground Pick"}
                                 }

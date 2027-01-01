@@ -19,6 +19,7 @@ mod duck_stage;
 mod embodied;
 mod gamepad;
 mod gauges;
+mod get_up;
 mod home;
 mod link;
 mod mesh_upload;
@@ -53,6 +54,7 @@ use daemon::{live, sim::{models_dir, SimTransport}, Worker};
 use fab_microduck::behavior::{DuckMode, StopCause};
 use fab_microduck::sim::{FootContact, LinkPose, LINK_POSES};
 use gauges::{DuckGauges, GaugesAction, Page};
+use get_up::{what_holds, GetUp, Goal, Trouble, Turn};
 use link::kind;
 use projector::panel::Panel;
 use projector::Hold;
@@ -113,7 +115,6 @@ const EMOTIONS: [(&[LiveId], Emotion, Option<Call>); 5] = [
 
 const SIM_COMMANDS: [(&[LiveId], UiCmd); 4] =
     [(ids!(shove), UiCmd::Shove), (ids!(drop_front), UiCmd::DropFront), (ids!(drop_back), UiCmd::DropBack), (ids!(reset), UiCmd::Reset)];
-const POWER: [(&[LiveId], UiCmd); 3] = [(ids!(init), UiCmd::Init), (ids!(enable), UiCmd::Enable), (ids!(relax), UiCmd::Relax)];
 const LAMP: [[u8; 3]; 4] = [[0; 3], [255, 255, 255], [255, 150, 20], [40, 90, 255]];
 pub const LAMP_NAMES: [&str; 4] = ["Off", "White", "Amber", "Blue"];
 /// The lamp shines so while an agent from outside is the duck's mind: none of the operator's colours, and not so bright
@@ -121,6 +122,10 @@ pub const LAMP_NAMES: [&str; 4] = ["Off", "White", "Amber", "Blue"];
 const MIND_LAMP: [u8; 3] = [110, 0, 74];
 /// Why a walk ends where the desk mode begins.
 const ONLY_HEAD: &str = "only its head may move now";
+/// And where the robot was away.
+const LINKED_ANEW: &str = "the robot is linked anew";
+/// A second press on the E-STOP button, which says Resume by then, takes the stop back only after this, s.
+const RESUMES_AFTER: f64 = 1.;
 /// How soon it is lit again where something else has changed it, s.
 const MIND_LAMP_EVERY: f64 = 1.;
 /// Without sound from the robot's microphone for this long, it is not open, s.
@@ -296,10 +301,10 @@ fn notice_text(notice: Notice, models: &Path, out: &mut String) {
         Notice::NeedsPolicy(skill) => write!(out, "There is no policy for the {} in the models folder.", skill_name(skill)),
         Notice::NoPolicies => write!(out, "No velstand.onnx in {}: the built-in gait walks.", models.display()),
         Notice::Busy(skill) => write!(out, "It is still busy: {}.", skill_name(skill)),
-        Notice::Stopped => write!(out, "The duck is stopped and does not move. Press Init first."),
-        Notice::MustStand => write!(out, "The duck must stand for that. Press Init, then Enable."),
+        Notice::Stopped => write!(out, "The duck is stopped and does not move. Click Get Up."),
+        Notice::MustStand => write!(out, "He must stand for that. Click Get Up first."),
         Notice::CannotGetUp => write!(out, "It could not get up by itself. Press Reset to put it on its feet."),
-        Notice::ServoFault => write!(out, "A servo stopped working, see Status. Press Init to go on."),
+        Notice::ServoFault => write!(out, "A servo stopped working, see Status. Click Get Up to try again."),
         Notice::Refused(of) => write!(out, "The robot cannot do that: {}.", match of {
             kind::DRIVE => "driving",
             kind::HEAD => "moving its head",
@@ -309,7 +314,6 @@ fn notice_text(notice: Notice, models: &Path, out: &mut String) {
             kind::FLASHLIGHT => "its lamp",
             kind::QUACK => "quacking",
             kind::SPEAKER => "playing sound",
-            kind::REQUEST_CAMERA | kind::REQUEST_VIDEO => "sending pictures",
             _ => "this command",
         }),
         Notice::Connecting => write!(out, "Connecting…"),
@@ -338,10 +342,12 @@ fn state_word(s: &DuckSnapshot, linked: bool) -> (&'static str, Vec4f) {
         _ if s.source == DuckSource::LiveLink && !s.connected => (if linked { "Connecting" } else { "Offline" }, QUIET),
         _ if s.operator_stop == OperatorStop::Holds => ("E-STOP", BAD),
         // The brain stops for more than the red button: say what for.
-        DuckMode::EmergencyStop => (match s.stop {
-            Some(StopCause::Fell) => "Fallen",
-            None | Some(StopCause::Requested) => "E-STOP",
-            Some(_) => "Fault",
+        DuckMode::EmergencyStop => (match (s.stop, Trouble::of(s)) {
+            (Some(StopCause::Fell), _) => "Fallen",
+            (None, Some(trouble)) if trouble.is_fall() => "Fallen",
+            (None, Some(trouble)) if !trouble.is_stop() => "Fault",
+            (None | Some(StopCause::Requested), _) => "E-STOP",
+            (Some(_), _) => "Fault",
         }, BAD),
         _ if s.recovery == FallRecoveryBadge::Falling => ("Falling", BAD),
         _ if s.recovery.is_getting_up() => ("Getting up", BUSY),
@@ -419,12 +425,13 @@ struct Freedom {
 
 impl Default for Freedom {
     fn default() -> Self {
-        Self { goes: [true, false], idle: [Idle::Full, Idle::HeadOnly], session: None }
+        Self { goes: [true, false], idle: [Idle::Full; 2], session: None }
     }
 }
 
 impl Freedom {
-    /// A robot that is linked anew may stand on a desk now: what it was allowed before counts no more.
+    /// A robot that is linked anew may stand somewhere else now: no click on the floor sends it off. How it lives
+    /// stays as it was set.
     /// `session`: the one it is in, or `None` while it is away. Returns whether it is another one.
     fn follow(&mut self, session: Option<u32>) -> bool {
         let is_new = session.is_some() && session != self.session;
@@ -437,7 +444,7 @@ impl Freedom {
 
     fn restrain(&mut self) {
         let robot = DuckSource::LiveLink as usize;
-        (self.goes[robot], self.idle[robot], self.session) = (false, Idle::HeadOnly, None);
+        (self.goes[robot], self.session) = (false, None);
     }
 }
 
@@ -510,6 +517,10 @@ pub struct App {
     #[rust] host: String,
     /// The robot that was left while an emergency stop was on, and how far that had come.
     #[rust] left_stopped: Option<(String, OperatorStop)>,
+    /// The duck shown is on its way up, or out of a stop.
+    #[rust] get_up: Option<GetUp>,
+    /// When the emergency stop was last asked for.
+    #[rust] stopped_at: Option<f64>,
     /// The app ends as soon as the link has stopped its robot.
     #[rust] closes: bool,
     #[rust] numbers_due: f64,
@@ -627,8 +638,11 @@ impl App {
     /// A robot can be away between a click and its thread, so a movement is for the session on the screen.
     fn send(&mut self, command: UiCmd) {
         self.own_notice.clear();
+        if matches!(command, UiCmd::Relax | UiCmd::Reset | UiCmd::LoadModels) {
+            self.get_up = None;
+        }
         if self.ai.companion.is_docked() && leaves_desk(command) {
-            self.own_notice = "Desk mode: only its head moves. Set Desk Idle to Full or Still to let it walk.".into();
+            self.own_notice = "He is on his charger: only his head moves.".into();
             return;
         }
         self.pass(command);
@@ -648,8 +662,75 @@ impl App {
         }
     }
 
+    /// The duck shown is stopped by somebody or something, and the button in the corner takes that back.
+    fn needs_resume(&self) -> bool {
+        let sim = self.source == DuckSource::Sim;
+        let was_left = !sim && self.link.is_none() && self.left_stopped.is_some();
+        self.is_stopped() || was_left || (sim || self.shown.connected) && self.shown.mode == DuckMode::EmergencyStop
+    }
+
+    /// The operator wants the duck shown out of its stop and up, whatever it does now. This alone takes an emergency
+    /// stop back.
+    fn get_up(&mut self, cx: &mut Cx, goal: Goal) {
+        let at = self.clock.elapsed().as_secs_f64();
+        self.own_notice.clear();
+        if let Some(up) = &mut self.get_up {
+            return up.aim(goal);
+        }
+        self.ai.yield_walk(at);
+        let was_stopped = self.needs_resume();
+        if self.source == DuckSource::LiveLink {
+            self.left_stopped = None;
+            if let Some(link) = &mut self.link {
+                link.clear_stop();
+            }
+            if !self.shown.connected {
+                let cleared = if was_stopped { "The stop is cleared. " } else { "" };
+                self.own_notice = format!("{cleared}Elvis is not connected yet: click Get Up when he is.");
+                return;
+            }
+        } else if SPEEDS[self.speed] == SimSpeed::Paused {
+            self.speed = SPEEDS.len() - 1;
+            self.ui.segmented_control(cx, ids!(speed)).set_selected(cx, self.speed);
+            self.pass(UiCmd::Speed(SPEEDS[self.speed]));
+        }
+        self.get_up = Some(GetUp::new(goal, &self.shown, at));
+    }
+
+    /// Takes the next step on the duck's way up, if it is on one.
+    fn help_up(&mut self, cx: &mut Cx) {
+        let Some(mut up) = self.get_up.take() else { return };
+        let at = self.clock.elapsed().as_secs_f64();
+        // What it does by itself would hide what the robot objects to.
+        self.ai.companion.hold_idle(at);
+        match up.tick(at, &self.shown) {
+            Turn::Wait => self.get_up = Some(up),
+            Turn::Send(command) => {
+                self.pass(command);
+                if command == UiCmd::Reset {
+                    self.centre(cx);
+                    self.own_notice = "The simulator put him back on his feet: no policy that gets up from the floor is loaded.".into();
+                }
+                self.get_up = Some(up);
+            }
+            Turn::Done(skill) => skill.into_iter().for_each(|skill| self.pass(UiCmd::Skill(skill))),
+            Turn::Failed(why) => self.own_notice = why,
+        }
+    }
+
+    /// A skill that was clicked. A duck that only holds itself stands up for it first.
+    fn ask_skill(&mut self, cx: &mut Cx, skill: SkillRequest) {
+        match self.shown.mode {
+            _ if skill == SkillRequest::StandUp => self.get_up(cx, Goal::Stand),
+            _ if self.needs_resume() || self.shown.fallen || !self.shown.mode.has_torque() => self.own_notice = "He must stand for that. Click Get Up first.".into(),
+            DuckMode::Idle => self.get_up(cx, Goal::Do(skill)),
+            _ => self.send(UiCmd::Skill(skill)),
+        }
+    }
+
     /// Stops both ducks: whoever presses it does not look first at which one is shown.
     fn emergency_stop(&mut self) {
+        (self.get_up, self.stopped_at) = (None, Some(self.clock.elapsed().as_secs_f64()));
         self.hands.clear();
         self.stop_web();
         for worker in [&mut self.sim, &mut self.link].into_iter().flatten() {
@@ -774,8 +855,7 @@ impl App {
         self.ducks = Ducks::look(self.sim.as_mut(), self.link.as_mut());
         let shown = self.ducks.of(self.source).copied();
         if self.may.follow(self.ducks.session()) && self.source == DuckSource::LiveLink {
-            self.ai.companion.idle = self.may.idle[self.source as usize];
-            self.ai.stop_walking(ONLY_HEAD);
+            self.ai.stop_walking(LINKED_ANEW);
         }
         match shown.filter(|snapshot| snapshot.step > 0) {
             // Without a link, or before its thread has published, a standing duck is shown, not what the
@@ -1063,9 +1143,7 @@ impl App {
     /// Who thinks for the duck, and that an agent does: nobody in front of the screen should have to look for it.
     fn show_mind_mode(&mut self, cx: &mut Cx) {
         let (mode, left) = { let mind = self.ai.mind.borrow(); (mind.mode(), mind.lease_left(self.clock.elapsed().as_secs_f64())) };
-        for id in [ids!(mind) as &[LiveId], ids!(ai_mind)] {
-            self.ui.segmented_control(cx, id).set_selected(cx, mode as usize);
-        }
+        self.ui.segmented_control(cx, ids!(ai_mind)).set_selected(cx, mode as usize);
         self.ui.view(cx, ids!(agent_banner)).set_visible(cx, left.is_some());
         let Some(left) = left else { return };
         let mut words = std::mem::take(&mut self.words);
@@ -1182,6 +1260,7 @@ impl App {
             return;
         }
         // A behavior was asked of the duck shown until now.
+        self.get_up = None;
         self.studio.iter_mut().for_each(Studio::stop);
         self.part_ai();
         self.release_keys();
@@ -1249,6 +1328,7 @@ impl App {
     }
 
     fn disconnect(&mut self, cx: &mut Cx) {
+        self.get_up = None;
         self.studio.iter_mut().for_each(Studio::stop);
         if self.source == DuckSource::LiveLink {
             self.part_ai();
@@ -1263,7 +1343,8 @@ impl App {
         self.robot_mic = RobotMic::default();
         // Its thread stops the robot and ends by itself.
         if let Some(mut link) = self.link.take() {
-            if link.is_stopped() {
+            // Where no robot ever answered there is none to stop on the next link.
+            if link.is_stopped() && link.latest().session != 0 {
                 self.left_stopped = Some((self.host.clone(), link.latest().operator_stop));
             }
             link.quit();
@@ -1395,6 +1476,7 @@ impl App {
         self.run_pad(cx, now);
         self.drive(now);
         self.run_web(cx);
+        self.help_up(cx);
         self.run_home();
         self.run_ai(cx);
         self.light_mind();
@@ -1526,7 +1608,7 @@ impl App {
         // First what may still move, whichever duck is shown.
         let told = self.ducks.robot.as_ref().map(|robot| robot.operator_stop);
         words.push_str(match (told, &self.left_stopped) {
-            (Some(OperatorStop::Unsent), _) => "The robot does not know of the E-STOP yet: there is no link. It is told first when it answers.",
+            (Some(OperatorStop::Unsent), _) => "No link: the robot does not know of the E-STOP yet. It is told first, unless you click Resume.",
             (Some(OperatorStop::Unconfirmed), _) => "The robot has not confirmed the E-STOP. Look at it before you go near.",
             (None, Some((_, OperatorStop::None | OperatorStop::Unsent | OperatorStop::Unconfirmed))) => "The robot had not confirmed the E-STOP when you disconnected. Look at it, or connect again.",
             _ => "",
@@ -1535,15 +1617,27 @@ impl App {
             words.push_str(&self.own_notice);
         }
         if words.is_empty() {
+            match (self.get_up.as_ref().map(GetUp::goal), what_holds(&shown)) {
+                (Some(Goal::Hold), _) => words.push_str("Clearing the stop…"),
+                (Some(_), _) => words.push_str("Getting up…"),
+                // Before what it refuses, which follows from this.
+                (None, Some(trouble)) => trouble.explain(&shown, &mut words),
+                (None, None) => {}
+            }
+        }
+        if words.is_empty() {
             notice_text(shown.notice, &self.models, &mut words);
         }
         if words.is_empty() && (sim || shown.connected) && shown.mode == DuckMode::EmergencyStop {
             // Other commands clear the notice, but not the stop.
             words.push_str(match shown.stop {
-                Some(StopCause::Fell) => "It fell and lies limp. Press Get Up, or Init when it is on its feet.",
-                None | Some(StopCause::Requested) => "Stopped, torque off. Press Init to go on.",
-                Some(_) => "It stopped because something failed, see Status. Press Init to go on.",
+                Some(StopCause::Fell) => "Elvis fell. Click Get Up.",
+                None | Some(StopCause::Requested) => "Stopped, motors off. Click Get Up to stand, or Resume to only clear the stop.",
+                Some(_) => "It stopped because something failed, see Status. Click Get Up to try again.",
             });
+        }
+        if words.is_empty() && (sim || shown.connected) && shown.mode == DuckMode::Limp && shown.recovery == FallRecoveryBadge::Limp {
+            words.push_str("Relaxed, motors off. Click Get Up to stand.");
         }
         if words.is_empty() {
             words.push_str(match (sim, self.link.is_some()) {
@@ -1579,8 +1673,17 @@ impl App {
 
         self.ui.button(cx, ids!(connect)).set_text(cx, if self.link.is_some() { "Disconnect" } else { "Connect" });
         self.ui.widget(cx, ids!(speed)).set_visible(cx, sim);
-        for (id, _) in SIM_COMMANDS {
+        for id in SIM_COMMANDS.map(|(id, _)| id).into_iter().chain([ids!(click_go) as &[LiveId], ids!(roulade)]) {
             self.ui.button(cx, id).set_visible(cx, sim);
+        }
+        let resumes = self.needs_resume();
+        for (id, on) in [(ids!(estop) as &[LiveId], !resumes), (ids!(resume), resumes)] {
+            let button = self.ui.button(cx, id);
+            if button.visible() != on {
+                button.set_visible(cx, on);
+                // The finger that pressed the other one is still there.
+                button.reset_hover(cx);
+            }
         }
         self.ui.view(cx, ids!(pose)).set_visible(cx, self.page == Page::Pose);
         self.ui.view(cx, ids!(policy_tools)).set_visible(cx, !self.ai_page && !self.home_page && self.page == Page::Status);
@@ -1588,11 +1691,12 @@ impl App {
         self.ui.view(cx, ids!(sensor_tools)).set_visible(cx, self.page == Page::Sensors);
         self.ui.widget(cx, ids!(drop_rate)).set_visible(cx, sim);
         let can = sim || shown.connected;
-        for id in POWER.map(|(id, _)| id).into_iter().chain([ids!(quack) as &[LiveId]]) {
+        for id in [ids!(relax) as &[LiveId], ids!(quack)] {
             self.ui.button(cx, id).set_enabled(cx, can);
         }
         for (id, skill) in SKILLS {
-            self.ui.button(cx, id).set_enabled(cx, can && can_do(skill, &shown));
+            let may = if skill == SkillRequest::StandUp { can || resumes } else { can && (can_do(skill, &shown) || shown.mode == DuckMode::Idle) };
+            self.ui.button(cx, id).set_enabled(cx, may);
         }
         for id in DRIVE.map(|(id, _, _)| id).into_iter().chain([ids!(click_go) as &[LiveId]]) {
             self.ui.button(cx, id).set_enabled(cx, can && !shown.is_bridge);
@@ -1614,8 +1718,6 @@ impl App {
         }
         self.ui.button(cx, ids!(listen)).set_enabled(cx, self.listens || !sim && shown.has_mic);
         self.ui.button(cx, ids!(picture)).set_enabled(cx, self.saving.is_none());
-        let idle = Idle::ALL.iter().position(|idle| *idle == self.may.idle[self.source as usize]).unwrap_or(0);
-        self.ui.segmented_control(cx, ids!(idle)).set_selected(cx, idle);
         self.show_pad(cx);
         self.show_mind_mode(cx);
         self.show_ai_page(cx);
@@ -1642,6 +1744,13 @@ impl MatchEvent for App {
 
         if self.ui.button(cx, ids!(estop)).pressed(actions) || clicked(cx, ids!(estop)) {
             self.emergency_stop();
+            return;
+        }
+        if clicked(cx, ids!(resume)) {
+            // A second click of whoever pressed E-STOP in a hurry is no wish to go on.
+            if self.stopped_at.is_none_or(|at| self.clock.elapsed().as_secs_f64() - at >= RESUMES_AFTER) {
+                self.get_up(cx, Goal::Hold);
+            }
             return;
         }
         for (i, (id, _, _)) in DRIVE.into_iter().enumerate() {
@@ -1688,7 +1797,9 @@ impl MatchEvent for App {
             let wake = self.ai.wake.clone();
             self.ai.mouth.sample(self.voice.as_mut(), &wake);
         }
-        if let Some(&(_, command)) = POWER.iter().chain(&SIM_COMMANDS).find(|(id, _)| clicked(cx, id)) {
+        if clicked(cx, ids!(relax)) {
+            self.take_over(UiCmd::Relax);
+        } else if let Some(&(_, command)) = SIM_COMMANDS.iter().find(|(id, _)| clicked(cx, id)) {
             if matches!(command, UiCmd::Shove | UiCmd::DropFront | UiCmd::DropBack) {
                 self.send(command);
             } else {
@@ -1698,7 +1809,7 @@ impl MatchEvent for App {
                 self.centre(cx);
             }
         } else if let Some(&(_, skill)) = SKILLS.iter().find(|(id, _)| clicked(cx, id)) {
-            self.send(UiCmd::Skill(skill));
+            self.ask_skill(cx, skill);
         } else if let Some(&(_, emotion, call)) = EMOTIONS.iter().find(|(id, _, _)| clicked(cx, id)) {
             self.express(emotion, call);
         } else if clicked(cx, ids!(load_models)) {
@@ -1730,9 +1841,7 @@ impl MatchEvent for App {
             if self.ai.let_walk(*goes) {
                 self.pass(UiCmd::Drive(Stick::now([0.; 3], 0)));
             }
-        } else if let Some(i) = tab(cx, ids!(idle)) {
-            self.set_idle(Idle::ALL[i.min(2)]);
-        } else if let Some(i) = tab(cx, ids!(mind)).or_else(|| tab(cx, ids!(ai_mind))) {
+        } else if let Some(i) = tab(cx, ids!(ai_mind)) {
             self.choose_mind(MindMode::ALL[i.min(2)]);
         } else if clicked(cx, ids!(agent_end)) {
             let local = self.ai.mind.borrow().local();
@@ -2016,18 +2125,18 @@ mod tests {
             comes.into_iter().for_each(|robot| ends.snapshots.publish(robot));
             may.follow(ducks.session());
             let command = UiCmd::Skill(SkillRequest::Roulade).scoped(ducks.of(DuckSource::LiveLink).unwrap().session);
-            // The session it is for, if it may leave the desk at all.
-            (may.idle[here] != Idle::HeadOnly && may.goes[here]).then(|| match command {
+            // The session it is for, if it may go anywhere at all.
+            may.goes[here].then(|| match command {
                 UiCmd::Scoped(session, _) => session,
                 other => panic!("{other:?}"),
             })
         };
         assert_eq!(frame(&mut may, Some(robot(1, 1))), None);
         assert_eq!(frame(&mut may, None), None);
-        (may.goes[here], may.idle[here]) = (true, Idle::Full);
+        may.goes[here] = true;
         // The link refuses what is for the session before.
         assert_eq!((frame(&mut may, Some(robot(2, 2))), frame(&mut may, None)), (Some(1), None));
-        assert_eq!((may.goes[here], may.idle[here], may.session), (false, Idle::HeadOnly, Some(2)));
+        assert_eq!((may.goes[here], may.idle[here], may.session), (false, Idle::Full, Some(2)));
     }
 
     #[test]
@@ -2057,11 +2166,16 @@ mod tests {
     }
 
     #[test]
-    fn a_robot_that_is_linked_anew_is_as_little_free_as_at_first() {
+    fn a_robot_that_is_linked_anew_goes_nowhere_by_itself_and_lives_as_before() {
         let robot = DuckSource::LiveLink as usize;
         let mut may = Freedom::default();
         let set = |may: &mut Freedom| (may.goes, may.idle) = ([true; 2], [Idle::Still; 2]);
-        let is_free = |may: &Freedom| (may.goes[robot], may.idle[robot]) == (true, Idle::Still);
+        let is_free = |may: &Freedom| may.goes[robot];
+        // No robot is ever held to its head alone.
+        assert_eq!(may.idle, [Idle::Full; 2]);
+        assert!(may.follow(Some(7)) && may.idle == [Idle::Full; 2]);
+        may.restrain();
+        assert_eq!(may.idle, [Idle::Full; 2]);
         // Set before it answers, and again in its session.
         set(&mut may);
         assert!(!may.follow(None) && is_free(&may) && may.follow(Some(1)) && !is_free(&may));
@@ -2072,7 +2186,7 @@ mod tests {
         set(&mut may);
         may.restrain();
         assert!(!is_free(&may) && may.follow(Some(2)));
-        assert_eq!((may.goes[0], may.idle[0]), (true, Idle::Still), "the simulated one stays as it is");
+        assert_eq!((may.goes[0], may.idle), (true, [Idle::Still; 2]), "the rest stays as it is");
     }
 
     #[test]
@@ -2243,5 +2357,11 @@ mod tests {
         assert_eq!(state_word(&s, true).0, "Stop unsent");
         (s.connected, s.operator_stop, s.mode) = (true, OperatorStop::Holds, DuckMode::Stand);
         assert_eq!(state_word(&s, true).0, "E-STOP");
+        // A robot tells its reason in words.
+        (s.operator_stop, s.mode, s.stop) = (OperatorStop::None, DuckMode::EmergencyStop, None);
+        for (told, word) in [("emergency_stop", "E-STOP"), ("fell", "Fallen"), ("out_of_range: head_yaw", "Fault")] {
+            s.telemetry.limited_by.set(told);
+            assert_eq!(state_word(&s, true).0, word);
+        }
     }
 }

@@ -52,10 +52,6 @@ pub enum Idle {
     Full,
 }
 
-impl Idle {
-    pub const ALL: [Self; 3] = [Self::HeadOnly, Self::Full, Self::Still];
-}
-
 /// What goes on around the duck that its state does not tell.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Around {

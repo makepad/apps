@@ -42,13 +42,13 @@ fn objection(duck: &DuckSnapshot, stopped: bool, docked: bool) -> Option<&'stati
     Some(if duck.source == DuckSource::LiveLink && !duck.connected {
         "Elvis is not connected."
     } else if stopped || duck.operator_stop != OperatorStop::None || duck.stop.is_some() {
-        "The duck is stopped. Go back to Live, then press Init and Enable."
+        "The duck is stopped. Go back to Live, then click Get Up."
     } else if duck.fallen || duck.picked_up || duck.recovery != FallRecoveryBadge::Armed {
         "He must stand on his own feet first."
     } else if duck.mode != DuckMode::Stand || duck.skill.is_some() {
         "He must stand still first."
     } else if docked {
-        "Desk mode: only his head moves. Set Desk Idle to Full or Still first."
+        "He is on his charger: only his head moves."
     } else {
         return None;
     })

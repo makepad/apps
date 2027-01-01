@@ -62,8 +62,9 @@ impl Open {
         (self.slide == slide && !self.at.is_empty() && web::may_follow(&self.url, self.typed, &self.at)).then_some(&self.at)
     }
 
-    /// What the page did, and why the slide ends with it if it does.
-    fn heed(&mut self, action: WebViewAction) -> Option<String> {
+    /// What the page did, and why the slide ends with it if it does. `seen`: it has shown a picture. Its
+    /// address comes before that, also of a page that never comes.
+    fn heed(&mut self, action: WebViewAction, seen: bool) -> Option<String> {
         const ASTRAY: &str = "The page led to an address that is not public, so it was closed.";
         match action {
             WebViewAction::Url(url) if url.is_empty() => None,
@@ -73,7 +74,7 @@ impl Open {
                 None
             }
             // One that is there stays as it is: only its link leads nowhere.
-            WebViewAction::Refused(url) if self.at.is_empty() || self.at == url => Some(ASTRAY.into()),
+            WebViewAction::Refused(url) if !seen || self.at == url => Some(ASTRAY.into()),
             WebViewAction::Crashed(why) => Some(format!("The page broke off: {why}")),
             _ => None,
         }
@@ -241,7 +242,8 @@ impl Panel {
         let Some(page) = self.view(cx, ui, out, |_, view| view.page().widget_uid()) else { return };
         let Some(open) = &mut self.open else { return };
         for action in actions.filter_widget_actions(page) {
-            if let Some(why) = open.heed(action.cast()) {
+            let seen = self.show.borrow().projector.is_seen();
+            if let Some(why) = open.heed(action.cast(), seen) {
                 self.show.borrow_mut().projector.withdraw(open.slide, why);
                 break;
             }
@@ -482,7 +484,7 @@ mod tests {
         let open = |slide, url: &str, typed| Open { slide, out: false, url: url.into(), typed, at: String::new() };
         let mut first = open(1, "https://example.com/", false);
         assert_eq!(first.goes_on(1), None, "it has not led anywhere yet");
-        assert_eq!(first.heed(WebViewAction::Url("https://example.com/second".into())), None);
+        assert_eq!(first.heed(WebViewAction::Url("https://example.com/second".into()), false), None);
         assert_eq!((first.goes_on(1), first.goes_on(2)), (Some("https://example.com/second"), None));
         // The next slide still loads: what the one before it showed is none of its own.
         assert_eq!(open(2, "https://example.org/", false).goes_on(2), None);
@@ -492,12 +494,15 @@ mod tests {
     fn a_page_that_is_led_astray_ends_its_slide() {
         let open = |at: &str| Open { slide: 1, out: false, url: "http://127.0.0.1:3000/".into(), typed: true, at: at.into() };
         let near = "http://127.0.0.1:8124/";
-        assert!(open("").heed(WebViewAction::Url(near.into())).is_some());
-        assert!(open("").heed(WebViewAction::Refused(near.into())).is_some(), "sent elsewhere before anything was seen");
-        assert!(open(near).heed(WebViewAction::Refused(near.into())).is_some());
-        assert_eq!(open("http://127.0.0.1:3000/a").heed(WebViewAction::Refused(near.into())), None, "a link on it that leads nowhere");
-        assert_eq!(open("").heed(WebViewAction::Url("http://127.0.0.1:3000/a".into())), None);
-        assert!(open("").heed(WebViewAction::Crashed("x".into())).is_some());
+        assert!(open("").heed(WebViewAction::Url(near.into()), true).is_some());
+        // The address that was asked for is told before the page comes.
+        for at in ["", "http://127.0.0.1:3000/go"] {
+            assert!(open(at).heed(WebViewAction::Refused(near.into()), false).is_some(), "sent elsewhere before anything was seen");
+        }
+        assert!(open(near).heed(WebViewAction::Refused(near.into()), true).is_some());
+        assert_eq!(open("http://127.0.0.1:3000/a").heed(WebViewAction::Refused(near.into()), true), None, "a link on it that leads nowhere");
+        assert_eq!(open("").heed(WebViewAction::Url("http://127.0.0.1:3000/a".into()), false), None);
+        assert!(open("").heed(WebViewAction::Crashed("x".into()), true).is_some());
     }
 
     #[test]

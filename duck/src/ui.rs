@@ -66,6 +66,7 @@ script_mod! {
                                 draw_bg +: {color: #x10181c border_radius: 13.0}
                                 state := Label{height: Fit padding: 0. margin: 0. text: "Idle" draw_text +: {text_style: theme.font_bold{font_size: 10.5}}}
                             }
+                            mode := Tabs{options: ["Live" "Train"]}
                             source := Tabs{options: ["Sim 500 Hz" "MakepadOS Link"]}
                             host := TextInput{width: 190 height: 32 margin: 0. empty_text: "Robot IP (e.g. 192.0.2.2)" draw_text.text_style.font_size: 11}
                             connect := Action{width: 98 text: "Connect"}
@@ -89,11 +90,12 @@ script_mod! {
                             draw_text +: {color: #xffffff color_hover: #xffffff text_style: theme.font_bold{font_size: 11}}
                         }
                     }
+                    training_bar := RectView{visible: false width: Fill height: Fit flow: Down draw_bg.color: #x1a2329 DuckTrainingBar{} Rule{}}
                     View{
                         width: Fill height: Fill flow: Right
                         RectView{
                             width: Fill height: Fill flow: Down draw_bg.color: #x1a2329
-                            View{
+                            live_tools := View{
                                 width: Fill height: Fit flow: Flow.Right{wrap: true} align: Align{y: 0.5} spacing: 6 padding: Inset{left: 14 right: 14 top: 7 bottom: 7}
                                 middle := Tabs{options: ["Duck" "Duck + Projector" "Projector"]}
                                 pop_out := Action{
@@ -175,6 +177,7 @@ script_mod! {
                                     }
                                 }}
                             }
+                            training_replay := View{visible: false width: Fill height: Fit DuckTrainingScrub{}}
                             pad_card := RectView{
                                 visible: false width: Fill height: Fit flow: Flow.Right{wrap: true} align: Align{y: 0.5} spacing: 6
                                 padding: Inset{left: 18 right: 14 top: 8 bottom: 8} draw_bg.color: #x162025
@@ -211,7 +214,8 @@ script_mod! {
                             }
                         }
                         RectView{width: 1 height: Fill draw_bg.color: #x394349}
-                        RectView{
+                        training_panel := RectView{visible: false width: Fill{weight: 90 min: 520 max: 760} height: Fill draw_bg.color: #x20292e DuckTrainingPanel{}}
+                        live_panel := RectView{
                             width: Fill{weight: 54 min: 470 max: 490} height: Fill flow: Down padding: Inset{left: 14 right: 4 top: 10 bottom: 6} spacing: 8 draw_bg.color: #x20292e
                             pages := Tabs{options: ["Status" "Sensors" "Pose" "AI" "Home"]}
                             ai_panel := View{
@@ -313,7 +317,7 @@ script_mod! {
                         }
                     }
                     Rule{}
-                    RectView{
+                    live_controls := RectView{
                         width: Fill height: Fit flow: Right align: Align{y: 0.5} spacing: 20
                         padding: Inset{left: 14 right: 14 top: 11 bottom: 11} draw_bg.color: #x1b2529
                         View{

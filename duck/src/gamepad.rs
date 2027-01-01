@@ -244,6 +244,8 @@ pub struct Duck {
     pub is_ready: bool,
     /// It fell, was stopped or broke.
     pub is_alarmed: bool,
+    /// The scene shows it. Out of sight it obeys the emergency stop alone.
+    pub is_seen: bool,
 }
 
 /// What the pad wants in one frame.
@@ -260,6 +262,8 @@ pub struct Wish {
     /// The button to talk went down or up.
     pub talks: Option<bool>,
     pub rumble: Option<GamepadHapticPulse>,
+    /// A button was pressed for a duck out of sight: it does nothing.
+    pub is_unheard: bool,
 }
 
 const TICK: GamepadHapticPulse = GamepadHapticPulse { left: 0.25, right: 0.3, sharpness: 0.6, duration_s: 0.04 };
@@ -336,6 +340,11 @@ impl Controller {
         (self.axes, self.is_armed, self.wiggles_until) = ([0.; AXES], false, 0.);
     }
 
+    /// The sticks move the head or the height of the body.
+    pub fn is_posing(&self) -> bool {
+        self.axes[DOWN..] != [0.; AXES - DOWN]
+    }
+
     /// Where the sticks want the axes.
     fn aims(pad: &GamepadState, down: u32) -> [f32; AXES] {
         let ([lx, ly], [rx, ry]) = (stick(pad.left_stick), stick(pad.right_stick));
@@ -356,7 +365,7 @@ impl Controller {
             self.halt();
             self.moved = [false; 2];
         }
-        if !duck.is_ready {
+        if !duck.is_ready || !duck.is_seen {
             self.halt();
         }
         let mut aims = [0.; AXES];
@@ -376,13 +385,15 @@ impl Controller {
                 wish.presses.0 = Press::EStop as u16;
                 self.rumble = Rumble::default();
                 [0., 0.3].into_iter().for_each(|after| self.rumble.add(now + after, JOLT));
+            } else if settled && !duck.is_seen {
+                wish.is_unheard = edges != 0;
             } else if settled {
                 self.press(edges, down, duck.is_ready, now, &mut wish);
             }
-            let talks = settled && down & bit(button::Y) != 0 && (self.talks || edges & bit(button::Y) != 0);
+            let talks = settled && duck.is_seen && down & bit(button::Y) != 0 && (self.talks || edges & bit(button::Y) != 0);
             self.talk(talks, &mut wish);
             let wanted = Self::aims(pad, down);
-            self.is_armed |= duck.is_ready && settled && !is_stop && wanted == [0.; AXES];
+            self.is_armed |= duck.is_ready && duck.is_seen && settled && !is_stop && wanted == [0.; AXES];
             if self.is_armed {
                 aims = wanted;
             }
@@ -399,7 +410,7 @@ impl Controller {
         let top = top_speeds(duck.id.0, self.gear);
         wish.drive = std::array::from_fn(|i| self.axes[i] * top[i]);
         // A stopped duck takes no pose: the way back to rest is told once it is started again.
-        if duck.is_ready && !wish.presses.has(Press::EStop) {
+        if duck.is_ready && duck.is_seen && !wish.presses.has(Press::EStop) {
             self.pose(now, &mut wish);
         }
         wish
@@ -547,12 +558,17 @@ impl App {
     pub(crate) fn run_pad(&mut self, cx: &mut Cx, now: f64) {
         let duck = self.shown;
         let is_there = duck.source == DuckSource::Sim || duck.connected;
+        let is_seen = !self.is_duck_hidden();
         let wish = self.pad.tick(cx, Duck {
             id: (duck.source, duck.connected.then_some(duck.session)),
-            is_ready: is_there && duck.mode.has_torque() && !self.is_stopped(),
+            is_ready: is_there && is_seen && duck.mode.has_torque() && !self.is_stopped(),
             is_alarmed: is_there && (duck.fallen || duck.mode == DuckMode::EmergencyStop || duck.notice == Notice::ServoFault),
+            is_seen,
         }, now);
         self.hands.stick = wish.drive;
+        if wish.is_unheard {
+            self.own_notice = "The controller waits while you train. Go back to Live to drive; its E-STOP works here too.".into();
+        }
         for press in wish.presses.iter() {
             self.obey_pad(cx, press, is_there);
         }
@@ -661,7 +677,7 @@ mod tests {
     use makepad_widgets::makepad_platform::event::game_input::PressLatch;
 
     const FRAME: f64 = 1. / 60.;
-    const SIM: Duck = Duck { id: (DuckSource::Sim, None), is_ready: true, is_alarmed: false };
+    const SIM: Duck = Duck { id: (DuckSource::Sim, None), is_ready: true, is_alarmed: false, is_seen: true };
 
     struct Rig {
         controller: Controller,
@@ -747,6 +763,34 @@ mod tests {
         (rig.pad.left_stick, rig.pad.right_stick) = (vec2f(1., 0.), vec2f(1., 0.));
         let [ahead, left, turn] = rig.run(1.).drive;
         assert!(ahead == 0. && left < 0. && turn < 0.);
+    }
+
+    #[test]
+    fn a_duck_out_of_sight_obeys_the_emergency_stop_alone() {
+        let mut rig = Rig::new();
+        (rig.pad.left_stick, rig.pad.right_stick) = (vec2f(0., 1.), vec2f(0., 1.));
+        assert!(rig.run(1.).drive[0] > 0. && rig.controller.is_posing());
+        rig.set(&[button::Y], true);
+        assert_eq!(rig.tick().talks, Some(true));
+        rig.duck = Duck { is_ready: false, is_seen: false, ..SIM };
+        let wish = rig.tick();
+        assert_eq!((wish.drive, wish.head, wish.height, wish.talks), ([0.; 3], None, None, Some(false)), "at once");
+        assert!(!rig.controller.is_posing());
+        let gear = rig.controller.gear;
+        for key in [button::A, button::B, button::X, button::START, button::DPAD_UP, button::RIGHT_SHOULDER] {
+            let wish = rig.tap(&[key]);
+            assert!(wish.presses == Presses::default() && wish.is_unheard, "button {key}");
+        }
+        assert_eq!(rig.controller.gear, gear);
+        assert_eq!(rig.presses(&[button::HOME]), [Press::EStop]);
+        assert_eq!(rig.presses(&[button::SELECT, button::START]), [Press::EStop]);
+        // Back in sight, a stick that was held all along must be let go of first.
+        rig.duck = SIM;
+        assert_eq!(rig.run(1.).drive, [0.; 3]);
+        (rig.pad.left_stick, rig.pad.right_stick) = (vec2f(0., 0.), vec2f(0., 0.));
+        rig.tick();
+        rig.pad.left_stick = vec2f(0., 1.);
+        assert!(rig.run(1.).drive[0] > 0.);
     }
 
     #[test]

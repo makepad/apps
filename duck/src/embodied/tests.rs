@@ -263,6 +263,7 @@ fn an_agent_without_a_name_gets_nothing_and_one_that_leaves_makes_room() {
     mind.forget_call("unknown");
     assert!(!mind.take_left() && mind.act(args(&[("op", "stop"), ("agent", "b")]), 4.).is_err());
     mind.forget_call("2");
+    assert!(mind.perceive_now(args(&[("agent", "b"), ("include_image", "false")]), 4.).is_err());
     assert!(mind.take_left() && !mind.take_left() && !mind.is_acting() && mind.is_agent());
     // The next one finds nothing of it, and has to keep to what was said all the same.
     assert!(mind.perceive_now(args(&[("agent", "b"), ("include_image", "false")]), 4.).is_ok_and(|packet| packet.contains("\"heard\":[]")));
@@ -289,6 +290,11 @@ fn a_wish_that_was_forbidden_meanwhile_is_not_carried_out() {
     (1..ORDERS).for_each(|_| assert!(act(&mut mind, &[("op", "scan_room")], 1.).is_ok()));
     assert!(act(&mut mind, &[("op", "scan_room")], 1.).is_err());
     assert_eq!(mind.take_orders(1.).len(), ORDERS);
+    // Even when full, an explicit stop is always admitted and drains waiting orders.
+    let mut full = let_in();
+    (0..ORDERS).for_each(|_| assert!(act(&mut full, &[("op", "scan_room")], 1.).is_ok()));
+    assert!(act(&mut full, &[("op", "stop")], 1.).is_ok());
+    assert_eq!(full.take_orders(1.).len(), 1);
 }
 
 #[test]

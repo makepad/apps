@@ -723,6 +723,9 @@ impl Mind {
 
     /// Lets the caller in, and takes the arguments that every request has.
     fn admit(&mut self, args: &mut Args, at: f64) -> Result<(), String> {
+        if self.has_left {
+            return Err("the previous agent is still leaving; try again in a moment".into());
+        }
         let who = act::take(args, "agent").unwrap_or_default();
         self.lease.renew(&who, at)
     }
@@ -749,7 +752,7 @@ impl Mind {
             Ok(skill) => skill,
             Err(why) => return Ok(told(None, Some(why))),
         };
-        if self.orders.len() >= ORDERS || self.running.len() >= ORDERS {
+        if skill.uses != Uses::Stop && (self.orders.len() >= ORDERS || self.running.len() >= ORDERS) {
             return Ok(told(None, Some("too much is waiting to be done already".into())));
         }
         if let Some(why) = self.objection(&skill, self.skills + 1, at) {

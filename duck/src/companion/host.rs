@@ -7,7 +7,7 @@ use super::{CompanionEngine, CompanionInputs, Cue, Gait, Ground, Outcome, Sighti
 use crate::ai::tools::{Act, Now, LIVE_WALK_MOST};
 use crate::ai::voice::Direction;
 use crate::daemon::tof::{direction, place, turn, sensor_m, HEAD_LINK};
-use crate::link::{kind, SkillRequest};
+use crate::link::{kind, ReflexPhase, SkillRequest};
 use crate::types::{tof_is_usable, DuckSnapshot, DuckSource, FallRecoveryBadge, Motion, Notice, OperatorStop, Stick, UiCmd, TOF_NO_TARGET};
 use fab_microduck::behavior::{DuckMode, StopCause};
 use fab_microduck::cad::{Joint, DEFAULT_POSE};
@@ -29,6 +29,9 @@ const IDLE_WAITS: f64 = 6.;
 const FORGET_S: f32 = 12.;
 /// How long a refusal from before a command may still stand in the duck's state, s.
 const SETTLE: f64 = 0.3;
+/// A robot that was called tells within this time that it looks for whoever that was, and a pause in the talk that is
+/// no longer does not take its head from it, s.
+const LOOKS_WITHIN: f64 = 0.5;
 /// Half of what the head's camera sees to the side, and up and down, rad.
 const CAMERA_RAD: [f64; 2] = [0.55, 0.45];
 const CAMERA_M: f64 = 2.5;
@@ -162,6 +165,10 @@ pub struct Companion {
     /// Somebody else poses or tells the duck something: until then it does not idle.
     holds_until: f64,
     stale_notice: Notice,
+    /// Until then the robot's head is its own: it was just called, or looks around, or at whoever it talks with.
+    robot_looks_until: f64,
+    /// The robot has turned its head since it was last posed from here.
+    robot_had_head: bool,
     /// How the last game ended, until it was told.
     pub ended: Option<(Play, Outcome)>,
     /// Somebody talks to it, or it answers.
@@ -341,6 +348,25 @@ impl Companion {
         self.heard.is_some_and(|heard| at - heard < f64::from(super::HINT_S))
     }
 
+    /// The robot was called and looks for whoever that was with its own eyes: a pose now would end that.
+    pub fn yield_to_robot(&mut self, at: f64) {
+        self.robot_looks_until = at + LOOKS_WITHIN;
+    }
+
+    /// Whether the robot's own eyes lead its head now. A game needs the head itself, so it has it back after the search.
+    fn robot_looks(&mut self, duck: &DuckSnapshot, around: &Around, at: f64) -> bool {
+        let talks = around.listening || around.thinking || around.speech.is_some();
+        let looks = duck.face_reflex.is_some_and(|reflex| match reflex.phase {
+            ReflexPhase::WakeVerify | ReflexPhase::Scanning => true,
+            ReflexPhase::Tracking => (reflex.lip_talking || talks) && self.engine.playing().is_none(),
+            ReflexPhase::Idle => false,
+        });
+        if looks {
+            self.yield_to_robot(at);
+        }
+        at < self.robot_looks_until
+    }
+
     /// Turns to somebody that far to the left of and above where the head looks, rad.
     pub fn look_toward(&mut self, left: f32, up: f32) {
         self.toward = Some([left, up]).filter(|to| to.iter().all(|v| v.is_finite()));
@@ -479,6 +505,8 @@ impl Companion {
         if !self.check(now, acts) {
             return None;
         }
+        let robot_looks = self.robot_looks(duck, around, now.at);
+        self.robot_had_head |= robot_looks;
         if around.loudness.is_none() {
             self.beat = BeatTracker::default();
         }
@@ -528,6 +556,14 @@ impl Companion {
             return None;
         }
         self.owed_s -= f64::from(steps) * f64::from(STEP_S);
+        let poses = may_pose(duck) && !around.settles;
+        if self.robot_had_head {
+            // Its next pose, whenever that may go out, begins where the robot has left the head.
+            let head = head_of(duck);
+            self.engine.resume_head(head, duck.is_stock_body);
+            self.sent.head = Some(head);
+            self.robot_had_head = robot_looks || !poses;
+        }
         self.look_around(duck);
         let mut inputs = self.inputs(duck, around);
         let (mut cue, mut skill) = (None, None);
@@ -552,12 +588,12 @@ impl Companion {
         // It would refuse them, and say so on the screen.
         let (no_body, no_beak) = (no_body || duck.is_bridge, no_beak || duck.is_bridge);
         let differs = |a: &[f32], b: Option<&[f32]>, least: f32| b.is_none_or(|b| a.iter().zip(b).any(|(a, b)| (a - b).abs() > least));
-        if may_pose(duck) && !around.settles {
-            if !no_head && differs(&out.head, head.as_ref().map(|v| &v[..]), HEAD_LEAST) {
+        if poses {
+            if !robot_looks && !no_head && differs(&out.head, head.as_ref().map(|v| &v[..]), HEAD_LEAST) {
                 *head = Some(out.head);
                 send(Motion::Head(out.head));
             }
-            if !no_body && !inputs.docked && differs(&out.body, body.as_ref().map(|v| &v[..]), BODY_LEAST) {
+            if !robot_looks && !no_body && !inputs.docked && differs(&out.body, body.as_ref().map(|v| &v[..]), BODY_LEAST) {
                 *body = Some(out.body);
                 send(Motion::BodyPose(out.body));
             }
@@ -846,6 +882,7 @@ pub fn ground(duck: &DuckSnapshot, at: [f32; 2], heading: f32, but: Option<[f32;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::link::FaceReflexState;
 
     #[test]
     fn it_looks_after_whoever_talks_and_never_shakes_its_head_at_them() {
@@ -898,6 +935,103 @@ mod tests {
                 asked[1] |= matches!(motion, Motion::BodyPose(_) | Motion::Beak(_));
             }
             assert_eq!(asked, [true, !is_bridge]);
+        }
+    }
+
+    /// The head and body poses that a connected robot is sent in so many frames.
+    fn poses(companion: &mut Companion, duck: &DuckSnapshot, around: &Around, frame: &mut u32, frames: u32) -> Vec<Motion> {
+        let mut acts = Vec::new();
+        for _ in 0..frames {
+            *frame += 1;
+            let now = Now { at: f64::from(*frame) / 60., duck, stopped: false, paused: false, hands: false, sees: true, mute: None, docked: false };
+            companion.check(&now, &mut acts);
+            companion.tick(&now, around, &mut acts);
+        }
+        let pose = |act| match act {
+            Act::Send(UiCmd::Scoped(_, motion @ (Motion::Head(_) | Motion::BodyPose(_)))) => Some(motion),
+            _ => None,
+        };
+        acts.into_iter().filter_map(pose).collect()
+    }
+
+    fn standing_robot() -> DuckSnapshot {
+        let mut duck = DuckSnapshot::new(DuckSource::LiveLink);
+        (duck.connected, duck.mode) = (true, DuckMode::Stand);
+        (duck.link_poses[0].quat, duck.link_poses[HEAD_LINK].quat) = ([1., 0., 0., 0.], [1., 0., 0., 0.]);
+        duck
+    }
+
+    #[test]
+    fn while_the_robot_looks_for_whoever_called_it_is_not_posed() {
+        let mut companion = Companion { idle: Idle::Full, ..Companion::default() };
+        let (mut duck, mut frame) = (standing_robot(), 0);
+        companion.begin(Play::Dance);
+        let mut is_posed = |companion: &mut Companion, duck: &DuckSnapshot, frames: u32| !poses(companion, duck, &Around::default(), &mut frame, frames).is_empty();
+        assert!(is_posed(&mut companion, &duck, 120));
+        // Before the robot has told of it, and then for as long as it does.
+        companion.yield_to_robot(2.);
+        assert!(!is_posed(&mut companion, &duck, 28));
+        // The dance has the head back after the search, whoever talks.
+        for (phase, yields) in [(ReflexPhase::WakeVerify, true), (ReflexPhase::Scanning, true), (ReflexPhase::Tracking, false), (ReflexPhase::Scanning, true), (ReflexPhase::Idle, false)] {
+            duck.face_reflex = Some(FaceReflexState { phase, lip_talking: true, ..Default::default() });
+            assert_eq!(is_posed(&mut companion, &duck, 60), !yields, "{phase:?}");
+        }
+        // One that does not look for anybody never says so.
+        duck.face_reflex = None;
+        companion.yield_to_robot(f64::from(120 + 28 + 300) / 60.);
+        assert!(!is_posed(&mut companion, &duck, 28) && is_posed(&mut companion, &duck, 60));
+    }
+
+    #[test]
+    fn a_robot_that_looks_at_whoever_it_talks_with_goes_on_doing_so() {
+        let quiet = Around::default();
+        let talks = [Around { listening: true, ..quiet }, Around { thinking: true, ..quiet }, Around { speech: Some(0.5), ..quiet }];
+        for (lip_talking, around) in [(true, quiet), (false, talks[0]), (false, talks[1]), (false, talks[2])] {
+            let mut companion = Companion { idle: Idle::Full, ..Companion::default() };
+            let (mut duck, mut frame) = (standing_robot(), 0);
+            assert!(!poses(&mut companion, &duck, &around, &mut frame, 60).is_empty());
+            let sees = |phase, lip_talking| Some(FaceReflexState { phase, lip_talking, ..Default::default() });
+            duck.face_reflex = sees(ReflexPhase::Scanning, false);
+            assert_eq!(poses(&mut companion, &duck, &around, &mut frame, 60), []);
+            // It has found them, and they talk with pauses.
+            for _ in 0..4 {
+                duck.face_reflex = sees(ReflexPhase::Tracking, lip_talking);
+                assert_eq!(poses(&mut companion, &duck, &around, &mut frame, 60), [], "{lip_talking} {around:?}");
+                duck.face_reflex = sees(ReflexPhase::Tracking, false);
+                assert_eq!(poses(&mut companion, &duck, &quiet, &mut frame, 20), []);
+            }
+            assert!(!poses(&mut companion, &duck, &quiet, &mut frame, 120).is_empty(), "the talk is over");
+        }
+    }
+
+    #[test]
+    fn the_head_goes_on_from_where_the_robot_has_left_it() {
+        const YAW: usize = Joint::HeadYaw as usize;
+        for (is_stock_body, settles) in [(false, false), (true, false), (true, true)] {
+            let mut companion = Companion { idle: Idle::Full, ..Companion::default() };
+            let (mut duck, mut frame, quiet) = (standing_robot(), 0, Around::default());
+            duck.is_stock_body = is_stock_body;
+            let rest = if is_stock_body { JointAxisMap::real_hardware().standing_pose() } else { DEFAULT_POSE };
+            for (servo, rest) in duck.servo_health.iter_mut().zip(rest) {
+                (servo.online, servo.angle_rad) = (true, rest);
+            }
+            // Somebody was heard to its right, and whoever calls is to its left.
+            let heard = Some(Sighting { at: toward(&duck, [-0.7, 0.]), age_s: 0. });
+            companion.hint = heard;
+            let yaws = |poses: Vec<Motion>| poses.into_iter().filter_map(|pose| if let Motion::Head(head) = pose { Some(head[2]) } else { None }).collect::<Vec<_>>();
+            assert!(yaws(poses(&mut companion, &duck, &quiet, &mut frame, 90)).last().is_some_and(|yaw| *yaw < -0.5));
+            duck.face_reflex = Some(FaceReflexState { phase: ReflexPhase::Scanning, ..Default::default() });
+            assert_eq!(poses(&mut companion, &duck, &quiet, &mut frame, 60), []);
+            // The robot turns until the last moment.
+            duck.servo_health[YAW].angle_rad = rest[YAW] + 0.6;
+            duck.face_reflex = None;
+            companion.robot_looks_until = 0.;
+            companion.hint = heard;
+            // A command that the duck may object to delays the next pose, and it begins there all the same.
+            assert!(!settles || poses(&mut companion, &duck, &Around { settles, ..quiet }, &mut frame, 30).is_empty());
+            let back = yaws(poses(&mut companion, &duck, &quiet, &mut frame, 120));
+            assert!((back[0] - 0.6).abs() < 0.05, "begins at {}", back[0]);
+            assert!(back.windows(2).all(|pair| (pair[0] - pair[1]).abs() < 0.15) && back.last().is_some_and(|yaw| *yaw < -0.5), "{back:?}");
         }
     }
 

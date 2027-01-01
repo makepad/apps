@@ -502,12 +502,13 @@ pub struct Pad {
 }
 
 impl Pad {
-    /// The head or the height of the body is the controller's now.
+    /// The head or the height of the body is the controller's now. The robot's own search would end with the next pose, so it does not begin.
     pub fn holds(&self, command: UiCmd) -> bool {
         let [head, height] = self.controller.moved;
         match command.unscoped() {
             UiCmd::Head(_) => head,
             UiCmd::BodyPose(_) => height,
+            UiCmd::WakeScan => head || height,
             _ => false,
         }
     }
@@ -951,6 +952,12 @@ mod tests {
         let poses: Vec<_> = (0..4).map(|_| rig.tick()).filter(|wish| wish.head.is_some()).collect();
         assert!((1..4).contains(&poses.len()), "thirty times a second");
         assert!(poses.iter().all(|wish| wish.drive == [0.; 3] && wish.head == Some([0., LOOK[1], 0.]) && wish.height == Some(-HEIGHT[0])));
+        // Nor does the robot's own search take the head from it.
+        let mut pad = Pad { controller: std::mem::take(&mut rig.controller), ..Pad::default() };
+        let held = |pad: &Pad| [UiCmd::Head([0.; 4]), UiCmd::WakeScan, UiCmd::WakeScan.scoped(1), UiCmd::Beak(0.)].map(|command| pad.holds(command));
+        assert_eq!(held(&pad), [true, true, true, false]);
+        rig.controller = std::mem::take(&mut pad.controller);
+        assert_eq!(held(&pad), [false; 4]);
         // Let go: both go back, and are told so once.
         rig.set(&[button::LEFT_SHOULDER], false);
         (rig.pad.left_stick, rig.pad.right_stick) = Default::default();

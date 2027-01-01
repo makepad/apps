@@ -373,10 +373,16 @@ impl CompanionEngine {
     /// Begins to move from the pose that the head is in, as the body tells it.
     pub fn wake(&mut self, head: Head, is_stock_body: bool) {
         if !self.awake {
-            // Turning the signs twice gives them back.
-            let head = Gaze::from(for_body(head, is_stock_body));
-            (self.awake, self.calm_s, self.gaze, self.head) = (true, 0., head, head);
+            (self.awake, self.calm_s) = (true, 0.);
+            self.resume_head(head, is_stock_body);
         }
+    }
+
+    /// Goes on from the pose that somebody else has left the head in, as the body tells it.
+    pub fn resume_head(&mut self, head: Head, is_stock_body: bool) {
+        // Turning the signs twice gives them back.
+        let head = Gaze::from(for_body(head, is_stock_body));
+        (self.gaze, self.head) = (head, head);
     }
 
     /// Lets go of the duck in that moment; the next [`Self::wake`] begins anew.

@@ -1,5 +1,5 @@
 //! What the daemons and the screen pass each other: plain copies, without locks or allocations.
-use crate::link::{SkillRequest, Telemetry, TofFrame, TOF_ZONES};
+use crate::link::{FaceReflexState, SkillRequest, Telemetry, TofFrame, TOF_ZONES};
 use fab_microduck::behavior::{DuckMode, StopCause};
 use fab_microduck::cad::DEFAULT_POSE;
 use fab_microduck::dynamixel::{xl330, BusStats, ServoHealth};
@@ -214,6 +214,8 @@ pub struct DuckSnapshot {
     pub is_bridge: bool,
     /// How many channels its microphone sends now, 0 while it is closed.
     pub mic_channels: u8,
+    /// What its own eyes see. `None` until it was called by its name: the robot tells it only from then on.
+    pub face_reflex: Option<FaceReflexState>,
 }
 const _: () = assert!(size_of::<DuckSnapshot>() <= 8192 && !std::mem::needs_drop::<DuckSnapshot>());
 
@@ -268,6 +270,7 @@ impl DuckSnapshot {
             is_bridge: false,
             has_mic: false,
             mic_channels: 0,
+            face_reflex: None,
         }
     }
 
@@ -332,6 +335,8 @@ pub enum UiCmd {
     Flashlight([u8; 3]),
     /// The robot's own voice; the simulator's is played here.
     Quack,
+    /// Somebody called the robot by its name: its own eyes look for whoever that was.
+    WakeScan,
     /// A movement for the duck in that [`DuckSnapshot::session`] alone: it is dropped if that one was
     /// away since.
     Scoped(u32, Motion),
@@ -358,6 +363,7 @@ pub enum Motion {
     BodyPose([f32; 3]),
     Beak(f32),
     Skill(SkillRequest),
+    WakeScan,
 }
 
 impl UiCmd {
@@ -369,6 +375,7 @@ impl UiCmd {
             Self::BodyPose(pose) => Motion::BodyPose(pose),
             Self::Beak(open) => Motion::Beak(open),
             Self::Skill(skill) => Motion::Skill(skill),
+            Self::WakeScan => Motion::WakeScan,
             command => return command,
         };
         Self::Scoped(session, motion)
@@ -382,6 +389,7 @@ impl UiCmd {
             Self::Scoped(_, Motion::BodyPose(pose)) => Self::BodyPose(pose),
             Self::Scoped(_, Motion::Beak(open)) => Self::Beak(open),
             Self::Scoped(_, Motion::Skill(skill)) => Self::Skill(skill),
+            Self::Scoped(_, Motion::WakeScan) => Self::WakeScan,
             command => command,
         }
     }
@@ -390,7 +398,7 @@ impl UiCmd {
     pub fn moves(self) -> bool {
         match self {
             Self::Drive(stick) => stick.speeds != [0.; 3],
-            Self::Enable | Self::Head(_) | Self::BodyPose(_) | Self::Beak(_) | Self::Skill(_) | Self::Scoped(..) | Self::WalkTo(_) => true,
+            Self::Enable | Self::Head(_) | Self::BodyPose(_) | Self::Beak(_) | Self::Skill(_) | Self::WakeScan | Self::Scoped(..) | Self::WalkTo(_) => true,
             _ => false,
         }
     }

@@ -8,6 +8,8 @@ default-run = "makepad-app-duck"
 
 [dependencies]
 makepad-widgets = { path = "../../../widgets", default-features = false, features = ["media", "browser"] }
+# The H.264 that a robot on MakepadOS streams.
+makepad-video = { package = "makepad-platform-video", path = "../../../platform/video" }
 makepad-lock-free = { path = "../../../libs/lock_free" }
 fab-microduck = { path = "../fab/microduck" }
 # Client side only: the chat and vision models run on a hub. But for `stt`, the small model that hears the

@@ -8,6 +8,7 @@ use makepad_widgets::makepad_platform::thread::{Class, TaskHandle, ThreadOptions
 use makepad_widgets::*;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 mod ai;
@@ -56,7 +57,7 @@ use gauges::{DuckGauges, GaugesAction, Page};
 use link::kind;
 use projector::panel::Panel;
 use projector::Hold;
-use stream::video_router::{self, FrameRouter, FrameSubscription, StampedFrame};
+use stream::video_router::{FrameRouter, FrameSubscription, StampedFrame};
 use scene::{DuckScene, DuckSceneAction, MapNotes, View3d};
 use training::panel::Studio;
 use types::Feed;
@@ -1226,14 +1227,16 @@ impl App {
         let router = FrameRouter::default();
         self.eye = Some(Eye { pictures: router.subscribe(), session: 0 });
         self.watch_web();
-        // Two pictures are on their way at most; the thread ends with the link.
-        let (video, arrivals) = std::sync::mpsc::sync_channel(2);
+        // Two single pictures are on their way at most, and a burst of H.264. The thread ends with the link.
+        let (video, arrivals) = std::sync::mpsc::sync_channel(8);
+        let films = Arc::new(AtomicBool::new(false));
+        let decodes = films.clone();
         let options = ThreadOptions { name: Some("duck-video".into()), ..Default::default() };
-        match cx.thread_spawner().spawn_worker(options, move || video_router::run(router, arrivals, || {})) {
+        match cx.thread_spawner().spawn_worker(options, move || live::watch(router, arrivals, &decodes)) {
             Ok(thread) => thread.detach(),
             Err(e) => self.own_notice = format!("The robot's pictures cannot be shown: {e}"),
         }
-        match Worker::spawn(&cx.thread_spawner(), "duck-link", DuckSource::LiveLink, move |ends| live::run(host, ends, video)) {
+        match Worker::spawn(&cx.thread_spawner(), "duck-link", DuckSource::LiveLink, move |ends| live::run(host, ends, video, films)) {
             Ok(mut link) => {
                 // Leaving a stopped robot does not take the stop back.
                 if self.left_stopped.take_if(|(host, _)| *host == self.host).is_some() {

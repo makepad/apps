@@ -983,8 +983,8 @@ fn curve_face_solutions(
     let solutions = surface.global_curve_intersect_with_context(
         k,
         [
-            Some(CurveFaceObject::Curve(interval)),
-            Some(CurveFaceObject::Brep(CacheObject::Surface(f))),
+            Some(CurveFaceObject::curve(0, interval)),
+            Some(CacheObject::Surface(f).of_owner(0)),
         ],
         None,
         &mut CurveFaceServices(services),
@@ -1450,4 +1450,4 @@ pub fn intersect_brep_with_plane(
 #[cfg(test)]
 #[path = "api_intersectors_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, patch 0044, T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, patch 0044, patch 0047, T1.

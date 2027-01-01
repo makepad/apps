@@ -107,7 +107,7 @@ use crate::geom::extent1d::ExtentPointType;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::{GlobalSolve, SolutionRequested, SolveRequest, SolverOperation};
-use crate::geom::solution_array::{SolutionArray, SolutionObject};
+use crate::geom::solution_array::{ObjRef, ObjectKind, SolutionArray, SolutionObject};
 use crate::geom::tol::is_zero_to_tol;
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{Point3, Vec3};
@@ -301,19 +301,13 @@ fn intersection_surface_caches_in<O: Copy + PartialEq>(
 }
 
 /// The surface handles of the caches [`do_intersection`] builds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IntersectionSurface {
-    /// The first surface.
-    First,
-    /// The second surface.
-    Second,
-}
+pub type IntersectionSurface = ObjRef;
 
-impl SolutionObject for IntersectionSurface {
-    fn kind(&self) -> crate::geom::solution_array::ObjectKind {
-        crate::geom::solution_array::ObjectKind::Surface
-    }
-}
+/// The handles of the two surfaces, in order.
+pub const INTERSECTION_SURFACES: [IntersectionSurface; 2] = [
+    ObjRef::plain(ObjectKind::Surface, 0),
+    ObjRef::plain(ObjectKind::Surface, 1),
+];
 
 impl SurfaceIntersector<'_> {
     /// The intersection of surfaces whose common box is thin (`GrazingBoxProcess`):
@@ -493,7 +487,7 @@ pub fn do_intersection(
         caches = intersection_surface_caches(
             k,
             &ssi.base,
-            [IntersectionSurface::First, IntersectionSurface::Second],
+            INTERSECTION_SURFACES,
         )?;
         ssi.do_intersection_with_caches(k, &mut caches, opt_approx_tol_3d, opt_ang_tol_rad)
     };
@@ -1424,4 +1418,4 @@ fn remove_covered_degenerate_curves_then_add_touching(
 #[cfg(test)]
 #[path = "p5_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0047, T1.

@@ -3729,9 +3729,9 @@ pub fn face_intersect_breps_cached(
         if let Some(ob) = other_brep.as_deref_mut() {
             services.push(BrepFaceServices::with_caches(ob, taken(other_caches)));
         }
-        let other_index = usize::from(other_side);
-        let this_handle = SideObject(0, CacheObject::Surface(f));
-        let other_handle = SideObject(other_index, CacheObject::Surface(other));
+        let other_index = i8::from(other_side);
+        let this_handle = CacheObject::Surface(f).of_owner(0);
+        let other_handle = CacheObject::Surface(other).of_owner(other_index);
         let mut sided = SidedFaceServices(services);
         let step: Result<()> = (|| {
             let r = surface.global_surface_intersect_with_context(
@@ -4147,4 +4147,4 @@ fn edge_box(k: &Kernel, b: &Brep, e: EdgeId) -> Option<Extent3d> {
 #[allow(clippy::unwrap_used)]
 #[path = "p3_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, patch 0047, T1.

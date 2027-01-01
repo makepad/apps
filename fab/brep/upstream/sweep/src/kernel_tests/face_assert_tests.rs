@@ -2,6 +2,7 @@
 
 use crate::curve::curve::Curve;
 use crate::geom::axis2_placement::Axis2Placement;
+use crate::geom::solution_array::ObjRef;
 use crate::geom::solution_array::SolutionType;
 use crate::geom::tol::xsect_tol_3d_from_zones;
 use crate::kernel::Kernel;
@@ -20,7 +21,6 @@ use crate::topology::face::assert_tests::ignored_assert_result;
 use crate::topology::face::assert_tests::uv_curve;
 use crate::topology::face::assert_tests::CoincidentEdges;
 use crate::topology::face::assert_tests::CoincidentVertices;
-use crate::topology::face::assert_tests::CurveHandle;
 use crate::topology::face::p2;
 use crate::topology::face::p4;
 use crate::topology::loopuse;
@@ -127,8 +127,8 @@ fn all_pairs_edges(k: &Kernel, b: &Brep, f: FaceId) -> CoincidentEdges {
                 tol,
                 true,
                 [
-                    Some(CurveHandle(c1.natural_interval())),
-                    Some(CurveHandle(c2.natural_interval())),
+                    Some(ObjRef::curve(0, c1.natural_interval())),
+                    Some(ObjRef::curve(0, c2.natural_interval())),
                 ],
             );
             let (more, types) = match found {
@@ -286,7 +286,7 @@ fn all_pairs_face38(k: &Kernel, b: &mut Brep, f: FaceId) -> (bool, usize) {
                     };
                     let i2 = c2.natural_interval();
                     count += 1;
-                    let found = ignored_assert_result(c1.global_curve_intersect::<CurveHandle>(
+                    let found = ignored_assert_result(c1.global_curve_intersect::<ObjRef>(
                         k,
                         &i1,
                         &c2,
@@ -423,3 +423,4 @@ fn face38_work_is_linear_in_trims() {
         "{small:?} -> {large:?}"
     );
 }
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0050.

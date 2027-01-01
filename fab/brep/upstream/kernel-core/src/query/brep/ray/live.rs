@@ -30,7 +30,7 @@ use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::object::Shape;
 use crate::geom::object::ShapeMember;
-use crate::geom::solution_array::SolutionArray;
+use crate::geom::solution_array::{ObjRef, SolutionArray, SolutionObject};
 use crate::intersect::point_class::PointClassification;
 use crate::intersect::topology_solver::p1::{TopologyObjects, TopologySolver};
 use crate::intersect::topology_solver::p2::TopologySolveOptions;
@@ -1087,13 +1087,10 @@ impl FaceQueries<CacheObject> for BrepFaceServices<'_> {
 }
 
 /// An object of one of several B-reps: the index of its B-rep and its handle there.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SideObject(pub usize, pub CacheObject);
+pub type SideObject = ObjRef;
 
-impl crate::geom::solution_array::SolutionObject for SideObject {
-    fn kind(&self) -> crate::geom::solution_array::ObjectKind {
-        self.1.kind()
-    }
+fn side_cache_object(o: SideObject) -> Result<CacheObject> {
+    CacheObject::of_handle(o).ok_or_else(|| SolidError::invalid_input(OP, "expected B-rep handle"))
 }
 
 /// The owning-face services of several mutable B-reps, on [`SideObject`] handles
@@ -1103,8 +1100,9 @@ pub struct SidedFaceServices<'a>(pub Vec<BrepFaceServices<'a>>);
 
 impl<'a> SidedFaceServices<'a> {
     fn side(&self, o: SideObject) -> Result<&BrepFaceServices<'a>> {
-        self.0
-            .get(o.0)
+        usize::try_from(o.owner())
+            .ok()
+            .and_then(|i| self.0.get(i))
             .ok_or_else(|| SolidError::invalid_input(OP, "handle of an absent B-rep"))
     }
 }
@@ -1116,17 +1114,16 @@ impl SurfaceSolveContext<SideObject> for SidedFaceServices<'_> {
         surface: &Surface,
         handle: Option<SideObject>,
     ) -> Result<SurfaceCache<SideObject>> {
-        let Some(SideObject(i, c)) = handle else {
+        let Some(handle) = handle else {
             return crate::surface::surface::p2::surface_cache(k, surface, None);
         };
-        let services = self
-            .0
-            .get(i)
-            .ok_or_else(|| SolidError::invalid_input(OP, "handle of an absent B-rep"))?;
+        let services = self.side(handle)?;
         // (as `BrepFaceServices::build_surface_cache`, mapped to this side in the one
         // copy the fetch makes)
-        match c {
-            CacheObject::Surface(face) => services.cache_mapped(k, face, |c| Ok(SideObject(i, c))),
+        match side_cache_object(handle)? {
+            CacheObject::Surface(face) => {
+                services.cache_mapped(k, face, |c| Ok(c.of_owner(handle.owner())))
+            }
             _ => Err(SolidError::invalid_input(OP, "expected surface handle")),
         }
     }
@@ -1136,16 +1133,13 @@ impl SurfaceSolveContext<SideObject> for SidedFaceServices<'_> {
         surface: &Surface,
         handle: Option<SideObject>,
     ) -> Result<SurfaceCacheState<SideObject>> {
-        let Some(SideObject(i, c)) = handle else {
+        let Some(handle) = handle else {
             return crate::surface::surface::p2::surface_cache(k, surface, None)?.state();
         };
-        let services = self
-            .0
-            .get(i)
-            .ok_or_else(|| SolidError::invalid_input(OP, "handle of an absent B-rep"))?;
-        match c {
+        let services = self.side(handle)?;
+        match side_cache_object(handle)? {
             CacheObject::Surface(face) => {
-                services.cache_state_mapped(k, face, |c| SideObject(i, c))
+                services.cache_state_mapped(k, face, |c| c.of_owner(handle.owner()))
             }
             _ => Err(SolidError::invalid_input(OP, "expected surface handle")),
         }
@@ -1157,10 +1151,10 @@ impl SurfaceSolveContext<SideObject> for SidedFaceServices<'_> {
 
 impl FaceQueries<SideObject> for SidedFaceServices<'_> {
     fn face_zone_tol_3d(&self, face: SideObject) -> Result<f64> {
-        self.side(face)?.face_zone_tol_3d(face.1)
+        self.side(face)?.face_zone_tol_3d(side_cache_object(face)?)
     }
     fn face_has_loopuses(&self, face: SideObject) -> Result<bool> {
-        self.side(face)?.face_has_loopuses(face.1)
+        self.side(face)?.face_has_loopuses(side_cache_object(face)?)
     }
     fn face_point_classify(
         &self,
@@ -1171,8 +1165,8 @@ impl FaceQueries<SideObject> for SidedFaceServices<'_> {
     ) -> Result<(i32, Option<SideObject>)> {
         let (class, object) = self
             .side(face)?
-            .face_point_classify(k, face.1, uv, tolerance)?;
-        Ok((class, object.map(|o| SideObject(face.0, o))))
+            .face_point_classify(k, side_cache_object(face)?, uv, tolerance)?;
+        Ok((class, object.map(|o| o.of_owner(face.owner()))))
     }
     fn face_point_classify_fast_drop(
         &self,
@@ -1183,13 +1177,13 @@ impl FaceQueries<SideObject> for SidedFaceServices<'_> {
     ) -> Result<(i32, Option<SideObject>)> {
         let (class, object) = self
             .side(face)?
-            .face_point_classify_fast_drop(k, face.1, uv, tolerance)?;
-        Ok((class, object.map(|o| SideObject(face.0, o))))
+            .face_point_classify_fast_drop(k, side_cache_object(face)?, uv, tolerance)?;
+        Ok((class, object.map(|o| o.of_owner(face.owner()))))
     }
     fn curve_edge_tolerance(&self, curve: SideObject) -> Option<Result<f64>> {
-        match self.side(curve) {
-            Ok(side) => side.curve_edge_tolerance(curve.1),
-            Err(e) => Some(Err(e)),
+        match (self.side(curve), side_cache_object(curve)) {
+            (Ok(side), Ok(curve)) => side.curve_edge_tolerance(curve),
+            (Err(e), _) | (_, Err(e)) => Some(Err(e)),
         }
     }
 }
@@ -1197,29 +1191,7 @@ impl FaceQueries<SideObject> for SidedFaceServices<'_> {
 /// A solution object of a free curve's solve against a B-rep face's surface (upstream's
 /// solutions name the curve, which belongs to no B-rep, and the face's surface): the
 /// curve with its natural interval, or a [`CacheObject`] of the B-rep.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum CurveFaceObject {
-    /// The free curve (`SmCurve::GetNaturalInterval` is its interval).
-    Curve(Extent1d),
-    /// An object of the B-rep.
-    Brep(CacheObject),
-}
-
-impl crate::geom::solution_array::SolutionObject for CurveFaceObject {
-    fn kind(&self) -> crate::geom::solution_array::ObjectKind {
-        match self {
-            Self::Curve(_) => crate::geom::solution_array::ObjectKind::Curve,
-            Self::Brep(c) => c.kind(),
-        }
-    }
-
-    fn natural_interval(&self) -> Option<Extent1d> {
-        match self {
-            Self::Curve(ivl) => Some(*ivl),
-            Self::Brep(_) => None,
-        }
-    }
-}
+pub type CurveFaceObject = ObjRef;
 
 /// A [`BrepFaceServices`] on [`CurveFaceObject`] handles: the face caches and
 /// classifications of its B-rep for a free curve's solve against a face's surface.
@@ -1227,10 +1199,7 @@ impl crate::geom::solution_array::SolutionObject for CurveFaceObject {
 pub struct CurveFaceServices<'s, 'a>(pub &'s BrepFaceServices<'a>);
 
 fn brep_object(o: CurveFaceObject) -> Result<CacheObject> {
-    match o {
-        CurveFaceObject::Brep(c) => Ok(c),
-        CurveFaceObject::Curve(_) => Err(SolidError::invalid_input(OP, "expected B-rep handle")),
-    }
+    side_cache_object(o)
 }
 
 impl SurfaceSolveContext<CurveFaceObject> for CurveFaceServices<'_, '_> {
@@ -1242,10 +1211,9 @@ impl SurfaceSolveContext<CurveFaceObject> for CurveFaceServices<'_, '_> {
     ) -> Result<SurfaceCache<CurveFaceObject>> {
         // (as `BrepFaceServices::build_surface_cache`, mapped in the one copy the fetch
         // makes)
-        match handle {
-            Some(CurveFaceObject::Brep(CacheObject::Surface(face))) => {
-                self.0
-                    .cache_mapped(k, face, |c| Ok(CurveFaceObject::Brep(c)))
+        match handle.map(CacheObject::of_handle) {
+            Some(Some(CacheObject::Surface(face))) => {
+                self.0.cache_mapped(k, face, |c| Ok(c.of_owner(0)))
             }
             None => crate::surface::surface::p2::surface_cache(k, surface, None),
             Some(_) => Err(SolidError::invalid_input(OP, "expected surface handle")),
@@ -1257,9 +1225,9 @@ impl SurfaceSolveContext<CurveFaceObject> for CurveFaceServices<'_, '_> {
         surface: &Surface,
         handle: Option<CurveFaceObject>,
     ) -> Result<SurfaceCacheState<CurveFaceObject>> {
-        match handle {
-            Some(CurveFaceObject::Brep(CacheObject::Surface(face))) => {
-                self.0.cache_state_mapped(k, face, CurveFaceObject::Brep)
+        match handle.map(CacheObject::of_handle) {
+            Some(Some(CacheObject::Surface(face))) => {
+                self.0.cache_state_mapped(k, face, |c| c.of_owner(0))
             }
             None => crate::surface::surface::p2::surface_cache(k, surface, None)?.state(),
             Some(_) => Err(SolidError::invalid_input(OP, "expected surface handle")),
@@ -1270,10 +1238,7 @@ impl SurfaceSolveContext<CurveFaceObject> for CurveFaceServices<'_, '_> {
     }
 
     fn line_operand_interval(&self, curve: CurveFaceObject) -> Option<Extent1d> {
-        match curve {
-            CurveFaceObject::Curve(interval) if interval.is_bounded() => Some(interval),
-            _ => None,
-        }
+        curve.natural_interval().filter(Extent1d::is_bounded)
     }
 }
 
@@ -1294,7 +1259,7 @@ impl FaceQueries<CurveFaceObject> for CurveFaceServices<'_, '_> {
         let (class, object) = self
             .0
             .face_point_classify(k, brep_object(face)?, uv, tolerance)?;
-        Ok((class, object.map(CurveFaceObject::Brep)))
+        Ok((class, object.map(|o| o.of_owner(0))))
     }
     fn face_point_classify_fast_drop(
         &self,
@@ -1306,13 +1271,11 @@ impl FaceQueries<CurveFaceObject> for CurveFaceServices<'_, '_> {
         let (class, object) =
             self.0
                 .face_point_classify_fast_drop(k, brep_object(face)?, uv, tolerance)?;
-        Ok((class, object.map(CurveFaceObject::Brep)))
+        Ok((class, object.map(|o| o.of_owner(0))))
     }
     fn curve_edge_tolerance(&self, curve: CurveFaceObject) -> Option<Result<f64>> {
         // (the free curve has no owning edge: upstream's `GetOwner()` is NULL)
-        match curve {
-            CurveFaceObject::Curve(_) => None,
-            CurveFaceObject::Brep(c) => self.0.curve_edge_tolerance(c),
-        }
+        self.0.curve_edge_tolerance(CacheObject::of_handle(curve)?)
     }
 }
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0047.

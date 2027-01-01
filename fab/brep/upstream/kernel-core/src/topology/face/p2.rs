@@ -168,7 +168,7 @@ use crate::geom::vector2d::{Point2, Vec2};
 use crate::intersect::curve_class::p1::{CurveClassification, CurveInterval};
 use crate::intersect::curve_class::p4::ClassificationInit;
 use crate::intersect::curve_class::p5::ClassGeometryMut;
-use crate::intersect::point_class::{ClassGeometry, ClassObject, ClassObjectKind, PointClassType};
+use crate::intersect::point_class::{ClassGeometry, ClassObject, PointClassType};
 use crate::kernel::{Kernel, Rng};
 use crate::math::{Point3, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQ};
 use crate::nurbs::b_spline_curve::BSplineCurve;
@@ -189,6 +189,7 @@ use crate::surface::volume::Volume;
 use crate::topology::edge::NotifyEnv;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p3 as eu3;
+use crate::topology::face::p3::IntersectObject;
 use crate::topology::topology as topo;
 use crate::topology::vertexuse as vu1;
 use crate::topology::{
@@ -461,33 +462,9 @@ fn edge_curve(b: &Brep, e: EdgeId) -> Result<&Curve> {
 // ---- unported callees ---------------------------------------------------------------------
 
 /// The handles of the UV line classifications of [`calculate_an_internal_point`]: the
-/// face, its surface, the UV line and the face's boundary topology and curves.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum UvLineHandle {
-    Face,
-    Surface,
-    Line,
-    Vertex(VertexId),
-    Edge(EdgeId),
-    Vertexuse(VertexuseId),
-    Edgeuse(EdgeuseId),
-    EdgeCurve(EdgeId),
-    Trim(EdgeuseId),
-}
-
-impl ClassObject for UvLineHandle {
-    fn class_kind(&self) -> ClassObjectKind {
-        match self {
-            Self::Face => ClassObjectKind::Face,
-            Self::Surface => ClassObjectKind::Surface,
-            Self::Line | Self::EdgeCurve(_) | Self::Trim(_) => ClassObjectKind::Curve,
-            Self::Vertex(_) => ClassObjectKind::Vertex,
-            Self::Edge(_) => ClassObjectKind::Edge,
-            Self::Vertexuse(_) => ClassObjectKind::Vertexuse,
-            Self::Edgeuse(_) => ClassObjectKind::Edgeuse,
-        }
-    }
-}
+/// face, its surface, the UV line ([`CLASSIFIED_CURVE`]) and the face's boundary topology
+/// and curves.
+pub(crate) type UvLineHandle = IntersectObject;
 
 /// The UV line `sm_FaceClassifyUVLine` made last (`sCurveClassification.GetCurve()`),
 /// and the face `f` of `b` whose objects the other handles name.
@@ -515,15 +492,15 @@ impl<B> UvLineObjects<B> {
 impl<B: FaceBrep> ClassGeometry<UvLineHandle> for UvLineObjects<B> {
     fn curve(&self, o: UvLineHandle) -> Option<&Curve> {
         match o {
-            UvLineHandle::Line => self.line.as_ref(),
-            UvLineHandle::EdgeCurve(e) => self.b.brep().edge(e).ok()?.curve.as_ref(),
-            UvLineHandle::Trim(eu) => eu1::uv_trim_curve(self.b.brep(), eu).ok()?.0,
+            CLASSIFIED_CURVE => self.line.as_ref(),
+            UvLineHandle::EdgeCurve(e, false) => self.b.brep().edge(e).ok()?.curve.as_ref(),
+            UvLineHandle::Trim(eu, false) => eu1::uv_trim_curve(self.b.brep(), eu).ok()?.0,
             _ => None,
         }
     }
     fn surface(&self, o: UvLineHandle) -> Option<&Surface> {
         match o {
-            UvLineHandle::Surface => self.b.brep().face(self.f).ok()?.surface.as_ref(),
+            UvLineHandle::Surface(..) => self.b.brep().face(self.f).ok()?.surface.as_ref(),
             _ => None,
         }
     }
@@ -535,15 +512,23 @@ impl<B: FaceBrep> ClassGeometry<UvLineHandle> for UvLineObjects<B> {
     }
     fn classification_vertex_point(&self, o: UvLineHandle) -> Option<Point3> {
         match o {
-            UvLineHandle::Vertex(v) => self.b.brep().vertex(v).ok().map(|v| v.point),
+            UvLineHandle::Topology(EntityRef::Vertex(v), false) => {
+                self.b.brep().vertex(v).ok().map(|v| v.point)
+            }
             _ => None,
         }
     }
     fn topology_zone_tol_3d(&self, o: UvLineHandle) -> Option<f64> {
         match o {
-            UvLineHandle::Vertex(v) => self.b.brep().vertex(v).ok().map(|v| v.tolerance),
-            UvLineHandle::Edge(e) => self.b.brep().edge(e).ok().map(|e| e.tolerance),
-            UvLineHandle::Face => self.b.brep().face(self.f).ok().map(|f| f.tolerance),
+            UvLineHandle::Topology(EntityRef::Vertex(v), false) => {
+                self.b.brep().vertex(v).ok().map(|v| v.tolerance)
+            }
+            UvLineHandle::Topology(EntityRef::Edge(e), false) => {
+                self.b.brep().edge(e).ok().map(|e| e.tolerance)
+            }
+            UvLineHandle::Topology(EntityRef::Face(_), false) => {
+                self.b.brep().face(self.f).ok().map(|f| f.tolerance)
+            }
             _ => None,
         }
     }
@@ -551,29 +536,22 @@ impl<B: FaceBrep> ClassGeometry<UvLineHandle> for UvLineObjects<B> {
         if !self.resolve_topology {
             return None;
         }
-        let e = match o {
-            UvLineHandle::Face => EntityRef::Face(self.f),
-            UvLineHandle::Vertex(v) => EntityRef::Vertex(v),
-            UvLineHandle::Edge(e) => EntityRef::Edge(e),
-            UvLineHandle::Vertexuse(vu) => EntityRef::Vertexuse(vu),
-            UvLineHandle::Edgeuse(eu) => EntityRef::Edgeuse(eu),
-            UvLineHandle::Surface
-            | UvLineHandle::Line
-            | UvLineHandle::EdgeCurve(_)
-            | UvLineHandle::Trim(_) => return None,
-        };
-        Some((self.b.brep(), e))
+        match o {
+            UvLineHandle::Topology(e, false) => Some((self.b.brep(), e)),
+            _ => None,
+        }
     }
     fn topology_handle(&self, e: EntityRef) -> Option<UvLineHandle> {
         if !self.resolve_topology {
             return None;
         }
         match e {
-            EntityRef::Face(f) if f == self.f => Some(UvLineHandle::Face),
-            EntityRef::Vertex(v) => Some(UvLineHandle::Vertex(v)),
-            EntityRef::Edge(e) => Some(UvLineHandle::Edge(e)),
-            EntityRef::Vertexuse(vu) => Some(UvLineHandle::Vertexuse(vu)),
-            EntityRef::Edgeuse(eu) => Some(UvLineHandle::Edgeuse(eu)),
+            EntityRef::Face(f) if f != self.f => None,
+            EntityRef::Face(_)
+            | EntityRef::Vertex(_)
+            | EntityRef::Edge(_)
+            | EntityRef::Vertexuse(_)
+            | EntityRef::Edgeuse(_) => Some(UvLineHandle::Topology(e, false)),
             _ => None,
         }
     }
@@ -581,29 +559,29 @@ impl<B: FaceBrep> ClassGeometry<UvLineHandle> for UvLineObjects<B> {
 
 impl<B: FaceBrep> CurveOnClassifyObjects<UvLineHandle> for UvLineObjects<B> {
     fn face(&self, _f: FaceId) -> UvLineHandle {
-        UvLineHandle::Face
+        UvLineHandle::Topology(EntityRef::Face(self.f), false)
     }
     fn vertex(&self, v: VertexId) -> UvLineHandle {
-        UvLineHandle::Vertex(v)
+        UvLineHandle::Topology(EntityRef::Vertex(v), false)
     }
     fn edge(&self, e: EdgeId) -> UvLineHandle {
-        UvLineHandle::Edge(e)
+        UvLineHandle::Topology(EntityRef::Edge(e), false)
     }
     fn vertexuse(&self, vu: VertexuseId) -> UvLineHandle {
-        UvLineHandle::Vertexuse(vu)
+        UvLineHandle::Topology(EntityRef::Vertexuse(vu), false)
     }
     fn edgeuse(&self, eu: EdgeuseId) -> UvLineHandle {
-        UvLineHandle::Edgeuse(eu)
+        UvLineHandle::Topology(EntityRef::Edgeuse(eu), false)
     }
     fn edge_curve(&self, e: EdgeId) -> UvLineHandle {
-        UvLineHandle::EdgeCurve(e)
+        UvLineHandle::EdgeCurve(e, false)
     }
     fn trim_curve(&self, eu: EdgeuseId) -> UvLineHandle {
-        UvLineHandle::Trim(eu)
+        UvLineHandle::Trim(eu, false)
     }
     fn face_surface(&self, _f: FaceId) -> Option<UvLineHandle> {
         // (calculate_an_internal_point returns before classifying without surface)
-        Some(UvLineHandle::Surface)
+        Some(UvLineHandle::Surface(self.f, false))
     }
     fn loop_id(&self, _tgt_loop: UvLineHandle) -> Option<LoopId> {
         None
@@ -617,7 +595,7 @@ impl<B: FaceBrep> qf3::ClassifyCurveObjects<UvLineHandle> for UvLineObjects<B> {
         _uv_curve: Option<Curve>,
     ) -> Result<(UvLineHandle, Option<UvLineHandle>)> {
         self.line = Some(curve);
-        Ok((UvLineHandle::Line, None))
+        Ok((CLASSIFIED_CURVE, None))
     }
 }
 
@@ -646,48 +624,12 @@ impl CurveOnClassifyBrep<UvLineHandle> for UvLineObjects<&mut Brep> {
 
 /// The handles of a curve classification of face `f` (`SmFace::CurveOnClassify`): the
 /// B-rep's topology (the face, its loops, edges, vertices and their uses), the face's
-/// surface, and the classified curve.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ClassHandle {
-    /// A face.
-    Face(FaceId),
-    /// A vertex.
-    Vertex(VertexId),
-    /// A loop.
-    Loop(LoopId),
-    /// An edge.
-    Edge(EdgeId),
-    /// A face use.
-    Faceuse(FaceuseId),
-    /// An edge use.
-    Edgeuse(EdgeuseId),
-    /// A vertex use.
-    Vertexuse(VertexuseId),
-    /// The surface of a face.
-    Surface(FaceId),
-    /// The 3D curve of an edge.
-    EdgeCurve(EdgeId),
-    /// The trim curve stored on an edge use.
-    Trim(EdgeuseId),
-    /// The classified curve (and its UV curve: upstream passes the same curve for both).
-    Curve,
-}
+/// surface, and the classified curve, [`CLASSIFIED_CURVE`] (and its UV curve: upstream
+/// passes the same curve for both).
+type ClassHandle = IntersectObject;
 
-impl ClassObject for ClassHandle {
-    fn class_kind(&self) -> ClassObjectKind {
-        match self {
-            Self::Face(_) => ClassObjectKind::Face,
-            Self::Vertex(_) => ClassObjectKind::Vertex,
-            Self::Loop(_) => ClassObjectKind::Loop,
-            Self::Edge(_) => ClassObjectKind::Edge,
-            Self::Faceuse(_) => ClassObjectKind::Faceuse,
-            Self::Edgeuse(_) => ClassObjectKind::Edgeuse,
-            Self::Vertexuse(_) => ClassObjectKind::Vertexuse,
-            Self::Surface(_) => ClassObjectKind::Surface,
-            Self::EdgeCurve(_) | Self::Trim(_) | Self::Curve => ClassObjectKind::Curve,
-        }
-    }
-}
+/// The classified curve, or the classified UV line.
+pub(crate) const CLASSIFIED_CURVE: IntersectObject = IntersectObject::Curve(0);
 
 /// The objects behind the [`ClassHandle`]s of one `CurveOnClassify` call over the
 /// face's B-rep `B` (`&Brep` for the snapshot entry, `&mut Brep` to classify in place).
@@ -703,10 +645,10 @@ type FaceClassifyObjects<'c> = FaceClassify<'c, &'c Brep>;
 
 impl<B: FaceBrep> CurveOnClassifyObjects<ClassHandle> for FaceClassify<'_, B> {
     fn face(&self, f: FaceId) -> ClassHandle {
-        ClassHandle::Face(f)
+        ClassHandle::Topology(EntityRef::Face(f), false)
     }
     fn vertex(&self, v: VertexId) -> ClassHandle {
-        ClassHandle::Vertex(v)
+        ClassHandle::Topology(EntityRef::Vertex(v), false)
     }
     fn face_surface(&self, f: FaceId) -> Option<ClassHandle> {
         self.brep
@@ -714,26 +656,26 @@ impl<B: FaceBrep> CurveOnClassifyObjects<ClassHandle> for FaceClassify<'_, B> {
             .face(f)
             .ok()
             .and_then(|r| r.surface.as_ref())
-            .map(|_| ClassHandle::Surface(f))
+            .map(|_| ClassHandle::Surface(f, false))
     }
     fn edge(&self, e: EdgeId) -> ClassHandle {
-        ClassHandle::Edge(e)
+        ClassHandle::Topology(EntityRef::Edge(e), false)
     }
     fn vertexuse(&self, vu: VertexuseId) -> ClassHandle {
-        ClassHandle::Vertexuse(vu)
+        ClassHandle::Topology(EntityRef::Vertexuse(vu), false)
     }
     fn edgeuse(&self, eu: EdgeuseId) -> ClassHandle {
-        ClassHandle::Edgeuse(eu)
+        ClassHandle::Topology(EntityRef::Edgeuse(eu), false)
     }
     fn edge_curve(&self, e: EdgeId) -> ClassHandle {
-        ClassHandle::EdgeCurve(e)
+        ClassHandle::EdgeCurve(e, false)
     }
     fn trim_curve(&self, eu: EdgeuseId) -> ClassHandle {
-        ClassHandle::Trim(eu)
+        ClassHandle::Trim(eu, false)
     }
     fn loop_id(&self, tgt_loop: ClassHandle) -> Option<LoopId> {
         match tgt_loop {
-            ClassHandle::Loop(l) => Some(l),
+            ClassHandle::Topology(EntityRef::Loop(l), false) => Some(l),
             _ => None,
         }
     }
@@ -742,29 +684,37 @@ impl<B: FaceBrep> CurveOnClassifyObjects<ClassHandle> for FaceClassify<'_, B> {
 impl<B: FaceBrep> ClassGeometry<ClassHandle> for FaceClassify<'_, B> {
     fn classification_vertex_point(&self, o: ClassHandle) -> Option<Point3> {
         match o {
-            ClassHandle::Vertex(v) => self.brep.brep().vertex(v).ok().map(|v| v.point),
+            ClassHandle::Topology(EntityRef::Vertex(v), false) => {
+                self.brep.brep().vertex(v).ok().map(|v| v.point)
+            }
             _ => None,
         }
     }
     fn topology_zone_tol_3d(&self, o: ClassHandle) -> Option<f64> {
         match o {
-            ClassHandle::Vertex(v) => self.brep.brep().vertex(v).ok().map(|v| v.tolerance),
-            ClassHandle::Face(f) => self.brep.brep().face(f).ok().map(|f| f.tolerance),
-            ClassHandle::Edge(e) => self.brep.brep().edge(e).ok().map(|e| e.tolerance),
+            ClassHandle::Topology(EntityRef::Vertex(v), false) => {
+                self.brep.brep().vertex(v).ok().map(|v| v.tolerance)
+            }
+            ClassHandle::Topology(EntityRef::Face(f), false) => {
+                self.brep.brep().face(f).ok().map(|f| f.tolerance)
+            }
+            ClassHandle::Topology(EntityRef::Edge(e), false) => {
+                self.brep.brep().edge(e).ok().map(|e| e.tolerance)
+            }
             _ => None,
         }
     }
     fn curve(&self, o: ClassHandle) -> Option<&Curve> {
         match o {
-            ClassHandle::Curve => Some(self.curve),
-            ClassHandle::EdgeCurve(e) => self.brep.brep().edge(e).ok()?.curve.as_ref(),
-            ClassHandle::Trim(eu) => eu1::uv_trim_curve(self.brep.brep(), eu).ok()?.0,
+            CLASSIFIED_CURVE => Some(self.curve),
+            ClassHandle::EdgeCurve(e, false) => self.brep.brep().edge(e).ok()?.curve.as_ref(),
+            ClassHandle::Trim(eu, false) => eu1::uv_trim_curve(self.brep.brep(), eu).ok()?.0,
             _ => None,
         }
     }
     fn surface(&self, o: ClassHandle) -> Option<&Surface> {
         match o {
-            ClassHandle::Surface(f) => self
+            ClassHandle::Surface(f, false) => self
                 .brep
                 .brep()
                 .face(f)
@@ -780,30 +730,20 @@ impl<B: FaceBrep> ClassGeometry<ClassHandle> for FaceClassify<'_, B> {
         None
     }
     fn topology_entity(&self, o: ClassHandle) -> Option<(&Brep, EntityRef)> {
-        let e = match o {
-            ClassHandle::Face(f) => EntityRef::Face(f),
-            ClassHandle::Vertex(v) => EntityRef::Vertex(v),
-            ClassHandle::Loop(l) => EntityRef::Loop(l),
-            ClassHandle::Edge(e) => EntityRef::Edge(e),
-            ClassHandle::Faceuse(fu) => EntityRef::Faceuse(fu),
-            ClassHandle::Edgeuse(eu) => EntityRef::Edgeuse(eu),
-            ClassHandle::Vertexuse(vu) => EntityRef::Vertexuse(vu),
-            ClassHandle::Surface(_)
-            | ClassHandle::EdgeCurve(_)
-            | ClassHandle::Trim(_)
-            | ClassHandle::Curve => return None,
-        };
-        Some((self.brep.brep(), e))
+        match o {
+            ClassHandle::Topology(e, false) => Some((self.brep.brep(), e)),
+            _ => None,
+        }
     }
     fn topology_handle(&self, e: EntityRef) -> Option<ClassHandle> {
         match e {
-            EntityRef::Face(f) => Some(ClassHandle::Face(f)),
-            EntityRef::Vertex(v) => Some(ClassHandle::Vertex(v)),
-            EntityRef::Loop(l) => Some(ClassHandle::Loop(l)),
-            EntityRef::Edge(e) => Some(ClassHandle::Edge(e)),
-            EntityRef::Faceuse(fu) => Some(ClassHandle::Faceuse(fu)),
-            EntityRef::Edgeuse(eu) => Some(ClassHandle::Edgeuse(eu)),
-            EntityRef::Vertexuse(vu) => Some(ClassHandle::Vertexuse(vu)),
+            EntityRef::Face(_)
+            | EntityRef::Vertex(_)
+            | EntityRef::Loop(_)
+            | EntityRef::Edge(_)
+            | EntityRef::Faceuse(_)
+            | EntityRef::Edgeuse(_)
+            | EntityRef::Vertexuse(_) => Some(ClassHandle::Topology(e, false)),
             _ => None,
         }
     }
@@ -922,9 +862,9 @@ fn classification_init<B: FaceBrep>(
     data_size: usize,
 ) -> ClassificationInit<ClassHandle> {
     ClassificationInit {
-        curve: Some(ClassHandle::Curve),
+        curve: Some(CLASSIFIED_CURVE),
         interval: curve.natural_interval(),
-        uv_curve: with_uv_curve.then_some(ClassHandle::Curve),
+        uv_curve: with_uv_curve.then_some(CLASSIFIED_CURVE),
         src_zone_tol_3d: zone_tol3d(k, tol),
         opt_data_size: data_size,
         is_curve_owned: false,
@@ -981,7 +921,7 @@ pub(crate) fn classify_interval_on_face(
 ) -> Result<Vec<PointClassType>> {
     let mut objects = FaceClassify { brep: b, curve };
     let init = ClassificationInit {
-        curve: Some(ClassHandle::Curve),
+        curve: Some(CLASSIFIED_CURVE),
         interval,
         uv_curve: None,
         src_zone_tol_3d: zone_tol3d(k, tol),
@@ -1058,7 +998,7 @@ pub fn classify_free_curve_on_face(
 ) -> Result<Vec<FaceCurveRun>> {
     let mut objects = FaceClassify { brep: b, curve };
     let init = ClassificationInit {
-        curve: Some(ClassHandle::Curve),
+        curve: Some(CLASSIFIED_CURVE),
         interval,
         uv_curve: None,
         src_zone_tol_3d: zone_tol3d(k, tol),
@@ -1082,11 +1022,11 @@ pub fn classify_free_curve_on_face(
         true,
     )?;
     let edge_of = |o: Option<ClassHandle>| match o {
-        Some(ClassHandle::Edge(e)) => Some(e),
+        Some(ClassHandle::Topology(EntityRef::Edge(e), false)) => Some(e),
         _ => None,
     };
     let vertex_of = |o: Option<ClassHandle>| match o {
-        Some(ClassHandle::Vertex(v)) => Some(v),
+        Some(ClassHandle::Topology(EntityRef::Vertex(v), false)) => Some(v),
         _ => None,
     };
     Ok(classification
@@ -4477,4 +4417,4 @@ pub fn remove_suspect_split_at_seam_uv_trim_curves<O: ClassObject>(
 #[cfg(test)]
 #[path = "p2_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0043, T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0043, patch 0048, T1.

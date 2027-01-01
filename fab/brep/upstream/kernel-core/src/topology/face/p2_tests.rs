@@ -2,6 +2,7 @@
     use super::*;
     use crate::geom::attribute::ObjectKey;
     use crate::geom::object::ObjectRef;
+    use crate::intersect::point_class::ClassObjectKind;
     use crate::kernel::KernelOptions;
     use crate::math::det;
     use crate::surface::plane::Plane;

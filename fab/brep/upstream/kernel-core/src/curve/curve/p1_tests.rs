@@ -8,7 +8,7 @@
     fn issue_527_refine_cc_range_end() {
         use crate::geom::attribute::ObjectKey;
         use crate::geom::solution_array::{ObjectKind, Solution, SolutionType};
-        use crate::topology::ObjectHandle;
+        use crate::topology::{object_handle, ObjectHandle};
         let line = |a: [f64; 3], b: [f64; 3]| {
             let p = |c: [f64; 3]| Vec3::new(c[0], c[1], c[2]);
             Curve::from(BSplineCurve::create_line_segment(3, p(a), p(b)).unwrap())
@@ -16,10 +16,7 @@
         // crv1 along x; crv2 crosses it at x = 0.999, at t2 = 1 / 1.001
         let crv1 = line([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
         let crv2 = line([0.999, 1.0, 0.0], [0.999, -0.001, 0.0]);
-        let h = |key| ObjectHandle {
-            kind: ObjectKind::Curve,
-            key: ObjectKey(key),
-        };
+        let h = |key| object_handle(ObjectKind::Curve, ObjectKey(key));
         let run = |k: &Kernel| {
             let mut sol = Solution::<ObjectHandle>::new();
             sol.solution_type = SolutionType::RangeOfValues;
@@ -36,9 +33,9 @@
             let mut sols = SolutionArray::with_capacity(1);
             sols.try_set_size(1).unwrap();
             sols.set_at(0, &sol).unwrap();
-            refine_cc_solutions(k, &mut sols, |o| match o.map(|o| o.key) {
-                Some(ObjectKey(1)) => Some(&crv1),
-                Some(ObjectKey(2)) => Some(&crv2),
+            refine_cc_solutions(k, &mut sols, |o| match o.and_then(|o| o.key()) {
+                Some([1, _]) => Some(&crv1),
+                Some([2, _]) => Some(&crv2),
                 _ => None,
             })
             .unwrap();

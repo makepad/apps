@@ -1,0 +1,49 @@
+Solidsync-Patch: 0050 sweep-test-handle
+Crate: upstream/sweep
+What: A test's solves name their curves with the kernel's `ObjRef`.
+Refreshed-At: 0db854caa3cfd1ff76abb815bbcfdec08e13965e
+Why: Follows patch 0047, which removes the handle type the test used.
+Guard: makepad-csg-brep-sweep/lib::face38_pruned_matches_all_pairs
+Upstreamable: yes: with 0047
+Files: src/kernel_tests/face_assert_tests.rs base=76ea85b42c4b1edea565095928563cdeebd5ca635e158d01c451f53bac35e3e7 result=af89ac2c439ec14c5734c6291dd1278baa2fdbe59565b8b49678fe31e3f2235d
+---
+diff --git a/src/kernel_tests/face_assert_tests.rs b/src/kernel_tests/face_assert_tests.rs
+index b79db33..b7e9090 100644
+--- a/src/kernel_tests/face_assert_tests.rs
++++ b/src/kernel_tests/face_assert_tests.rs
+@@ -2,6 +2,7 @@
+ 
+ use crate::curve::curve::Curve;
+ use crate::geom::axis2_placement::Axis2Placement;
++use crate::geom::solution_array::ObjRef;
+ use crate::geom::solution_array::SolutionType;
+ use crate::geom::tol::xsect_tol_3d_from_zones;
+ use crate::kernel::Kernel;
+@@ -20,7 +21,6 @@ use crate::topology::face::assert_tests::ignored_assert_result;
+ use crate::topology::face::assert_tests::uv_curve;
+ use crate::topology::face::assert_tests::CoincidentEdges;
+ use crate::topology::face::assert_tests::CoincidentVertices;
+-use crate::topology::face::assert_tests::CurveHandle;
+ use crate::topology::face::p2;
+ use crate::topology::face::p4;
+ use crate::topology::loopuse;
+@@ -127,8 +127,8 @@ fn all_pairs_edges(k: &Kernel, b: &Brep, f: FaceId) -> CoincidentEdges {
+                 tol,
+                 true,
+                 [
+-                    Some(CurveHandle(c1.natural_interval())),
+-                    Some(CurveHandle(c2.natural_interval())),
++                    Some(ObjRef::curve(0, c1.natural_interval())),
++                    Some(ObjRef::curve(0, c2.natural_interval())),
+                 ],
+             );
+             let (more, types) = match found {
+@@ -286,7 +286,7 @@ fn all_pairs_face38(k: &Kernel, b: &mut Brep, f: FaceId) -> (bool, usize) {
+                     };
+                     let i2 = c2.natural_interval();
+                     count += 1;
+-                    let found = ignored_assert_result(c1.global_curve_intersect::<CurveHandle>(
++                    let found = ignored_assert_result(c1.global_curve_intersect::<ObjRef>(
+                         k,
+                         &i1,
+                         &c2,

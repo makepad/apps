@@ -152,7 +152,7 @@ use crate::topology::edgeuse::p1::{
     set_uv_trim_curve, tolerance, uv_trim_curve, uv_trim_curve_pointer, UvTrimCurveArg,
 };
 use crate::topology::edgeuse::p2::BinormalEval;
-use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId, ObjectHandle};
+use crate::topology::{object_handle, Brep, EdgeId, EdgeuseId, FaceId, ObjectHandle};
 
 const OP: &str = "topology::edgeuse::p3";
 
@@ -742,10 +742,10 @@ pub struct CreatedUvTrimCurve {
 /// An `SmObject*` handle (never dereferenced) naming a face's surface or an edge's
 /// curve in a drop-curve record.
 fn handle(kind: ObjectKind, index: u32) -> ObjectHandle {
-    ObjectHandle {
+    object_handle(
         kind,
-        key: crate::geom::attribute::ObjectKey(u64::from(index) + 1),
-    }
+        crate::geom::attribute::ObjectKey(u64::from(index) + 1),
+    )
 }
 
 /// The length of the UV curve mapped through the surface (`SmCrvOnSurf::ApproximateLength`
@@ -6724,4 +6724,4 @@ pub fn calc_sector_angle(k: &Kernel, b: &mut Brep, eu: EdgeuseId, parameter: f64
 #[cfg(test)]
 #[path = "p3_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0006, patch 0010, T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0006, patch 0010, patch 0047, T1.

@@ -1238,8 +1238,8 @@ pub fn make_faces_with_curves(
                 )?;
                 for ll in 0..sols.len() {
                     if let Some(s) = sols.get_mut(ll) {
-                        s.objects[0] = Some(LoopObject::Curve(iso_key));
-                        s.objects[1] = Some(LoopObject::Curve(loop_key));
+                        s.objects[0] = iso_key.object();
+                        s.objects[1] = loop_key.object();
                     }
                 }
                 ci.solutions.append(&sols);
@@ -1263,7 +1263,7 @@ pub fn make_faces_with_curves(
             };
             jj += 1;
             // Skip unexpected NULL pLoopCrvs (SE(SM_ERR): status only)
-            let Some(LoopObject::Curve(loop_key)) = sol.objects[1] else {
+            let Some(loop_key) = sol.objects[1].and_then(CurveKey::of) else {
                 continue;
             };
             let loop_crv = store
@@ -1292,7 +1292,7 @@ pub fn make_faces_with_curves(
 
                 // add new Solution for the new curve to SolArray
                 let mut new_sol = sol;
-                new_sol.objects[1] = Some(LoopObject::Curve(new_key));
+                new_sol.objects[1] = new_key.object();
                 if let Some(c) = crv_ints.get_mut(ci_index) {
                     c.solutions.insert_at(jj, &new_sol, 1);
                 }
@@ -1359,10 +1359,10 @@ pub fn make_faces_with_curves(
                 let crv_param2 = sol2.start.parameters[1];
 
                 // skip tangent intersections
-                let Some(LoopObject::Curve(lc1)) = sol1.objects[1] else {
+                let Some(lc1) = sol1.objects[1].and_then(CurveKey::of) else {
                     break 'pair;
                 };
-                let Some(LoopObject::Curve(lc2)) = sol2.objects[1] else {
+                let Some(lc2) = sol2.objects[1].and_then(CurveKey::of) else {
                     break 'pair;
                 };
                 if loops.is_same_side_intersection(
@@ -1953,4 +1953,4 @@ fn map_curve_tol_to_1d(k: &Kernel, curve: &Curve, tol_3d: f64, param: f64) -> Re
 #[cfg(test)]
 #[path = "p8_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0047, T1.

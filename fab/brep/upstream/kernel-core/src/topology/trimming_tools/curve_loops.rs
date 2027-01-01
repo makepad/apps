@@ -49,7 +49,7 @@ use crate::error::{Result, SolidError, SM_ERR_INVALID_INPUT};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
-use crate::geom::solution_array::{ObjectKind, ParameterDomains, SolutionArray, SolutionObject};
+use crate::geom::solution_array::{Named, ObjRef, ParameterDomains, SolutionArray, SolutionObject};
 use crate::geom::tol;
 use crate::kernel::Kernel;
 use crate::math::Point3;
@@ -69,20 +69,20 @@ pub const NO_INDEX: usize = 9999;
 pub struct CurveKey(pub usize);
 
 /// An object a loop/iso-curve intersection solution refers to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LoopObject {
-    /// A curve of the store.
-    Curve(CurveKey),
-    /// Any other object, by kind.
-    Other(ObjectKind),
-}
+pub type LoopObject = ObjRef;
 
-impl SolutionObject for LoopObject {
-    fn kind(&self) -> ObjectKind {
-        match self {
-            Self::Curve(_) => ObjectKind::Curve,
-            Self::Other(k) => *k,
-        }
+impl CurveKey {
+    /// The handle of this curve of the store (`None` past the numbers a handle takes).
+    #[must_use]
+    pub fn object(self) -> Option<LoopObject> {
+        let id = u32::try_from(self.0).ok()?;
+        Some(ObjRef::of(0, Named::Curve, id))
+    }
+
+    /// The curve of the store `object` names.
+    #[must_use]
+    pub fn of(object: LoopObject) -> Option<Self> {
+        (object.named() == Named::Curve).then_some(Self(object.id() as usize))
     }
 }
 
@@ -94,9 +94,9 @@ pub struct StoreDomains<'a>(pub &'a [Curve]);
 
 impl ParameterDomains<LoopObject> for StoreDomains<'_> {
     fn natural_interval(&self, curve: &LoopObject) -> Option<Extent1d> {
-        match curve {
-            LoopObject::Curve(key) => self.0.get(key.0).map(Curve::natural_interval),
-            LoopObject::Other(_) => curve.natural_interval(),
+        match CurveKey::of(*curve) {
+            Some(key) => self.0.get(key.0).map(Curve::natural_interval),
+            None => curve.natural_interval(),
         }
     }
 }
@@ -881,7 +881,7 @@ impl CurveLoops {
                     continue;
                 };
                 // This is the loop curve (SM_CAST_PTR: NULL unless a curve).
-                if sol.objects[1] != Some(LoopObject::Curve(orig)) {
+                if sol.objects[1].and_then(CurveKey::of) != Some(orig) {
                     continue;
                 }
                 let param = sol.start.parameters[1];
@@ -896,7 +896,7 @@ impl CurveLoops {
                 if !dom_orig.contains_value(param, param_tol)
                     && dom_new.contains_value(param, param_tol)
                 {
-                    sol.objects[1] = Some(LoopObject::Curve(new));
+                    sol.objects[1] = new.object();
                 }
             }
         }
@@ -907,4 +907,4 @@ impl CurveLoops {
 #[cfg(test)]
 #[path = "curve_loops_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0047, T1.

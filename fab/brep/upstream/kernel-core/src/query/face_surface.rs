@@ -16,7 +16,7 @@
 use crate::error::query::QueryFailure;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
-use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
+use crate::geom::solution_array::SolutionType;
 use crate::nurbs::knots::Side;
 use crate::query::brep::BrepFaceServices;
 use crate::surface::extend::Continuity;
@@ -86,17 +86,7 @@ pub struct FaceLineHit {
 
 /// The face surface a line solve names ([`face_line_hits`]): its natural (u, v) domain, the one
 /// thing the solve reads of it.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct LineSurface(Extent2d);
-
-impl SolutionObject for LineSurface {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Surface
-    }
-    fn natural_uv_domain(&self) -> Option<Extent2d> {
-        Some(self.0)
-    }
-}
+use crate::geom::solution_array::OperandObject as LineSurface;
 
 /// Where the whole line through `through` along `direction` (both ways, any length but not
 /// none) meets face `id` within its trim, ordered along the line: the face's line intersection
@@ -123,7 +113,7 @@ pub fn face_line_hits(
     let (o, d) = (line.origin(), line.direction());
     let surface = face::surface(brep, id)?
         .ok_or_else(|| SolidError::invalid_input(OP, "a face without a surface"))?;
-    let handle = LineSurface(surface.natural_uv_domain_with_nurb(k)?);
+    let handle = LineSurface::Surface(0, surface.natural_uv_domain_with_nurb(k)?);
     let domain = face::uv_domain(brep, id)?;
     let tolerance = face::tolerance(brep, id)?;
     let solutions = face::p4::global_line_intersect(
@@ -276,4 +266,4 @@ fn surface_foot(
 #[cfg(test)]
 #[path = "face_surface_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, T1.

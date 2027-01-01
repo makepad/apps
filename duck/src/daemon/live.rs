@@ -7,6 +7,7 @@
 //!
 //! The socket never blocks, and looking the robot up and connecting, which do, have a thread of their
 //! own. So a stop and the end of the link are seen within a few ms, whatever the network does.
+use super::tof::HEAD_LINK;
 use super::Ends;
 use crate::link::{hear, kind, FrameReader, Heard, LinkError, Message, Outbox, RobotState, WireMode};
 use crate::stream::video_router::{stamp_from, Arrived};
@@ -569,7 +570,7 @@ impl Link {
                         _ => {}
                     }
                 }
-                Message::Tof(frame) => self.snapshot.set_tof(&frame),
+                Message::Tof(frame) => self.snapshot.set_tof(&frame, self.snapshot.link_poses[HEAD_LINK]),
                 Message::Nfc(tag) => self.snapshot.nfc_tag_id = tag,
                 Message::Video(mut frame) => {
                     answers.pictures = answers.pictures.saturating_add(1);

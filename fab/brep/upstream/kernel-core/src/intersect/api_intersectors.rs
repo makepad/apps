@@ -112,14 +112,7 @@ const ANGLE_TOLERANCE_DEG: f64 = 20.0;
 
 /// The solution object of the unnamed curve solves here (their solutions name no
 /// object).
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Unnamed;
-
-impl SolutionObject for Unnamed {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Other
-    }
-}
+use crate::surface::surface::p4::NoObject as Unnamed;
 
 /// The outputs of [`intersect_curves`], one entry per solution.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -1502,4 +1495,4 @@ pub fn intersect_brep_with_plane(
 #[cfg(test)]
 #[path = "api_intersectors_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, T1.

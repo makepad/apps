@@ -125,17 +125,7 @@ pub struct SurfaceClosestPoint {
     pub uvs: Vec<Point2>,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-struct CurveHandle(u8, Option<Extent1d>);
-impl SolutionObject for CurveHandle {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Curve
-    }
-    fn natural_interval(&self) -> Option<Extent1d> {
-        self.1
-    }
-}
-
+use crate::geom::solution_array::ObjRef as CurveHandle;
 fn curve_solutions(
     k: &Kernel,
     curve: &Curve,
@@ -150,8 +140,8 @@ fn curve_solutions(
         crate::geom::tol::ZONE_TOL_3D,
         requested,
         &GlobalPointSolveOptions {
-            handle: Some(CurveHandle(0, Some(curve.natural_interval()))),
-            analytic_handle: Some(CurveHandle(1, None)),
+            handle: Some(CurveHandle::curve(0, curve.natural_interval())),
+            analytic_handle: Some(CurveHandle::plain(ObjectKind::Curve, 1)),
             ..GlobalPointSolveOptions::default()
         },
     )
@@ -3471,4 +3461,4 @@ fn surface_bound(k: &Kernel, surface: &Surface, p: Point3, uv: Point2) -> Result
 #[cfg(test)]
 #[path = "api_queries_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, T1.

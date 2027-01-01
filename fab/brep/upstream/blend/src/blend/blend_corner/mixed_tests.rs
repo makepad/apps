@@ -1,5 +1,6 @@
 
     use super::*;
+    use crate::geom::extent1d::Extent1d;
     use crate::nurbs::nurbs_crv::allocate_nurb_curve;
 
     /// Solvers the Mixed entry points below never reach: they refuse the corner first.

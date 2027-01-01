@@ -145,9 +145,9 @@ pub struct InvPoints {
     pub gaps: Vec<f64>,
 }
 
-/// The solution handle of the inverse point maps, whose solutions never leave them.
+/// The solution handle of the volume point solves whose solutions never leave their caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct NoHandle;
+pub(crate) struct NoHandle;
 
 impl SolutionObject for NoHandle {
     fn kind(&self) -> ObjectKind {
@@ -1714,4 +1714,4 @@ fn read_map_type(db: &mut DatabaseReader) -> Result<i64> {
 #[cfg(test)]
 #[path = "p2_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, T1.

@@ -238,7 +238,7 @@ use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::geom_utility::p1::line_line_closest_point;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
-use crate::geom::solution_array::{ObjectKind, SolutionArray, SolutionObject};
+use crate::geom::solution_array::{ObjRef, ObjectKind, SolutionArray, SolutionObject};
 use crate::geom::tol::{approx_tol3d, zone_tol3d, USE_DEFAULT};
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::intersect::curve_class::p1::CurveClassification;
@@ -2844,6 +2844,9 @@ impl SolutionObject for SurfaceHandle<'_> {
 /// curve (`ivl` of the handle for it is the curve's own). That holds only if the curve
 /// cache's analytic replacement keeps the B-spline's parameterisation; upstream reads the
 /// replacement's own `GetNaturalInterval()`.
+///
+/// The solves here name their curves by its [`ObjRef`], the handle type the other private
+/// solves share, so that no solver is compiled for this one alone.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CurveObjectHandle {
     /// Which object of the solve this is.
@@ -2859,6 +2862,12 @@ impl SolutionObject for CurveObjectHandle {
 
     fn natural_interval(&self) -> Option<Extent1d> {
         Some(self.ivl)
+    }
+}
+
+impl From<CurveObjectHandle> for ObjRef {
+    fn from(handle: CurveObjectHandle) -> Self {
+        Self::curve(u32::from(handle.id), handle.ivl)
     }
 }
 
@@ -4800,4 +4809,4 @@ const REBUILT_RAIL_NO_CURVE: &str = "the rebuilt rail has no curve, though its i
 #[cfg(test)]
 #[path = "p1_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0038, T1.

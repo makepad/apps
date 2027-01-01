@@ -168,7 +168,6 @@ use crate::error::{Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
-use crate::geom::solution_array::{ObjectKind, SolutionObject};
 use crate::geom::tol::{xsect_tol3d, zone_tol3d, ScaledZero};
 use crate::intersect::curve_class::p3::curve_runs_along;
 use crate::intersect::curve_class::p6::MergeContext;
@@ -569,18 +568,7 @@ pub trait ProtoBrep<O>: ProtoGeometry<O> + ProtoTopology<O> {
 
 /// The handle the curve point solves name (only the solution count and values are
 /// used).
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct CurveHandle(Extent1d);
-
-impl SolutionObject for CurveHandle {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Curve
-    }
-
-    fn natural_interval(&self) -> Option<Extent1d> {
-        Some(self.0)
-    }
-}
+use crate::geom::solution_array::ObjRef as CurveHandle;
 
 /// A dereference of a null pointer or a deleted object upstream, or a read of an
 /// uninitialised value (undefined behaviour).
@@ -876,7 +864,7 @@ fn edge_point_solve<O: ClassObject>(
     let crv = curve_of(brep, Some(curve))?;
     let opts = GlobalPointSolveOptions {
         target_distance: Some(tol),
-        handle: Some(CurveHandle(crv.natural_interval())),
+        handle: Some(CurveHandle::curve(0, crv.natural_interval())),
         ..GlobalPointSolveOptions::default()
     };
     let sols = ignore_soft(crv.global_point_solve(
@@ -5056,4 +5044,4 @@ fn flush_faces<O: Copy>(
 #[cfg(test)]
 #[path = "p2_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, T1.

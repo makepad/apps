@@ -25,11 +25,9 @@ use crate::curve::curve::{Curve, CurveKind};
 use crate::error::primitive::PrimitiveFailure;
 use crate::error::{ignore_status, Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
-use crate::geom::extent1d::Extent1d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::geom_utility::p2::ContinuityType;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
-use crate::geom::solution_array::{ObjectKind, SolutionObject};
 use crate::geom::tol::ZONE_TOL_3D;
 use crate::kernel::Kernel;
 use crate::math::{Vec3, EFF_ZERO_SQRT};
@@ -103,17 +101,7 @@ pub(in crate::primitive::primitive_creation) fn bspline_with_nurb(
     }))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct GeometryHandle(pub Extent1d);
-impl SolutionObject for GeometryHandle {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Curve
-    }
-    fn natural_interval(&self) -> Option<Extent1d> {
-        Some(self.0)
-    }
-}
-
+pub(super) use crate::geom::solution_array::ObjRef as GeometryHandle;
 /// The copied curves and inverse placements consumed by sweep construction.
 #[derive(Debug)]
 pub struct PreparedCurveSweep {
@@ -180,8 +168,8 @@ fn scaling(
     // Keep its virtual natural interval, point solve and point evaluation.
     let ri = reference.natural_interval();
     let options = GlobalPointSolveOptions {
-        handle: Some(GeometryHandle(ri)),
-        analytic_handle: Some(GeometryHandle(ri)),
+        handle: Some(GeometryHandle::curve(0, ri)),
+        analytic_handle: Some(GeometryHandle::curve(0, ri)),
         ..Default::default()
     };
     let distance = |point: Vec3| -> Result<f64> {
@@ -392,4 +380,4 @@ pub fn prepare_curve_sweep(
 #[cfg(test)]
 #[path = "geometry_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, T1.

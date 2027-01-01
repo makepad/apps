@@ -118,7 +118,7 @@ use crate::blend::fillet_section::interval::{round_down, round_up};
 use crate::error::{Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::object;
-use crate::geom::tree::NodeId;
+use crate::geom::tree::{NodeId, TreeNode};
 use crate::limits::try_reserve_total;
 use crate::math::{max3, Point3, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQRT};
 
@@ -545,6 +545,63 @@ pub struct OwnDomains;
 
 impl<O: SolutionObject> ParameterDomains<O> for OwnDomains {}
 
+/// The handle of an object a solve only tells apart from its other operands: its kind,
+/// a number, and a curve's natural interval. One type for every private solve, so the
+/// generic solvers are compiled once for all of them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ObjRef {
+    interval: Extent1d,
+    id: u32,
+    kind: ObjectKind,
+    has_interval: bool,
+}
+
+const _: () = assert!(size_of::<ObjRef>() <= 24);
+// A solution carries MAX_TREES handles and a tree node one: a solve that names nothing
+// takes the zero-sized `surface::surface::p4::NoObject`, whose records are asserted there.
+const _: () = assert!(size_of::<Solution<ObjRef>>() <= 448);
+const _: () = assert!(size_of::<TreeNode<ObjRef>>() <= 176);
+
+impl ObjRef {
+    /// Curve `id` with its natural interval.
+    #[must_use]
+    pub const fn curve(id: u32, interval: Extent1d) -> Self {
+        Self {
+            interval,
+            id,
+            kind: ObjectKind::Curve,
+            has_interval: true,
+        }
+    }
+
+    /// Object `id` of `kind`, whose parameter range the solve cannot read.
+    #[must_use]
+    pub const fn plain(kind: ObjectKind, id: u32) -> Self {
+        Self {
+            interval: Extent1d::from_raw(0.0, 0.0),
+            id,
+            kind,
+            has_interval: false,
+        }
+    }
+
+    /// The number the solve gave the object.
+    #[must_use]
+    pub const fn id(&self) -> u32 {
+        self.id
+    }
+}
+
+impl SolutionObject for ObjRef {
+    fn kind(&self) -> ObjectKind {
+        self.kind
+    }
+
+    fn natural_interval(&self) -> Option<Extent1d> {
+        self.has_interval.then_some(self.interval)
+    }
+}
+
 /// The solution object a solve names internally when its caller gives no handle
 /// (`None`): upstream's solutions always name the solve's operands (`this` curve or
 /// surface, the other curve, ...), and `IdenticalSolutions` / `IsEqual` merge
@@ -554,7 +611,7 @@ impl<O: SolutionObject> ParameterDomains<O> for OwnDomains {}
 /// caller gets the solutions back without objects
 /// ([`SolutionArray::without_objects`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum OperandObject {
+pub enum OperandObject {
     /// A curve operand and its natural interval.
     Curve(u8, Extent1d),
     /// A surface operand and its natural UV domain.
@@ -1827,6 +1884,33 @@ impl<O: SolutionObject> SolutionArray<O> {
         out
     }
 
+    /// The solutions with every object replaced by `name` of it.
+    pub(crate) fn map_objects<P: SolutionObject>(
+        self,
+        name: impl Fn(O) -> P,
+    ) -> SolutionArray<P> {
+        SolutionArray {
+            data: self
+                .data
+                .into_iter()
+                .map(|s| Solution {
+                    solution_type: s.solution_type,
+                    num_variables: s.num_variables,
+                    start: s.start,
+                    end: s.end,
+                    num_objects: s.num_objects,
+                    objects: s.objects.map(|o| o.map(&name)),
+                    nodes: s.nodes,
+                    contact: s.contact,
+                    unique: s.unique,
+                    shared_contact: s.shared_contact,
+                    limit_root: s.limit_root,
+                })
+                .collect(),
+            side_record: self.side_record,
+        }
+    }
+
     /// Appends `solution`; returns its index (`Add`).
     pub fn add(&mut self, solution: &Solution<O>) -> usize {
         let index = self.data.len();
@@ -2087,4 +2171,4 @@ fn bad_index(operation: &'static str) -> SolidError {
 #[cfg(test)]
 #[path = "solution_array_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, T1.

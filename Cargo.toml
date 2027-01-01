@@ -241,6 +241,8 @@ makepad-code                = { path = "code/cli", optional = true }
 makepad-app-deskhost        = { path = "deskhost", optional = true }
 makepad-app-desklink        = { path = "desklink", optional = true }
 makepad-app-duck            = { path = "duck", optional = true }
+makepad-app-duck-remote     = { path = "duck/remote", optional = true }
+makepad-duck-remote-proto   = { path = "duck/remote/proto" }
 makepad-app-fabric          = { path = "fabric", optional = true }
 makepad-app-files           = { path = "files" }
 makepad-app-finance         = { path = "finance" }

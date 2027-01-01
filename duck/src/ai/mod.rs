@@ -1195,6 +1195,13 @@ impl Brain {
         }
     }
 
+    /// What the duck says to `question`, as far as it got. `None` once something else was asked.
+    pub fn answer_to(&self, question: &str) -> Option<&str> {
+        let asked = self.log.lines.iter().rposition(|(who, _)| *who == Who::Operator)?;
+        let says = self.log.lines[asked + 1..].iter().rfind(|(who, _)| *who == Who::Duck);
+        (self.log.lines[asked].1.trim() == question).then(|| says.map_or("", |(_, text)| text.trim()))
+    }
+
     /// Writes the conversation if it changed since the last time, and tells whether it did.
     pub fn take_log(&mut self, out: &mut String) -> bool {
         if !std::mem::take(&mut self.log.changed) {

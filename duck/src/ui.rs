@@ -25,6 +25,16 @@ script_mod! {
         draw_text +: {color: #xb8c9ca text_style: theme.font_regular{font_size: 11}}
         draw_text_selected +: {color: #xeff7ef text_style: theme.font_bold{font_size: 11}}
     }
+    // What one control of the game controller does.
+    let Bind = Row{
+        width: 234 height: 24
+        key := RoundedView{
+            width: 84 height: 20 align: Center
+            draw_bg +: {color: #x2c3d44 border_radius: 5.0}
+            name := Label{height: Fit padding: 0. margin: 0. draw_text +: {color: #xe4f3f4 text_style: theme.font_bold{font_size: 9}}}
+        }
+        does := Info{width: Fill max_lines: 1 text_overflow: Ellipsis draw_text +: {text_style.font_size: 10}}
+    }
     let Pose = SliderFlat{
         width: Fill height: 32 min: -30 max: 30 step: 0.5 precision: 1 default: 0.
         draw_bg +: {handle_color: #x86c5c0 handle_color_hover: #xb3e3d9 handle_color_drag: #xc3f1dc}
@@ -65,6 +75,7 @@ script_mod! {
                             Caption{text: "Mind"}
                             mind := Tabs{options: ["Local AI Hub" "Local 26B Deep" "Embodied Agent"]}
                             vitals := Info{width: Fit}
+                            web_open := Action{text: "Remote"}
                         }
                     }
                     Rule{}
@@ -164,9 +175,39 @@ script_mod! {
                                     }
                                 }}
                             }
+                            pad_card := RectView{
+                                visible: false width: Fill height: Fit flow: Flow.Right{wrap: true} align: Align{y: 0.5} spacing: 6
+                                padding: Inset{left: 18 right: 14 top: 8 bottom: 8} draw_bg.color: #x162025
+                                Bind{key.name.text: "Left stick" does.text: "Walk and side-step"}
+                                Bind{key.name.text: "Right stick" does.text: "Turn, look up and down"}
+                                Bind{key.name.text: "LB + sticks" does.text: "Head: look, tilt, height"}
+                                Bind{key.name.text: "L2 / R2" does.text: "Tilt the head"}
+                                Bind{key.name.text: "A / Cross" does.text: "Stand, or get up"}
+                                Bind{key.name.text: "B / Circle" does.text: "Stop, or sit and stand"}
+                                Bind{key.name.text: "X / Square" does.text: "Play the emote"}
+                                Bind{key.name.text: "Y / Triangle" does.text: "Hold to talk"}
+                                Bind{key.name.text: "RB" does.text: "Quack"}
+                                Bind{key.name.text: "D-pad ↑" does.text: "Speed, three gears"}
+                                Bind{key.name.text: "D-pad ↓" does.text: "Idle life on and off"}
+                                Bind{key.name.text: "D-pad ← →" does.text: "Other emotes"}
+                                Bind{key.name.text: "LB + ↑" does.text: "Centre the pose"}
+                                Bind{key.name.text: "LB + ←" does.text: "Home lights on and off"}
+                                Bind{key.name.text: "LB + →" does.text: "Next lamp colour"}
+                                Bind{key.name.text: "Start" does.text: "Relax, stand, reset"}
+                                Bind{key.name.text: "Select + Start" does.text: "E-STOP (Home, L3+R3)"}
+                            }
                             View{
-                                width: Fill height: 28 align: Align{y: 0.5} padding: Inset{left: 14 right: 14}
+                                width: Fill height: Fit spacing: 12 align: Align{y: 0.5} padding: Inset{left: 14 right: 8 top: 2 bottom: 2}
                                 notice := Info{}
+                                View{
+                                    width: 172 height: 28 flow: Overlay align: Align{y: 0.5}
+                                    pad_open := Action{
+                                        width: Fill height: 28 text: "No controller" align: Align{x: 0. y: 0.5} padding: Inset{left: 76 right: 8}
+                                        draw_bg +: {color: #x10181c color_hover: #x1a272c color_down: #x0c1215 color_active: #x24393d border_radius: 14.0}
+                                        draw_text +: {text_style.font_size: 10}
+                                    }
+                                    pad_sticks := DuckPadSticks{margin: Inset{left: 10}}
+                                }
                             }
                         }
                         RectView{width: 1 height: Fill draw_bg.color: #x394349}
@@ -319,6 +360,7 @@ script_mod! {
                             }
                         }
                     }
+                    web_sheet := DuckRemoteSheet{}
                 }
             }
             projector_window := Window{

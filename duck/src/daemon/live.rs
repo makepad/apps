@@ -83,6 +83,10 @@ const PROBE_EVERY: Duration = Duration::from_millis(100);
 /// Over UDP the robot hears something at least this often, and a stop that it has not confirmed.
 const KEEP_ALIVE: Duration = Duration::from_millis(70);
 const ESTOP_AGAIN: Duration = Duration::from_millis(60);
+/// Over UDP the word for the microphone is said again this often while the robot does not do what it says.
+const LISTEN_AGAIN: Duration = Duration::from_millis(500);
+/// A microphone from which nothing came for this long is closed. What is still on its way takes less.
+const MIC_RESTS: Duration = Duration::from_millis(250);
 /// How many times the last word is said over UDP, and the time between them.
 const LAST_WORDS: usize = 3;
 const LAST_WORDS_APART: Duration = Duration::from_millis(15);
@@ -574,6 +578,9 @@ struct Going {
     listens: bool,
     /// What the word for the microphone says that is on its way. A stop can take that back.
     opens: bool,
+    /// When that word was last given, and whether the link may lose it.
+    listen_at: Option<Instant>,
+    is_udp: bool,
 }
 
 /// What the robot is given to say on one connection.
@@ -914,6 +921,8 @@ struct Link {
     inits: u32,
     /// When the robot last told its state on this connection.
     state_at: Option<Instant>,
+    /// When sound of its microphone last came on this connection, wanted or not.
+    mic_at: Option<Instant>,
     /// For each lamp command that the robot may still refuse, oldest first: the colour before it, and
     /// when it was asked for. A refusal does not say which one it means, so it counts for the newest.
     lamps: Vec<([u8; 3], Instant)>,
@@ -973,7 +982,7 @@ impl Lifts {
 
 impl Link {
     fn new(ends: Ends, video: SyncSender<Seen>, films: Arc<AtomicBool>) -> Self {
-        Self { ends, twin: Twin::new(), snapshot: DuckSnapshot::new(DuckSource::LiveLink), video, films, film: Film::default(), owes_gone: false, streams: false, began: Instant::now(), stop: Stop::None, inits: 0, state_at: None, lamps: Vec::new(), is_mute: false, is_deaf: false, lifts: Lifts::default() }
+        Self { ends, twin: Twin::new(), snapshot: DuckSnapshot::new(DuckSource::LiveLink), video, films, film: Film::default(), owes_gone: false, streams: false, began: Instant::now(), stop: Stop::None, inits: 0, state_at: None, mic_at: None, lamps: Vec::new(), is_mute: false, is_deaf: false, lifts: Lifts::default() }
     }
 
     fn publish(&mut self) {
@@ -1137,13 +1146,22 @@ impl Link {
         }
     }
 
+    /// Whether the robot has had time to open its microphone, or to close it, and did not. The word may have been
+    /// lost, or the robot closed the microphone by itself. To say it again changes nothing for one that obeyed.
+    fn ignores_listen(&self, going: &Going, listens: bool) -> bool {
+        let came_within = |time| self.mic_at.is_some_and(|at| at.elapsed() < time);
+        self.snapshot.connected && self.snapshot.has_mic
+            && going.listen_at.is_none_or(|at| at.elapsed() >= LISTEN_AGAIN)
+            && if listens { !came_within(LISTEN_AGAIN) } else { came_within(MIC_RESTS) }
+    }
+
     /// Opens or closes the robot's microphone when that is wanted. Call it while nothing waits in the socket.
     fn listen(&mut self, going: &mut Going) {
         // While the robot is silent nobody knows what it has, but one that was opened is open still.
         let has_mic = self.snapshot.has_mic || going.listens && !self.snapshot.connected;
         let listens = has_mic && self.ends.control.listens.load(Ordering::Acquire);
-        if listens != going.listens {
-            going.opens = listens;
+        if listens != going.listens || going.is_udp && self.ignores_listen(going, listens) {
+            (going.opens, going.listen_at) = (listens, Some(Instant::now()));
             going.out.push(&Message::Listen(listens));
         }
         if !listens && self.snapshot.mic_channels != 0 {
@@ -1266,7 +1284,7 @@ impl Link {
     /// One connection, from its first byte to its end, and what to say about that end.
     fn session(&mut self, mut stream: Transport) -> Notice {
         self.ends.forget_commands();
-        (self.state_at, self.inits) = (None, 0);
+        (self.state_at, self.mic_at, self.inits) = (None, None, 0);
         // What an earlier connection was asked for is not refused on this one.
         self.lamps.clear();
         self.lifts.0.clear();
@@ -1275,7 +1293,7 @@ impl Link {
         while self.ends.speech.pop().is_some() {}
         let mut reader = FrameReader::default();
         let mut input = vec![0; 64 * 1024];
-        let mut going = Going::default();
+        let mut going = Going { is_udp: matches!(stream, Transport::Udp(_)), ..Going::default() };
         going.voice.hushes = self.ends.control.hushes.load(Ordering::Acquire);
         let began = Instant::now();
         let notice = loop {
@@ -1398,6 +1416,9 @@ impl Link {
         let (mut news, mut answers) = (false, Answers::default());
         while let Some(message) = reader.next()? {
             news = true;
+            if matches!(message, Message::Mic16k(_) | Message::Mic { .. }) {
+                self.mic_at = Some(Instant::now());
+            }
             match message {
                 Message::State(state) => {
                     // It may be back before anybody saw that it was silent.
@@ -1409,7 +1430,7 @@ impl Link {
                         self.snapshot.session = self.snapshot.session.wrapping_add(1).max(1);
                         self.snapshot.forget_tof();
                     }
-                    if matches!(self.snapshot.notice, Notice::Connecting | Notice::NoState) {
+                    if matches!(self.snapshot.notice, Notice::Connecting | Notice::CannotReach | Notice::LinkLost | Notice::NoState) {
                         self.snapshot.notice = Notice::None;
                     }
                     take_state(&state, self.began.elapsed().as_micros() as u64, &mut self.twin, &mut self.snapshot);
@@ -2077,6 +2098,54 @@ mod tests {
         link.send(&mut going, &mut socket).unwrap();
         tell(&mut link, pairs());
         assert_eq!((took(&mut socket), worker.latest().mic_channels, worker.take_feed().is_none()), (vec![Message::Listen(false)], 0, true));
+    }
+
+    #[test]
+    fn a_word_for_the_microphone_that_got_lost_is_said_again_over_udp_alone() {
+        for is_udp in [true, false] {
+            let (worker, mut link, mut going, mut socket) = linked(usize::MAX);
+            going.is_udp = is_udp;
+            tell(&mut link, Message::State(RobotState { offers_mic: true, ..standing() }));
+            let mut say = |link: &mut Link, going: &mut Going| {
+                (0..3).for_each(|_| _ = link.send(going, &mut socket).unwrap());
+                took(&mut socket)
+            };
+            let again = |on| if is_udp { vec![Message::Listen(on)] } else { vec![] };
+            let ago = |time| Instant::now().checked_sub(time);
+            worker.listen(true);
+            assert_eq!(say(&mut link, &mut going), [Message::Listen(true)], "once at first");
+            // Nothing comes.
+            going.listen_at = ago(LISTEN_AGAIN);
+            assert_eq!(say(&mut link, &mut going), again(true));
+            // It hears, until it closes the microphone by itself.
+            going.listen_at = ago(LISTEN_AGAIN);
+            tell(&mut link, Message::Mic16k(vec![1; 16]));
+            assert_eq!(say(&mut link, &mut going), []);
+            link.mic_at = ago(LISTEN_AGAIN);
+            assert_eq!(say(&mut link, &mut going), again(true));
+
+            worker.listen(false);
+            assert_eq!(say(&mut link, &mut going), [Message::Listen(false)]);
+            // Some is still on its way, and then it goes on and on.
+            tell(&mut link, Message::Mic { channels: 1, pcm: vec![1; 16] });
+            assert_eq!(say(&mut link, &mut going), []);
+            going.listen_at = ago(LISTEN_AGAIN);
+            assert_eq!(say(&mut link, &mut going), again(false));
+            // It has closed it.
+            (going.listen_at, link.mic_at) = (ago(LISTEN_AGAIN), ago(MIC_RESTS));
+            assert_eq!(say(&mut link, &mut going), []);
+        }
+    }
+
+    #[test]
+    fn a_robot_that_is_back_takes_the_word_of_the_lost_link_away() {
+        let (_worker, mut link, ..) = linked(0);
+        for (notice, then) in [(Notice::CannotReach, Notice::None), (Notice::LinkLost, Notice::None), (Notice::Connecting, Notice::None), (Notice::WrongProtocol, Notice::WrongProtocol)] {
+            link.tell(notice);
+            assert_eq!((link.snapshot.notice, link.snapshot.connected), (notice, false));
+            tell(&mut link, Message::State(standing()));
+            assert_eq!((link.snapshot.notice, link.snapshot.connected), (then, true));
+        }
     }
 
     #[test]

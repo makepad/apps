@@ -1246,6 +1246,13 @@ impl App {
             false if cfg!(target_os = "macos") => "Mac speaker",
             false => "Computer speaker",
         });
+        if self.ai.ears.mic != Mic::Off {
+            words.push_str(match self.ai.ears.hears_through_robot() {
+                true => " · Robot mic",
+                false if cfg!(target_os = "macos") => " · Mac mic",
+                false => " · Computer mic",
+            });
+        }
         self.ui.label(cx, ids!(ai_voice_from)).set_text(cx, &words);
         self.words = words;
     }
@@ -1509,7 +1516,7 @@ impl App {
         });
         self.ai.viewer = if self.source == DuckSource::Sim { self.scene(cx, |_, scene| scene.viewer()).flatten() } else { None };
         if let Some(link) = &self.link {
-            link.listen(self.source == DuckSource::LiveLink && (self.listens || self.ai.ears.mic == Mic::Open));
+            link.listen(self.source == DuckSource::LiveLink && (self.listens || self.ai.ears.mic != Mic::Off));
         }
         self.run_pad(cx, now);
         self.drive(now);

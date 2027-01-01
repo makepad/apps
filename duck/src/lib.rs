@@ -17,6 +17,7 @@ mod daemon;
 mod duck_model;
 mod duck_stage;
 mod embodied;
+mod gamepad;
 mod gauges;
 mod home;
 mod link;
@@ -165,6 +166,8 @@ struct Hands {
     /// On the keyboard, and under a finger.
     keys: u8,
     pads: u8,
+    /// What a game controller asks for, m/s and rad/s. A held key goes before it.
+    stick: [f32; 3],
     /// The duck was told to drive, and not yet to stand still.
     drives: bool,
     due: f64,
@@ -177,8 +180,18 @@ impl Hands {
         self.keys | self.pads
     }
 
+    /// The operator drives, with whatever it is.
+    fn is_driving(&self) -> bool {
+        self.held() != 0 || self.stick != [0.; 3]
+    }
+
+    fn let_go(&mut self) {
+        (self.keys, self.pads, self.stick) = (0, 0, [0.; 3]);
+    }
+
     fn clear(&mut self) {
-        (self.keys, self.pads, self.drives) = (0, 0, false);
+        self.let_go();
+        self.drives = false;
     }
 
     /// Another robot is linked, or none: its sessions count anew, and no robot answers in session 0.
@@ -199,10 +212,9 @@ impl Hands {
         true
     }
 
-    /// What to tell the duck now: the held keys again and again, and to stand still once after them.
+    /// What to tell the duck now: the held keys or the stick again and again, and to stand still once after them.
     fn drive(&mut self, now: f64, source: DuckSource) -> Option<Stick> {
-        let held = self.held();
-        if held == 0 {
+        if !self.is_driving() {
             self.due = 0.;
             return std::mem::take(&mut self.drives).then(|| Stick::now([0.; 3], self.session));
         }
@@ -210,7 +222,8 @@ impl Hands {
             return None;
         }
         (self.drives, self.due) = (true, now + DRIVE_EVERY);
-        Some(Stick::now(drive_of(held, source), self.session))
+        let speeds = if self.held() != 0 { drive_of(self.held(), source) } else { self.stick };
+        Some(Stick::now(speeds, self.session))
     }
 }
 
@@ -482,6 +495,7 @@ pub struct App {
     #[rust(models_dir())] models: PathBuf,
     #[rust] voice: Option<Voice>,
     #[rust] hands: Hands,
+    #[rust] pad: gamepad::Pad,
     #[rust] host: String,
     /// The robot that was left while an emergency stop was on, and how far that had come.
     #[rust] left_stopped: Option<(String, OperatorStop)>,
@@ -803,6 +817,12 @@ impl App {
         let mut acts = std::mem::take(&mut self.ai.acts);
         for act in acts.drain(..) {
             match act {
+                // The controller holds the head: what the duck wants to do with it is where that begins.
+                Act::Send(command) if self.pad.holds(command) => {
+                    if !idles {
+                        self.show_pose(cx, command);
+                    }
+                }
                 Act::Send(command) if idles => self.pass(command),
                 Act::Send(command) => {
                     self.send(command);
@@ -840,7 +860,7 @@ impl App {
             duck,
             stopped,
             paused: self.source == DuckSource::Sim && SPEEDS[self.speed] == SimSpeed::Paused,
-            hands: self.hands.held() != 0,
+            hands: self.hands.is_driving(),
             sees: self.ai.sees,
             mute: None,
             docked: self.ai.companion.is_docked(),
@@ -1118,7 +1138,7 @@ impl App {
     }
 
     fn release_keys(&mut self) {
-        (self.hands.keys, self.hands.pads) = (0, 0);
+        self.hands.let_go();
         self.drive(f64::INFINITY);
     }
 
@@ -1269,9 +1289,33 @@ impl App {
             _ => UiCmd::Beak(value[7] / 100.),
         };
         self.send(command);
-        // Its own life goes on from there, a little later.
-        self.ai.companion.heed(&Act::Send(command), self.shown.is_stock_body);
+        self.rest_at(command);
+    }
+
+    /// The operator has posed the duck so: its own life goes on from there, a little later.
+    fn rest_at(&mut self, pose: UiCmd) {
+        self.ai.companion.heed(&Act::Send(pose), self.shown.is_stock_body);
         self.ai.companion.hold_idle(self.clock.elapsed().as_secs_f64());
+    }
+
+    /// The operator powers the duck, or puts it somewhere: nothing else walks it then.
+    fn take_over(&mut self, command: UiCmd) {
+        self.ai.yield_walk(self.clock.elapsed().as_secs_f64());
+        self.send(command);
+    }
+
+    fn express(&mut self, emotion: Emotion, call: Option<Call>) {
+        self.send(UiCmd::Express(emotion));
+        if let (Some(voice), Some(call)) = (&mut self.voice, call) {
+            voice.say(call);
+        }
+    }
+
+    fn quack(&mut self) {
+        self.send(UiCmd::Quack);
+        if let Some(voice) = self.voice.as_mut().filter(|_| self.source == DuckSource::Sim) {
+            voice.say(Call::Quack);
+        }
     }
 
     fn save(&mut self, cx: &mut Cx, picture: Picture) {
@@ -1312,6 +1356,7 @@ impl App {
         if let Some(link) = &self.link {
             link.listen(self.source == DuckSource::LiveLink && (self.listens || self.ai.ears.mic == Mic::Open));
         }
+        self.run_pad(cx, now);
         self.drive(now);
         self.run_home();
         self.run_ai(cx);
@@ -1503,6 +1548,7 @@ impl App {
         self.ui.button(cx, ids!(picture)).set_enabled(cx, self.saving.is_none());
         let idle = Idle::ALL.iter().position(|idle| *idle == self.may.idle[self.source as usize]).unwrap_or(0);
         self.ui.segmented_control(cx, ids!(idle)).set_selected(cx, idle);
+        self.show_pad(cx);
         self.show_mind_mode(cx);
         self.show_ai_page(cx);
         if let Some(panel) = &mut self.panel {
@@ -1559,28 +1605,25 @@ impl MatchEvent for App {
             self.ai.mouth.sample(self.voice.as_mut(), &wake);
         }
         if let Some(&(_, command)) = POWER.iter().chain(&SIM_COMMANDS).find(|(id, _)| clicked(cx, id)) {
-            if !matches!(command, UiCmd::Shove | UiCmd::DropFront | UiCmd::DropBack) {
-                self.ai.yield_walk(self.clock.elapsed().as_secs_f64());
+            if matches!(command, UiCmd::Shove | UiCmd::DropFront | UiCmd::DropBack) {
+                self.send(command);
+            } else {
+                self.take_over(command);
             }
-            self.send(command);
             if command == UiCmd::Reset {
                 self.centre(cx);
             }
         } else if let Some(&(_, skill)) = SKILLS.iter().find(|(id, _)| clicked(cx, id)) {
             self.send(UiCmd::Skill(skill));
         } else if let Some(&(_, emotion, call)) = EMOTIONS.iter().find(|(id, _, _)| clicked(cx, id)) {
-            self.send(UiCmd::Express(emotion));
-            if let (Some(voice), Some(call)) = (&mut self.voice, call) {
-                voice.say(call);
-            }
+            self.express(emotion, call);
         } else if clicked(cx, ids!(load_models)) {
             self.send(UiCmd::LoadModels);
             self.centre(cx);
         } else if clicked(cx, ids!(quack)) {
-            self.send(UiCmd::Quack);
-            if let Some(voice) = self.voice.as_mut().filter(|_| self.source == DuckSource::Sim) {
-                voice.say(Call::Quack);
-            }
+            self.quack();
+        } else if clicked(cx, ids!(pad_open)) {
+            self.pad.shows_keys = !self.pad.shows_keys;
         } else if clicked(cx, ids!(connect)) {
             if self.link.is_some() {
                 self.disconnect(cx);
@@ -1690,6 +1733,7 @@ impl AppMain for App {
         projector::holo::script_mod(vm);
         projector::view::script_mod(vm);
         scene::script_mod(vm);
+        gamepad::script_mod(vm);
         gauges::script_mod(vm);
         panel::script_mod(vm);
         ui::script_mod(vm)
@@ -1711,6 +1755,7 @@ impl AppMain for App {
                 cx.use_audio_outputs(&devices.default_output());
                 self.ai.ears.set_device(cx, devices.default_input().first().copied());
             }
+            Event::GameInputConnected(_) => self.pad.is_listed = false,
             Event::PermissionResult(result) => self.ai.ears.permission(cx, result),
             Event::Signal => {
                 self.follow_duck();

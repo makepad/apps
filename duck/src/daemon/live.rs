@@ -9,8 +9,8 @@
 //! own. So a stop and the end of the link are seen within a few ms, whatever the network does.
 use super::tof::HEAD_LINK;
 use super::Ends;
-use crate::link::{hear, kind, FrameReader, Heard, LinkError, Message, Outbox, RobotState, WireMode, HEADER};
-use crate::stream::video_router::{stamp_from, Arrived};
+use crate::link::{hear, kind, CameraPose, FrameReader, Heard, LinkError, Message, Outbox, RobotState, WireMode, HEADER};
+use crate::stream::video_router::{stamp_from, stock_camera, Arrived};
 use crate::types::{DuckSnapshot, DuckSource, FallRecoveryBadge, Feed, Notice, OperatorStop, Stick, UiCmd, DEADMAN_MS};
 use fab_microduck::alpha;
 use fab_microduck::behavior::{DuckMode, StopCause};
@@ -18,6 +18,7 @@ use fab_microduck::dynamixel::{xl330, ServoHealth};
 use fab_microduck::imu::{normalized, tilt};
 use fab_microduck::sim::{Physics, Simulator};
 use fab_microduck::JOINTS;
+use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::sync::atomic::Ordering;
@@ -309,13 +310,60 @@ struct Link {
     /// On this connection the robot said that it does not play sound, and that it hears nothing.
     is_mute: bool,
     is_deaf: bool,
-    /// How far the torso of the twin, which stands on the floor, is above where odometry has it, m.
-    lift_m: f32,
+    lifts: Lifts,
+}
+
+/// How far the torso of the twin, which stands on the floor, is above where odometry has it, m, in the robot's last
+/// states, oldest first, each with where odometry has the camera. A picture comes later than the state it was taken
+/// in, and its clock is the robot's: its own pose tells which one that was.
+#[derive(Default)]
+struct Lifts(VecDeque<(CameraPose, f32)>);
+
+impl Lifts {
+    /// Over a second of states, 50 of which come in one.
+    const KEPT: usize = 64;
+    /// A turn of the camera counts as much as a way of this length, m.
+    const TURN_M: f32 = 0.1;
+
+    fn push(&mut self, mut camera: CameraPose, lift_m: f32) {
+        camera.position_m[2] -= lift_m;
+        if self.0.len() == Self::KEPT {
+            self.0.pop_front();
+        }
+        self.0.push_back((camera, lift_m));
+    }
+
+    /// The lift when the camera was there by odometry: between the two states that it passed there.
+    fn of(&self, camera: &CameraPose) -> Option<f32> {
+        // From the camera to where it was in a state.
+        let way = |kept: &CameraPose| -> [f32; 7] {
+            // A quaternion and its negative are the same turn.
+            let sign = if (0..4).map(|i| camera.quat_wxyz[i] * kept.quat_wxyz[i]).sum::<f32>() < 0. { -1. } else { 1. };
+            std::array::from_fn(|i| if i < 3 { kept.position_m[i] - camera.position_m[i] } else { (sign * kept.quat_wxyz[i - 3] - camera.quat_wxyz[i - 3]) * Self::TURN_M })
+        };
+        let dot = |a: &[f32; 7], b: &[f32; 7]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f32>();
+        let (mut lift_m, mut least) = (self.0.back()?.1, f32::INFINITY);
+        let mut newer = None;
+        for (kept, lift) in self.0.iter().rev() {
+            let here = way(kept);
+            let (next, next_lift) = newer.replace((here, *lift)).unwrap_or((here, *lift));
+            let step: [f32; 7] = std::array::from_fn(|i| next[i] - here[i]);
+            let length = dot(&step, &step);
+            let part = if length > 0. { (-dot(&here, &step) / length).clamp(0., 1.) } else { 0. };
+            let off: [f32; 7] = std::array::from_fn(|i| here[i] + step[i] * part);
+            let off = dot(&off, &off);
+            // Of two that are as near, to a few hundredths of a mm, the newer one counts.
+            if off + 1e-9 < least {
+                (lift_m, least) = (lift + (next_lift - lift) * part, off);
+            }
+        }
+        Some(lift_m)
+    }
 }
 
 impl Link {
     fn new(ends: Ends, video: SyncSender<Arrived>) -> Self {
-        Self { ends, twin: Twin::new(), snapshot: DuckSnapshot::new(DuckSource::LiveLink), video, owes_gone: false, streams: false, began: Instant::now(), stop: Stop::None, inits: 0, state_at: None, lamps: Vec::new(), is_mute: false, is_deaf: false, lift_m: 0. }
+        Self { ends, twin: Twin::new(), snapshot: DuckSnapshot::new(DuckSource::LiveLink), video, owes_gone: false, streams: false, began: Instant::now(), stop: Stop::None, inits: 0, state_at: None, lamps: Vec::new(), is_mute: false, is_deaf: false, lifts: Lifts::default() }
     }
 
     fn publish(&mut self) {
@@ -581,6 +629,7 @@ impl Link {
         (self.state_at, self.inits) = (None, 0);
         // What an earlier connection was asked for is not refused on this one.
         self.lamps.clear();
+        self.lifts.0.clear();
         (self.is_mute, self.is_deaf) = (false, false);
         while self.ends.speech.pop().is_some() {}
         let mut reader = FrameReader::default();
@@ -687,7 +736,7 @@ impl Link {
                         self.snapshot.notice = Notice::None;
                     }
                     take_state(&state, self.began.elapsed().as_micros() as u64, &mut self.twin, &mut self.snapshot);
-                    self.lift_m = self.snapshot.link_poses[0].pos[2] as f32 - state.position_m[2];
+                    self.lifts.push(stock_camera(&self.snapshot.link_poses[HEAD_LINK]), self.snapshot.link_poses[0].pos[2] as f32 - state.position_m[2]);
                     (self.snapshot.has_speaker, self.snapshot.has_mic) = (state.has_speaker && !self.is_mute, state.offers_mic && !self.is_deaf);
                     match self.stop {
                         Stop::Told if self.is_stopped() => self.set_stop(Stop::Holds),
@@ -705,7 +754,7 @@ impl Link {
                     }
                     // Odometry's height drifts. The map's floor is where the twin's feet are.
                     if let Some(pose) = &mut frame.stamp.pose {
-                        pose.camera.position_m[2] += self.lift_m;
+                        pose.camera.position_m[2] += self.lifts.of(&pose.camera).unwrap_or(0.);
                     }
                     self.show(Arrived::Video(frame, self.snapshot.session));
                 }
@@ -795,7 +844,6 @@ mod tests {
     use super::*;
     use crate::daemon::tof::place;
     use crate::daemon::{channels, Worker};
-    use crate::stream::video_router::stock_camera;
     use crate::link::{CameraFrame, FrameStamp, PoseSample, SkillRequest, TofFrame, VideoFrame, SERVOS, TOF_ZONES};
     use crate::types::{Motion, TOF_NO_TARGET, TOF_VALID};
     use fab_microduck::sim::LinkPose;
@@ -855,6 +903,11 @@ mod tests {
         };
         robot.stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         answer
+    }
+
+    fn speak(worker: &mut Worker, pcm: Vec<i16>) -> Result<(), Vec<i16>> {
+        let duck = *worker.latest();
+        worker.speak(pcm, &duck)
     }
 
     fn standing() -> RobotState {
@@ -1229,17 +1282,17 @@ mod tests {
     fn speech_leaves_in_short_frames_a_little_ahead_and_a_hush_drops_the_rest() {
         let (mut worker, mut link, mut going, mut socket) = linked(usize::MAX);
         link.publish();
-        assert_eq!(worker.speak(vec![1; 480]), Err(vec![1; 480]), "it has no speaker");
+        assert_eq!(speak(&mut worker, vec![1; 480]), Err(vec![1; 480]), "it has no speaker");
         let speaks = || Message::State(RobotState { has_speaker: true, offers_mic: true, ..standing() });
         tell(&mut link, speaks());
-        assert!(worker.speak(vec![1; 24_000]).is_ok() && worker.is_speaking());
+        assert!(speak(&mut worker, vec![1; 24_000]).is_ok() && worker.is_speaking());
         link.send(&mut going, &mut socket).unwrap();
         let sent = took(&mut socket);
         let is_short = |message: &Message| matches!(message, Message::Speaker24k(pcm) if pcm.len() == SPOKEN && pcm[0] == 1);
         assert!((6..=8).contains(&sent.len()) && sent.iter().all(is_short), "{} frames", sent.len());
         // What is given after the hush is said, however soon that was.
         worker.hush_speaker();
-        worker.speak(vec![2; 100]).unwrap();
+        speak(&mut worker, vec![2; 100]).unwrap();
         link.send(&mut going, &mut socket).unwrap();
         link.send(&mut going, &mut socket).unwrap();
         assert_eq!(took(&mut socket), [Message::HushSpeaker, Message::Speaker24k(vec![2; 100])]);
@@ -1248,7 +1301,7 @@ mod tests {
         assert!(!worker.is_speaking());
 
         // In a full socket speech makes room for a movement; a stop is the next word, and nothing is said after it.
-        worker.speak(vec![3; 24_000]).unwrap();
+        speak(&mut worker, vec![3; 24_000]).unwrap();
         socket.room = HEADER + 3;
         link.send(&mut going, &mut socket).unwrap();
         let drive = UiCmd::Drive(Stick::now([0.1, 0., 0.], link.snapshot.session));
@@ -1263,12 +1316,12 @@ mod tests {
         // It takes no more of it once it has refused some.
         tell(&mut link, Message::Refused(kind::SPEAKER));
         tell(&mut link, speaks());
-        assert!(worker.speak(vec![1; 480]).is_err() && worker.latest().notice == Notice::None);
+        assert!(speak(&mut worker, vec![1; 480]).is_err() && worker.latest().notice == Notice::None);
 
         // While much waits the rest is given back whole, to be handed over later.
         let (mut worker, mut link, ..) = linked(0);
         tell(&mut link, speaks());
-        let given = (0..1000).find_map(|i| worker.speak(vec![i; 3]).err().map(|pcm| (i, pcm)));
+        let given = (0..1000).find_map(|i| speak(&mut worker, vec![i; 3]).err().map(|pcm| (i, pcm)));
         assert!(given.is_some_and(|(i, pcm)| i > 0 && pcm == [i; 3]));
     }
 
@@ -1364,7 +1417,7 @@ mod tests {
         let said: Vec<i16> = (0..2000).collect();
         // Shorter and longer than a frame, so that several are on their way at a time.
         for part in [&said[..100], &said[100..130], &said[130..900], &said[900..]] {
-            worker.speak(part.to_vec()).unwrap();
+            speak(&mut worker, part.to_vec()).unwrap();
         }
         let mut heard = Vec::new();
         let since = Instant::now();
@@ -1418,6 +1471,48 @@ mod tests {
                 assert!((0..3).all(|i| (at[i] - want[i]).abs() < 5e-4), "{who}, odometry at {z}: {at:?} {want:?}");
             }
         }
+    }
+
+    /// States go on while a picture is on its way: odometry jumps, and then the duck crouches.
+    #[test]
+    fn a_picture_is_lifted_by_what_odometry_was_off_when_it_was_taken() {
+        let (_worker, ends) = channels(DuckSource::LiveLink);
+        let (video, arrivals) = sync_channel(2);
+        let mut link = Link::new(ends, video);
+        let mut joints_rad = standing().joints_rad;
+        // Where odometry has the camera, as the robot stamps it, and where it is over the floor.
+        let state = |link: &mut Link, z: f32, joints_rad| {
+            tell(link, Message::State(RobotState { joints_rad, quat_wxyz: [1., 0., 0., 0.], position_m: [1.5, -2., z], ..standing() }));
+            let real = stamp_from(&link.snapshot, 0).pose.unwrap();
+            let mut told = real;
+            told.camera.position_m[2] += z - link.snapshot.link_poses[0].pos[2] as f32;
+            (told, real.camera.position_m)
+        };
+        let lifted = |link: &mut Link, pose: PoseSample| {
+            let stamp = FrameStamp { timestamp_ms: 1, pose: Some(pose), tof: None };
+            tell(link, Message::Video(VideoFrame { width: 1, height: 1, stamp, jpeg: vec![0xff, 0xd8, 0xff, 0xd9] }));
+            let Ok(Arrived::Video(frame, _)) = arrivals.try_recv() else { panic!("no picture") };
+            frame.stamp.pose.unwrap().camera.position_m
+        };
+        let near = |a: [f32; 3], b: [f32; 3]| (0..3).all(|i| (a[i] - b[i]).abs() < 1e-4);
+        let (before, real) = state(&mut link, 0.05, joints_rad);
+        let (jumped, still) = state(&mut link, 0.10, joints_rad);
+        assert!(near(real, still), "only odometry has moved");
+        // Both knees give way.
+        (joints_rad[3], joints_rad[8]) = (joints_rad[3] + 0.5, joints_rad[8] - 0.5);
+        let (crouched, low) = state(&mut link, 0.12, joints_rad);
+        assert!((low[2] - still[2]).abs() > 2e-3, "{low:?} {still:?}");
+        for (pose, want) in [(before, real), (jumped, still), (crouched, low), (before, real)] {
+            let got = lifted(&mut link, pose);
+            assert!(near(got, want), "{got:?} {want:?}");
+        }
+        // Taken between two states.
+        let mut between = before;
+        between.camera.position_m[2] = (before.camera.position_m[2] + jumped.camera.position_m[2]) / 2.;
+        let got = lifted(&mut link, between);
+        assert!(near(got, real), "{got:?} {real:?}");
+        (0..200).for_each(|_| _ = state(&mut link, 0.3, joints_rad));
+        assert_eq!(link.lifts.0.len(), Lifts::KEPT);
     }
 
     #[test]

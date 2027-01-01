@@ -53,7 +53,7 @@ fn home(name: &str, fails: bool) -> (Home, Told, PathBuf) {
     (begin(backends, &dir), told, dir)
 }
 
-fn begin(backends: Vec<Box<dyn HomeBackend>>, dir: &std::path::Path) -> Home {
+pub fn begin(backends: Vec<Box<dyn HomeBackend>>, dir: &std::path::Path) -> Home {
     let (mut home, ends) = Home::with(backends.iter().map(|backend| backend.backend()));
     let dir = dir.to_path_buf();
     std::thread::spawn(move || ends.run(dir, backends, Arc::new(|| {})));
@@ -62,7 +62,7 @@ fn begin(backends: Vec<Box<dyn HomeBackend>>, dir: &std::path::Path) -> Home {
 }
 
 /// Lets it live until something is so, and gives the events meanwhile.
-fn until(home: &mut Home, is_so: impl Fn(&Home, &[HomeEvent]) -> bool) -> Vec<HomeEvent> {
+pub fn until(home: &mut Home, is_so: impl Fn(&Home, &[HomeEvent]) -> bool) -> Vec<HomeEvent> {
     let (mut events, began) = (Vec::new(), Instant::now());
     while !is_so(home, &events) {
         assert!(began.elapsed() < Duration::from_secs(20), "{events:?} {:?}", home.view);
@@ -208,6 +208,10 @@ fn what_is_switched_off_lights_nothing_and_all_off_still_makes_it_dark() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+fn done() -> Pairing {
+    Pairing::Done(Grant("a-secret-key".into()))
+}
+
 /// A bridge that is only paired where it was last said to be.
 struct Bridge(Option<String>, Arc<Mutex<Vec<String>>>);
 
@@ -233,7 +237,7 @@ impl HomeBackend for Bridge {
     }
     fn pair(&mut self) -> Pairing {
         self.1.lock().unwrap().push(self.0.clone().unwrap_or_default());
-        Pairing::Done
+        done()
     }
 }
 
@@ -294,7 +298,7 @@ fn a_pairing_that_was_called_off_switches_nothing_on() {
             asked.recv().unwrap();
             if answers_late {
                 call_off(&mut home);
-                answer.send(Pairing::Done).unwrap();
+                answer.send(done()).unwrap();
             } else {
                 answer.send(Pairing::Waits).unwrap();
                 asked.recv().unwrap();
@@ -310,7 +314,7 @@ fn a_pairing_that_was_called_off_switches_nothing_on() {
             assert!(!home.view.is_enabled(Backend::Hue) && !home.view.is_pairing, "{:?}", home.view);
             assert!(!events.iter().any(|event| matches!(event, HomeEvent::Paired(..))) && asked.try_recv().is_err(), "{events:?}");
             // It can be paired all the same when that is asked for anew.
-            answer.send(Pairing::Done).unwrap();
+            answer.send(done()).unwrap();
             home.pair_hue(None);
             until(&mut home, |home, events| events.contains(&HomeEvent::Paired(Backend::Hue, 0)) && home.view.is_enabled(Backend::Hue));
             drop(home);

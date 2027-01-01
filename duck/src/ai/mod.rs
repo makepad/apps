@@ -28,6 +28,7 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
+use std::time::Duration;
 use crate::home::Home;
 use crate::people::People;
 use crate::stream::video_router::StampedFrame;
@@ -53,6 +54,7 @@ When a question is deep, tricky or you are not sure of the answer, hand it to as
 For other ways to walk, check duck_status first, walk in short steps, and mind the nearest obstacle. \
 When a tool is refused because of the E-STOP, do not try again: only the operator can release it.";
 
+const BLIND: &str = "the operator has switched your vision off";
 /// How long a question waits for its picture, s.
 const PICTURE: f64 = 3.;
 /// The first part of an answer is spoken once it is this long, in bytes.
@@ -65,6 +67,8 @@ trait Chat {
     fn ask(&self, text: String);
     fn answer(&self, replies: Vec<Reply>);
     fn attach(&self, image: ToolImage) -> Result<(), String>;
+    /// Drops the pictures that no model was given yet.
+    fn forget_pictures(&self) {}
     fn stop(&self);
     fn poll(&self) -> Vec<ChatEvent>;
     fn route(&self) -> Option<String>;
@@ -177,6 +181,10 @@ impl Chat for Choosing {
         validate_tool_images(std::slice::from_ref(&image))?;
         self.tell(Input::Picture(image));
         Ok(())
+    }
+
+    fn forget_pictures(&self) {
+        self.state.borrow_mut().waiting.retain(|input| !matches!(input, Input::Picture(_)));
     }
 
     fn stop(&self) {
@@ -304,8 +312,9 @@ enum Turn {
     None,
     /// The question waits for its picture until then.
     Sees { question: String, until: Option<f64> },
-    /// The question waits until the model has ended the turn that it handed to the big brain, but no longer than that.
-    Waits { question: String, image: Option<ToolImage>, until: f64 },
+    /// The question waits until the model has ended the turn that it handed to the big brain, however long that takes:
+    /// to cut it off would throw away an emergency stop that is still on its way.
+    Waits { question: String, image: Option<ToolImage> },
     /// The model writes.
     Thinks,
     /// The big brain was asked, and the local model answers if it says nothing until then.
@@ -364,7 +373,7 @@ pub struct Brain {
     has_spoken: bool,
     /// What the hub is doing.
     phase: String,
-    /// The operator lets the model see, and hear itself speak.
+    /// The operator lets the model see, see [`Self::let_see`], and hear itself speak.
     pub sees: bool,
     pub speaks: bool,
     was_stopped: bool,
@@ -415,10 +424,36 @@ impl Default for Brain {
 }
 
 impl Brain {
+    /// The operator lets the model see, or not any more: then also what was already taken for it is dropped.
+    pub fn let_see(&mut self, sees: bool) {
+        self.sees = sees;
+        if sees {
+            return;
+        }
+        if let Some(chat) = &self.chat {
+            chat.forget_pictures();
+        }
+        if let Turn::Waits { image, .. } = &mut self.turn {
+            *image = None;
+        }
+        if self.capture.take().is_some() {
+            self.encoding = None;
+            self.take_picture(Err(BLIND.into()));
+        }
+    }
+
+    /// [`Self::ask`] with what was typed at that moment. It may be long after the last frame, and who was asked for
+    /// their name then may be gone.
+    pub fn ask_at(&mut self, at: f64, text: &str, look: bool, voice: Option<&mut Voice>) -> bool {
+        self.talk.at = self.talk.at.max(at);
+        self.talk.drop_late_stranger();
+        self.ask(text, look, voice)
+    }
+
     /// Asks the duck, with a picture of what it sees if `look`. What it understands by itself it does by itself,
     /// see [`talk`]; the rest is the model's. A turn under way ends first; a game goes on, unless the words are to
     /// stop. Returns whether the duck must be told to stand still.
-    pub fn ask(&mut self, text: &str, look: bool, voice: Option<&mut Voice>) -> bool {
+    fn ask(&mut self, text: &str, look: bool, voice: Option<&mut Voice>) -> bool {
         let look = look && self.sees;
         let text = match text.trim() {
             "" if look => "What do you see?",
@@ -442,20 +477,18 @@ impl Brain {
     /// Sends the question that waited for its picture.
     fn pose_question(&mut self, image: Option<ToolImage>) {
         let Turn::Sees { question, .. } = std::mem::take(&mut self.turn) else { return };
-        self.turn = Turn::Waits { question, image, until: self.talk.at + frontier::PATIENCE };
+        self.turn = Turn::Waits { question, image };
         self.go_ahead();
     }
 
     /// Sends the question that waits, unless the model is still at the turn that it handed on.
     fn go_ahead(&mut self) {
-        let Turn::Waits { until, .. } = self.turn else { return };
-        if self.trails && self.talk.at > until {
-            self.end_trail();
-        }
-        if self.trails {
+        if self.trails || !matches!(self.turn, Turn::Waits { .. }) {
             return;
         }
-        let Turn::Waits { question, image, .. } = std::mem::take(&mut self.turn) else { return };
+        let Turn::Waits { question, image } = std::mem::take(&mut self.turn) else { return };
+        // It was taken when the model might see, which may be long ago.
+        let image = image.filter(|_| self.sees);
         let question = self.with_notes(question);
         let chat = self.chat.get_or_insert_with(|| start_chat(&self.wake, self.skip_preferred));
         if let Some(Err(why)) = image.map(|image| chat.attach(image)) {
@@ -491,7 +524,7 @@ impl Brain {
 
     fn take_picture(&mut self, picture: Result<ToolImage, String>) {
         // The operator may have changed their mind meanwhile.
-        let picture = if self.sees { picture } else { Err("the operator has switched your vision off".into()) };
+        let picture = if self.sees { picture } else { Err(BLIND.into()) };
         if matches!(self.turn, Turn::Sees { .. }) {
             let image = picture.map_err(|why| self.log.add(Who::Note, format!("Without a picture: {why}"))).ok();
             self.pose_question(image);
@@ -553,7 +586,7 @@ impl Brain {
         self.runner.clear() | walked
     }
 
-    /// The turn that the model handed on is over, or nobody waits for its end any more.
+    /// The turn that the model handed on is over, or the operator ends everything.
     fn end_trail(&mut self) {
         if let (true, Some(chat)) = (std::mem::take(&mut self.trails), &self.chat) {
             chat.stop();
@@ -687,10 +720,14 @@ impl Brain {
     }
 
     /// The robot's microphones hear what the duck says, also where only this computer says it. Call it in each frame
-    /// before they are listened to. `robot_speaks`: the robot itself is still saying something.
-    pub fn cover_own_voice(&mut self, robot_speaks: bool) {
-        if self.mouth.take_began() || robot_speaks || !self.mouth.for_robot.is_empty() {
-            self.ears.deafen_robot(voice::ROBOT_LATE);
+    /// before they are listened to. `robot_speaks`: the robot itself is still saying something. All that is lined up is
+    /// covered to its end at once: it sounds on while the screen stands still.
+    pub fn cover_own_voice(&mut self, robot_speaks: bool, voice: Option<&Voice>) {
+        let left = voice.map_or(Duration::ZERO, |voice| self.mouth.left(voice));
+        // What was called off is not waited for.
+        self.ears.undeafen_robot(left + voice::ROBOT_QUACKS);
+        if self.mouth.take_began() || robot_speaks || !self.mouth.for_robot.is_empty() || !left.is_zero() {
+            self.ears.deafen_robot(left + voice::ROBOT_LATE);
         }
     }
 
@@ -1247,11 +1284,65 @@ mod tests {
         brain.tick(&now(0.5, &duck), &mut voice);
         assert_eq!(brain.acts, [Act::EmergencyStop]);
 
-        // One that never ends its turn does not hold up the next question forever.
-        let (mut brain, script, duck, mut voice) = handed_on(answers());
+        // However long the old turn takes, the next question waits for its end and does not cut it off.
+        for stops in [true, false] {
+            let (mut brain, script, duck, mut voice) = handed_on(answers());
+            brain.ask("And the sea?", false, None);
+            for later in 1..=8 {
+                brain.tick(&now(f64::from(later) * frontier::PATIENCE, &duck), &mut voice);
+                assert!(brain.trails && brain.is_busy() && script.told().is_empty(), "{later}");
+            }
+            brain.acts.clear();
+            let at = 9. * frontier::PATIENCE;
+            if stops {
+                script.says([walk(), call("emergency_stop", &[])]);
+                brain.tick(&now(at, &duck), &mut voice);
+                assert_eq!(brain.acts, [Act::EmergencyStop]);
+            } else {
+                script.says([walk(), done(2)]);
+                brain.tick(&now(at, &duck), &mut voice);
+                assert!(matches!(&script.told()[..], [Told::Stop, Told::Ask(text)] if text.starts_with("And the sea?")));
+            }
+        }
+        // The operator can end it.
+        let (mut brain, script, _, mut voice) = handed_on(answers());
         brain.ask("And the sea?", false, None);
-        brain.tick(&now(0.2 + frontier::PATIENCE, &duck), &mut voice);
-        assert!(matches!(&script.told()[..], [Told::Stop, Told::Ask(text)] if text.starts_with("And the sea?")));
+        brain.cancel(Some(&mut voice));
+        assert!(script.told().contains(&Told::Stop) && !brain.trails && !brain.is_busy());
+    }
+
+    #[test]
+    fn a_picture_that_waits_is_not_shown_once_the_operator_has_switched_the_vision_off() {
+        let image = || ToolImage { label: "duck eye".into(), png: Arc::from([0u8; 4]) };
+        // Seen all the time; switched off, by the app or behind its back; and on again before its turn came.
+        let switches: [(fn(&mut Brain), bool); 4] = [(|_| {}, true), (|brain| brain.let_see(false), false), (|brain| brain.sees = false, false), (|brain| { brain.let_see(false); brain.let_see(true) }, false)];
+        for (switch, is_shown) in switches {
+            let (mut brain, script, duck, mut voice) = handed_on([ChatEvent::Delta("Blue light bounces.".into()), done(0)]);
+            brain.ask("What is this?", true, None);
+            let id = brain.begin_capture();
+            brain.see(id, Ok(image()));
+            assert!(matches!(brain.turn, Turn::Waits { image: Some(_), .. }) && script.told().is_empty());
+            switch(&mut brain);
+            script.says([done(1)]);
+            brain.tick(&now(0.2, &duck), &mut voice);
+            let told = script.told();
+            assert_eq!(told.contains(&Told::Picture), is_shown, "{told:?}");
+            assert!(matches!(told.last(), Some(Told::Ask(text)) if text.starts_with("What is this?")));
+        }
+        // One that is still being taken is not waited for.
+        let (mut brain, script, ..) = brain();
+        brain.ask("What is this?", true, None);
+        let id = brain.begin_capture();
+        brain.let_see(false);
+        assert_eq!(script.told(), [Told::Ask("What is this?".into())]);
+        brain.let_see(true);
+        brain.see(id, Ok(image()));
+        assert!(script.told().is_empty());
+        // Nor is one kept for a model that is still being chosen.
+        let chat = Choosing { coming: channel().1, state: RefCell::default(), is_over: Arc::default() };
+        chat.state.borrow_mut().waiting = vec![Input::Picture(image()), Input::Ask("What is this?".into())];
+        chat.forget_pictures();
+        assert!(matches!(chat.state.borrow().waiting[..], [Input::Ask(_)]));
     }
 
     #[test]

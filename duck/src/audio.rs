@@ -150,6 +150,11 @@ impl Voice {
         self.marks.hushed.store(self.spoken, Ordering::Release);
     }
 
+    /// Speech samples that were handed over and are still to sound.
+    pub fn unplayed(&self) -> u64 {
+        self.spoken.saturating_sub(self.marks.hushed.load(Ordering::Relaxed).max(self.marks.played.load(Ordering::Acquire)))
+    }
+
     /// It has something to say, says it, or the room still rings with it: what a microphone hears now
     /// may be the duck itself. What waits for a loudspeaker that is gone is not heard, and does not count.
     pub fn is_speaking(&self) -> bool {
@@ -158,7 +163,7 @@ impl Voice {
 
     fn is_speaking_at(&self, now_ms: u64) -> bool {
         let plays = self.tap.plays_at(now_ms) || now_ms.saturating_sub(self.spoken_ms) < VoiceTap::HOLDS_MS;
-        self.tap.rings_at(now_ms) || plays && self.marks.hushed.load(Ordering::Relaxed).max(self.marks.played.load(Ordering::Acquire)) < self.spoken
+        self.tap.rings_at(now_ms) || plays && self.unplayed() > 0
     }
 }
 

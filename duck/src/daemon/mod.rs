@@ -128,9 +128,15 @@ impl Worker {
         self.waiting.retain(|kept| !kept.moves());
     }
 
-    /// The operator stopped this duck and has not taken it back.
+    /// An emergency stop was asked for which the worker has not seen yet. Afterwards its snapshots tell of it.
+    pub fn is_stop_asked(&self) -> bool {
+        self.control.emergency_stop.load(Ordering::Acquire)
+    }
+
+    /// The operator stopped this duck and has not taken it back, by the newest there is to know. Within a frame the
+    /// frame's own snapshot tells that.
     pub fn is_stopped(&mut self) -> bool {
-        self.control.emergency_stop.load(Ordering::Acquire) || self.latest().operator_stop != OperatorStop::None
+        self.is_stop_asked() || self.latest().operator_stop != OperatorStop::None
     }
 
     pub fn emergency_stop(&mut self) {
@@ -148,9 +154,9 @@ impl Worker {
     }
 
     /// Gives the robot something to say, mono at 24 kHz and as long as you like, after all it was given before.
-    /// Gives it back where it is not taken: without a robot that speaks, or while very much waits.
-    pub fn speak(&mut self, pcm: Vec<i16>) -> Result<(), Vec<i16>> {
-        let duck = self.latest();
+    /// Gives it back where it is not taken: without a robot that speaks, or while very much waits. `duck`: the robot as
+    /// it is in this frame.
+    pub fn speak(&mut self, pcm: Vec<i16>, duck: &DuckSnapshot) -> Result<(), Vec<i16>> {
         if !(duck.connected && duck.has_speaker) {
             return Err(pcm);
         }

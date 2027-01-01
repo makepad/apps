@@ -919,6 +919,23 @@ mod tests {
     }
 
     #[test]
+    fn what_is_typed_counts_from_when_it_was_typed_and_not_from_the_last_frame() {
+        for (late, enrolls) in [(NAME_WITHIN - 0.1, true), (NAME_WITHIN + 0.1, false)] {
+            for text in ["My name is Max", "Max"] {
+                let (mut brain, _script, duck, mut voice) = talker();
+                let (people, mut asked) = People::detached();
+                brain.people = Some(people);
+                brain.tick(&now(1., &duck), &mut voice);
+                brain.await_name(voice_of_somebody());
+                // No frame comes in between.
+                brain.ask_at(1. + late, text, false, None);
+                assert_eq!(asked().contains(&"enroll Max".to_string()), enrolls, "{text}, {late} s later");
+                assert!(brain.talk.stranger.is_none());
+            }
+        }
+    }
+
+    #[test]
     fn of_what_is_heard_while_it_speaks_only_a_stop_counts() {
         let (mut brain, script, _, mut voice) = talker();
         brain.companion.begin(Play::Dance);

@@ -78,6 +78,8 @@ const VOICE_SETTLES: f64 = 0.4;
 const VOICE_RESTS: f32 = 0.15;
 const VOICE_LAGS: f64 = 0.12;
 const VOICE_OFF: f32 = 0.1;
+/// Whoever talks is above it, rad.
+const VOICE_UP: f32 = 0.3;
 
 /// A kind of command that the duck may refuse from now on.
 #[derive(Clone, Copy)]
@@ -134,6 +136,8 @@ pub struct Companion {
     /// from where the head looks, rad.
     hint: Option<Sighting>,
     toward: Option<[f32; 2]>,
+    /// Somebody began to talk while it could not turn to them: where that was, and how long ago.
+    onset: Option<Sighting>,
     /// When it last turned to a voice, when it last heard one, and when its neck last turned its head.
     voiced: Option<f64>,
     heard: Option<f64>,
@@ -176,7 +180,9 @@ impl Companion {
     ///
     /// The robot's sound comes a tenth of a second after the pose of its head. While the head turns, a voice seems
     /// to move the other way, and a duck that ran after that would shake its head at whoever talks. So between two
-    /// turns the head comes to rest, and what is right before it already is no reason for another.
+    /// turns the head comes to rest, and what is right before it already is no reason for another. Whoever begins
+    /// meanwhile is not forgotten: the next voice that it can place is theirs, and without one it turns to where they
+    /// seemed to be.
     pub fn hear_voice(&mut self, from: Direction, now: &Now) {
         if !from.left.is_finite() {
             return;
@@ -188,9 +194,14 @@ impl Companion {
         // does is over soon, and always waited for.
         let stands = now.duck.body_imu.gyro_rad_s[2].abs() < VOICE_RESTS || since(self.voiced) >= 2. * VOICE_SETTLES;
         if since(self.voiced) < VOICE_SETTLES || since(self.turned) < VOICE_LAGS || !stands {
+            if from.is_onset {
+                let age_s = self.onset.map_or(0., |onset| onset.age_s);
+                self.onset = Some(Sighting { at: toward(now.duck, [from.left, VOICE_UP]), age_s });
+            }
             return;
         }
-        if !from.is_onset && from.left.abs() < VOICE_OFF {
+        let is_onset = self.onset.take().is_some() || from.is_onset;
+        if !is_onset && from.left.abs() < VOICE_OFF {
             // Still the same one: they are not forgotten while they talk.
             if let Some(hint) = &mut self.hint {
                 hint.age_s = 0.;
@@ -198,8 +209,7 @@ impl Companion {
             return;
         }
         self.voiced = Some(now.at);
-        // Whoever talks is above it.
-        self.look_toward(from.left, 0.3);
+        self.look_toward(from.left, VOICE_UP);
     }
 
     /// Notes whether its neck turns its head now.
@@ -325,6 +335,9 @@ impl Companion {
         self.note_turn(now);
         if let Some(to) = self.toward.take() {
             self.hint = Some(Sighting { at: toward(duck, to), age_s: 0. });
+        }
+        if let Some(onset) = self.onset.take_if(|onset| f64::from(onset.age_s) >= 2. * VOICE_SETTLES) {
+            (self.hint, self.voiced) = (Some(Sighting { age_s: 0., ..onset }), Some(now.at));
         }
         self.leaves_it &= duck.fallen || !duck.mode.is_balancing();
         if around.is_walked {
@@ -462,7 +475,7 @@ impl Companion {
     }
 
     fn grow_old(&mut self, seconds: f32) {
-        for seen in [&mut self.person, &mut self.ball, &mut self.hint] {
+        for seen in [&mut self.person, &mut self.ball, &mut self.hint, &mut self.onset] {
             if let Some(sighting) = seen {
                 sighting.age_s += seconds;
             }
@@ -652,6 +665,45 @@ mod tests {
         // However long they talk, each second at most two or three turns.
         let turns = (0..1000).filter(|i| hear(10. + f64::from(*i) * 0.03, if i % 2 == 0 { 0.5 } else { -0.5 }, false, 0.).is_some()).count();
         assert!((60..=76).contains(&turns), "{turns} in 30 s");
+    }
+
+    /// Somebody in view says nothing. Another one begins to talk while the neck turns, and is heard once more when it
+    /// rests, or never again.
+    #[test]
+    fn whoever_begins_to_talk_while_the_head_turns_is_looked_at_and_not_who_is_in_view() {
+        const FRAME: f64 = 1. / 60.;
+        for (goes_on, rests, old_hint) in [(true, true, false), (true, true, true), (false, true, false), (false, false, false)] {
+            let mut companion = Companion { trackers: Trackers { person: true, ball: false }, ..Companion::default() };
+            let mut duck = DuckSnapshot::new(DuckSource::LiveLink);
+            duck.link_poses[0].quat = [1., 0., 0., 0.];
+            duck.link_poses[HEAD_LINK].quat = [1., 0., 0., 0.];
+            let silent = toward(&duck, [-0.8, 0.3]);
+            if old_hint {
+                companion.hint = Some(Sighting { at: silent, age_s: 1. });
+            }
+            let mut waited = false;
+            for frame in 0..90 {
+                let turns = !rests || frame < 12;
+                duck.servo_health[Joint::HeadYaw as usize].vel_rad_s = if turns { 1. } else { 0. };
+                let now = Now { at: f64::from(frame) * FRAME, duck: &duck, stopped: false, paused: false, hands: false, sees: true, mute: None, docked: true };
+                companion.person = Some(Sighting { at: silent, age_s: 0. });
+                if frame == 3 {
+                    companion.hear_voice(Direction { left: 0.6, is_onset: true }, &now);
+                    assert!(companion.toward.is_none() && companion.onset.is_some(), "not while it turns");
+                }
+                if goes_on && frame > 3 && frame % 4 == 0 {
+                    // The head has come to rest right before them.
+                    companion.hear_voice(Direction { left: 0.02, is_onset: false }, &now);
+                }
+                waited |= companion.onset.is_some();
+                companion.tick(&now, &Around::default(), &mut Vec::new());
+            }
+            assert!(waited && companion.onset.is_none(), "it waits, and not forever");
+            let inputs = companion.inputs(&duck, &Around::default());
+            let looks = companion.engine.worth_a_look(&inputs, false, 0.).unwrap();
+            let want = toward(&duck, [if goes_on { 0.02 } else { 0.6 }, 0.3]);
+            assert!((0..3).all(|i| (looks[i] - want[i]).abs() < 1e-3), "{looks:?} {want:?}, not {silent:?}");
+        }
     }
 
     /// The whole loop: the head turns to where a voice seems to be, and what its microphones hear of that comes late.

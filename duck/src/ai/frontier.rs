@@ -76,8 +76,9 @@ fn without_numbers(text: &str) -> String {
     let mut rest = text;
     while let Some(from) = rest.find(char::is_numeric) {
         let run = &rest[from..];
-        // It ends with its last digit; what joined it to nothing more stays.
-        let reach = run.find(char::is_alphabetic).unwrap_or(run.len());
+        // It ends with its last digit; what joined it to nothing more stays. A Roman numeral's sign is a letter, too:
+        // here it is a digit, so that a run has at least the one it began with.
+        let reach = run.find(|c: char| c.is_alphabetic() && !c.is_numeric()).unwrap_or(run.len());
         let end = run[..reach].char_indices().rfind(|(_, c)| c.is_numeric()).map_or(reach, |(at, c)| at + c.len_utf8());
         out.push_str(&rest[..from]);
         let number = &run[..end];
@@ -178,6 +179,19 @@ mod tests {
         }
         assert!(clean(&"why ".repeat(5000), names).chars().count() < LONGEST);
         assert_eq!(clean("Why do joggers sweat?", names), "Why do joggers sweat?", "a name inside a word is none");
+    }
+
+    #[test]
+    fn a_sign_that_is_a_letter_and_a_number_is_passed_over_like_any_other() {
+        for text in ["What was King Henry \u{2163} like?", "\u{2163}", "\u{2162}/\u{2163}", "\u{2160}2\u{2161}x\u{3007}9", "x\u{2163}", "\u{2163}x", "\u{bd} of \u{2167}\u{b2}"] {
+            assert_eq!(clean(text, ["Alice"]), text);
+        }
+        // They count as digits all the same.
+        assert_eq!(clean("Call \u{2160}\u{2161}\u{2162} \u{2163}-\u{2164}\u{2165}\u{2166} or \u{3007}5550100 now", []), "Call something or something now");
+        // Every sign that is any kind of number, before, behind and between others.
+        for sign in (0..=char::MAX as u32).filter_map(char::from_u32).filter(|c| c.is_numeric()) {
+            assert_eq!(without_numbers(&format!("{sign}a{sign} {sign}")), format!("{sign}a{sign} {sign}"));
+        }
     }
 
     #[test]

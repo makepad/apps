@@ -244,10 +244,14 @@ fn join(wants: &mut Vec<Want>, new: Vec<Want>) {
     }
 }
 
+/// What a bridge gave whom it was paired with: a secret.
+pub struct Grant(String);
+
 pub enum Pairing {
     /// Ask again in a second.
     Waits,
-    Done,
+    /// Nothing is changed by it until it is [accepted](HomeBackend::accept).
+    Done(Grant),
     Fails(String),
 }
 
@@ -281,6 +285,12 @@ pub trait HomeBackend: Send {
     fn pair(&mut self) -> Pairing {
         Pairing::Fails("this needs no pairing".into())
     }
+    /// Uses it from now on, and writes nothing down: until [`Self::keep`], [`Self::load`] takes it back.
+    fn accept(&mut self, _grant: Grant) {}
+    /// Writes down what was accepted.
+    fn keep(&mut self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -310,6 +320,8 @@ enum News {
     Loaded(Stored),
     /// As it is after the job with that number.
     State { after: u64, view: BackendView, devices: Vec<HomeDevice>, address: String, pairing: Option<u64> },
+    /// The pairing with that number is done, with so many lights.
+    Paired(u64, Backend, usize),
     Event(HomeEvent),
 }
 
@@ -552,6 +564,12 @@ impl Home {
                     let at = at.min(self.view.devices.len());
                     self.view.devices.splice(at..at, devices);
                     self.save();
+                }
+            }
+            // It may have been called off while this was on its way.
+            News::Paired(number, backend, count) => {
+                if number == self.pairings.load(Ordering::Acquire) {
+                    self.events.push(HomeEvent::Paired(backend, count));
                 }
             }
             News::Event(event) => self.events.push(event),
@@ -834,14 +852,31 @@ impl Works {
                 self.pairing = Some(PairingWith { backend: with, number, next: Instant::now() + PAIR_EVERY, until });
                 return self.tell_state(i);
             }
-            Pairing::Done => {
-                of.enabled = true;
-                of.trouble = of.backend.refresh().err();
-                of.due = of.backend.refresh_every().map(|every| Instant::now() + every);
-                let count = of.backend.devices().len();
-                self.pairing = None;
-                self.tell_state(i);
-                return self.tell(News::Event(HomeEvent::Paired(with, count)));
+            Pairing::Done(grant) => {
+                let before = of.backend.devices().to_vec();
+                of.backend.accept(grant);
+                // The lights take seconds to come, in which it can still be called off. Only then is it written down.
+                let trouble = of.backend.refresh().err();
+                let kept = (!is_over()).then(|| of.backend.keep());
+                match kept {
+                    Some(Ok(())) => {
+                        (of.enabled, of.trouble) = (true, trouble);
+                        of.due = of.backend.refresh_every().map(|every| Instant::now() + every);
+                        let count = of.backend.devices().len();
+                        self.pairing = None;
+                        self.tell_state(i);
+                        return self.tell(News::Paired(number, with, count));
+                    }
+                    Some(Err(why)) => {
+                        of.backend.load(before);
+                        why
+                    }
+                    None => {
+                        of.backend.load(before);
+                        self.pairing = None;
+                        return self.tell_state(i);
+                    }
+                }
             }
             Pairing::Waits => "Nobody pressed the button on the bridge. Press it, then pair again.".to_string(),
             Pairing::Fails(why) => why,

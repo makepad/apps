@@ -276,6 +276,15 @@ impl Mouth {
         }
     }
 
+    /// How long what is lined up still sounds here. What waits for a loudspeaker that is gone does not.
+    pub fn left(&self, voice: &Voice) -> Duration {
+        if !voice.is_speaking() {
+            return Duration::ZERO;
+        }
+        let waiting = self.waiting.iter().map(Vec::len).sum::<usize>() - self.handed;
+        Duration::from_secs_f64((waiting as u64 + voice.unplayed()) as f64 / f64::from(SPEECH_RATE))
+    }
+
     /// Passes on what came from the engine, as far as there is room.
     pub fn tick(&mut self, voice: &mut Voice) {
         // An empty list of events costs no allocation.
@@ -761,6 +770,13 @@ impl Ears {
         self.direction = None;
     }
 
+    /// The robot makes no sound of its own after that long from now, whatever was said before.
+    pub fn undeafen_robot(&mut self, after: Duration) {
+        if let Some((_, until)) = self.robot_deaf.back_mut() {
+            *until = (*until).min(Instant::now() + after);
+        }
+    }
+
     /// What the robot heard so far of an utterance is its own voice, or nobody listens, or it is gone: the
     /// computer's microphone counts again.
     pub fn leave_robot(&mut self) {
@@ -1125,11 +1141,11 @@ mod tests {
         let wake: WakeHook = Arc::new(|| {});
         brain.ears.mic = Mic::Open;
         brain.mouth.primed.ready = vec![made(QuickReply::Yes)];
-        brain.cover_own_voice(false);
+        brain.cover_own_voice(false, Some(&voice));
         assert!(brain.ears.robot_deaf.is_empty(), "nothing was said");
         // The robot has microphones and no loudspeaker.
         assert!(!brain.mouth.robot_speaks && brain.mouth.say_quick(&QuickReply::Yes, Some(&mut voice), &wake));
-        brain.cover_own_voice(false);
+        brain.cover_own_voice(false, Some(&voice));
         let (from, until) = brain.ears.robot_deaf[0];
         assert!(until - from >= ROBOT_LATE && brain.mouth.for_robot.is_empty());
         // A second reply comes long after the first, before what was heard of that one was looked at.
@@ -1145,6 +1161,32 @@ mod tests {
         brain.ears.leave_robot();
         brain.ears.robot_deaf = [(from, until)].into();
         brain.ears.feed_robot_pcm(&loud, 1, from - ms);
+        assert!(brain.ears.fed > 0);
+    }
+
+    #[test]
+    fn a_long_reply_of_this_computer_is_covered_to_its_end_though_the_screen_stands_still() {
+        let (mut brain, _script, _, mut voice) = super::super::tests::brain();
+        brain.ears.mic = Mic::Open;
+        // Five seconds, of which two find room with the loudspeaker.
+        brain.mouth.play(vec![0.4; 5 * SPEECH_RATE as usize]);
+        brain.mouth.hand_over(&mut voice);
+        assert_eq!(brain.mouth.waiting.len(), 1);
+        brain.cover_own_voice(false, Some(&voice));
+        let (from, until) = brain.ears.robot_deaf[0];
+        let ms = Duration::from_millis(1);
+        assert!((Duration::from_secs(5) + ROBOT_LATE..Duration::from_secs(5) + ROBOT_LATE + 100 * ms).contains(&(until - from)), "{:?}", until - from);
+        // No frame for all that time: then everything that the robot heard is looked at.
+        let loud: Vec<i16> = (0..8 * BLOCK as i32).map(|i| if i % 7 < 3 { 4_000 } else { -3_000 }).collect();
+        for after in [0, 450, 2_500, 5_000, 5_350] {
+            brain.ears.feed_robot_pcm(&loud, 1, from + after * ms);
+            assert_eq!((brain.ears.fed, brain.ears.robot_deaf.len()), (0, 1), "{after} ms after it began");
+        }
+        // Called off, it is not waited for; what a quack covers is.
+        brain.mouth.hush(Some(&mut voice));
+        brain.cover_own_voice(false, Some(&voice));
+        assert!(brain.ears.robot_deaf[0].1 <= Instant::now() + ROBOT_QUACKS);
+        brain.ears.feed_robot_pcm(&loud, 1, Instant::now() + ROBOT_QUACKS + ms);
         assert!(brain.ears.fed > 0);
     }
 

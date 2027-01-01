@@ -1,7 +1,7 @@
 //! Philips Hue: the bridge in the house, spoken to directly and by nobody else. Its address comes from the
 //! operator and is one of a home network; its key is in `hue.json` and nowhere else.
 use super::store::{self, DEPTH, MOST_BYTES};
-use super::{Backend, DeviceKind, HomeBackend, HomeDevice, HomeEvent, Pairing, Want};
+use super::{Backend, DeviceKind, Grant, HomeBackend, HomeDevice, HomeEvent, Pairing, Want};
 use makepad_strict_json::{obj, parse_depth, s, Value};
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
@@ -252,6 +252,7 @@ impl HomeBackend for PhilipsHueBackend {
     fn load(&mut self, known: Vec<HomeDevice>) -> bool {
         // The file is no better than the bridge: its numbers become part of a path, too.
         self.devices = known.into_iter().filter(|device| device.id.strip_prefix("hue:").is_some_and(is_number)).collect();
+        self.key = None;
         let Ok(Some(kept)) = store::read(&self.dir, FILE) else { return false };
         let text = |key: &str| kept.get(key).and_then(Value::as_str);
         self.at = text("bridge_ip").and_then(|ip| read_address(ip).ok());
@@ -380,15 +381,18 @@ impl HomeBackend for PhilipsHueBackend {
             Some((_, why)) => return Pairing::Fails(format!("The Hue bridge says: {why}.")),
             None => {}
         }
-        let key = answer.as_arr().and_then(|all| all.iter().find_map(|one| Key::read(one.get("success")?.get("username")?.as_str()?)));
-        if key.is_none() {
-            return Pairing::Fails("I do not understand the Hue bridge.".into());
+        match answer.as_arr().and_then(|all| all.iter().find_map(|one| Key::read(one.get("success")?.get("username")?.as_str()?))) {
+            Some(Key(key)) => Pairing::Done(Grant(key)),
+            None => Pairing::Fails("I do not understand the Hue bridge.".into()),
         }
-        self.key = key;
-        match self.save() {
-            Ok(()) => Pairing::Done,
-            Err(why) => Pairing::Fails(why),
-        }
+    }
+
+    fn accept(&mut self, Grant(key): Grant) {
+        self.key = Some(Key(key));
+    }
+
+    fn keep(&mut self) -> Result<(), String> {
+        self.save()
     }
 }
 
@@ -490,7 +494,17 @@ mod tests {
     fn pairing_waits_for_the_button_and_keeps_the_key_for_the_operator_alone() {
         let (at, asked) = bridge(vec![ok(r#"[{"error":{"type":101,"address":"","description":"link button not pressed"}}]"#), ok(r#"[{"success":{"username":"a-secret-key"}}]"#)]);
         let mut hue = PhilipsHueBackend { at: Some(at), ..PhilipsHueBackend::new(dir("hue-pair")) };
-        assert!(matches!(hue.pair(), Pairing::Waits) && matches!(hue.pair(), Pairing::Done));
+        assert!(matches!(hue.pair(), Pairing::Waits));
+        let Pairing::Done(grant) = hue.pair() else { panic!("not paired") };
+        assert!(hue.key.is_none() && !hue.dir.exists(), "nothing is kept before it is accepted");
+        hue.accept(grant);
+        assert!(hue.key.is_some() && !hue.dir.exists());
+        hue.keep().unwrap();
+        // Another pairing that is called off leaves the one before.
+        hue.accept(Grant("another-key".into()));
+        hue.load(Vec::new());
+        (hue.key, hue.at) = (hue.key.filter(|Key(key)| key == "a-secret-key"), Some(at));
+        assert!(hue.key.is_some() && std::fs::read_to_string(hue.dir.join(FILE)).unwrap().contains("a-secret-key"));
         assert_eq!(asked.lock().unwrap()[0], r#"POST /api {"devicetype":"makepad_duck#elvis"}"#);
         #[cfg(unix)]
         {
@@ -504,6 +518,60 @@ mod tests {
         again.set_address("169.254.0.2").unwrap();
         assert!(again.key.is_none() && !std::fs::read_to_string(again.dir.join(FILE)).unwrap().contains("secret"));
         std::fs::remove_dir_all(&hue.dir).unwrap();
+    }
+
+    /// The home's own thread asks a real socket, which holds its answer back until the pairing was called off.
+    #[test]
+    fn a_pairing_called_off_while_the_bridge_answers_leaves_no_key_behind() {
+        use super::super::tests::{begin, until};
+        use std::sync::mpsc::channel;
+        // Called off during the request for the key, during those for the lights, and not at all.
+        for held in [Some(0), Some(1), Some(2), None] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let (at, folder) = (listener.local_addr().unwrap(), dir("hue-called-off"));
+            let ((asked, asks), (go, goes)) = (channel(), channel::<()>());
+            std::thread::spawn(move || {
+                for answer in [r#"[{"success":{"username":"a-secret-key"}}]"#, LIGHTS, GROUPS] {
+                    let Ok((mut stream, _)) = listener.accept() else { return };
+                    let (mut request, mut part) = (Vec::new(), [0; 4096]);
+                    while whole(&request).is_none() {
+                        let len = stream.read(&mut part).unwrap();
+                        request.extend_from_slice(&part[..len]);
+                    }
+                    if asked.send(()).is_err() || goes.recv().is_err() {
+                        return;
+                    }
+                    let _ = stream.write_all(ok(answer).as_bytes());
+                }
+            });
+            let text = || std::fs::read_to_string(folder.join(FILE)).unwrap_or_default();
+            let hue = PhilipsHueBackend { at: Some(at), ..PhilipsHueBackend::new(folder.clone()) };
+            let mut home = begin(vec![Box::new(hue)], &folder);
+            home.pair_hue(None);
+            for request in 0..3 {
+                asks.recv_timeout(Duration::from_secs(10)).unwrap();
+                assert!(!text().contains("a-secret-key"), "not before all is sure");
+                if held == Some(request) {
+                    home.set_enabled(Backend::Hue, false);
+                }
+                go.send(()).unwrap();
+                if held == Some(0) {
+                    break;
+                }
+            }
+            if held.is_none() {
+                until(&mut home, |_, events| events.contains(&HomeEvent::Paired(Backend::Hue, 3)));
+                assert!(text().contains("a-secret-key") && home.view().is_enabled(Backend::Hue));
+            } else {
+                // The home's file is written after all that was asked for before.
+                let events = until(&mut home, |_, _| store::load(&folder).is_ok_and(|stored| stored.enabled.contains(&(Backend::Hue, false))));
+                assert!(!events.iter().any(|event| matches!(event, HomeEvent::Paired(..))), "{events:?}");
+                assert!(!text().contains("a-secret-key"), "{}", text());
+                assert!(!home.view().is_enabled(Backend::Hue) && !home.view().is_pairing);
+            }
+            drop(home);
+            let _ = std::fs::remove_dir_all(folder);
+        }
     }
 
     #[test]

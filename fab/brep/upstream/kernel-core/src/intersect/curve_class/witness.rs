@@ -544,7 +544,7 @@ struct RangeEnd {
 /// classifier's own answer stands.
 pub(crate) fn tangency_point<O: ClassObject>(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     cc: &CurveClassification<O>,
     source: &Curve,
     source_handle: O,
@@ -748,4 +748,4 @@ pub(crate) fn tangency_point<O: ClassObject>(
 #[cfg(test)]
 #[path = "witness_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0043, T1.

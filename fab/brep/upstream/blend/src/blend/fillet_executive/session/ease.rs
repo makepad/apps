@@ -304,7 +304,7 @@ impl SessionObjects<'_> {
                 let closest = |surf: &Surface, domain: &Extent2d| -> Result<Point2> {
                     let solutions = surf.global_point_solve(
                         k,
-                        Some(SurfaceHandle(surf)),
+                        Some(SurfaceHandle::Surface(surf)),
                         domain,
                         SolverOperation::Minimize,
                         plane_orig,
@@ -531,4 +531,4 @@ impl SessionObjects<'_> {
 #[cfg(test)]
 #[path = "ease_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0045, T1.

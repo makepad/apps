@@ -97,7 +97,7 @@ fn end_at(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn contact_at_shared_vertex<O: ClassObject>(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     cc: &CurveClassification<O>,
     source: &Curve,
     source_handle: O,
@@ -225,4 +225,4 @@ pub(crate) fn contact_at_shared_vertex<O: ClassObject>(
 }
 
 
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): S1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): S1, patch 0043.

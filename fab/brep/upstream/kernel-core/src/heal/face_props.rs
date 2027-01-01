@@ -1957,7 +1957,7 @@ impl<O: LoopObject> FaceProps<O> {
     /// # Errors
     ///
     /// As [`FaceProps::set_props_stage2`], with `seam`'s errors for its seam call.
-    pub fn set_props_stage2_with<C: FaceBrep>(
+    pub fn set_props_stage2_with<C: FaceBrep + ?Sized>(
         &mut self,
         k: &Kernel,
         b: &mut C,
@@ -2902,4 +2902,4 @@ fn keep_unported(r: &Result<()>) -> Result<()> {
 #[cfg(test)]
 #[path = "face_props_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0043, T1.

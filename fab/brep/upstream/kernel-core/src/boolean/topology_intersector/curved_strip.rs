@@ -1362,7 +1362,7 @@ enum EndOn {
 
 /// [`EndOn`] of a point classification read on A's B-rep `b`.
 fn end_on<O: ClassObject>(
-    brep: &impl ClassGeometry<O>,
+    brep: &dyn ClassGeometry<O>,
     b: &Brep,
     end: &PointClassification<O>,
 ) -> EndOn {
@@ -2007,7 +2007,7 @@ fn trim_on(b: &Brep, e: EdgeId, fa: FaceId) -> Result<Option<&Curve>> {
 }
 
 /// The vertex a classification object of A's B-rep names (a vertex or its use).
-fn vertex_of<O: ClassObject>(brep: &impl ClassGeometry<O>, b: &Brep, o: O) -> Option<VertexId> {
+fn vertex_of<O: ClassObject>(brep: &dyn ClassGeometry<O>, b: &Brep, o: O) -> Option<VertexId> {
     match ClassGeometry::topology_entity(brep, o)? {
         (ob, EntityRef::Vertex(v)) if core::ptr::eq(ob, b) => Some(v),
         (ob, EntityRef::Vertexuse(vu)) if core::ptr::eq(ob, b) => vertexuse::vertex(b, vu).ok()?,
@@ -2016,7 +2016,7 @@ fn vertex_of<O: ClassObject>(brep: &impl ClassGeometry<O>, b: &Brep, o: O) -> Op
 }
 
 /// The edge a classification object of A's B-rep names (an edge or its use).
-fn edge_of<O: ClassObject>(brep: &impl ClassGeometry<O>, b: &Brep, o: O) -> Option<EdgeId> {
+fn edge_of<O: ClassObject>(brep: &dyn ClassGeometry<O>, b: &Brep, o: O) -> Option<EdgeId> {
     match ClassGeometry::topology_entity(brep, o)? {
         (ob, EntityRef::Edge(e)) if core::ptr::eq(ob, b) => Some(e),
         (ob, EntityRef::Edgeuse(eu)) if core::ptr::eq(ob, b) => eu1::edge(b, eu).ok()?,
@@ -2025,4 +2025,4 @@ fn edge_of<O: ClassObject>(brep: &impl ClassGeometry<O>, b: &Brep, o: O) -> Opti
 }
 
 
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): S1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): S1, patch 0043.

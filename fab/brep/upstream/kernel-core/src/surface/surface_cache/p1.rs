@@ -2138,7 +2138,7 @@ impl PolarMemo {
 /// A node's data with its object handles translated by `map`.
 fn map_aux<O: Copy, P>(
     a: &BezierAux2d<O>,
-    map: &impl Fn(O) -> Result<P>,
+    map: &dyn Fn(O) -> Result<P>,
 ) -> Result<BezierAux2d<P>> {
     let mut vertex_list = Vec::new();
     for v in &a.vertex_list {
@@ -2615,15 +2615,15 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
         &self,
         map: impl Fn(O) -> Result<P>,
     ) -> Result<SurfaceCache<P>> {
-        self.map_handles_with_surface(&map, |surface| map(surface).map(Some))
+        self.map_handles_with_surface(&map, &|surface| map(surface).map(Some))
     }
 
     pub(crate) fn map_handles_with_surface<P: Copy + PartialEq>(
         &self,
-        map: impl Fn(O) -> Result<P>,
-        map_surface: impl Fn(O) -> Result<Option<P>>,
+        map: &dyn Fn(O) -> Result<P>,
+        map_surface: &dyn Fn(O) -> Result<Option<P>>,
     ) -> Result<SurfaceCache<P>> {
-        let map_aux = |a: &BezierAux2d<O>| map_aux(a, &map);
+        let map_aux = |a: &BezierAux2d<O>| map_aux(a, map);
         let mut patches = Vec::new();
         for p in &self.patches {
             patches.push(BezierPatch {
@@ -2651,14 +2651,14 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
             trimmed_face: self
                 .trimmed_face
                 .filter(|_| binding_current)
-                .map(&map)
+                .map(map)
                 .transpose()?,
             trimmed_face_key: self.trimmed_face_key.filter(|_| binding_current),
             alt_caches: self.alt_caches.clone(),
             tree: self
                 .tree
                 .as_ref()
-                .map(|t| t.map_objects_with_surface(&map, &map_surface))
+                .map(|t| t.map_objects_with_surface(map, map_surface))
                 .transpose()?,
             surface,
             surface_handle: self.surface_handle.map(map_surface).transpose()?.flatten(),
@@ -4492,4 +4492,4 @@ where
 #[cfg(test)]
 #[path = "p1_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0043, T1.

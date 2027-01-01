@@ -1538,6 +1538,9 @@ impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for CertifiedLsi<'t, '_, O> 
     fn solver_mut(&mut self) -> &mut crate::geom::global_solver::GlobalSolver<'t, O> {
         &mut self.solver.base
     }
+    fn as_dyn(&mut self) -> &mut (dyn GlobalSolve<'t, O> + '_) {
+        self
+    }
 
     fn branch_may_contain_answers(&mut self, branch: &Branch) -> Result<bool> {
         let may = self.solver.may_contain_answers(branch)?;
@@ -2615,4 +2618,4 @@ fn combine_solutions(
 #[cfg(test)]
 #[path = "p10_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0036, T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0036, patch 0042, T1.

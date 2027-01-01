@@ -132,6 +132,9 @@ impl<'a, O: SolutionObject + 'a> GlobalSolve<'a, O> for AllSolutions<'a, O> {
     fn solver_mut(&mut self) -> &mut GlobalSolver<'a, O> {
         &mut self.base
     }
+    fn as_dyn(&mut self) -> &mut (dyn GlobalSolve<'a, O> + '_) {
+        self
+    }
     fn identical_solutions(
         &self,
         a: &Solution<O>,
@@ -407,4 +410,4 @@ pub(super) fn accumulate<O: SolutionObject>(
 mod tests;
 
 
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): S1, T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): S1, patch 0042, T1.

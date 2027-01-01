@@ -2629,7 +2629,7 @@ pub fn faces_that_meet(
                 if ce.proved_apart(k, de.interval, ch, dh.interval, grow)? {
                     continue;
                 }
-                let met = ce.global_curve_intersect::<crate::topology::ObjectHandle>(
+                let met = ce.global_curve_intersect::<crate::surface::surface::p4::NoObject>(
                     k,
                     &de.interval,
                     ch,
@@ -2838,4 +2838,4 @@ pub fn tessellate_boundaries(
 #[cfg(test)]
 #[path = "api_brep_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0044, T1.

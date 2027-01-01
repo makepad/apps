@@ -260,7 +260,7 @@ fn as_topology<O: ClassObject>(o: Option<O>) -> Option<O> {
 }
 
 /// The curve behind `o` (a `NULL` dereference upstream for none).
-fn curve_of<O: Copy>(geometry: &impl ClassGeometry<O>, o: Option<O>) -> Result<&Curve> {
+fn curve_of<O: Copy>(geometry: &dyn ClassGeometry<O>, o: Option<O>) -> Result<&Curve> {
     o.and_then(|o| geometry.curve(o))
         .ok_or(dangling("curve handle is null or unknown"))
 }
@@ -287,7 +287,7 @@ fn curve_conservative_box(k: &Kernel, curve: &Curve, dom: &Extent1d) -> Result<O
 /// one vertex too. Such an interval makes no proto edge.
 fn interval_makes_no_edge<O: ClassObject>(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     tol: f64,
     [classification1, classification2]: [&CurveClassification<O>; 2],
     ci1: &CurveInterval<O>,
@@ -3169,7 +3169,7 @@ fn vertex_distance<O: Copy>(brep: &impl ProtoBrep<O>, v1: O, v2: O) -> Result<f6
 /// # Errors
 ///
 /// Those of [`crate::topology::vertex::ends_seam_edge`].
-fn ends_seam<O: Copy>(brep: &impl ClassGeometry<O>, v: O) -> Result<bool> {
+fn ends_seam<O: Copy>(brep: &dyn ClassGeometry<O>, v: O) -> Result<bool> {
     match brep.topology_entity(v) {
         Some((b, EntityRef::Vertex(id))) => crate::topology::vertex::ends_seam_edge(b, id),
         _ => Ok(false),
@@ -4010,7 +4010,7 @@ fn on_edge_curve<O: ClassObject>(
 /// Those of the circles' intersection; an unported or cancelled drop of the touching point.
 fn touch_of_edges<O: ClassObject>(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     pc1: &mut PointClassification<O>,
     pc2: &mut PointClassification<O>,
     beside: bool,
@@ -4183,7 +4183,7 @@ fn line_touch(
 /// Those of the intersection; an unported or cancelled evaluation or drop.
 fn meeting_beside<O: ClassObject>(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     pc: &PointClassification<O>,
     (circle_curve, circle, circle_ivl): (&Curve, &crate::curve::ellipse::Ellipse, &Extent1d),
     (line_curve, line, line_ivl): (&Curve, &crate::curve::line::Line, &Extent1d),
@@ -4302,4 +4302,4 @@ fn stretch_within_circle(
 #[cfg(test)]
 #[path = "p3_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, patch 0043, T1.

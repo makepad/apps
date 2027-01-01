@@ -203,7 +203,7 @@ impl Default for IntersectEdgesOptions {
 use crate::geom::solution_array::ObjRef as Side;
 const SOURCE: u32 = 0;
 const TARGET: u32 = 1;
-fn curve<O: ClassObject>(g: &impl ClassGeometry<O>, handle: O) -> Result<&Curve> {
+fn curve<O: ClassObject>(g: &dyn ClassGeometry<O>, handle: O) -> Result<&Curve> {
     g.curve(handle)
         .ok_or_else(|| SolidError::intersect(OP, IntersectFailure::CurveHandleUnresolved))
 }
@@ -576,12 +576,12 @@ fn golden_touch(
 /// counted: the insertion writes a vertex only to raise its tolerance
 /// (`Mutable::set_vertex_tolerance` in `p5`), which no curve depends on. `wrote` is set
 /// when the access is handed out, written to or not, so it never misses a write.
-struct WriteWatch<'g, G> {
-    geometry: &'g mut G,
+struct WriteWatch<'g, O> {
+    geometry: &'g mut dyn ClassGeometryMut<O>,
     wrote: bool,
 }
 
-impl<O, G: ClassGeometry<O>> ClassGeometry<O> for WriteWatch<'_, G> {
+impl<O> ClassGeometry<O> for WriteWatch<'_, O> {
     fn curve(&self, o: O) -> Option<&Curve> {
         self.geometry.curve(o)
     }
@@ -629,7 +629,7 @@ impl<O, G: ClassGeometry<O>> ClassGeometry<O> for WriteWatch<'_, G> {
     }
 }
 
-impl<O, G: ClassGeometryMut<O>> ClassGeometryMut<O> for WriteWatch<'_, G> {
+impl<O> ClassGeometryMut<O> for WriteWatch<'_, O> {
     fn curve_mut(&mut self, o: O) -> Option<&mut Curve> {
         self.wrote = true;
         self.geometry.curve_mut(o)
@@ -664,7 +664,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn intersect_edges(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         edges: &[BoundaryEdge<O>],
         surface: &Surface,
         options: IntersectEdgesOptions,
@@ -742,7 +742,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn intersect_edges_mut(
         &mut self,
         k: &Kernel,
-        geometry: &mut impl ClassGeometryMut<O>,
+        geometry: &mut dyn ClassGeometryMut<O>,
         edges: &[BoundaryEdge<O>],
         surface: Option<&Surface>,
         options: IntersectEdgesOptions,
@@ -759,7 +759,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub(crate) fn intersect_edges_mut_stopping_on_write(
         &mut self,
         k: &Kernel,
-        geometry: &mut impl ClassGeometryMut<O>,
+        geometry: &mut dyn ClassGeometryMut<O>,
         edges: &[BoundaryEdge<O>],
         surface: Option<&Surface>,
         options: IntersectEdgesOptions,
@@ -770,7 +770,7 @@ impl<O: ClassObject> CurveClassification<O> {
     fn intersect_edges_mut_in(
         &mut self,
         k: &Kernel,
-        geometry: &mut impl ClassGeometryMut<O>,
+        geometry: &mut dyn ClassGeometryMut<O>,
         edges: &[BoundaryEdge<O>],
         surface: Option<&Surface>,
         options: IntersectEdgesOptions,
@@ -926,7 +926,7 @@ impl<O: ClassObject> CurveClassification<O> {
     fn edge_solutions<'w>(
         &self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         working: &'w Curve,
         source_handle: O,
         source_zone: f64,
@@ -1271,7 +1271,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn intersect_ts_bound<C: Copy + PartialEq>(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         face: &BoundaryFace<'_, O, C>,
         do_check_3d: bool,
     ) -> Result<()> {
@@ -1327,7 +1327,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn ts_bound_cached_visits<C: Copy + PartialEq>(
         &self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         face: &BoundaryFace<'_, O, C>,
     ) -> Result<Option<CachedVisits<O>>> {
         let source_handle = self
@@ -1441,7 +1441,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn ts_bound_vertex(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         surface: &Surface,
         vertex: BoundaryVertex<O>,
         do_check_3d: bool,
@@ -1462,7 +1462,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn ts_bound_edgeuse(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         surface: &Surface,
         edgeuse: BoundaryEdgeuse<O>,
     ) -> Result<()> {
@@ -1483,7 +1483,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn ts_bound_edgeuse_hits(
         &self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         surface: &Surface,
         edgeuse: BoundaryEdgeuse<O>,
         cached: bool,
@@ -1506,7 +1506,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn insert_edgeuse_hits_mut(
         &mut self,
         k: &Kernel,
-        geometry: &mut impl ClassGeometryMut<O>,
+        geometry: &mut dyn ClassGeometryMut<O>,
         hits: EdgeuseHits<O>,
     ) -> Result<()> {
         let Some(mut solutions) = hits.solutions else {
@@ -1525,7 +1525,7 @@ impl<O: ClassObject> CurveClassification<O> {
     fn p9_vertex(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         source: &Curve,
         surface: &Surface,
         vertex: BoundaryVertex<O>,
@@ -1613,7 +1613,7 @@ impl<O: ClassObject> CurveClassification<O> {
     fn p9_edgeuse(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         source_handle: O,
         surface: &Surface,
         eu: BoundaryEdgeuse<O>,
@@ -1636,7 +1636,7 @@ impl<O: ClassObject> CurveClassification<O> {
     fn p9_edgeuse_hits(
         &self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         source_handle: O,
         surface: &Surface,
         eu: BoundaryEdgeuse<O>,
@@ -1897,4 +1897,4 @@ pub struct EdgeuseHits<O> {
 #[cfg(test)]
 #[path = "p9_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, patch 0043, T1.

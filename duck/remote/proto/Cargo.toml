@@ -1,0 +1,9 @@
+[package]
+name = "makepad-duck-remote-proto"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "What MicroDuck's remote in a browser and the Duck app say to each other"
+
+[dependencies]
+makepad-strict-json = { path = "../../../../../libs/strict_json" }

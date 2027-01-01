@@ -134,8 +134,7 @@ pub trait ClassGeometryMut<O>: ClassGeometry<O> {
 
 /// The edits of part 5 over either kind of adapter.
 trait Access<O: ClassObject> {
-    type Geometry: ClassGeometry<O>;
-    fn geometry(&self) -> &Self::Geometry;
+    fn geometry(&self) -> &dyn ClassGeometry<O>;
     /// `pVtx->SetTolerance(tol)` (upstream defaults: only if larger).
     fn set_vertex_tolerance(&mut self, vertex: O, tol: f64) -> Result<()>;
     /// The classification curve `m_cpCurve`, for an in-place edit.
@@ -155,11 +154,10 @@ trait Access<O: ClassObject> {
 }
 
 /// A read-only adapter: every edit defers.
-struct ReadOnly<'g, G>(&'g G);
+struct ReadOnly<'g, O>(&'g dyn ClassGeometry<O>);
 
-impl<O: ClassObject, G: ClassGeometry<O>> Access<O> for ReadOnly<'_, G> {
-    type Geometry = G;
-    fn geometry(&self) -> &G {
+impl<O: ClassObject> Access<O> for ReadOnly<'_, O> {
+    fn geometry(&self) -> &dyn ClassGeometry<O> {
         self.0
     }
     fn set_vertex_tolerance(&mut self, _vertex: O, _tol: f64) -> Result<()> {
@@ -195,11 +193,10 @@ impl<O: ClassObject, G: ClassGeometry<O>> Access<O> for ReadOnly<'_, G> {
 }
 
 /// A mutable adapter: the edits are made.
-struct Mutable<'g, G>(&'g mut G);
+struct Mutable<'g, O>(&'g mut dyn ClassGeometryMut<O>);
 
-impl<O: ClassObject, G: ClassGeometryMut<O>> Access<O> for Mutable<'_, G> {
-    type Geometry = G;
-    fn geometry(&self) -> &G {
+impl<O: ClassObject> Access<O> for Mutable<'_, O> {
+    fn geometry(&self) -> &dyn ClassGeometry<O> {
         self.0
     }
     fn set_vertex_tolerance(&mut self, vertex: O, tol: f64) -> Result<()> {
@@ -258,7 +255,7 @@ const LOOSE_SRF_DROP_SIZE: f64 = 1.0e-8;
 #[allow(clippy::too_many_arguments)] // upstream's locals
 fn project_vertex_point<O>(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     any_uv_curve: Option<O>,
     surface: &Surface,
     vertex_point: Point3,
@@ -479,7 +476,7 @@ pub(crate) fn drop_reach_box(k: &Kernel, curve: &Curve, interval: &Extent1d) -> 
 /// when both large-gap processing and a face are present.
 fn vertex_big_gap_tolerance<O: Copy>(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     vertex: O,
     surface: &Surface,
     face: Option<O>,
@@ -508,7 +505,7 @@ fn vertex_big_gap_tolerance<O: Copy>(
 /// ([`crate::topology::vertex::inside_face`]); `false` where the adapter resolves either
 /// to no topology or the two lie in different B-reps.
 pub(super) fn pole_of_face<O: ClassObject>(
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     vertex: O,
     face: Option<O>,
 ) -> Result<bool> {
@@ -541,7 +538,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub(crate) fn lies_on_pole(
         &self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         interval: &CurveInterval<O>,
     ) -> Result<bool> {
         let (start, end) = (&interval.start, &interval.end);
@@ -582,7 +579,7 @@ impl<O: ClassObject> CurveClassification<O> {
         )
     }
 
-    fn p5_closed(&self, k: &Kernel, geometry: &impl ClassGeometry<O>) -> Result<bool> {
+    fn p5_closed(&self, k: &Kernel, geometry: &dyn ClassGeometry<O>) -> Result<bool> {
         let Some(handle) = self.curve() else {
             return Ok(false);
         };
@@ -608,7 +605,7 @@ impl<O: ClassObject> CurveClassification<O> {
     fn p5_classify_crv_loc_by_index(
         k: &Kernel,
         classification: &Self,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         index: usize,
     ) -> Result<(Point3, f64)> {
         classification.classify_crv_loc_by_index(k, geometry, index)
@@ -617,7 +614,7 @@ impl<O: ClassObject> CurveClassification<O> {
     fn p5_merge_interval(
         classification: &mut Self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         index: usize,
         vertices_only: bool,
     ) -> Result<MergedTopology<O>> {
@@ -631,7 +628,7 @@ impl<O: ClassObject> CurveClassification<O> {
 
     fn p5_merge_interval_in(
         classification: &mut Self,
-        a: &mut impl Imprint<O>,
+        a: &mut dyn Imprint<O>,
         index: usize,
         vertices_only: bool,
         peer: FilletPeer<'_, O>,
@@ -651,7 +648,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn extract_geometry(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         other: &mut Self,
         options: ExtractOptions,
     ) -> Result<ExtractedGeometry> {
@@ -668,7 +665,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn extract_geometry_mut(
         &mut self,
         k: &Kernel,
-        geometry: &mut impl ClassGeometryMut<O>,
+        geometry: &mut dyn ClassGeometryMut<O>,
         other: &mut Self,
         options: ExtractOptions,
     ) -> Result<ExtractedGeometry> {
@@ -680,7 +677,7 @@ impl<O: ClassObject> CurveClassification<O> {
     fn extract_homogenized(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         other: &mut Self,
         options: ExtractOptions,
     ) -> Result<ExtractedGeometry> {
@@ -752,7 +749,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn fixup_classification(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
     ) -> Result<()> {
         let allowed = self.size().saturating_mul(3).saturating_add(1);
         let mut restarts = allowed;
@@ -790,7 +787,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn insert_topology_intersections(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         solutions: &[Solution<O>],
         object_index: usize,
     ) -> Result<()> {
@@ -885,7 +882,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn intersect_vertices(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         vertices: &[O],
         surface: &Surface,
         has_big_gaps: bool,
@@ -913,7 +910,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn intersect_vertices_mut(
         &mut self,
         k: &Kernel,
-        geometry: &mut impl ClassGeometryMut<O>,
+        geometry: &mut dyn ClassGeometryMut<O>,
         vertices: &[O],
         surface: &Surface,
         has_big_gaps: bool,
@@ -938,7 +935,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub(crate) fn intersect_vertices_mut_stopping_on_refine(
         &mut self,
         k: &Kernel,
-        geometry: &mut impl ClassGeometryMut<O>,
+        geometry: &mut dyn ClassGeometryMut<O>,
         vertices: &[O],
         surface: &Surface,
         has_big_gaps: bool,
@@ -962,7 +959,7 @@ impl<O: ClassObject> CurveClassification<O> {
     fn intersect_vertices_in(
         &mut self,
         k: &Kernel,
-        access: &mut impl Access<O>,
+        access: &mut dyn Access<O>,
         vertices: &[O],
         surface: &Surface,
         has_big_gaps: bool,
@@ -986,7 +983,7 @@ impl<O: ClassObject> CurveClassification<O> {
     fn intersect_vertices_impl(
         &mut self,
         k: &Kernel,
-        access: &mut impl Access<O>,
+        access: &mut dyn Access<O>,
         vertices: &[O],
         surface: &Surface,
         has_big_gaps: bool,
@@ -1298,7 +1295,7 @@ impl<O: ClassObject> CurveClassification<O> {
     fn refine_vertex_solutions(
         &mut self,
         k: &Kernel,
-        access: &mut impl Access<O>,
+        access: &mut dyn Access<O>,
         wrapped: &mut Option<Curve>,
         solutions: &mut SolutionArray<NoObject>,
         vertex: O,
@@ -1496,7 +1493,7 @@ impl<O: ClassObject> CurveClassification<O> {
     /// The edge uses of `vertex`'s edges (`SmVertex::GetEdges`, `SmEdge::GetEdgeuses`),
     /// each edge followed by those of its Boolean mate when the classification has a
     /// topology intersector (`GetOtherMate`, else `GetBrepMate`).
-    fn vertex_edge_edgeuses(&self, geometry: &impl ClassGeometry<O>, vertex: O) -> Result<Vec<O>> {
+    fn vertex_edge_edgeuses(&self, geometry: &dyn ClassGeometry<O>, vertex: O) -> Result<Vec<O>> {
         let (b, v) = super::p7::vertex_of(geometry, vertex, "SmVertex::GetEdges")?;
         let handle = |b: &Brep, entity: EntityRef| {
             geometry
@@ -1545,7 +1542,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn merge_classifications(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         other: &mut Self,
         merge_singularities: bool,
     ) -> Result<(MergedTopology<O>, MergedTopology<O>)> {
@@ -1566,7 +1563,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn merge_classifications_mut(
         &mut self,
         k: &mut Kernel,
-        geometry: &mut impl MergeIntervalBrep<O>,
+        geometry: &mut dyn MergeIntervalBrep<O>,
         other: &mut Self,
         merge_singularities: bool,
     ) -> Result<(MergedTopology<O>, MergedTopology<O>)> {
@@ -1587,7 +1584,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn merge_classifications_linked_mut(
         &mut self,
         k: &mut Kernel,
-        geometry: &mut impl MergeIntervalBrep<O>,
+        geometry: &mut dyn MergeIntervalBrep<O>,
         other: &mut Self,
         merge_singularities: bool,
     ) -> Result<(MergedTopology<O>, MergedTopology<O>)> {
@@ -1601,7 +1598,7 @@ impl<O: ClassObject> CurveClassification<O> {
 
     fn merge_classifications_in(
         &mut self,
-        a: &mut impl Imprint<O>,
+        a: &mut dyn Imprint<O>,
         other: &mut Self,
         merge_singularities: bool,
         link: PairLink,
@@ -1694,7 +1691,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn merge_intervals(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         vertices_only: bool,
     ) -> Result<MergedTopology<O>> {
         self.merge_intervals_with_partial(k, geometry, vertices_only)
@@ -1706,7 +1703,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub(crate) fn merge_intervals_with_partial(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         vertices_only: bool,
     ) -> Result<MergedTopology<O>, PartialMergeError<O>> {
         self.merge_intervals_using(vertices_only, |c, j, v| {
@@ -1722,7 +1719,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn merge_intervals_mut(
         &mut self,
         k: &mut Kernel,
-        geometry: &mut impl MergeIntervalBrep<O>,
+        geometry: &mut dyn MergeIntervalBrep<O>,
         vertices_only: bool,
     ) -> Result<MergedTopology<O>> {
         self.merge_intervals_mut_with_partial(k, geometry, vertices_only)
@@ -1734,7 +1731,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub(crate) fn merge_intervals_mut_with_partial(
         &mut self,
         k: &mut Kernel,
-        geometry: &mut impl MergeIntervalBrep<O>,
+        geometry: &mut dyn MergeIntervalBrep<O>,
         vertices_only: bool,
     ) -> Result<MergedTopology<O>, PartialMergeError<O>> {
         let mut a = MutableImprint { k, g: geometry };
@@ -1790,7 +1787,7 @@ impl<O: ClassObject> CurveClassification<O> {
 /// dereferences a null pointer; Rust returns an invalid-input error for that branch.
 pub fn insert_solutions<O: ClassObject>(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     classification: &mut CurveClassification<O>,
     solutions: &mut [Solution<O>],
     object: O,
@@ -1814,7 +1811,7 @@ pub fn insert_solutions<O: ClassObject>(
 /// cannot resolve mutably is invalid input.
 pub fn insert_solutions_mut<O: ClassObject>(
     k: &Kernel,
-    geometry: &mut impl ClassGeometryMut<O>,
+    geometry: &mut dyn ClassGeometryMut<O>,
     classification: &mut CurveClassification<O>,
     solutions: &mut [Solution<O>],
     object: O,
@@ -1831,8 +1828,8 @@ pub fn insert_solutions_mut<O: ClassObject>(
 }
 
 /// The edge curve of an edge target (`pEdge->GetCurve()`), or the target curve.
-fn target_curve<O: ClassObject, G: ClassGeometry<O>>(
-    geometry: &G,
+fn target_curve<O: ClassObject>(
+    geometry: &dyn ClassGeometry<O>,
     edge: Option<O>,
     object: O,
 ) -> Result<Option<&Curve>> {
@@ -1847,7 +1844,7 @@ fn target_curve<O: ClassObject, G: ClassGeometry<O>>(
 
 fn insert_solutions_in<O: ClassObject>(
     k: &Kernel,
-    access: &mut impl Access<O>,
+    access: &mut dyn Access<O>,
     classification: &mut CurveClassification<O>,
     solutions: &mut [Solution<O>],
     object: O,
@@ -2070,7 +2067,7 @@ fn insert_solutions_in<O: ClassObject>(
 /// Those of the edge's interval lookup and of the curves' evaluations.
 fn run_reaches_ends<O: ClassObject>(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     classification: &CurveClassification<O>,
     sol: &Solution<O>,
     edge: O,
@@ -2114,7 +2111,7 @@ fn run_reaches_ends<O: ClassObject>(
 /// solution is done with (inserted or skipped).
 fn edge_end_vertex_snap<O: ClassObject>(
     k: &Kernel,
-    access: &mut impl Access<O>,
+    access: &mut dyn Access<O>,
     classification: &mut CurveClassification<O>,
     sol: &Solution<O>,
     edge: O,
@@ -2168,22 +2165,22 @@ trait EdgeEndSite {
 }
 
 /// The caller of [`snap_to_edge_end`].
-struct SnapSite<'a, O, A> {
-    access: &'a mut A,
+struct SnapSite<'a, O> {
+    access: &'a mut dyn Access<O>,
     classification: &'a mut CurveClassification<O>,
     edge: O,
     /// The vertex being checked, once entered.
     vertex: Option<O>,
 }
 
-impl<O: ClassObject, A: Access<O>> SnapSite<'_, O, A> {
+impl<O: ClassObject> SnapSite<'_, O> {
     fn vertex(&self) -> Result<O> {
         self.vertex
             .ok_or(SolidError::invalid_input(OP, "vertex without handle"))
     }
 }
 
-impl<O: ClassObject, A: Access<O>> EdgeEndSite for SnapSite<'_, O, A> {
+impl<O: ClassObject> EdgeEndSite for SnapSite<'_, O> {
     fn edge_curve(&self) -> Result<&Curve> {
         super::p3::edge_curve(self.access.geometry(), self.edge)?
             .ok_or(SolidError::invalid_input(OP, "edge without a curve"))
@@ -2388,7 +2385,7 @@ fn snap_to_edge_end(
 
 fn collapse_short_range<O: ClassObject>(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     sol: &mut Solution<O>,
     tolerance: f64,
 ) -> Result<()> {
@@ -2458,7 +2455,7 @@ fn counts_differ<O: ClassObject>(
 /// Those of the topology walks and the curve evaluations.
 fn loose_vertex_end_gap<O: ClassObject>(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     vertex: O,
     point: Point3,
     vertex_zone: f64,
@@ -2517,4 +2514,4 @@ fn vertex_end_gap(
 #[cfg(test)]
 #[path = "p5_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0036, T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0036, patch 0043, T1.

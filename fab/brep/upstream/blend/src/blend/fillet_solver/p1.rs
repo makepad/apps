@@ -2020,7 +2020,7 @@ impl FilletSolver {
         &mut self,
         k: &Kernel,
         pseudo: &mut FilletBrep,
-        geometry: &impl ClassGeometry<EntityRef>,
+        geometry: &dyn ClassGeometry<EntityRef>,
         fillet_geom_index: usize,
         trim_type: i32,
         ivls1: &[Extent1d],
@@ -2058,7 +2058,7 @@ impl FilletSolver {
         &mut self,
         k: &Kernel,
         pseudo: &mut FilletBrep,
-        geometry: &impl ClassGeometry<FilletClassObject>,
+        geometry: &dyn ClassGeometry<FilletClassObject>,
         fillet_geom_index: usize,
         trim_type: i32,
         ivls1: &[Extent1d],
@@ -2120,7 +2120,7 @@ impl FilletSolver {
         &mut self,
         k: &Kernel,
         pseudo: &mut FilletBrep,
-        geometry: &impl ClassGeometry<FilletClassObject>,
+        geometry: &dyn ClassGeometry<FilletClassObject>,
         fillet_geom_index: usize,
         trim_type: i32,
         ivls1: &[Extent1d],
@@ -4304,4 +4304,4 @@ pub use rails::{
 #[cfg(test)]
 #[path = "p1_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0028, T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0028, patch 0045, T1.

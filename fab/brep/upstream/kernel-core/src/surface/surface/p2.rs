@@ -4812,7 +4812,7 @@ impl Surface {
         &self,
         k: &Kernel,
         this: O,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         classification: &mut CurveClassification<O>,
     ) -> Result<()> {
         // init output
@@ -9220,6 +9220,9 @@ impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for LsiGlobalSolver<'t, '_, 
     fn solver_mut(&mut self) -> &mut GlobalSolver<'t, O> {
         &mut self.base
     }
+    fn as_dyn(&mut self) -> &mut (dyn GlobalSolve<'t, O> + '_) {
+        self
+    }
 
     fn branch_may_contain_answers(&mut self, branch: &Branch) -> Result<bool> {
         self.may_contain_answers(branch)
@@ -9490,4 +9493,4 @@ mod swap_definition_tests;
 #[cfg(test)]
 #[path = "p2__order_dependence_tests.rs"]
 mod order_dependence_tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): S1, patch 0006, patch 0014, T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): S1, patch 0006, patch 0014, patch 0042, T1.

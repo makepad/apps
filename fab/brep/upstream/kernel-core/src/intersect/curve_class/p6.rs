@@ -113,7 +113,7 @@ const OP: &str = "intersect::curve_class::p6";
 /// `target = target.Combine(other)` through adapter `a` (which makes or defers the
 /// vertex move of the propagated surf/surf/surf point).
 fn combine_in<O: ClassObject>(
-    a: &mut impl Imprint<O>,
+    a: &mut dyn Imprint<O>,
     target: &mut PointClassification<O>,
     other: &PointClassification<O>,
 ) -> Result<()> {
@@ -164,7 +164,7 @@ fn gap_past_merge_bound(bounds_growth: bool, gap: f64, bound: f64) -> Option<Boo
 /// not a second representation of the edge's exact curve: their distance is the merge's
 /// own identification of the two, not a gap between two certificates (validity §8). An
 /// adapter that cannot resolve topology keeps the bounded rule.
-fn edge_is_seam<O: ClassObject>(geometry: &impl ClassGeometry<O>, edge: O) -> bool {
+fn edge_is_seam<O: ClassObject>(geometry: &dyn ClassGeometry<O>, edge: O) -> bool {
     let Some((b, EntityRef::Edge(e))) = geometry.topology_entity(edge) else {
         return false;
     };
@@ -187,7 +187,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn homogenize(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         other: &mut Self,
     ) -> Result<()> {
         self.homogenize_in(k, &mut ReadOnlyParams(geometry), other)
@@ -203,7 +203,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn homogenize_mut(
         &mut self,
         k: &Kernel,
-        geometry: &mut impl ClassGeometryMut<O>,
+        geometry: &mut dyn ClassGeometryMut<O>,
         other: &mut Self,
     ) -> Result<()> {
         self.homogenize_in(k, &mut MutableParams(geometry), other)
@@ -213,7 +213,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub(super) fn homogenize_in(
         &mut self,
         k: &Kernel,
-        access: &mut impl PointParams<O>,
+        access: &mut dyn PointParams<O>,
         other: &mut Self,
     ) -> Result<()> {
         homogenize_boundaries(k, access, self, other)?;
@@ -239,7 +239,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn insert_curve_interval(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         input: &CurveInterval<O>,
     ) -> Result<()> {
         self.insert_curve_interval_in(&mut ReadOnly { k, g: geometry }, input)
@@ -256,7 +256,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn insert_curve_interval_mut(
         &mut self,
         k: &mut Kernel,
-        geometry: &mut impl MergeIntervalBrep<O>,
+        geometry: &mut dyn MergeIntervalBrep<O>,
         input: &CurveInterval<O>,
     ) -> Result<()> {
         self.insert_curve_interval_in(&mut Mutable { k, g: geometry }, input)
@@ -265,7 +265,7 @@ impl<O: ClassObject> CurveClassification<O> {
     /// `InsertCurveInterval` over either kind of adapter.
     fn insert_curve_interval_in(
         &mut self,
-        a: &mut impl Imprint<O>,
+        a: &mut dyn Imprint<O>,
         input: &CurveInterval<O>,
     ) -> Result<()> {
         // every restart removes one interval, or splits an interval the input ends inside
@@ -315,7 +315,7 @@ impl<O: ClassObject> CurveClassification<O> {
     /// upstream never does, and a split there can still fail a later stage.
     fn part_lies_on(
         &self,
-        a: &mut impl Imprint<O>,
+        a: &mut dyn Imprint<O>,
         on: &PointClassification<O>,
         lo: f64,
         hi: f64,
@@ -349,7 +349,7 @@ impl<O: ClassObject> CurveClassification<O> {
     /// One point of [`Self::part_lies_on`]: the curve's point at parameter `t`.
     fn point_lies_on(
         &self,
-        a: &mut impl Imprint<O>,
+        a: &mut dyn Imprint<O>,
         on: &PointClassification<O>,
         t: f64,
     ) -> Result<bool> {
@@ -413,7 +413,7 @@ impl<O: ClassObject> CurveClassification<O> {
     // `split` records the splits made at the input's start and end.
     fn insert_curve_interval_step(
         &mut self,
-        a: &mut impl Imprint<O>,
+        a: &mut dyn Imprint<O>,
         input: &CurveInterval<O>,
         split: &mut [bool; 2],
     ) -> Result<bool> {
@@ -627,7 +627,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn fix_end_point_class(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         index: usize,
         point: Point3,
     ) -> Result<bool> {
@@ -675,7 +675,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn merge_interval(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         index: usize,
         vertices_only: bool,
     ) -> Result<MergeIntervalOutput<O>> {
@@ -693,7 +693,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn merge_interval_with(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         index: usize,
         vertices_only: bool,
         other: Option<&CurveClassification<O>>,
@@ -720,7 +720,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn merge_interval_mut(
         &mut self,
         k: &mut Kernel,
-        geometry: &mut impl MergeIntervalBrep<O>,
+        geometry: &mut dyn MergeIntervalBrep<O>,
         index: usize,
         vertices_only: bool,
         other: Option<&CurveClassification<O>>,
@@ -730,7 +730,7 @@ impl<O: ClassObject> CurveClassification<O> {
 
     pub(super) fn merge_interval_in(
         &mut self,
-        a: &mut impl Imprint<O>,
+        a: &mut dyn Imprint<O>,
         index: usize,
         vertices_only: bool,
         other: Option<&CurveClassification<O>>,
@@ -741,7 +741,7 @@ impl<O: ClassObject> CurveClassification<O> {
     #[allow(clippy::too_many_lines)] // upstream's MergeInterval, in one piece
     pub(super) fn merge_interval_using_peer(
         &mut self,
-        a: &mut impl Imprint<O>,
+        a: &mut dyn Imprint<O>,
         index: usize,
         vertices_only: bool,
         peer: FilletPeer<'_, O>,
@@ -1045,7 +1045,7 @@ impl<O: ClassObject> CurveClassification<O> {
     #[allow(clippy::too_many_lines)] // upstream's branch, in one piece
     fn merge_face_interval(
         &mut self,
-        a: &mut impl Imprint<O>,
+        a: &mut dyn Imprint<O>,
         index: usize,
         start_v: O,
         end_v: O,
@@ -1284,7 +1284,7 @@ impl<O: ClassObject> CurveClassification<O> {
     /// the edge's second representation, so that edge keeps upstream's growth.
     fn merge_edge_interval(
         &mut self,
-        a: &mut impl Imprint<O>,
+        a: &mut dyn Imprint<O>,
         index: usize,
         peer: FilletPeer<'_, O>,
     ) -> Result<()> {
@@ -1410,7 +1410,7 @@ impl<O: ClassObject> CurveClassification<O> {
     /// data (its status is ignored).
     fn fillet_geometry(
         &self,
-        a: &mut impl Imprint<O>,
+        a: &mut dyn Imprint<O>,
         index: usize,
         peer: FilletPeer<'_, O>,
         todo: u64,
@@ -1438,7 +1438,7 @@ impl<O: ClassObject> CurveClassification<O> {
     }
 
     /// `SmTol::IsDegenerate(m_cpCurve, rIvl.m_vInterval, &tol)`.
-    fn is_degenerate_interval(&self, a: &impl Imprint<O>, index: usize, tol: f64) -> Result<bool> {
+    fn is_degenerate_interval(&self, a: &dyn Imprint<O>, index: usize, tol: f64) -> Result<bool> {
         let curve = match self.curve() {
             Some(c) => Some(
                 a.geometry()
@@ -1453,7 +1453,7 @@ impl<O: ClassObject> CurveClassification<O> {
     /// `if (pMate) (*pMate) = value` for `GetPointClassMateByIndex(boundary)`.
     fn set_mate(
         &mut self,
-        a: &impl Imprint<O>,
+        a: &dyn Imprint<O>,
         boundary: usize,
         value: &PointClassification<O>,
     ) -> Result<()> {
@@ -1547,7 +1547,7 @@ pub trait MergeIntervalBrep<O>: ClassGeometryMut<O> {
 /// an object the adapter cannot resolve mutably.
 pub fn merge_into_object_mut<O: ClassObject>(
     k: &mut Kernel,
-    geometry: &mut impl MergeIntervalBrep<O>,
+    geometry: &mut dyn MergeIntervalBrep<O>,
     pc: &mut PointClassification<O>,
     src_point: Point3,
 ) -> Result<MergeOutputs<O>> {
@@ -1569,9 +1569,8 @@ pub(super) struct SectorQuery<'c, O> {
 /// The B-rep edits of `MergeInterval` and `MergePointClass` over either kind of
 /// adapter: a read-only one defers each edit, a [`MergeIntervalBrep`] makes it.
 pub(super) trait Imprint<O: ClassObject> {
-    type Geometry: ClassGeometry<O>;
     fn kernel(&self) -> &Kernel;
-    fn geometry(&self) -> &Self::Geometry;
+    fn geometry(&self) -> &dyn ClassGeometry<O>;
     /// `SmPointClassification::MergeIntoObject(srcPoint, pOptNewEdges, pOptNewVertices)`.
     fn merge_into_object(
         &mut self,
@@ -1669,9 +1668,9 @@ pub(super) trait Imprint<O: ClassObject> {
 }
 
 /// A read-only adapter: every B-rep edit defers.
-pub(super) struct ReadOnly<'a, G> {
+pub(super) struct ReadOnly<'a, O> {
     pub(super) k: &'a Kernel,
-    pub(super) g: &'a G,
+    pub(super) g: &'a dyn ClassGeometry<O>,
 }
 
 /// `Unported` for an edit a read-only adapter cannot make.
@@ -1680,12 +1679,11 @@ fn read_only(upstream: &'static str) -> SolidError {
     SolidError::unported(upstream, "topology.brep_p1")
 }
 
-impl<O: ClassObject, G: ClassGeometry<O>> Imprint<O> for ReadOnly<'_, G> {
-    type Geometry = G;
+impl<O: ClassObject> Imprint<O> for ReadOnly<'_, O> {
     fn kernel(&self) -> &Kernel {
         self.k
     }
-    fn geometry(&self) -> &G {
+    fn geometry(&self) -> &dyn ClassGeometry<O> {
         self.g
     }
     fn merge_into_object(
@@ -1830,9 +1828,9 @@ impl<O: ClassObject, G: ClassGeometry<O>> Imprint<O> for ReadOnly<'_, G> {
 }
 
 /// A mutable adapter: the B-rep edits are made.
-pub(super) struct Mutable<'a, G> {
+pub(super) struct Mutable<'a, O> {
     pub(super) k: &'a mut Kernel,
-    pub(super) g: &'a mut G,
+    pub(super) g: &'a mut dyn MergeIntervalBrep<O>,
 }
 
 fn unresolved_mut() -> SolidError {
@@ -1841,8 +1839,8 @@ fn unresolved_mut() -> SolidError {
 
 /// The context of `object`, and the arena entity of each of `members` that belongs to
 /// the same B-rep (`None` for one of another B-rep).
-fn context_with<'g, O: ClassObject, G: MergeIntervalBrep<O>>(
-    g: &'g mut G,
+fn context_with<'g, O: ClassObject>(
+    g: &'g mut dyn MergeIntervalBrep<O>,
     object: O,
     members: &[O],
 ) -> Result<(MergeContextWithIdentity<'g, O>, Vec<Option<EntityRef>>)> {
@@ -1881,12 +1879,11 @@ fn wrong_target(kind: &'static str) -> SolidError {
     SolidError::invalid_input(OP, kind)
 }
 
-impl<O: ClassObject, G: MergeIntervalBrep<O>> Imprint<O> for Mutable<'_, G> {
-    type Geometry = G;
+impl<O: ClassObject> Imprint<O> for Mutable<'_, O> {
     fn kernel(&self) -> &Kernel {
         self.k
     }
-    fn geometry(&self) -> &G {
+    fn geometry(&self) -> &dyn ClassGeometry<O> {
         self.g
     }
     fn merge_into_object(
@@ -2211,7 +2208,7 @@ fn is_bspline_curve(curve: &Curve) -> bool {
 }
 
 fn entity_of<'g, O: ClassObject>(
-    g: &'g impl ClassGeometry<O>,
+    g: &'g dyn ClassGeometry<O>,
     o: O,
     upstream: &'static str,
 ) -> Result<(&'g Brep, EntityRef)> {
@@ -2219,13 +2216,13 @@ fn entity_of<'g, O: ClassObject>(
         .ok_or_else(|| SolidError::invalid_input(OP, upstream))
 }
 
-fn handle_in<O: ClassObject>(g: &impl ClassGeometry<O>, b: &Brep, e: EntityRef) -> Result<O> {
+fn handle_in<O: ClassObject>(g: &dyn ClassGeometry<O>, b: &Brep, e: EntityRef) -> Result<O> {
     g.topology_handle_in(b, e)
         .ok_or_else(|| SolidError::invalid_input(OP, "topology entity has no handle"))
 }
 
 /// `SmVertex::GetPoint`.
-fn vertex_point<O: ClassObject>(g: &impl ClassGeometry<O>, v: O) -> Result<Point3> {
+fn vertex_point<O: ClassObject>(g: &dyn ClassGeometry<O>, v: O) -> Result<Point3> {
     match entity_of(g, v, "unresolved vertex (SmVertex::GetPoint)")? {
         (b, EntityRef::Vertex(v)) => topo_vertex::point(b, v),
         _ => Err(wrong_target("handle does not name a vertex")),
@@ -2233,7 +2230,7 @@ fn vertex_point<O: ClassObject>(g: &impl ClassGeometry<O>, v: O) -> Result<Point
 }
 
 /// `SmTol::GetZoneTol3d(pVertex->GetBrep())` (a null B-rep is dereferenced upstream).
-fn vertex_brep_tolerance<O: ClassObject>(g: &impl ClassGeometry<O>, v: O) -> Result<f64> {
+fn vertex_brep_tolerance<O: ClassObject>(g: &dyn ClassGeometry<O>, v: O) -> Result<f64> {
     match entity_of(g, v, "unresolved vertex (SmVertex::GetBrep)")? {
         (b, EntityRef::Vertex(v)) => Ok(topo_vertex::brep(b, v)?
             .ok_or_else(|| {
@@ -2249,7 +2246,7 @@ fn vertex_brep_tolerance<O: ClassObject>(g: &impl ClassGeometry<O>, v: O) -> Res
 }
 
 /// `SmTol::GetZoneTol3d(pFace->GetBrep())` (a null B-rep is dereferenced upstream).
-fn face_brep_tolerance<O: ClassObject>(g: &impl ClassGeometry<O>, f: O) -> Result<f64> {
+fn face_brep_tolerance<O: ClassObject>(g: &dyn ClassGeometry<O>, f: O) -> Result<f64> {
     match entity_of(g, f, "unresolved face (SmFace::GetBrep)")? {
         (b, EntityRef::Face(f)) => Ok(crate::topology::face::p4::brep(b, f)?
             .ok_or_else(|| {
@@ -2265,7 +2262,7 @@ fn face_brep_tolerance<O: ClassObject>(g: &impl ClassGeometry<O>, f: O) -> Resul
 }
 
 /// `pFace->GetSurface()` (dereferenced upstream).
-fn face_surface<O: ClassObject>(g: &impl ClassGeometry<O>, f: O) -> Result<&Surface> {
+fn face_surface<O: ClassObject>(g: &dyn ClassGeometry<O>, f: O) -> Result<&Surface> {
     match entity_of(g, f, "unresolved face (SmFace::GetSurface)")? {
         (b, EntityRef::Face(f)) => crate::topology::face::p2::surface(b, f)?
             .ok_or_else(|| SolidError::intersect(OP, IntersectFailure::FaceWithoutSurface)),
@@ -2274,7 +2271,7 @@ fn face_surface<O: ClassObject>(g: &impl ClassGeometry<O>, f: O) -> Result<&Surf
 }
 
 /// `pVertex->GetFaces(rFaces)`.
-fn vertex_faces<O: ClassObject>(g: &impl ClassGeometry<O>, v: O) -> Result<Vec<O>> {
+fn vertex_faces<O: ClassObject>(g: &dyn ClassGeometry<O>, v: O) -> Result<Vec<O>> {
     match entity_of(g, v, "unresolved vertex (SmVertex::GetFaces)")? {
         (b, EntityRef::Vertex(v)) => topo_vertex::faces(b, v)?
             .into_iter()
@@ -2303,7 +2300,7 @@ fn face_point_classified(r: Result<()>) -> Result<bool> {
 }
 
 /// `pEdge->GetVertex()` (dereferenced upstream).
-fn edge_vertex<O: ClassObject>(g: &impl ClassGeometry<O>, e: O) -> Result<O> {
+fn edge_vertex<O: ClassObject>(g: &dyn ClassGeometry<O>, e: O) -> Result<O> {
     match entity_of(g, e, "unresolved edge (SmEdge::GetVertex)")? {
         (b, EntityRef::Edge(e)) => {
             let v = topo_edge::vertex(b, e)?.ok_or_else(|| missing_defect(OP, EDGE_NO_VERTEX))?;
@@ -2315,7 +2312,7 @@ fn edge_vertex<O: ClassObject>(g: &impl ClassGeometry<O>, e: O) -> Result<O> {
 
 /// `pEdge->GetVertex()` and `pEdge->GetOtherVertex(that)` (both dereferenced
 /// upstream).
-fn edge_vertices<O: ClassObject>(g: &impl ClassGeometry<O>, e: O) -> Result<(O, O)> {
+fn edge_vertices<O: ClassObject>(g: &dyn ClassGeometry<O>, e: O) -> Result<(O, O)> {
     match entity_of(g, e, "unresolved edge (SmEdge::GetVertex)")? {
         (b, EntityRef::Edge(e)) => {
             let v1 = topo_edge::vertex(b, e)?.ok_or_else(|| missing_defect(OP, EDGE_NO_VERTEX))?;
@@ -2332,7 +2329,7 @@ fn edge_vertices<O: ClassObject>(g: &impl ClassGeometry<O>, e: O) -> Result<(O, 
 
 fn interval_degenerate<O: ClassObject>(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     cc: &CurveClassification<O>,
     ivl: &CurveInterval<O>,
 ) -> Result<bool> {
@@ -2382,7 +2379,7 @@ fn squeeze_one<O: ClassObject>(cc: &mut CurveClassification<O>) -> Result<()> {
 
 fn homogenize_boundaries<O: ClassObject>(
     k: &Kernel,
-    access: &mut impl PointParams<O>,
+    access: &mut dyn PointParams<O>,
     src: &CurveClassification<O>,
     dst: &mut CurveClassification<O>,
 ) -> Result<()> {
@@ -2478,4 +2475,4 @@ fn homogenize_boundaries<O: ClassObject>(
 #[cfg(test)]
 #[path = "p6_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0015, T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0015, patch 0043, T1.

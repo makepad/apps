@@ -69,7 +69,7 @@ use crate::geom::extent1d::{Extent1d, ExtentPointType};
 use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::solution_array::{
-    ObjectKind, SolutionArray, SolutionEnd, SolutionObject, SolutionType,
+    BorrowedOperand, SolutionArray, SolutionEnd, SolutionObject, SolutionType,
 };
 use crate::geom::tol::{zone_tol3d, USE_DEFAULT};
 use crate::geom::vector2d::Point2;
@@ -742,51 +742,6 @@ pub fn intersect_breps(
     (Intersections { curves, points }, status)
 }
 
-/// The solution objects of the curve/surface solve of [`intersect_curve_surface`],
-/// [`intersect_curve_face`] and [`intersect_curve_brep`]: upstream's solutions name the
-/// curve and the surface (`GlobalCurveIntersect`), whose natural interval and domain the
-/// solver reads back (`SmSolution::GetParameterInterval`). Compares by identity, like a
-/// pointer.
-#[derive(Clone, Copy)]
-enum Operand<'a> {
-    Curve(&'a Curve),
-    Surface(&'a Surface),
-}
-
-impl PartialEq for Operand<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Curve(a), Self::Curve(b)) => core::ptr::eq(*a, *b),
-            (Self::Surface(a), Self::Surface(b)) => core::ptr::eq(*a, *b),
-            _ => false,
-        }
-    }
-}
-
-impl SolutionObject for Operand<'_> {
-    fn kind(&self) -> ObjectKind {
-        match self {
-            Self::Curve(_) => ObjectKind::Curve,
-            Self::Surface(_) => ObjectKind::Surface,
-        }
-    }
-
-    fn natural_interval(&self) -> Option<Extent1d> {
-        match self {
-            Self::Curve(c) => Some(c.natural_interval()),
-            Self::Surface(_) => None,
-        }
-    }
-
-    fn natural_uv_domain(&self) -> Option<Extent2d> {
-        match self {
-            Self::Curve(_) => None,
-            // (kernel-free: a lazy analytic answers its NURB-less base's empty domain)
-            Self::Surface(s) => Some(s.natural_uv_domain_if_built()),
-        }
-    }
-}
-
 /// The curves and points of [`intersect_curve_surface`], [`intersect_curve_face`] and
 /// [`intersect_curve_brep`].
 #[derive(Debug, Clone, Default)]
@@ -851,7 +806,7 @@ pub fn curve_plane_parameters(
     let tolerance = zone_tol3d(k, USE_DEFAULT);
     let solutions = surface.global_curve_intersect(
         k,
-        [Operand::Curve(curve), Operand::Surface(&surface)],
+        [BorrowedOperand::Curve(curve), BorrowedOperand::Surface(&surface)],
         &surface.natural_uv_domain_with_nurb(k)?,
         curve,
         interval,
@@ -925,7 +880,7 @@ pub fn curve_plane_section(
     let tolerance = zone_tol3d(k, USE_DEFAULT);
     let solutions = surface.global_curve_intersect(
         k,
-        [Operand::Curve(curve), Operand::Surface(&surface)],
+        [BorrowedOperand::Curve(curve), BorrowedOperand::Surface(&surface)],
         &surface.natural_uv_domain_with_nurb(k)?,
         curve,
         interval,
@@ -1001,7 +956,7 @@ fn curve_surface_solutions(
 ) -> Result<Vec<CurveSurfaceSolution>> {
     let solutions = surface.global_curve_intersect(
         k,
-        [Operand::Curve(curve), Operand::Surface(surface)],
+        [BorrowedOperand::Curve(curve), BorrowedOperand::Surface(surface)],
         uv_domain,
         curve,
         &curve.natural_interval(),
@@ -1495,4 +1450,4 @@ pub fn intersect_brep_with_plane(
 #[cfg(test)]
 #[path = "api_intersectors_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, patch 0044, T1.

@@ -1,0 +1,10 @@
+[package]
+name = "makepad-app-duck-remote"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "MicroDuck's handheld remote: two sticks, its camera and its moods, in a browser"
+
+[dependencies]
+makepad-widgets = { path = "../../../../widgets", default-features = false }
+makepad-duck-remote-proto = { path = "proto" }

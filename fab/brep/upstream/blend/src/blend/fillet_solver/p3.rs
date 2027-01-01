@@ -967,7 +967,7 @@ impl FilletSolver {
         &mut self,
         k: &Kernel,
         fillets: &mut FilletBrep,
-        geometry: &impl ClassGeometry<EntityRef>,
+        geometry: &dyn ClassGeometry<EntityRef>,
         fillet_geom_index: usize,
         trim_type: BoundaryTrimmingType,
         bases: [&Brep; 2],
@@ -994,7 +994,7 @@ impl FilletSolver {
         &mut self,
         k: &Kernel,
         fillets: &mut FilletBrep,
-        geometry: &impl ClassGeometry<FilletClassObject>,
+        geometry: &dyn ClassGeometry<FilletClassObject>,
         fillet_geom_index: usize,
         trim_type: BoundaryTrimmingType,
         bases: [&Brep; 2],
@@ -1013,7 +1013,7 @@ impl FilletSolver {
         &mut self,
         k: &Kernel,
         fillets: &mut FilletBrep,
-        geometry: &impl ClassGeometry<FilletClassObject>,
+        geometry: &dyn ClassGeometry<FilletClassObject>,
         fillet_geom_index: usize,
         trim_type: BoundaryTrimmingType,
         bases: [&Brep; 2],
@@ -1150,7 +1150,7 @@ impl FilletSolver {
 
 /// `pCC->GetCurve()`, dereferenced.
 fn class_curve<'g>(
-    geometry: &'g impl ClassGeometry<FilletClassObject>,
+    geometry: &'g dyn ClassGeometry<FilletClassObject>,
     cc: &CurveClassification<FilletClassObject>,
 ) -> Result<&'g Curve> {
     cc.curve()
@@ -1950,4 +1950,4 @@ pub(crate) fn law_station(k: &Kernel, curve: &Curve, t: f64, pnt: Point3) -> Res
 #[cfg(test)]
 #[path = "p3_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0045, T1.

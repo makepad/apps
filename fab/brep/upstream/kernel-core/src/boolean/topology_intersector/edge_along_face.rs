@@ -160,7 +160,7 @@ const LIMIT: f64 = 0.5 * LARGE_SMALL_SIZE_RATIO;
 const SHARED_LIMIT: f64 = 0.1 * LARGE_SMALL_SIZE_RATIO;
 
 /// The edge a classification object names (an edge or its use), with its B-rep.
-fn edge_of<O: ClassObject>(g: &impl ClassGeometry<O>, o: O) -> Option<(&Brep, EdgeId)> {
+fn edge_of<O: ClassObject>(g: &dyn ClassGeometry<O>, o: O) -> Option<(&Brep, EdgeId)> {
     match g.topology_entity(o)? {
         (b, EntityRef::Edge(e)) => Some((b, e)),
         (b, EntityRef::Edgeuse(eu)) => Some((b, eu1::edge(b, eu).ok()??)),
@@ -169,7 +169,7 @@ fn edge_of<O: ClassObject>(g: &impl ClassGeometry<O>, o: O) -> Option<(&Brep, Ed
 }
 
 /// Whether handles `a` and `b` name one edge of one B-rep.
-fn same_edge<O: ClassObject>(g: &impl ClassGeometry<O>, a: O, b: O) -> bool {
+fn same_edge<O: ClassObject>(g: &dyn ClassGeometry<O>, a: O, b: O) -> bool {
     match (edge_of(g, a), edge_of(g, b)) {
         (Some((ba, ea)), Some((bb, eb))) => core::ptr::eq(ba, bb) && ea == eb,
         _ => false,
@@ -387,7 +387,7 @@ type EdgeEnds<'g> = (&'g Brep, EdgeId, VertexId, VertexId);
 /// (`on_1`, `on_2`) both its ends are classified to that side's edge or to one of its
 /// vertices.
 fn shared_edge_beside<O: ClassObject>(
-    g: &impl ClassGeometry<O>,
+    g: &dyn ClassGeometry<O>,
     shared: &[[O; 2]],
     [on_1, on_2]: [&CurveInterval<O>; 2],
 ) -> Option<[O; 2]> {
@@ -411,7 +411,7 @@ fn shared_edge_beside<O: ClassObject>(
 /// Cancellation; those of the classification reads.
 fn shared_edges<O: ClassObject>(
     k: &Kernel,
-    g: &impl ClassGeometry<O>,
+    g: &dyn ClassGeometry<O>,
     intersections: &[FacePairIntersection<O>],
 ) -> Result<Vec<[O; 2]>> {
     let mut shared: Vec<[O; 2]> = Vec::new();
@@ -553,3 +553,4 @@ pub(super) fn drop_runs_beside_shared_edges<O: ClassObject>(
     }
     Ok(dropped.len())
 }
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0043.

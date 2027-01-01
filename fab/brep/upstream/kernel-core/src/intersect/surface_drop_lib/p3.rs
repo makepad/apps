@@ -196,7 +196,7 @@ use crate::surface::surface::p4::FaceTest;
 use crate::surface::surface::p5::within_a_pole;
 use crate::surface::surface::Surface;
 use crate::surface::surface_point_solve::p2::with_out_of_bounds_enabled;
-use crate::topology::ObjectHandle;
+use crate::surface::surface::p4::NoObject;
 
 use super::boundary_moves::{uneven_widening, MoveBound};
 use super::clamped_sliver::{
@@ -758,7 +758,7 @@ fn drop_point_near_seam(
 
     let mut best: Option<(Point2, f64)> = None;
     for seed in seeds.into_iter().flatten() {
-        let r = surface.local_point_solve::<ObjectHandle>(
+        let r = surface.local_point_solve::<NoObject>(
             k,
             uv_domain,
             SolverOperation::Normalize,
@@ -4289,4 +4289,4 @@ impl Surface {
 #[cfg(test)]
 #[path = "p3_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0036, T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0036, patch 0044, T1.

@@ -274,7 +274,7 @@
             source: line(Vec3::ZERO),
             targets: vec![line(Vec3::new(0., 1., 0.))],
         };
-        let read = |g: &WriteWatch<'_, Edges>| {
+        let read = |g: &WriteWatch<'_, E>| {
             (
                 g.curve(E::Source).is_some(),
                 g.curve(E::Target(0)).is_some(),

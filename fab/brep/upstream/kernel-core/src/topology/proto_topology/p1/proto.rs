@@ -320,7 +320,7 @@ fn as_topology<O: ClassObject>(o: Option<O>) -> Option<O> {
 }
 
 /// The curve behind `o` (a `NULL` dereference upstream for none).
-fn curve_of<O: Copy>(geometry: &impl ClassGeometry<O>, o: Option<O>) -> Result<&Curve> {
+fn curve_of<O: Copy>(geometry: &dyn ClassGeometry<O>, o: Option<O>) -> Result<&Curve> {
     o.and_then(|o| geometry.curve(o))
         .ok_or(dangling("curve handle is null or unknown"))
 }
@@ -330,7 +330,7 @@ fn curve_of<O: Copy>(geometry: &impl ClassGeometry<O>, o: Option<O>) -> Result<&
 fn obj_point<O: ClassObject>(
     k: &Kernel,
     pc: &PointClassification<O>,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
 ) -> Result<Point3> {
     Ok(ignored(pc.find_obj_point_3d(k, geometry))?.unwrap_or(Vec3::UNDEF))
 }
@@ -345,7 +345,7 @@ fn obj_point<O: ClassObject>(
 /// fork does (bcc6f01).
 fn definition_object_point<O: ClassObject>(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     pc: &PointClassification<O>,
     position: Point3,
 ) -> Result<Point3> {
@@ -405,7 +405,7 @@ pub struct PositionFromPcs {
 ///
 /// Those of [`vertex::seam_edge`], [`vertex::is_seam_edge`] and [`edge::curve`].
 pub(in super::super) fn seam_curve<'g, O: ClassObject>(
-    geometry: &'g impl ClassGeometry<O>,
+    geometry: &'g dyn ClassGeometry<O>,
     pc: &PointClassification<O>,
 ) -> Result<Option<&'g Curve>> {
     let Some((b, entity)) = pc.object().and_then(|o| geometry.topology_entity(o)) else {
@@ -473,7 +473,7 @@ fn onto_seam(k: &Kernel, curve: &Curve, p: Point3) -> Result<Point3> {
 /// ([`SolidError::Unported`] for topology objects).
 pub fn find_position_from_pcs<O: ClassObject>(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     pc1: &mut PointClassification<O>,
     pc2: &mut PointClassification<O>,
 ) -> Result<PositionFromPcs> {
@@ -569,7 +569,7 @@ pub fn find_position_from_pcs<O: ClassObject>(
 /// upstream); [`SolidError::Unported`] from the drop.
 pub fn are_same_curve<O: Copy + PartialEq>(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     crv1: Option<O>,
     ivl1: &Extent1d,
     crv2: Option<O>,
@@ -603,7 +603,7 @@ const TWO_BRANCHES_BEYOND_REACH: f64 = 10.0;
 /// As [`are_same_curve`].
 fn midpoint_drop_distance<O: Copy + PartialEq>(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     crv1: Option<O>,
     ivl1: &Extent1d,
     crv2: Option<O>,
@@ -650,7 +650,7 @@ fn midpoint_drop_distance<O: Copy + PartialEq>(
 /// [`SolidError::InvalidInput`] for a missing curve; those of the end evaluations.
 fn exact_lines_coincide<O: Copy>(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     d1: &EdgeDefinition<O>,
     d2: &EdgeDefinition<O>,
     tol: f64,
@@ -808,7 +808,7 @@ pub fn are_connected<O: ClassObject>(
 /// the evaluations.
 pub fn is_interior<O: Copy>(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     curve: Option<O>,
     domain: &Extent1d,
     param: f64,
@@ -843,7 +843,7 @@ pub fn is_interior<O: Copy>(
 /// `guess`) and tests the drop parameter with [`is_interior`].
 fn drop_is_interior<O: Copy>(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     curve: Option<O>,
     domain: &Extent1d,
     point: Point3,
@@ -878,7 +878,7 @@ fn drop_is_interior<O: Copy>(
 /// the drops.
 pub fn are_overlapping<O: ClassObject>(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     classification: &CurveClassification<O>,
     interval: &CurveInterval<O>,
     ed: &EdgeDefinition<O>,
@@ -1114,7 +1114,7 @@ fn crossing_error(gap: f64, crossing_sine: f64) -> f64 {
 /// statuses.
 fn crossing_stretch_certified<O: ClassObject>(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     from: &[PointClassification<O>; 2],
     first_curve: Option<(O, f64)>,
     to: [&PointClassification<O>; 2],
@@ -1350,7 +1350,7 @@ impl<O: ClassObject> VertexDefinition<O> {
     pub fn place_on_three_surfaces(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
     ) -> Result<bool> {
         let (edge_pc, face_pc) = match (self.pc1.point_class(), self.pc2.point_class()) {
             (PointClassType::Edge, PointClassType::Face) => (self.pc1, self.pc2),
@@ -1407,7 +1407,7 @@ impl<O: ClassObject> VertexDefinition<O> {
     /// point solves).
     pub fn new(
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         pc1: &PointClassification<O>,
         pc2: &PointClassification<O>,
         position: Point3,
@@ -1482,7 +1482,7 @@ impl<O: ClassObject> VertexDefinition<O> {
     pub fn place_by_crossing(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         pc1: &PointClassification<O>,
         pc2: &PointClassification<O>,
         crossing_sine: f64,
@@ -1807,7 +1807,7 @@ impl<O: ClassObject> VertexDefinition<O> {
     pub fn set_point_parameters(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
     ) -> Result<()> {
         self.pc1
             .compute_point_parameters(k, geometry, self.position)?;
@@ -2098,7 +2098,7 @@ impl<O: ClassObject> EdgeDefinition<O> {
     pub fn end_position(
         &self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         at_start: bool,
     ) -> Result<Point3> {
         // pick end param
@@ -2121,7 +2121,7 @@ impl<O: ClassObject> EdgeDefinition<O> {
     pub fn evaluate(
         &self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         param: f64,
         want_pos: bool,
         want_tan: bool,
@@ -2156,7 +2156,7 @@ impl<O: ClassObject> EdgeDefinition<O> {
     pub fn evaluate_mid(
         &self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         want_pos: bool,
         want_tan: bool,
     ) -> Result<(Option<Point3>, Option<Vec3>)> {
@@ -2273,7 +2273,7 @@ impl<O: ClassObject> EdgeDefinition<O> {
     pub fn is_interior_point(
         &self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         position: Point3,
         tol: f64,
         at_start: bool,
@@ -3201,7 +3201,7 @@ impl PvSpatialIndex {
 /// `Ok(None)` = `None` handle, `Ok(Some(e))` = resolved `EntityRef`, `Err(())` = `Some`
 /// handle that `topology_entity` did not resolve (e.g. unit-test mock handles).
 fn resolve_opt_entity<O: Copy>(
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     obj: Option<O>,
 ) -> core::result::Result<Option<EntityRef>, ()> {
     match obj {
@@ -3470,7 +3470,7 @@ impl DefIndex {
         &mut self,
         ed: EdgeDefId,
         d: &EdgeDefinition<O>,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
     ) {
         let r1 = resolve_opt_entity(geometry, d.src_topo(1));
         let r2 = resolve_opt_entity(geometry, d.src_topo(2));
@@ -3484,7 +3484,7 @@ impl DefIndex {
         ed: EdgeDefId,
         which: i32,
         d: &EdgeDefinition<O>,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
     ) {
         let r1 = resolve_opt_entity(geometry, d.src_topo(1));
         let r2 = resolve_opt_entity(geometry, d.src_topo(2));
@@ -3498,7 +3498,7 @@ impl DefIndex {
         vd: VertexDefId,
         which: i32,
         src: Option<O>,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
     ) {
         match resolve_opt_entity(geometry, src) {
             Ok(Some(entity)) => {
@@ -3521,7 +3521,7 @@ impl DefIndex {
         &mut self,
         vd: VertexDefId,
         v: &VertexDefinition<O>,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
     ) {
         self.index_vertex_def_side(vd, 1, v.src_topo(1), geometry);
         self.index_vertex_def_side(vd, 2, v.src_topo(2), geometry);
@@ -4374,7 +4374,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         which: i32,
         t: PointClassType,
         topo: O,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
     ) -> Result<()> {
         self.ed_meta_mut(ed)
             .ok_or(dangling("edge definition is deleted"))?
@@ -4480,7 +4480,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         which: i32,
         t: PointClassType,
         topo: Option<O>,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
     ) -> Result<()> {
         self.vd_meta_mut(vd)
             .ok_or(dangling("vertex definition is deleted"))?
@@ -4508,7 +4508,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     ///
     /// [`SolidError::InvalidInput`] for a deleted listed proto edge (matching
     /// [`Self::all_edge_definitions`]).
-    pub(crate) fn sync_edge_def_index(&mut self, geometry: &impl ClassGeometry<O>) -> Result<()> {
+    pub(crate) fn sync_edge_def_index(&mut self, geometry: &dyn ClassGeometry<O>) -> Result<()> {
         if self.def_index.ed_dirty {
             self.def_index.clear_ed();
             self.def_index.ed_dirty = true;
@@ -4582,7 +4582,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     ///
     /// [`SolidError::InvalidInput`] for a deleted listed proto vertex (matching
     /// [`Self::all_vertex_definitions`]).
-    pub(crate) fn sync_vertex_def_index(&mut self, geometry: &impl ClassGeometry<O>) -> Result<()> {
+    pub(crate) fn sync_vertex_def_index(&mut self, geometry: &dyn ClassGeometry<O>) -> Result<()> {
         if self.def_index.vd_dirty {
             self.def_index.clear_vd();
             self.def_index.vd_dirty = true;
@@ -4721,7 +4721,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// Those of [`Self::all_edge_definitions`] on fallback.
     pub(crate) fn edge_defs_for_update_edges(
         &mut self,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         which: i32,
         old_edge: O,
         calling_pv: Option<ProtoVertexId>,
@@ -4790,7 +4790,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// Those of [`Self::all_vertex_definitions`] on fallback.
     pub(crate) fn vertex_defs_on_src_topo(
         &mut self,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         which: i32,
         target: O,
     ) -> Result<Vec<VertexDefId>> {
@@ -4893,7 +4893,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// [`SolidError::InvalidInput`] for a deleted listed proto vertex.
     pub(crate) fn proto_vertices_matching_vds(
         &mut self,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         edge_side: i32,
         edge: O,
         topo1: Option<O>,
@@ -4947,7 +4947,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         &mut self,
         which: i32,
         old_obj: O,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
     ) {
         if self.def_index.ed_dirty {
             return;
@@ -4975,7 +4975,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         &mut self,
         which: i32,
         old_obj: O,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
     ) {
         if self.def_index.vd_dirty {
             return;
@@ -5154,7 +5154,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     pub fn new_proto_vertex_with_pcs(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         pc1: &PointClassification<O>,
         pc2: &PointClassification<O>,
         position: Point3,
@@ -5297,7 +5297,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     pub fn resolve_vertex_definition(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         vd: VertexDefId,
     ) -> Result<i32> {
         let v = self.vd(vd)?;
@@ -5411,7 +5411,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     pub fn edge_def_end_position_at(
         &self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         ed: EdgeDefId,
         which_pv: Option<ProtoVertexId>,
     ) -> Result<Point3> {
@@ -5442,7 +5442,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     pub fn is_same_edge_definition(
         &self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         ed: EdgeDefId,
         tgt_start: Option<ProtoVertexId>,
         tgt_end: Option<ProtoVertexId>,
@@ -5549,7 +5549,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     fn midpoint_in_end_ball(
         &self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         d: &EdgeDefinition<O>,
         start: Option<ProtoVertexId>,
         end: Option<ProtoVertexId>,
@@ -5642,7 +5642,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     pub fn add_crossing(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         pv: ProtoVertexId,
         pc1: &PointClassification<O>,
         pc2: &PointClassification<O>,
@@ -5926,7 +5926,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     pub fn proto_edge_end_position_at(
         &self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         pe: ProtoEdgeId,
         which_pv: Option<ProtoVertexId>,
     ) -> Result<Point3> {
@@ -5953,7 +5953,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     pub fn proto_edge_end_position(
         &self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         pe: ProtoEdgeId,
         at_start: bool,
     ) -> Result<Point3> {
@@ -5981,7 +5981,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     pub fn proto_edge_evaluate(
         &self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         pe: ProtoEdgeId,
         param: f64,
         want_pos: bool,
@@ -6025,7 +6025,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     pub fn proto_edge_evaluate_mid(
         &self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         pe: ProtoEdgeId,
         want_pos: bool,
         want_tan: bool,
@@ -6045,7 +6045,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     pub fn is_same_proto_edge(
         &self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         pe: ProtoEdgeId,
         tgt_start: Option<ProtoVertexId>,
         tgt_end: Option<ProtoVertexId>,
@@ -6589,7 +6589,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     pub fn check_overlapping_proto_edges(
         &self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         classification1: &CurveClassification<O>,
         interval1: &CurveInterval<O>,
         interval2: &CurveInterval<O>,
@@ -6816,7 +6816,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     pub fn remove_coincident_no_edge_proto_vertex(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         pe: ProtoEdgeId,
         pv: ProtoVertexId,
     ) -> Result<bool> {
@@ -6906,7 +6906,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     pub fn which_pv_to_combine(
         &self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         orig_pe: ProtoEdgeId,
         split_param: f64,
         split_pv: Option<ProtoVertexId>,
@@ -6950,4 +6950,4 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
 #[cfg(test)]
 #[path = "proto_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, patch 0043, T1.

@@ -9,11 +9,16 @@ const LONGEST: usize = 512;
 
 /// The picture as an opaque PNG, made smaller where it is too large. Slow: not for the screen's thread.
 pub fn encode(picture: Picture) -> Result<ToolImage, String> {
+    Ok(ToolImage { label: "duck eye".into(), png: encode_within(picture, LONGEST)?.into() })
+}
+
+/// The same with a longest side of its own, as the PNG alone.
+pub fn encode_within(picture: Picture, longest: usize) -> Result<Vec<u8>, String> {
     let Picture { width, height, rgba } = picture;
     if width == 0 || height == 0 || width.checked_mul(height).and_then(|n| n.checked_mul(4)) != Some(rgba.len()) {
         return Err(format!("the camera's picture is broken: {width}×{height} with {} bytes", rgba.len()));
     }
-    let shrink = (LONGEST as f64 / width.max(height) as f64).min(1.);
+    let shrink = (longest.max(1) as f64 / width.max(height) as f64).min(1.);
     let [w, h] = [width, height].map(|side| ((side as f64 * shrink).round() as usize).clamp(1, side));
     // Each pixel is the mean of those it covers.
     let mut out = Vec::with_capacity(w * h * 4);
@@ -32,8 +37,7 @@ pub fn encode(picture: Picture) -> Result<ToolImage, String> {
             out.push(255);
         }
     }
-    let png = Cx::encode_rgba_as_png(w as u32, h as u32, &out)?;
-    Ok(ToolImage { label: "duck eye".into(), png: png.into() })
+    Cx::encode_rgba_as_png(w as u32, h as u32, &out)
 }
 
 #[cfg(test)]

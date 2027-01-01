@@ -15,6 +15,8 @@ pub mod voice;
 pub mod wake;
 
 use crate::audio::Voice;
+use crate::embodied::act::Uses;
+use crate::embodied::{MindMode, Order, SharedMind, Surroundings};
 use crate::companion::host::{Around, Companion};
 use crate::companion::{Cue, Outcome};
 use makepad_ai_hub::hub_chat::{probe_machine_inventory, stop_fleet_probes, ChatReach, HubChatConfig, HubChatSession};
@@ -56,6 +58,11 @@ You also carry a projector: when somebody wants to see how something works, or w
 project_motion is for explanations and stories, project_model_3d for things to look at from all sides, play_synth for music, project_web for pages, and clear_projector ends it. \
 Write a whole program in the manner of the tool's example, small and simple, and use only words that you see there. When it answers with an error, mend that line and try again, twice at most. Never read a program aloud. \
 When a tool is refused because of the E-STOP, do not try again: only the operator can release it.";
+
+/// What the large model is told besides.
+const PLANS: &str = " You are the slow, careful part of Elvis now: you get what needs a plan, a close look or a whole show. The note \"Around you\" is the map as JSON: pose, things, named places, and frontier_targets, where the known floor ends, \
+the most to discover first; x and y are metres in one frame. Work in steps: look at what each tool answers, then decide on the next one. To explore, scan_surroundings, then explore_frontier again and again, look_camera where it is interesting, and save_place for what is worth finding again. \
+Where can_walk is false, do not try to walk: say why, and use your head and your eyes. Tell in a few happy words what you are up to, and at the end what you found.";
 
 const BLIND: &str = "the operator has switched your vision off";
 /// How long a question waits for its picture, s.
@@ -110,9 +117,22 @@ impl Chat for HubChatSession {
 /// The models the duck would rather think with, the best first: quick ones that see. Where this computer's hub
 /// offers none of them, its own choice is as good.
 const RATHER: [&str; 4] = ["gemma-4-e4b-vision", "gemma-4-26b-a4b-vision", "gemma-4-e4b", "gemma-4-26b-a4b"];
-/// The place in [`RATHER`] of the best model on offer.
-fn best_of<'a>(offers: impl IntoIterator<Item = &'a str>) -> Option<usize> {
-    offers.into_iter().filter_map(|offer| RATHER.iter().position(|model| *model == offer)).min()
+/// The same for what needs a plan: the large one, and before all one that sees.
+const RATHER_LARGE: [&str; 4] = ["gemma-4-26b-a4b-vision", "gemma-4-26b-a4b", "gemma-4-e4b-vision", "gemma-4-e4b"];
+
+/// The best of these models that is on offer.
+fn best_of<'a>(rather: [&'static str; 4], offers: impl IntoIterator<Item = &'a str>) -> Option<&'static str> {
+    offers.into_iter().filter_map(|offer| rather.iter().position(|model| *model == offer)).min().map(|at| rather[at])
+}
+
+/// Whether the large model is to do this: a walk with several steps, a search, a close look, or something to show.
+fn needs_plan(text: &str) -> bool {
+    const PLANNED: [&str; 27] = [
+        "explore", "look around", "scan the room", "search", "find my", "find the", "find a", "where is my", "remember where", "look carefully", "look closely", "inspect", "examine", "describe everything", "what is on the", "what's on the",
+        "explain", "show me how", "how does", "how do ", "project", "design", "build me", "draw", "compose", "make a movie", "and then",
+    ];
+    let text = text.to_ascii_lowercase();
+    PLANNED.iter().any(|words| text.contains(words)) || text.len() > 160
 }
 
 /// A session whose model is still being chosen, off the screen's thread. What is asked meanwhile waits.
@@ -218,38 +238,46 @@ impl Chat for Choosing {
 }
 
 /// Begins a conversation. `skip_preferred`: a model that was chosen here failed, so the hub chooses.
-fn start_chat(wake: &WakeHook, skip_preferred: bool) -> Box<dyn Chat> {
+/// `plans`: it is the large model's.
+fn start_chat(wake: &WakeHook, skip_preferred: bool, plans: bool) -> Box<dyn Chat> {
     let required = std::env::var(makepad_ai_hub::hub::REQUIRED_MODEL_ENV).ok().map(|model| model.trim().to_string()).filter(|model| !model.is_empty());
     // Without any model the session says so by itself, and looks for none.
     if required.is_some() || skip_preferred || no_model().is_some() {
-        return Box::new(session(required, wake.clone()));
+        return Box::new(session(required, wake.clone(), plans));
     }
     let (ready, coming) = channel();
     let (wake, is_over) = (wake.clone(), Arc::new(AtomicBool::new(false)));
     let over = is_over.clone();
     std::thread::spawn(move || {
         // Over loopback only. Without an offer the session tells by itself why there is none.
-        let model = probe_machine_inventory().ok().and_then(|found| best_of(found.iter().map(|found| found.model.as_str()))).map(|i| RATHER[i]);
+        let model = probe_machine_inventory().ok().and_then(|found| best_of(if plans { RATHER_LARGE } else { RATHER }, found.iter().map(|found| found.model.as_str())));
         if over.load(Ordering::Relaxed) {
             return;
         }
         // It may have ended in just this moment: then the session does too.
-        let _ = ready.send((session(model.map(Into::into), wake.clone()), model.is_some()));
+        let _ = ready.send((session(model.map(Into::into), wake.clone(), plans), model.is_some()));
         wake();
     });
     Box::new(Choosing { coming, state: RefCell::default(), is_over })
 }
 
 /// All that the model can do, whoever carries it out.
-fn all_tools() -> Vec<ToolSpec> {
+pub fn all_tools() -> Vec<ToolSpec> {
     [tools::specs(), room::specs(), Home::specs(), vec![frontier::spec()]].concat()
+}
+
+/// What one of the two local models is told of. Both have their calls carried out by the same hands.
+fn tools_for(plans: bool) -> Vec<ToolSpec> {
+    let mut tools = all_tools();
+    tools.retain(|spec| plans || !room::FOR_PLANNERS.contains(&spec.name.as_str()));
+    tools
 }
 
 /// The conversation's pictures stay in it to its end, and so do the names of those who talk. So no turn of it may
 /// run on another machine, with a picture or without.
 const REACH: ChatReach = ChatReach::Machine;
 
-fn session(model: Option<String>, wake: WakeHook) -> HubChatSession {
+fn session(model: Option<String>, wake: WakeHook, plans: bool) -> HubChatSession {
     HubChatSession::start(HubChatConfig {
         reach: REACH,
         // No weights of its own: this process loads no model.
@@ -258,8 +286,8 @@ fn session(model: Option<String>, wake: WakeHook) -> HubChatSession {
         max_tokens: None,
         thinking: Some(false),
         claude_model: None,
-        system_prompt: PROMPT.into(),
-        tools: all_tools(),
+        system_prompt: if plans { [PROMPT, PLANS].concat() } else { PROMPT.into() },
+        tools: tools_for(plans),
         wake: Some(wake),
     })
 }
@@ -304,6 +332,19 @@ impl Log {
         self.lines.push((who, text.into()));
     }
 
+    /// What was said last before the newest question, for a model that was not there.
+    fn said_before(&self) -> Option<String> {
+        const LAST: usize = 6;
+        let end = self.lines.iter().rposition(|(who, _)| *who == Who::Operator)?;
+        let mut said: Vec<_> = self.lines[..end].iter().rev().filter_map(|(who, text)| match who {
+            Who::Operator => Some(format!("They: {}", text.trim())),
+            Who::Duck => Some(format!("You: {}", text.trim())),
+            _ => None,
+        }).take(LAST).collect();
+        said.reverse();
+        (!said.is_empty()).then(|| said.join(" / "))
+    }
+
     /// Lengthens the duck's last line, or begins one.
     fn go_on(&mut self, text: &str) {
         self.changed = true;
@@ -338,7 +379,24 @@ impl Turn {
     }
 }
 
+/// A conversation with one of the two local models, while the other one talks.
+#[derive(Default)]
+struct Parked {
+    chat: Option<Box<dyn Chat>>,
+    ever_replied: bool,
+    skip_preferred: bool,
+}
+
 pub struct Brain {
+    /// Who thinks for the duck. While it is an agent, no model here is asked anything.
+    pub mind: SharedMind,
+    /// The operator lets a mind walk the duck about by itself.
+    pub may_walk: bool,
+    /// The conversation is the large model's now; the other one's is kept meanwhile.
+    plans: bool,
+    parked: Parked,
+    /// What an agent wants besides a movement: to speak or to switch a light waits for no walk.
+    side: Runner,
     chat: Option<Box<dyn Chat>>,
     /// The question that the big brain has now. Each has a session of its own.
     big: Option<Box<dyn Chat>>,
@@ -394,6 +452,11 @@ pub struct Brain {
 impl Default for Brain {
     fn default() -> Self {
         Self {
+            mind: SharedMind::default(),
+            may_walk: false,
+            plans: false,
+            parked: Parked::default(),
+            side: Runner::default(),
             chat: None,
             big: None,
             start_big: Box::new(|provider, wake| Box::new(frontier::start(provider, wake))),
@@ -436,12 +499,11 @@ impl Brain {
     /// The operator lets the model see, or not any more: then also what was already taken for it is dropped.
     pub fn let_see(&mut self, sees: bool) {
         self.sees = sees;
+        self.mind.borrow_mut().let_see(sees);
         if sees {
             return;
         }
-        if let Some(chat) = &self.chat {
-            chat.forget_pictures();
-        }
+        self.chat.iter().chain(&self.parked.chat).for_each(|chat| chat.forget_pictures());
         if let Turn::Waits { image, .. } = &mut self.turn {
             *image = None;
         }
@@ -498,13 +560,138 @@ impl Brain {
         let Turn::Waits { question, image } = std::mem::take(&mut self.turn) else { return };
         // It was taken when the model might see, which may be long ago.
         let image = image.filter(|_| self.sees);
-        let question = self.with_notes(question);
-        let chat = self.chat.get_or_insert_with(|| start_chat(&self.wake, self.skip_preferred));
+        let plans = self.mind.borrow().mode() == MindMode::LocalDeep26B && needs_plan(&question);
+        let before = if plans != self.plans { self.log.said_before() } else { None };
+        self.turn_to(plans);
+        let mut question = self.with_notes(question);
+        if let Some(before) = before {
+            question.push_str(&format!("\n\n[Said before this: {before}]"));
+        }
+        let chat = self.chat.get_or_insert_with(|| start_chat(&self.wake, self.skip_preferred, plans));
         if let Some(Err(why)) = image.map(|image| chat.attach(image)) {
             self.log.add(Who::Note, format!("Without a picture: {why}"));
         }
         chat.ask(question);
         self.turn = Turn::Thinks;
+    }
+
+    /// Goes on with the conversation of the large model, or of the quick one. Neither has a turn under way.
+    fn turn_to(&mut self, plans: bool) {
+        if std::mem::replace(&mut self.plans, plans) != plans {
+            let Parked { chat, ever_replied, skip_preferred } = &mut self.parked;
+            std::mem::swap(&mut self.chat, chat);
+            std::mem::swap(&mut self.ever_replied, ever_replied);
+            std::mem::swap(&mut self.skip_preferred, skip_preferred);
+        }
+    }
+
+    /// The operator chooses who thinks for the duck. What one mind had begun the other does not go on with.
+    pub fn choose_mind(&mut self, mode: MindMode, at: f64, voice: Option<&mut Voice>) {
+        let was = self.mind.borrow().mode();
+        if was == mode && mode != MindMode::EmbodiedAgent {
+            return;
+        }
+        if was == MindMode::EmbodiedAgent || mode == MindMode::EmbodiedAgent {
+            let walked = self.cancel(voice);
+            self.stand_after(walked);
+            self.log.add(Who::Note, if mode == MindMode::EmbodiedAgent { "An agent from outside may think for Elvis now. It gets his pictures and what is said to him." } else { "Elvis thinks for himself again." });
+        }
+        self.mind.borrow_mut().choose(mode, at);
+    }
+
+    /// An agent's time is over, for that reason: the local mind is back.
+    fn dismiss_agent(&mut self, why: &str, voice: Option<&mut Voice>) {
+        let (is_agent, local) = { let mind = self.mind.borrow(); (mind.is_agent(), mind.local()) };
+        if is_agent {
+            self.log.add(Who::Note, why);
+            self.choose_mind(local, self.talk.at, voice);
+        }
+    }
+
+    /// The frame for whoever plans, and what an agent wants done in it.
+    fn heed_mind(&mut self, now: &Now, voice: &mut Voice) {
+        if self.mind.borrow().is_over(now.at) {
+            self.dismiss_agent("The agent has asked for nothing for a minute.", Some(voice));
+        }
+        if self.mind.borrow().mode() == MindMode::LocalFast {
+            return;
+        }
+        let mute = if self.speaks { self.mouth.failed.clone() } else { Some("the operator has muted you".into()) };
+        let now = Now { mute: mute.as_deref(), docked: self.companion.is_docked(), ..*now };
+        let mut trackers = self.companion.trackers;
+        trackers.ball |= now.duck.source == DuckSource::Sim;
+        trackers.person |= now.duck.source == DuckSource::Sim && self.viewer.is_some();
+        let (world, places) = match &self.room {
+            Some(room) => (Some(room.world()).filter(|_| room.is_of(now.duck, now.at)), Some(&room.places)),
+            None => (None, None),
+        };
+        let mut places = places.into_iter().flat_map(|places| places.of(now.duck.source)).map(|place| (place.name.as_str(), place.at, place.is_sure));
+        self.mind.borrow_mut().publish(&now, Surroundings { world, places: &mut places, idle: self.companion.idle, may_walk: self.may_walk, trackers });
+        drop(places);
+        if self.mind.borrow().pins_gaze(now.at) {
+            self.companion.hold_idle(now.at);
+        }
+        let orders = self.mind.borrow_mut().take_orders();
+        for order in orders {
+            self.carry_out_order(order, &now);
+        }
+    }
+
+    /// Carries out what an agent wants with the same hands as a call of the local model.
+    fn carry_out_order(&mut self, Order { id, skill }: Order, now: &Now) {
+        for (tool, args) in &skill.calls {
+            let words: Vec<_> = args.iter().map(|(key, value)| format!("{key} {}", brief(value))).collect();
+            self.log.add(Who::Tool, format!("agent: {tool} {}", words.join(", ")));
+        }
+        if skill.uses == Uses::Legs {
+            // One thing at a time moves the duck.
+            self.mind.borrow_mut().settle_skills(now.at, |other| (other.id < id && other.uses != Uses::Nothing).then(|| if other.uses == Uses::Stop { Ok(()) } else { Err("another one took its place".into()) }));
+            let walked = self.companion.stop() | self.halt_room("") | self.runner.clear();
+            self.stand_after(walked);
+        }
+        let is_beside = skill.uses == Uses::Nothing;
+        if is_beside {
+            std::mem::swap(&mut self.runner, &mut self.side);
+        }
+        for (tool, args) in &skill.calls {
+            self.carry_out(tool, args, now);
+        }
+        let number = self.runner.newest();
+        if is_beside {
+            std::mem::swap(&mut self.runner, &mut self.side);
+        }
+        self.mind.borrow_mut().set_number(id, number);
+    }
+
+    /// What came of it.
+    fn settle_orders(&mut self, at: f64) {
+        let mut mind = self.mind.borrow_mut();
+        if !mind.is_acting() {
+            return;
+        }
+        let (playing, ended) = (self.companion.engine.playing(), self.companion.ended);
+        let (runner, side) = (&mut self.runner, &mut self.side);
+        mind.settle_skills(at, |skill| {
+            if let Some(play) = skill.play {
+                return (playing != Some(play)).then(|| match ended.filter(|(of, _)| *of == play) {
+                    Some((_, Outcome::Done)) => Ok(()),
+                    Some((_, how)) => Err(how.words().into()),
+                    None => Err("something else began".into()),
+                });
+            }
+            let hands = if skill.uses == Uses::Nothing { &mut *side } else { &mut *runner };
+            let reply = hands.take_reply(skill.number?)?;
+            if reply.1 {
+                return Some(Err(room::why_of(&reply)));
+            }
+            // A game that has begun well goes on until it ends.
+            skill.play = playing.filter(|_| skill.uses == Uses::Legs && reply.0.contains("goes_on"));
+            skill.play.is_none().then_some(Ok(()))
+        });
+        if !mind.is_acting() {
+            runner.rest();
+            side.rest();
+        }
     }
 
     /// [`Act::Look`] is being done: the number of its picture. Those before it are not wanted any more.
@@ -533,11 +720,11 @@ impl Brain {
 
     /// Whether the model waits for a slide to be shown, and what came of it.
     pub fn projects(&self) -> bool {
-        self.runner.projects()
+        self.runner.projects() || self.side.projects()
     }
 
     pub fn projected(&mut self, shown: Result<(), String>) {
-        self.runner.projected(shown);
+        if self.side.projects() { self.side.projected(shown) } else { self.runner.projected(shown) }
     }
 
     fn take_picture(&mut self, picture: Result<ToolImage, String>) {
@@ -599,6 +786,8 @@ impl Brain {
         self.has_spoken = false;
         self.phase.clear();
         self.mouth.hush(voice);
+        self.side.clear();
+        self.mind.borrow_mut().drop_skills("it was stopped", self.talk.at);
         // A walk that somebody else asked for goes on.
         let walked = self.room.as_ref().is_some_and(Room::is_for_model) && self.halt_room("");
         self.runner.clear() | walked
@@ -623,6 +812,9 @@ impl Brain {
     /// Returns whether that one was walking for the turn.
     pub fn change_duck(&mut self, voice: Option<&mut Voice>) -> bool {
         self.ears.forget();
+        let mut voice = voice;
+        // It was let into the one before.
+        self.dismiss_agent("The duck is another one now, or was away.", voice.as_deref_mut());
         self.talk.part();
         self.sight = None;
         self.cancel(voice) | self.companion.change_duck()
@@ -648,6 +840,7 @@ impl Brain {
     /// The operator's emergency stop: the turn, the walk and the speech end, and so does what was
     /// said into the microphone. The duck itself is stopped without the brain.
     pub fn on_estop(&mut self, voice: Option<&mut Voice>) {
+        self.mind.borrow_mut().on_estop(self.talk.at);
         self.cancel(voice);
         self.companion.sleep();
         self.ears.forget();
@@ -664,6 +857,7 @@ impl Brain {
     /// Forgets the conversation; the next question begins a new one.
     pub fn start_over(&mut self) {
         (self.chat, self.big, self.trails, self.told, self.ever_replied, self.skip_preferred) = (None, None, false, None, false, false);
+        (self.plans, self.parked) = (false, Parked::default());
         self.log = Log { changed: true, ..Log::default() };
     }
 
@@ -671,6 +865,9 @@ impl Brain {
     pub fn shut_down(&mut self) {
         stop_fleet_probes();
         self.cancel(None);
+        // Its pictures go as well.
+        self.mind.borrow_mut().choose(MindMode::LocalFast, self.talk.at);
+        self.parked = Parked::default();
         (self.chat, self.big, self.mouth, self.ears) = (None, None, Mouth::default(), Ears::default());
         // Dropped, their threads end by themselves.
         (self.people, self.home, self.room) = (None, None, None);
@@ -678,7 +875,7 @@ impl Brain {
 
     /// Whether there is something to interrupt: a turn, or a game that goes on without one.
     pub fn is_busy(&self) -> bool {
-        !self.turn.is_none() || self.companion.engine.playing().is_some() || self.room.as_ref().is_some_and(Room::is_busy)
+        !self.turn.is_none() || self.companion.engine.playing().is_some() || self.room.as_ref().is_some_and(Room::is_busy) || self.mind.borrow().is_acting()
     }
 
     /// Speaks whole sentences as they come; `all` also what has no end yet. The first words of an answer do not
@@ -766,6 +963,8 @@ impl Brain {
         if Room::is_tool(name) {
             let number = self.runner.elsewhere();
             let reply = match &mut self.room {
+                // What the packet says of can_walk holds for its reader.
+                Some(_) if !self.may_walk && room::FOR_PLANNERS.contains(&name) => Some(tools::failed(name, crate::embodied::NO_WALK)),
                 Some(room) => room.call(number, name, args, now, &mut self.acts),
                 None => Some(tools::failed(name, "there is no map of the room")),
             };
@@ -811,6 +1010,7 @@ impl Brain {
         self.talk.at = now.at;
         self.talk.drop_late_stranger();
         self.look_at_room(now);
+        self.heed_mind(now, voice);
         let events = self.chat.as_ref().map(|chat| chat.poll()).unwrap_or_default();
         // A stop among the calls comes before all of them, wherever it is, and nothing after it.
         if events.iter().any(|event| matches!(event, ChatEvent::ToolCall { name, .. } if name == tools::EMERGENCY_STOP)) {
@@ -858,6 +1058,7 @@ impl Brain {
         self.runner.ended = self.companion.ended;
         let docked = self.companion.is_docked();
         self.runner.tick(&Now { mute, docked, ..*now }, &mut self.acts);
+        self.side.tick(&Now { mute, docked, ..*now }, &mut self.acts);
         self.acts[before..].iter().for_each(|act| self.companion.heed(act, now.duck.is_stock_body));
         match self.runner.asked.take() {
             Some(Some(play)) => {
@@ -872,6 +1073,7 @@ impl Brain {
         for number in self.room.as_mut().map(Room::take_displaced).unwrap_or_default() {
             self.runner.answer(number, tools::failed("walk", "it was sent elsewhere"));
         }
+        self.settle_orders(now.at);
         if matches!(self.turn, Turn::Acts) {
             if let (Some(replies), Some(chat)) = (self.runner.take_replies(), &self.chat) {
                 for (reply, is_error) in &replies {
@@ -897,9 +1099,11 @@ impl Brain {
 
     /// What the duck does by itself in this frame.
     fn live(&mut self, now: &Now, voice: &Voice) {
+        // Where an agent has turned its head it looks, whoever talks.
+        let attends = self.is_addressed() && !self.mind.borrow().pins_gaze(now.at);
         let around = Around {
-            listening: self.is_addressed() && self.ears.hears(),
-            thinking: !self.turn.is_none() || self.is_addressed() && self.ears.awaits(),
+            listening: attends && self.ears.hears(),
+            thinking: !self.turn.is_none() || attends && self.ears.awaits(),
             speech: voice.is_speaking().then(|| f32::from_bits(voice.level.load(Ordering::Relaxed))),
             ponders: matches!(self.turn, Turn::Ponders { .. }),
             shown: matches!(self.turn, Turn::Sees { .. }) || self.runner.looks(),
@@ -927,6 +1131,9 @@ impl Brain {
 
     /// Where the model runs, or what is being done to reach it.
     pub fn status(&self, out: &mut String) {
+        if let Some(left) = self.mind.borrow().lease_left(self.talk.at) {
+            return out.push_str(&format!("An agent from outside, for another {left:.0} s"));
+        }
         let route = self.chat.as_ref().and_then(|chat| chat.route());
         match (&self.turn, &self.chat, route) {
             (_, None, _) => out.push_str("Not used yet"),
@@ -973,6 +1180,8 @@ impl Brain {
     }
 }
 
+#[cfg(test)]
+mod mind_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1540,7 +1749,7 @@ mod tests {
 
     #[test]
     fn the_quickest_model_that_sees_is_taken_if_it_is_there() {
-        let choice = |found: &[&str]| best_of(found.iter().copied()).map(|at| RATHER[at]);
+        let choice = |found: &[&str]| best_of(RATHER, found.iter().copied());
         assert_eq!(choice(&["qwen3.5-9b", "claude-cli"]), None, "the hub's own choice");
         assert_eq!(choice(&[]), None);
         assert_eq!(choice(&["qwen3.5-9b", "gemma-4-26b-a4b"]), Some("gemma-4-26b-a4b"));

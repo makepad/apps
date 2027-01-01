@@ -38,26 +38,45 @@ script_mod! {
                 body +: {
                     flow: Down
                     RectView{
-                        width: Fill height: 52 flow: Right align: Align{y: 0.5} spacing: 10
-                        padding: Inset{left: 18 right: 14} draw_bg.color: #x1b2529
-                        Label{text: "Elvis" draw_text +: {color: #xf5f5e9 text_style: theme.font_bold{font_size: 17}}}
-                        // These first, so that a narrow window never hides them.
-                        estop := Action{
-                            width: 128 height: 36 text: "E-STOP (Esc)"
-                            draw_bg +: {color: #xb52a2a color_hover: #xd13838 color_down: #x8a1f1f}
-                            draw_text +: {color: #xffffff color_hover: #xffffff text_style: theme.font_bold{font_size: 12}}
+                        width: Fill height: Fit flow: Flow.Right{wrap: true} align: Align{y: 0.5} spacing: 10
+                        padding: Inset{left: 18 right: 14 top: 8 bottom: 8} draw_bg.color: #x1b2529
+                        // Two groups, each with its own middle line: in a narrow window the second goes below.
+                        Group{
+                            padding: 0. height: 36 spacing: 10
+                            Label{text: "Elvis" draw_text +: {color: #xf5f5e9 text_style: theme.font_bold{font_size: 17}}}
+                            // These first, so that a narrow window never hides them.
+                            estop := Action{
+                                width: 128 height: 36 text: "E-STOP (Esc)"
+                                draw_bg +: {color: #xb52a2a color_hover: #xd13838 color_down: #x8a1f1f}
+                                draw_text +: {color: #xffffff color_hover: #xffffff text_style: theme.font_bold{font_size: 12}}
+                            }
+                            RoundedView{
+                                width: 118 height: 26 align: Center
+                                draw_bg +: {color: #x10181c border_radius: 13.0}
+                                state := Label{height: Fit padding: 0. margin: 0. text: "Idle" draw_text +: {text_style: theme.font_bold{font_size: 10.5}}}
+                            }
+                            source := Tabs{options: ["Sim 500 Hz" "MakepadOS Link"]}
+                            host := TextInput{width: 170 height: 32 margin: 0. empty_text: "Robot's host:port" draw_text.text_style.font_size: 11}
+                            connect := Action{width: 98 text: "Connect"}
                         }
-                        RoundedView{
-                            width: 118 height: 26 align: Center
-                            draw_bg +: {color: #x10181c border_radius: 13.0}
-                            state := Label{height: Fit padding: 0. margin: 0. text: "Idle" draw_text +: {text_style: theme.font_bold{font_size: 10.5}}}
+                        Group{
+                            padding: 0. height: 36 spacing: 10
+                            Caption{text: "Mind"}
+                            mind := Tabs{options: ["Local AI Hub" "Local 26B Deep" "Embodied Agent"]}
+                            vitals := Info{width: Fit}
                         }
-                        source := Tabs{options: ["Sim 500 Hz" "MakepadOS Link"]}
-                        host := TextInput{width: 170 height: 32 margin: 0. empty_text: "Robot's host:port" draw_text.text_style.font_size: 11}
-                        connect := Action{width: 98 text: "Connect"}
-                        vitals := Info{}
                     }
                     Rule{}
+                    agent_banner := RectView{
+                        visible: false width: Fill height: Fit flow: Right align: Align{y: 0.5} spacing: 12
+                        padding: Inset{left: 18 right: 14 top: 6 bottom: 6} draw_bg.color: #x8f1266
+                        agent_note := Info{draw_text +: {color: #xffffff text_style: theme.font_bold{font_size: 12}}}
+                        agent_end := Action{
+                            text: "Take back"
+                            draw_bg +: {color: #x5c0a41 color_hover: #x74105a color_down: #x42062e}
+                            draw_text +: {color: #xffffff color_hover: #xffffff text_style: theme.font_bold{font_size: 11}}
+                        }
+                    }
                     View{
                         width: Fill height: Fill flow: Right
                         RectView{
@@ -172,6 +191,10 @@ script_mod! {
                                     ai_doing := Caption{width: Fill max_lines: 2 text_overflow: Ellipsis}
                                     ai_sees := CheckBoxFlat{text: "Vision" active: true}
                                     ai_speaks := CheckBoxFlat{text: "Speak" active: true}
+                                }
+                                Row{
+                                    Caption{text: "Mind"}
+                                    ai_mind := Tabs{options: ["Local AI Hub" "Local 26B Deep" "Embodied Agent"]}
                                 }
                                 Row{
                                     Caption{text: "Frontier Brain"}

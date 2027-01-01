@@ -141,6 +141,20 @@ impl Brain {
     /// Does what was understood, or hands it to the model.
     pub(super) fn obey(&mut self, heard: Heard, text: &str, look: bool, clip: Clip, voice: Option<&mut Voice>) -> bool {
         self.talk.drop_late_stranger();
+        let is_agent = {
+            let mut mind = self.mind.borrow_mut();
+            mind.hear(text, self.talk.person(), heard == Heard::Stop, self.talk.at);
+            mind.is_agent()
+        };
+        if is_agent && heard != Heard::Stop {
+            // It is for the agent to answer and to act.
+            self.log.add(Who::Operator, text);
+            (self.talk.is_engaged, self.talk.awake_until) = (true, self.talk.at + AFTER_WAKE);
+            if !clip.pcm.is_empty() {
+                self.look_up(Why::Speaker, clip.pcm);
+            }
+            return false;
+        }
         let walked = self.end_turn(voice) | (halt(text) != Halt::No && self.stop_moving());
         self.log.add(Who::Operator, text);
         (self.talk.is_engaged, self.talk.awake_until) = (true, self.talk.at + AFTER_WAKE);
@@ -239,6 +253,7 @@ impl Brain {
     fn know(&mut self, why: Why, who: Option<String>, traits: Traits) {
         if let Some(name) = &who {
             self.talk.person = Some((name.clone(), self.talk.at));
+            self.mind.borrow_mut().name_speaker(name);
         }
         let is_seen = traits.face.is_some() || traits.voice.is_some();
         match why {
@@ -418,7 +433,9 @@ impl Brain {
         let mut notes = Vec::new();
         notes.extend(self.talk.person().map(|name| format!("{name} is talking to you.")));
         notes.extend(self.told.take().map(|told| format!("You have just told them: {told}")));
-        notes.extend(self.room.as_ref().and_then(|room| room.summary(self.shown.as_ref()?, self.talk.at)).map(|room| format!("Around you: {room}")));
+        let packet = self.mind.borrow().packet_for_planner(self.talk.at).filter(|_| self.plans);
+        let around = packet.or_else(|| self.room.as_ref().and_then(|room| room.summary(self.shown.as_ref()?, self.talk.at)));
+        notes.extend(around.map(|room| format!("Around you: {room}")));
         if notes.is_empty() { question } else { format!("{question}\n\n[{}]", notes.join(" ")) }
     }
 
@@ -448,6 +465,7 @@ impl Brain {
         // Whoever talks is looked at, whether it is to the duck or not.
         if let Some(from) = self.ears.take_direction() {
             self.companion.hear_voice(from, now);
+            self.mind.borrow_mut().hear_voice(from.left, now.at);
         }
     }
 

@@ -396,7 +396,7 @@ pub(crate) fn display_port() -> Option<DisplayPort> {
         // SAFETY: dlsym takes any handle on MakepadOS and a C string.
         let entry = unsafe { dlsym(std::ptr::null_mut(), name.as_ptr()) };
         if entry.is_null() { return None; }
-        // SAFETY: this name is registered only for a function of this type (jit_host's dho900_bridge).
+        // SAFETY: this name is registered only for a function of this type (relax_host's dho900_bridge).
         DisplayPort::new(unsafe { std::mem::transmute::<*mut std::ffi::c_void, rk3399_display::port::DisplayCall>(entry) })
     }
     #[cfg(not(makepad_os))]

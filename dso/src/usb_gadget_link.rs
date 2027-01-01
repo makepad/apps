@@ -33,7 +33,7 @@ impl HardwareLink {
 
     #[cfg(makepad_os)]
     pub fn find() -> Option<Self> {
-        // SAFETY: jit_host's usb_gadget_bridge registers the name for a function that keeps to its buffer.
+        // SAFETY: relax_host's usb_gadget_bridge registers the name for a function that keeps to its buffer.
         unsafe { Self::open(resident(c"mkp_usb_gadget_call")?) }
     }
     #[cfg(not(makepad_os))]
@@ -70,7 +70,7 @@ pub struct HardwareAudio {
 impl HardwareAudio {
     #[cfg(makepad_os)]
     pub fn find() -> Option<Self> {
-        // SAFETY: jit_host's dho900_audio_monitor registers the name for a function that keeps to its buffer.
+        // SAFETY: relax_host's dho900_audio_monitor registers the name for a function that keeps to its buffer.
         unsafe { Self::open(resident(c"mkp_usb_audio_call")?) }
     }
     #[cfg(not(makepad_os))]

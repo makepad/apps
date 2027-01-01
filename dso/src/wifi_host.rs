@@ -286,7 +286,7 @@ mod system {
         let (status, scan) = (symbol(c"__mkp_wifi_status")?, symbol(c"__mkp_wifi_scan")?);
         let (connect, disconnect) = (symbol(c"__mkp_wifi_connect")?, symbol(c"__mkp_wifi_disconnect")?);
         let forget = symbol(c"__mkp_wifi_forget")?;
-        // SAFETY: jit_host's wifi_host registers these names only for functions of these types.
+        // SAFETY: relax_host's wifi_host registers these names only for functions of these types.
         let host = unsafe {
             Host {
                 status: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut u8, usize) -> isize>(status),

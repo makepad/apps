@@ -2,7 +2,7 @@
 //!
 //! When running on MakepadOS (`--cfg makepad_os`), `makepad-dso` acquires live 12-bit ADC
 //! waveforms directly from the resident XDMA + Zynq FPGA hardware driver via C-ABI host
-//! symbols registered by `makepad-jit` (no Linux OOS process or TCP SCPI socket required).
+//! symbols registered by `makepad-relax` (no Linux OOS process or TCP SCPI socket required).
 use super::{
     Buffers, Channel, Control, Coupling, Frame, InputSetup, Shared, TriggerSettings, TriggerSlope,
     TriggerSource, TriggerStatus, TriggerSweep,
@@ -217,7 +217,7 @@ mod bridge {
         pub fn find() -> Option<Self> {
             use std::{ffi::c_void, mem::transmute};
             // SAFETY: the bridge registers each name only for the function of this type
-            // (jit_host's dho900_afg_afe).
+            // (relax_host's dho900_afg_afe).
             unsafe {
                 Some(Self {
                     set_input: transmute::<*mut c_void, unsafe extern "C" fn(u8, u8, u32) -> i32>(symbol(c"__mkp_dho900_set_input_afe")?),

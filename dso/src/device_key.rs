@@ -121,7 +121,7 @@ mod system {
         // SAFETY: dlsym takes any handle on MakepadOS and a C string.
         let entry = unsafe { dlsym(std::ptr::null_mut(), name.as_ptr()) };
         if entry.is_null() { return None; }
-        // SAFETY: these names are registered only for functions of this type (jit_host's ota_key_host).
+        // SAFETY: these names are registered only for functions of this type (relax_host's ota_key_host).
         Some(unsafe { std::mem::transmute::<*mut c_void, Entry>(entry) })
     }
 

@@ -79,8 +79,9 @@ const NUMBERS_EVERY: f64 = 0.08;
 /// robot's walking policy stands still when asked for less than about 0.25 m/s forward, 0.36 back, 0.3
 /// to the side or 1.2 rad/s on the spot. All three together, any faster, and it falls.
 const SIM_SPEEDS: [f32; 3] = [0.4, 0.3, 1.2];
-/// The same of a real robot, which can fall off a table: slow until it was tried on one.
-const LIVE_SPEEDS: [f32; 3] = [0.1, 0.05, 0.8];
+/// The same of a real robot. It runs that same walking policy, so anything slower would leave it standing. It
+/// can fall off a table: drive it on the floor.
+const LIVE_SPEEDS: [f32; 3] = [0.4, 0.3, 1.2];
 
 /// The drive pad's keys: button, key, and which way it drives, as shares of the full speeds.
 const DRIVE: [(&[LiveId], KeyCode, [f32; 3]); 6] = [
@@ -1243,6 +1244,8 @@ impl App {
             }
             Err(e) => self.own_notice = format!("The link cannot start: {e}"),
         }
+        // The address field would go on taking the drive keys as text.
+        cx.set_key_focus(Area::Empty);
     }
 
     fn disconnect(&mut self, cx: &mut Cx) {
@@ -2121,7 +2124,7 @@ mod tests {
     }
 
     #[test]
-    fn a_real_robot_is_never_asked_for_the_simulators_speeds() {
+    fn no_held_keys_ask_for_more_than_the_full_speeds() {
         let mut most = [[0f32; 3]; 2];
         for held in 0..1 << DRIVE.len() {
             for (most, source) in most.iter_mut().zip([DuckSource::Sim, DuckSource::LiveLink]) {
@@ -2130,7 +2133,7 @@ mod tests {
                 (0..3).for_each(|axis| most[axis] = most[axis].max(speeds[axis].abs()));
             }
         }
-        assert_eq!(most, [[0.4, 0.3, 1.2], [0.1, 0.05, 0.8]]);
+        assert_eq!(most, [[0.4, 0.3, 1.2]; 2]);
     }
 
     #[test]

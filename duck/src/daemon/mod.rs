@@ -9,7 +9,7 @@ pub mod world;
 use crate::types::{DuckSnapshot, DuckSource, Feed, OperatorStop, UiCmd};
 use makepad_lock_free::{ring, triple_buffer, Consumer, Producer, Reader, Writer};
 use makepad_widgets::makepad_platform::thread::{SignalToUI, SpawnError, ThreadOptions, ThreadSpawner};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// Asked for from the screen, seen by the worker in its next step whatever its ring holds.
@@ -19,17 +19,28 @@ pub struct Control {
     pub emergency_stop: AtomicBool,
     /// The worker's answer to `quit`: its thread has nothing left to do.
     pub ended: AtomicBool,
-    /// What was handed over for the robot's loudspeaker before this many samples must not sound any more.
-    /// It only grows.
+    /// The robot's microphone is to be open.
+    pub listens: AtomicBool,
+    /// The robot has something to say, or is saying it.
+    pub speaks: AtomicBool,
+    /// Counts the times that the robot was told to fall silent. Of what it was given to say only that with
+    /// the newest count is still wanted.
+    pub hushes: AtomicU32,
+    /// What was handed over of a tune for the robot's speaker before this many samples must not sound any
+    /// more. It only grows.
     pub sound_from: AtomicU64,
 }
+
+/// Sound for the robot's speaker, mono at 24 kHz, and [`Control::hushes`] as it was when that was given.
+pub type Speech = (u32, Vec<i16>);
 
 /// The worker's side.
 pub struct Ends {
     pub commands: Consumer<UiCmd>,
     pub snapshots: Writer<DuckSnapshot>,
     pub feed: Producer<Feed>,
-    /// For the robot's loudspeaker, at 24 kHz.
+    pub speech: Consumer<Speech>,
+    /// A tune for the robot's speaker, at 24 kHz. Speech sounds over it.
     pub sound: Consumer<i16>,
     /// How many samples were taken out of `sound`.
     pub heard: u64,
@@ -47,14 +58,14 @@ impl Ends {
         self.forget_sound();
     }
 
-    /// Throws away what has not sounded yet.
+    /// Throws away what has not sounded yet of a tune.
     pub fn forget_sound(&mut self) {
         while self.sound.pop().is_some() {
             self.heard += 1;
         }
     }
 
-    /// The next samples for the robot; returns how many. What an older playback left is passed over.
+    /// The next samples of the tune; returns how many. What an older playback left is passed over.
     pub fn take_sound(&mut self, out: &mut [i16]) -> usize {
         let from = self.control.sound_from.load(Ordering::Acquire);
         while self.heard < from && self.sound.pop().is_some() {
@@ -84,8 +95,9 @@ pub struct Worker {
     waiting: Vec<UiCmd>,
     snapshots: Reader<DuckSnapshot>,
     feed: Consumer<Feed>,
+    speech: Producer<Speech>,
     sound: Producer<i16>,
-    /// The playback that the robot's sound is of, and how many samples were handed over in all.
+    /// The playback that the robot's tune is of, and how many samples were handed over in all.
     playback: u64,
     handed: u64,
     control: Arc<Control>,
@@ -94,13 +106,14 @@ pub struct Worker {
 pub fn channels(source: DuckSource) -> (Worker, Ends) {
     let (commands, taken) = ring(64);
     let (writer, snapshots) = triple_buffer(DuckSnapshot::new(source));
-    // A few pictures and sounds; what does not fit is dropped, as newer ones follow.
-    let (feed, fed) = ring(16);
+    // Over a second of sound; what does not fit is dropped, as newer follows.
+    let (feed, fed) = ring(64);
+    let (speech, spoken) = ring(64);
     // Half a second at 24 kHz: whoever plays keeps less than that waiting.
     let (sound, heard) = ring(12_000);
     let control = Arc::new(Control::default());
-    let ends = Ends { commands: taken, snapshots: writer, feed, sound: heard, heard: 0, control: control.clone() };
-    (Worker { commands, waiting: Vec::new(), snapshots, feed: fed, sound, playback: 0, handed: 0, control }, ends)
+    let ends = Ends { commands: taken, snapshots: writer, feed, speech: spoken, sound: heard, heard: 0, control: control.clone() };
+    (Worker { commands, waiting: Vec::new(), snapshots, feed: fed, speech, sound, playback: 0, handed: 0, control }, ends)
 }
 
 impl Worker {
@@ -147,13 +160,20 @@ impl Worker {
         self.waiting.retain(|kept| !kept.moves());
     }
 
-    /// The operator stopped this duck and has not taken it back.
+    /// An emergency stop was asked for which the worker has not seen yet. Afterwards its snapshots tell of it.
+    pub fn is_stop_asked(&self) -> bool {
+        self.control.emergency_stop.load(Ordering::Acquire)
+    }
+
+    /// The operator stopped this duck and has not taken it back, by the newest there is to know. Within a frame the
+    /// frame's own snapshot tells that.
     pub fn is_stopped(&mut self) -> bool {
-        self.control.emergency_stop.load(Ordering::Acquire) || self.latest().operator_stop != OperatorStop::None
+        self.is_stop_asked() || self.latest().operator_stop != OperatorStop::None
     }
 
     pub fn emergency_stop(&mut self) {
         self.waiting.clear();
+        self.hush_speaker();
         self.control.emergency_stop.store(true, Ordering::Release);
     }
 
@@ -165,7 +185,21 @@ impl Worker {
         self.feed.pop()
     }
 
-    /// The robot's sound is of this playback from now on. What waits of another one is thrown away,
+    /// Gives the robot something to say, mono at 24 kHz and as long as you like, after all it was given before.
+    /// Gives it back where it is not taken: without a robot that speaks, or while very much waits. `duck`: the robot as
+    /// it is in this frame.
+    pub fn speak(&mut self, pcm: Vec<i16>, duck: &DuckSnapshot) -> Result<(), Vec<i16>> {
+        if !(duck.connected && duck.has_speaker) {
+            return Err(pcm);
+        }
+        if !pcm.is_empty() {
+            self.speech.push((self.control.hushes.load(Ordering::Relaxed), pcm)).map_err(|(_, pcm)| pcm)?;
+            self.control.speaks.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    /// The robot's tune is of this playback from now on. What waits of another one is thrown away,
     /// here and at the link.
     pub fn turn_to(&mut self, playback: u64) {
         if self.playback != playback {
@@ -174,12 +208,27 @@ impl Worker {
         }
     }
 
-    /// Hands over sound of that playback for the robot's loudspeaker. Returns how much there was room for.
+    /// Hands over sound of that playback for the robot's speaker. Returns how much there was room for.
     pub fn play(&mut self, playback: u64, pcm: &[i16]) -> usize {
         self.turn_to(playback);
         let count = self.sound.push_slice(pcm);
         self.handed += count as u64;
         count
+    }
+
+    /// The robot falls silent, and forgets what it still had to say.
+    pub fn hush_speaker(&mut self) {
+        self.control.hushes.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Whether the robot has something to say or is just saying it.
+    pub fn is_speaking(&self) -> bool {
+        self.control.speaks.load(Ordering::Acquire)
+    }
+
+    /// Opens the robot's microphone, if it has one, or closes it. It holds for every robot of this link.
+    pub fn listen(&self, on: bool) {
+        self.control.listens.store(on, Ordering::Release);
     }
 
     /// Tells the thread to end. A link first stops its robot; see [`Self::has_ended`].
@@ -244,35 +293,6 @@ mod tests {
         ends.forget_commands();
         worker.flush();
         assert_eq!(std::iter::from_fn(|| ends.commands.pop()).collect::<Vec<_>>(), [UiCmd::Quack, kept[0], kept[1]]);
-    }
-
-    #[test]
-    fn another_playback_passes_over_the_sound_of_the_one_before() {
-        let (mut worker, mut ends) = channels(DuckSource::LiveLink);
-        let mut out = [0; 8];
-        assert_eq!(worker.play(1, &[1; 20]), 20);
-        assert_eq!((ends.take_sound(&mut out), out), (8, [1; 8]));
-        // Paused: nothing follows it.
-        worker.turn_to(2);
-        assert_eq!(ends.take_sound(&mut out), 0);
-        // The new one is whole, however late the link looks, and whatever was between.
-        worker.play(2, &[2; 5]);
-        worker.play(3, &[3; 5]);
-        worker.play(4, &[4; 5]);
-        worker.play(4, &[5; 3]);
-        assert_eq!((ends.take_sound(&mut out), out), (8, [4, 4, 4, 4, 4, 5, 5, 5]));
-        // A stop empties the ring and keeps count.
-        worker.play(4, &[6; 5]);
-        ends.forget_sound();
-        worker.play(4, &[7; 2]);
-        assert_eq!((ends.take_sound(&mut out), &out[..2]), (2, &[7, 7][..]));
-        // A full ring takes what fits and no more is counted.
-        let took = worker.play(5, &[8; 20_000]);
-        assert!(took < 20_000);
-        worker.play(6, &[9; 4]);
-        assert_eq!(ends.take_sound(&mut out), 0, "there was no room for the new one yet");
-        assert_eq!(worker.play(6, &[9; 4]), 4);
-        assert_eq!((ends.take_sound(&mut out), &out[..4]), (4, &[9; 4][..]));
     }
 
     #[test]

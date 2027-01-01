@@ -1,5 +1,5 @@
-//! What stands around the simulated duck: blocks and a ball for its depth sensor and its feet, and
-//! tag pads on the floor. The duck itself does not collide with the blocks, only the ball does.
+//! What stands around the simulated duck: blocks and a ball for its depth sensor and its feet. The duck
+//! itself does not collide with the blocks, only the ball does.
 use fab_microduck::sim::FootContact;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -7,21 +7,6 @@ pub struct Block {
     pub min: [f64; 3],
     pub max: [f64; 3],
 }
-
-/// A tag on the floor: its id and its middle.
-pub struct Pad {
-    pub id: u8,
-    pub name: &'static str,
-    pub at: [f64; 2],
-}
-
-pub const PADS: [Pad; 4] = [
-    Pad { id: 1, name: "treat", at: [0.55, 0.] },
-    Pad { id: 2, name: "home dock", at: [-0.4, 0.] },
-    Pad { id: 3, name: "dance", at: [0.1, 0.55] },
-    Pad { id: 4, name: "sleep mat", at: [0.1, -0.55] },
-];
-pub const PAD_RADIUS_M: f64 = 0.045;
 
 pub const BALL_RADIUS_M: f64 = 0.021;
 /// A foot seen from above, as a disc about its middle.
@@ -116,10 +101,5 @@ impl SimWorld {
         let speed = self.ball_velocity[0].hypot(self.ball_velocity[1]);
         let kept = if speed > 0. { (speed - ROLLING_DRAG * seconds).max(0.) / speed } else { 0. };
         self.ball_velocity = self.ball_velocity.map(|v| v * kept);
-    }
-
-    /// The tag under this point; the pads' fields reach up to a standing duck's beak.
-    pub fn tag_at(&self, point: [f64; 3]) -> u8 {
-        PADS.iter().find(|pad| (point[0] - pad.at[0]).hypot(point[1] - pad.at[1]) < PAD_RADIUS_M).map_or(0, |pad| pad.id)
     }
 }

@@ -1,5 +1,5 @@
 //! The simulated duck: 500 Hz physics under the robot's own 50 Hz control step, with what the
-//! robot's other daemons do in strict order after it (animatronics, depth sensor, tags, ball).
+//! robot's other daemons do in strict order after it (animatronics, depth sensor, ball).
 //!
 //! With the robot's policies in the models folder it is the stock robot, which gets up by itself
 //! ([`policies`]). Without them it is the drawn duck on the built-in gait ([`gait`]).
@@ -86,8 +86,6 @@ trait Body {
     fn simulator_mut(&mut self) -> &mut Simulator;
     fn bus(&self) -> &ServoBus<MockServoBus>;
     fn bus_mut(&mut self) -> &mut ServoBus<MockServoBus>;
-    /// The beak's tip in the lower beak's frame, in m, where the tag reader is.
-    fn beak_m(&self) -> [f64; 3];
     /// A shove it is worth seeing, forward and to one side, in N s.
     fn shove(&self) -> [f64; 2];
     /// The speeds towards a place this far away, in m, and this far to the left, in rad. `None` when it
@@ -126,7 +124,6 @@ pub struct SimTransport {
     pub speed: SimSpeed,
     shoves: u32,
     scan_in: u32,
-    tag_in: u32,
     feet: [FootContact; 8],
     /// How loud the voice is now, f32 bits from 0 to 1; the beak follows it.
     voice: Arc<AtomicU32>,
@@ -167,7 +164,6 @@ impl SimTransport {
             speed: SimSpeed::Full,
             shoves: 0,
             scan_in: 0,
-            tag_in: 0,
             snapshot: DuckSnapshot::new(DuckSource::Sim),
         };
         sim.snapshot.connected = true;
@@ -264,7 +260,7 @@ impl SimTransport {
         (sim.velocity, sim.spin) = ([0.; 3], [-yaw.sin() * spin, yaw.cos() * spin, 0.]);
         // In the air the ground gives nothing, also before the next step finds that out.
         self.feet = sim.foot_contacts().map(|foot| FootContact { force: [0.; 3], ..foot });
-        (self.scan_in, self.tag_in) = (0, 0);
+        self.scan_in = 0;
     }
 
     /// The duck, its pose, the ball and the wires as they were at the start. The bus's fault rate and
@@ -282,7 +278,7 @@ impl SimTransport {
     fn start_over(&mut self) {
         self.feet = self.duck.simulator().foot_contacts();
         self.world = SimWorld::default();
-        (self.scan_in, self.tag_in) = (0, 0);
+        self.scan_in = 0;
         (self.head, self.body, self.beak) = ([0.; 4], [0.; 3], 0.);
         self.halt();
         if self.operator_estop {
@@ -337,12 +333,12 @@ impl SimTransport {
     /// Writes the snapshot from what the duck is and measures now.
     fn observe(&mut self) {
         self.sense();
-        (self.scan_in, self.tag_in) = (self.scan_in - 1, self.tag_in - 1);
+        self.scan_in -= 1;
         self.refresh();
         self.snapshot.remember(tilt(self.snapshot.body_imu.quat_wxyz));
     }
 
-    /// Reads the range and tag sensors that are due. A duck that was just put elsewhere is due at once.
+    /// Reads the depth sensor if it is due. A duck that was just put elsewhere is due at once.
     fn sense(&mut self) {
         let poses = self.duck.simulator().link_poses();
         let out = &mut self.snapshot;
@@ -350,10 +346,6 @@ impl SimTransport {
             out.set_tof(&tof::scan(&poses[HEAD_LINK], tof::sensor_m(self.duck.state().policy.loaded > 0), &self.world), poses[HEAD_LINK]);
             // 15 times a second: every third or fourth step.
             self.scan_in = if out.step % 3 == 0 { 4 } else { 3 };
-        }
-        if self.tag_in == 0 {
-            out.nfc_tag_id = self.world.tag_at(tof::place(&poses[BEAK_LINK], self.duck.beak_m()));
-            self.tag_in = 5;
         }
     }
 

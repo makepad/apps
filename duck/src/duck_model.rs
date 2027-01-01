@@ -683,13 +683,6 @@ fn finish(casts: &[Cast], run: impl Fn(usize, &(dyn Fn(usize) + Sync))) -> Vec<N
     meshes
 }
 
-/// A tag's pad on the floor: a low disc with a raised rim and a coil's rings.
-pub fn tag_pad(radius_mm: f64) -> Mesh {
-    let r = |share: f64| radius_mm * share;
-    lathe(&[[r(1.), 0.], [r(1.), 1.6], [r(0.985), 2.2], [r(0.94), 2.2], [r(0.92), 1.5], [r(0.70), 1.5], [r(0.69), 2.], [r(0.64), 2.], [r(0.63), 1.5],
-        [r(0.50), 1.5], [r(0.49), 2.], [r(0.44), 2.], [r(0.43), 1.5], [r(0.16), 1.5], [r(0.15), 2.2], [0., 2.2]])
-}
-
 /// The ball: a sphere with a groove about its middle, which shows it rolling.
 pub fn play_ball(radius_mm: f64) -> Mesh {
     lathe(&(-24..=24).map(|i: i32| {
@@ -844,7 +837,7 @@ mod tests {
 
     #[test]
     fn every_triangle_has_an_area() {
-        let things = [("pad", &tag_pad(40.)), ("ball", &play_ball(30.))];
+        let things = [("ball", &play_ball(30.))];
         for (name, mesh) in coarse().meshes.iter().map(|part| (part.name.as_str(), &part.mesh)).chain(things) {
             assert!(mesh.positions.iter().chain(&mesh.normals).flatten().all(|x| x.is_finite()), "{name}");
             let flat = mesh.indices.as_chunks::<3>().0.iter().filter(|t| doubled_area(t.map(|i| mesh.positions[i as usize])) <= 0.).count();

@@ -30,6 +30,13 @@ const WALK_ACCEL: [f32; 3] = [0.8, 0.8, 6.];
 const LEAN_MOST: f32 = 0.45;
 /// How long it goes on living by itself after the last thing that happened, s.
 const LINGERS_S: f32 = 12.;
+/// How long it looks towards somebody whom it heard or saw once, s.
+const HINT_S: f32 = 5.;
+/// Somebody in view is the one who was heard if they are this close to where that was, rad.
+const THEIR_RAD: f32 = 0.15;
+/// It dozes when nothing has happened for this long, s, and sooner in the dark.
+const DOZES_S: f32 = 240.;
+const DOZES_DARK_S: f32 = 30.;
 /// It leans in to look at what it is shown for this long, s.
 const SHOWN_S: f32 = 2.5;
 /// The same words are not said again within this time, s.
@@ -81,6 +88,8 @@ pub enum Outcome {
     GaveUp,
     /// The robot does not take the commands that the game is made of.
     Refused,
+    /// It sits on its charger or on a desk: only its head may move.
+    Docked,
 }
 
 impl Outcome {
@@ -97,6 +106,7 @@ impl Outcome {
             Self::Missed => "it kicked, and the ball did not move",
             Self::GaveUp => "it did not get there",
             Self::Refused => "the robot refuses the commands that this needs",
+            Self::Docked => "it sits on its charger or on a desk, where it moves only its head",
         }
     }
 }
@@ -232,6 +242,13 @@ pub struct CompanionInputs {
     pub ground: Ground,
     pub listening: bool,
     pub thinking: bool,
+    /// The large model thinks, which takes longer.
+    pub ponders: bool,
+    /// Somebody is heard or seen there, whom nothing follows yet.
+    pub hint: Option<Sighting>,
+    /// It may move nothing but its head and its beak.
+    pub docked: bool,
+    pub dark: bool,
     /// How loud its own speech is now, 0 to 1; `None` while it is silent.
     pub speech: Option<f32>,
     /// A picture is being taken for the model: something is shown to it.
@@ -261,7 +278,7 @@ impl CompanionInputs {
     fn sound(&self) -> Self {
         let is_placed = self.heading.is_finite() && self.place.iter().all(|v| v.is_finite());
         let sound = |sighting: Option<Sighting>| sighting.filter(|sighting| is_placed && sighting.is_sound());
-        Self { person: sound(self.person), ball: sound(self.ball), ..*self }
+        Self { person: sound(self.person), ball: sound(self.ball), hint: sound(self.hint), ..*self }
     }
 }
 
@@ -390,7 +407,12 @@ impl CompanionEngine {
         }
         match (seen(i.person), seen(i.ball)) {
             (_, Some(ball)) if self.ball_rolls_s > 0. && !attends => Some(ball),
-            (person, _) => person,
+            (person, _) => {
+                let Some(hint) = i.hint.filter(|hint| hint.age_s < HINT_S) else { return person };
+                // Whoever is in view may not be the one who calls, however close they sit: only right there is it them.
+                let is_them = i.person.is_some_and(|seen| seen.age_s < 1. && wrap(i.to(seen.at).1 - i.to(hint.at).1).abs() < THEIR_RAD);
+                if is_them { person } else { Some(hint.at) }
+            }
         }
     }
 
@@ -428,6 +450,8 @@ impl CompanionEngine {
         }
         self.calm_s += seconds;
         let rests = self.calm_s > LINGERS_S && !self.never_rests;
+        // Nothing happened for long, or the light is out.
+        let is_drowsy = self.calm_s > if i.dark { DOZES_DARK_S } else { DOZES_S };
 
         // Where to look, how it feels, and what a game wants.
         let sight = self.worth_a_look(i, attends, seconds);
@@ -456,6 +480,7 @@ impl CompanionEngine {
                     look(yaw.clamp(-0.2, 0.2), (neck + pitch).clamp(0.24, 1.), 0.)
                 }
             }, wish.feel),
+            (_, CompanionMode::Listening) if i.ponders => (look(0.3, -0.5, 0.3), Emotion::Curious),
             // Closer to what is held up, with a tilt.
             (_, CompanionMode::ShowAndTell) => (sight.and_then(|place| at(place, 0.2)).unwrap_or(look(0., -0.1, 0.2)), Emotion::Curious),
             // People are above it.
@@ -464,6 +489,7 @@ impl CompanionEngine {
             _ if rests || self.held_head.is_some() => (self.held_head.unwrap_or_default(), Emotion::Neutral),
             _ if i.fallen => ([0.; 4], Emotion::Sleepy),
             _ if self.life.is_stirred() => ([0.; 4], Emotion::Happy),
+            _ if is_drowsy && sight.is_none() => (look(0., 0.45, 0.08), Emotion::Sleepy),
             _ => (sight.and_then(|place| at(place, 0.05)).unwrap_or_else(|| self.life.glance(seconds)), Emotion::Neutral),
         };
         let looks_at_something = wish.is_some() || attends || sight.is_some();
@@ -483,12 +509,15 @@ impl CompanionEngine {
         let lean_in = if is_shown && self.game.is_none() { 0.07 } else { 0. };
         for k in 0..3 {
             let posed = self.body_rest[k] + breath[k] + wish.map_or(0., |wish| wish.body[k]) + if k == 2 { lean_in } else { 0. };
-            let posed = if is_safe { posed.clamp(BODY_LEAST[k], BODY_MOST[k]) } else { 0. };
+            let posed = if is_safe && !i.docked { posed.clamp(BODY_LEAST[k], BODY_MOST[k]) } else { 0. };
             self.body[k] += (posed - self.body[k]).clamp(-BODY_SPEED[k] * seconds, BODY_SPEED[k] * seconds);
         }
 
         let wanted = wish.map_or([0.; 3], |wish| wish.walk);
-        if !is_safe || !i.balancing || wanted == [0.; 3] || !wanted.iter().all(|v| v.is_finite()) || i.ground.edge && self.walk[0] > 0. {
+        if i.docked {
+            skill = None;
+        }
+        if !is_safe || i.docked || !i.balancing || wanted == [0.; 3] || !wanted.iter().all(|v| v.is_finite()) || i.ground.edge && self.walk[0] > 0. {
             // Not by and by: the duck keeps its balance by itself.
             self.walk = [0.; 3];
         } else {
@@ -511,7 +540,8 @@ impl CompanionEngine {
         }
 
         // The beak opens fast and closes softly, with the syllables.
-        let open = speech.max(share * gesture.beak).max(wish.map_or(0., |wish| wish.beak));
+        let mumbles = if self.never_rests && !attends && wish.is_none() && !is_drowsy { self.life.mumble(seconds) } else { 0. };
+        let open = speech.max(mumbles).max(share * gesture.beak).max(wish.map_or(0., |wish| wish.beak));
         self.beak += (open - self.beak) * (1. - (-seconds / if open > self.beak { 0.02 } else { 0.06 }).exp());
 
         if let Some((_, ago)) = &mut self.said {

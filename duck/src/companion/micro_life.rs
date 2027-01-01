@@ -42,13 +42,15 @@ pub struct MicroLife {
     fell: bool,
     lies_s: f32,
     asked_up: bool,
+    /// Until it next moves its beak by itself, s; below 0 it does.
+    mumbles_in: f32,
 }
 
 impl Default for MicroLife {
     fn default() -> Self {
         Self {
             blender: Blender::default(), dice: 0x2545_f491, glance: [0.; 4], glance_in: 0., time: 0., breath: 0.,
-            held: false, held_s: 0., wiggle: 0., fell: false, lies_s: 0., asked_up: false,
+            held: false, held_s: 0., wiggle: 0., fell: false, lies_s: 0., asked_up: false, mumbles_in: 6.,
         }
     }
 }
@@ -100,6 +102,16 @@ impl MicroLife {
             self.glance = if home { [0.; 4] } else { look(yaw, down, roll) };
         }
         self.glance
+    }
+
+    /// Now and then it opens its beak a little, twice, with nothing to say.
+    pub fn mumble(&mut self, seconds: f32) -> f32 {
+        const LASTS_S: f32 = 0.5;
+        self.mumbles_in -= seconds;
+        if self.mumbles_in < -LASTS_S {
+            self.mumbles_in = 14. + 8. * self.roll_dice();
+        }
+        if self.mumbles_in < 0. { 0.18 * (self.mumbles_in / LASTS_S * TAU).sin().abs() } else { 0. }
     }
 
     /// Breathing: height (m), roll and pitch (rad). Not while the legs have other work.

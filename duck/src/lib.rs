@@ -17,8 +17,11 @@ mod daemon;
 mod duck_model;
 mod duck_stage;
 mod gauges;
+mod home;
 mod link;
 mod mesh_upload;
+mod panel;
+mod people;
 mod projector;
 mod scene;
 mod stl_override;
@@ -30,8 +33,14 @@ mod types;
 mod ui;
 pub mod world;
 
-use ai::voice::Mic;
+use ai::frontier::{Asks, PROVIDERS};
+use ai::room::{Places, Room};
+use ai::voice::{Mic, ROBOT_QUACKS};
 use ai::Brain;
+use companion::host::Idle;
+use home::{Action, ElvisOrder, Home, HomeEvent, HomeOrder};
+use panel::{DuckHome, DuckHomeAction};
+use people::People;
 use audio::{Meter, Voice};
 use daemon::{live, sim::{models_dir, SimTransport}, Worker};
 use fab_microduck::behavior::{DuckMode, StopCause};
@@ -41,7 +50,7 @@ use link::kind;
 use projector::panel::Panel;
 use projector::Hold;
 use stream::video_router::{self, FrameRouter, FrameSubscription, StampedFrame};
-use scene::{DuckScene, DuckSceneAction, View3d};
+use scene::{DuckScene, DuckSceneAction, MapNotes, View3d};
 use types::Feed;
 
 // What the functions of [`world`] and [`stream`] take and give, and what that is made of.
@@ -305,6 +314,101 @@ fn state_word(s: &DuckSnapshot, linked: bool) -> (&'static str, Vec4f) {
     }
 }
 
+/// Whether the duck uses more than its head, its beak and its lights for this. In the desk mode it is on a
+/// charger or near an edge, and nobody may ask that of it.
+fn leaves_desk(command: UiCmd) -> bool {
+    match command.unscoped() {
+        UiCmd::Drive(stick) => stick.speeds != [0.; 3],
+        // With its joints on it stands up.
+        UiCmd::Enable | UiCmd::WalkTo(_) | UiCmd::Skill(_) | UiCmd::BodyPose(_) => true,
+        _ => false,
+    }
+}
+
+/// Both ducks, by one look at each in a frame. What may be done, for whom it is done, who speaks and what the screen
+/// shows all come from this: with a second look a robot could be back in a new session between them, and do what was
+/// allowed in the last one.
+#[derive(Clone, Copy, Default)]
+struct Ducks {
+    sim: Option<DuckSnapshot>,
+    robot: Option<DuckSnapshot>,
+    /// An emergency stop was asked for that these snapshots may not tell of yet.
+    stop_asked: [bool; 2],
+}
+
+impl Ducks {
+    fn look(sim: Option<&mut Worker>, link: Option<&mut Worker>) -> Self {
+        // The stop first: a worker that takes it in between tells of it in its snapshot.
+        let look = |duck: Option<&mut Worker>| duck.map_or((false, None), |duck| (duck.is_stop_asked(), Some(*duck.latest())));
+        let ((sim_stop, sim), (robot_stop, robot)) = (look(sim), look(link));
+        Self { sim, robot, stop_asked: [sim_stop, robot_stop] }
+    }
+
+    fn of(&self, source: DuckSource) -> Option<&DuckSnapshot> {
+        match source {
+            DuckSource::Sim => self.sim.as_ref(),
+            DuckSource::LiveLink => self.robot.as_ref(),
+        }
+    }
+
+    /// The session that the robot is in, or `None` while it is away.
+    fn session(&self) -> Option<u32> {
+        self.robot.as_ref().filter(|robot| robot.connected).map(|robot| robot.session)
+    }
+
+    /// The operator stopped that duck and has not taken it back. A stop does not wait for the next frame, so `worker`
+    /// is asked for one that came since.
+    fn is_stopped(&self, source: DuckSource, worker: Option<&Worker>) -> bool {
+        self.stop_asked[source as usize] || worker.is_some_and(Worker::is_stop_asked) || self.of(source).is_some_and(|duck| duck.operator_stop != OperatorStop::None)
+    }
+
+    /// What is said comes from the robot's own loudspeaker.
+    fn robot_speaks(&self, source: DuckSource) -> bool {
+        source == DuckSource::LiveLink && self.robot.as_ref().is_some_and(|robot| robot.connected && robot.has_speaker)
+    }
+}
+
+/// How freely the simulated duck and the robot each may move, as the operator has last set it.
+struct Freedom {
+    /// A click on the floor sends it there.
+    goes: [bool; 2],
+    idle: [Idle; 2],
+    /// The robot's session that this was set in.
+    session: Option<u32>,
+}
+
+impl Default for Freedom {
+    fn default() -> Self {
+        Self { goes: [true, false], idle: [Idle::Full, Idle::HeadOnly], session: None }
+    }
+}
+
+impl Freedom {
+    /// A robot that is linked anew may stand on a desk now: what it was allowed before counts no more.
+    /// `session`: the one it is in, or `None` while it is away. Returns whether it is another one.
+    fn follow(&mut self, session: Option<u32>) -> bool {
+        let is_new = session.is_some() && session != self.session;
+        if is_new {
+            self.restrain();
+            self.session = session;
+        }
+        is_new
+    }
+
+    fn restrain(&mut self) {
+        let robot = DuckSource::LiveLink as usize;
+        (self.goes[robot], self.idle[robot], self.session) = (false, Idle::HeadOnly, None);
+    }
+}
+
+/// The robot's address as it was typed last, in [`data_dir`].
+const LAST_HOST: &str = "last_host.txt";
+
+/// Where the duck keeps whom and what it knows: people, places and the home.
+fn memory_dir() -> PathBuf {
+    makepad_widgets::makepad_platform::home::makepad_home().join("duck")
+}
+
 fn data_dir() -> Option<PathBuf> {
     makepad_widgets::makepad_platform::home::app_data_dir("duck")
 }
@@ -312,9 +416,10 @@ fn data_dir() -> Option<PathBuf> {
 fn save_picture(dir: PathBuf, picture: Picture) -> Result<String, String> {
     let png = Cx::encode_rgba_as_png(picture.width as u32, picture.height as u32, &picture.rgba)?;
     let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?;
-    let path = dir.join(format!("duck-eye-{}.png", since.as_millis()));
-    std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, png)).map_err(|e| e.to_string())?;
-    Ok(format!("Picture: {}", path.display()))
+    let name = format!("duck-eye-{}.png", since.as_millis());
+    // It shows somebody's home.
+    home::store::save_bytes(&dir, &name, &png)?;
+    Ok(format!("Picture: {}", dir.join(name).display()))
 }
 
 /// The pictures of a robot's link, for the screen.
@@ -371,10 +476,9 @@ pub struct App {
     #[rust] panel: Option<Panel>,
     /// The slide that the model waits for.
     #[rust] ai_slide: Option<u64>,
-    /// The robot's session in which it said that it plays no sound.
-    #[rust] mute_robot: Option<u32>,
-    /// The model's page is shown instead of one of the gauges'.
+    /// One of these pages is shown instead of one of the gauges'.
     #[rust] ai_page: bool,
+    #[rust] home_page: bool,
     #[rust] ai: Brain,
     /// Since the start; for the model's movements, which frames alone do not drive.
     #[rust(std::time::Instant::now())] clock: std::time::Instant,
@@ -389,6 +493,12 @@ pub struct App {
     #[rust(true)] balance: bool,
     #[rust] rays: bool,
     #[rust] listens: bool,
+    /// The map of the room is drawn.
+    #[rust(true)] maps: bool,
+    #[rust] may: Freedom,
+    /// As they were at the start of this frame.
+    #[rust] ducks: Ducks,
+    #[rust] home_events: Vec<HomeEvent>,
     #[rust] robot_mic: RobotMic,
     #[rust] frame: NextFrame,
     #[rust] saving: Option<TaskHandle<Result<String, String>>>,
@@ -418,9 +528,21 @@ impl App {
             Ok(sim) => self.sim = Some(sim),
             Err(e) => self.own_notice = format!("The simulator cannot start: {e}"),
         }
-        if let Some(host) = data_dir().and_then(|dir| std::fs::read_to_string(dir.join("last_host.txt")).ok()) {
+        self.wake_ai(cx);
+        if let Some(host) = data_dir().and_then(|dir| std::fs::read_to_string(dir.join(LAST_HOST)).ok()) {
             self.ui.widget(cx, ids!(host)).set_text(cx, host.trim());
         }
+    }
+
+    /// Gives the brain its memory, its map and its home. What cannot start is missed only where it is used.
+    fn wake_ai(&mut self, cx: &mut Cx) {
+        let (dir, spawner, wake) = (memory_dir(), cx.thread_spawner(), self.ai.wake.clone());
+        let missed = |what: &str, e: &dyn std::fmt::Display| error!("{what} cannot start: {e}");
+        self.ai.people = People::spawn(&spawner, dir.join("people.json"), wake.clone()).map_err(|e| missed("the memory for people", &e)).ok();
+        self.ai.home = Home::spawn(&spawner, dir.clone(), wake).map_err(|e| missed("the smart home", &e)).ok();
+        let world = world::World::spawn(&spawner, Room::config(), Arc::new(world::hub_client::AiHub::default()));
+        self.ai.room = world.map_err(|e| missed("the map of the room", &e)).ok().map(|world| Room::new(world, Places::spawn(&spawner, dir)));
+        self.ai.companion.idle = self.may.idle[self.source as usize];
     }
 
     fn worker(&mut self) -> Option<&mut Worker> {
@@ -430,10 +552,34 @@ impl App {
         }
     }
 
+    /// The duck shown is stopped, as far as this frame knows.
+    fn is_stopped(&self) -> bool {
+        let worker = match self.source {
+            DuckSource::Sim => self.sim.as_ref(),
+            DuckSource::LiveLink => self.link.as_ref(),
+        };
+        self.ducks.is_stopped(self.source, worker)
+    }
+
     /// A robot can be away between a click and its thread, so a movement is for the session on the screen.
     fn send(&mut self, command: UiCmd) {
         self.own_notice.clear();
+        if self.ai.companion.is_docked() && leaves_desk(command) {
+            self.own_notice = "Desk mode: only its head moves. Set Desk Idle to Full or Still to let it walk.".into();
+            return;
+        }
+        self.pass(command);
+    }
+
+    /// What the duck does by itself is sent without a word on the screen.
+    fn pass(&mut self, command: UiCmd) {
+        if self.ai.companion.is_docked() && leaves_desk(command) {
+            return;
+        }
         let command = if self.source == DuckSource::LiveLink { command.scoped(self.shown.session) } else { command };
+        if self.source == DuckSource::LiveLink && command.unscoped() == UiCmd::Quack {
+            self.ai.ears.deafen_robot(ROBOT_QUACKS);
+        }
         if let Some(worker) = self.worker() {
             worker.send(command);
         }
@@ -445,6 +591,7 @@ impl App {
         for worker in [&mut self.sim, &mut self.link].into_iter().flatten() {
             worker.emergency_stop();
         }
+        self.ducks.stop_asked = [true; 2];
         self.ai.on_estop(self.voice.as_mut());
         self.panel.iter_mut().for_each(Panel::silence);
         self.beak.due = None;
@@ -476,7 +623,13 @@ impl App {
     /// Takes the newest state of the duck shown. Call it before [`Self::run_ai`]: a link goes down and
     /// comes back by itself, and what the model was asked before that counts no more.
     fn follow_duck(&mut self) {
-        match self.worker().map(|worker| *worker.latest()).filter(|snapshot| snapshot.step > 0) {
+        self.ducks = Ducks::look(self.sim.as_mut(), self.link.as_mut());
+        let shown = self.ducks.of(self.source).copied();
+        if self.may.follow(self.ducks.session()) && self.source == DuckSource::LiveLink {
+            self.ai.companion.idle = self.may.idle[self.source as usize];
+            self.ai.stop_walking();
+        }
+        match shown.filter(|snapshot| snapshot.step > 0) {
             // Without a link, or before its thread has published, a standing duck is shown, not what the
             // duck before it last did.
             None => {
@@ -502,7 +655,7 @@ impl App {
     fn ask_ai(&mut self, cx: &mut Cx, look: bool) {
         let input = self.ui.text_input(cx, ids!(ai_text));
         let text = input.text();
-        if self.ai.ask(&text, look, self.voice.as_mut()) {
+        if self.ai.ask_at(self.clock.elapsed().as_secs_f64(), &text, look, self.voice.as_mut()) {
             self.send(UiCmd::Drive(Stick::now([0.; 3], 0)));
         }
         input.set_text(cx, "");
@@ -516,26 +669,29 @@ impl App {
         self.ai.mouth.hush(self.voice.as_mut());
         let wake = self.ai.wake.clone();
         self.ai.ears.open(cx, mic, &wake);
+        // Whoever talks next is to be known, and answered, at once.
+        if let Some(people) = &mut self.ai.people {
+            people.prepare();
+        }
+        self.ai.prime();
     }
 
     /// Lets the model go on, and does what it asks for.
     fn run_ai(&mut self, cx: &mut Cx) {
+        let stopped = self.is_stopped();
         let Some(mut voice) = self.voice.take() else { return };
-        let stopped = self.worker().is_some_and(Worker::is_stopped);
-        let now = Now {
-            at: self.clock.elapsed().as_secs_f64(),
-            duck: &self.shown,
-            stopped,
-            paused: self.source == DuckSource::Sim && SPEEDS[self.speed] == SimSpeed::Paused,
-            hands: self.hands.held() != 0,
-            sees: self.ai.sees,
-            mute: None,
-        };
+        self.ai.mouth.robot_speaks = self.ducks.robot_speaks(self.source);
+        self.ai.mouth.robot_sounds = self.link.as_ref().is_some_and(Worker::is_speaking);
+        voice.speak_elsewhere(self.ai.mouth.robot_speaks);
+        let duck = self.shown;
+        let now = self.now(&duck, stopped);
         self.ai.tick(&now, &mut voice);
         self.voice = Some(voice);
+        let idles = self.ai.companion.idles();
         let mut acts = std::mem::take(&mut self.ai.acts);
         for act in acts.drain(..) {
             match act {
+                Act::Send(command) if idles => self.pass(command),
                 Act::Send(command) => {
                     self.send(command);
                     self.show_pose(cx, command);
@@ -549,15 +705,149 @@ impl App {
                     let wake = self.ai.wake.clone();
                     self.ai.mouth.say(&text, &wake);
                 }
+                Act::Quick(reply) => {
+                    let wake = self.ai.wake.clone();
+                    self.ai.mouth.say_quick(&reply, self.voice.as_mut(), &wake);
+                }
                 Act::EmergencyStop => self.emergency_stop(),
                 Act::Project(content) => self.ai_slide = self.panel.as_mut().map(|panel| panel.project(cx, &self.ui, content)),
                 Act::ClearProjector => _ = self.panel.as_mut().map(|panel| panel.show.borrow_mut().projector.clear()),
             }
         }
+        self.speak_on_robot();
         // Its room is used again, unless something was asked for meanwhile.
         if self.ai.acts.is_empty() {
             self.ai.acts = acts;
         }
+    }
+
+    /// The duck and what surrounds it, as they are in this frame.
+    fn now<'a>(&self, duck: &'a DuckSnapshot, stopped: bool) -> Now<'a> {
+        Now {
+            at: self.clock.elapsed().as_secs_f64(),
+            duck,
+            stopped,
+            paused: self.source == DuckSource::Sim && SPEEDS[self.speed] == SimSpeed::Paused,
+            hands: self.hands.held() != 0,
+            sees: self.ai.sees,
+            mute: None,
+            docked: self.ai.companion.is_docked(),
+        }
+    }
+
+    /// Hands over what the robot is to say with its own loudspeaker.
+    fn speak_on_robot(&mut self) {
+        self.ai.cover_own_voice(self.link.as_ref().is_some_and(Worker::is_speaking), self.voice.as_ref());
+        let mouth = &mut self.ai.mouth;
+        let (hushes, pcm) = (std::mem::take(&mut mouth.hushes_robot), std::mem::take(&mut mouth.for_robot));
+        let (Some(link), Some(robot)) = (&mut self.link, &self.ducks.robot) else { return };
+        if hushes {
+            link.hush_speaker();
+        }
+        if !pcm.is_empty() {
+            if let Err(pcm) = link.speak(pcm, robot) {
+                // Much is on its way to it already: this goes with the next frames.
+                mouth.for_robot = if mouth.robot_speaks { pcm } else { Vec::new() };
+            }
+        }
+    }
+
+    /// Sends the duck to a point of the floor, through the map of the room.
+    fn go_to(&mut self, at: [f32; 2]) {
+        let stopped = self.is_stopped();
+        let duck = self.shown;
+        let now = self.now(&duck, stopped);
+        self.own_notice = match self.ai.go_to_floor(at, &now) {
+            Ok(()) => String::new(),
+            Err(why) => format!("It does not go there: {why}."),
+        };
+    }
+
+    /// Sets how the duck lives when nobody wants anything of it.
+    fn set_idle(&mut self, idle: Idle) {
+        self.may.idle[self.source as usize] = idle;
+        self.ai.companion.idle = idle;
+        if self.ai.companion.is_docked() {
+            self.ai.stop_walking();
+            self.pass(UiCmd::Drive(Stick::now([0.; 3], 0)));
+        }
+    }
+
+    /// What the home has to tell, and what it wants of the duck.
+    fn run_home(&mut self) {
+        let mut events = std::mem::take(&mut self.home_events);
+        if let Some(home) = &mut self.ai.home {
+            home.poll(&mut events);
+        }
+        if let Some(why) = self.ai.room.as_mut().and_then(|room| room.places.trouble.take()) {
+            self.own_notice = why;
+        }
+        for event in events.drain(..) {
+            match event {
+                HomeEvent::Changed => {}
+                HomeEvent::Failed(why) => {
+                    self.own_notice.clone_from(&why);
+                    self.ai.tell(why);
+                }
+                HomeEvent::Paired(backend, count) => self.own_notice = format!("{} is paired: {count} lights.", backend.name()),
+                HomeEvent::Elvis(order) => self.obey_home(order),
+            }
+        }
+        self.home_events = events;
+    }
+
+    fn obey_home(&mut self, order: ElvisOrder) {
+        let mut feel = |emotion| if self.source == DuckSource::Sim { self.pass(UiCmd::Express(emotion)) };
+        match order {
+            ElvisOrder::Lamp(rgb) => self.send(UiCmd::Flashlight(rgb)),
+            ElvisOrder::Dance => self.ai.begin_dance(),
+            ElvisOrder::Sleep => feel(Emotion::Sleepy),
+            ElvisOrder::Wake => feel(Emotion::Happy),
+            ElvisOrder::ShowMovie(_) => self.ai.tell("My projector is ready. Tell me what the movie is about, and I make you one!".into()),
+        }
+    }
+
+    fn press_home(&mut self, action: DuckHomeAction) {
+        let source = self.source;
+        let (Some(home), Some(room), true) = (&mut self.ai.home, &mut self.ai.room, self.ai.people.is_some()) else {
+            self.own_notice = "A part of the duck's memory did not start.".into();
+            return;
+        };
+        let told = match action {
+            DuckHomeAction::None => return,
+            DuckHomeAction::Scene(name) => match home.order(&HomeOrder::Scene(name.into())) {
+                Ok(says) => return self.ai.tell(says),
+                Err(why) => Err(why),
+            },
+            DuckHomeAction::Room(target, on) => home.order(&HomeOrder::Set { target, action: if on { Action::On } else { Action::Off }, level: None, color: None }).map(|_| String::new()),
+            DuckHomeAction::Switch(id, on) => { home.set(&id, on, None, None); return }
+            DuckHomeAction::Level(id, level) => { home.set(&id, level > 0., Some(level), None); return }
+            DuckHomeAction::Color(id, rgb) => { home.set(&id, true, None, Some(rgb)); return }
+            DuckHomeAction::Enable(backend, on) => { home.set_enabled(backend, on); return }
+            DuckHomeAction::Address(address) => { home.set_hue_address(&address); return }
+            DuckHomeAction::Pair(address) => {
+                let is_new = address != home.view().hue_address;
+                home.pair_hue(is_new.then_some(address.as_str()));
+                Ok("Press the round button on the Hue bridge within half a minute.".into())
+            }
+            DuckHomeAction::SavePlace(name) => room.save_place(&name, &self.shown).map(|name| format!("This place is called \"{name}\" now.")),
+            DuckHomeAction::ForgetPlace(name) => room.places.forget(&name, source).map(|()| String::new()),
+            DuckHomeAction::ForgetPerson(name) => { self.ai.forget_person(&name); return }
+            DuckHomeAction::GoTo(name) => { self.ai.talk.go_to(name); return }
+        };
+        self.own_notice = told.unwrap_or_else(|why| why);
+    }
+
+    /// The map of the room and where the duck goes, for the 3D view.
+    fn show_map(&mut self, cx: &mut Cx) {
+        let Some(mut room) = self.ai.room.take() else { return };
+        let knows = room.knows_duck(&self.shown);
+        let (mesh, shift, goal, places) = room.drawing(&self.shown);
+        let mut places = places.of(self.source).map(|place| (place.name.as_str(), place.at, place.is_sure));
+        let mesh = Some(mesh).filter(|_| self.maps && knows);
+        self.scene(cx, |cx, scene| scene.show_map(cx, mesh, MapNotes { shift, goal, places: &mut places }));
+        drop(places);
+        self.ai.room = Some(room);
     }
 
     /// Asks the camera for the picture with that number. If an older one is still on its way, this one
@@ -594,7 +884,7 @@ impl App {
     /// The robot's beak follows what the duck says here; the simulator's does so by itself.
     fn move_robots_beak(&mut self, cx: &mut Cx, now: f64) {
         let speaks = self.voice.as_ref().is_some_and(Voice::is_speaking);
-        let can = self.source == DuckSource::LiveLink && self.shown.connected && self.shown.mode.has_torque() && !self.worker().is_some_and(Worker::is_stopped);
+        let can = self.source == DuckSource::LiveLink && self.shown.connected && self.shown.mode.has_torque() && !self.is_stopped();
         let settles = self.ai.settles(self.clock.elapsed().as_secs_f64());
         if !self.beak.is_due(now, &self.shown, can, speaks, settles) {
             return;
@@ -608,7 +898,14 @@ impl App {
 
     fn show_ai_page(&mut self, cx: &mut Cx) {
         self.ui.view(cx, ids!(ai_panel)).set_visible(cx, self.ai_page);
-        self.ui.view(cx, ids!(inspector)).set_visible(cx, !self.ai_page);
+        self.ui.view(cx, ids!(home_panel)).set_visible(cx, self.home_page);
+        self.ui.view(cx, ids!(inspector)).set_visible(cx, !self.ai_page && !self.home_page);
+        if self.home_page {
+            if let (Some(mut panel), Some(room)) = (self.ui.widget(cx, ids!(home)).borrow_mut::<DuckHome>(), &self.ai.room) {
+                let people = self.ai.people.as_ref().map_or(&[][..], People::known);
+                panel.show(cx, self.ai.home.as_ref().map(Home::view), room.places.of(self.source), people);
+            }
+        }
         if !self.ai_page {
             return;
         }
@@ -629,6 +926,8 @@ impl App {
             self.ui.view(cx, ids!(ai_scroll)).set_scroll_pos(cx, dvec2(0., 1e9));
         }
         let mic = self.ai.ears.mic;
+        self.ui.segmented_control(cx, ids!(ai_big)).set_selected(cx, self.ai.asks as usize);
+        self.ui.segmented_control(cx, ids!(ai_provider)).set_selected(cx, self.ai.provider);
         self.ui.button(cx, ids!(ai_talk)).set_active(cx, mic == Mic::Held);
         self.ui.button(cx, ids!(ai_open)).set_active(cx, mic == Mic::Open);
         self.ui.button(cx, ids!(ai_look)).set_enabled(cx, self.ai.sees);
@@ -653,6 +952,7 @@ impl App {
         self.part_ai();
         self.release_keys();
         self.source = source;
+        self.ai.companion.idle = self.may.idle[source as usize];
         self.own_notice.clear();
         // The simulator rests while a robot is shown.
         let speed = if source == DuckSource::Sim { SPEEDS[self.speed] } else { SimSpeed::Paused };
@@ -665,7 +965,7 @@ impl App {
             // A robot is not moved by being looked at; the simulated duck follows its sliders.
             [0, 4, 7].into_iter().for_each(|first| self.send_pose(cx, first));
         }
-        let lamp = self.worker().map_or([0; 3], |worker| worker.latest().flashlight_rgb);
+        let lamp = self.ducks.of(source).map_or([0; 3], |duck| duck.flashlight_rgb);
         self.ui.segmented_control(cx, ids!(lamp)).set_selected(cx, lamp_index(lamp));
         self.ui.segmented_control(cx, ids!(source)).set_selected(cx, source as usize);
         self.numbers_due = 0.;
@@ -680,7 +980,9 @@ impl App {
             return;
         }
         if let Some(dir) = data_dir() {
-            let _ = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(dir.join("last_host.txt"), &host));
+            if let Err(why) = home::store::save(&dir, LAST_HOST, &host) {
+                log!("duck: the robot's address is not kept: {why}");
+            }
         }
         self.disconnect(cx);
         self.own_notice.clear();
@@ -714,9 +1016,10 @@ impl App {
         }
         self.release_keys();
         self.hands.change_robot();
+        self.may.restrain();
+        self.ai.companion.idle = self.may.idle[self.source as usize];
         self.beak = BeakSync::default();
         self.robot_mic = RobotMic::default();
-        self.mute_robot = None;
         // Its thread stops the robot and ends by itself.
         if let Some(mut link) = self.link.take() {
             if link.is_stopped() {
@@ -725,8 +1028,13 @@ impl App {
             link.quit();
             self.leaving.push(link);
         }
+        (self.ducks.robot, self.ducks.stop_asked[DuckSource::LiveLink as usize]) = (None, false);
         self.eye = None;
         self.scene(cx, |cx, scene| scene.forget_picture(cx));
+        // The next one stands somewhere else.
+        if let Some(room) = &mut self.ai.room {
+            room.change_robot();
+        }
     }
 
     /// Whether every robot has had its last word.
@@ -766,11 +1074,15 @@ impl App {
     fn send_pose(&mut self, cx: &mut Cx, changed: usize) {
         let value: [f32; 8] = std::array::from_fn(|i| self.slider(cx, i));
         let rad = |i: usize| value[i].to_radians();
-        self.send(match changed {
+        let command = match changed {
             0..=3 => UiCmd::Head([rad(0), rad(1), rad(2), rad(3)]),
             4..=6 => UiCmd::BodyPose([value[4] * 1e-3, rad(5), rad(6)]),
             _ => UiCmd::Beak(value[7] / 100.),
-        });
+        };
+        self.send(command);
+        // Its own life goes on from there, a little later.
+        self.ai.companion.heed(&Act::Send(command), self.shown.is_stock_body);
+        self.ai.companion.hold_idle(self.clock.elapsed().as_secs_f64());
     }
 
     fn save(&mut self, cx: &mut Cx, picture: Picture) {
@@ -788,22 +1100,42 @@ impl App {
         self.frame = cx.new_next_frame();
         self.follow_duck();
         // Before the model looks through the eye.
-        let (live, session) = self.link.as_mut().map_or((false, 0), |link| (link.latest().connected, link.latest().session));
-        let look = self.eye.as_mut().map_or(Look::Goes, |eye| eye.look(live.then_some(session)));
+        let robot = self.ducks.session();
+        let look = self.eye.as_mut().map_or(Look::Goes, |eye| eye.look(robot));
+        match &look {
+            Look::New(picture) if self.source == DuckSource::LiveLink => {
+                self.ai.sight = Some(picture.clone());
+                // The models of this computer look at it: only while the operator lets them see and wants the map.
+                if let Some(room) = self.ai.room.as_mut().filter(|_| self.ai.sees && self.maps) {
+                    room.see(&self.shown, self.clock.elapsed().as_secs_f64(), picture);
+                }
+            }
+            Look::Goes => self.ai.sight = None,
+            _ => {}
+        }
         self.scene(cx, |cx, scene| match look {
             Look::New(picture) => scene.show_picture(cx, &picture, now),
             Look::Goes => scene.forget_picture(cx),
             Look::Stays => {}
         });
+        self.ai.viewer = if self.source == DuckSource::Sim { self.scene(cx, |_, scene| scene.viewer()).flatten() } else { None };
+        if let Some(link) = &self.link {
+            link.listen(self.source == DuckSource::LiveLink && (self.listens || self.ai.ears.mic == Mic::Open));
+        }
         self.drive(now);
+        self.run_home();
         self.run_ai(cx);
         self.move_robots_beak(cx, now);
         for worker in [&mut self.sim, &mut self.link].into_iter().flatten() {
             worker.flush();
         }
         while let Some(feed) = self.link.as_mut().and_then(Worker::take_feed) {
-            match feed {
-                Feed::Mic(pcm) if live => {
+            match (feed, robot) {
+                (Feed::Mic { pcm, channels, at }, Some(session)) => {
+                    if self.source == DuckSource::LiveLink {
+                        self.ai.ears.feed_robot_pcm(&pcm, channels, at);
+                    }
+                    let pcm = types::mono(pcm, channels);
                     self.robot_mic.hear(&pcm, session, self.clock.elapsed().as_secs_f64());
                     if let Some(voice) = self.voice.as_mut().filter(|_| self.listens && self.source == DuckSource::LiveLink) {
                         voice.hear(&pcm);
@@ -815,6 +1147,7 @@ impl App {
         self.advance_projector(cx, now);
         let shown = self.shown;
         self.scene(cx, |cx, scene| scene.advance(cx, &shown, now));
+        self.show_map(cx);
         if now >= self.numbers_due {
             self.numbers_due = now + NUMBERS_EVERY;
             self.show(cx);
@@ -838,10 +1171,7 @@ impl App {
         let robot = link.as_mut().and_then(|link| {
             let stopped = link.is_stopped();
             let duck = link.latest();
-            if duck.notice == Notice::Refused(kind::SPEAKER) {
-                self.mute_robot = Some(duck.session);
-            }
-            (!stopped && duck.connected && self.mute_robot != Some(duck.session)).then_some(duck.session)
+            (!stopped && duck.connected && duck.has_speaker).then_some(duck.session)
         });
         panel.advance(cx, &self.ui, now, robot, |playback, pcm| link.as_mut().map_or(0, |link| link.play(playback, pcm)));
         // Also when there is nothing to send: what waits of an older one goes.
@@ -888,7 +1218,7 @@ impl App {
         self.ui.label(cx, ids!(vitals)).set_text(cx, &words);
         words.clear();
         // First what may still move, whichever duck is shown.
-        let told = self.link.as_mut().map(|link| link.latest().operator_stop);
+        let told = self.ducks.robot.as_ref().map(|robot| robot.operator_stop);
         words.push_str(match (told, &self.left_stopped) {
             (Some(OperatorStop::Unsent), _) => "The robot does not know of the E-STOP yet: there is no link. It is told first when it answers.",
             (Some(OperatorStop::Unconfirmed), _) => "The robot has not confirmed the E-STOP. Look at it before you go near.",
@@ -911,8 +1241,8 @@ impl App {
         }
         if words.is_empty() {
             words.push_str(match (sim, self.link.is_some()) {
-                (true, _) => "Click the floor to walk there  ·  WASD, QE drive  ·  Drag to orbit",
-                (_, true) => "WASD, QE drive  ·  Drag to orbit, scroll to zoom, shift-drag to pan",
+                (true, _) | (_, true) if self.may.goes[self.source as usize] => "Click the floor to walk there  ·  WASD, QE drive  ·  Drag to orbit",
+                (true, _) | (_, true) => "WASD, QE drive  ·  Drag to orbit, scroll to zoom, shift-drag to pan",
                 _ => "Not connected. Enter the robot's host and port, then press Connect.",
             });
         }
@@ -945,7 +1275,7 @@ impl App {
             self.ui.button(cx, id).set_visible(cx, sim);
         }
         self.ui.view(cx, ids!(pose)).set_visible(cx, self.page == Page::Pose);
-        self.ui.view(cx, ids!(policy_tools)).set_visible(cx, !self.ai_page && self.page == Page::Status);
+        self.ui.view(cx, ids!(policy_tools)).set_visible(cx, !self.ai_page && !self.home_page && self.page == Page::Status);
         self.ui.button(cx, ids!(load_models)).set_visible(cx, sim);
         self.ui.view(cx, ids!(sensor_tools)).set_visible(cx, self.page == Page::Sensors);
         self.ui.widget(cx, ids!(drop_rate)).set_visible(cx, sim);
@@ -959,11 +1289,13 @@ impl App {
         for (i, (id, _, _)) in DRIVE.into_iter().enumerate() {
             self.ui.button(cx, id).set_active(cx, self.hands.held() & 1 << i != 0);
         }
-        for (id, on) in [(ids!(balance), self.balance), (ids!(rays), self.rays), (ids!(listen), self.listens)] {
+        for (id, on) in [(ids!(balance), self.balance), (ids!(rays), self.rays), (ids!(listen), self.listens), (ids!(map), self.maps), (ids!(click_go), self.may.goes[self.source as usize])] {
             self.ui.button(cx, id).set_active(cx, on);
         }
         self.ui.button(cx, ids!(listen)).set_enabled(cx, !sim);
         self.ui.button(cx, ids!(picture)).set_enabled(cx, self.saving.is_none());
+        let idle = Idle::ALL.iter().position(|idle| *idle == self.may.idle[self.source as usize]).unwrap_or(0);
+        self.ui.segmented_control(cx, ids!(idle)).set_selected(cx, idle);
         self.show_ai_page(cx);
         if let Some(panel) = &mut self.panel {
             panel.show(cx, &self.ui, word);
@@ -1005,7 +1337,7 @@ impl MatchEvent for App {
             self.listen(cx, Mic::Off);
         }
         if let Some(sees) = self.ui.check_box(cx, ids!(ai_sees)).changed(actions) {
-            self.ai.sees = sees;
+            self.ai.let_see(sees);
         }
         if let Some(speaks) = self.ui.check_box(cx, ids!(ai_speaks)).changed(actions) {
             self.ai.speaks = speaks;
@@ -1048,6 +1380,16 @@ impl MatchEvent for App {
             self.rays = !self.rays;
         } else if clicked(cx, ids!(listen)) {
             self.listens = !self.listens;
+        } else if clicked(cx, ids!(map)) {
+            self.maps = !self.maps;
+        } else if clicked(cx, ids!(click_go)) {
+            self.may.goes[self.source as usize] ^= true;
+        } else if let Some(i) = tab(cx, ids!(idle)) {
+            self.set_idle(Idle::ALL[i.min(2)]);
+        } else if let Some(i) = tab(cx, ids!(ai_big)) {
+            self.ai.asks = Asks::ALL[i.min(2)];
+        } else if let Some(i) = tab(cx, ids!(ai_provider)) {
+            self.ai.choose_provider(i.min(PROVIDERS.len() - 1));
         } else if self.saving.is_none() && clicked(cx, ids!(picture)) {
             self.own_notice.clear();
             match self.scene(cx, |cx, scene| scene.capture_eye(cx)) {
@@ -1080,9 +1422,9 @@ impl MatchEvent for App {
         } else if let Some(i) = tab(cx, ids!(colors)) {
             self.scene(cx, |cx, scene| scene.set_colors(cx, duck_model::Colorway::ALL[i.min(4)]));
         } else if let Some(i) = tab(cx, ids!(pages)) {
-            self.ai_page = i == Page::ALL.len();
+            (self.ai_page, self.home_page) = (i == Page::ALL.len(), i == Page::ALL.len() + 1);
             self.ai_scrolls = 3;
-            if !self.ai_page {
+            if i < Page::ALL.len() {
                 self.page = Page::ALL[i.min(2)];
             }
         } else if let Some(i) = tab(cx, ids!(lamp)) {
@@ -1100,10 +1442,14 @@ impl MatchEvent for App {
         });
 
         let of = |cx: &mut Cx, id: &[LiveId]| actions.find_widget_action(self.ui.widget(cx, id).widget_uid());
-        let (floor, cable) = (of(cx, ids!(scene)).map(|action| action.cast()), of(cx, ids!(gauges)).map(|action| action.cast()));
-        if let (Some(DuckSceneAction::Floor(at)), DuckSource::Sim) = (floor, self.source) {
-            self.ai.yield_walk(self.clock.elapsed().as_secs_f64());
-            self.send(UiCmd::WalkTo(at));
+        let (floor, cable, home) = (of(cx, ids!(scene)).map(|action| action.cast()), of(cx, ids!(gauges)).map(|action| action.cast()), of(cx, ids!(home)).map(|action| action.cast()));
+        if let Some(DuckSceneAction::Floor(at)) = floor {
+            if self.may.goes[self.source as usize] {
+                self.go_to(at);
+            }
+        }
+        if let Some(action) = home {
+            self.press_home(action);
         }
         if let Some(GaugesAction::ToggleServo(id)) = cable {
             self.send(UiCmd::ToggleServo(id));
@@ -1121,6 +1467,7 @@ impl AppMain for App {
         projector::view::script_mod(vm);
         scene::script_mod(vm);
         gauges::script_mod(vm);
+        panel::script_mod(vm);
         ui::script_mod(vm)
     }
 
@@ -1132,7 +1479,7 @@ impl AppMain for App {
                 self.frame = cx.new_next_frame();
             }
             Event::LiveEdit => {
-                self.ui.segmented_control(cx, ids!(pages)).set_selected(cx, if self.ai_page { Page::ALL.len() } else { self.page as usize });
+                self.ui.segmented_control(cx, ids!(pages)).set_selected(cx, if self.ai_page { Page::ALL.len() } else if self.home_page { Page::ALL.len() + 1 } else { self.page as usize });
                 self.ui.segmented_control(cx, ids!(source)).set_selected(cx, self.source as usize);
                 self.ui.segmented_control(cx, ids!(speed)).set_selected(cx, self.speed);
             }
@@ -1267,6 +1614,88 @@ mod tests {
         LAMP.into_iter().enumerate().for_each(|(i, rgb)| assert_eq!(lamp_index(rgb), i));
         assert_eq!([[0; 3], [255, 150, 20], [1, 0, 0]].map(lamp_name), [Some("Off"), Some("Amber"), None]);
         assert_eq!([[1, 0, 0], [240, 250, 230], [200, 120, 0], [0, 0, 200]].map(lamp_index), [3, 1, 2, 3]);
+    }
+
+    #[test]
+    fn on_a_desk_only_the_head_the_beak_and_the_lights_move() {
+        let stick = |speed| UiCmd::Drive(Stick::now([speed, 0., 0.], 1));
+        for command in [stick(0.1), UiCmd::Enable, UiCmd::WalkTo([1., 0.]), UiCmd::Skill(SkillRequest::StandUp), UiCmd::BodyPose([0.; 3]), UiCmd::Skill(SkillRequest::Roulade).scoped(3)] {
+            assert!(leaves_desk(command), "{command:?}");
+        }
+        for command in [stick(0.), UiCmd::Head([0.1; 4]).scoped(3), UiCmd::Beak(1.), UiCmd::Flashlight([9; 3]), UiCmd::Quack, UiCmd::Relax] {
+            assert!(!leaves_desk(command), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn what_was_allowed_in_one_session_moves_nothing_in_the_next_however_soon_that_comes() {
+        let (mut worker, mut ends) = daemon::channels(DuckSource::LiveLink);
+        let robot = |step, session| DuckSnapshot { step, session, connected: true, ..DuckSnapshot::new(DuckSource::LiveLink) };
+        let here = DuckSource::LiveLink as usize;
+        let mut may = Freedom::default();
+        let mut frame = |may: &mut Freedom, comes: Option<DuckSnapshot>| {
+            let ducks = Ducks::look(None, Some(&mut worker));
+            // It is back in a new session in the middle of the frame.
+            comes.into_iter().for_each(|robot| ends.snapshots.publish(robot));
+            may.follow(ducks.session());
+            let command = UiCmd::Skill(SkillRequest::Roulade).scoped(ducks.of(DuckSource::LiveLink).unwrap().session);
+            // The session it is for, if it may leave the desk at all.
+            (may.idle[here] != Idle::HeadOnly && may.goes[here]).then(|| match command {
+                UiCmd::Scoped(session, _) => session,
+                other => panic!("{other:?}"),
+            })
+        };
+        assert_eq!(frame(&mut may, Some(robot(1, 1))), None);
+        assert_eq!(frame(&mut may, None), None);
+        (may.goes[here], may.idle[here]) = (true, Idle::Full);
+        // The link refuses what is for the session before.
+        assert_eq!((frame(&mut may, Some(robot(2, 2))), frame(&mut may, None)), (Some(1), None));
+        assert_eq!((may.goes[here], may.idle[here], may.session), (false, Idle::HeadOnly, Some(2)));
+    }
+
+    #[test]
+    fn a_robot_that_is_back_within_a_frame_changes_nothing_in_it_but_a_stop_does() {
+        let (mut worker, mut ends) = daemon::channels(DuckSource::LiveLink);
+        let here = DuckSource::LiveLink;
+        ends.snapshots.publish(DuckSnapshot { step: 1, session: 1, connected: true, has_speaker: true, ..DuckSnapshot::new(here) });
+        let ducks = Ducks::look(None, Some(&mut worker));
+        // Another one answers in the middle of the frame: it is stopped and has no loudspeaker.
+        ends.snapshots.publish(DuckSnapshot { step: 2, session: 2, connected: true, operator_stop: OperatorStop::Holds, flashlight_rgb: [9; 3], ..DuckSnapshot::new(here) });
+        assert!(worker.latest().session == 2 && worker.is_stopped(), "it is there already");
+        let all = |ducks: &Ducks, worker: &Worker| (ducks.session(), ducks.robot_speaks(here), ducks.is_stopped(here, Some(worker)), ducks.of(here).map(|duck| duck.flashlight_rgb));
+        assert_eq!(all(&ducks, &worker), (Some(1), true, false, Some([0; 3])));
+        assert!(!ducks.robot_speaks(DuckSource::Sim) && worker.speak(vec![1; 9], ducks.of(here).unwrap()).is_ok());
+        // The next frame has all of it.
+        let ducks = Ducks::look(None, Some(&mut worker));
+        assert_eq!(all(&ducks, &worker), (Some(2), false, true, Some([9; 3])));
+        assert!(worker.speak(vec![1; 9], ducks.of(here).unwrap()).is_err());
+        // A stop waits for no frame, and is not lost when the link takes it in the middle of one.
+        ends.snapshots.publish(DuckSnapshot { step: 3, session: 2, connected: true, ..DuckSnapshot::new(here) });
+        let ducks = Ducks::look(None, Some(&mut worker));
+        assert!(!ducks.is_stopped(here, Some(&worker)));
+        worker.emergency_stop();
+        assert!(ducks.is_stopped(here, Some(&worker)));
+        let ducks = Ducks::look(None, Some(&mut worker));
+        assert!(ends.take_emergency_stop() && ducks.is_stopped(here, Some(&worker)));
+    }
+
+    #[test]
+    fn a_robot_that_is_linked_anew_is_as_little_free_as_at_first() {
+        let robot = DuckSource::LiveLink as usize;
+        let mut may = Freedom::default();
+        let set = |may: &mut Freedom| (may.goes, may.idle) = ([true; 2], [Idle::Still; 2]);
+        let is_free = |may: &Freedom| (may.goes[robot], may.idle[robot]) == (true, Idle::Still);
+        // Set before it answers, and again in its session.
+        set(&mut may);
+        assert!(!may.follow(None) && is_free(&may) && may.follow(Some(1)) && !is_free(&may));
+        set(&mut may);
+        assert!(!may.follow(Some(1)) && !may.follow(None) && is_free(&may));
+        // It comes back, also if nobody saw it away; and another one, whose session has the same number.
+        assert!(may.follow(Some(2)) && !is_free(&may));
+        set(&mut may);
+        may.restrain();
+        assert!(!is_free(&may) && may.follow(Some(2)));
+        assert_eq!((may.goes[0], may.idle[0]), (true, Idle::Still), "the simulated one stays as it is");
     }
 
     #[test]

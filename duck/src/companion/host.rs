@@ -1,5 +1,6 @@
 //! Between the companion and the duck: what the duck's state means to it, and its wishes as commands.
 //! It runs on the app's frames and makes steps of a fixed length out of them.
+use super::animate::{Alone, Rest, STROLL};
 use super::gaze::Head;
 use super::play_modes::{BeatTracker, Play, BALL_RADIUS_M};
 use super::{CompanionEngine, CompanionInputs, Cue, Gait, Ground, Outcome, Sighting, STEP_S};
@@ -11,7 +12,8 @@ use crate::types::{tof_is_usable, DuckSnapshot, DuckSource, FallRecoveryBadge, M
 use fab_microduck::behavior::{DuckMode, StopCause};
 use fab_microduck::cad::{Joint, DEFAULT_POSE};
 use fab_microduck::imu::{roll_pitch_yaw, tilt};
-use fab_microduck::policy_set::JointAxisMap;
+use fab_microduck::policy_set::{JointAxisMap, PolicySlot};
+use std::fmt::Write;
 
 /// How often a walk is told again, s: well inside the duck's own deadman.
 const DRIVE_EVERY: f64 = 0.05;
@@ -80,6 +82,23 @@ const VOICE_LAGS: f64 = 0.12;
 const VOICE_OFF: f32 = 0.1;
 /// Whoever talks is above it, rad.
 const VOICE_UP: f32 = 0.3;
+
+/// Let loose, a duck without torque gets Init, this much later Enable, and has so long to stand, s.
+const ENABLES: f64 = 1.5;
+const STANDS: f64 = 8.;
+/// A duck that is let loose and does not stand for so long, without a fall, was relaxed by somebody, s.
+const RELAXED: f64 = 3.;
+
+/// How far a duck that was just let loose is with standing up.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Rouse {
+    /// It stood, or nobody has let it loose.
+    #[default]
+    Done,
+    Due,
+    Init(f64),
+    Enable(f64),
+}
 
 /// A kind of command that the duck may refuse from now on.
 #[derive(Clone, Copy)]
@@ -155,6 +174,14 @@ pub struct Companion {
     at: Option<f64>,
     owed_s: f64,
     sent: Sent,
+    /// Where there is more of the room to see, and a small thing on the floor: what the map tells in this frame.
+    pub frontier: Option<Sighting>,
+    pub thing: Option<Sighting>,
+    rouse: Rouse,
+    /// Since when a duck that is let loose does not stand.
+    sags: Option<f64>,
+    /// Why it lives by itself no more, until it was told.
+    pub gave_up: Option<&'static str>,
     /// The operator took the duck in hand, or may have: whether it gets up is theirs to say, until it stands.
     leaves_it: bool,
     /// The session in which the depth sensor has seen anything: there is one.
@@ -176,6 +203,91 @@ impl Companion {
     /// Only its head and its beak may move, whoever asks.
     pub fn is_docked(&self) -> bool {
         self.charges || self.idle == Idle::HeadOnly
+    }
+
+    /// It may walk about by itself, and do what takes its legs.
+    pub fn may_roam(&self) -> bool {
+        self.idle == Idle::Full && !self.charges
+    }
+
+    pub fn is_animated(&self) -> bool {
+        self.engine.animated().is_some()
+    }
+
+    /// The operator lets the duck loose: it looks around, walks about and plays by itself. A duck without torque is
+    /// made to stand for it, so this is never asked but by a hand on the button. It takes no stop back.
+    pub fn animate(&mut self, now: &Now) -> Result<(), &'static str> {
+        let duck = now.duck;
+        if duck.source == DuckSource::LiveLink && !duck.connected {
+            return Err("Animate needs a robot: none is connected.");
+        }
+        if now.stopped || duck.operator_stop != OperatorStop::None || is_stopped(duck) {
+            return Err("The duck is stopped. Press Init first, then Animate.");
+        }
+        let seed = (now.at * 1e3) as u64 ^ duck.step.rotate_left(16);
+        self.engine.animate(Some((seed ^ seed >> 32) as u32));
+        (self.rouse, self.sags, self.gave_up, self.leaves_it) = (Rouse::Due, None, None, false);
+        (self.sent.walk, self.sent.kick, self.holds_until) = (None, None, now.at);
+        Ok(())
+    }
+
+    /// The duck is not let loose any more. Returns whether it was walking: it must be told to stand.
+    pub fn end_animate(&mut self) -> bool {
+        if !self.is_animated() {
+            return false;
+        }
+        let was_playing = self.engine.playing().is_some() && !self.engine.plays_alone();
+        self.engine.animate(None);
+        (self.rouse, self.sags) = (Rouse::Done, None);
+        !was_playing && self.halts()
+    }
+
+    /// What the duck does by itself, for the screen. Nothing unless it is let loose.
+    pub fn tell_animate(&self, out: &mut String) {
+        let Some(animate) = self.engine.animated() else { return };
+        out.push_str(if self.may_roam() { "Animate" } else { "Animate (head-only): switch Desk Idle to Full to let Elvis roam & pick up." });
+        if let Some(idea) = animate.chosen() {
+            let _ = write!(out, " · AI chose: {}", idea.name());
+        }
+        let _ = write!(out, " · {}", animate.words());
+    }
+
+    /// Makes a duck stand that was just let loose, and sees to it that one which somebody relaxed is left so.
+    /// Returns whether it is not ready to live yet.
+    fn rouse(&mut self, now: &Now, acts: &mut Vec<Act>) -> bool {
+        let duck = now.duck;
+        if !self.is_animated() || !self.may_roam() || duck.is_bridge {
+            self.sags = None;
+            return false;
+        }
+        if duck.mode.is_balancing() {
+            (self.rouse, self.sags) = (Rouse::Done, None);
+            return false;
+        }
+        // Getting up after a fall is asked for elsewhere, and in a hand or while the operator drives nothing is.
+        if duck.fallen || duck.picked_up || duck.recovery.is_getting_up() || runs_skill(duck) || now.hands {
+            self.sags = None;
+            return false;
+        }
+        match self.rouse {
+            Rouse::Due => {
+                self.rouse = Rouse::Init(now.at);
+                acts.push(Act::Send(UiCmd::Init));
+            }
+            Rouse::Init(at) if now.at - at >= ENABLES => {
+                self.rouse = Rouse::Enable(now.at);
+                acts.push(Act::Send(UiCmd::Enable));
+            }
+            Rouse::Enable(at) if now.at - at >= STANDS => self.give_up("Animate is off: the duck does not stand up. Look at it, then press Init and Enable."),
+            Rouse::Done if now.at - *self.sags.get_or_insert(now.at) >= RELAXED => self.give_up("Animate is off: the duck does not stand any more."),
+            _ => {}
+        }
+        true
+    }
+
+    fn give_up(&mut self, why: &'static str) {
+        self.end_animate();
+        self.gave_up = Some(why);
     }
 
     /// Somebody talks there: it turns to them at once, and after them if somebody else goes on.
@@ -238,7 +350,7 @@ impl Companion {
 
     /// Nobody wants anything of it: what it does now it does by itself.
     pub fn idles(&self) -> bool {
-        self.engine.never_rests && !self.attends && self.engine.playing().is_none()
+        self.engine.never_rests && !self.attends && (self.engine.playing().is_none() || self.engine.plays_alone())
     }
 
     /// Ends the game. Returns whether the duck was walking for it: it must be told to stand.
@@ -303,7 +415,7 @@ impl Companion {
         let duck = now.duck;
         let is_there = duck.source == DuckSource::Sim || duck.connected;
         if now.stopped || duck.operator_stop != OperatorStop::None || is_stopped(duck) || !is_there {
-            if self.engine.is_awake() || self.engine.playing().is_some() {
+            if self.engine.is_awake() || self.engine.playing().is_some() || self.is_animated() {
                 self.sleep();
             }
             return false;
@@ -321,6 +433,7 @@ impl Companion {
         if let Notice::Refused(of) = duck.notice {
             (0..KINDS.len()).filter(|i| KINDS[*i] == of).for_each(|i| self.refused.1[i] = true);
         }
+        self.heed_refusals(now);
         if let Some(why) = self.hindrance(now) {
             self.ended = self.engine.stop(why).or(self.ended);
             if self.halts() {
@@ -363,14 +476,29 @@ impl Companion {
             return None;
         }
         let attends = around.listening || around.thinking || around.speech.is_some() || around.shown;
-        self.attends = attends;
-        self.engine.never_rests = self.idle != Idle::Still;
+        let is_animated = self.is_animated();
+        // One that is let loose talks to itself.
+        self.attends = attends && (!is_animated || around.listening || around.thinking || around.shown);
+        self.engine.never_rests = self.idle != Idle::Still || is_animated;
+        if is_animated && now.hands {
+            self.hold_idle(now.at);
+        }
         // A command wipes out what the duck last said on the screen, so for a while there is none.
         if duck.notice != std::mem::replace(&mut self.stale_notice, duck.notice) && duck.notice != Notice::None {
             self.holds_until = self.holds_until.max(now.at + IDLE_WAITS);
         }
+        if self.rouse(now, acts) {
+            self.owed_s = 0.;
+            self.pause(Rest::Rouses);
+            return None;
+        }
         if self.idles() && (now.hands || now.at < self.holds_until || !duck.mode.has_torque() && !duck.fallen) {
             self.owed_s = 0.;
+            self.pause(if now.hands { Rest::Operator } else if now.at < self.holds_until { Rest::Waits } else { Rest::Limp });
+            // Whoever drives has replaced this stick already.
+            if self.halts() && !now.hands {
+                acts.push(Act::Send(UiCmd::Drive(Stick::now([0.; 3], duck.session))));
+            }
             return None;
         }
         if attends || self.engine.playing().is_some() || self.engine.never_rests {
@@ -433,6 +561,7 @@ impl Companion {
             }
         } else if let Some(skill) = skill.filter(|skill| *skill == SkillRequest::StandUp && !around.settles) {
             // It lies without torque, and getting up takes it back.
+            self.rouse = Rouse::Done;
             send(Motion::Skill(skill));
         }
         if out.walk != [0.; 3] {
@@ -459,6 +588,41 @@ impl Companion {
         cue
     }
 
+    fn pause(&mut self, rest: Rest) {
+        if self.engine.plays_alone() {
+            self.engine.stop(Outcome::Stopped);
+        }
+        self.engine.animated_mut().into_iter().for_each(|animate| animate.pause(Some(rest)));
+    }
+
+    /// What the duck refuses while it lives by itself it is not asked for again.
+    fn heed_refusals(&mut self, now: &Now) {
+        if self.engine.playing().is_some() && !self.engine.plays_alone() || !self.is_animated() {
+            return;
+        }
+        let notice = now.duck.notice;
+        let walk = self.sent.walk.as_mut().is_some_and(|walk| walk.is_refused(now.at, notice, notice == Notice::Refused(kind::DRIVE)));
+        let skill = self.refused_skill(now);
+        let Some(animate) = self.engine.animated_mut() else { return };
+        if walk {
+            animate.refuse_walk();
+        }
+        // One that it was only too busy for, or not ready for, it may be asked for later.
+        if let Some(skill) = skill.filter(|_| matches!(notice, Notice::Refused(_) | Notice::NeedsPolicy(_))) {
+            animate.refuse(skill);
+        }
+    }
+
+    /// The skill that was just asked for, if the duck has refused it.
+    fn refused_skill(&mut self, now: &Now) -> Option<SkillRequest> {
+        let notice = now.duck.notice;
+        // Nobody objected in time: what the duck refuses from now on is something else.
+        self.sent.kick.take_if(|(kick, _)| !kick.settles(now.at));
+        let (kick, skill) = self.sent.kick.as_mut()?;
+        let says_no = matches!(notice, Notice::Refused(kind::SKILL) | Notice::MustStand | Notice::Busy(_)) || notice == Notice::NeedsPolicy(*skill);
+        kick.is_refused(now.at, notice, says_no).then_some(*skill)
+    }
+
     /// Why the game cannot go on, apart from what the engine senses by itself.
     fn hindrance(&mut self, now: &Now) -> Option<Outcome> {
         let duck = now.duck;
@@ -474,12 +638,7 @@ impl Companion {
         let [no_head, ..] = self.refused.1;
         let no_walk = duck.notice == Notice::Refused(kind::DRIVE);
         let no_walk = self.sent.walk.as_mut().is_some_and(|walk| walk.is_refused(now.at, duck.notice, no_walk));
-        // Nobody objected in time: what the duck refuses from now on is something else.
-        self.sent.kick.take_if(|(kick, _)| !kick.settles(now.at));
-        let no_kick = self.sent.kick.as_mut().is_some_and(|(kick, skill)| {
-            let says_no = matches!(duck.notice, Notice::Refused(kind::SKILL) | Notice::MustStand | Notice::Busy(_)) || duck.notice == Notice::NeedsPolicy(*skill);
-            kick.is_refused(now.at, duck.notice, says_no)
-        });
+        let no_kick = self.refused_skill(now).is_some();
         (no_head || no_walk || no_kick).then_some(Outcome::Refused)
     }
 
@@ -511,6 +670,7 @@ impl Companion {
         let quat = torso.quat.map(|v| v as f32);
         let [_, _, heading] = roll_pitch_yaw(quat);
         let place = [torso.pos[0] as f32, torso.pos[1] as f32];
+        let is_animated = self.is_animated() && self.engine.playing().is_none_or(|_| self.engine.plays_alone());
         let ball = self.ball.filter(|_| self.engine.playing() == Some(Play::KickBall)).map(|ball| [ball.at[0], ball.at[1]]);
         CompanionInputs {
             e_stop: false,
@@ -519,7 +679,7 @@ impl Companion {
             rising: duck.recovery.is_getting_up(),
             can_rise: fell_in_sim(duck) && !self.leaves_it && duck.recovery != FallRecoveryBadge::Parked && duck.recovery != FallRecoveryBadge::Falling,
             balancing: duck.mode.is_balancing(),
-            is_busy: duck.skill.is_some(),
+            is_busy: runs_skill(duck),
             is_walking: duck.mode == DuckMode::Walk,
             lean_rad: tilt(quat),
             place,
@@ -528,7 +688,7 @@ impl Companion {
             head_at: duck.link_poses[HEAD_LINK].pos.map(|v| v as f32),
             feet: feet(duck, place, heading),
             is_stock_body: duck.is_stock_body,
-            gait: gait(duck),
+            gait: if is_animated { stroll(duck) } else { gait(duck) },
             person: self.person,
             ball: self.ball,
             ground: if self.has_tof == Some(duck.session) { ground(duck, place, heading, ball) } else { Ground::default() },
@@ -541,8 +701,33 @@ impl Companion {
             speech: around.speech,
             shown: around.shown,
             beat: None,
+            alone: Alone {
+                roams: self.may_roam() && !duck.is_bridge,
+                // A robot that lost its torque while it lay was relaxed by somebody, unless it lay so when it was let loose.
+                may_rise: fell_in_sim(duck) && !self.leaves_it || self.rouse == Rouse::Due || duck.source == DuckSource::LiveLink && duck.mode.has_torque() && !self.leaves_it,
+                is_taken: around.is_walked,
+                has_tof: self.has_tof == Some(duck.session),
+                sits: sits(duck),
+                // The simulated duck has a supply of 5 V and no pack.
+                pack_v: if duck.source == DuckSource::LiveLink { duck.battery_v } else { 0. },
+                pack_pct: duck.telemetry.battery_pct,
+                motor_c: duck.servo_health.iter().map(|servo| servo.temp_c).fold(duck.telemetry.motor_max_c, f32::max),
+                frontier: self.frontier,
+                thing: self.thing,
+            },
         }
     }
+}
+
+/// Whether one of the duck's trained movements is under way. A robot tells it by the policy that drives it.
+fn runs_skill(duck: &DuckSnapshot) -> bool {
+    let mode = duck.telemetry.policy_mode.as_str();
+    let skills = [PolicySlot::SitStand, PolicySlot::GroundPick, PolicySlot::KickLeft, PolicySlot::KickRight, PolicySlot::Roulade];
+    duck.skill.is_some() || skills.iter().any(|slot| slot.name() == mode)
+}
+
+fn sits(duck: &DuckSnapshot) -> bool {
+    duck.skill == Some(SkillRequest::SitToggle) || duck.telemetry.policy_mode.as_str() == PolicySlot::SitStand.name()
 }
 
 /// The one stop that the duck may be got up from by itself. A robot has its own guard for that: asked to
@@ -573,6 +758,12 @@ fn gait(duck: &DuckSnapshot) -> Gait {
         DuckSource::Sim if duck.policy.loaded > 0 => Gait { cruise: 0.32, slow: 0.27, turn: 1.2 },
         DuckSource::Sim => Gait { cruise: 0.1, slow: 0.06, turn: 0.6 },
     }
+}
+
+/// The same for a duck that is let loose. A robot walks by the same policy as the simulated one, so it is asked for what
+/// makes that walk, a few steps at a time.
+fn stroll(duck: &DuckSnapshot) -> Gait {
+    if duck.source == DuckSource::Sim && duck.policy.loaded == 0 { gait(duck) } else { STROLL }
 }
 
 /// How the head is posed now, off its rest, as its joints have it.

@@ -154,6 +154,7 @@ impl Brain {
                 // The rest of what was said is the agent's, but to stand still waits for nobody.
                 self.end_turn(voice);
                 self.stop_moving();
+                self.companion.end_animate();
             }
             // It is for the agent to answer and to act.
             self.log.add(Who::Operator, text);
@@ -163,7 +164,7 @@ impl Brain {
             }
             return halts;
         }
-        let walked = self.end_turn(voice) | (halts && self.stop_moving());
+        let walked = self.end_turn(voice) | (halts && self.stop_moving() | self.companion.end_animate());
         self.log.add(Who::Operator, text);
         (self.talk.is_engaged, self.talk.awake_until) = (true, self.talk.at + AFTER_WAKE);
         let is_answer = matches!(heard, Heard::Name(_));
@@ -460,6 +461,7 @@ impl Brain {
             room.sense(now.duck, now.at);
             let (person, ball, trackers) = room.sightings(now.duck, now.at);
             self.companion.trackers = trackers;
+            (self.companion.frontier, self.companion.thing) = room.wonders(now.duck, now.at);
             // Of two sightings the newer one counts; the companion lets them grow old by itself.
             let newer = |new: Option<Sighting>, old: Option<Sighting>| new.filter(|new| old.is_none_or(|old| new.age_s <= old.age_s)).or(old);
             (self.companion.person, self.companion.ball) = (newer(person, self.companion.person), newer(ball, self.companion.ball));

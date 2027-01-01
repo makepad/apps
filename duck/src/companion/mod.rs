@@ -23,9 +23,9 @@ use play_modes::{Beat, Game, Look, Play, LOST_S, NEAR_M};
 /// One step, s.
 pub const STEP_S: f32 = 0.02;
 /// The body's pose: height (m), roll and pitch (rad), either way at most, and how fast it changes.
-const BODY_LEAST: [f32; 3] = [-0.03, -0.08, -0.12];
-const BODY_MOST: [f32; 3] = [0.008, 0.08, 0.12];
-const BODY_SPEED: [f32; 3] = [0.05, 0.4, 0.4];
+const BODY_LEAST: [f32; 3] = [-0.03, -0.14, -0.12];
+const BODY_MOST: [f32; 3] = [0.008, 0.14, 0.12];
+const BODY_SPEED: [f32; 3] = [0.14, 0.7, 0.6];
 /// The walk changes by this much, m/s² and rad/s².
 const WALK_ACCEL: [f32; 3] = [0.8, 0.8, 6.];
 /// Leaning further than this, the duck is about to fall: nothing pulls at it then, rad.

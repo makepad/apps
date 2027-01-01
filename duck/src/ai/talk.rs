@@ -132,7 +132,7 @@ impl Brain {
             // A small model writes this for a breath or a door.
             let is_noise = matches!(text.trim().trim_end_matches(['.', '!', '?']).to_ascii_lowercase().as_str(), "you" | "thank you" | "bye" | "");
             let is_meant = is_named || self.talk.is_awake() || self.talk.awaits_name() && !matches!(heard, Heard::Ask(_));
-            let stops = is_stop && (self.is_busy() || self.mouth.is_speaking(voice));
+            let stops = is_stop && (self.is_busy() || self.mouth.is_speaking(voice) || self.mouth.awaits_sound());
             if !stops && (!is_meant || is_noise) {
                 return false;
             }

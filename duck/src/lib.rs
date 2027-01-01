@@ -36,7 +36,7 @@ pub mod world;
 
 use ai::frontier::{Asks, PROVIDERS};
 use ai::room::{Places, Room};
-use ai::voice::{Mic, ROBOT_QUACKS};
+use ai::voice::{Choice, Mic, ROBOT_QUACKS};
 use ai::Brain;
 use companion::host::Idle;
 use embodied::remote::Remote;
@@ -524,6 +524,9 @@ pub struct App {
     #[rust] robot_mic: RobotMic,
     #[rust] frame: NextFrame,
     #[rust] saving: Option<TaskHandle<Result<String, String>>>,
+    /// The chosen voice is being kept, and the newest choice that is to be kept after it.
+    #[rust] keeping_voice: Option<TaskHandle<Result<(), String>>>,
+    #[rust] unkept_voice: Option<String>,
     /// What the screen itself has to say, before the duck's own notice.
     #[rust] own_notice: String,
     #[rust] words: String,
@@ -790,7 +793,7 @@ impl App {
         let stopped = self.is_stopped();
         let Some(mut voice) = self.voice.take() else { return };
         self.ai.may_walk = self.may.goes[self.source as usize];
-        self.ai.mouth.robot_speaks = self.ducks.robot_speaks(self.source);
+        self.ai.mouth.speak_through(self.ducks.robot_speaks(self.source), &mut voice);
         self.ai.mouth.robot_sounds = self.link.as_ref().is_some_and(Worker::is_speaking);
         let duck = self.shown;
         let now = self.now(&duck, stopped);
@@ -854,9 +857,10 @@ impl App {
             link.hush_speaker();
         }
         if !pcm.is_empty() {
-            if let Err(pcm) = link.speak(pcm, robot) {
+            match link.speak(pcm, robot) {
+                Ok(()) => mouth.robot_took(),
                 // Much is on its way to it already: this goes with the next frames.
-                mouth.for_robot = if mouth.robot_speaks { pcm } else { Vec::new() };
+                Err(pcm) => mouth.for_robot = if mouth.robot_speaks { pcm } else { Vec::new() },
             }
         }
     }
@@ -1059,7 +1063,7 @@ impl App {
         self.ui.button(cx, ids!(ai_talk)).set_active(cx, mic == Mic::Held);
         self.ui.button(cx, ids!(ai_open)).set_active(cx, mic == Mic::Open);
         self.ui.button(cx, ids!(ai_look)).set_enabled(cx, self.ai.sees);
-        self.ui.button(cx, ids!(ai_stop)).set_enabled(cx, self.ai.is_busy() || self.is_speaking());
+        self.ui.button(cx, ids!(ai_stop)).set_enabled(cx, self.ai.is_busy() || self.is_speaking() || self.ai.mouth.awaits_sound());
         self.show_voice(cx);
     }
 
@@ -1085,10 +1089,29 @@ impl App {
         self.words = words;
     }
 
-    fn choose_voice(&mut self, i: usize) {
+    fn choose_voice(&mut self, cx: &mut Cx, i: usize) {
         let Some(id) = self.ai.mouth.choice.ids.get(i).cloned() else { return };
         self.ai.choose_voice(&id, self.voice.as_mut());
-        if let Err(why) = self.ai.mouth.choice.save(&memory_dir()) {
+        self.unkept_voice = Some(id);
+        self.keep_voice(cx);
+    }
+
+    /// Has the chosen voice written down, one choice after the other so that the newest stays.
+    fn keep_voice(&mut self, cx: &mut Cx) {
+        let mut failed = None;
+        if let Some(done) = self.keeping_voice.as_mut().and_then(TaskHandle::try_take) {
+            self.keeping_voice = None;
+            failed = done.unwrap_or_else(|e| Err(format!("{e:?}"))).err();
+        }
+        if self.keeping_voice.is_none() {
+            if let Some(id) = self.unkept_voice.take() {
+                match cx.task_pool().submit(Class::Background, move || Choice::save(&memory_dir(), &id)) {
+                    Ok(task) => self.keeping_voice = Some(task),
+                    Err(e) => failed = Some(format!("{e:?}")),
+                }
+            }
+        }
+        if let Some(why) = failed {
             self.own_notice = format!("The voice is not kept: {why}");
         }
     }
@@ -1234,7 +1257,7 @@ impl App {
     }
 
     fn send_pose(&mut self, cx: &mut Cx, changed: usize) {
-        if self.source == DuckSource::LiveLink && self.shown.is_bridge && changed > 3 {
+        if self.source == DuckSource::LiveLink && self.shown.is_bridge && changed > 2 {
             return;
         }
         let value: [f32; 8] = std::array::from_fn(|i| self.slider(cx, i));
@@ -1313,6 +1336,7 @@ impl App {
                 _ => {}
             }
         }
+        self.keep_voice(cx);
         self.advance_projector(cx, now);
         let shown = self.shown;
         self.scene(cx, |cx, scene| scene.advance(cx, &shown, now));
@@ -1459,7 +1483,7 @@ impl App {
         for id in DRIVE.map(|(id, _, _)| id).into_iter().chain([ids!(click_go) as &[LiveId]]) {
             self.ui.button(cx, id).set_enabled(cx, can && !shown.is_bridge);
         }
-        for id in [ids!(lift) as &[LiveId], ids!(bank), ids!(bow), ids!(beak)] {
+        for id in [ids!(tip) as &[LiveId], ids!(lift), ids!(bank), ids!(bow), ids!(beak)] {
             self.ui.widget(cx, id).set_visible(cx, !shown.is_bridge);
         }
         for id in [ids!(drive_note) as &[LiveId], ids!(pose_note)] {
@@ -1527,7 +1551,7 @@ impl MatchEvent for App {
             self.ai.mouth.restart(self.voice.as_mut());
         }
         if let Some(i) = self.ui.drop_down(cx, ids!(ai_voice)).changed(actions) {
-            self.choose_voice(i);
+            self.choose_voice(cx, i);
         }
         if clicked(cx, ids!(ai_voice_test)) {
             let wake = self.ai.wake.clone();

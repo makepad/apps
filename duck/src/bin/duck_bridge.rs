@@ -72,7 +72,8 @@ struct Options {
     listen: String,
     /// The program, and words that come before all others.
     robotctl: Vec<String>,
-    /// Passed on to `robotctl`, which has the usual places by itself.
+    /// Passed on to `robotctl`, which has the usual places by itself. Before its command: after a `--` they would be
+    /// places to look at.
     sockets: Vec<String>,
     /// The programs that play and record, and the words for their devices.
     aplay: Vec<String>,
@@ -97,7 +98,7 @@ fn options(mut words: impl Iterator<Item = String>) -> Option<Options> {
 impl Options {
     fn robotctl(&self, words: &[&str]) -> Command {
         let mut command = Command::new(&self.robotctl[0]);
-        command.args(&self.robotctl[1..]).args(words).args(&self.sockets).stdin(Stdio::null());
+        command.args(&self.robotctl[1..]).args(&self.sockets).args(words).stdin(Stdio::null());
         command
     }
 
@@ -852,8 +853,9 @@ fn words(message: &Message) -> Option<Vec<String>> {
         // Nobody is there to answer whether it may fall.
         Message::Relax | Message::EStop => plain(&["robot", "relax", "--yes"]),
         Message::Head(head) => {
-            let [x, y, z] = gaze(*head).map(|v| format!("{v:.3}"));
-            plain(&["robot", "look", &x, &y, &z])
+            // Rounded first, and a zero has no sign. What is left of one would read as an option.
+            let [x, y, z] = gaze(*head).map(|v| format!("{:.3}", (v * 1000.).round() / 1000. + 0.));
+            plain(&["robot", "look", "--", &x, &y, &z])
         }
         Message::Skill(SkillRequest::SitToggle) => plain(&["robot", "do", "sit_toggle"]),
         Message::Skill(SkillRequest::GroundPick) => plain(&["robot", "do", "ground_pick"]),
@@ -1253,6 +1255,8 @@ fn play(options: &Options, speaker: &Sound, speech: Receiver<(u32, Vec<i16>)>, o
     let (mut filter, mut tries, mut bytes) = (ToSpeaker::new(), Tries::default(), Vec::new());
     // The end of the last speech is still in the filter and in the program's buffer.
     let (mut owes_end, mut spoke) = (false, Instant::now());
+    // Of each program it is told once that it takes nothing.
+    let mut is_told = false;
     while !ended.load(Ordering::Acquire) {
         bytes.clear();
         match speech.recv_timeout(SPEECH_ENDS) {
@@ -1287,8 +1291,9 @@ fn play(options: &Options, speaker: &Sound, speech: Receiver<(u32, Vec<i16>)>, o
             }
         }
         if pipe.is_none() && tries.may() {
-            since = Instant::now();
-            match speaker.start(round, || options.aplay().stdin(Stdio::piped()).stdout(Stdio::null()).spawn()) {
+            (since, is_told) = (Instant::now(), false);
+            let spawn = || options.aplay().stdin(Stdio::piped()).stdout(Stdio::null()).spawn();
+            match speaker.start(round, || spawn().inspect_err(|e| eprintln!("duck_bridge: {} does not start: {e}", options.aplay.join(" ")))) {
                 Some((stdin, _)) => pipe = stdin,
                 None if speaker.round() == round && tries.failed(Duration::ZERO) => _ = out.send(Message::Refused(kind::SPEAKER)),
                 None => {}
@@ -1296,7 +1301,12 @@ fn play(options: &Options, speaker: &Sound, speech: Receiver<(u32, Vec<i16>)>, o
         }
         // It waits while the program has enough; its end breaks the pipe, which is seen the next time.
         if let Some(pipe) = &mut pipe {
-            let _ = pipe.write_all(&bytes);
+            if let Err(e) = pipe.write_all(&bytes) {
+                // One that was ended on purpose takes nothing either.
+                if speaker.round() == round && !std::mem::replace(&mut is_told, true) {
+                    eprintln!("duck_bridge: {} takes no sound: {e}", options.aplay.join(" "));
+                }
+            }
         }
     }
     drop(pipe);
@@ -2015,11 +2025,16 @@ camera    29.9 fps, 1280x720 UYVY, 11 dropped — no viewer
     #[test]
     fn a_pose_of_the_head_is_a_look_at_a_place_before_it() {
         let look = |head| words(&Message::Head(head)).unwrap();
-        assert_eq!(look([0., 0., 0., 0.3]), ["robot", "look", "1.000", "0.000", "-0.000"]);
+        assert_eq!(look([0., 0., 0., 0.3]), ["robot", "look", "--", "1.000", "0.000", "0.000"]);
         // Down by either servo, which turn against each other, and to the left.
-        assert_eq!(look([0., 0.5, 0., 0.]), ["robot", "look", "0.878", "0.000", "-0.479"]);
+        assert_eq!(look([0., 0.5, 0., 0.]), ["robot", "look", "--", "0.878", "0.000", "-0.479"]);
         assert_eq!(look([-0.25, 0.25, 0., 0.]), look([0., 0.5, 0., 0.]));
-        assert_eq!(look([0., 0., 0.5, 0.]), ["robot", "look", "0.878", "0.479", "-0.000"]);
+        assert_eq!(look([0., 0., 0.5, 0.]), ["robot", "look", "--", "0.878", "0.479", "0.000"]);
+        // Also what is only rounded to zero has no sign.
+        assert_eq!(look([0., 1e-4, -1e-4, 0.]), ["robot", "look", "--", "1.000", "0.000", "0.000"]);
+        let given = options(["--robot-socket", "/r"].map(String::from).into_iter()).unwrap();
+        let command = given.robotctl(&["robot", "look", "--", "1.000", "-0.200", "-0.300"]);
+        assert!(command.get_args().eq(["--robot-socket", "/r", "robot", "look", "--", "1.000", "-0.200", "-0.300"]));
         let [x, y, z] = gaze([0.2, -0.3, -0.7, 0.]);
         assert!((x * x + y * y + z * z - 1.).abs() < 1e-5 && y < 0. && z > 0.);
     }
@@ -2032,7 +2047,7 @@ camera    29.9 fps, 1280x720 UYVY, 11 dropped — no viewer
         stand.serve(&mut commands, |driver| {
             driver.hear_mode(WireMode::Stand);
             (0..=100).for_each(|i| driver.say(Message::Head([0., 0., i as f32 / 100., 0.])));
-            stand.wait_asked("look 0.540 0.841 -0.000 ");
+            stand.wait_asked("look 0.540 0.841 0.000 ");
             assert!(stand.asked().matches("look").count() < 10, "{}", stand.asked());
             // A robot that cannot do it is told of once, however often it is asked.
             write("blind");
@@ -2084,7 +2099,7 @@ done;;
 "robot enable") echo enable >> asked; exec sleep 20;;
 "robot relax") echo relax >> asked; if rm once 2>/dev/null; then exit 1; fi; if rm deaf 2>/dev/null; then exit 0; fi; : > limp;;
 "robot init") echo init >> asked; if [ -e broken ]; then exit 1; fi; rm -f limp;;
-"robot look") echo "look $3 $4 $5" >> asked; if [ -e blind ]; then exit 1; fi;;
+"robot look") echo "look $4 $5 $6" >> asked; if [ -e blind ]; then exit 1; fi;;
 "frame --output") printf 'xxxx' > "$3"; echo 2x1 >&2;;
 quack*) exec sleep 20;;
 esac

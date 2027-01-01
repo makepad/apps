@@ -265,7 +265,7 @@ script_mod! {
                                     bank := Pose{text: "Body roll °" min: -5 max: 5}
                                     bow := Pose{text: "Body pitch °" min: -7 max: 7}
                                     beak := Pose{text: "Beak open %" min: 0 max: 100 step: 1 precision: 0}
-                                    pose_note := Note{visible: false text: "Body pose and beak: Sim / MakepadOS only"}
+                                    pose_note := Note{visible: false text: "Head roll, body pose and beak: Sim / MakepadOS only"}
                                     drop_rate := Pose{text: "Lost packets on the servo bus ‰" min: 0 max: 50 step: 1 precision: 0}
                                 }
                             }

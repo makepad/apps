@@ -223,6 +223,8 @@ struct Going {
     /// The stop waits in `out`, or the rest of it.
     estop: bool,
     voice: Voice,
+    /// The [`crate::daemon::Control::sound_from`] up to which the tune was cut off.
+    sound_from: u64,
     /// The robot was told to open its microphone, down to the last byte, and has not been told to close it.
     listens: bool,
     /// What the word for the microphone says that is on its way. A stop can take that back.
@@ -232,16 +234,79 @@ struct Going {
 /// What the robot is given to say on one connection.
 #[derive(Default)]
 struct Voice {
-    /// The sound that is on its way, from the first sample that the socket may still give back, and how
-    /// far of it is in [`Going::out`].
+    /// The speech that is on its way, from the first sample that the socket may still give back, and how
+    /// far of it is in [`Going::out`]. Where only a tune sounds it is silent, so it may be longer than what
+    /// is `said`.
     pcm: Vec<i16>,
     at: usize,
-    /// When the robot has said all that was sent.
+    said: usize,
+    /// The tune that sounds under it, from the same sample on, as far as it was fetched.
+    under: Vec<i16>,
+    /// When the robot has played all that was sent, and when the last speech in it ends.
     until: Option<Instant>,
+    talks: Option<Instant>,
     /// The [`crate::daemon::Control::hushes`] that the robot knows of.
     hushes: u32,
     /// Something was sent since then.
     spoke: bool,
+}
+
+impl Voice {
+    /// Whether it has something to say or is just saying it. A tune does not count.
+    fn speaks(&self, now: Instant) -> bool {
+        self.at < self.said || self.talks.is_some_and(|talks| talks > now)
+    }
+
+    /// More to say after all there was. Only once that is on its way.
+    fn take_in(&mut self, pcm: Vec<i16>) {
+        self.pcm.truncate(self.at);
+        self.pcm.extend(pcm);
+        self.said = self.pcm.len();
+    }
+
+    /// Drops what left for good: all but the last samples that were handed over.
+    fn forget_sent(&mut self, waits: usize) {
+        let gone = self.at.saturating_sub(waits);
+        self.pcm.drain(..gone);
+        self.under.drain(..gone);
+        (self.at, self.said) = (self.at - gone, self.said.saturating_sub(gone));
+    }
+
+    /// Nothing of what waits is to sound.
+    fn skip(&mut self) {
+        self.pcm.truncate(self.at);
+        self.under.truncate(self.at);
+        (self.said, self.until, self.talks) = (self.at, None, None);
+    }
+
+    /// Nothing of the tune that waits is to sound. What is said goes on.
+    fn cut_tune(&mut self) {
+        self.under.truncate(self.at);
+        self.pcm.truncate(self.said.max(self.at));
+    }
+
+    /// The next samples to hand over, if there are any. `tune` puts in what comes next of it.
+    fn next_frame(&mut self, now: Instant, tune: impl FnOnce(&mut [i16]) -> usize) -> Option<Vec<i16>> {
+        let (most, had) = (self.at + SPOKEN, self.under.len());
+        if had < most {
+            self.under.resize(most, 0);
+            let count = tune(&mut self.under[had..]);
+            self.under.truncate(had + count);
+        }
+        let end = most.min(self.said.max(self.under.len()));
+        if end <= self.at {
+            return None;
+        }
+        self.pcm.resize(self.pcm.len().max(end), 0);
+        self.under.resize(self.under.len().max(end), 0);
+        let frame = self.pcm[self.at..end].iter().zip(&self.under[self.at..end]).map(|(said, under)| said.saturating_add(*under)).collect();
+        self.until = Some(self.until.map_or(now, |until| until.max(now)) + takes(end - self.at));
+        if self.at < self.said {
+            self.talks = self.until;
+        }
+        (self.at, self.spoke) = (end, true);
+        Some(frame)
+    }
 }
 
 /// How the robot answered when it was asked for pictures.
@@ -478,39 +543,52 @@ impl Link {
             }
             going.voice = Voice { hushes, ..Voice::default() };
         }
+        let sound_from = self.ends.control.sound_from.load(Ordering::Acquire);
+        if going.sound_from != sound_from {
+            going.sound_from = sound_from;
+            going.take_speech_back();
+            going.voice.cut_tune();
+            let now = Instant::now();
+            // Into what it says the last moment of a tune may sound.
+            if going.voice.until.is_some_and(|until| until > now) && !going.voice.speaks(now) {
+                going.out.push(&Message::HushSpeaker);
+                (going.voice.until, going.voice.spoke) = (None, false);
+            }
+        }
     }
 
-    /// Hands over as much speech as the robot needs for the next moment.
-    fn speak(&mut self, going: &mut Going) {
+    /// Hands over as much speech as the robot needs for the next moment, and what sounds under it. `sings`: a
+    /// tune may sound now.
+    fn speak(&mut self, going: &mut Going, sings: bool) {
         let now = Instant::now();
         let can = self.snapshot.has_speaker && self.is_fresh() && self.stop != Stop::Owed;
         if !can {
-            (going.voice.at, going.voice.until) = (going.voice.pcm.len(), None);
+            self.ends.forget_sound();
+            going.voice.skip();
         }
         while !can || going.voice.until.is_none_or(|until| until < now + SPEECH_AHEAD) {
-            if going.voice.at == going.voice.pcm.len() {
-                let Some((hushes, pcm)) = self.ends.speech.pop() else { break };
-                // It may be from after a hush that was not seen yet.
-                if hushes != going.voice.hushes {
-                    self.hush(going);
+            if going.voice.at >= going.voice.said {
+                // What has not left yet may still come back.
+                let waits = going.out.carries(kind::SPEAKER) / 2;
+                going.voice.forget_sent(waits);
+                if let Some((hushes, pcm)) = self.ends.speech.pop() {
+                    // It may be from after a hush that was not seen yet.
+                    if hushes != going.voice.hushes {
+                        self.hush(going);
+                    }
+                    if can && hushes == going.voice.hushes {
+                        going.voice.take_in(pcm);
+                    }
+                    continue;
                 }
-                if can && hushes == going.voice.hushes {
-                    // What has not left yet may still come back.
-                    let waits = going.out.carries(kind::SPEAKER) / 2;
-                    let voice = &mut going.voice;
-                    voice.pcm.drain(..voice.at.saturating_sub(waits));
-                    voice.at = voice.pcm.len();
-                    voice.pcm.extend(pcm);
-                }
-                continue;
             }
-            let voice = &mut going.voice;
-            let end = voice.pcm.len().min(voice.at + SPOKEN);
-            going.out.push(&Message::Speaker24k(voice.pcm[voice.at..end].to_vec()));
-            voice.until = Some(voice.until.map_or(now, |until| until.max(now)) + takes(end - voice.at));
-            (voice.at, voice.spoke) = (end, true);
+            if !can {
+                break;
+            }
+            let Some(frame) = going.voice.next_frame(now, |room| if sings { self.ends.take_sound(room) } else { 0 }) else { break };
+            going.out.push(&Message::Speaker24k(frame));
         }
-        let speaks = going.voice.at < going.voice.pcm.len() || going.voice.until.is_some_and(|until| until > now);
+        let speaks = going.voice.speaks(now);
         if speaks || self.ends.speech.is_empty() {
             self.ends.control.speaks.store(speaks, Ordering::Release);
         }
@@ -602,9 +680,15 @@ impl Link {
             (going.asked, going.due) = (Some(Instant::now()), going.due + 1);
             going.out.push(&if self.streams { Message::RequestVideo } else { Message::RequestCamera });
         }
+        // A tune does not go on by itself after a stop, or when the robot is back.
+        let sings = same && self.stop == Stop::None;
+        if !sings {
+            self.ends.forget_sound();
+            going.voice.cut_tune();
+        }
         if has_room {
             self.listen(going);
-            self.speak(going);
+            self.speak(going, sings);
         }
         // What has left whole can be answered, also while a frame behind it waits.
         let (mut told, mut inits) = (false, 0);
@@ -1438,6 +1522,93 @@ mod tests {
             heard.extend(pcm);
         }
         assert!(heard == said, "{} of {} samples", heard.len(), said.len());
+    }
+
+    const SPEAKS: fn() -> Message = || Message::State(RobotState { has_speaker: true, ..standing() });
+
+    /// Lets the link send until a second is over, and returns what the robot was given to play.
+    fn plays(link: &mut Link, going: &mut Going, socket: &mut Narrow, samples: usize) -> Vec<i16> {
+        let (mut heard, since) = (Vec::new(), Instant::now());
+        while heard.len() < samples && since.elapsed() < Duration::from_secs(2) {
+            link.state_at = Some(Instant::now());
+            link.send(going, socket).unwrap();
+            for message in took(socket) {
+                let Message::Speaker24k(pcm) = message else { panic!("{message:?}") };
+                assert!(!pcm.is_empty() && pcm.len() <= SPOKEN);
+                heard.extend(pcm);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        heard
+    }
+
+    #[test]
+    fn a_tune_reaches_the_robot_in_order_under_what_it_says() {
+        let (mut worker, mut link, mut going, mut socket) = linked(usize::MAX);
+        tell(&mut link, SPEAKS());
+        let tune: Vec<i16> = (0..6000).collect();
+        assert_eq!(worker.play(1, &tune), tune.len());
+        let mut heard = plays(&mut link, &mut going, &mut socket, 480);
+        assert!(!worker.is_speaking(), "the ears need not be covered for a tune");
+        let from = heard.len();
+        speak(&mut worker, vec![10_000; 1000]).unwrap();
+        heard.extend(plays(&mut link, &mut going, &mut socket, tune.len() - from));
+        assert_eq!(heard.len(), tune.len());
+        let said: Vec<usize> = (0..tune.len()).filter(|i| heard[*i] != tune[*i]).collect();
+        assert!(said.len() == 1000 && said[999] - said[0] == 999 && said.iter().all(|i| heard[*i] == tune[*i] + 10_000), "{} samples", said.len());
+        // The loudest of both does not wrap around.
+        worker.play(1, &[i16::MAX; 480]);
+        speak(&mut worker, vec![i16::MAX; 480]).unwrap();
+        assert!(plays(&mut link, &mut going, &mut socket, 480).iter().all(|v| *v == i16::MAX));
+    }
+
+    #[test]
+    fn a_tune_that_ends_is_taken_from_the_socket_and_from_the_robot() {
+        // It waits for the socket.
+        let (mut worker, mut link, mut going, mut socket) = linked(0);
+        tell(&mut link, SPEAKS());
+        worker.play(1, &[1; 2000]);
+        link.send(&mut going, &mut socket).unwrap();
+        assert!(!going.out.is_empty());
+        worker.turn_to(2);
+        worker.play(3, &[3; 200]);
+        socket.room = usize::MAX;
+        (0..2).for_each(|_| _ = link.send(&mut going, &mut socket).unwrap());
+        assert_eq!(took(&mut socket), [Message::Speaker24k(vec![3; 200])], "the new one alone, and whole");
+
+        // The robot has it, and plays it for another moment.
+        let (mut worker, mut link, mut going, mut socket) = linked(usize::MAX);
+        tell(&mut link, SPEAKS());
+        worker.play(1, &[1; 9000]);
+        link.send(&mut going, &mut socket).unwrap();
+        let ahead = took(&mut socket).len();
+        assert!((2..10).contains(&ahead), "{ahead} frames");
+        worker.turn_to(2);
+        (0..3).for_each(|_| _ = link.send(&mut going, &mut socket).unwrap());
+        assert_eq!(took(&mut socket), [Message::HushSpeaker]);
+
+        // What it says meanwhile is said whole.
+        worker.play(2, &[1; 9000]);
+        speak(&mut worker, vec![100; 4000]).unwrap();
+        let mut heard = plays(&mut link, &mut going, &mut socket, 480);
+        worker.turn_to(3);
+        let rest = 4000 - heard.len();
+        heard.extend(plays(&mut link, &mut going, &mut socket, rest));
+        assert!(heard.len() == 4000 && heard.iter().all(|v| (100..=101).contains(v)) && heard[3999] == 100);
+    }
+
+    #[test]
+    fn a_stop_ends_a_tune_for_good() {
+        let (mut worker, mut link, mut going, mut socket) = linked(usize::MAX);
+        tell(&mut link, SPEAKS());
+        worker.play(1, &[1; 9000]);
+        link.send(&mut going, &mut socket).unwrap();
+        took(&mut socket);
+        worker.emergency_stop();
+        worker.play(1, &[2; 9000]);
+        (0..3).for_each(|_| _ = link.send(&mut going, &mut socket).unwrap());
+        assert_eq!(took(&mut socket), [Message::EStop, Message::HushSpeaker]);
+        assert_eq!(link.ends.take_sound(&mut [0; 480]), 0, "nothing is left for later");
     }
 
     /// A robot whose odometry has sunk or climbed: a picture's own pose, and the pose that is taken for a

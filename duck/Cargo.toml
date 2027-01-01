@@ -7,7 +7,7 @@ description = "MicroDuck simulator and live robot controller: 3D twin, head came
 default-run = "makepad-app-duck"
 
 [dependencies]
-makepad-widgets = { path = "../../../widgets", default-features = false, features = ["media"] }
+makepad-widgets = { path = "../../../widgets", default-features = false, features = ["media", "browser"] }
 makepad-lock-free = { path = "../../../libs/lock_free" }
 fab-microduck = { path = "../fab/microduck" }
 # Client side only: the chat, speech and vision models run on a hub. But for `stt`: the small model that
@@ -25,6 +25,16 @@ makepad-csg-math = { path = "../../../libs/csg/csg_math" }
 makepad-render = { path = "../../../libs/render" }
 makepad-scene = { path = "../../../libs/scene" }
 makepad-hdri-studio = { path = "../engine/hdri_studio" }
+# The projector: Splash films, models and music, each made by its own engine. The page is a widget's
+# (`browser`), whose engine is a process of its own.
+makepad-motion = { path = "../engine/motion", default-features = false, features = ["scene3d"] }
+makepad-motion-draw = { path = "../engine/motion_draw", default-features = false, features = ["scene3d"] }
+makepad-model-script = { path = "../engine/model_script", features = ["cad"] }
+makepad-model = { path = "../../../libs/model" }
+makepad-csg-graph = { path = "../../../libs/csg/csg_graph" }
+# Fillets and the other exact steps of the CAD dialect.
+makepad-csg-brep-model = { path = "../fab/brep/model" }
+makepad-score-live = { path = "../../../libs/score_live" }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)'] }

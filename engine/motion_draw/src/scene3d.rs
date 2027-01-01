@@ -52,7 +52,7 @@ pub(crate) struct Scene {
 /// visits a scene per click, so a scene that left goes within a few frames; its document stays
 /// for the return): a layer that left the frame gives them back, and loads
 /// again if it returns.
-const SCENE_IDLE_FRAMES: u32 = 3;
+pub(crate) const SCENE_IDLE_FRAMES: u32 = 3;
 
 #[derive(Default)]
 pub(crate) struct Scenes3d {
@@ -241,7 +241,7 @@ fn scene_key(source: &str, values: &[(String, InputValue)], bpm: f64) -> (Vec<(S
 /// and the inputs it shows. A scene of the document's VM is its object (the
 /// document's inputs are baked into the VM, another document is another
 /// object); a template scene is its source and inputs.
-fn scene_identity(keys: &mut HashMap<String, (Arc<str>, String, u64, u64)>, path: &str, scene: &SceneSource, bpm: f64) -> (u64, u64, HashMap<String, M3Input>) {
+pub(crate) fn scene_identity(keys: &mut HashMap<String, (Arc<str>, String, u64, u64)>, path: &str, scene: &SceneSource, bpm: f64) -> (u64, u64, HashMap<String, M3Input>) {
     match scene {
         SceneSource::Object(object) => {
             let key = object.key();
@@ -401,7 +401,7 @@ impl MediaResolver for Files<'_> {
 }
 
 /// motion3d's audio reads over the document's signals.
-struct Audio<'a>(&'a dyn SignalSource);
+pub(crate) struct Audio<'a>(pub(crate) &'a dyn SignalSource);
 
 impl AudioSource for Audio<'_> {
     fn sample(&self, source: Option<&str>, feature: &AudioFeature, t: f32) -> f32 {
@@ -679,14 +679,14 @@ fn poll_loads(cx: &mut Cx, jobs: &mut Vec<SceneJob>) {
 }
 
 #[derive(PartialEq)]
-enum Parent {
+pub(crate) enum Parent {
     Xr,
     Window(usize),
     Pass(DrawPassId),
     None,
 }
 
-fn parent_key(parent: &CxDrawPassParent) -> Parent {
+pub(crate) fn parent_key(parent: &CxDrawPassParent) -> Parent {
     match parent {
         CxDrawPassParent::Xr => Parent::Xr,
         CxDrawPassParent::Window(id) => Parent::Window(id.id()),
@@ -695,7 +695,7 @@ fn parent_key(parent: &CxDrawPassParent) -> Parent {
     }
 }
 
-fn parents(cx: &Cx2d) -> HashMap<DrawPassId, Parent> {
+pub(crate) fn parents(cx: &Cx2d) -> HashMap<DrawPassId, Parent> {
     cx.passes.id_iter().map(|id| (id, parent_key(&cx.passes[id].parent))).collect()
 }
 
@@ -712,7 +712,7 @@ fn surface_nodes(node: &NodeDef, out: &mut Vec<CoverNode>) {
 
 /// Hang every motion3d pass whose parent is outside motion3d's own chain
 /// under `container`.
-fn adopt(cx: &mut Cx2d, owned: &HashSet<DrawPassId>, container: DrawPassId) {
+pub(crate) fn adopt(cx: &mut Cx2d, owned: &HashSet<DrawPassId>, container: DrawPassId) {
     for &id in owned {
         let outside = match cx.passes[id].parent {
             CxDrawPassParent::DrawPass(parent) => parent != container && !owned.contains(&parent),
@@ -724,11 +724,42 @@ fn adopt(cx: &mut Cx2d, owned: &HashSet<DrawPassId>, container: DrawPassId) {
     }
 }
 
+/// 2D layers a scene shows as textures: each drawn at this moment into its
+/// own canvas of the scene's pixels (recorded before the scene, so painted
+/// before it samples them).
+pub(crate) fn layer_pictures(md: &mut MotionDraw, cx: &mut Cx2d, path: &str, layers: &[(String, Vec<Item>)], size: [f64; 2], px: (u32, u32), minified: impl Fn(&MotionDraw, &str) -> bool) -> Vec<(String, Texture)> {
+    let mut pictures = Vec::new();
+    for (name, items) in layers {
+        let minified = minified(md, name);
+        let key = format!("{path}/layers/{name}");
+        let mut target = md.layer_targets.remove(&key).unwrap_or_else(|| RenderTarget::new(cx, "motion_scene_layer"));
+        target.ensure(cx, px, RenderTargetFormat::Bgra8);
+        let saved = (md.base, md.pixels, md.hdr);
+        // A picture on a 3D surface: an sRGB texture motion3d decodes, in an
+        // HDR frame too.
+        md.hdr = false;
+        // Top row first, like every picture motion3d shows (images, videos).
+        md.base = Affine::scale(px.0 as f64 / size[0].max(1e-9), px.1 as f64 / size[1].max(1e-9));
+        md.pixels = px;
+        let texture = md.canvas_into(cx, items, vec4(0.0, 0.0, 0.0, 0.0), None, Some(&mut target));
+        // A picture the scene minifies (`self.<name>.sample_grad(…)` or
+        // `sample_lod`, e.g. a recursive zoom) gets a mip chain to read.
+        texture.set_render_mips(cx, minified);
+        (md.base, md.pixels, md.hdr) = saved;
+        md.layer_targets.insert(key, target);
+        pictures.push((name.clone(), texture));
+    }
+    pictures
+}
+
 /// Record a motion3d scene item into its container; the container's
 /// texture, or `None` (the reason is in the errors).
 pub(super) fn render(md: &mut MotionDraw, cx: &mut Cx2d, item: &Item, scale: f64) -> Option<Texture> {
     if md.refuse_plain_item(item) {
         return None;
+    }
+    if md.evaluated.is_some() {
+        return crate::evaluated::render(md, cx, item, scale);
     }
     let ItemKind::Scene3dDoc { scene, first_line, size, local_time, edit_offset, fps, bpm, signals, textures, videos, layers, .. } = &item.kind else { return None };
     // Some hosts only draw. Adopt this path's completed loads there too.
@@ -797,30 +828,8 @@ pub(super) fn render(md: &mut MotionDraw, cx: &mut Cx2d, item: &Item, scale: f64
             }
         }
     }
-    // 2D layers the scene shows as textures: each drawn at this moment into
-    // its own canvas of the scene's pixels (recorded before the scene, so
-    // painted before it samples them).
-    let mut layer_pictures: Vec<(String, Texture)> = Vec::new();
-    for (name, items) in layers {
-        let minified = md.scenes3d.scenes.get(&item.path).is_some_and(|scene| scene.borrow().layer.as_ref().is_some_and(|l| l.doc.samples_minified(name)));
-        let key = format!("{}/layers/{name}", item.path);
-        let mut target = md.layer_targets.remove(&key).unwrap_or_else(|| RenderTarget::new(cx, "motion_scene_layer"));
-        target.ensure(cx, px, RenderTargetFormat::Bgra8);
-        let saved = (md.base, md.pixels, md.hdr);
-        // A picture on a 3D surface: an sRGB texture motion3d decodes, in an
-        // HDR frame too.
-        md.hdr = false;
-        // Top row first, like every picture motion3d shows (images, videos).
-        md.base = Affine::scale(px.0 as f64 / size[0].max(1e-9), px.1 as f64 / size[1].max(1e-9));
-        md.pixels = px;
-        let texture = md.canvas_into(cx, items, vec4(0.0, 0.0, 0.0, 0.0), None, Some(&mut target));
-        // A picture the scene minifies (`self.<name>.sample_grad(…)` or
-        // `sample_lod`, e.g. a recursive zoom) gets a mip chain to read.
-        texture.set_render_mips(cx, minified);
-        (md.base, md.pixels, md.hdr) = saved;
-        md.layer_targets.insert(key, target);
-        layer_pictures.push((name.clone(), texture));
-    }
+    let minified = |md: &MotionDraw, name: &str| md.scenes3d.scenes.get(&item.path).is_some_and(|scene| scene.borrow().layer.as_ref().is_some_and(|l| l.doc.samples_minified(name)));
+    let layer_pictures = layer_pictures(md, cx, &item.path, layers, *size, px, minified);
     // Host pictures the materials name: images, and this frame of each video.
     // With each picture's size, so screens crop it to their own shape
     // instead of stretching it (video frames do not carry a size).
@@ -905,7 +914,7 @@ pub(super) fn render(md: &mut MotionDraw, cx: &mut Cx2d, item: &Item, scale: f64
 }
 
 /// The pass of `chain` farthest below `container` (painted first).
-fn deepest_pass(cx: &Cx2d, chain: &[DrawPassId], container: DrawPassId) -> Option<DrawPassId> {
+pub(crate) fn deepest_pass(cx: &Cx2d, chain: &[DrawPassId], container: DrawPassId) -> Option<DrawPassId> {
     let depth = |mut id: DrawPassId| {
         for depth in 1..64 {
             match cx.passes[id].parent {

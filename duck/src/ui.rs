@@ -64,6 +64,12 @@ script_mod! {
                             width: Fill height: Fill flow: Down draw_bg.color: #x1a2329
                             View{
                                 width: Fill height: Fit flow: Flow.Right{wrap: true} align: Align{y: 0.5} spacing: 6 padding: Inset{left: 14 right: 14 top: 7 bottom: 7}
+                                middle := Tabs{options: ["Duck" "Duck + Projector" "Projector"]}
+                                pop_out := Action{
+                                    text: "Pop Out Screen"
+                                    draw_bg +: {color: #x1f4d5c color_hover: #x286476 color_down: #x173c48}
+                                    draw_text +: {color: #xe6fbff color_hover: #xffffff text_style: theme.font_bold{font_size: 11}}
+                                }
                                 speed := Tabs{options: ["Pause" "0.25×" "1×"]}
                                 shove := Action{text: "Shove"}
                                 drop_front := Action{text: "Drop Front"}
@@ -79,7 +85,65 @@ script_mod! {
                                     idle := Tabs{options: ["Head-Only" "Full" "Still"]}
                                 }
                             }
-                            scene := DuckScene{width: Fill height: Fill}
+                            middle_parts := View{
+                                width: Fill height: Fill flow: Right
+                                duck_pane := View{width: Fill height: Fill beam_view := ProjectorView{width: 0 height: 0 off_screen: true} scene := DuckScene{width: Fill height: Fill}}
+                                parts_rule := RectView{visible: false width: 1 height: Fill draw_bg.color: #x394349}
+                                projector_pane := RectView{visible: false width: Fill height: Fill draw_bg.color: #x141c21 ScrollYView{
+                                    width: Fill height: Fill flow: Down spacing: 8 padding: Inset{left: 12 right: 12 top: 8 bottom: 6}
+                                    slide_head := View{
+                                        width: Fill height: Fit flow: Down spacing: 8
+                                        Row{
+                                            slide_title := Caption{width: Fill max_lines: 1 text_overflow: Ellipsis draw_text +: {color: #xe4f3f4 text_style.font_size: 12}}
+                                            slide_state := Info{width: Fit max_lines: 1 draw_text +: {text_style.font_size: 10}}
+                                        }
+                                        page_bar := Row{
+                                            visible: false
+                                            page_back := Action{text: "Back"}
+                                            page_forward := Action{text: "Forward"}
+                                            page_reload := Action{text: "Reload"}
+                                            page_url := TextInput{width: Fill height: 32 margin: 0. empty_text: "Address" draw_text.text_style.font_size: 11}
+                                            page_go := Action{text: "Go"}
+                                        }
+                                    }
+                                    slide_view := ProjectorView{width: Fill height: Fit}
+                                    slide_rest := View{
+                                        width: Fill height: Fit flow: Down spacing: 8
+                                        slide_fault := RoundedView{
+                                            visible: false width: Fill height: Fit padding: Inset{left: 12 right: 12 top: 8 bottom: 8}
+                                            draw_bg +: {color: #x4a2326 border_radius: 6.0}
+                                            slide_why := Info{max_lines: 5 text_overflow: Ellipsis draw_text +: {color: #xffd9d4 text_style.font_size: 10}}
+                                        }
+                                        slide_caption := Info{max_lines: 2 text_overflow: Ellipsis}
+                                        Tools{
+                                            slide_prev := Action{text: "Prev"}
+                                            // Wide enough for both of its words.
+                                            slide_play := Action{width: 62 padding: 0. text: "Play"}
+                                            slide_next := Action{text: "Next"}
+                                            slide_replay := Action{text: "Replay"}
+                                            slide_clear := Action{text: "Clear"}
+                                            slide_source := Action{text: "Source"}
+                                            slide_wires := Action{visible: false text: "Wireframe"}
+                                            slide_robot := CheckBoxFlat{visible: false text: "Robot speaker"}
+                                        }
+                                        Tools{
+                                            Row{width: Fit Caption{text: "Try"} preset_film := Action{text: "Solar System"}}
+                                            preset_rocket := Action{text: "Rocket"}
+                                            preset_badge := Action{text: "Duck Badge"}
+                                            preset_music := Action{text: "Robot Parade"}
+                                            preset_web := Action{text: "Web"}
+                                        }
+                                        source_box := View{
+                                            visible: false width: Fill height: Fit flow: Down spacing: 6
+                                            source_text := TextInput{
+                                                width: Fill height: 180 margin: 0. is_multiline: true empty_text: "The program of this slide"
+                                                draw_text.text_style: theme.font_code{font_size: 10}
+                                            }
+                                            source_run := Action{text: "Run as a new slide"}
+                                        }
+                                    }
+                                }}
+                            }
                             View{
                                 width: Fill height: 28 align: Align{y: 0.5} padding: Inset{left: 14 right: 14}
                                 notice := Info{}
@@ -222,6 +286,26 @@ script_mod! {
                                 }
                             }
                         }
+                    }
+                }
+            }
+            projector_window := Window{
+                create_on_start: false
+                window.title: "Elvis Projector"
+                window.inner_size: vec2(1120, 700)
+                body +: {
+                    flow: Down
+                    out_view := ProjectorView{width: Fill height: Fill}
+                    RectView{
+                        width: Fill height: 48 flow: Right align: Align{y: 0.5} spacing: 8 padding: Inset{left: 16 right: 12} draw_bg.color: #x11181c
+                        out_title := Caption{max_lines: 1 draw_text +: {color: #xe4f3f4 text_style.font_size: 12}}
+                        out_caption := Info{max_lines: 1 text_overflow: Ellipsis}
+                        View{width: Fill height: 1}
+                        out_prev := Action{text: "Prev"}
+                        out_play := Action{width: 62 padding: 0. text: "Play"}
+                        out_next := Action{text: "Next"}
+                        out_full := Action{text: "Full Screen"}
+                        out_dock := Action{text: "Dock Screen"}
                     }
                 }
             }

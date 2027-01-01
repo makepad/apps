@@ -9,7 +9,7 @@ pub mod world;
 use crate::types::{DuckSnapshot, DuckSource, Feed, OperatorStop, UiCmd};
 use makepad_lock_free::{ring, triple_buffer, Consumer, Producer, Reader, Writer};
 use makepad_widgets::makepad_platform::thread::{SignalToUI, SpawnError, ThreadOptions, ThreadSpawner};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// Asked for from the screen, seen by the worker in its next step whatever its ring holds.
@@ -26,6 +26,9 @@ pub struct Control {
     /// Counts the times that the robot was told to fall silent. Of what it was given to say only that with
     /// the newest count is still wanted.
     pub hushes: AtomicU32,
+    /// What was handed over of a tune for the robot's speaker before this many samples must not sound any
+    /// more. It only grows.
+    pub sound_from: AtomicU64,
 }
 
 /// Sound for the robot's speaker, mono at 24 kHz, and [`Control::hushes`] as it was when that was given.
@@ -37,6 +40,10 @@ pub struct Ends {
     pub snapshots: Writer<DuckSnapshot>,
     pub feed: Producer<Feed>,
     pub speech: Consumer<Speech>,
+    /// A tune for the robot's speaker, at 24 kHz. Speech sounds over it.
+    pub sound: Consumer<i16>,
+    /// How many samples were taken out of `sound`.
+    pub heard: u64,
     pub control: Arc<Control>,
 }
 
@@ -48,6 +55,25 @@ impl Ends {
     /// Throws away the commands given so far.
     pub fn forget_commands(&mut self) {
         while self.commands.pop().is_some() {}
+        self.forget_sound();
+    }
+
+    /// Throws away what has not sounded yet of a tune.
+    pub fn forget_sound(&mut self) {
+        while self.sound.pop().is_some() {
+            self.heard += 1;
+        }
+    }
+
+    /// The next samples of the tune; returns how many. What an older playback left is passed over.
+    pub fn take_sound(&mut self, out: &mut [i16]) -> usize {
+        let from = self.control.sound_from.load(Ordering::Acquire);
+        while self.heard < from && self.sound.pop().is_some() {
+            self.heard += 1;
+        }
+        let count = self.sound.pop_slice(out);
+        self.heard += count as u64;
+        count
     }
 
     /// Whether an emergency stop was asked for. What was asked before it no longer counts: an old
@@ -70,6 +96,10 @@ pub struct Worker {
     snapshots: Reader<DuckSnapshot>,
     feed: Consumer<Feed>,
     speech: Producer<Speech>,
+    sound: Producer<i16>,
+    /// The playback that the robot's tune is of, and how many samples were handed over in all.
+    playback: u64,
+    handed: u64,
     control: Arc<Control>,
 }
 
@@ -79,9 +109,11 @@ pub fn channels(source: DuckSource) -> (Worker, Ends) {
     // Over a second of sound; what does not fit is dropped, as newer follows.
     let (feed, fed) = ring(64);
     let (speech, spoken) = ring(64);
+    // Half a second at 24 kHz: whoever plays keeps less than that waiting.
+    let (sound, heard) = ring(12_000);
     let control = Arc::new(Control::default());
-    let ends = Ends { commands: taken, snapshots: writer, feed, speech: spoken, control: control.clone() };
-    (Worker { commands, waiting: Vec::new(), snapshots, feed: fed, speech, control }, ends)
+    let ends = Ends { commands: taken, snapshots: writer, feed, speech: spoken, sound: heard, heard: 0, control: control.clone() };
+    (Worker { commands, waiting: Vec::new(), snapshots, feed: fed, speech, sound, playback: 0, handed: 0, control }, ends)
 }
 
 impl Worker {
@@ -165,6 +197,23 @@ impl Worker {
             self.control.speaks.store(true, Ordering::Release);
         }
         Ok(())
+    }
+
+    /// The robot's tune is of this playback from now on. What waits of another one is thrown away,
+    /// here and at the link.
+    pub fn turn_to(&mut self, playback: u64) {
+        if self.playback != playback {
+            self.playback = playback;
+            self.control.sound_from.store(self.handed, Ordering::Release);
+        }
+    }
+
+    /// Hands over sound of that playback for the robot's speaker. Returns how much there was room for.
+    pub fn play(&mut self, playback: u64, pcm: &[i16]) -> usize {
+        self.turn_to(playback);
+        let count = self.sound.push_slice(pcm);
+        self.handed += count as u64;
+        count
     }
 
     /// The robot falls silent, and forgets what it still had to say.

@@ -1,0 +1,9 @@
+use mod.pod.*
+let game = mod.game
+let m = game.model_new("snowman")
+let snow = m.material({color: #f4f7fa roughness: 0.7})
+let carrot = m.material({color: #f07a1e roughness: 0.6})
+m.sphere({radius: 0.5 pos: vec3(0, 0.5, 0) material: snow})
+m.sphere({radius: 0.32 pos: vec3(0, 1.2, 0) material: snow})
+m.cone({radius: 0.06 top_radius: 0 height: 0.3 rot: vec3(90, 0, 0) pos: vec3(0, 1.2, 0.42) material: carrot})
+m.build()

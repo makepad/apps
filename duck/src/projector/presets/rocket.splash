@@ -1,0 +1,20 @@
+use mod.pod.*
+// A toy rocket on its pad, in m: a turned body, a nose, a porthole and four fins.
+let game = mod.game
+let m = game.model_new("rocket")
+let white = m.material({color: #f2efe6 roughness: 0.35 clearcoat: 0.6})
+let red = m.material({color: #d8352a roughness: 0.4 clearcoat: 0.6})
+let steel = m.material({color: #8a949c metallic: 1 roughness: 0.35})
+let glass = m.material({color: #58b7e8 roughness: 0.08 clearcoat: 1})
+let body = m.lathe([vec2(0, 0.3), vec2(0.28, 0.3), vec2(0.4, 0.7), vec2(0.44, 1.2), vec2(0.4, 1.7), vec2(0.3, 2.05), vec2(0, 2.05)], {segments: 48 material: white})
+let nose = m.cone({radius: 0.31 top_radius: 0.02 height: 0.6 segments: 48 pos: vec3(0, 2.33, 0) material: red})
+let band = m.torus({radius: 0.425 tube: 0.03 segments: 48 pos: vec3(0, 1.0, 0) material: red})
+let rim = m.torus({radius: 0.17 tube: 0.035 segments: 40 rot: vec3(90, 0, 0) pos: vec3(0, 1.5, 0.4) material: steel})
+let window = m.sphere({radius: 0.16 scale: vec3(1, 1, 0.35) pos: vec3(0, 1.5, 0.4) material: glass})
+let nozzle = m.cone({radius: 0.27 top_radius: 0.17 height: 0.26 segments: 40 pos: vec3(0, 0.2, 0) material: steel})
+for i in 0..4 {
+    let a = i * 90 + 45
+    let r = a * 0.0174533
+    m.box({size: vec3(0.5, 0.62, 0.05) radius: 0.02 rot: vec3(0, a, 0) pos: vec3(cos(r) * 0.55, 0.45, -sin(r) * 0.55) material: red})
+}
+m.build()

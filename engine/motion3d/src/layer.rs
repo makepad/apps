@@ -230,3 +230,33 @@ impl Scene3dLayer {
         self.renderer.reattach(cx)
     }
 }
+
+/// Draws scenes that were evaluated elsewhere (a worker owns their document and calls its
+/// closures): each frame as it is given, once, as a realtime preview shows it. No script runs here.
+#[derive(Default)]
+pub struct SceneFrameLayer {
+    pub renderer: SharedRenderer,
+    anchors: Vec<crate::frame::Anchor>,
+}
+
+impl SceneFrameLayer {
+    /// Record `frame` into the host's draw and return the output texture, `size` pixels:
+    /// premultiplied sRGB, or the scene's own light where `linear` (see
+    /// [`Scene3dLayer::set_host_sampled`]).
+    pub fn draw(&mut self, cx: &mut Cx2d, mut frame: SceneFrame, time: &FrameTime, size: (usize, usize), linear: bool) -> Option<Texture> {
+        self.renderer.new_frame();
+        self.renderer.set_ao_frame_index((time.t as f64 * time.fps as f64).round() as i64 as u64);
+        self.renderer.set_realtime(true);
+        self.renderer.set_linear_output(linear);
+        if linear {
+            frame.post.velocity_blur = None;
+        }
+        self.anchors = std::mem::take(&mut frame.anchors);
+        self.renderer.draw(cx, frame, size, time.t, None)
+    }
+
+    /// As [`Scene3dLayer::anchors`].
+    pub fn anchors(&self) -> &[crate::frame::Anchor] {
+        &self.anchors
+    }
+}

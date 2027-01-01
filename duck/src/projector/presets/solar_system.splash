@@ -1,0 +1,87 @@
+use mod.motion.*; use mod.scene; use mod.post
+// A little solar system: every planet goes round a whole number of times, so the film loops.
+Motion{
+    size: vec2(1920, 1080)
+    duration: 12.0
+    layers: [
+        Scene3D{
+            background: #050812
+            environment: scene.Environment{preset: @studio intensity: 0.25}
+            tone_mapping: @aces
+            camera: Camera{orbit: true target: vec3(0, -0.3, 0) yaw: 20 pitch: tween(24, 30, 0, 12) distance: 12 focal_length: 38}
+            post: [post.Bloom{strength: 0.5 threshold: 1.1} post.Vignette{amount: 0.3}]
+            lights: [scene.PointLight{position: vec3(0, 0, 0) intensity: 90 color: #ffe0b0} scene.AmbientLight{intensity: 0.12}]
+            children: [
+                scene.Mesh{
+                    geometry: scene.SphereGeometry{radius: 1.0}
+                    rotation: scene.spin(vec3(0, 30, 0))
+                    material: scene.MeshBasicMaterial{color: #ffb02e emissive: #ff9a1f emissive_intensity: 2.2}
+                }
+                scene.Mesh{
+                    geometry: scene.TorusGeometry{radius: 2.0 tube: 0.008 radial_segments: 8 tubular_segments: 160}
+                    rotation: vec3(90, 0, 0)
+                    material: scene.MeshBasicMaterial{color: #3b5a78}
+                }
+                scene.Mesh{
+                    geometry: scene.TorusGeometry{radius: 3.1 tube: 0.008 radial_segments: 8 tubular_segments: 160}
+                    rotation: vec3(90, 0, 0)
+                    material: scene.MeshBasicMaterial{color: #3b5a78}
+                }
+                scene.Mesh{
+                    geometry: scene.TorusGeometry{radius: 4.6 tube: 0.008 radial_segments: 8 tubular_segments: 160}
+                    rotation: vec3(90, 0, 0)
+                    material: scene.MeshBasicMaterial{color: #3b5a78}
+                }
+                scene.Group3D{
+                    rotation: tween(vec3(0, 0, 0), vec3(0, 1080, 0), 0, 12)
+                    children: [scene.Mesh{
+                        geometry: scene.SphereGeometry{radius: 0.2}
+                        position: vec3(2.0, 0, 0)
+                        material: scene.MeshStandardMaterial{color: #d98a5b roughness: 0.8}
+                    }]
+                }
+                scene.Group3D{
+                    rotation: tween(vec3(0, 140, 0), vec3(0, 860, 0), 0, 12)
+                    children: [
+                        scene.Mesh{
+                            geometry: scene.SphereGeometry{radius: 0.36}
+                            position: vec3(3.1, 0, 0)
+                            material: scene.MeshStandardMaterial{color: #3f8fe0 roughness: 0.5}
+                        }
+                        scene.Mesh{
+                            geometry: scene.SphereGeometry{radius: 0.09}
+                            position: vec3(3.65, 0.12, 0)
+                            material: scene.MeshStandardMaterial{color: #d9dde2 roughness: 0.9}
+                        }
+                    ]
+                }
+                scene.Group3D{
+                    rotation: tween(vec3(0, 250, 0), vec3(0, 610, 0), 0, 12)
+                    children: [
+                        scene.Mesh{
+                            geometry: scene.SphereGeometry{radius: 0.58}
+                            position: vec3(4.6, 0, 0)
+                            material: scene.MeshStandardMaterial{color: #e3c08a roughness: 0.6}
+                        }
+                        scene.Mesh{
+                            geometry: scene.TorusGeometry{radius: 0.95 tube: 0.05 radial_segments: 8 tubular_segments: 96}
+                            position: vec3(4.6, 0, 0)
+                            rotation: vec3(70, 0, 0)
+                            material: scene.MeshStandardMaterial{color: #b99a70 roughness: 0.7}
+                        }
+                    ]
+                }
+            ]
+        }
+        Text{
+            name: "title" text: "Our Solar System" font: Font{family: "Inter" weight: 800} size: 54
+            color: #f4f7fa at: vec2(90, 70) by: @letter stagger: 0.03
+            opacity: tween(0, 1, 0.2, 0.6, @ease_out) y: tween(30, 0, 0.2, 0.9, @ease_out_back)
+        }
+        Text{
+            name: "fact" text: "The closer a planet is to the Sun, the faster it goes round." font: Font{family: "Inter" weight: 500} size: 28
+            color: #9fd8ff at: vec2(92, 185)
+            opacity: tween(0, 1, 1.4, 2.0, @ease_out)
+        }
+    ]
+}

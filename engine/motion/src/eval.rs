@@ -132,6 +132,12 @@ impl MotionDoc {
         self.vm.with(f)
     }
 
+    /// What stops this document's evaluations from another thread (its scenes' too, where the
+    /// document wrote them): a run under its limits bails, and so does every later one.
+    pub fn interrupt(&self) -> makepad_script::ScriptInterrupt {
+        self.vm.with(|evaluated| evaluated.with_vm(|vm| vm.bx.interrupt_handle()))
+    }
+
     /// Collect the garbage frames left in this document's VM, once it has
     /// doubled (every frame allocates: without it a playing preview grew by
     /// gigabytes, and the heap's growth stalled a frame now and then).

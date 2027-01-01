@@ -52,7 +52,7 @@ struct Packed {
 }
 
 /// A unit vector on an octahedron, unfolded, as the renderer's shaders read it.
-fn octahedral([x, y, z]: [f32; 3]) -> (f32, f32) {
+pub fn octahedral([x, y, z]: [f32; 3]) -> (f32, f32) {
     let sum = (x.abs() + y.abs() + z.abs()).max(1e-8);
     let (x, y) = (x / sum, y / sum);
     if z >= 0. { (x, y) } else { ((1. - y.abs()).copysign(x), (1. - x.abs()).copysign(y)) }
@@ -290,7 +290,7 @@ fn make_duck(pool: &TaskPool, cache: &Path, own_meshes: &Path) -> Result<Looks, 
     Ok(Looks { models, bodies: [drawn, stock], things: Vec::new(), notes })
 }
 
-fn bake_studio(pool: &TaskPool) -> Result<GeneratedEnvMap, String> {
+pub fn bake_studio(pool: &TaskPool) -> Result<GeneratedEnvMap, String> {
     let params = makepad_hdri_studio::presets::preset("product_table").ok_or("the studio has no product table")?;
     Ok(makepad_hdri_studio::bake_studio_env_map(&params, makepad_hdri_studio::PROCEDURAL_HDRI_WIDTH, |rows, work| pool.fan_out(rows, work)))
 }

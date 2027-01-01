@@ -1,0 +1,7 @@
+use mod.model.*
+use mod.fab.*
+let m = mod.model
+let plate = m.box({size: [40mm 6mm 30mm] radius: 1mm})
+let hole = m.cylinder({radius: 4mm height: 20mm at: [10mm, 0, 0]})
+let part = m.subtract(plate, hole)
+object(part)

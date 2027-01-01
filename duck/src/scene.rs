@@ -9,6 +9,8 @@ use crate::duck_model::{Colorway, LAMP, RECORDING};
 use crate::duck_stage::{to_render, Stage, BACKDROP};
 use crate::link::TOF_ZONES;
 use crate::mesh_upload::{cube, sphere};
+use crate::projector::holo::{self, Beam, DrawHolo, Glow};
+use crate::projector::SlideKind;
 use crate::stream::video_router::StampedFrame;
 use crate::ai::room::Shift;
 use crate::types::{tof_is_usable, DuckSnapshot, DuckSource, FallRecoveryBadge, OperatorStop, NO_POLICY};
@@ -105,6 +107,7 @@ script_mod! {
         width: Fill
         height: Fill
         draw_surface: mod.draw.DuckSurface{}
+        draw_holo: mod.draw.DuckHolo{}
         draw_image +: {
             image: texture_2d(float)
             pixel: fn(){
@@ -262,6 +265,12 @@ pub fn lamp_m(is_stock_body: bool) -> [f64; 3] {
     if is_stock_body { LAMP.map(|mm| mm * 1e-3) } else { [EYE_M[0] - 0.004, 0., EYE_M[2] + 0.012] }
 }
 
+/// How far the projector's picture hangs before the eye, m, how wide its cone is there, and how much it
+/// points upwards, rad.
+const BEAM_M: f32 = 0.34;
+const BEAM_WIDTH: f32 = 0.42;
+const BEAM_RISE: f32 = 0.16;
+
 const EYE_FIELD: f32 = 52.;
 const EYE_NEAR: f32 = 0.004;
 const EYE_SIZE: Vec2d = Vec2d { x: 240., y: 135. };
@@ -405,6 +414,7 @@ pub struct DuckScene {
     #[walk] walk: Walk,
     #[redraw] #[rust] area: Area,
     #[live] draw_surface: DuckSurface,
+    #[live] draw_holo: DrawHolo,
     #[live] draw_image: DrawQuad,
     #[live] draw_eye: DrawQuad,
     #[live] draw_frame: DrawColor,
@@ -428,6 +438,12 @@ pub struct DuckScene {
     #[rust] live_at: f64,
     #[rust] stage: Option<Stage>,
     #[rust] shapes: Option<(Geometry, Geometry)>,
+    /// The projector's cone, and the square that its rings and its picture are drawn on.
+    #[rust] glows: Option<(Geometry, Geometry)>,
+    #[rust] beam: Beam,
+    /// What the beam shows in the air, and the pass that draws it.
+    #[rust] picture: Option<(Texture, DrawPassId)>,
+    #[rust] now: f64,
     #[rust(DuckSnapshot::new(DuckSource::Sim))] snapshot: DuckSnapshot,
     #[rust] glide: Option<Glide>,
     #[rust] view: View3d,
@@ -453,6 +469,7 @@ impl ScriptHook for DuckScene {
         vm.with_cx_mut(|cx| {
             self.stage = Some(Stage::new(cx));
             self.shapes = Some((cube(cx), sphere(cx)));
+            self.glows = Some((holo::cone(cx), holo::square(cx)));
             self.live_texture = Texture::new_with_format(cx, TextureFormat::VecBGRAu8_32 { width: 1, height: 1, data: Some(vec![0xff00_0000]), updated: TextureUpdated::Full });
             for (pass, color, depth) in [(&self.pass, &mut self.color_texture, &mut self.depth_texture), (&self.eye_pass, &mut self.eye_texture, &mut self.eye_depth)] {
                 *color = Texture::new_with_format(cx, TextureFormat::RenderBGRAu8 { size: TextureSize::Auto, initial: true });
@@ -483,11 +500,25 @@ impl DuckScene {
         // Far away it is a reset or another duck, not a walk.
         self.followed += if to.length() > 0.5 { to } else { to * 0.12 };
         let settles = self.stage.as_mut().is_some_and(|stage| stage.poll(cx) || stage.settles(cx));
-        let moves = glides || to.length() > 1e-4 || settles || self.goal.is_some();
+        let shines = self.beam.advance((now - self.now) as f32);
+        self.now = now;
+        let moves = glides || to.length() > 1e-4 || settles || shines || self.goal.is_some();
         if moves {
             self.area.redraw(cx);
         }
         moves
+    }
+
+    /// The projector's beam for a slide of that kind, with its picture if it is one; or none any more.
+    pub fn set_beam(&mut self, kind: Option<SlideKind>, picture: Option<(Texture, DrawPassId)>) {
+        self.beam.set(kind);
+        // Going out, the beam keeps its last picture, and no longer.
+        if kind.is_some() || self.beam.level == 0. {
+            self.picture = picture;
+            if self.picture.is_none() {
+                self.draw_holo.set_picture(None);
+            }
+        }
     }
 
     pub fn set_colors(&mut self, cx: &mut Cx, colors: Colorway) {
@@ -644,7 +675,17 @@ impl DuckScene {
     }
 
     fn middle(&self) -> Vec3f {
-        self.camera.target + if self.view == View3d::Studio { vec3(0., 0., 0.) } else { self.followed }
+        // Half the way to the projector's picture, so that both are in the view. The body leads there, as the
+        // head never rests.
+        let ahead = narrow(turn(self.poses()[0].quat, [1., 0., 0.]));
+        let aside = vec3(ahead.x, ahead.y, 0.12) * (BEAM_M * 0.55 * self.beam.level);
+        self.camera.target + aside + if self.view == View3d::Studio { vec3(0., 0., 0.) } else { self.followed }
+    }
+
+    /// How far the camera is from there: further in a narrow view, for the projector's picture.
+    fn distance(&self, aspect: f32) -> f32 {
+        let wide = 0.85 * (FIELD_OF_VIEW.to_radians() * 0.5).tan() * aspect;
+        self.camera.radius * (1. + self.beam.level * (BEAM_M * 1.05 / wide.max(1e-3)).clamp(1.2, 1.9) - self.beam.level)
     }
 
     /// Where a point of the view is on the floor, if it shows floor.
@@ -658,7 +699,7 @@ impl DuckScene {
         let y = (1. - (abs.y - rect.pos.y) / rect.size.y * 2.) as f32 * half;
         let (back, right) = (self.camera.back(), self.camera.right());
         let ray = right * x + Vec3f::cross(back, right) * y - back;
-        let from = self.middle() + back * self.camera.radius;
+        let from = self.middle() + back * self.distance((rect.size.x / rect.size.y) as f32);
         let far = -from.z / ray.z;
         let at = from + ray * far;
         // Beyond this it is the horizon that was clicked.
@@ -861,6 +902,32 @@ impl DuckScene {
         }
     }
 
+    /// The projector's light, out of the eye and a little upwards, after all that it shines on.
+    fn draw_beam(&mut self, cx: &mut Cx2d) {
+        let Some((cone, square)) = self.glows.as_ref().filter(|_| self.beam.level > 0.) else { return };
+        let (from, ahead, up) = self.eye_camera();
+        let ahead = (ahead - from) * BEAM_RISE.cos() + up * BEAM_RISE.sin();
+        let left = Vec3f::cross(up, ahead).normalize();
+        let up = Vec3f::cross(ahead, left);
+        // It grows out of the eye as it comes on.
+        let far = BEAM_M * (0.35 + 0.65 * self.beam.level);
+        let place = |along: f32, wide: f32, high: f32| affine(to_render(ahead * far), to_render(left * wide), to_render(up * high), to_render(from + ahead * along));
+        let holo = &mut self.draw_holo;
+        let color = self.beam.color;
+        (holo.color, holo.time) = (vec4(color.x, color.y, color.z, self.beam.level), (self.now % 1000.) as f32);
+        let radius = far * BEAM_WIDTH;
+        holo.draw(cx, cone, place(0., radius, radius), Glow::Cone);
+        for part in [0.38, 1.] {
+            holo.draw(cx, square, place(far * part, radius * part * 1.06, radius * part * 1.06), Glow::Ring);
+        }
+        if let Some((_, pass)) = &self.picture {
+            cx.read_pass_id(*pass);
+        }
+        holo.set_picture(self.picture.as_ref().map(|(picture, _)| picture));
+        // The picture's corners touch the ring.
+        holo.draw(cx, square, place(far, radius * 0.80, radius * 0.45), Glow::Screen);
+    }
+
     /// The lit scene and the floor under it, as seen from there.
     fn draw_scene(&mut self, cx: &mut Cx2d, (from, to, up): Look, projection: Mat4f, size: Vec2d, first: bool) {
         let state = SceneState3D {
@@ -950,7 +1017,7 @@ impl Widget for DuckScene {
         let (look, projection, far) = if self.view == View3d::Head {
             (self.eye_camera(), Mat4f::perspective(EYE_FIELD, aspect, EYE_NEAR, 25.), 0.8)
         } else {
-            let (middle, radius) = (self.middle(), self.camera.radius);
+            let (middle, radius) = (self.middle(), self.distance(aspect));
             ((middle + self.camera.back() * radius, middle, vec3(0., 0., 1.)), Mat4f::perspective(FIELD_OF_VIEW, aspect, 0.02, radius + 18.), radius)
         };
         let (poses, duck) = (*self.poses(), narrow(self.poses()[0].pos));
@@ -966,6 +1033,7 @@ impl Widget for DuckScene {
         self.draw_scene(cx, look, projection, rect.size, true);
         if self.view != View3d::Head {
             self.draw_overlays(cx, (self.camera.radius / rect.size.y as f32).clamp(0.0003, 0.002));
+            self.draw_beam(cx);
         }
         self.draw_list.end(cx);
         cx.end_pass(&self.pass);
@@ -1083,6 +1151,7 @@ mod tests {
         let root = cx.with_vm(|vm| {
             makepad_widgets::script_mod(vm);
             makepad_render::script_mod(vm);
+            holo::script_mod(vm);
             super::script_mod(vm);
             let value = script_eval!(vm, {use mod.widgets.* DuckScene{}});
             WidgetRef::script_from_value(vm, value)

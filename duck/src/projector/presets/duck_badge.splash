@@ -1,0 +1,14 @@
+use mod.model.*
+use mod.fab.*
+// A gear with a duck on it, sizes in mm: a badge to print. Y is up.
+let m = mod.model
+let wheel = m.gear({module: 3mm teeth: 24 thickness: 6mm bore: 0mm})
+let dish = m.cylinder({radius: 28mm height: 4mm at: [0, 3mm, 0]})
+let plate = m.subtract(wheel, dish)
+let body = m.ellipsoid({radii: [14mm 5mm 10mm] at: [-2mm, 2mm, 5mm]})
+let head = m.ellipsoid({radii: [7.5mm 5.5mm 7.5mm] at: [8mm, 2.5mm, -7mm]})
+let beak = m.ellipsoid({radii: [6mm 2.5mm 2.5mm] at: [16mm, 3mm, -6mm]})
+let tail = m.ellipsoid({radii: [6mm 3mm 3mm] at: [-15mm, 2mm, 0mm]})
+let duck = m.blend([body head beak tail], 2mm)
+let badge = m.union(plate, duck)
+object(badge)

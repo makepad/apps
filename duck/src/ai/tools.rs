@@ -9,6 +9,7 @@ use crate::companion::host::Trackers;
 use crate::companion::play_modes::Play;
 use crate::companion::Outcome;
 use crate::link::{kind, SkillRequest};
+use crate::projector::{presets, web, LoopMode, ModelDialect, ProjectorContent, ANSWER_S, HELD};
 use crate::types::{tof_is_usable, DuckSnapshot, DuckSource, Emotion, Motion, Notice, OperatorStop, Stick, UiCmd};
 use fab_microduck::behavior::StopCause;
 use fab_microduck::imu::projected_gravity;
@@ -39,6 +40,11 @@ const BEGINS: f64 = 2. * SETTLE;
 /// How long a picture may take, s, and how long after one the next is taken.
 const LOOK: f64 = 3.;
 const LOOK_EVERY: f64 = 1.5;
+/// How long a slide may take until it is shown or refused, s: longer than the projector's own limit.
+const PROJECT: f64 = ANSWER_S + 5.;
+/// The longest title and caption of a slide, in characters.
+const TITLE_CHARS: usize = 80;
+const CAPTION_CHARS: usize = 300;
 
 /// A call that was read and is within the duck's limits.
 #[derive(Clone, Debug, PartialEq)]
@@ -58,6 +64,8 @@ pub enum ToolCall {
     EmergencyStop,
     Play(Play),
     StopPlaying,
+    Project(ProjectorContent),
+    ClearProjector,
 }
 
 const EMOTIONS: [(&str, Emotion); 6] = [
@@ -68,10 +76,12 @@ const SKILLS: [(&str, SkillRequest); 6] = [
     ("stand_up", SkillRequest::StandUp), ("sit_toggle", SkillRequest::SitToggle), ("ground_pick", SkillRequest::GroundPick),
     ("kick_left", SkillRequest::KickLeft), ("kick_right", SkillRequest::KickRight), ("roulade", SkillRequest::Roulade),
 ];
+const DIALECTS: [(&str, ModelDialect); 2] = [("sandbox", ModelDialect::Sandbox), ("fab", ModelDialect::Fab)];
+const YES_NO: [(&str, bool); 2] = [("true", true), ("false", false)];
 const CALLS: [(&str, Call); 4] = [("quack", Call::Quack), ("chirp", Call::Chirp), ("trill", Call::Trill), ("squawk", Call::Squawk)];
 
 /// Name, description, and the parameters' JSON schema: its properties and which are required.
-const TOOLS: [(&str, &str, &str, &str); 17] = [
+const TOOLS: [(&str, &str, &str, &str); 22] = [
     ("duck_status", "How the duck is now: mode, the policy model it runs, E-STOP, battery, servo temperatures, tilt, and the nearest obstacle ahead.", "", ""),
     ("look_camera", "Takes a picture with the camera in the duck's head and shows it to you.", "", ""),
     ("walk", "Walks at a steady speed for a while, then stops by itself; answers when it has stopped. Speeds left out are 0. A real robot goes slower: at most 0.15, 0.08 and 0.8; the answer tells the speeds used.",
@@ -92,11 +102,35 @@ const TOOLS: [(&str, &str, &str, &str); 17] = [
     ("kick_ball", "Looks for the ball, walks up to it and kicks it. Answers when that is done, or why it is not.", "", ""),
     ("dance_party", "Dances on the spot for half a minute, to the music if the microphone hears some.", "", ""),
     ("stop_playing", "Ends following, coming over, the ball game or the dance at once.", "", ""),
+    ("project_motion", "Shows an animated film on your projector: a story, a diagram that builds up, or a 3D scene that moves. You write it as one Splash document. \
+2D layers are Text, Rect and Ellipse with at: vec2(x, y) from the top left; a value moves with tween(from, to, start_s, end_s, @ease_out). \
+A Scene3D layer holds scene.Mesh and scene.Group3D children; scene.spin(vec3(0, 60, 0)) turns in degrees a second. Lists have no commas between their items, numbers have no quotes. Answers when it is shown, or with the lines that are wrong.",
+        r#""title":{"type":"string"},"splash_code":{"type":"string","description":"the whole document"},"caption":{"type":"string","description":"one short sentence under it"}"#, r#""title","splash_code""#),
+    ("project_model_3d", "Builds a 3D model and shows it on your projector on a turntable that can be turned by hand. Dialect sandbox is for coloured things, animals and toys, in m with Y up: \
+m.box, m.sphere, m.cone, m.torus, m.lathe, each with material, pos and rot as vec3. Dialect fab is for solid parts to print, in mm with Y up: \
+m.box, m.cylinder, m.sphere, m.ellipsoid, m.gear, joined by m.union(a, b), m.subtract(a, b), m.blend([a b], 2mm), and shown by object(part). Answers when it is shown, or with the lines that are wrong.",
+        r#""title":{"type":"string"},"splash_code":{"type":"string","description":"the whole program"},"dialect":{"type":"string","enum":["sandbox","fab"]},"caption":{"type":"string","description":"one short sentence under it"}"#, r#""title","splash_code","dialect""#),
+    ("play_synth", "Plays music or a sound that you write as a Splash score, at most 60 s, and shows its waves on your projector. \
+A Loop plays an instrument by hits, a line of x and . in sixteenths, or by code with play(@c4, {dur: 0.5}) and sleep(beats); a Section names its loops, and the Score its sections. Answers when it plays, or with the lines that are wrong.",
+        r#""title":{"type":"string"},"splash_score":{"type":"string","description":"the whole score"},"to_robot":{"type":"boolean","description":"true: from the robot's own loudspeaker"}"#, r#""title","splash_score""#),
+    ("project_web", "Shows a public web page on your projector.", r#""title":{"type":"string"},"url":{"type":"string","description":"begins with https:// or http://"},"caption":{"type":"string","description":"one short sentence under it"}"#, r#""title","url""#),
+    ("clear_projector", "Ends the film, model, music or page on your projector.", "", ""),
+];
+
+/// Whole programs that work, for the tools that take one.
+const EXAMPLES: [(&str, &[(&str, &str)]); 3] = [
+    ("project_motion", &[("Example", presets::HINT_MOTION)]),
+    ("project_model_3d", &[("Example for sandbox", presets::HINT_SANDBOX), ("Example for fab", presets::HINT_FAB)]),
+    ("play_synth", &[("Example", presets::HINT_SCORE)]),
 ];
 
 pub fn specs() -> Vec<ToolSpec> {
     TOOLS.iter().map(|(name, words, properties, required)| {
-        ToolSpec::new(*name, *words, format!(r#"{{"type":"object","properties":{{{properties}}},"required":[{required}],"additionalProperties":false}}"#))
+        let mut words = String::from(*words);
+        for (what, program) in EXAMPLES.iter().filter(|(of, _)| of == name).flat_map(|(_, programs)| *programs) {
+            words.push_str(&format!("\n{what}:\n{program}"));
+        }
+        ToolSpec::new(*name, words, format!(r#"{{"type":"object","properties":{{{properties}}},"required":[{required}],"additionalProperties":false}}"#))
     }).collect()
 }
 
@@ -117,6 +151,11 @@ impl<'a> Args<'a> {
         self.take(name)?.ok_or_else(|| format!("{name} is missing"))
     }
 
+    /// Words to show, cut to so many characters; none where they are left out.
+    fn words(&mut self, name: &str, most: usize) -> Result<String, String> {
+        Ok(self.take(name)?.unwrap_or_default().trim().chars().take(most).collect())
+    }
+
     /// A JSON number, brought within the limits; 0 where it is left out.
     fn number(&mut self, name: &str, low: f32, high: f32) -> Result<f32, String> {
         let Some(text) = self.take(name)? else { return Ok(0.) };
@@ -126,6 +165,10 @@ impl<'a> Args<'a> {
             _ => return Err(format!("{name} must be a number, not {text:?}")),
         };
         Ok(value.clamp(low.into(), high.into()) as f32)
+    }
+
+    fn title(&mut self) -> Result<String, String> {
+        Ok(self.needed("title")?.trim().chars().take(TITLE_CHARS).collect())
     }
 
     fn one_of<T: Copy>(&mut self, name: &str, all: &[(&str, T)]) -> Result<T, String> {
@@ -184,6 +227,23 @@ impl ToolCall {
             "kick_ball" => Self::Play(Play::KickBall),
             "dance_party" => Self::Play(Play::Dance),
             "stop_playing" => Self::StopPlaying,
+            "project_motion" => Self::Project(ProjectorContent::Motion {
+                title: args.title()?, splash_code: args.needed("splash_code")?.into(), caption: args.words("caption", CAPTION_CHARS)?, duration_s: None, loop_mode: LoopMode::Loop,
+            }),
+            "project_model_3d" => Self::Project(ProjectorContent::Model3d {
+                title: args.title()?, dialect: args.one_of("dialect", &DIALECTS)?, splash_code: args.needed("splash_code")?.into(), caption: args.words("caption", CAPTION_CHARS)?,
+            }),
+            "play_synth" => {
+                let given = args.0.iter().any(|(key, _)| *key == "to_robot");
+                let to_robot = given && args.one_of("to_robot", &YES_NO)?;
+                Self::Project(ProjectorContent::Synth { title: args.title()?, splash_score: args.needed("splash_score")?.into(), caption: String::new(), to_robot })
+            }
+            "project_web" => {
+                let url = args.needed("url")?.trim();
+                web::check_public(url)?;
+                Self::Project(ProjectorContent::Web { title: args.title()?, url: url.into(), caption: args.words("caption", CAPTION_CHARS)?, typed: false })
+            }
+            "clear_projector" => Self::ClearProjector,
             _ => return Err(format!("there is no tool {name:?}")),
         };
         match args.0.first() {
@@ -221,6 +281,11 @@ impl ToolCall {
             Self::Play(Play::KickBall) => 14,
             Self::Play(Play::Dance) => 15,
             Self::StopPlaying => 16,
+            Self::Project(ProjectorContent::Motion { .. }) => 17,
+            Self::Project(ProjectorContent::Model3d { .. }) => 18,
+            Self::Project(ProjectorContent::Synth { .. }) => 19,
+            Self::Project(ProjectorContent::Web { .. }) => 20,
+            Self::ClearProjector => 21,
         }].0
     }
 }
@@ -236,6 +301,9 @@ pub enum Act {
     /// What it has ready to say, at once and over everything else.
     Quick(QuickReply),
     EmergencyStop,
+    /// Show this and tell [`super::Brain::projected`] what came of it.
+    Project(ProjectorContent),
+    ClearProjector,
 }
 
 /// The duck and what surrounds it, as the screen knows them at one moment.
@@ -327,6 +395,9 @@ fn refusal(call: &ToolCall, now: &Now) -> Option<String> {
     let why = match call {
         _ if call.moves() && is_stopped(now) => STOPPED,
         ToolCall::Status | ToolCall::Stop | ToolCall::StopPlaying | ToolCall::EmergencyStop => return None,
+        ToolCall::Project(ProjectorContent::Synth { .. } | ProjectorContent::Web { .. }) if is_stopped(now) => HELD,
+        // The projector is this app's own: it needs neither a robot nor its motors.
+        ToolCall::Project(_) | ToolCall::ClearProjector => return None,
         ToolCall::Say(_) => return now.mute.map(Into::into),
         ToolCall::Look if !now.sees => "the operator has switched your vision off",
         _ if live && !duck.connected => "no robot is connected",
@@ -364,6 +435,8 @@ enum Running {
     /// The companion plays until it says how that ended. One that goes on without the turn counts as
     /// begun at that time.
     Play(Play, f64),
+    /// The slide is being built, until then.
+    Project { until: f64 },
 }
 
 /// Carries out the calls of one turn in their order, one at a time, and keeps their answers.
@@ -501,6 +574,21 @@ impl Runner {
         }
     }
 
+    /// Whether the answer to a slide is awaited.
+    pub fn projects(&self) -> bool {
+        matches!(self.running, Some((_, _, Running::Project { .. })))
+    }
+
+    /// The slide is shown, or this is why not.
+    pub fn projected(&mut self, shown: Result<(), String>) {
+        if let Some((number, name, _)) = self.running.take_if(|(_, _, running)| matches!(running, Running::Project { .. })) {
+            self.replies[number] = Some(match shown {
+                Ok(()) => done(name, vec![]),
+                Err(why) => failed(name, why),
+            });
+        }
+    }
+
     /// Goes on with the calls. Idle, it costs nothing.
     pub fn tick(&mut self, now: &Now, acts: &mut Vec<Act>) {
         loop {
@@ -584,6 +672,14 @@ impl Running {
                 (runner.asked, runner.ended) = (Some(Some(play)), None);
                 return Ok(Self::Play(play, if play.ends_soon() { f64::INFINITY } else { now.at + BEGINS }));
             }
+            ToolCall::Project(content) => {
+                acts.push(Act::Project(content));
+                return Ok(Self::Project { until: now.at + PROJECT });
+            }
+            ToolCall::ClearProjector => {
+                acts.push(Act::ClearProjector);
+                return Err(done(name, vec![]));
+            }
             // These do not wait, see `Runner::call`.
             ToolCall::Stop | ToolCall::StopPlaying | ToolCall::EmergencyStop => return Err(done(name, vec![])),
             ToolCall::Head(head) => (scoped(Motion::Head(head)), vec![("neck_head_pitch_yaw_roll", numbers(&head))]),
@@ -635,6 +731,7 @@ impl Running {
             }
             // `Runner::tick` looks after it.
             Self::Play(..) => None,
+            Self::Project { until } => (now.at > *until).then(|| failed(name, "the projector did not answer")),
             Self::Settle { until, .. } if now.at < *until => None,
             Self::Settle { facts, .. } => Some(match objection(now.duck.notice) {
                 Some(why) => failed(name, why),
@@ -722,6 +819,19 @@ mod tests {
             ("kick_ball", vec![], ToolCall::Play(Play::KickBall)),
             ("dance_party", vec![], ToolCall::Play(Play::Dance)),
             ("stop_playing", vec![], ToolCall::StopPlaying),
+            ("project_motion", vec![("title", " Cube "), ("splash_code", "Motion{\n}"), ("caption", "It turns")], ToolCall::Project(ProjectorContent::Motion {
+                title: "Cube".into(), splash_code: "Motion{\n}".into(), caption: "It turns".into(), duration_s: None, loop_mode: LoopMode::Loop,
+            })),
+            ("project_model_3d", vec![("title", "Cup"), ("splash_code", "object(cup)"), ("dialect", "fab")], ToolCall::Project(ProjectorContent::Model3d {
+                title: "Cup".into(), dialect: ModelDialect::Fab, splash_code: "object(cup)".into(), caption: String::new(),
+            })),
+            ("play_synth", vec![("title", "Beep"), ("splash_score", "Score{}"), ("to_robot", "true")], ToolCall::Project(ProjectorContent::Synth {
+                title: "Beep".into(), splash_score: "Score{}".into(), caption: String::new(), to_robot: true,
+            })),
+            ("project_web", vec![("title", "Ducks"), ("url", "https://example.com"), ("caption", "")], ToolCall::Project(ProjectorContent::Web {
+                title: "Ducks".into(), url: "https://example.com".into(), caption: String::new(), typed: false,
+            })),
+            ("clear_projector", vec![], ToolCall::ClearProjector),
         ];
         let specs = specs();
         assert_eq!(specs.len(), calls.len());
@@ -739,6 +849,78 @@ mod tests {
             }
         }
         assert!(read("fly", &[]).is_err());
+    }
+
+    #[test]
+    fn a_slide_is_answered_once_it_is_shown_or_refused() {
+        let film = [("title", "x"), ("splash_code", "Motion{}")];
+        // Neither a missing robot nor a stop keeps the projector dark, as long as nothing sounds.
+        let duck = DuckSnapshot::new(DuckSource::LiveLink);
+        let at = |at| Now { stopped: true, ..now(at, &duck) };
+        for (shown, words) in [(Ok(()), "\"ok\":true"), (Err("3:7: no such layer".to_string()), "3:7: no such layer")] {
+            let (mut runner, mut acts) = (Runner::default(), vec![]);
+            runner.call("project_motion", &args(&film), &at(0.), &mut acts);
+            runner.call("clear_projector", &[], &at(0.), &mut acts);
+            (0..100).for_each(|i| runner.tick(&at(f64::from(i) * 0.01), &mut acts));
+            assert!(matches!(&acts[..], [Act::Project(ProjectorContent::Motion { .. })]) && runner.projects(), "{acts:?}");
+            assert!(runner.take_replies().is_none());
+            let is_error = shown.is_err();
+            runner.projected(shown);
+            runner.tick(&at(1.1), &mut acts);
+            let replies = runner.take_replies().unwrap();
+            assert!(replies[0].0.contains(words) && replies[0].1 == is_error && !replies[1].1, "{replies:?}");
+            assert_eq!(acts[1..], [Act::ClearProjector]);
+            runner.projected(Ok(()));
+            assert!(runner.take_replies().is_none(), "nobody asks any more");
+        }
+        let (mut runner, mut acts) = (Runner::default(), vec![]);
+        runner.call("project_motion", &args(&film), &at(0.), &mut acts);
+        runner.tick(&at(0.), &mut acts);
+        runner.tick(&at(PROJECT + 1.), &mut acts);
+        assert!(runner.take_replies().unwrap()[0].1, "it never answered");
+    }
+
+    #[test]
+    fn nothing_sounds_while_the_duck_is_stopped() {
+        let duck = DuckSnapshot::new(DuckSource::LiveLink);
+        let calls: [(&str, &[(&str, &str)]); 3] = [
+            ("play_synth", &[("title", "x"), ("splash_score", "x"), ("to_robot", "true")]), ("play_synth", &[("title", "x"), ("splash_score", "x")]),
+            ("project_web", &[("title", "x"), ("url", "https://example.com/")]),
+        ];
+        for (name, arguments) in calls {
+            for stopped in [true, false] {
+                let (mut runner, mut acts) = (Runner::default(), vec![]);
+                let now = Now { stopped, ..now(0., &duck) };
+                runner.call(name, &args(arguments), &now, &mut acts);
+                runner.tick(&now, &mut acts);
+                assert_eq!((acts.is_empty(), runner.projects()), (stopped, !stopped), "{name}: {acts:?}");
+                if stopped {
+                    let replies = runner.take_replies().unwrap();
+                    assert!(replies[0].1 && replies[0].0.contains("E-STOP"), "{replies:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_slide_with_wrong_arguments_never_reaches_the_projector() {
+        for url in ["file:///etc/passwd", "javascript:alert(1)", "data:text/html,x", "http://localhost/", "http://127.0.0.1:8080/", "example.com"] {
+            assert!(read("project_web", &[("title", "x"), ("url", url)]).is_err(), "{url}");
+        }
+        assert!(read("project_model_3d", &[("title", "x"), ("splash_code", "x"), ("dialect", "stl")]).is_err());
+        for to_robot in ["yes", "1", ""] {
+            assert!(read("play_synth", &[("title", "x"), ("splash_score", "x"), ("to_robot", to_robot)]).is_err(), "{to_robot:?}");
+        }
+        let Ok(ToolCall::Project(content)) = read("play_synth", &[("title", &"x".repeat(500)), ("splash_score", "x")]) else { panic!() };
+        assert_eq!((content.title().len(), content), (TITLE_CHARS, ProjectorContent::Synth { title: "x".repeat(TITLE_CHARS), splash_score: "x".into(), caption: String::new(), to_robot: false }));
+    }
+
+    #[test]
+    fn the_examples_that_a_model_reads_are_the_ones_that_were_tried() {
+        let specs = specs();
+        for (name, program) in [("project_motion", presets::HINT_MOTION), ("project_model_3d", presets::HINT_SANDBOX), ("project_model_3d", presets::HINT_FAB), ("play_synth", presets::HINT_SCORE)] {
+            assert!(specs.iter().any(|spec| spec.name == name && spec.description.contains(program)), "{name}");
+        }
     }
 
     #[test]

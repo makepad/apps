@@ -1459,10 +1459,7 @@ impl Link {
                 // Nor for these: a robot without a camera or encoder is well, and what it does object to must stay readable.
                 Message::Refused(kind::REQUEST_CAMERA | kind::REQUEST_VIDEO) => answers.refused = answers.refused.saturating_add(1),
                 // It is asked for single pictures instead.
-                Message::Refused(kind::REQUEST_H264) => {
-                    self.film.may_ask = false;
-                    answers.refused = answers.refused.saturating_add(1);
-                }
+                Message::Refused(kind::REQUEST_H264) => self.film.may_ask = false,
                 Message::Refused(refused) => {
                     self.snapshot.notice = Notice::Refused(refused);
                     if let Some((before, _)) = self.lamps.pop_if(|_| refused == kind::FLASHLIGHT) {
@@ -2765,7 +2762,7 @@ mod tests {
             if let Notice::Refused(of) = notice {
                 tell(&mut link, Message::Refused(of));
             }
-            [kind::REQUEST_CAMERA, kind::REQUEST_VIDEO].into_iter().for_each(|of| tell(&mut link, Message::Refused(of)));
+            [kind::REQUEST_CAMERA, kind::REQUEST_VIDEO, kind::REQUEST_H264].into_iter().for_each(|of| tell(&mut link, Message::Refused(of)));
             let shown = worker.latest();
             assert_eq!((shown.notice, shown.telemetry.limited_by.as_str()), (notice, "out_of_range: head_yaw"));
         }
@@ -2775,7 +2772,7 @@ mod tests {
     fn a_stop_is_taken_back_by_the_operator_wherever_it_is() {
         // Nobody was ever there to tell.
         let (mut worker, ends) = channels(DuckSource::LiveLink);
-        let mut link = Link::new(ends, sync_channel(2).0);
+        let mut link = Link::new(ends, sync_channel(2).0, Arc::default());
         worker.emergency_stop();
         link.take_stop();
         assert_eq!((link.stop, worker.latest().operator_stop), (Stop::Owed, OperatorStop::Unsent));

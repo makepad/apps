@@ -283,7 +283,7 @@ impl GetUp {
 /// What keeps a robot down, if it lies or is without torque for a reason of its own.
 pub fn what_holds(duck: &DuckSnapshot) -> Option<Trouble<'_>> {
     let is_down = duck.mode == DuckMode::EmergencyStop || duck.mode == DuckMode::Limp || duck.fallen;
-    Trouble::of(duck).filter(|trouble| duck.source == DuckSource::LiveLink && duck.connected && is_down && !trouble.is_stop())
+    Trouble::of(duck).filter(|trouble| duck.source == DuckSource::LiveLink && duck.connected && (is_down || trouble.name == "not_off") && !trouble.is_stop())
 }
 
 #[cfg(test)]

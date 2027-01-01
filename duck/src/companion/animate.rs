@@ -113,7 +113,7 @@ impl Rest {
         match self {
             Self::Operator => "paused: you drive",
             Self::Waits => "waiting a moment",
-            Self::Limp => "limp: press Init to let it look around",
+            Self::Limp => "limp: click Get Up to let it stand",
             Self::Rouses => "standing up",
             Self::InHand => "paused: held in a hand",
             Self::Fallen => "getting up",

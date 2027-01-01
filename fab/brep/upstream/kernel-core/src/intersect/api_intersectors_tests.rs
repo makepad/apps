@@ -192,7 +192,7 @@
             let sols = plane
                 .global_curve_intersect(
                     &k,
-                    [Operand::Curve(c), Operand::Surface(&plane)],
+                    [BorrowedOperand::Curve(c), BorrowedOperand::Surface(&plane)],
                     &plane.natural_uv_domain_with_nurb(&k).unwrap(),
                     c,
                     &c.natural_interval(),

@@ -612,7 +612,7 @@ fn map_solve_cache<O: Copy + PartialEq>(
     handle: Option<O>,
     map: impl Fn(EntityRef) -> Result<O>,
 ) -> Result<SurfaceCache<O>> {
-    let mut copy = base.map_handles_with_surface(&map, |entity| {
+    let mut copy = base.map_handles_with_surface(&map, &|entity| {
         // The kept tree uses the face's entity for its own surface. The
         // solver names the surface and its owning face separately.
         if Some(entity) == base.surface_handle() {
@@ -2650,12 +2650,12 @@ fn vertex_face_gap_length(k: &Kernel, b: &mut Brep, v: VertexId, f: FaceId) -> R
 /// Every [`ClassGeometry`] and [`ClassGeometryMut`] method must be forwarded to `inner`
 /// here, including any added later: a trait default would otherwise silently replace the
 /// inner adapter's override.
-struct WithVertexFaceGaps<'g, G, O> {
-    inner: &'g mut G,
+struct WithVertexFaceGaps<'g, O> {
+    inner: &'g mut dyn ClassGeometryMut<O>,
     gaps: Vec<(O, Option<f64>)>,
 }
 
-impl<G: ClassGeometry<O>, O: ClassObject> ClassGeometry<O> for WithVertexFaceGaps<'_, G, O> {
+impl<O: ClassObject> ClassGeometry<O> for WithVertexFaceGaps<'_, O> {
     fn curve(&self, o: O) -> Option<&Curve> {
         self.inner.curve(o)
     }
@@ -2697,7 +2697,7 @@ impl<G: ClassGeometry<O>, O: ClassObject> ClassGeometry<O> for WithVertexFaceGap
     }
 }
 
-impl<G: ClassGeometryMut<O>, O: ClassObject> ClassGeometryMut<O> for WithVertexFaceGaps<'_, G, O> {
+impl<O: ClassObject> ClassGeometryMut<O> for WithVertexFaceGaps<'_, O> {
     fn curve_mut(&mut self, o: O) -> Option<&mut Curve> {
         self.inner.curve_mut(o)
     }
@@ -2821,7 +2821,7 @@ fn sampled_edge_face_gap_below_on_net(
 /// (whose gap cache `GetMaxEdgeFaceGap` fills).
 fn boundary_edge<O: ClassObject>(
     k: &Kernel,
-    objects: &mut impl CurveOnClassifyBrep<O>,
+    objects: &mut dyn CurveOnClassifyBrep<O>,
     face: FaceId,
     edge: EdgeId,
     has_big_gaps: bool,
@@ -2920,16 +2920,16 @@ fn seam_ends(k: &Kernel, b: &Brep, edge: EdgeId, face: FaceId) -> Result<Option<
 /// them (read-only). The UV trim curves the classification makes on the snapshot are
 /// unknown to `inner`; they are carried with the classification
 /// ([`CurveOnClassifyBrep::keeps_made_trim`]).
-pub(crate) struct SnapshotObjects<'g, G> {
-    inner: &'g G,
+pub(crate) struct SnapshotObjects<'g, O: ClassObject> {
+    inner: &'g dyn CurveOnClassifyObjects<O>,
     brep: &'g Brep,
     snapshot: &'g mut Brep,
 }
 
-impl<'g, G> SnapshotObjects<'g, G> {
+impl<'g, O: ClassObject> SnapshotObjects<'g, O> {
     /// `inner` over `brep`, classifying on `snapshot` (a copy of `brep` sharing its
     /// surface caches, [`Brep::clone_sharing_surface_caches`]).
-    pub(crate) fn new(inner: &'g G, brep: &'g Brep, snapshot: &'g mut Brep) -> Self {
+    pub(crate) fn new(inner: &'g dyn CurveOnClassifyObjects<O>, brep: &'g Brep, snapshot: &'g mut Brep) -> Self {
         Self {
             inner,
             brep,
@@ -2956,7 +2956,7 @@ impl<'g, G> SnapshotObjects<'g, G> {
     }
 }
 
-impl<O: ClassObject, G: ClassGeometry<O>> ClassGeometry<O> for SnapshotObjects<'_, G> {
+impl<O: ClassObject> ClassGeometry<O> for SnapshotObjects<'_, O> {
     fn curve(&self, o: O) -> Option<&Curve> {
         self.inner.curve(o)
     }
@@ -3023,8 +3023,8 @@ impl<O: ClassObject, G: ClassGeometry<O>> ClassGeometry<O> for SnapshotObjects<'
     }
 }
 
-impl<O: ClassObject, G: CurveOnClassifyObjects<O>> CurveOnClassifyObjects<O>
-    for SnapshotObjects<'_, G>
+impl<O: ClassObject> CurveOnClassifyObjects<O>
+    for SnapshotObjects<'_, O>
 {
     fn face(&self, f: FaceId) -> O {
         self.inner.face(f)
@@ -3058,7 +3058,7 @@ impl<O: ClassObject, G: CurveOnClassifyObjects<O>> CurveOnClassifyObjects<O>
     }
 }
 
-impl<O: ClassObject, G: ClassGeometry<O>> ClassGeometryMut<O> for SnapshotObjects<'_, G> {
+impl<O: ClassObject> ClassGeometryMut<O> for SnapshotObjects<'_, O> {
     fn curve_mut(&mut self, _o: O) -> Option<&mut Curve> {
         // the classification curve is the caller's (read-only); ClassifyFaceInterval
         // does not edit it
@@ -3072,14 +3072,14 @@ impl<O: ClassObject, G: ClassGeometry<O>> ClassGeometryMut<O> for SnapshotObject
     }
 }
 
-impl<G> FaceBrep for SnapshotObjects<'_, G> {
+impl<O: ClassObject> FaceBrep for SnapshotObjects<'_, O> {
     fn brep(&self) -> &Brep {
         self.snapshot
     }
 }
 
-impl<O: ClassObject, G: CurveOnClassifyObjects<O>> CurveOnClassifyBrep<O>
-    for SnapshotObjects<'_, G>
+impl<O: ClassObject> CurveOnClassifyBrep<O>
+    for SnapshotObjects<'_, O>
 {
     fn brep_mut(&mut self) -> &mut Brep {
         self.snapshot
@@ -3218,7 +3218,7 @@ fn restore_surface_owner(
 /// curves it makes that `objects` cannot resolve are added to `made_trims`.
 fn boundary_loops<O: ClassObject>(
     k: &Kernel,
-    objects: &mut impl CurveOnClassifyBrep<O>,
+    objects: &mut dyn CurveOnClassifyBrep<O>,
     made_trims: &mut Vec<(O, Curve)>,
     face: FaceId,
     cached: bool,
@@ -3312,7 +3312,7 @@ pub fn curve_on_classify<O: ClassObject>(
     k: &Kernel,
     b: &Brep,
     f: FaceId,
-    objects: &impl CurveOnClassifyObjects<O>,
+    objects: &dyn CurveOnClassifyObjects<O>,
     do_point_classify: bool,
     cc: &mut CurveClassification<O>,
     has_big_gaps: bool,
@@ -3339,7 +3339,7 @@ pub fn curve_on_classify<O: ClassObject>(
 /// trees is not wasted on unsupported kinds such as a healer bisector's `CrvOnSurf` or
 /// on 2D UV classifications.
 fn source_curve_supports_boundary_index<O: ClassObject>(
-    objects: &impl CurveOnClassifyObjects<O>,
+    objects: &dyn CurveOnClassifyObjects<O>,
     cc: &CurveClassification<O>,
 ) -> bool {
     let Some(handle) = cc.curve() else {
@@ -3381,7 +3381,7 @@ pub fn curve_on_classify_cached<O: ClassObject>(
     k: &Kernel,
     b: &Brep,
     f: FaceId,
-    objects: &impl CurveOnClassifyObjects<O>,
+    objects: &dyn CurveOnClassifyObjects<O>,
     do_point_classify: bool,
     cc: &mut CurveClassification<O>,
     has_big_gaps: bool,
@@ -3436,7 +3436,7 @@ pub fn curve_on_classify_cached<O: ClassObject>(
 pub fn curve_on_classify_mut<O: ClassObject>(
     k: &Kernel,
     f: FaceId,
-    objects: &mut impl CurveOnClassifyBrep<O>,
+    objects: &mut dyn CurveOnClassifyBrep<O>,
     do_point_classify: bool,
     cc: &mut CurveClassification<O>,
     has_big_gaps: bool,
@@ -3482,7 +3482,7 @@ pub(crate) fn face_has_seam(k: &Kernel, b: &Brep, f: FaceId) -> Option<bool> {
 pub fn curve_on_classify_mut_with_seams<O: ClassObject>(
     k: &Kernel,
     f: FaceId,
-    objects: &mut impl CurveOnClassifyBrep<O>,
+    objects: &mut dyn CurveOnClassifyBrep<O>,
     do_point_classify: bool,
     cc: &mut CurveClassification<O>,
     has_big_gaps: bool,
@@ -3518,7 +3518,7 @@ pub fn curve_on_classify_mut_with_seams<O: ClassObject>(
 pub(crate) fn curve_on_classify_mut_with_seams_and_own_edge<O: ClassObject>(
     k: &Kernel,
     f: FaceId,
-    objects: &mut impl CurveOnClassifyBrep<O>,
+    objects: &mut dyn CurveOnClassifyBrep<O>,
     do_point_classify: bool,
     cc: &mut CurveClassification<O>,
     has_big_gaps: bool,
@@ -3549,7 +3549,7 @@ pub(crate) fn curve_on_classify_mut_with_seams_and_own_edge<O: ClassObject>(
 pub(crate) fn curve_on_classify_mut_with_seams_and_own_edge_and_index<O: ClassObject>(
     k: &Kernel,
     f: FaceId,
-    objects: &mut impl CurveOnClassifyBrep<O>,
+    objects: &mut dyn CurveOnClassifyBrep<O>,
     do_point_classify: bool,
     cc: &mut CurveClassification<O>,
     has_big_gaps: bool,
@@ -3585,7 +3585,7 @@ pub(crate) fn curve_on_classify_mut_with_seams_and_own_edge_and_index<O: ClassOb
 /// Computes `has_big_gaps` vertex/face gaps for `vertices` on `f` under `clear_surface_owner`.
 fn compute_vertex_gaps<O: ClassObject>(
     k: &Kernel,
-    objects: &mut impl CurveOnClassifyBrep<O>,
+    objects: &mut dyn CurveOnClassifyBrep<O>,
     f: FaceId,
     cc: &CurveClassification<O>,
     has_big_gaps: bool,
@@ -3645,7 +3645,7 @@ fn compute_vertex_gaps<O: ClassObject>(
 fn curve_on_classify_body<O: ClassObject>(
     k: &Kernel,
     f: FaceId,
-    objects: &mut impl CurveOnClassifyBrep<O>,
+    objects: &mut dyn CurveOnClassifyBrep<O>,
     do_point_classify: bool,
     cc: &mut CurveClassification<O>,
     has_big_gaps: bool,
@@ -3979,7 +3979,7 @@ fn curve_on_classify_body<O: ClassObject>(
 
 /// The curve of `cc` (`GetCurve()`, which upstream dereferences).
 fn classification_curve<'o, O: ClassObject>(
-    objects: &'o impl CurveOnClassifyObjects<O>,
+    objects: &'o dyn CurveOnClassifyObjects<O>,
     cc: &CurveClassification<O>,
 ) -> Result<&'o Curve> {
     cc.curve()
@@ -4006,7 +4006,7 @@ fn boundary_not_intersected(e: SolidError) -> SolidError {
 /// (see [`WithMadeTrimCurves`]).
 fn intersect_ts_bound<O: ClassObject>(
     k: &Kernel,
-    objects: &mut impl CurveOnClassifyBrep<O>,
+    objects: &mut dyn CurveOnClassifyBrep<O>,
     made_trims: &mut Vec<(O, Curve)>,
     cc: &mut CurveClassification<O>,
     face: FaceId,
@@ -4081,7 +4081,7 @@ fn intersect_ts_bound<O: ClassObject>(
 /// on the face's B-rep.
 fn ts_bound_vertex<O: ClassObject>(
     k: &Kernel,
-    objects: &impl CurveOnClassifyBrep<O>,
+    objects: &dyn CurveOnClassifyBrep<O>,
     made_trims: &[(O, Curve)],
     cc: &mut CurveClassification<O>,
     face: FaceId,
@@ -4112,7 +4112,7 @@ fn ts_bound_vertex<O: ClassObject>(
 /// gaps is refined onto the surfaces (`sm_RefineCCIToSurfaces`).
 fn ts_bound_edgeuse<O: ClassObject>(
     k: &Kernel,
-    objects: &mut impl CurveOnClassifyBrep<O>,
+    objects: &mut dyn CurveOnClassifyBrep<O>,
     made_trims: &[(O, Curve)],
     cc: &mut CurveClassification<O>,
     face: FaceId,
@@ -4150,7 +4150,7 @@ fn ts_bound_edgeuse<O: ClassObject>(
 /// ignored, `SE`) and whose edge tolerance is read when it is visited.
 fn cached_ts_bound<O: ClassObject>(
     k: &Kernel,
-    objects: &mut impl CurveOnClassifyBrep<O>,
+    objects: &mut dyn CurveOnClassifyBrep<O>,
     made_trims: &mut Vec<(O, Curve)>,
     cc: &mut CurveClassification<O>,
     face: FaceId,
@@ -4230,7 +4230,7 @@ fn face_edges(
 /// the face's B-rep.
 fn intersect_edges<O: ClassObject>(
     k: &Kernel,
-    objects: &mut impl CurveOnClassifyBrep<O>,
+    objects: &mut dyn CurveOnClassifyBrep<O>,
     cc: &mut CurveClassification<O>,
     edges: &[EdgeId],
     face: FaceId,
@@ -4299,7 +4299,7 @@ fn intersect_edges<O: ClassObject>(
 #[allow(clippy::too_many_arguments)]
 fn intersect_edges_indexed<O: ClassObject>(
     k: &Kernel,
-    objects: &mut impl CurveOnClassifyBrep<O>,
+    objects: &mut dyn CurveOnClassifyBrep<O>,
     cc: &mut CurveClassification<O>,
     index: &FaceBoundaryIndex,
     cand_ords: &[usize],
@@ -4409,4 +4409,4 @@ fn intersect_edges_indexed<O: ClassObject>(
 #[cfg(test)]
 #[path = "p2_tests.rs"]
 pub(crate) mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0043, T1.

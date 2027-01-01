@@ -2418,9 +2418,9 @@ pub struct SeamCurves {
 /// `SmCurveClassification::GetLoopCrossings(loops, props, &counts,
 /// &props->m_sRawTouchList<dir>, &props->m_sDoneTouchList<dir>)` (status ignored; the
 /// counts are unused).
-fn get_loop_crossings<O: LoopObject, G: ClassGeometry<O>>(
+fn get_loop_crossings<O: LoopObject>(
     k: &Kernel,
-    geometry: &G,
+    geometry: &dyn ClassGeometry<O>,
     class: &CurveClassification<O>,
     loops: &[LoopId],
     props: &mut FaceProps<O>,
@@ -2477,10 +2477,10 @@ fn mark_in_face<O: ClassObject>(c: &mut CurveClassification<O>, face: O) -> Resu
 /// face, the touch lists filled, false seam edge end classifications cleared;
 /// `(classification, crossed, missing, near_miss, curves, boundary_touches)`.
 #[allow(clippy::too_many_arguments)]
-fn classify_seam<O: LoopObject, M: CurveOnClassifyBrep<O>>(
+fn classify_seam<O: LoopObject>(
     k: &Kernel,
     f: FaceId,
-    objects: &mut M,
+    objects: &mut dyn CurveOnClassifyBrep<O>,
     dir: SurfParamType,
     periodic: bool,
     surface_zone_tol_3d: f64,
@@ -2601,11 +2601,11 @@ struct SeamBoundary {
 impl SeamBoundary {
     /// A represented seam is not a crossing of the material boundary. Otherwise,
     /// every edge-use trim on this face must be proved clear of both seam sides.
-    fn excludes<O: LoopObject, M: CurveOnClassifyBrep<O>>(
+    fn excludes<O: LoopObject>(
         &self,
         k: &Kernel,
         f: FaceId,
-        objects: &M,
+        objects: &dyn CurveOnClassifyBrep<O>,
         edge: Option<O>,
     ) -> Result<bool> {
         let Some((b, EntityRef::Edge(e))) = edge.and_then(|e| objects.topology_entity(e)) else {
@@ -2783,11 +2783,11 @@ fn trim_has_constant_coordinate(trim: &Curve, axis: usize, fixed: f64) -> bool {
 
 /// Exact parameter-domain seam geometry. Unsupported definitions provide no
 /// exclusion certificate; the existing crossing classification is retained.
-fn seam_boundary<O: LoopObject, M: CurveOnClassifyBrep<O>>(
+fn seam_boundary<O: LoopObject>(
     k: &Kernel,
     f: FaceId,
     direction: SurfParamType,
-    objects: &M,
+    objects: &dyn CurveOnClassifyBrep<O>,
 ) -> Result<Option<SeamBoundary>> {
     let Some(surface) = objects.classify_surface(f)? else {
         return Ok(None);
@@ -2854,8 +2854,8 @@ fn seam_boundary<O: LoopObject, M: CurveOnClassifyBrep<O>>(
 
 /// Raw coincident touches survive touch-list processing. Apply the same edge
 /// certificate here before requesting relocation of a missing periodic seam.
-fn touches_seam_boundary<O: LoopObject, M: FaceBrep>(
-    objects: &M,
+fn touches_seam_boundary<O: LoopObject>(
+    objects: &dyn FaceBrep,
     class: &CurveClassification<O>,
     touches: &[crate::intersect::curve_class::p1::TouchData<O>],
     excludes: &mut impl FnMut(Option<O>) -> Result<bool>,
@@ -2920,11 +2920,11 @@ fn touches_seam_boundary<O: LoopObject, M: FaceBrep>(
 /// of the periodicity tests, [`FaceProps::set_props_stage2`], the classification
 /// predicates; [`SolidError::Unported`] (module docs).
 #[allow(clippy::too_many_lines)]
-pub fn has_seam_problem<O: LoopObject, M: CurveOnClassifyObjects<O>>(
+pub fn has_seam_problem<O: LoopObject>(
     k: &Kernel,
     b: &Brep,
     f: FaceId,
-    objects: &M,
+    objects: &dyn CurveOnClassifyObjects<O>,
     opts: HasSeamProblemOptions<'_, O>,
 ) -> Result<SeamCheck<O>> {
     has_seam_problem_cached(k, b, f, objects, opts, &mut CurveOnClassifyCache::default())
@@ -2933,11 +2933,11 @@ pub fn has_seam_problem<O: LoopObject, M: CurveOnClassifyObjects<O>>(
 /// Seam checking on the private copy of `b` that `cache` holds (the temporary
 /// classification-copy deviation of `query::face::p2`). Sharing it across U and V
 /// preserves lazy gap writes and sibling invalidations in native query order.
-fn has_seam_problem_cached<O: LoopObject, M: CurveOnClassifyObjects<O>>(
+fn has_seam_problem_cached<O: LoopObject>(
     k: &Kernel,
     b: &Brep,
     f: FaceId,
-    objects: &M,
+    objects: &dyn CurveOnClassifyObjects<O>,
     opts: HasSeamProblemOptions<'_, O>,
     cache: &mut CurveOnClassifyCache,
 ) -> Result<SeamCheck<O>> {
@@ -2958,10 +2958,10 @@ fn has_seam_problem_cached<O: LoopObject, M: CurveOnClassifyObjects<O>>(
 ///
 /// As [`has_seam_problem`].
 #[allow(clippy::too_many_lines)]
-pub fn has_seam_problem_mut<O: LoopObject, M: CurveOnClassifyBrep<O>>(
+pub fn has_seam_problem_mut<O: LoopObject>(
     k: &Kernel,
     f: FaceId,
-    objects: &mut M,
+    objects: &mut dyn CurveOnClassifyBrep<O>,
     opts: HasSeamProblemOptions<'_, O>,
 ) -> Result<SeamCheck<O>> {
     let HasSeamProblemOptions {
@@ -4005,4 +4005,4 @@ fn on_natural_domain_side_cached(
 #[cfg(test)]
 #[path = "p4_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0043, T1.

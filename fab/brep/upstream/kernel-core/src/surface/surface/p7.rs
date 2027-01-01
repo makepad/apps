@@ -3598,6 +3598,9 @@ impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for SpGlobalSolver<'t, '_, O
     fn solver_mut(&mut self) -> &mut GlobalSolver<'t, O> {
         &mut self.base
     }
+    fn as_dyn(&mut self) -> &mut (dyn GlobalSolve<'t, O> + '_) {
+        self
+    }
 
     fn branch_may_contain_answers(&mut self, branch: &Branch) -> Result<bool> {
         self.may_contain_answers(branch)
@@ -3736,6 +3739,9 @@ impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for SsGlobalSolver<'t, '_, O
 
     fn solver_mut(&mut self) -> &mut GlobalSolver<'t, O> {
         &mut self.base
+    }
+    fn as_dyn(&mut self) -> &mut (dyn GlobalSolve<'t, O> + '_) {
+        self
     }
 
     fn branch_may_contain_answers(&mut self, branch: &Branch) -> Result<bool> {
@@ -4313,4 +4319,4 @@ fn cs_normalize_local_solve_status(
 #[cfg(test)]
 #[path = "p7_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0042, T1.

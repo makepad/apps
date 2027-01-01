@@ -669,6 +669,9 @@ impl<'a, O: SolutionObject + 'a> GlobalSolve<'a, O> for CsiGlobalSolver<'a, '_, 
     fn solver_mut(&mut self) -> &mut GlobalSolver<'a, O> {
         &mut self.base
     }
+    fn as_dyn(&mut self) -> &mut (dyn GlobalSolve<'a, O> + '_) {
+        self
+    }
     fn local_solve(&mut self, branch: &Branch) -> Result<bool> {
         let k = self.kernel;
         self.local_solve_branch(k, branch)
@@ -1272,4 +1275,4 @@ impl<'a, O: SolutionObject + 'a> CsiGlobalSolver<'a, '_, O> {
 #[cfg(test)]
 #[path = "p9_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0042, T1.

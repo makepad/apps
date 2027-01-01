@@ -234,6 +234,9 @@
             fn solver_mut(&mut self) -> &mut GlobalSolver<'static, Obj> {
                 &mut self.base
             }
+            fn as_dyn(&mut self) -> &mut (dyn GlobalSolve<'static, Obj> + '_) {
+                self
+            }
 
             fn branch_may_contain_answers(&mut self, _: &Branch) -> Result<bool> {
                 Ok(!self.stop)
@@ -746,6 +749,9 @@
             fn solver_mut(&mut self) -> &mut GlobalSolver<'t, UnitCurve> {
                 &mut self.base
             }
+            fn as_dyn(&mut self) -> &mut (dyn GlobalSolve<'t, UnitCurve> + '_) {
+                self
+            }
 
             fn local_solve(&mut self, branch: &Branch) -> Result<bool> {
                 let leaf_id = branch[1].unwrap();
@@ -910,6 +916,9 @@
             fn solver_mut(&mut self) -> &mut GlobalSolver<'static, Obj> {
                 &mut self.base
             }
+            fn as_dyn(&mut self) -> &mut (dyn GlobalSolve<'static, Obj> + '_) {
+                self
+            }
             fn branch_may_contain_answers(&mut self, _: &Branch) -> Result<bool> {
                 Ok(true)
             }
@@ -974,6 +983,9 @@
 
         fn solver_mut(&mut self) -> &mut GlobalSolver<'static, Obj> {
             &mut self.base
+        }
+        fn as_dyn(&mut self) -> &mut (dyn GlobalSolve<'static, Obj> + '_) {
+            self
         }
 
         fn sorted_run(&mut self) -> Option<&mut Option<SortedRun<Obj>>> {

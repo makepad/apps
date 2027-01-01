@@ -1,0 +1,278 @@
+Solidsync-Patch: 0045 blend-shared-operand
+Crate: upstream/blend
+What: The blend's rail and trim solves use the kernel's `BorrowedOperand` and `NoObject`, and its solver takes the geometry as a trait object.
+Refreshed-At: 0db854caa3cfd1ff76abb815bbcfdec08e13965e
+Why: Follows patches 0043 and 0044: the blend's own handle and adapter types each compiled the solvers again.
+Guard: makepad-csg-brep-blend/lib::trim_geom_keeps_successful_snapping_and_trims_all_geometry; makepad-csg-brep-blend/lib::seam_checks_move_points_by_a_period
+Upstreamable: yes: with 0043 and 0044
+Files: src/blend/fillet_executive/session/ease.rs base=58bc06f0b9ab59fd94c98ba47ee72ed0f88a9c3eb17906b10a033b15b96f1a66 result=dd16a2c8e5e602baf157d385e757847077777b58bd4b4df37e213244385b5df0
+Files: src/blend/fillet_geom/p1.rs base=eeed4d0a8fbe5154f413c32c3cd20f5eb6d55d318ca35eaf3615fa66c173c75b result=eb48b918f5dce513124e51790e6458473291b3db76c6b3e0db295d73ebd682e2
+Files: src/blend/fillet_geom/p2.rs base=f54fd70576fe8db217b24566084d3f02778354c00e09d83a27249c3529db31e6 result=4c9f42cf2845dad4fed6c9308c314da00c8b8bb89be62b5eb06e6f088d9a0993
+Files: src/blend/fillet_solver/p1.rs base=55a11790d4dc2da79f14d1eb1f379f270af710bce621e78d939e9d33c44331de result=593ef54534d02ef37decbc876ee66b7fd5e6ce30f65e4efc6e823cd683bba732
+Files: src/blend/fillet_solver/p3.rs base=9fb443f4ebe2444b7c236d4d5894713bb71fa6a2fe981053596682bdd17b1805 result=a71d90b88e2a178d1a632e3add04d7101691a8d72e2cd047bf53887ca8ed4847
+---
+diff --git a/src/blend/fillet_executive/session/ease.rs b/src/blend/fillet_executive/session/ease.rs
+index 638ecf4..f74d300 100644
+--- a/src/blend/fillet_executive/session/ease.rs
++++ b/src/blend/fillet_executive/session/ease.rs
+@@ -304,7 +304,7 @@ impl SessionObjects<'_> {
+                 let closest = |surf: &Surface, domain: &Extent2d| -> Result<Point2> {
+                     let solutions = surf.global_point_solve(
+                         k,
+-                        Some(SurfaceHandle(surf)),
++                        Some(SurfaceHandle::Surface(surf)),
+                         domain,
+                         SolverOperation::Minimize,
+                         plane_orig,
+diff --git a/src/blend/fillet_geom/p1.rs b/src/blend/fillet_geom/p1.rs
+index 8fb1cfe..ad84f6c 100644
+--- a/src/blend/fillet_geom/p1.rs
++++ b/src/blend/fillet_geom/p1.rs
+@@ -2764,45 +2764,7 @@ impl FilletBrep {
+ /// The solution handles of `SmFilletVertex::CalcCliffRailIntEdge`'s intersection:
+ /// upstream's solutions point at the target curve and the fillet surface, whose
+ /// natural domains the solver reads back (`SmSolution::GetParameterInterval`).
+-#[derive(Clone, Copy)]
+-pub(crate) enum CliffHandle<'a> {
+-    Curve(&'a Curve),
+-    Surface(&'a Surface),
+-}
+-
+-impl PartialEq for CliffHandle<'_> {
+-    fn eq(&self, other: &Self) -> bool {
+-        match (self, other) {
+-            (Self::Curve(a), Self::Curve(b)) => std::ptr::eq(*a, *b),
+-            (Self::Surface(a), Self::Surface(b)) => std::ptr::eq(*a, *b),
+-            _ => false,
+-        }
+-    }
+-}
+-
+-impl SolutionObject for CliffHandle<'_> {
+-    fn kind(&self) -> ObjectKind {
+-        match self {
+-            Self::Curve(_) => ObjectKind::Curve,
+-            Self::Surface(_) => ObjectKind::Surface,
+-        }
+-    }
+-
+-    fn natural_interval(&self) -> Option<Extent1d> {
+-        match self {
+-            Self::Curve(c) => Some(c.natural_interval()),
+-            Self::Surface(_) => None,
+-        }
+-    }
+-
+-    fn natural_uv_domain(&self) -> Option<Extent2d> {
+-        match self {
+-            Self::Curve(_) => None,
+-            // (kernel-free: a lazy analytic answers its NURB-less base's empty domain)
+-            Self::Surface(s) => Some(s.natural_uv_domain_if_built()),
+-        }
+-    }
+-}
++pub(crate) use crate::geom::solution_array::BorrowedOperand as CliffHandle;
+ 
+ /// The surface the point solves of `sm_SurfaceDropPoint` (and so of
+ /// `sm_TwoPntsIntersection`) name: upstream's solutions point at `pSurface`
+@@ -2812,25 +2774,7 @@ impl SolutionObject for CliffHandle<'_> {
+ /// than `1e-4` of that domain's sides, so a seam point dropped onto a closed surface keeps
+ /// exactly the solutions upstream keeps (`sm_TwoPntsIntersection` branches on
+ /// `GetSize() == 2`, SmFilletGeom.cpp:286). Compares by identity, like a pointer.
+-#[derive(Debug, Clone, Copy)]
+-pub struct SurfaceHandle<'a>(pub &'a Surface);
+-
+-impl PartialEq for SurfaceHandle<'_> {
+-    fn eq(&self, other: &Self) -> bool {
+-        std::ptr::eq(self.0, other.0)
+-    }
+-}
+-
+-impl SolutionObject for SurfaceHandle<'_> {
+-    fn kind(&self) -> ObjectKind {
+-        ObjectKind::Surface
+-    }
+-
+-    fn natural_uv_domain(&self) -> Option<Extent2d> {
+-        // (kernel-free: a lazy analytic answers its NURB-less base's empty domain)
+-        Some(self.0.natural_uv_domain_if_built())
+-    }
+-}
++pub use crate::geom::solution_array::BorrowedOperand as SurfaceHandle;
+ 
+ /// The curve object a curve solve's solutions name (upstream the curve itself, `this`
+ /// of `SmCurve::GlobalPointSolve` / `GlobalCurveIntersect`, or the analytic replacement
+@@ -3074,7 +3018,7 @@ pub fn two_pnts_intersection(
+     let Some(solutions) = surface_drop_point(
+         k,
+         surf1,
+-        Some(SurfaceHandle(surf1)),
++        Some(SurfaceHandle::Surface(surf1)),
+         start_pnt,
+         dropping_tol,
+     )?
+@@ -3099,7 +3043,7 @@ pub fn two_pnts_intersection(
+     let Some(solutions) = surface_drop_point(
+         k,
+         surf2,
+-        Some(SurfaceHandle(surf2)),
++        Some(SurfaceHandle::Surface(surf2)),
+         start_pnt,
+         dropping_tol,
+     )?
+@@ -3127,7 +3071,7 @@ pub fn two_pnts_intersection(
+     if let Some(end_pnt) = opt_end_pnt {
+         // Drop end point onto surf1 - watch for closed surfaces
+         let Some(solutions) =
+-            surface_drop_point(k, surf1, Some(SurfaceHandle(surf1)), end_pnt, dropping_tol)?
++            surface_drop_point(k, surf1, Some(SurfaceHandle::Surface(surf1)), end_pnt, dropping_tol)?
+         else {
+             return Ok(None);
+         };
+@@ -3147,7 +3091,7 @@ pub fn two_pnts_intersection(
+ 
+         // Drop end point onto surf2 - watch for closed surfaces
+         let Some(solutions) =
+-            surface_drop_point(k, surf2, Some(SurfaceHandle(surf2)), end_pnt, dropping_tol)?
++            surface_drop_point(k, surf2, Some(SurfaceHandle::Surface(surf2)), end_pnt, dropping_tol)?
+         else {
+             return Ok(None);
+         };
+@@ -5208,7 +5152,7 @@ mod tests {
+         let miss = surface_drop_point(
+             k,
+             &s,
+-            Some(SurfaceHandle(&s)),
++            Some(SurfaceHandle::Surface(&s)),
+             Point3::new(1.0, 1.0, 5.0),
+             1e-3,
+         )
+@@ -5217,7 +5161,7 @@ mod tests {
+         let hit = surface_drop_point(
+             k,
+             &s,
+-            Some(SurfaceHandle(&s)),
++            Some(SurfaceHandle::Surface(&s)),
+             Point3::new(0.0, 0.0, 0.0),
+             1e-3,
+         )
+@@ -5259,7 +5203,7 @@ mod tests {
+                 let hit = surface_drop_point(
+                     &k,
+                     surf,
+-                    Some(SurfaceHandle(surf)),
++                    Some(SurfaceHandle::Surface(surf)),
+                     Point3::new(0.0, 0.0, 0.0),
+                     1e-3,
+                 )
+diff --git a/src/blend/fillet_geom/p2.rs b/src/blend/fillet_geom/p2.rs
+index 56671d9..1a4e133 100644
+--- a/src/blend/fillet_geom/p2.rs
++++ b/src/blend/fillet_geom/p2.rs
+@@ -256,7 +256,7 @@ use crate::topology::edgeuse::p3::{
+ use crate::topology::face::p2 as face2;
+ use crate::topology::vertex;
+ use crate::topology::vertexuse as vertexuse_unit;
+-use crate::topology::{edge, Brep, EdgeId, EdgeuseId, FaceId, ObjectHandle, VertexId, VertexuseId};
++use crate::topology::{edge, Brep, EdgeId, EdgeuseId, FaceId, VertexId, VertexuseId};
+ 
+ use super::p1::{
+     adjust_uv_on_seam, create_cubic_rail_rail_interpolant, evaluate_mate,
+@@ -942,7 +942,7 @@ fn foot_within(
+         p,
+         tol,
+         SolutionRequested::Single,
+-        &GlobalPointSolveOptions::<ObjectHandle>::default(),
++        &GlobalPointSolveOptions::<NoObject>::default(),
+     )?;
+     let [sol] = sols.as_slice() else {
+         return Ok(None);
+@@ -1694,7 +1694,7 @@ fn corner_section_on_side_edge(
+         contact.point,
+         ops.solver().approx_tol_3d,
+         SolutionRequested::Single,
+-        &GlobalPointSolveOptions::<ObjectHandle>::default(),
++        &GlobalPointSolveOptions::<NoObject>::default(),
+     )?;
+     if sols.len() != 1 {
+         return Ok(None);
+@@ -6146,7 +6146,7 @@ impl FilletBrep {
+             // before the `!= 1` count below
+             let solutions = surf.global_point_solve(
+                 k,
+-                Some(SurfaceHandle(&surf)),
++                Some(SurfaceHandle::Surface(&surf)),
+                 domain,
+                 SolverOperation::Minimize,
+                 plane_orig,
+diff --git a/src/blend/fillet_solver/p1.rs b/src/blend/fillet_solver/p1.rs
+index 90d49b8..bd6c11a 100644
+--- a/src/blend/fillet_solver/p1.rs
++++ b/src/blend/fillet_solver/p1.rs
+@@ -2020,7 +2020,7 @@ impl FilletSolver {
+         &mut self,
+         k: &Kernel,
+         pseudo: &mut FilletBrep,
+-        geometry: &impl ClassGeometry<EntityRef>,
++        geometry: &dyn ClassGeometry<EntityRef>,
+         fillet_geom_index: usize,
+         trim_type: i32,
+         ivls1: &[Extent1d],
+@@ -2058,7 +2058,7 @@ impl FilletSolver {
+         &mut self,
+         k: &Kernel,
+         pseudo: &mut FilletBrep,
+-        geometry: &impl ClassGeometry<FilletClassObject>,
++        geometry: &dyn ClassGeometry<FilletClassObject>,
+         fillet_geom_index: usize,
+         trim_type: i32,
+         ivls1: &[Extent1d],
+@@ -2120,7 +2120,7 @@ impl FilletSolver {
+         &mut self,
+         k: &Kernel,
+         pseudo: &mut FilletBrep,
+-        geometry: &impl ClassGeometry<FilletClassObject>,
++        geometry: &dyn ClassGeometry<FilletClassObject>,
+         fillet_geom_index: usize,
+         trim_type: i32,
+         ivls1: &[Extent1d],
+diff --git a/src/blend/fillet_solver/p3.rs b/src/blend/fillet_solver/p3.rs
+index cb122e3..4a01eb9 100644
+--- a/src/blend/fillet_solver/p3.rs
++++ b/src/blend/fillet_solver/p3.rs
+@@ -967,7 +967,7 @@ impl FilletSolver {
+         &mut self,
+         k: &Kernel,
+         fillets: &mut FilletBrep,
+-        geometry: &impl ClassGeometry<EntityRef>,
++        geometry: &dyn ClassGeometry<EntityRef>,
+         fillet_geom_index: usize,
+         trim_type: BoundaryTrimmingType,
+         bases: [&Brep; 2],
+@@ -994,7 +994,7 @@ impl FilletSolver {
+         &mut self,
+         k: &Kernel,
+         fillets: &mut FilletBrep,
+-        geometry: &impl ClassGeometry<FilletClassObject>,
++        geometry: &dyn ClassGeometry<FilletClassObject>,
+         fillet_geom_index: usize,
+         trim_type: BoundaryTrimmingType,
+         bases: [&Brep; 2],
+@@ -1013,7 +1013,7 @@ impl FilletSolver {
+         &mut self,
+         k: &Kernel,
+         fillets: &mut FilletBrep,
+-        geometry: &impl ClassGeometry<FilletClassObject>,
++        geometry: &dyn ClassGeometry<FilletClassObject>,
+         fillet_geom_index: usize,
+         trim_type: BoundaryTrimmingType,
+         bases: [&Brep; 2],
+@@ -1150,7 +1150,7 @@ impl FilletSolver {
+ 
+ /// `pCC->GetCurve()`, dereferenced.
+ fn class_curve<'g>(
+-    geometry: &'g impl ClassGeometry<FilletClassObject>,
++    geometry: &'g dyn ClassGeometry<FilletClassObject>,
+     cc: &CurveClassification<FilletClassObject>,
+ ) -> Result<&'g Curve> {
+     cc.curve()

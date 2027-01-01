@@ -95,7 +95,7 @@ struct RunEnds<O> {
 /// Those of the curves' evaluations, of the topology reads and of the insertion.
 pub(crate) fn settle_runs<O: ClassObject>(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     cc: &mut CurveClassification<O>,
     source: &Curve,
     edge: &BoundaryEdge<O>,
@@ -147,7 +147,7 @@ pub(crate) fn settle_runs<O: ClassObject>(
 /// Those of the curves' evaluations and of the topology reads.
 fn run_ends<O: ClassObject>(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     cc: &CurveClassification<O>,
     source: &Curve,
     source_zone: f64,
@@ -214,3 +214,4 @@ fn run_ends<O: ClassObject>(
     }
     Ok(ends)
 }
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0043.

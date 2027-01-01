@@ -100,7 +100,6 @@ use crate::surface::surface::p2::{drop_vectors, SurfaceKind};
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p7::{approx_derivative_lengths, drop_vectors_at};
 use crate::surface::surface::Surface;
-use crate::topology::ObjectHandle;
 
 use super::boundary_moves::{fix_boundary_curves_bounded, MoveBound};
 use super::knot_lines::KnotLines;
@@ -398,7 +397,7 @@ fn local_point_solve(
     point: Point3,
     guess: Point2,
 ) -> Result<(bool, Point2)> {
-    let r = surface.local_point_solve::<ObjectHandle>(
+    let r = surface.local_point_solve::<NoObject>(
         k,
         uv_domain,
         SolverOperation::Minimize,
@@ -1725,4 +1724,4 @@ pub(crate) fn add_span_with_policy(
 #[cfg(test)]
 #[path = "p2_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0044, T1.

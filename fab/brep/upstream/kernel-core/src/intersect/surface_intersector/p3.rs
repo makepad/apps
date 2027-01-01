@@ -141,6 +141,7 @@ use crate::surface::surface::{Surface, SurfaceKind};
 use crate::surface::surface_cache::face_context::FaceQueries;
 use crate::surface::surface_cache::p1::{read_caches, CacheReader, SurfaceCacheState};
 use crate::surface::surface_cache::{SolveModes, SurfaceCache};
+use crate::surface::surface::p4::NoObject;
 use crate::topology::ObjectHandle;
 use std::sync::Arc;
 
@@ -2817,7 +2818,7 @@ impl SurfaceIntersector<'_> {
         // Invert on each regular surface separately. The STEP generator inverse loses
         // accuracy near its circle's extrema, even for points exactly on the arch.
         for ((s, domain), uv) in surfaces.into_iter().zip(self.uv_domains).zip(&mut uvs) {
-            let solve = self.surface(s).local_point_solve_0::<ObjectHandle>(
+            let solve = self.surface(s).local_point_solve_0::<NoObject>(
                 k,
                 &domain,
                 SolverOperation::Intersect,
@@ -3122,7 +3123,7 @@ impl SurfaceIntersector<'_> {
         let root = p_star + e_x * x + e_y * y + e_z * z;
         let mut uvs = guess;
         for ((s, domain), uv) in surfaces.into_iter().zip(self.uv_domains).zip(&mut uvs) {
-            let solve = self.surface(s).local_point_solve_0::<ObjectHandle>(
+            let solve = self.surface(s).local_point_solve_0::<NoObject>(
                 k,
                 &domain,
                 SolverOperation::Intersect,
@@ -5198,4 +5199,4 @@ fn distance_to_chord(p: Vec3, a: Vec3, b: Vec3, clamp: bool) -> Option<f64> {
 #[cfg(test)]
 #[path = "p3_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, patch 0044, T1.

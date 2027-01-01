@@ -621,7 +621,7 @@ fn defect(operation: &'static str, why: &'static str, status: i32) -> SolidError
 
 /// The edge of the operation's input behind the handle `h`, where it names one (error
 /// context only).
-fn input_edge<O>(geometry: &impl ClassGeometry<O>, h: O) -> Option<EdgeId> {
+fn input_edge<O>(geometry: &dyn ClassGeometry<O>, h: O) -> Option<EdgeId> {
     match geometry.topology_entity(h) {
         Some((_, EntityRef::Edge(e))) => Some(e),
         _ => None,
@@ -632,7 +632,7 @@ fn input_edge<O>(geometry: &impl ClassGeometry<O>, h: O) -> Option<EdgeId> {
 /// `SM_ERR_NULL_POINTER`): [`OffsetFailure::FaceHasNoSurface`] at the face, where the handle
 /// names one ([`OffsetFailure::UnnamedFaceHasNoSurface`] where it does not).
 #[track_caller]
-fn face_without_surface<O>(geometry: &impl ClassGeometry<O>, h: O) -> SolidError {
+fn face_without_surface<O>(geometry: &dyn ClassGeometry<O>, h: O) -> SolidError {
     let cause = match geometry.topology_entity(h) {
         Some((_, EntityRef::Face(face))) => OffsetFailure::FaceHasNoSurface { face },
         _ => OffsetFailure::UnnamedFaceHasNoSurface,
@@ -1790,7 +1790,7 @@ fn surface_global_curve_intersect<O: ClassObject + SolutionObject>(
 /// curves stay owned here rather than being inserted into the caller's store.
 fn offset_surface_rail<O: ClassObject>(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     surface: O,
     uv_curve: Curve,
     signed_distance: f64,
@@ -1859,7 +1859,7 @@ fn circular_cross_section_surface(
 /// methods dispatch on its real kind (a line, a conic or a B-spline), as the virtual
 /// calls through the `SmBSplineCurve *` do upstream.
 fn b_spline_kind_of<O: ClassObject>(
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     h: O,
 ) -> Result<Option<&Curve>> {
     let c = curve_of(geometry, h)?;
@@ -1888,7 +1888,7 @@ fn is_b_spline_kind(c: &Curve) -> bool {
 /// The B-spline data of the curve behind `h` as a plain B-spline curve
 /// ([`b_spline_part`]): `None` when it is not an `SmBSplineCurve` kind.
 fn b_spline_of<O: ClassObject>(
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     h: O,
 ) -> Result<Option<BSplineCurve>> {
     b_spline_part(curve_of(geometry, h)?)
@@ -2023,7 +2023,7 @@ fn b_spline_part_mut(c: &mut Curve) -> Result<Option<&mut BSplineCurve>> {
 }
 
 /// The curve behind `h` (a dereference upstream).
-fn curve_of<O: ClassObject>(geometry: &impl ClassGeometry<O>, h: O) -> Result<&Curve> {
+fn curve_of<O: ClassObject>(geometry: &(impl ClassGeometry<O> + ?Sized), h: O) -> Result<&Curve> {
     geometry
         .curve(h)
         .ok_or(dangling("curve handle cannot be resolved"))
@@ -2359,7 +2359,7 @@ fn drop_is_loose(max_drop_to_surf: f64, meet_tol: f64) -> bool {
 }
 
 /// The surface behind `h` (a dereference upstream).
-fn surface_of<O: ClassObject>(geometry: &impl ClassGeometry<O>, h: O) -> Result<&Surface> {
+fn surface_of<O: ClassObject>(geometry: &(impl ClassGeometry<O> + ?Sized), h: O) -> Result<&Surface> {
     geometry
         .surface(h)
         .ok_or(dangling("surface handle cannot be resolved"))
@@ -12905,4 +12905,4 @@ fn runs_round_same_side<O: ClassObject + SolutionObject>(
 #[cfg(test)]
 #[path = "offset_geometry_creation_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0040, T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0040, patch 0046, T1.

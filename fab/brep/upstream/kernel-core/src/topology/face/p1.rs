@@ -427,7 +427,7 @@ fn uv_trim_curve_in(k: &Kernel, b: &mut QueryTopology<'_>, eu: EdgeuseId) -> Res
 /// `rCrvClass.IsCrossedByEdge()`: upstream returns a plain boolean, so a failure other
 /// than [`SolidError::Unported`] reads as `FALSE`.
 fn is_crossed_by_edge<O: LoopObject>(
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     c: &CurveClassification<O>,
 ) -> Result<bool> {
     Ok(ignored(c.is_crossed_by_edge(geometry))?.unwrap_or(false))
@@ -439,7 +439,7 @@ fn is_crossed_by_edge<O: LoopObject>(
 fn has_near_misses<O: LoopObject>(
     k: &Kernel,
     c: &CurveClassification<O>,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
 ) -> Result<bool> {
     match c.has_near_misses(k, geometry, false) {
         Ok(v) => Ok(v),
@@ -4193,4 +4193,4 @@ mod swap_refused_tests;
 #[cfg(test)]
 #[path = "p1__seam_completion_fault_tests.rs"]
 mod seam_completion_fault_tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0043, T1.

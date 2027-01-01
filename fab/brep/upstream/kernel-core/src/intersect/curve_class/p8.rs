@@ -86,14 +86,14 @@ const OP: &str = "intersect::curve_class::p8";
 /// The caller's geometry plus the temporary boundaries of one p8 call: native keeps
 /// every temporary alive (and resolvable through the end objects that insertion
 /// records) until the member returns.
-struct WithTemporaries<'a, G, O> {
-    inner: &'a G,
+struct WithTemporaries<'a, O> {
+    inner: &'a dyn ClassGeometry<O>,
     curves: Vec<(O, &'a Curve)>,
     surfaces: Vec<(O, &'a Surface)>,
 }
 
-impl<'a, G: ClassGeometry<O>, O: ClassObject> WithTemporaries<'a, G, O> {
-    fn curves(inner: &'a G, curves: &'a [Curve]) -> Self {
+impl<'a, O: ClassObject> WithTemporaries<'a, O> {
+    fn curves(inner: &'a dyn ClassGeometry<O>, curves: &'a [Curve]) -> Self {
         Self {
             inner,
             curves: curves
@@ -104,7 +104,7 @@ impl<'a, G: ClassGeometry<O>, O: ClassObject> WithTemporaries<'a, G, O> {
             surfaces: Vec::new(),
         }
     }
-    fn surfaces(inner: &'a G, surfaces: &'a [Surface]) -> Self {
+    fn surfaces(inner: &'a dyn ClassGeometry<O>, surfaces: &'a [Surface]) -> Self {
         Self {
             inner,
             curves: Vec::new(),
@@ -117,7 +117,7 @@ impl<'a, G: ClassGeometry<O>, O: ClassObject> WithTemporaries<'a, G, O> {
     }
 }
 
-impl<G: ClassGeometry<O>, O: ClassObject> ClassGeometry<O> for WithTemporaries<'_, G, O> {
+impl<O: ClassObject> ClassGeometry<O> for WithTemporaries<'_, O> {
     fn curve(&self, o: O) -> Option<&Curve> {
         match self.curves.iter().find(|(h, _)| *h == o) {
             Some((_, c)) => Some(*c),
@@ -164,7 +164,7 @@ impl<G: ClassGeometry<O>, O: ClassObject> ClassGeometry<O> for WithTemporaries<'
 /// updated in place as native (short ranges collapse to points).
 fn insert_solutions<O: ClassObject>(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     cc: &mut CurveClassification<O>,
     solutions: &mut [Solution<BoundaryObject>],
     index: usize,
@@ -350,7 +350,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn intersect_natural_bounds(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         surface: &Surface,
         surface_handle: O,
     ) -> Result<()> {
@@ -363,7 +363,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn intersect_natural_uv_bounds(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         surface: &Surface,
         surface_handle: O,
     ) -> Result<()> {
@@ -374,7 +374,7 @@ impl<O: ClassObject> CurveClassification<O> {
     fn natural_bounds(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         surface: &Surface,
         handle: O,
         uv: bool,
@@ -574,7 +574,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn intersect_uv_discontinuities(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         surface: &Surface,
         surface_handle: O,
     ) -> Result<()> {
@@ -587,7 +587,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn intersect_3d_discontinuities(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         surface: &Surface,
         surface_handle: O,
     ) -> Result<()> {
@@ -598,7 +598,7 @@ impl<O: ClassObject> CurveClassification<O> {
     fn surface_discontinuities(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         surface: &Surface,
         handle: O,
         uv: bool,
@@ -770,7 +770,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn intersect_volume_discontinuities(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         volume: &Volume,
         handle: O,
         in_param_space: bool,
@@ -803,7 +803,7 @@ impl<O: ClassObject> CurveClassification<O> {
     fn intersect_volume_discontinuity_report(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         curve: &Curve,
         volume: &Volume,
         d: &Discontinuities3d,
@@ -988,7 +988,7 @@ impl<O: ClassObject> CurveClassification<O> {
     fn boundary_interval(
         &self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         t: f64,
         obj_tol: f64,
     ) -> Result<FoundInterval> {
@@ -1051,7 +1051,7 @@ impl<O: ClassObject> CurveClassification<O> {
     fn classify_crossing(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         t: f64,
         obj_tol: f64,
         tol: f64,
@@ -1252,4 +1252,4 @@ pub fn volume_discontinuity_intervals(
 #[cfg(test)]
 #[path = "p8_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, patch 0043, T1.

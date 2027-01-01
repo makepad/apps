@@ -399,7 +399,7 @@
         let miss = surface_drop_point(
             k,
             &s,
-            Some(SurfaceHandle(&s)),
+            Some(SurfaceHandle::Surface(&s)),
             Point3::new(1.0, 1.0, 5.0),
             1e-3,
         )
@@ -408,7 +408,7 @@
         let hit = surface_drop_point(
             k,
             &s,
-            Some(SurfaceHandle(&s)),
+            Some(SurfaceHandle::Surface(&s)),
             Point3::new(0.0, 0.0, 0.0),
             1e-3,
         )
@@ -450,7 +450,7 @@
                 let hit = surface_drop_point(
                     &k,
                     surf,
-                    Some(SurfaceHandle(surf)),
+                    Some(SurfaceHandle::Surface(surf)),
                     Point3::new(0.0, 0.0, 0.0),
                     1e-3,
                 )

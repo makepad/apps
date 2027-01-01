@@ -6048,7 +6048,7 @@ pub fn test_and_imprint_face<O: ClassObject + SolutionObject + Ord>(
 /// A missing or stale UV curve leaves projection to `MakeEdgeInFace`.
 fn copy_intersection_edge_curves<O: ClassObject>(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     cc: &CurveClassification<O>,
 ) -> Result<(Curve, Option<Curve>)> {
     let curve_3d = cc.curve().ok_or(dangling("classification without curve"))?;
@@ -6451,4 +6451,4 @@ impl Relations {
 #[cfg(test)]
 #[path = "p1_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0043, T1.

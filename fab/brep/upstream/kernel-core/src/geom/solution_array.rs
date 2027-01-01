@@ -641,6 +641,52 @@ impl SolutionObject for OperandObject {
     }
 }
 
+/// A borrowed operand of a solve: upstream's solutions point at the curve and the
+/// surface themselves, and `SmSolution::GetParameterInterval` reads the natural interval
+/// or domain back when it is asked, as they are then. Compares by identity, like a
+/// pointer.
+#[derive(Debug, Clone, Copy)]
+pub enum BorrowedOperand<'a> {
+    /// A curve operand.
+    Curve(&'a crate::curve::curve::Curve),
+    /// A surface operand.
+    Surface(&'a crate::surface::surface::Surface),
+}
+
+impl PartialEq for BorrowedOperand<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Curve(a), Self::Curve(b)) => core::ptr::eq(*a, *b),
+            (Self::Surface(a), Self::Surface(b)) => core::ptr::eq(*a, *b),
+            _ => false,
+        }
+    }
+}
+
+impl SolutionObject for BorrowedOperand<'_> {
+    fn kind(&self) -> ObjectKind {
+        match self {
+            Self::Curve(_) => ObjectKind::Curve,
+            Self::Surface(_) => ObjectKind::Surface,
+        }
+    }
+
+    fn natural_interval(&self) -> Option<Extent1d> {
+        match self {
+            Self::Curve(c) => Some(c.natural_interval()),
+            Self::Surface(_) => None,
+        }
+    }
+
+    fn natural_uv_domain(&self) -> Option<crate::geom::extent2d::Extent2d> {
+        match self {
+            Self::Curve(_) => None,
+            // (kernel-free: a lazy analytic answers its NURB-less base's empty domain)
+            Self::Surface(s) => Some(s.natural_uv_domain_if_built()),
+        }
+    }
+}
+
 /// One point of a solution space (`SmSolutionEnd`): a solution value (typically
 /// a distance) and the parameters of the objects at that point, concatenated in
 /// object order (a curve takes one, a surface two, ...).
@@ -2171,4 +2217,4 @@ fn bad_index(operation: &'static str) -> SolidError {
 #[cfg(test)]
 #[path = "solution_array_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, patch 0044, T1.

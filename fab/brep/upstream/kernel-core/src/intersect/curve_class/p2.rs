@@ -201,7 +201,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn assign_from(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         other: &Self,
     ) -> Result<()> {
         self.native_material_face = None;
@@ -276,7 +276,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn point_obj_zone_tol_3d(
         &self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         index: usize,
     ) -> Result<f64> {
         let (point_class, _) = self.point_class_by_index(index)?;
@@ -296,7 +296,7 @@ impl<O: ClassObject> CurveClassification<O> {
     /// B-rep (`SmBrep::IsLiveTopologyMember`, unit `topology.brep_p1`).
     pub fn has_dead_topology_point_object(
         &self,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         brep: Option<&Brep>,
     ) -> Result<bool> {
         let Some(brep) = brep else {
@@ -340,7 +340,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn classify_crv_loc_by_index(
         &self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         index: usize,
     ) -> Result<(Point3, f64)> {
         let (point_class, param) = self.point_class_by_index(index)?;
@@ -579,7 +579,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn update_point_class(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         index: usize,
         new_values: &PointClassification<O>,
     ) -> Result<()> {
@@ -610,7 +610,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn edit_interval_min(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         index: usize,
         new_param: f64,
         collapse_degen_intervals: bool,
@@ -678,7 +678,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn edit_interval_max(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         index: usize,
         new_param: f64,
         collapse_degen_intervals: bool,
@@ -737,7 +737,7 @@ impl<O: ClassObject> CurveClassification<O> {
     fn neighbour_tol(
         &self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         neighbour: usize,
     ) -> Result<f64> {
         let curve = self.curve_geometry(geometry)?;
@@ -769,7 +769,7 @@ impl<O: ClassObject> CurveClassification<O> {
     fn collapse_if_degenerate(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         index: usize,
         ivl: &CurveInterval<O>,
         collapse: bool,
@@ -805,7 +805,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn interval_min_uv(
         &self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         index: usize,
         uv: Point2,
     ) -> Result<Point2> {
@@ -822,7 +822,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn interval_max_uv(
         &self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         index: usize,
         uv: Point2,
     ) -> Result<Point2> {
@@ -834,7 +834,7 @@ impl<O: ClassObject> CurveClassification<O> {
     fn interval_uv_at(
         &self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         param: f64,
         uv: Point2,
     ) -> Result<Point2> {
@@ -960,7 +960,7 @@ pub fn refine_cci_to_surfaces<O: ClassObject, S: Copy>(
 /// without one (upstream dereferences them).
 pub fn refine_cci_to_surfaces_in<O: ClassObject, S: Copy>(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     classification: &CurveClassification<O>,
     solution: &Solution<S>,
     edge: O,
@@ -1006,9 +1006,9 @@ pub fn refine_cci_to_surfaces_in<O: ClassObject, S: Copy>(
 /// classification curve or the edge mutably, or the edge's Boolean mate lies in another
 /// B-rep; [`SolidError::InvalidInput`] where upstream reads past its surface or UV point
 /// lists (a failed gap measurement leaves a short UV point list).
-pub fn refine_cci_to_surfaces_mut<O: ClassObject, G: ClassGeometryMut<O>, S: Copy>(
+pub fn refine_cci_to_surfaces_mut<O: ClassObject, S: Copy>(
     k: &Kernel,
-    geometry: &mut G,
+    geometry: &mut dyn ClassGeometryMut<O>,
     classification: &mut CurveClassification<O>,
     solution: &mut Solution<S>,
     edge: O,
@@ -1075,7 +1075,7 @@ struct LargeGap {
 /// large.
 fn refine_head<O: ClassObject, S: Copy>(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     classification: &CurveClassification<O>,
     solution: &Solution<S>,
     edge: O,
@@ -1264,7 +1264,7 @@ fn refine_on_pair(
 
 /// The B-rep edge behind `edge` (`SmEdge::GetInterval` and the like).
 fn tail_edge_interval<O: ClassObject>(
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     edge: O,
 ) -> Result<Extent1d> {
     let (b, e) = super::p7::edge_of(geometry, edge, "SmEdge::GetInterval")?;
@@ -1272,7 +1272,7 @@ fn tail_edge_interval<O: ClassObject>(
 }
 
 /// `pEdge->GetCurve()`, copied.
-fn tail_edge_curve<O: ClassObject>(geometry: &impl ClassGeometry<O>, edge: O) -> Result<Curve> {
+fn tail_edge_curve<O: ClassObject>(geometry: &dyn ClassGeometry<O>, edge: O) -> Result<Curve> {
     Ok(super::p3::edge_curve(geometry, edge)?
         .ok_or(SolidError::invalid_input(OP_REFINE, "edge without a curve"))?
         .clone())
@@ -1311,9 +1311,9 @@ struct Modified {
 /// [`apply_point_solution_in`](super::p1::apply_point_solution_in). The status is
 /// ignored upstream; a failure leaves the out-params as its entry reset them.
 #[allow(clippy::too_many_arguments)]
-fn tail_apply<O: ClassObject, G: ClassGeometryMut<O>, S: Copy>(
+fn tail_apply<O: ClassObject, S: Copy>(
     k: &Kernel,
-    geometry: &mut G,
+    geometry: &mut dyn ClassGeometryMut<O>,
     classification: &CurveClassification<O>,
     with_curve: bool,
     edge: Option<O>,
@@ -1405,8 +1405,8 @@ fn tail_apply<O: ClassObject, G: ClassGeometryMut<O>, S: Copy>(
 /// read again, the classification curve is marked not current when it changed, and
 /// every edge use's UV trim curve is dropped when an edge curve changed
 /// (`SetUVTrimCurve(NULL, 0.0, TRUE)`; the local list loses every UV curve).
-fn tail_after_apply<O: ClassObject, G: ClassGeometryMut<O>>(
-    geometry: &mut G,
+fn tail_after_apply<O: ClassObject>(
+    geometry: &mut dyn ClassGeometryMut<O>,
     classification: &mut CurveClassification<O>,
     edge: O,
     modified: Modified,
@@ -1483,8 +1483,8 @@ trait LargeGapSite {
 }
 
 /// The caller of [`refine_large_gap`].
-struct GapSite<'a, O, G, S> {
-    geometry: &'a mut G,
+struct GapSite<'a, O, S> {
+    geometry: &'a mut dyn ClassGeometryMut<O>,
     classification: &'a mut CurveClassification<O>,
     solution: &'a mut Solution<S>,
     edge: O,
@@ -1492,7 +1492,7 @@ struct GapSite<'a, O, G, S> {
     emate: Option<O>,
 }
 
-impl<O: ClassObject, G: ClassGeometryMut<O>, S: Copy> LargeGapSite for GapSite<'_, O, G, S> {
+impl<O: ClassObject, S: Copy> LargeGapSite for GapSite<'_, O, S> {
     fn src_curve(&self) -> Result<Curve> {
         Ok(self.classification.curve_geometry(&*self.geometry)?.clone())
     }
@@ -2227,4 +2227,4 @@ fn set_uv(points: &mut [Point2], i: usize, uv: Point2) -> Result<()> {
 #[cfg(test)]
 #[path = "p2_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0036, T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0036, patch 0043, T1.

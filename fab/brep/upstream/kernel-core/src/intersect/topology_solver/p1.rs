@@ -957,6 +957,9 @@ impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for TopologySolver<'t, '_, O
     fn solver_mut(&mut self) -> &mut GlobalSolver<'t, O> {
         &mut self.base
     }
+    fn as_dyn(&mut self) -> &mut (dyn GlobalSolve<'t, O> + '_) {
+        self
+    }
 
     fn object_zone_tol_3d(&self, object: O) -> Result<f64> {
         self.objects.object_zone_tol_3d(self.kernel, object)
@@ -2670,4 +2673,4 @@ fn face_classifies_on_face<O: Copy>(
 #[cfg(test)]
 #[path = "p1_tests.rs"]
 pub(crate) mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0042, T1.

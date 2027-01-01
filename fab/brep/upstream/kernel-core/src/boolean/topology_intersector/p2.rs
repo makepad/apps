@@ -435,7 +435,7 @@ fn tol_of<O: Copy>(brep: &impl IntersectorBrep<O>, topo: O) -> Result<f64> {
 }
 
 /// The curve behind a handle (a null dereference upstream for none).
-fn curve_of<O: Copy>(geometry: &impl ClassGeometry<O>, curve: Option<O>) -> Result<&Curve> {
+fn curve_of<O: Copy>(geometry: &dyn ClassGeometry<O>, curve: Option<O>) -> Result<&Curve> {
     curve
         .and_then(|c| geometry.curve(c))
         .ok_or(invalid(OP, "curve handle cannot be resolved"))
@@ -4776,4 +4776,4 @@ fn nearest_vertex_pair_distance(b: &crate::topology::Brep) -> Result<f64> {
 #[cfg(test)]
 #[path = "p2_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0043, T1.

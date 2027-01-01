@@ -1228,6 +1228,9 @@ impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for AdvSurfaceIntersector<'_
     fn solver_mut(&mut self) -> &mut GlobalSolver<'t, O> {
         &mut self.solver
     }
+    fn as_dyn(&mut self) -> &mut (dyn GlobalSolve<'t, O> + '_) {
+        self
+    }
 
     /// `SolveBranch`: for `SM_SO_INTERSECT`, subdivides to the leaf pairs and saves
     /// the closest midpoint pair of each leaf solve as a 4-variable single-value
@@ -2132,4 +2135,4 @@ fn unbound_patch(op: &'static str) -> SolidError {
 #[cfg(test)]
 #[path = "adv_surface_intersector_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, patch 0042, T1.

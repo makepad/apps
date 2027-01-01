@@ -146,7 +146,7 @@ const OP_MERGE: &str =
 const OP_SPUR: &str = "boolean::topology_intersector::duplicate_edge_run::drop_grazing_edge_spurs";
 
 /// The edge a classification object names (an edge or its use), with its B-rep.
-pub(super) fn edge_of<O: ClassObject>(g: &impl ClassGeometry<O>, o: O) -> Option<(&Brep, EdgeId)> {
+pub(super) fn edge_of<O: ClassObject>(g: &dyn ClassGeometry<O>, o: O) -> Option<(&Brep, EdgeId)> {
     match g.topology_entity(o)? {
         (b, EntityRef::Edge(e)) => Some((b, e)),
         (b, EntityRef::Edgeuse(eu)) => Some((b, eu1::edge(b, eu).ok()??)),
@@ -156,7 +156,7 @@ pub(super) fn edge_of<O: ClassObject>(g: &impl ClassGeometry<O>, o: O) -> Option
 
 /// The vertex a classification object of B-rep `b` names (a vertex or its use).
 pub(super) fn vertex_of<O: ClassObject>(
-    g: &impl ClassGeometry<O>,
+    g: &dyn ClassGeometry<O>,
     b: &Brep,
     o: O,
 ) -> Option<VertexId> {
@@ -169,7 +169,7 @@ pub(super) fn vertex_of<O: ClassObject>(
 
 /// The two vertices of the edge `o` names, with its B-rep and the edge.
 pub(super) fn edge_ends<O: ClassObject>(
-    g: &impl ClassGeometry<O>,
+    g: &dyn ClassGeometry<O>,
     o: O,
 ) -> Option<(&Brep, EdgeId, VertexId, VertexId)> {
     let (b, e) = edge_of(g, o)?;
@@ -181,7 +181,7 @@ pub(super) fn edge_ends<O: ClassObject>(
 /// Whether the end classified `class` to `object` lies on the edge `ends` names: it is
 /// classified to that edge itself or to one of its two vertices.
 pub(super) fn end_on_edge<O: ClassObject>(
-    g: &impl ClassGeometry<O>,
+    g: &dyn ClassGeometry<O>,
     ends: (&Brep, EdgeId, VertexId, VertexId),
     class: PointClassType,
     object: Option<O>,
@@ -202,7 +202,7 @@ pub(super) fn end_on_edge<O: ClassObject>(
 /// Whether `ivl` runs along part of an edge E: its middle is classified to E, each end to
 /// E or one of E's vertices, and it is not vertex/E/vertex. Returns E's ends if so.
 fn partial_edge_run<'g, O: ClassObject>(
-    g: &'g impl ClassGeometry<O>,
+    g: &'g dyn ClassGeometry<O>,
     ivl: &CurveInterval<O>,
 ) -> Option<(&'g Brep, EdgeId, VertexId, VertexId)> {
     if ivl.mid.point_class() != PointClassType::Edge
@@ -220,7 +220,7 @@ fn partial_edge_run<'g, O: ClassObject>(
 /// Whether `ivl` is the whole of the edge `ends` names: its middle is that edge and its
 /// ends are the edge's own two vertices.
 pub(super) fn is_whole_edge<O: ClassObject>(
-    g: &impl ClassGeometry<O>,
+    g: &dyn ClassGeometry<O>,
     ivl: &CurveInterval<O>,
     ends: (&Brep, EdgeId, VertexId, VertexId),
 ) -> bool {
@@ -246,7 +246,7 @@ pub(super) fn is_whole_edge<O: ClassObject>(
 /// not there.
 pub(super) fn point_of<O: ClassObject>(
     k: &Kernel,
-    g: &impl ClassGeometry<O>,
+    g: &dyn ClassGeometry<O>,
     cc: &CurveClassification<O>,
     t: f64,
 ) -> Result<Option<Point3>> {
@@ -271,7 +271,7 @@ pub(super) fn point_of<O: ClassObject>(
 ///   A curve that is not there keeps the run.
 fn kept_by<O: ClassObject>(
     k: &Kernel,
-    g: &impl ClassGeometry<O>,
+    g: &dyn ClassGeometry<O>,
     (run_cc, run_a): (&CurveClassification<O>, &CurveClassification<O>),
     ll: usize,
     (whole, whole_a): (&CurveClassification<O>, &CurveClassification<O>),
@@ -362,7 +362,7 @@ fn is_vertex_edge_vertex<O: ClassObject>(ivl: &CurveInterval<O>) -> bool {
 /// caller homogenizes them first).
 pub(super) fn drop_duplicate_edge_runs<O: ClassObject>(
     k: &Kernel,
-    g: &impl ClassGeometry<O>,
+    g: &dyn ClassGeometry<O>,
     intersections: &mut [FacePairIntersection<O>],
 ) -> Result<usize> {
     // (decided over the intersection as it stands, then removed)
@@ -489,7 +489,7 @@ fn point_within_edge(k: &Kernel, (b, e): (&Brep, EdgeId), p: Point3, tol: f64) -
 /// point solve that fails, gives `false` (the run is kept as it is).
 fn run_within_edge<O: ClassObject>(
     k: &Kernel,
-    g: &impl ClassGeometry<O>,
+    g: &dyn ClassGeometry<O>,
     cc: &CurveClassification<O>,
     ivl: Extent1d,
     (b, e): (&Brep, EdgeId),
@@ -514,7 +514,7 @@ fn run_within_edge<O: ClassObject>(
 
 /// The edge, with its B-rep, that classification `pc` names when it is an edge.
 fn edge_class<'g, O: ClassObject>(
-    g: &'g impl ClassGeometry<O>,
+    g: &'g dyn ClassGeometry<O>,
     pc: &PointClassification<O>,
 ) -> Option<(&'g Brep, EdgeId)> {
     if pc.point_class() != PointClassType::Edge {
@@ -552,7 +552,7 @@ fn merge_interval_with_next<O: ClassObject>(
 /// pair's other face A.
 fn run_read_on_neighbour<O: ClassObject>(
     k: &Kernel,
-    g: &impl ClassGeometry<O>,
+    g: &dyn ClassGeometry<O>,
     on_b: &CurveClassification<O>,
     on_a: &CurveClassification<O>,
     ll: usize,
@@ -604,7 +604,7 @@ fn run_read_on_neighbour<O: ClassObject>(
 /// return `true`; cancellation propagates.
 fn other_event_at_point<O: ClassObject>(
     k: &Kernel,
-    g: &impl ClassGeometry<O>,
+    g: &dyn ClassGeometry<O>,
     intersections: &[FacePairIntersection<O>],
     at: (usize, usize, usize),
     p: Point3,
@@ -677,7 +677,7 @@ fn other_event_at_point<O: ClassObject>(
 /// propagates.
 fn same_edge_split_on_neighbour<O: ClassObject>(
     k: &Kernel,
-    g: &impl ClassGeometry<O>,
+    g: &dyn ClassGeometry<O>,
     intersections: &[FacePairIntersection<O>],
     at: (usize, usize, usize),
     on_b: &CurveClassification<O>,
@@ -752,7 +752,7 @@ fn same_edge_split_on_neighbour<O: ClassObject>(
 /// and isolated across `intersections` (module docs, variant 2).
 fn merge_same_edge_splits_on_neighbour<O: ClassObject>(
     k: &Kernel,
-    g: &impl ClassGeometry<O>,
+    g: &dyn ClassGeometry<O>,
     intersections: &mut [FacePairIntersection<O>],
 ) -> Result<usize> {
     let mut merges: Vec<(usize, usize, usize)> = Vec::new();
@@ -812,7 +812,7 @@ fn merge_same_edge_splits_on_neighbour<O: ClassObject>(
 /// tolerances.
 pub(super) fn merge_runs_read_on_neighbour_edges<O: ClassObject>(
     k: &Kernel,
-    g: &impl ClassGeometry<O>,
+    g: &dyn ClassGeometry<O>,
     intersections: &mut [FacePairIntersection<O>],
 ) -> Result<usize> {
     let mut merged = 0;
@@ -852,7 +852,7 @@ pub(super) fn merge_runs_read_on_neighbour_edges<O: ClassObject>(
 }
 
 /// The face a classification object names, with its B-rep.
-fn face_of<O: ClassObject>(g: &impl ClassGeometry<O>, o: O) -> Option<(&Brep, FaceId)> {
+fn face_of<O: ClassObject>(g: &dyn ClassGeometry<O>, o: O) -> Option<(&Brep, FaceId)> {
     match g.topology_entity(o)? {
         (b, EntityRef::Face(f)) => Some((b, f)),
         _ => None,
@@ -1495,4 +1495,4 @@ pub(super) fn drop_grazing_edge_spurs<O: ClassObject>(
 #[cfg(test)]
 #[path = "duplicate_edge_run_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0043, T1.

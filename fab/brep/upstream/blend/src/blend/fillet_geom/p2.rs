@@ -256,7 +256,7 @@ use crate::topology::edgeuse::p3::{
 use crate::topology::face::p2 as face2;
 use crate::topology::vertex;
 use crate::topology::vertexuse as vertexuse_unit;
-use crate::topology::{edge, Brep, EdgeId, EdgeuseId, FaceId, ObjectHandle, VertexId, VertexuseId};
+use crate::topology::{edge, Brep, EdgeId, EdgeuseId, FaceId, VertexId, VertexuseId};
 
 use super::p1::{
     adjust_uv_on_seam, create_cubic_rail_rail_interpolant, evaluate_mate,
@@ -942,7 +942,7 @@ fn foot_within(
         p,
         tol,
         SolutionRequested::Single,
-        &GlobalPointSolveOptions::<ObjectHandle>::default(),
+        &GlobalPointSolveOptions::<NoObject>::default(),
     )?;
     let [sol] = sols.as_slice() else {
         return Ok(None);
@@ -1694,7 +1694,7 @@ fn corner_section_on_side_edge(
         contact.point,
         ops.solver().approx_tol_3d,
         SolutionRequested::Single,
-        &GlobalPointSolveOptions::<ObjectHandle>::default(),
+        &GlobalPointSolveOptions::<NoObject>::default(),
     )?;
     if sols.len() != 1 {
         return Ok(None);
@@ -6146,7 +6146,7 @@ impl FilletBrep {
             // before the `!= 1` count below
             let solutions = surf.global_point_solve(
                 k,
-                Some(SurfaceHandle(&surf)),
+                Some(SurfaceHandle::Surface(&surf)),
                 domain,
                 SolverOperation::Minimize,
                 plane_orig,
@@ -8230,3 +8230,4 @@ mod tests {
         }
     }
 }
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0045.

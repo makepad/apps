@@ -2522,6 +2522,10 @@ pub trait GlobalSolve<'t, O: SolutionObject + 't> {
     /// The solver state, mutable.
     fn solver_mut(&mut self) -> &mut GlobalSolver<'t, O>;
 
+    /// This solver behind its hooks (`self` in every implementation), for the parts that
+    /// are compiled once for all solvers.
+    fn as_dyn(&mut self) -> &mut (dyn GlobalSolve<'t, O> + '_);
+
     /// `SmTol::GetZoneTol3d(const SmObject*)` of a non-null solution object (read by
     /// `SmSolution::GetObjectTolerance` in [`GlobalSolve::add_sorted_solution`] for
     /// [`SolverOperation::Rayfire`]). The handles are opaque here: a solver whose
@@ -2698,216 +2702,227 @@ pub trait GlobalSolve<'t, O: SolutionObject + 't> {
         sort_key: SortKey,
         combine_contiguous_ranges: bool,
     ) -> Result<()> {
-        self.solver().charge_proof(
-            Some(1),
-            "geom::global_solver::GlobalSolve::add_sorted_solution",
-        )?;
-        // skip BigSolutions
-        if solution.start.solution_value == BIG_DOUBLE {
-            return Ok(());
-        }
-        self.solver().reserve_proof_single_add(solution)?;
+        add_sorted_solution_to(self.as_dyn(), solution, sort_key, combine_contiguous_ranges)
+    }
+}
 
-        let s = self.solver_mut();
-        let op = s.operation;
-        let tol = s.tolerance_3d;
+/// [`GlobalSolve::add_sorted_solution`], compiled once for each handle type and not again
+/// for every solver.
+fn add_sorted_solution_to<'t, O: SolutionObject + 't>(
+    this: &mut (dyn GlobalSolve<'t, O> + '_),
+    solution: &Solution<O>,
+    sort_key: SortKey,
+    combine_contiguous_ranges: bool,
+) -> Result<()> {
+    this.solver().charge_proof(
+        Some(1),
+        "geom::global_solver::GlobalSolve::add_sorted_solution",
+    )?;
+    // skip BigSolutions
+    if solution.start.solution_value == BIG_DOUBLE {
+        return Ok(());
+    }
+    this.solver().reserve_proof_single_add(solution)?;
 
-        // locals
-        let sol_value = solution.start.solution_value;
-        let this_sol_sq = sol_value * sol_value;
-        let mut better_than_best = false;
-        let mut far_from_best = false;
+    let s = this.solver_mut();
+    let op = s.operation;
+    let tol = s.tolerance_3d;
 
-        // Note, using the squared value for BestAnswer (to avoid sqrt operations?)
-        // causes several extra sqrt operations below, so do only one here:
-        let best_so_far = sqrt(s.best_answer_so_far_sq.abs());
+    // locals
+    let sol_value = solution.start.solution_value;
+    let this_sol_sq = sol_value * sol_value;
+    let mut better_than_best = false;
+    let mut far_from_best = false;
 
-        // When looking for a best solution - compare this solution to best
-        if s.category == OperationCategory::Signed {
-            // remember if solution is better than the current best
-            let sgn = if sol_value >= 0.0 { 1.0 } else { -1.0 };
-            better_than_best = (sgn * this_sol_sq) < s.best_answer_so_far_sq;
+    // Note, using the squared value for BestAnswer (to avoid sqrt operations?)
+    // causes several extra sqrt operations below, so do only one here:
+    let best_so_far = sqrt(s.best_answer_so_far_sq.abs());
 
-            // remember if solution is worse than current best + tolerance
-            let sign = if s.best_answer_so_far_sq < 0.0 {
-                -1.0
-            } else {
-                1.0
-            };
-            let best_ans_with_tol = sign * best_so_far + tol;
+    // When looking for a best solution - compare this solution to best
+    if s.category == OperationCategory::Signed {
+        // remember if solution is better than the current best
+        let sgn = if sol_value >= 0.0 { 1.0 } else { -1.0 };
+        better_than_best = (sgn * this_sol_sq) < s.best_answer_so_far_sq;
+
+        // remember if solution is worse than current best + tolerance
+        let sign = if s.best_answer_so_far_sq < 0.0 {
+            -1.0
+        } else {
+            1.0
+        };
+        let best_ans_with_tol = sign * best_so_far + tol;
+        far_from_best = sol_value > best_ans_with_tol;
+    }
+
+    // remember Best solution values - cull solutions not within tol of best solution
+    if better_than_best {
+        s.best_answer_so_far_sq = this_sol_sq;
+    } else if far_from_best {
+        return Ok(());
+    }
+
+    match op {
+        SolverOperation::Minimize
+        | SolverOperation::DirectedMinimize
+        | SolverOperation::ProjectedMinimize
+        | SolverOperation::Rayfire => {
+            better_than_best = this_sol_sq < s.best_answer_so_far_sq;
+            let best_ans_with_tol = best_so_far + tol;
             far_from_best = sol_value > best_ans_with_tol;
         }
-
-        // remember Best solution values - cull solutions not within tol of best solution
-        if better_than_best {
-            s.best_answer_so_far_sq = this_sol_sq;
-        } else if far_from_best {
-            return Ok(());
+        SolverOperation::Maximize
+        | SolverOperation::DirectedMaximize
+        | SolverOperation::ProjectedMaximize => {
+            better_than_best = this_sol_sq > s.best_answer_so_far_sq;
+            let best_ans_with_tol = best_so_far - tol;
+            far_from_best = sol_value < best_ans_with_tol;
         }
+        _ => {}
+    }
 
-        match op {
-            SolverOperation::Minimize
-            | SolverOperation::DirectedMinimize
-            | SolverOperation::ProjectedMinimize
-            | SolverOperation::Rayfire => {
-                better_than_best = this_sol_sq < s.best_answer_so_far_sq;
-                let best_ans_with_tol = best_so_far + tol;
-                far_from_best = sol_value > best_ans_with_tol;
-            }
-            SolverOperation::Maximize
-            | SolverOperation::DirectedMaximize
-            | SolverOperation::ProjectedMaximize => {
-                better_than_best = this_sol_sq > s.best_answer_so_far_sq;
-                let best_ans_with_tol = best_so_far - tol;
-                far_from_best = sol_value < best_ans_with_tol;
-            }
-            _ => {}
+    // remember Best solution values - cull solutions not within tol of best solution
+    if better_than_best {
+        s.best_answer_so_far_sq = this_sol_sq;
+    } else if far_from_best {
+        return Ok(());
+    }
+
+    // a long list is held in chunks while its solve runs ([`SortedRun`])
+    if let Some(mut run) = this.sorted_run().and_then(Option::take) {
+        if run.len == 0 && this.solver().solutions.len() >= RUN_FROM {
+            let s = this.solver_mut();
+            let sign = if op.is_plain_maximize() { -1.0 } else { 1.0 };
+            run.fill(s.solutions.as_slice(), sign);
+            s.solutions.set_size(0);
         }
-
-        // remember Best solution values - cull solutions not within tol of best solution
-        if better_than_best {
-            s.best_answer_so_far_sq = this_sol_sq;
-        } else if far_from_best {
-            return Ok(());
-        }
-
-        // a long list is held in chunks while its solve runs ([`SortedRun`])
-        if let Some(mut run) = self.sorted_run().and_then(Option::take) {
-            if run.len == 0 && self.solver().solutions.len() >= RUN_FROM {
-                let s = self.solver_mut();
-                let sign = if op.is_plain_maximize() { -1.0 } else { 1.0 };
-                run.fill(s.solutions.as_slice(), sign);
-                s.solutions.set_size(0);
-            }
-            let chunked = run.len > 0;
-            let result = if chunked {
-                add_to_run(self, &mut run, solution, sort_key)
-            } else {
-                Ok(())
-            };
-            // below this the ranges are combined again, on the flat list
-            if run.len < COMBINE_BELOW {
-                run.drain_into(&mut self.solver_mut().solutions);
-            }
-            if let Some(slot) = self.sorted_run() {
-                *slot = Some(run);
-            }
-            if chunked {
-                return result;
-            }
-        }
-
-        // Now do insertion sort
-        let mut found_place = false;
-        let mut insertion_index = self.solver().solutions.len();
-
-        // for every current solution
-        let num_sols = self.solver().solutions.len();
-        for ii in 0..num_sols {
-            // read in place: a copy per stored solution per insertion cost a memcpy each
-            let test = self.solver().solutions.at(ii)?;
-            let compared = compare_sorted(self, solution, test, sort_key)?;
-            if let Some(kept) = compared.merged {
-                self.solver_mut().solutions.set_at(ii, &kept)?;
-                return Ok(());
-            }
-
-            // If found an answer get out of loop
-            if compared.before {
-                insertion_index = ii;
-                found_place = true;
-                break;
-            }
-        }
-
-        let s = self.solver_mut();
-        if found_place {
-            // Insert it
-            s.solutions.insert_at(insertion_index, solution, 1);
+        let chunked = run.len > 0;
+        let result = if chunked {
+            add_to_run(this, &mut run, solution, sort_key)
         } else {
-            // Just add it to the end
-            s.solutions.add(solution);
+            Ok(())
+        };
+        // below this the ranges are combined again, on the flat list
+        if run.len < COMBINE_BELOW {
+            run.drain_into(&mut this.solver_mut().solutions);
+        }
+        if let Some(slot) = this.sorted_run() {
+            *slot = Some(run);
+        }
+        if chunked {
+            return result;
+        }
+    }
+
+    // Now do insertion sort
+    let mut found_place = false;
+    let mut insertion_index = this.solver().solutions.len();
+
+    // for every current solution
+    let num_sols = this.solver().solutions.len();
+    for ii in 0..num_sols {
+        // read in place: a copy per stored solution per insertion cost a memcpy each
+        let test = this.solver().solutions.at(ii)?;
+        let compared = compare_sorted(this, solution, test, sort_key)?;
+        if let Some(kept) = compared.merged {
+            this.solver_mut().solutions.set_at(ii, &kept)?;
+            return Ok(());
         }
 
-        // Once done go back and combine sequential solutions
-        // Note that because things are not necessarily sequential
-        // we have to compare every thing in the list to every other
-        // thing in the list.
-        let mut done = false;
-        while !done && s.solutions.len() < COMBINE_BELOW && !s.solutions.is_empty() {
-            done = true;
+        // If found an answer get out of loop
+        if compared.before {
+            insertion_index = ii;
+            found_place = true;
+            break;
+        }
+    }
 
-            // For every solution
-            let mut k = 0;
-            while k + 1 < s.solutions.len() {
-                // for all other solutions
-                let mut j = k + 1;
-                while j < s.solutions.len() {
-                    // try to combine the solutions.
-                    //   contiguous and overlapping intervals get unioned.
-                    //   points contained in intervals get absorbed.
-                    //   disjoint intervals remain disjoint.
-                    //   point solutions remain distinct.
-                    // in place: combine_min_max changes the pair only on its split path,
-                    // after every fallible step, so an error leaves both as they were, as
-                    // the copies did
-                    let (min, max) = s.solutions.pair_mut(k, j)?;
-                    let combined = combine_min_max(op, min, max, combine_contiguous_ranges)?;
-                    if let Some(combined) = combined {
-                        s.solutions.set_at(k, &combined)?;
-                        s.solutions.remove_at(j, 1);
-                        done = false;
-                        break;
-                    }
-                    // (the split of a range around a tight point is made in place)
-                    j += 1;
-                }
+    let s = this.solver_mut();
+    if found_place {
+        // Insert it
+        s.solutions.insert_at(insertion_index, solution, 1);
+    } else {
+        // Just add it to the end
+        s.solutions.add(solution);
+    }
 
-                // start over after combining solutions
-                if !done {
+    // Once done go back and combine sequential solutions
+    // Note that because things are not necessarily sequential
+    // we have to compare every thing in the list to every other
+    // thing in the list.
+    let mut done = false;
+    while !done && s.solutions.len() < COMBINE_BELOW && !s.solutions.is_empty() {
+        done = true;
+
+        // For every solution
+        let mut k = 0;
+        while k + 1 < s.solutions.len() {
+            // for all other solutions
+            let mut j = k + 1;
+            while j < s.solutions.len() {
+                // try to combine the solutions.
+                //   contiguous and overlapping intervals get unioned.
+                //   points contained in intervals get absorbed.
+                //   disjoint intervals remain disjoint.
+                //   point solutions remain distinct.
+                // in place: combine_min_max changes the pair only on its split path,
+                // after every fallible step, so an error leaves both as they were, as
+                // the copies did
+                let (min, max) = s.solutions.pair_mut(k, j)?;
+                let combined = combine_min_max(op, min, max, combine_contiguous_ranges)?;
+                if let Some(combined) = combined {
+                    s.solutions.set_at(k, &combined)?;
+                    s.solutions.remove_at(j, 1);
+                    done = false;
                     break;
                 }
-                k += 1;
+                // (the split of a range around a tight point is made in place)
+                j += 1;
             }
-        }
 
-        // If requesting only a single answer just keep the best
-        if s.solution_requested == SolutionRequested::Single {
-            // This assumes that we sorted by a meaningful
-            // value and that the first answer is the best.
-            s.solutions.set_size(1);
-        }
-
-        // If we are minimizing or maximizing only keep those
-        // solutions which are within tolerance of the best.
-        if keeps_only_best(op) {
-            let first = s.solutions.get_at(0)?;
-            let mut last_index = s.solutions.len().saturating_sub(1);
-            let mut this_tol = tol;
-
-            // To match old behavior, we check the distance between
-            // intersection points on the ray.
-            if op == SolverOperation::Rayfire {
-                let last = s.solutions.get_at(last_index)?;
-                let first_tol = first.object_tolerance_with(0, |o| self.object_zone_tol_3d(o))?;
-                let last_tol = last.object_tolerance_with(0, |o| self.object_zone_tol_3d(o))?;
-                this_tol = max2(tol, first_tol + last_tol);
+            // start over after combining solutions
+            if !done {
+                break;
             }
-            let s = self.solver_mut();
-
-            while s.solutions.len() > 1
-                && (first.start.solution_value
-                    - s.solutions.get_at(last_index)?.start.solution_value)
-                    .abs()
-                    > this_tol
-            {
-                s.solutions.set_size(s.solutions.len() - 1);
-                last_index = s.solutions.len() - 1;
-            }
+            k += 1;
         }
-
-        Ok(())
     }
+
+    // If requesting only a single answer just keep the best
+    if s.solution_requested == SolutionRequested::Single {
+        // This assumes that we sorted by a meaningful
+        // value and that the first answer is the best.
+        s.solutions.set_size(1);
+    }
+
+    // If we are minimizing or maximizing only keep those
+    // solutions which are within tolerance of the best.
+    if keeps_only_best(op) {
+        let first = s.solutions.get_at(0)?;
+        let mut last_index = s.solutions.len().saturating_sub(1);
+        let mut this_tol = tol;
+
+        // To match old behavior, we check the distance between
+        // intersection points on the ray.
+        if op == SolverOperation::Rayfire {
+            let last = s.solutions.get_at(last_index)?;
+            let first_tol = first.object_tolerance_with(0, |o| this.object_zone_tol_3d(o))?;
+            let last_tol = last.object_tolerance_with(0, |o| this.object_zone_tol_3d(o))?;
+            this_tol = max2(tol, first_tol + last_tol);
+        }
+        let s = this.solver_mut();
+
+        while s.solutions.len() > 1
+            && (first.start.solution_value
+                - s.solutions.get_at(last_index)?.start.solution_value)
+                .abs()
+                > this_tol
+        {
+            s.solutions.set_size(s.solutions.len() - 1);
+            last_index = s.solutions.len() - 1;
+        }
+    }
+
+    Ok(())
 }
 
 impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for GlobalSolver<'t, O> {
@@ -2918,9 +2933,12 @@ impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for GlobalSolver<'t, O> {
     fn solver_mut(&mut self) -> &mut GlobalSolver<'t, O> {
         self
     }
+    fn as_dyn(&mut self) -> &mut (dyn GlobalSolve<'t, O> + '_) {
+        self
+    }
 }
 
 #[cfg(test)]
 #[path = "global_solver_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0042, T1.

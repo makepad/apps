@@ -2764,45 +2764,7 @@ impl FilletBrep {
 /// The solution handles of `SmFilletVertex::CalcCliffRailIntEdge`'s intersection:
 /// upstream's solutions point at the target curve and the fillet surface, whose
 /// natural domains the solver reads back (`SmSolution::GetParameterInterval`).
-#[derive(Clone, Copy)]
-pub(crate) enum CliffHandle<'a> {
-    Curve(&'a Curve),
-    Surface(&'a Surface),
-}
-
-impl PartialEq for CliffHandle<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Curve(a), Self::Curve(b)) => std::ptr::eq(*a, *b),
-            (Self::Surface(a), Self::Surface(b)) => std::ptr::eq(*a, *b),
-            _ => false,
-        }
-    }
-}
-
-impl SolutionObject for CliffHandle<'_> {
-    fn kind(&self) -> ObjectKind {
-        match self {
-            Self::Curve(_) => ObjectKind::Curve,
-            Self::Surface(_) => ObjectKind::Surface,
-        }
-    }
-
-    fn natural_interval(&self) -> Option<Extent1d> {
-        match self {
-            Self::Curve(c) => Some(c.natural_interval()),
-            Self::Surface(_) => None,
-        }
-    }
-
-    fn natural_uv_domain(&self) -> Option<Extent2d> {
-        match self {
-            Self::Curve(_) => None,
-            // (kernel-free: a lazy analytic answers its NURB-less base's empty domain)
-            Self::Surface(s) => Some(s.natural_uv_domain_if_built()),
-        }
-    }
-}
+pub(crate) use crate::geom::solution_array::BorrowedOperand as CliffHandle;
 
 /// The surface the point solves of `sm_SurfaceDropPoint` (and so of
 /// `sm_TwoPntsIntersection`) name: upstream's solutions point at `pSurface`
@@ -2812,25 +2774,7 @@ impl SolutionObject for CliffHandle<'_> {
 /// than `1e-4` of that domain's sides, so a seam point dropped onto a closed surface keeps
 /// exactly the solutions upstream keeps (`sm_TwoPntsIntersection` branches on
 /// `GetSize() == 2`, SmFilletGeom.cpp:286). Compares by identity, like a pointer.
-#[derive(Debug, Clone, Copy)]
-pub struct SurfaceHandle<'a>(pub &'a Surface);
-
-impl PartialEq for SurfaceHandle<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self.0, other.0)
-    }
-}
-
-impl SolutionObject for SurfaceHandle<'_> {
-    fn kind(&self) -> ObjectKind {
-        ObjectKind::Surface
-    }
-
-    fn natural_uv_domain(&self) -> Option<Extent2d> {
-        // (kernel-free: a lazy analytic answers its NURB-less base's empty domain)
-        Some(self.0.natural_uv_domain_if_built())
-    }
-}
+pub use crate::geom::solution_array::BorrowedOperand as SurfaceHandle;
 
 /// The curve object a curve solve's solutions name (upstream the curve itself, `this`
 /// of `SmCurve::GlobalPointSolve` / `GlobalCurveIntersect`, or the analytic replacement
@@ -3074,7 +3018,7 @@ pub fn two_pnts_intersection(
     let Some(solutions) = surface_drop_point(
         k,
         surf1,
-        Some(SurfaceHandle(surf1)),
+        Some(SurfaceHandle::Surface(surf1)),
         start_pnt,
         dropping_tol,
     )?
@@ -3099,7 +3043,7 @@ pub fn two_pnts_intersection(
     let Some(solutions) = surface_drop_point(
         k,
         surf2,
-        Some(SurfaceHandle(surf2)),
+        Some(SurfaceHandle::Surface(surf2)),
         start_pnt,
         dropping_tol,
     )?
@@ -3127,7 +3071,7 @@ pub fn two_pnts_intersection(
     if let Some(end_pnt) = opt_end_pnt {
         // Drop end point onto surf1 - watch for closed surfaces
         let Some(solutions) =
-            surface_drop_point(k, surf1, Some(SurfaceHandle(surf1)), end_pnt, dropping_tol)?
+            surface_drop_point(k, surf1, Some(SurfaceHandle::Surface(surf1)), end_pnt, dropping_tol)?
         else {
             return Ok(None);
         };
@@ -3147,7 +3091,7 @@ pub fn two_pnts_intersection(
 
         // Drop end point onto surf2 - watch for closed surfaces
         let Some(solutions) =
-            surface_drop_point(k, surf2, Some(SurfaceHandle(surf2)), end_pnt, dropping_tol)?
+            surface_drop_point(k, surf2, Some(SurfaceHandle::Surface(surf2)), end_pnt, dropping_tol)?
         else {
             return Ok(None);
         };
@@ -4809,4 +4753,4 @@ const REBUILT_RAIL_NO_CURVE: &str = "the rebuilt rail has no curve, though its i
 #[cfg(test)]
 #[path = "p1_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0038, T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0038, patch 0045, T1.

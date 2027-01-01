@@ -41,7 +41,8 @@ use crate::nurbs::knots::Side;
 use crate::surface::surf_of_revolution::p1::{gen_base, gen_base_mut};
 use crate::surface::surface::Surface;
 use crate::sweep::topology_sweep::{SweepCheckType, SweepGeometryCreation};
-use crate::topology::{edge, face, vertex, Brep, EdgeId, FaceId, ObjectHandle, VertexId};
+use crate::surface::surface::p4::NoObject;
+use crate::topology::{edge, face, vertex, Brep, EdgeId, FaceId, VertexId};
 
 const OP: &str = "sweep::trans_sweep_geometry";
 
@@ -213,7 +214,7 @@ impl TranslationalSweepGeometry {
         sweep_vector: Vec3,
     ) -> Result<SweepCheckType> {
         let vectors = [sweep_vector];
-        let options = PropertyAnalysisOptions::<ObjectHandle> {
+        let options = PropertyAnalysisOptions::<NoObject> {
             opt_vectors: &vectors,
             ..Default::default()
         };
@@ -376,4 +377,4 @@ impl TranslationalSweepGeometry {
 #[cfg(test)]
 #[path = "trans_sweep_geometry_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0044, T1.

@@ -1,0 +1,704 @@
+Solidsync-Patch: 0042 shared-sorted-insertion
+Crate: upstream/kernel-core
+What: Putting a solution in its sorted place is one function for every solver. It reaches the solver through `GlobalSolve::as_dyn`.
+Refreshed-At: 0db854caa3cfd1ff76abb815bbcfdec08e13965e
+Why: The insertion was compiled again for every solver type, though it only asks the solver a few questions.
+Guard: makepad-csg-brep-kernel-core/lib::add_sorted_solution_sorts_and_absorbs_points; makepad-csg-brep-kernel-core/lib::wr21_add_sorted_solution_keeps_true_interior_maximum
+Upstreamable: yes: no change in results
+Files: src/curve/curve/p2.rs base=7f32b56abf4fbd5090a550896b048ecc24152a6a8bd670549ae02b5995b8fb31 result=0a0e21b17e4e4c4db0dea7adf27b4cc6891b99cfab37221259c6ea595b9addbd
+Files: src/curve/curve/p6.rs base=a3a943ef384c4d0aae429a7b62bb8b83cbb539ae8b16bc968b2fe1c578ba8fe2 result=72ffd60680f11aa340bde729de9f11307d89f11dc41008f1e492724ceb040ecf
+Files: src/curve/curve/projected_pair_all.rs base=1d2b6c28eed83bb828160174981554922cc0d9ab0fb0305c2e215c7474a7ca68 result=819bd3f470351a30843231ae084d540140707c28df1d7309a3273a7b95941a36
+Files: src/geom/global_solver.rs base=11c0a7fcbd39bc31f4290fcb93d9007d7b5876d6b263eb3c821ec20ecf1e0568 result=545f2c6d51cb04f50e4f44939dade644d01573eb9f3545fc5591356c9c536e44
+Files: src/intersect/adv_surface_intersector.rs base=e9eb90051d6bae729847246886586ab270dbf0b2ab4f595df537f4117622a9f6 result=7578a997ab5feae6ea8a2c242feebbf1e7e33d4f8705f4b3ae3112f245776690
+Files: src/intersect/surface_tracer.rs base=5f61670972360d9029d965f82ded25df6771c8358d319b63a60eac63c92050de result=d8ed14528c4b7a72730e9c1dec8362dbb447a28fd8cef2ef2a36d4aa2bd124b2
+Files: src/intersect/topology_solver/p1.rs base=0bf1de682b793e59accbbe503c82668bad49f6a58ff43055d7cf4410f3b31d4a result=ca55d3dab650848fa3b97d9822af3c88099bf6139078a6732ce4fab1b33acefc
+Files: src/surface/surface/p10.rs base=a514ea7d6b6a5667d5d0bbc59b67f722909b7bdae30a7bfd47943fec4e73e707 result=05add49afb516c8010653964b5f1198752d1df5ef431b094221c5f1a79f060ec
+Files: src/surface/surface/p11.rs base=ee3a893f2a9cbdb093f8bfb8a578cd2dbb6e12875c4ecb32458c40acc232b8c2 result=9031fdc6a914b2be1763de3090a325060ed00d90cf7aee4958bb8aba84cde0c9
+Files: src/surface/surface/p2.rs base=06c5e01f5d6404b9163b6f2c452e40ac3619b7bb03aa08d57cb53170002b831d result=e0988dcdc16a5d5cee5db4898e88d19298442a3cadc48b01de2b3113a0a20d56
+Files: src/surface/surface/p7.rs base=d3e7e11fb1f56497db86797fc3262b56cc22e12b3e551c093a2655d664d66a2b result=6475de7aa55af55ae820471e9e25001282a622443ea41e9d3575a2d2c14850d7
+Files: src/surface/surface/p9.rs base=0d24e6ddf77779870a93cd13b48324b1dfafa163a33c1c37f62de3e37a0d2765 result=f9fd11e2e73afe4fac1b3ed6b8f2013ce68b4f22a00bb5160a71f2e54654e9bd
+---
+diff --git a/src/curve/curve/p2.rs b/src/curve/curve/p2.rs
+index f031582..028f49d 100644
+--- a/src/curve/curve/p2.rs
++++ b/src/curve/curve/p2.rs
+@@ -4310,6 +4310,9 @@ impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for CcGlobalSolver<'t, O> {
+     fn solver_mut(&mut self) -> &mut GlobalSolver<'t, O> {
+         &mut self.base
+     }
++    fn as_dyn(&mut self) -> &mut (dyn GlobalSolve<'t, O> + '_) {
++        self
++    }
+ 
+     fn branch_may_contain_answers(&mut self, branch: &Branch) -> Result<bool> {
+         self.may_contain_answers(branch)
+@@ -4470,6 +4473,9 @@ impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for CpGlobalSolver<'t, O> {
+     fn solver_mut(&mut self) -> &mut GlobalSolver<'t, O> {
+         &mut self.base
+     }
++    fn as_dyn(&mut self) -> &mut (dyn GlobalSolve<'t, O> + '_) {
++        self
++    }
+ 
+     fn object_zone_tol_3d(&self, object: O) -> Result<f64> {
+         resolve_object_zone_tol_3d(self.zone_tol_3d, object)
+@@ -4980,6 +4986,9 @@ impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for CurvePropertyGs<'t, O> {
+     fn solver_mut(&mut self) -> &mut GlobalSolver<'t, O> {
+         &mut self.base
+     }
++    fn as_dyn(&mut self) -> &mut (dyn GlobalSolve<'t, O> + '_) {
++        self
++    }
+ 
+     fn branch_may_contain_answers(&mut self, branch: &Branch) -> Result<bool> {
+         self.may_contain_answers(branch)
+@@ -5098,6 +5107,9 @@ impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for CciGlobalSolver<'t, O> {
+     fn solver_mut(&mut self) -> &mut GlobalSolver<'t, O> {
+         &mut self.base
+     }
++    fn as_dyn(&mut self) -> &mut (dyn GlobalSolve<'t, O> + '_) {
++        self
++    }
+ 
+     fn local_solve(&mut self, branch: &Branch) -> Result<bool> {
+         self.local_solve_branch(branch)
+diff --git a/src/curve/curve/p6.rs b/src/curve/curve/p6.rs
+index 29cb5c1..24feff7 100644
+--- a/src/curve/curve/p6.rs
++++ b/src/curve/curve/p6.rs
+@@ -187,6 +187,9 @@ impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for MergeSolver<'t, O> {
+     fn solver_mut(&mut self) -> &mut GlobalSolver<'t, O> {
+         &mut self.base
+     }
++    fn as_dyn(&mut self) -> &mut (dyn GlobalSolve<'t, O> + '_) {
++        self
++    }
+ 
+     fn identical_solutions(
+         &self,
+diff --git a/src/curve/curve/projected_pair_all.rs b/src/curve/curve/projected_pair_all.rs
+index 3bde762..62be31c 100644
+--- a/src/curve/curve/projected_pair_all.rs
++++ b/src/curve/curve/projected_pair_all.rs
+@@ -132,6 +132,9 @@ impl<'a, O: SolutionObject + 'a> GlobalSolve<'a, O> for AllSolutions<'a, O> {
+     fn solver_mut(&mut self) -> &mut GlobalSolver<'a, O> {
+         &mut self.base
+     }
++    fn as_dyn(&mut self) -> &mut (dyn GlobalSolve<'a, O> + '_) {
++        self
++    }
+     fn identical_solutions(
+         &self,
+         a: &Solution<O>,
+diff --git a/src/geom/global_solver.rs b/src/geom/global_solver.rs
+index a194fa8..811cd5a 100644
+--- a/src/geom/global_solver.rs
++++ b/src/geom/global_solver.rs
+@@ -2522,6 +2522,10 @@ pub trait GlobalSolve<'t, O: SolutionObject + 't> {
+     /// The solver state, mutable.
+     fn solver_mut(&mut self) -> &mut GlobalSolver<'t, O>;
+ 
++    /// This solver behind its hooks (`self` in every implementation), for the parts that
++    /// are compiled once for all solvers.
++    fn as_dyn(&mut self) -> &mut (dyn GlobalSolve<'t, O> + '_);
++
+     /// `SmTol::GetZoneTol3d(const SmObject*)` of a non-null solution object (read by
+     /// `SmSolution::GetObjectTolerance` in [`GlobalSolve::add_sorted_solution`] for
+     /// [`SolverOperation::Rayfire`]). The handles are opaque here: a solver whose
+@@ -2698,216 +2702,227 @@ pub trait GlobalSolve<'t, O: SolutionObject + 't> {
+         sort_key: SortKey,
+         combine_contiguous_ranges: bool,
+     ) -> Result<()> {
+-        self.solver().charge_proof(
+-            Some(1),
+-            "geom::global_solver::GlobalSolve::add_sorted_solution",
+-        )?;
+-        // skip BigSolutions
+-        if solution.start.solution_value == BIG_DOUBLE {
+-            return Ok(());
+-        }
+-        self.solver().reserve_proof_single_add(solution)?;
++        add_sorted_solution_to(self.as_dyn(), solution, sort_key, combine_contiguous_ranges)
++    }
++}
+ 
+-        let s = self.solver_mut();
+-        let op = s.operation;
+-        let tol = s.tolerance_3d;
+-
+-        // locals
+-        let sol_value = solution.start.solution_value;
+-        let this_sol_sq = sol_value * sol_value;
+-        let mut better_than_best = false;
+-        let mut far_from_best = false;
+-
+-        // Note, using the squared value for BestAnswer (to avoid sqrt operations?)
+-        // causes several extra sqrt operations below, so do only one here:
+-        let best_so_far = sqrt(s.best_answer_so_far_sq.abs());
+-
+-        // When looking for a best solution - compare this solution to best
+-        if s.category == OperationCategory::Signed {
+-            // remember if solution is better than the current best
+-            let sgn = if sol_value >= 0.0 { 1.0 } else { -1.0 };
+-            better_than_best = (sgn * this_sol_sq) < s.best_answer_so_far_sq;
+-
+-            // remember if solution is worse than current best + tolerance
+-            let sign = if s.best_answer_so_far_sq < 0.0 {
+-                -1.0
+-            } else {
+-                1.0
+-            };
+-            let best_ans_with_tol = sign * best_so_far + tol;
+-            far_from_best = sol_value > best_ans_with_tol;
+-        }
++/// [`GlobalSolve::add_sorted_solution`], compiled once for each handle type and not again
++/// for every solver.
++fn add_sorted_solution_to<'t, O: SolutionObject + 't>(
++    this: &mut (dyn GlobalSolve<'t, O> + '_),
++    solution: &Solution<O>,
++    sort_key: SortKey,
++    combine_contiguous_ranges: bool,
++) -> Result<()> {
++    this.solver().charge_proof(
++        Some(1),
++        "geom::global_solver::GlobalSolve::add_sorted_solution",
++    )?;
++    // skip BigSolutions
++    if solution.start.solution_value == BIG_DOUBLE {
++        return Ok(());
++    }
++    this.solver().reserve_proof_single_add(solution)?;
+ 
+-        // remember Best solution values - cull solutions not within tol of best solution
+-        if better_than_best {
+-            s.best_answer_so_far_sq = this_sol_sq;
+-        } else if far_from_best {
+-            return Ok(());
+-        }
++    let s = this.solver_mut();
++    let op = s.operation;
++    let tol = s.tolerance_3d;
+ 
+-        match op {
+-            SolverOperation::Minimize
+-            | SolverOperation::DirectedMinimize
+-            | SolverOperation::ProjectedMinimize
+-            | SolverOperation::Rayfire => {
+-                better_than_best = this_sol_sq < s.best_answer_so_far_sq;
+-                let best_ans_with_tol = best_so_far + tol;
+-                far_from_best = sol_value > best_ans_with_tol;
+-            }
+-            SolverOperation::Maximize
+-            | SolverOperation::DirectedMaximize
+-            | SolverOperation::ProjectedMaximize => {
+-                better_than_best = this_sol_sq > s.best_answer_so_far_sq;
+-                let best_ans_with_tol = best_so_far - tol;
+-                far_from_best = sol_value < best_ans_with_tol;
+-            }
+-            _ => {}
+-        }
++    // locals
++    let sol_value = solution.start.solution_value;
++    let this_sol_sq = sol_value * sol_value;
++    let mut better_than_best = false;
++    let mut far_from_best = false;
+ 
+-        // remember Best solution values - cull solutions not within tol of best solution
+-        if better_than_best {
+-            s.best_answer_so_far_sq = this_sol_sq;
+-        } else if far_from_best {
+-            return Ok(());
+-        }
++    // Note, using the squared value for BestAnswer (to avoid sqrt operations?)
++    // causes several extra sqrt operations below, so do only one here:
++    let best_so_far = sqrt(s.best_answer_so_far_sq.abs());
+ 
+-        // a long list is held in chunks while its solve runs ([`SortedRun`])
+-        if let Some(mut run) = self.sorted_run().and_then(Option::take) {
+-            if run.len == 0 && self.solver().solutions.len() >= RUN_FROM {
+-                let s = self.solver_mut();
+-                let sign = if op.is_plain_maximize() { -1.0 } else { 1.0 };
+-                run.fill(s.solutions.as_slice(), sign);
+-                s.solutions.set_size(0);
+-            }
+-            let chunked = run.len > 0;
+-            let result = if chunked {
+-                add_to_run(self, &mut run, solution, sort_key)
+-            } else {
+-                Ok(())
+-            };
+-            // below this the ranges are combined again, on the flat list
+-            if run.len < COMBINE_BELOW {
+-                run.drain_into(&mut self.solver_mut().solutions);
+-            }
+-            if let Some(slot) = self.sorted_run() {
+-                *slot = Some(run);
+-            }
+-            if chunked {
+-                return result;
+-            }
+-        }
++    // When looking for a best solution - compare this solution to best
++    if s.category == OperationCategory::Signed {
++        // remember if solution is better than the current best
++        let sgn = if sol_value >= 0.0 { 1.0 } else { -1.0 };
++        better_than_best = (sgn * this_sol_sq) < s.best_answer_so_far_sq;
+ 
+-        // Now do insertion sort
+-        let mut found_place = false;
+-        let mut insertion_index = self.solver().solutions.len();
++        // remember if solution is worse than current best + tolerance
++        let sign = if s.best_answer_so_far_sq < 0.0 {
++            -1.0
++        } else {
++            1.0
++        };
++        let best_ans_with_tol = sign * best_so_far + tol;
++        far_from_best = sol_value > best_ans_with_tol;
++    }
+ 
+-        // for every current solution
+-        let num_sols = self.solver().solutions.len();
+-        for ii in 0..num_sols {
+-            // read in place: a copy per stored solution per insertion cost a memcpy each
+-            let test = self.solver().solutions.at(ii)?;
+-            let compared = compare_sorted(self, solution, test, sort_key)?;
+-            if let Some(kept) = compared.merged {
+-                self.solver_mut().solutions.set_at(ii, &kept)?;
+-                return Ok(());
+-            }
++    // remember Best solution values - cull solutions not within tol of best solution
++    if better_than_best {
++        s.best_answer_so_far_sq = this_sol_sq;
++    } else if far_from_best {
++        return Ok(());
++    }
+ 
+-            // If found an answer get out of loop
+-            if compared.before {
+-                insertion_index = ii;
+-                found_place = true;
+-                break;
+-            }
++    match op {
++        SolverOperation::Minimize
++        | SolverOperation::DirectedMinimize
++        | SolverOperation::ProjectedMinimize
++        | SolverOperation::Rayfire => {
++            better_than_best = this_sol_sq < s.best_answer_so_far_sq;
++            let best_ans_with_tol = best_so_far + tol;
++            far_from_best = sol_value > best_ans_with_tol;
+         }
++        SolverOperation::Maximize
++        | SolverOperation::DirectedMaximize
++        | SolverOperation::ProjectedMaximize => {
++            better_than_best = this_sol_sq > s.best_answer_so_far_sq;
++            let best_ans_with_tol = best_so_far - tol;
++            far_from_best = sol_value < best_ans_with_tol;
++        }
++        _ => {}
++    }
+ 
+-        let s = self.solver_mut();
+-        if found_place {
+-            // Insert it
+-            s.solutions.insert_at(insertion_index, solution, 1);
+-        } else {
+-            // Just add it to the end
+-            s.solutions.add(solution);
+-        }
+-
+-        // Once done go back and combine sequential solutions
+-        // Note that because things are not necessarily sequential
+-        // we have to compare every thing in the list to every other
+-        // thing in the list.
+-        let mut done = false;
+-        while !done && s.solutions.len() < COMBINE_BELOW && !s.solutions.is_empty() {
+-            done = true;
+-
+-            // For every solution
+-            let mut k = 0;
+-            while k + 1 < s.solutions.len() {
+-                // for all other solutions
+-                let mut j = k + 1;
+-                while j < s.solutions.len() {
+-                    // try to combine the solutions.
+-                    //   contiguous and overlapping intervals get unioned.
+-                    //   points contained in intervals get absorbed.
+-                    //   disjoint intervals remain disjoint.
+-                    //   point solutions remain distinct.
+-                    // in place: combine_min_max changes the pair only on its split path,
+-                    // after every fallible step, so an error leaves both as they were, as
+-                    // the copies did
+-                    let (min, max) = s.solutions.pair_mut(k, j)?;
+-                    let combined = combine_min_max(op, min, max, combine_contiguous_ranges)?;
+-                    if let Some(combined) = combined {
+-                        s.solutions.set_at(k, &combined)?;
+-                        s.solutions.remove_at(j, 1);
+-                        done = false;
+-                        break;
+-                    }
+-                    // (the split of a range around a tight point is made in place)
+-                    j += 1;
+-                }
++    // remember Best solution values - cull solutions not within tol of best solution
++    if better_than_best {
++        s.best_answer_so_far_sq = this_sol_sq;
++    } else if far_from_best {
++        return Ok(());
++    }
+ 
+-                // start over after combining solutions
+-                if !done {
+-                    break;
+-                }
+-                k += 1;
+-            }
++    // a long list is held in chunks while its solve runs ([`SortedRun`])
++    if let Some(mut run) = this.sorted_run().and_then(Option::take) {
++        if run.len == 0 && this.solver().solutions.len() >= RUN_FROM {
++            let s = this.solver_mut();
++            let sign = if op.is_plain_maximize() { -1.0 } else { 1.0 };
++            run.fill(s.solutions.as_slice(), sign);
++            s.solutions.set_size(0);
++        }
++        let chunked = run.len > 0;
++        let result = if chunked {
++            add_to_run(this, &mut run, solution, sort_key)
++        } else {
++            Ok(())
++        };
++        // below this the ranges are combined again, on the flat list
++        if run.len < COMBINE_BELOW {
++            run.drain_into(&mut this.solver_mut().solutions);
+         }
++        if let Some(slot) = this.sorted_run() {
++            *slot = Some(run);
++        }
++        if chunked {
++            return result;
++        }
++    }
+ 
+-        // If requesting only a single answer just keep the best
+-        if s.solution_requested == SolutionRequested::Single {
+-            // This assumes that we sorted by a meaningful
+-            // value and that the first answer is the best.
+-            s.solutions.set_size(1);
++    // Now do insertion sort
++    let mut found_place = false;
++    let mut insertion_index = this.solver().solutions.len();
++
++    // for every current solution
++    let num_sols = this.solver().solutions.len();
++    for ii in 0..num_sols {
++        // read in place: a copy per stored solution per insertion cost a memcpy each
++        let test = this.solver().solutions.at(ii)?;
++        let compared = compare_sorted(this, solution, test, sort_key)?;
++        if let Some(kept) = compared.merged {
++            this.solver_mut().solutions.set_at(ii, &kept)?;
++            return Ok(());
+         }
+ 
+-        // If we are minimizing or maximizing only keep those
+-        // solutions which are within tolerance of the best.
+-        if keeps_only_best(op) {
+-            let first = s.solutions.get_at(0)?;
+-            let mut last_index = s.solutions.len().saturating_sub(1);
+-            let mut this_tol = tol;
++        // If found an answer get out of loop
++        if compared.before {
++            insertion_index = ii;
++            found_place = true;
++            break;
++        }
++    }
+ 
+-            // To match old behavior, we check the distance between
+-            // intersection points on the ray.
+-            if op == SolverOperation::Rayfire {
+-                let last = s.solutions.get_at(last_index)?;
+-                let first_tol = first.object_tolerance_with(0, |o| self.object_zone_tol_3d(o))?;
+-                let last_tol = last.object_tolerance_with(0, |o| self.object_zone_tol_3d(o))?;
+-                this_tol = max2(tol, first_tol + last_tol);
++    let s = this.solver_mut();
++    if found_place {
++        // Insert it
++        s.solutions.insert_at(insertion_index, solution, 1);
++    } else {
++        // Just add it to the end
++        s.solutions.add(solution);
++    }
++
++    // Once done go back and combine sequential solutions
++    // Note that because things are not necessarily sequential
++    // we have to compare every thing in the list to every other
++    // thing in the list.
++    let mut done = false;
++    while !done && s.solutions.len() < COMBINE_BELOW && !s.solutions.is_empty() {
++        done = true;
++
++        // For every solution
++        let mut k = 0;
++        while k + 1 < s.solutions.len() {
++            // for all other solutions
++            let mut j = k + 1;
++            while j < s.solutions.len() {
++                // try to combine the solutions.
++                //   contiguous and overlapping intervals get unioned.
++                //   points contained in intervals get absorbed.
++                //   disjoint intervals remain disjoint.
++                //   point solutions remain distinct.
++                // in place: combine_min_max changes the pair only on its split path,
++                // after every fallible step, so an error leaves both as they were, as
++                // the copies did
++                let (min, max) = s.solutions.pair_mut(k, j)?;
++                let combined = combine_min_max(op, min, max, combine_contiguous_ranges)?;
++                if let Some(combined) = combined {
++                    s.solutions.set_at(k, &combined)?;
++                    s.solutions.remove_at(j, 1);
++                    done = false;
++                    break;
++                }
++                // (the split of a range around a tight point is made in place)
++                j += 1;
+             }
+-            let s = self.solver_mut();
+ 
+-            while s.solutions.len() > 1
+-                && (first.start.solution_value
+-                    - s.solutions.get_at(last_index)?.start.solution_value)
+-                    .abs()
+-                    > this_tol
+-            {
+-                s.solutions.set_size(s.solutions.len() - 1);
+-                last_index = s.solutions.len() - 1;
++            // start over after combining solutions
++            if !done {
++                break;
+             }
++            k += 1;
+         }
++    }
+ 
+-        Ok(())
++    // If requesting only a single answer just keep the best
++    if s.solution_requested == SolutionRequested::Single {
++        // This assumes that we sorted by a meaningful
++        // value and that the first answer is the best.
++        s.solutions.set_size(1);
++    }
++
++    // If we are minimizing or maximizing only keep those
++    // solutions which are within tolerance of the best.
++    if keeps_only_best(op) {
++        let first = s.solutions.get_at(0)?;
++        let mut last_index = s.solutions.len().saturating_sub(1);
++        let mut this_tol = tol;
++
++        // To match old behavior, we check the distance between
++        // intersection points on the ray.
++        if op == SolverOperation::Rayfire {
++            let last = s.solutions.get_at(last_index)?;
++            let first_tol = first.object_tolerance_with(0, |o| this.object_zone_tol_3d(o))?;
++            let last_tol = last.object_tolerance_with(0, |o| this.object_zone_tol_3d(o))?;
++            this_tol = max2(tol, first_tol + last_tol);
++        }
++        let s = this.solver_mut();
++
++        while s.solutions.len() > 1
++            && (first.start.solution_value
++                - s.solutions.get_at(last_index)?.start.solution_value)
++                .abs()
++                > this_tol
++        {
++            s.solutions.set_size(s.solutions.len() - 1);
++            last_index = s.solutions.len() - 1;
++        }
+     }
++
++    Ok(())
+ }
+ 
+ impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for GlobalSolver<'t, O> {
+@@ -2918,6 +2933,9 @@ impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for GlobalSolver<'t, O> {
+     fn solver_mut(&mut self) -> &mut GlobalSolver<'t, O> {
+         self
+     }
++    fn as_dyn(&mut self) -> &mut (dyn GlobalSolve<'t, O> + '_) {
++        self
++    }
+ }
+ 
+ #[cfg(test)]
+@@ -3157,6 +3175,9 @@ mod tests {
+             fn solver_mut(&mut self) -> &mut GlobalSolver<'static, Obj> {
+                 &mut self.base
+             }
++            fn as_dyn(&mut self) -> &mut (dyn GlobalSolve<'static, Obj> + '_) {
++                self
++            }
+ 
+             fn branch_may_contain_answers(&mut self, _: &Branch) -> Result<bool> {
+                 Ok(!self.stop)
+@@ -3669,6 +3690,9 @@ mod tests {
+             fn solver_mut(&mut self) -> &mut GlobalSolver<'t, UnitCurve> {
+                 &mut self.base
+             }
++            fn as_dyn(&mut self) -> &mut (dyn GlobalSolve<'t, UnitCurve> + '_) {
++                self
++            }
+ 
+             fn local_solve(&mut self, branch: &Branch) -> Result<bool> {
+                 let leaf_id = branch[1].unwrap();
+@@ -3833,6 +3857,9 @@ mod tests {
+             fn solver_mut(&mut self) -> &mut GlobalSolver<'static, Obj> {
+                 &mut self.base
+             }
++            fn as_dyn(&mut self) -> &mut (dyn GlobalSolve<'static, Obj> + '_) {
++                self
++            }
+             fn branch_may_contain_answers(&mut self, _: &Branch) -> Result<bool> {
+                 Ok(true)
+             }
+@@ -3898,6 +3925,9 @@ mod tests {
+         fn solver_mut(&mut self) -> &mut GlobalSolver<'static, Obj> {
+             &mut self.base
+         }
++        fn as_dyn(&mut self) -> &mut (dyn GlobalSolve<'static, Obj> + '_) {
++            self
++        }
+ 
+         fn sorted_run(&mut self) -> Option<&mut Option<SortedRun<Obj>>> {
+             Some(&mut self.run)
+diff --git a/src/intersect/adv_surface_intersector.rs b/src/intersect/adv_surface_intersector.rs
+index 1ef9c3c..46c00c1 100644
+--- a/src/intersect/adv_surface_intersector.rs
++++ b/src/intersect/adv_surface_intersector.rs
+@@ -1228,6 +1228,9 @@ impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for AdvSurfaceIntersector<'_
+     fn solver_mut(&mut self) -> &mut GlobalSolver<'t, O> {
+         &mut self.solver
+     }
++    fn as_dyn(&mut self) -> &mut (dyn GlobalSolve<'t, O> + '_) {
++        self
++    }
+ 
+     /// `SolveBranch`: for `SM_SO_INTERSECT`, subdivides to the leaf pairs and saves
+     /// the closest midpoint pair of each leaf solve as a 4-variable single-value
+diff --git a/src/intersect/surface_tracer.rs b/src/intersect/surface_tracer.rs
+index ffacf56..69df1bb 100644
+--- a/src/intersect/surface_tracer.rs
++++ b/src/intersect/surface_tracer.rs
+@@ -1877,6 +1877,9 @@ where
+     fn solver_mut(&mut self) -> &mut GlobalSolver<'t, O> {
+         &mut self.solver
+     }
++    fn as_dyn(&mut self) -> &mut (dyn GlobalSolve<'t, O> + '_) {
++        self
++    }
+ 
+     fn branch_may_contain_answers(&mut self, branch: &Branch) -> Result<bool> {
+         self.tracer
+diff --git a/src/intersect/topology_solver/p1.rs b/src/intersect/topology_solver/p1.rs
+index 82f84c1..97ba9fd 100644
+--- a/src/intersect/topology_solver/p1.rs
++++ b/src/intersect/topology_solver/p1.rs
+@@ -957,6 +957,9 @@ impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for TopologySolver<'t, '_, O
+     fn solver_mut(&mut self) -> &mut GlobalSolver<'t, O> {
+         &mut self.base
+     }
++    fn as_dyn(&mut self) -> &mut (dyn GlobalSolve<'t, O> + '_) {
++        self
++    }
+ 
+     fn object_zone_tol_3d(&self, object: O) -> Result<f64> {
+         self.objects.object_zone_tol_3d(self.kernel, object)
+diff --git a/src/surface/surface/p10.rs b/src/surface/surface/p10.rs
+index e9e4ba1..1e0c279 100644
+--- a/src/surface/surface/p10.rs
++++ b/src/surface/surface/p10.rs
+@@ -1538,6 +1538,9 @@ impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for CertifiedLsi<'t, '_, O>
+     fn solver_mut(&mut self) -> &mut crate::geom::global_solver::GlobalSolver<'t, O> {
+         &mut self.solver.base
+     }
++    fn as_dyn(&mut self) -> &mut (dyn GlobalSolve<'t, O> + '_) {
++        self
++    }
+ 
+     fn branch_may_contain_answers(&mut self, branch: &Branch) -> Result<bool> {
+         let may = self.solver.may_contain_answers(branch)?;
+diff --git a/src/surface/surface/p11.rs b/src/surface/surface/p11.rs
+index cd5d85f..ea2e197 100644
+--- a/src/surface/surface/p11.rs
++++ b/src/surface/surface/p11.rs
+@@ -1235,6 +1235,9 @@ impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for CsGlobalSolver<'t, '_, O
+     fn solver_mut(&mut self) -> &mut GlobalSolver<'t, O> {
+         &mut self.base
+     }
++    fn as_dyn(&mut self) -> &mut (dyn GlobalSolve<'t, O> + '_) {
++        self
++    }
+ 
+     fn branch_may_contain_answers(&mut self, branch: &Branch) -> Result<bool> {
+         // (surface::surface::p1)
+diff --git a/src/surface/surface/p2.rs b/src/surface/surface/p2.rs
+index 4b46124..5099573 100644
+--- a/src/surface/surface/p2.rs
++++ b/src/surface/surface/p2.rs
+@@ -4812,7 +4812,7 @@ impl Surface {
+         &self,
+         k: &Kernel,
+         this: O,
+-        geometry: &impl ClassGeometry<O>,
++        geometry: &dyn ClassGeometry<O>,
+         classification: &mut CurveClassification<O>,
+     ) -> Result<()> {
+         // init output
+@@ -9220,6 +9220,9 @@ impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for LsiGlobalSolver<'t, '_,
+     fn solver_mut(&mut self) -> &mut GlobalSolver<'t, O> {
+         &mut self.base
+     }
++    fn as_dyn(&mut self) -> &mut (dyn GlobalSolve<'t, O> + '_) {
++        self
++    }
+ 
+     fn branch_may_contain_answers(&mut self, branch: &Branch) -> Result<bool> {
+         self.may_contain_answers(branch)
+diff --git a/src/surface/surface/p7.rs b/src/surface/surface/p7.rs
+index 658c25e..c181622 100644
+--- a/src/surface/surface/p7.rs
++++ b/src/surface/surface/p7.rs
+@@ -3598,6 +3598,9 @@ impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for SpGlobalSolver<'t, '_, O
+     fn solver_mut(&mut self) -> &mut GlobalSolver<'t, O> {
+         &mut self.base
+     }
++    fn as_dyn(&mut self) -> &mut (dyn GlobalSolve<'t, O> + '_) {
++        self
++    }
+ 
+     fn branch_may_contain_answers(&mut self, branch: &Branch) -> Result<bool> {
+         self.may_contain_answers(branch)
+@@ -3737,6 +3740,9 @@ impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for SsGlobalSolver<'t, '_, O
+     fn solver_mut(&mut self) -> &mut GlobalSolver<'t, O> {
+         &mut self.base
+     }
++    fn as_dyn(&mut self) -> &mut (dyn GlobalSolve<'t, O> + '_) {
++        self
++    }
+ 
+     fn branch_may_contain_answers(&mut self, branch: &Branch) -> Result<bool> {
+         self.may_contain_answers(branch)
+diff --git a/src/surface/surface/p9.rs b/src/surface/surface/p9.rs
+index df13d76..e061cd5 100644
+--- a/src/surface/surface/p9.rs
++++ b/src/surface/surface/p9.rs
+@@ -669,6 +669,9 @@ impl<'a, O: SolutionObject + 'a> GlobalSolve<'a, O> for CsiGlobalSolver<'a, '_,
+     fn solver_mut(&mut self) -> &mut GlobalSolver<'a, O> {
+         &mut self.base
+     }
++    fn as_dyn(&mut self) -> &mut (dyn GlobalSolve<'a, O> + '_) {
++        self
++    }
+     fn local_solve(&mut self, branch: &Branch) -> Result<bool> {
+         let k = self.kernel;
+         self.local_solve_branch(k, branch)

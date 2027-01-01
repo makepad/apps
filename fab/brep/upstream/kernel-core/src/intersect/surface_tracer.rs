@@ -1877,6 +1877,9 @@ where
     fn solver_mut(&mut self) -> &mut GlobalSolver<'t, O> {
         &mut self.solver
     }
+    fn as_dyn(&mut self) -> &mut (dyn GlobalSolve<'t, O> + '_) {
+        self
+    }
 
     fn branch_may_contain_answers(&mut self, branch: &Branch) -> Result<bool> {
         self.tracer
@@ -2184,4 +2187,4 @@ pub fn tracer_surface_cache<O: Copy + PartialEq>(
 #[cfg(test)]
 #[path = "surface_tracer_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0042, T1.

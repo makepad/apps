@@ -61,7 +61,7 @@ const OP: &str =
 type EdgeEnds<'g> = (&'g Brep, EdgeId, VertexId, VertexId);
 
 /// The face a classification object names, with its B-rep.
-fn face_of<O: ClassObject>(g: &impl ClassGeometry<O>, o: O) -> Option<(&Brep, FaceId)> {
+fn face_of<O: ClassObject>(g: &dyn ClassGeometry<O>, o: O) -> Option<(&Brep, FaceId)> {
     match g.topology_entity(o)? {
         (b, EntityRef::Face(f)) => Some((b, f)),
         _ => None,
@@ -71,7 +71,7 @@ fn face_of<O: ClassObject>(g: &impl ClassGeometry<O>, o: O) -> Option<(&Brep, Fa
 /// Whether `ivl` runs along an edge E (a piece of it or the whole): its middle is classified
 /// to E and each end to E or one of E's vertices. Returns E's ends if so.
 fn run_along<'g, O: ClassObject>(
-    g: &'g impl ClassGeometry<O>,
+    g: &'g dyn ClassGeometry<O>,
     ivl: &CurveInterval<O>,
 ) -> Option<EdgeEnds<'g>> {
     if ivl.mid.point_class() != PointClassType::Edge {
@@ -118,7 +118,7 @@ impl<O: ClassObject> CoincidentSide<'_, O> {
     /// `mid_on_t` is (same class and object).
     fn copies(
         &self,
-        g: &impl ClassGeometry<O>,
+        g: &dyn ClassGeometry<O>,
         ends: EdgeEnds<'_>,
         mid_on_t: &CurveInterval<O>,
     ) -> Result<bool> {
@@ -143,7 +143,7 @@ impl<O: ClassObject> CoincidentSide<'_, O> {
     fn keeps_ends(
         &self,
         k: &Kernel,
-        g: &impl ClassGeometry<O>,
+        g: &dyn ClassGeometry<O>,
         ends: EdgeEnds<'_>,
         run_cc: &CurveClassification<O>,
         ll: usize,
@@ -208,7 +208,7 @@ impl<O: ClassObject> CoincidentSide<'_, O> {
 #[allow(clippy::too_many_arguments)]
 fn copied_by_coincident_pair<O: ClassObject>(
     k: &Kernel,
-    g: &impl ClassGeometry<O>,
+    g: &dyn ClassGeometry<O>,
     all: &[FacePairIntersection<O>],
     side: usize,
     (run_cc, t_cc): (&CurveClassification<O>, &CurveClassification<O>),
@@ -295,7 +295,7 @@ fn copied_by_coincident_pair<O: ClassObject>(
 /// Cancellation; those of the classification reads, the edge walks and the evaluations.
 pub(super) fn drop_runs_along_coincident_copies<O: ClassObject>(
     k: &Kernel,
-    g: &impl ClassGeometry<O>,
+    g: &dyn ClassGeometry<O>,
     intersections: &mut [FacePairIntersection<O>],
     tol: f64,
 ) -> Result<usize> {
@@ -339,3 +339,4 @@ pub(super) fn drop_runs_along_coincident_copies<O: ClassObject>(
     }
     Ok(dropped.len())
 }
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0043.

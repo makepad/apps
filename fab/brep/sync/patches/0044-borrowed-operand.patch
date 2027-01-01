@@ -1,0 +1,282 @@
+Solidsync-Patch: 0044 borrowed-operand
+Crate: upstream/kernel-core
+What: A solve between a borrowed curve and a borrowed surface names them with one shared handle, `BorrowedOperand`. Solves that name no object use `NoObject`.
+Refreshed-At: 0db854caa3cfd1ff76abb815bbcfdec08e13965e
+Why: Each such handle type compiled its own copy of the solvers.
+Guard: makepad-csg-brep-kernel-core/lib::curve_plane_crossings_include_both_arc_ends_and_respect_the_interval; makepad-csg-brep-kernel-core/lib::intersect_breps_of_overlapping_boxes_gives_curves
+Upstreamable: yes: no change in results
+Files: src/boolean/api_brep.rs base=04666183bf22f591ff86cc61bdfe475c93a6f311a414e336c9dacea7bf3d47c7 result=56f29734d509fddcaaa16fd33ec8ddafe83101c6f85556bfc4d50e9b4eff6a35
+Files: src/geom/solution_array.rs base=245ea68731ce666af5d8ae8358c1905996900f15764432cf40cc3ef59094f823 result=fb435e49694ce4927cac3c36fd12b2c4027824f9ceb808ba23ad12e38a66b2b7
+Files: src/intersect/api_intersectors.rs base=191de3e09f89f122540c1d2a398df79eff5286748c00ab6f4f3fe7b9f6d8529a result=50fcd32ff41180cf80250ec2e77bc8a9cb8c4b12bac4bef5a4d481a15a893b70
+Files: src/intersect/surface_drop_lib/p2.rs base=0c7e2a9d2d6af6301259db3c9dd206a2e76e1a1f90939964ef3eba330c7b3963 result=b3f8e5861f57fa96a29742f1b9dbc2bbca1eab67505a2c19fac4c5620c45e7fd
+Files: src/intersect/surface_drop_lib/p3.rs base=19b5978021e386d000f903631f21f338df4da0a1c9086b468126d0b5c06a6fdf result=5bdc41a2827327e9b45a18212f03089535f049f810fe35e61848d7e62501d572
+Files: src/intersect/surface_intersector/p3.rs base=cc8b8cf011c8c3d8223ddffe523f3c6c915934b14e59957d163e9769f415f158 result=22e028bb924c465498e5eb1f35644a919d6f9a1216029d86b13ad75c137f3947
+Files: src/sweep/trans_sweep_geometry.rs base=53ccd44a15674cc237f85c05bde6c69c5c477fe656c0a362b41704d7112938c2 result=658e031be56af753976188b5ae9404ac4c4497aeafc92e8d6f4180e44257a00b
+---
+diff --git a/src/boolean/api_brep.rs b/src/boolean/api_brep.rs
+index 615086a..b975b2f 100644
+--- a/src/boolean/api_brep.rs
++++ b/src/boolean/api_brep.rs
+@@ -2629,7 +2629,7 @@ pub fn faces_that_meet(
+                 if ce.proved_apart(k, de.interval, ch, dh.interval, grow)? {
+                     continue;
+                 }
+-                let met = ce.global_curve_intersect::<crate::topology::ObjectHandle>(
++                let met = ce.global_curve_intersect::<crate::surface::surface::p4::NoObject>(
+                     k,
+                     &de.interval,
+                     ch,
+diff --git a/src/geom/solution_array.rs b/src/geom/solution_array.rs
+index 98403dc..029309e 100644
+--- a/src/geom/solution_array.rs
++++ b/src/geom/solution_array.rs
+@@ -641,6 +641,52 @@ impl SolutionObject for OperandObject {
+     }
+ }
+ 
++/// A borrowed operand of a solve: upstream's solutions point at the curve and the
++/// surface themselves, and `SmSolution::GetParameterInterval` reads the natural interval
++/// or domain back when it is asked, as they are then. Compares by identity, like a
++/// pointer.
++#[derive(Debug, Clone, Copy)]
++pub enum BorrowedOperand<'a> {
++    /// A curve operand.
++    Curve(&'a crate::curve::curve::Curve),
++    /// A surface operand.
++    Surface(&'a crate::surface::surface::Surface),
++}
++
++impl PartialEq for BorrowedOperand<'_> {
++    fn eq(&self, other: &Self) -> bool {
++        match (self, other) {
++            (Self::Curve(a), Self::Curve(b)) => core::ptr::eq(*a, *b),
++            (Self::Surface(a), Self::Surface(b)) => core::ptr::eq(*a, *b),
++            _ => false,
++        }
++    }
++}
++
++impl SolutionObject for BorrowedOperand<'_> {
++    fn kind(&self) -> ObjectKind {
++        match self {
++            Self::Curve(_) => ObjectKind::Curve,
++            Self::Surface(_) => ObjectKind::Surface,
++        }
++    }
++
++    fn natural_interval(&self) -> Option<Extent1d> {
++        match self {
++            Self::Curve(c) => Some(c.natural_interval()),
++            Self::Surface(_) => None,
++        }
++    }
++
++    fn natural_uv_domain(&self) -> Option<crate::geom::extent2d::Extent2d> {
++        match self {
++            Self::Curve(_) => None,
++            // (kernel-free: a lazy analytic answers its NURB-less base's empty domain)
++            Self::Surface(s) => Some(s.natural_uv_domain_if_built()),
++        }
++    }
++}
++
+ /// One point of a solution space (`SmSolutionEnd`): a solution value (typically
+ /// a distance) and the parameters of the objects at that point, concatenated in
+ /// object order (a curve takes one, a surface two, ...).
+diff --git a/src/intersect/api_intersectors.rs b/src/intersect/api_intersectors.rs
+index 19a9ec4..493e0bf 100644
+--- a/src/intersect/api_intersectors.rs
++++ b/src/intersect/api_intersectors.rs
+@@ -69,7 +69,7 @@ use crate::geom::extent1d::{Extent1d, ExtentPointType};
+ use crate::geom::extent2d::Extent2d;
+ use crate::geom::extent3d::Extent3d;
+ use crate::geom::solution_array::{
+-    ObjectKind, SolutionArray, SolutionEnd, SolutionObject, SolutionType,
++    BorrowedOperand, SolutionArray, SolutionEnd, SolutionObject, SolutionType,
+ };
+ use crate::geom::tol::{zone_tol3d, USE_DEFAULT};
+ use crate::geom::vector2d::Point2;
+@@ -742,51 +742,6 @@ pub fn intersect_breps(
+     (Intersections { curves, points }, status)
+ }
+ 
+-/// The solution objects of the curve/surface solve of [`intersect_curve_surface`],
+-/// [`intersect_curve_face`] and [`intersect_curve_brep`]: upstream's solutions name the
+-/// curve and the surface (`GlobalCurveIntersect`), whose natural interval and domain the
+-/// solver reads back (`SmSolution::GetParameterInterval`). Compares by identity, like a
+-/// pointer.
+-#[derive(Clone, Copy)]
+-enum Operand<'a> {
+-    Curve(&'a Curve),
+-    Surface(&'a Surface),
+-}
+-
+-impl PartialEq for Operand<'_> {
+-    fn eq(&self, other: &Self) -> bool {
+-        match (self, other) {
+-            (Self::Curve(a), Self::Curve(b)) => core::ptr::eq(*a, *b),
+-            (Self::Surface(a), Self::Surface(b)) => core::ptr::eq(*a, *b),
+-            _ => false,
+-        }
+-    }
+-}
+-
+-impl SolutionObject for Operand<'_> {
+-    fn kind(&self) -> ObjectKind {
+-        match self {
+-            Self::Curve(_) => ObjectKind::Curve,
+-            Self::Surface(_) => ObjectKind::Surface,
+-        }
+-    }
+-
+-    fn natural_interval(&self) -> Option<Extent1d> {
+-        match self {
+-            Self::Curve(c) => Some(c.natural_interval()),
+-            Self::Surface(_) => None,
+-        }
+-    }
+-
+-    fn natural_uv_domain(&self) -> Option<Extent2d> {
+-        match self {
+-            Self::Curve(_) => None,
+-            // (kernel-free: a lazy analytic answers its NURB-less base's empty domain)
+-            Self::Surface(s) => Some(s.natural_uv_domain_if_built()),
+-        }
+-    }
+-}
+-
+ /// The curves and points of [`intersect_curve_surface`], [`intersect_curve_face`] and
+ /// [`intersect_curve_brep`].
+ #[derive(Debug, Clone, Default)]
+@@ -851,7 +806,7 @@ pub fn curve_plane_parameters(
+     let tolerance = zone_tol3d(k, USE_DEFAULT);
+     let solutions = surface.global_curve_intersect(
+         k,
+-        [Operand::Curve(curve), Operand::Surface(&surface)],
++        [BorrowedOperand::Curve(curve), BorrowedOperand::Surface(&surface)],
+         &surface.natural_uv_domain_with_nurb(k)?,
+         curve,
+         interval,
+@@ -925,7 +880,7 @@ pub fn curve_plane_section(
+     let tolerance = zone_tol3d(k, USE_DEFAULT);
+     let solutions = surface.global_curve_intersect(
+         k,
+-        [Operand::Curve(curve), Operand::Surface(&surface)],
++        [BorrowedOperand::Curve(curve), BorrowedOperand::Surface(&surface)],
+         &surface.natural_uv_domain_with_nurb(k)?,
+         curve,
+         interval,
+@@ -1001,7 +956,7 @@ fn curve_surface_solutions(
+ ) -> Result<Vec<CurveSurfaceSolution>> {
+     let solutions = surface.global_curve_intersect(
+         k,
+-        [Operand::Curve(curve), Operand::Surface(surface)],
++        [BorrowedOperand::Curve(curve), BorrowedOperand::Surface(surface)],
+         uv_domain,
+         curve,
+         &curve.natural_interval(),
+@@ -1687,7 +1642,7 @@ mod tests {
+             let sols = plane
+                 .global_curve_intersect(
+                     &k,
+-                    [Operand::Curve(c), Operand::Surface(&plane)],
++                    [BorrowedOperand::Curve(c), BorrowedOperand::Surface(&plane)],
+                     &plane.natural_uv_domain_with_nurb(&k).unwrap(),
+                     c,
+                     &c.natural_interval(),
+diff --git a/src/intersect/surface_drop_lib/p2.rs b/src/intersect/surface_drop_lib/p2.rs
+index 18c4c22..b577a95 100644
+--- a/src/intersect/surface_drop_lib/p2.rs
++++ b/src/intersect/surface_drop_lib/p2.rs
+@@ -100,7 +100,6 @@ use crate::surface::surface::p2::{drop_vectors, SurfaceKind};
+ use crate::surface::surface::p4::NoObject;
+ use crate::surface::surface::p7::{approx_derivative_lengths, drop_vectors_at};
+ use crate::surface::surface::Surface;
+-use crate::topology::ObjectHandle;
+ 
+ use super::boundary_moves::{fix_boundary_curves_bounded, MoveBound};
+ use super::knot_lines::KnotLines;
+@@ -398,7 +397,7 @@ fn local_point_solve(
+     point: Point3,
+     guess: Point2,
+ ) -> Result<(bool, Point2)> {
+-    let r = surface.local_point_solve::<ObjectHandle>(
++    let r = surface.local_point_solve::<NoObject>(
+         k,
+         uv_domain,
+         SolverOperation::Minimize,
+diff --git a/src/intersect/surface_drop_lib/p3.rs b/src/intersect/surface_drop_lib/p3.rs
+index a95e279..58b2525 100644
+--- a/src/intersect/surface_drop_lib/p3.rs
++++ b/src/intersect/surface_drop_lib/p3.rs
+@@ -196,7 +196,7 @@ use crate::surface::surface::p4::FaceTest;
+ use crate::surface::surface::p5::within_a_pole;
+ use crate::surface::surface::Surface;
+ use crate::surface::surface_point_solve::p2::with_out_of_bounds_enabled;
+-use crate::topology::ObjectHandle;
++use crate::surface::surface::p4::NoObject;
+ 
+ use super::boundary_moves::{uneven_widening, MoveBound};
+ use super::clamped_sliver::{
+@@ -758,7 +758,7 @@ fn drop_point_near_seam(
+ 
+     let mut best: Option<(Point2, f64)> = None;
+     for seed in seeds.into_iter().flatten() {
+-        let r = surface.local_point_solve::<ObjectHandle>(
++        let r = surface.local_point_solve::<NoObject>(
+             k,
+             uv_domain,
+             SolverOperation::Normalize,
+diff --git a/src/intersect/surface_intersector/p3.rs b/src/intersect/surface_intersector/p3.rs
+index ebf7155..65379b3 100644
+--- a/src/intersect/surface_intersector/p3.rs
++++ b/src/intersect/surface_intersector/p3.rs
+@@ -141,6 +141,7 @@ use crate::surface::surface::{Surface, SurfaceKind};
+ use crate::surface::surface_cache::face_context::FaceQueries;
+ use crate::surface::surface_cache::p1::{read_caches, CacheReader, SurfaceCacheState};
+ use crate::surface::surface_cache::{SolveModes, SurfaceCache};
++use crate::surface::surface::p4::NoObject;
+ use crate::topology::ObjectHandle;
+ use std::sync::Arc;
+ 
+@@ -2817,7 +2818,7 @@ impl SurfaceIntersector<'_> {
+         // Invert on each regular surface separately. The STEP generator inverse loses
+         // accuracy near its circle's extrema, even for points exactly on the arch.
+         for ((s, domain), uv) in surfaces.into_iter().zip(self.uv_domains).zip(&mut uvs) {
+-            let solve = self.surface(s).local_point_solve_0::<ObjectHandle>(
++            let solve = self.surface(s).local_point_solve_0::<NoObject>(
+                 k,
+                 &domain,
+                 SolverOperation::Intersect,
+@@ -3122,7 +3123,7 @@ impl SurfaceIntersector<'_> {
+         let root = p_star + e_x * x + e_y * y + e_z * z;
+         let mut uvs = guess;
+         for ((s, domain), uv) in surfaces.into_iter().zip(self.uv_domains).zip(&mut uvs) {
+-            let solve = self.surface(s).local_point_solve_0::<ObjectHandle>(
++            let solve = self.surface(s).local_point_solve_0::<NoObject>(
+                 k,
+                 &domain,
+                 SolverOperation::Intersect,
+diff --git a/src/sweep/trans_sweep_geometry.rs b/src/sweep/trans_sweep_geometry.rs
+index 72e5e45..ad92898 100644
+--- a/src/sweep/trans_sweep_geometry.rs
++++ b/src/sweep/trans_sweep_geometry.rs
+@@ -41,7 +41,8 @@ use crate::nurbs::knots::Side;
+ use crate::surface::surf_of_revolution::p1::{gen_base, gen_base_mut};
+ use crate::surface::surface::Surface;
+ use crate::sweep::topology_sweep::{SweepCheckType, SweepGeometryCreation};
+-use crate::topology::{edge, face, vertex, Brep, EdgeId, FaceId, ObjectHandle, VertexId};
++use crate::surface::surface::p4::NoObject;
++use crate::topology::{edge, face, vertex, Brep, EdgeId, FaceId, VertexId};
+ 
+ const OP: &str = "sweep::trans_sweep_geometry";
+ 
+@@ -213,7 +214,7 @@ impl TranslationalSweepGeometry {
+         sweep_vector: Vec3,
+     ) -> Result<SweepCheckType> {
+         let vectors = [sweep_vector];
+-        let options = PropertyAnalysisOptions::<ObjectHandle> {
++        let options = PropertyAnalysisOptions::<NoObject> {
+             opt_vectors: &vectors,
+             ..Default::default()
+         };

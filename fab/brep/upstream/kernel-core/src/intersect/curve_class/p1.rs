@@ -730,19 +730,17 @@ pub fn in_reach_region(
 /// How `SetPointClassParameters` reaches the classifications' objects: read-only, or
 /// with topology the point solves may change.
 pub(super) trait PointParams<O> {
-    type Geometry: ClassGeometry<O>;
-    fn geometry(&self) -> &Self::Geometry;
+    fn geometry(&self) -> &dyn ClassGeometry<O>;
     /// `pc.ComputePointParameters(point)`.
     fn compute(&mut self, k: &Kernel, pc: &mut PointClassification<O>, point: Point3)
         -> Result<()>;
 }
 
 /// Read-only access ([`CurveClassification::set_point_class_parameters`]).
-pub(super) struct ReadOnlyParams<'g, G>(pub(super) &'g G);
+pub(super) struct ReadOnlyParams<'g, O>(pub(super) &'g dyn ClassGeometry<O>);
 
-impl<O: ClassObject, G: ClassGeometry<O>> PointParams<O> for ReadOnlyParams<'_, G> {
-    type Geometry = G;
-    fn geometry(&self) -> &G {
+impl<O: ClassObject> PointParams<O> for ReadOnlyParams<'_, O> {
+    fn geometry(&self) -> &dyn ClassGeometry<O> {
         self.0
     }
     fn compute(
@@ -756,11 +754,10 @@ impl<O: ClassObject, G: ClassGeometry<O>> PointParams<O> for ReadOnlyParams<'_, 
 }
 
 /// Mutable access ([`CurveClassification::set_point_class_parameters_mut`]).
-pub(super) struct MutableParams<'g, G>(pub(super) &'g mut G);
+pub(super) struct MutableParams<'g, O>(pub(super) &'g mut dyn super::p5::ClassGeometryMut<O>);
 
-impl<O: ClassObject, G: super::p5::ClassGeometryMut<O>> PointParams<O> for MutableParams<'_, G> {
-    type Geometry = G;
-    fn geometry(&self) -> &G {
+impl<O: ClassObject> PointParams<O> for MutableParams<'_, O> {
+    fn geometry(&self) -> &dyn ClassGeometry<O> {
         self.0
     }
     fn compute(
@@ -1259,7 +1256,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn source_reach_in(
         &self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         working: &Curve,
     ) -> Result<SourceReach> {
         if let Some(reach) = self.source_reach {
@@ -1291,7 +1288,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn source_reach_at_point(
         &self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         working: &Curve,
         point: Point3,
     ) -> Result<SourceReach> {
@@ -1489,7 +1486,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn classify_crv_loc(
         &self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         point_class: &PointClassification<O>,
         param: f64,
     ) -> Result<Point3> {
@@ -1517,7 +1514,7 @@ impl<O: ClassObject> CurveClassification<O> {
     pub fn set_point_class_parameters(
         &mut self,
         k: &Kernel,
-        geometry: &impl ClassGeometry<O>,
+        geometry: &dyn ClassGeometry<O>,
         set_mids: bool,
     ) -> Result<()> {
         self.set_point_class_parameters_in(k, &mut ReadOnlyParams(geometry), set_mids)
@@ -1543,7 +1540,7 @@ impl<O: ClassObject> CurveClassification<O> {
     fn set_point_class_parameters_in(
         &mut self,
         k: &Kernel,
-        access: &mut impl PointParams<O>,
+        access: &mut dyn PointParams<O>,
         set_mids: bool,
     ) -> Result<()> {
         let num_cis = self.data.len();
@@ -1695,7 +1692,7 @@ impl<O: ClassObject> CurveClassification<O> {
     /// The curve geometry, or an error for no curve.
     pub(super) fn curve_geometry<'g>(
         &self,
-        geometry: &'g impl ClassGeometry<O>,
+        geometry: &'g dyn ClassGeometry<O>,
     ) -> Result<&'g Curve> {
         let c = self
             .curve
@@ -1734,7 +1731,7 @@ pub fn src_zone_tol_3d_of<O: ClassObject>(
 /// Those of [`PointClassification::obj_zone_tol_3d`].
 pub fn interval_obj_zone_tol_3d<O: ClassObject>(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     interval: Option<&CurveInterval<O>>,
 ) -> Result<f64> {
     match interval {
@@ -2411,8 +2408,8 @@ pub struct CciGeometryRefs<'g, O> {
 /// [`SolidError::InvalidInput`] for a surface or UV curve handle that does not resolve
 /// and for a face without a surface (upstream adds the `NULL` surface and dereferences
 /// it later).
-pub fn get_cci_geometry_in<'g, O: ClassObject, G: ClassGeometry<O>>(
-    geometry: &'g G,
+pub fn get_cci_geometry_in<'g, O: ClassObject>(
+    geometry: &'g dyn ClassGeometry<O>,
     classification: &CurveClassification<O>,
     edge: O,
 ) -> Result<CciGeometryRefs<'g, O>> {
@@ -2565,7 +2562,7 @@ pub fn get_cci_geometry_in<'g, O: ClassObject, G: ClassGeometry<O>>(
 /// The B-rep edge behind edge handle `edge` ([`ClassGeometry::topology_entity`]); an
 /// adapter that cannot resolve it keeps the `SmEdge::GetFaces` deferral.
 fn cci_edge_of<O: ClassObject>(
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     edge: O,
 ) -> Result<(&crate::topology::Brep, crate::topology::EdgeId)> {
     match geometry.topology_entity(edge) {
@@ -2881,7 +2878,7 @@ fn apply_point_solution_impl<O, S: Copy>(
 /// edge curve upstream dereferences; those of the drop point.
 pub fn make_consistent_classifications<O: ClassObject>(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
+    geometry: &dyn ClassGeometry<O>,
     classification: &mut CurveClassification<O>,
 ) -> Result<()> {
     const OP: &str = "sm_MakeConsistentClassifications";
@@ -2984,7 +2981,7 @@ pub fn make_consistent_classifications<O: ClassObject>(
 }
 
 /// `SmVertex::GetEdges`: the handles of the edges attached to vertex handle `vertex`.
-fn vertex_edges<O: ClassObject>(geometry: &impl ClassGeometry<O>, vertex: O) -> Result<Vec<O>> {
+fn vertex_edges<O: ClassObject>(geometry: &dyn ClassGeometry<O>, vertex: O) -> Result<Vec<O>> {
     const UPSTREAM: &str = "SmVertex::GetEdges";
     let (b, v) = super::p7::vertex_of(geometry, vertex, UPSTREAM)?;
     crate::topology::vertex::edges(b, v, None)?
@@ -3589,4 +3586,4 @@ fn check_target_omission(lower: f64, target: f64, tolerance: f64) -> Result<()> 
 #[cfg(test)]
 #[path = "p1_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0015, T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0015, patch 0043, T1.

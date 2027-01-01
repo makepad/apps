@@ -187,6 +187,9 @@ impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for MergeSolver<'t, O> {
     fn solver_mut(&mut self) -> &mut GlobalSolver<'t, O> {
         &mut self.base
     }
+    fn as_dyn(&mut self) -> &mut (dyn GlobalSolve<'t, O> + '_) {
+        self
+    }
 
     fn identical_solutions(
         &self,
@@ -2609,4 +2612,4 @@ fn split_in_three(interval: &Extent1d) -> [Extent1d; 3] {
 #[cfg(test)]
 #[path = "p6_tests.rs"]
 mod tests;
-// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, T1.
+// Modified for Makepad by fab/brep/sync/tool (fab/brep/SYNC.md): patch 0035, patch 0042, T1.

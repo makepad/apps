@@ -318,7 +318,7 @@ impl Panel {
         ui.view(cx, ids!(parts_rule)).set_visible(cx, has_duck && has_projector);
         ui.widget(cx, ids!(beam_view)).set_visible(cx, !has_projector && !self.out);
         let pop = ui.button(cx, ids!(pop_out));
-        pop.set_text(cx, if self.out { "Dock Screen" } else { "Pop Out Screen" });
+        pop.set_text(cx, if self.out { "Dock" } else { "Pop Out" });
         pop.set_active(cx, self.out);
 
         let show = self.show.clone();

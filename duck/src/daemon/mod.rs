@@ -17,6 +17,8 @@ use std::sync::Arc;
 pub struct Control {
     pub quit: AtomicBool,
     pub emergency_stop: AtomicBool,
+    /// The operator took the stop back. A stop that is asked for later takes this back.
+    pub clear_stop: AtomicBool,
     /// The worker's answer to `quit`: its thread has nothing left to do.
     pub ended: AtomicBool,
     /// The robot's microphone is to be open.
@@ -84,6 +86,11 @@ impl Ends {
             self.forget_commands();
         }
         stop
+    }
+
+    /// Whether the operator took the stop back. Look for a stop first: one from before this is taken back too.
+    pub fn take_clear_stop(&mut self) -> bool {
+        self.control.clear_stop.swap(false, Ordering::AcqRel)
     }
 }
 
@@ -174,7 +181,14 @@ impl Worker {
     pub fn emergency_stop(&mut self) {
         self.waiting.clear();
         self.hush_speaker();
+        self.control.clear_stop.store(false, Ordering::Release);
         self.control.emergency_stop.store(true, Ordering::Release);
+    }
+
+    /// The operator takes the stop back, also where the robot was never told of it. It moves nothing: a robot that
+    /// did stop stays so until an Init.
+    pub fn clear_stop(&mut self) {
+        self.control.clear_stop.store(true, Ordering::Release);
     }
 
     pub fn latest(&mut self) -> &DuckSnapshot {

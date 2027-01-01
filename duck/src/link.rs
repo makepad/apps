@@ -182,7 +182,7 @@ pub struct TofFrame {
 }
 
 /// A picture, three bytes a pixel, rows packed.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CameraFrame {
     pub width: u16,
     pub height: u16,
@@ -246,6 +246,28 @@ impl VideoFrame {
     }
 }
 
+/// An H.264 picture of a stream: one access unit in Annex B form.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct H264Frame {
+    pub width: u16,
+    pub height: u16,
+    /// Bit 0: a key frame, which needs no picture before it and brings its SPS and PPS along.
+    pub flags: u8,
+    /// On the duck's own clock.
+    pub pts_ms: u32,
+    pub annex_b: Vec<u8>,
+}
+
+impl H264Frame {
+    /// What comes before the picture's bytes.
+    const HEAD: usize = 9;
+
+    /// It has a size and any bytes.
+    pub fn is_whole(&self) -> bool {
+        self.width > 0 && self.height > 0 && !self.annex_b.is_empty()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Message {
     // From the duck.
@@ -259,6 +281,7 @@ pub enum Message {
     /// What the duck's microphones hear at 16 kHz: one channel, or two with the left one first, in turns.
     /// Only for a driver that [listens](Self::Listen).
     Mic { channels: u8, pcm: Vec<i16> },
+    H264(H264Frame),
     // To the duck.
     Init,
     /// Hands the duck to its policy.
@@ -289,6 +312,9 @@ pub enum Message {
     Listen(bool),
     /// Whatever the speaker still has to say is dropped.
     HushSpeaker,
+    /// Asks for H.264 pictures as they are made, for the next 2 s. Whoever looks on repeats it. Only MakepadOS
+    /// knows it.
+    RequestH264,
 }
 
 pub mod kind {
@@ -300,6 +326,7 @@ pub mod kind {
     pub const REFUSED: u8 = 0x06;
     pub const VIDEO: u8 = 0x07;
     pub const STEREO_MIC: u8 = 0x08;
+    pub const H264: u8 = 0x09;
     pub const INIT: u8 = 0x40;
     pub const ENABLE: u8 = 0x41;
     pub const RELAX: u8 = 0x42;
@@ -316,6 +343,7 @@ pub mod kind {
     pub const REQUEST_VIDEO: u8 = 0x4d;
     pub const LISTEN: u8 = 0x4e;
     pub const HUSH_SPEAKER: u8 = 0x4f;
+    pub const REQUEST_H264: u8 = 0x50;
 }
 
 /// Why a stream cannot be read on. It has no way back into step, so the connection must close.
@@ -351,6 +379,7 @@ impl Message {
             Self::Refused(_) => kind::REFUSED,
             Self::Video(_) => kind::VIDEO,
             Self::Mic { .. } => kind::STEREO_MIC,
+            Self::H264(_) => kind::H264,
             Self::Init => kind::INIT,
             Self::Enable => kind::ENABLE,
             Self::Relax => kind::RELAX,
@@ -367,6 +396,7 @@ impl Message {
             Self::RequestVideo => kind::REQUEST_VIDEO,
             Self::Listen(_) => kind::LISTEN,
             Self::HushSpeaker => kind::HUSH_SPEAKER,
+            Self::RequestH264 => kind::REQUEST_H264,
         }
     }
 
@@ -377,6 +407,7 @@ impl Message {
         let fits = match self {
             Self::Camera(frame) => frame.is_whole() && frame.rgb.len() <= MAX_PAYLOAD - 4,
             Self::Video(frame) => frame.is_whole() && frame.jpeg.len() <= MAX_PAYLOAD - VideoFrame::HEAD,
+            Self::H264(frame) => frame.is_whole() && frame.annex_b.len() <= MAX_PAYLOAD - H264Frame::HEAD,
             Self::Mic16k(pcm) | Self::Speaker24k(pcm) => pcm.len() <= MAX_PAYLOAD / 2,
             Self::Mic { channels, pcm } => is_sound(*channels, pcm) && pcm.len() < MAX_PAYLOAD / 2,
             Self::Beak(open) => (0. ..=1.).contains(open),
@@ -423,13 +454,20 @@ impl Message {
                 out.push(*channels);
                 out.extend(pcm.iter().flat_map(|v| v.to_le_bytes()));
             }
+            Self::H264(frame) => {
+                out.extend_from_slice(&frame.width.to_le_bytes());
+                out.extend_from_slice(&frame.height.to_le_bytes());
+                out.push(frame.flags);
+                out.extend_from_slice(&frame.pts_ms.to_le_bytes());
+                out.extend_from_slice(&frame.annex_b);
+            }
             Self::Listen(on) => out.push(u8::from(*on)),
             Self::Drive(v) | Self::BodyPose(v) => put_floats(out, v),
             Self::Head(v) => put_floats(out, v),
             Self::Beak(v) => put_floats(out, &[*v]),
             Self::Skill(skill) => out.push(*skill as u8),
             Self::Flashlight(rgb) => out.extend_from_slice(rgb),
-            Self::Init | Self::Enable | Self::Relax | Self::EStop | Self::Quack | Self::RequestCamera | Self::RequestVideo | Self::HushSpeaker => {}
+            Self::Init | Self::Enable | Self::Relax | Self::EStop | Self::Quack | Self::RequestCamera | Self::RequestVideo | Self::HushSpeaker | Self::RequestH264 => {}
         }
         let len = (out.len() - start - HEADER) as u32;
         out[start + 4..start + HEADER].copy_from_slice(&len.to_le_bytes());
@@ -471,6 +509,8 @@ impl Message {
             }
             kind::LISTEN => input.byte().filter(|on| *on <= 1).map(|on| Self::Listen(on == 1)),
             kind::HUSH_SPEAKER => Some(Self::HushSpeaker),
+            kind::H264 => input.h264().map(Self::H264),
+            kind::REQUEST_H264 => Some(Self::RequestH264),
             other => return Err(LinkError::UnknownKind(other)),
         })
     }
@@ -627,6 +667,11 @@ impl Payload<'_> {
         })?;
         let stamp = FrameStamp { timestamp_ms, pose, tof: self.optional(Self::tof)? };
         Some(VideoFrame { width, height, stamp, jpeg: std::mem::take(&mut self.0).to_vec() }).filter(VideoFrame::is_whole)
+    }
+
+    fn h264(&mut self) -> Option<H264Frame> {
+        let (width, height, flags, pts_ms) = (self.u16()?, self.u16()?, self.byte()?, self.u32()?);
+        Some(H264Frame { width, height, flags, pts_ms, annex_b: std::mem::take(&mut self.0).to_vec() }).filter(H264Frame::is_whole)
     }
 
     fn pcm(&mut self) -> Option<Vec<i16>> {
@@ -833,6 +878,8 @@ mod tests {
             Message::Listen(true),
             Message::Listen(false),
             Message::HushSpeaker,
+            Message::H264(H264Frame { width: 640, height: 360, flags: 1, pts_ms: 0x01020304, annex_b: vec![7] }),
+            Message::RequestH264,
         ];
         let (pose, tof) = (Some(sample(0.5, 1.)), Some(TofFrame { dist_mm: [700; TOF_ZONES], status: [5; TOF_ZONES] }));
         for stamp in [FrameStamp::default(), FrameStamp { timestamp_ms: 1 << 40, pose, tof: None }, FrameStamp { timestamp_ms: 7, pose: None, tof }, FrameStamp { timestamp_ms: 8, pose, tof }] {
@@ -892,6 +939,12 @@ mod tests {
             (kind::STEREO_MIC, &[1, 1]),
             (kind::STEREO_MIC, &[]),
             (kind::LISTEN, &[2]),
+            // No bytes, half a head, no width, no height, and a request that says more.
+            (kind::H264, &[2, 0, 1, 0, 1, 0, 0, 0, 0]),
+            (kind::H264, &[2, 0, 1, 0, 1]),
+            (kind::H264, &[0, 0, 1, 0, 1, 0, 0, 0, 0, 9]),
+            (kind::H264, &[2, 0, 0, 0, 1, 0, 0, 0, 0, 9]),
+            (kind::REQUEST_H264, &[1]),
             (kind::BEAK, &f32::NAN.to_le_bytes()),
             (kind::BEAK, &1.01f32.to_le_bytes()),
             (kind::BEAK, &(-0.01f32).to_le_bytes()),
@@ -937,10 +990,28 @@ mod tests {
             Message::Video(VideoFrame { width: 2, height: 1, stamp: FrameStamp::default(), jpeg: vec![0; 5] }),
             Message::Video(VideoFrame { width: 2, height: 1, stamp: FrameStamp::default(), jpeg: [vec![0xff, 0xd8], vec![0; MAX_PAYLOAD], vec![0xff, 0xd9]].concat() }),
             Message::Camera(CameraFrame { width: 1000, height: 400, rgb: vec![0; 1_200_000] }),
+            Message::H264(H264Frame { width: 2, height: 2, flags: 0, pts_ms: 0, annex_b: vec![1; MAX_PAYLOAD - 8] }),
+            Message::H264(H264Frame { width: 2, height: 2, flags: 0, pts_ms: 0, annex_b: vec![] }),
+            Message::H264(H264Frame { width: 0, height: 2, flags: 0, pts_ms: 0, annex_b: vec![1] }),
         ] {
             assert!(!message.encode_into(&mut wire) && wire.is_empty(), "{:#x}", message.kind());
         }
-        assert!(Message::Mic16k(vec![0; MAX_PAYLOAD / 2]).encode_into(&mut wire));
-        assert!(read(&wire).unwrap().is_some());
+        for message in [Message::Mic16k(vec![0; MAX_PAYLOAD / 2]), Message::H264(H264Frame { width: 2, height: 2, flags: 0, pts_ms: 0, annex_b: vec![1; MAX_PAYLOAD - 9] })] {
+            wire.clear();
+            assert!(message.encode_into(&mut wire));
+            assert_eq!(wire.len(), HEADER + MAX_PAYLOAD);
+            assert!(read(&wire).unwrap().is_some());
+        }
+    }
+
+    /// Byte for byte as MakepadOS's `duck_ctl` has it in its own test.
+    #[test]
+    fn an_h264_frame_is_laid_out_as_makepad_os_has_it() {
+        let mut wire = Vec::new();
+        assert!(Message::H264(H264Frame { width: 640, height: 360, flags: 1, pts_ms: 0x01020304, annex_b: vec![0, 0, 1, 0x65] }).encode_into(&mut wire));
+        assert_eq!(wire, [b'D', b'K', 2, 0x09, 13, 0, 0, 0, 0x80, 2, 0x68, 1, 1, 4, 3, 2, 1, 0, 0, 1, 0x65]);
+        wire.clear();
+        assert!(Message::RequestH264.encode_into(&mut wire));
+        assert_eq!(wire, [b'D', b'K', 2, 0x50, 0, 0, 0, 0]);
     }
 }

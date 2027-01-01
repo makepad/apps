@@ -10,12 +10,13 @@
 //! at most. The names of the devices are read only when the list of devices has changed.
 use crate::companion::gaze::{clamped, for_body, look};
 use crate::companion::host::Idle;
+use crate::get_up::Goal;
 use crate::home::{Action, HomeOrder};
 use crate::ai::voice::Mic;
 use crate::link::SkillRequest;
 use crate::types::{DuckSource, Notice, Stick, UiCmd};
 use crate::{can_do, lamp_index, App, EMOTIONS, LAMP, LIVE_SPEEDS, SIM_SPEEDS};
-use fab_microduck::behavior::{DuckMode, StopCause};
+use fab_microduck::behavior::DuckMode;
 use makepad_widgets::makepad_platform::event::game_input::{gamepad_button as button, GameInputState, GamepadHapticPulse, GamepadState};
 use makepad_widgets::makepad_platform::game_input::CxGameInputApi;
 use makepad_widgets::*;
@@ -614,8 +615,8 @@ impl App {
         let duck = self.shown;
         match press {
             Press::EStop => self.emergency_stop(),
-            Press::Stand if duck.fallen || duck.stop == Some(StopCause::Fell) => self.send(UiCmd::Skill(SkillRequest::StandUp)),
-            Press::Stand => self.take_over(UiCmd::Enable),
+            Press::Stand => self.get_up(cx, Goal::Stand),
+            Press::Halt if self.ai.companion.is_animated() => self.toggle_animate(),
             Press::Halt if self.hands.drives || duck.mode == DuckMode::Walk => {
                 self.ai.stop_walking("the operator stopped it");
                 self.send(UiCmd::Drive(Stick::now([0.; 3], duck.session)));
@@ -633,8 +634,6 @@ impl App {
                 let parts: &[usize] = if self.ai.companion.is_docked() { &[0, 7] } else { &[0, 4, 7] };
                 parts.iter().for_each(|first| self.send_pose(cx, *first));
             }
-            // A thumb on the controller never sets a duck free that sits on a desk.
-            Press::Idle if self.ai.companion.is_docked() => self.own_notice = "Desk mode: set Desk Idle on the screen to change that.".into(),
             Press::Idle => {
                 let idle = if self.ai.companion.idle == Idle::Full { Idle::Still } else { Idle::Full };
                 self.set_idle(idle);
@@ -651,9 +650,10 @@ impl App {
                 self.own_notice = told.unwrap_or_else(|why| why);
             }
             // After a stop it only takes that back; the next press stands the duck up.
-            Press::Power if self.is_stopped() || duck.mode == DuckMode::EmergencyStop => self.take_over(UiCmd::Init),
+            Press::Power if self.needs_resume() => self.get_up(cx, Goal::Hold),
             Press::Power if self.hands.drives || duck.mode == DuckMode::Walk => self.own_notice = "It walks: let go of the sticks before you relax it.".into(),
-            Press::Power => self.take_over(if duck.mode == DuckMode::Stand { UiCmd::Relax } else { UiCmd::Enable }),
+            Press::Power if duck.mode == DuckMode::Stand => self.take_over(UiCmd::Relax),
+            Press::Power => self.get_up(cx, Goal::Stand),
         }
     }
 

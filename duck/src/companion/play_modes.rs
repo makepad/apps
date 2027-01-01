@@ -109,7 +109,7 @@ pub struct Wish {
 }
 
 impl Wish {
-    fn new(look: Look, feel: Emotion) -> Self {
+    pub fn new(look: Look, feel: Emotion) -> Self {
         Self { walk: [0.; 3], look, roll: 0., feel, cue: None, skill: None, lamp: None, sway: [0.; 4], body: [0.; 3], beak: 0., ended: None }
     }
 }
@@ -126,6 +126,65 @@ enum Phase {
     Cheer,
 }
 
+/// The way towards something, around what stands in it.
+#[derive(Clone, Copy, Debug)]
+pub struct Way {
+    /// 1 to the left, -1 to the right: which way it searches, and goes around something.
+    pub side: f32,
+    turns: bool,
+    /// Still to walk straight on beside what it goes around, m.
+    detour_m: f32,
+    edge_s: f32,
+    blind_s: f32,
+    blocked_s: f32,
+}
+
+impl Default for Way {
+    fn default() -> Self {
+        Self { side: 1., turns: false, detour_m: 0., edge_s: 0., blind_s: 0., blocked_s: 0. }
+    }
+}
+
+impl Way {
+    /// The speeds towards something `far` away, `bearing` to the left.
+    pub fn steer(&mut self, i: &CompanionInputs, bearing: f32, far: f32, slowly: bool, seconds: f32) -> Result<[f32; 3], Outcome> {
+        let Ground { ahead_m, left_m, right_m, edge, floor } = i.ground;
+        self.edge_s = if edge { self.edge_s + seconds } else { 0. };
+        if edge {
+            return if self.edge_s > 0.15 { Err(Outcome::Edge) } else { Ok([0.; 3]) };
+        }
+        let speed = if slowly { i.gait.slow } else { i.gait.cruise };
+        // What stands behind the target is not in the way.
+        let in_way = ahead_m < AVOID_M.min(far);
+        if in_way && self.detour_m <= 0. {
+            self.side = if left_m <= right_m { 1. } else { -1. };
+        }
+        self.turns = bearing.abs() > if self.turns { 0.2 } else { 0.6 };
+        let mut walk = if in_way {
+            self.detour_m = 0.22;
+            [if ahead_m < NEAR_M { 0. } else { i.gait.slow }, 0., i.gait.turn * self.side]
+        } else if self.detour_m > 0. {
+            self.detour_m -= i.gait.cruise * seconds;
+            [i.gait.cruise, 0., 0.]
+        } else if self.turns {
+            [0., 0., i.gait.turn.copysign(bearing)]
+        } else {
+            [speed, 0., (2.5 * bearing).clamp(-i.gait.turn, i.gait.turn)]
+        };
+        self.blocked_s = if in_way { self.blocked_s + seconds } else { (self.blocked_s - seconds / 2.).max(0.) };
+        let blind = walk[0] > 0. && !floor;
+        self.blind_s = if blind { self.blind_s + seconds } else { 0. };
+        if blind {
+            walk[0] = 0.;
+        }
+        match () {
+            _ if self.blocked_s > 8. => Err(Outcome::Blocked),
+            _ if self.blind_s > 3. => Err(Outcome::Blind),
+            _ => Ok(walk),
+        }
+    }
+}
+
 /// A game under way.
 #[derive(Clone, Copy, Debug)]
 pub struct Game {
@@ -137,14 +196,7 @@ pub struct Game {
     search_s: f32,
     /// Where it looked when it began to turn on, while searching.
     turn_from: f32,
-    /// 1 to the left, -1 to the right: which way it searches, and goes around something.
-    side: f32,
-    turns: bool,
-    /// Still to walk straight on beside what it goes around, m.
-    detour_m: f32,
-    edge_s: f32,
-    blind_s: f32,
-    blocked_s: f32,
+    way: Way,
     /// How far back the floor is known, m, and which way it was heading over it.
     back_m: f32,
     back_heading: f32,
@@ -158,8 +210,8 @@ pub struct Game {
 impl Game {
     pub fn new(play: Play) -> Self {
         Self {
-            play, phase: Phase::Search, phase_s: 0., all_s: 0., search_s: 0., turn_from: 0., side: 1., turns: false, detour_m: 0., edge_s: 0., blind_s: 0.,
-            blocked_s: 0., back_m: 0., back_heading: 0., has_seen: false, foot: 0, kicks: 0, ball_was: [0.; 2], dance: Dance::default(),
+            play, phase: Phase::Search, phase_s: 0., all_s: 0., search_s: 0., turn_from: 0., way: Way::default(),
+            back_m: 0., back_heading: 0., has_seen: false, foot: 0, kicks: 0, ball_was: [0.; 2], dance: Dance::default(),
         }
     }
 
@@ -200,56 +252,18 @@ impl Game {
     fn search(&mut self, i: &CompanionInputs, down: f32, seconds: f32) -> Wish {
         self.search_s += seconds;
         let pans = self.phase_s < PAN_S;
-        let yaw = if pans { 0.8 * self.side * (self.phase_s / PAN_S * TAU).sin() } else { 0. };
+        let yaw = if pans { 0.8 * self.way.side * (self.phase_s / PAN_S * TAU).sin() } else { 0. };
         let mut wish = Wish::new(Look::To(look(yaw, down, 0.)), Emotion::Curious);
         if self.search_s > SEARCH_S {
             (wish.ended, wish.cue) = (Some(Outcome::NotFound), Some(Cue::NotFound));
         } else if pans {
             self.turn_from = i.heading;
         } else if wrap(i.heading - self.turn_from).abs() < 1.3 && self.phase_s < PAN_S + 4. && !i.ground.edge {
-            wish.walk[2] = i.gait.turn * self.side;
+            wish.walk[2] = i.gait.turn * self.way.side;
         } else {
             self.phase_s = 0.;
         }
         wish
-    }
-
-    /// The speeds towards something `far` away, `bearing` to the left.
-    fn steer(&mut self, i: &CompanionInputs, bearing: f32, far: f32, slowly: bool, seconds: f32) -> Result<[f32; 3], Outcome> {
-        let Ground { ahead_m, left_m, right_m, edge, floor } = i.ground;
-        self.edge_s = if edge { self.edge_s + seconds } else { 0. };
-        if edge {
-            return if self.edge_s > 0.15 { Err(Outcome::Edge) } else { Ok([0.; 3]) };
-        }
-        let speed = if slowly { i.gait.slow } else { i.gait.cruise };
-        // What stands behind the target is not in the way.
-        let in_way = ahead_m < AVOID_M.min(far);
-        if in_way && self.detour_m <= 0. {
-            self.side = if left_m <= right_m { 1. } else { -1. };
-        }
-        self.turns = bearing.abs() > if self.turns { 0.2 } else { 0.6 };
-        let mut walk = if in_way {
-            self.detour_m = 0.22;
-            [if ahead_m < NEAR_M { 0. } else { i.gait.slow }, 0., i.gait.turn * self.side]
-        } else if self.detour_m > 0. {
-            self.detour_m -= i.gait.cruise * seconds;
-            [i.gait.cruise, 0., 0.]
-        } else if self.turns {
-            [0., 0., i.gait.turn.copysign(bearing)]
-        } else {
-            [speed, 0., (2.5 * bearing).clamp(-i.gait.turn, i.gait.turn)]
-        };
-        self.blocked_s = if in_way { self.blocked_s + seconds } else { (self.blocked_s - seconds / 2.).max(0.) };
-        let blind = walk[0] > 0. && !floor;
-        self.blind_s = if blind { self.blind_s + seconds } else { 0. };
-        if blind {
-            walk[0] = 0.;
-        }
-        match () {
-            _ if self.blocked_s > 8. => Err(Outcome::Blocked),
-            _ if self.blind_s > 3. => Err(Outcome::Blind),
-            _ => Ok(walk),
-        }
     }
 
     /// To a person, and with [`Play::FollowMe`] after them.
@@ -259,7 +273,7 @@ impl Game {
             let mut cue = None;
             if self.phase != Phase::Search {
                 if let Some(person) = i.person {
-                    self.side = 1f32.copysign(i.to(person.at).1);
+                    self.way.side = 1f32.copysign(i.to(person.at).1);
                 }
                 self.enter(Phase::Search);
                 cue = Some(Cue::LostYou);
@@ -284,7 +298,7 @@ impl Game {
                 wish.cue = wish.cue.or((!follows).then_some(Cue::Greets));
             } else {
                 wish.feel = Emotion::Excited;
-                match self.steer(i, bearing, far, false, seconds) {
+                match self.way.steer(i, bearing, far, false, seconds) {
                     Ok(walk) => wish.walk = walk,
                     Err(why) => (wish.ended, wish.cue) = (Some(why), Cue::of(why)),
                 }
@@ -295,14 +309,14 @@ impl Game {
             }
         }
         // With them: up at their face, and the body after the head.
-        self.turns = bearing.abs() > if self.turns { 0.2 } else { 0.5 };
-        if self.turns && !i.ground.edge {
+        self.way.turns = bearing.abs() > if self.way.turns { 0.2 } else { 0.5 };
+        if self.way.turns && !i.ground.edge {
             wish.walk[2] = i.gait.turn.copysign(bearing);
         }
-        wish.roll = 0.12 * self.side;
+        wish.roll = 0.12 * self.way.side;
         if follows && far > FOLLOW_AGAIN_M {
             self.enter(Phase::Go);
-        } else if !follows && self.phase_s > 2. && !self.turns {
+        } else if !follows && self.phase_s > 2. && !self.way.turns {
             wish.ended = Some(Outcome::Done);
         }
         wish
@@ -349,7 +363,7 @@ impl Game {
                     // Turning on the spot moves the ball over to the foot, wherever the kick then goes.
                     wish.walk[2] = i.gait.turn.copysign(off);
                 } else {
-                    self.blind_s = 0.;
+                    self.way.blind_s = 0.;
                     self.enter(Phase::Settle);
                 }
                 if i.ground.edge {
@@ -358,7 +372,7 @@ impl Game {
                 }
             }
             Phase::Go => {
-                match self.steer(i, off.atan2(ahead.max(0.08)), far, gap < 0.12, seconds) {
+                match self.way.steer(i, off.atan2(ahead.max(0.08)), far, gap < 0.12, seconds) {
                     Ok(walk) => wish.walk = walk,
                     Err(why) => (wish.ended, wish.cue) = (Some(why), Cue::of(why)),
                 }
@@ -368,10 +382,10 @@ impl Game {
             }
             // Asked in every step, also in the one that kicks: the pause begins anew after whatever was wrong.
             Phase::Settle if !i.may_kick() => {
-                (self.phase_s, self.blind_s) = (0., self.blind_s + seconds);
+                (self.phase_s, self.way.blind_s) = (0., self.way.blind_s + seconds);
                 let why = match i.ground {
                     Ground { edge: true, .. } => Some(Outcome::Edge),
-                    _ if self.blind_s < KICK_WAITS_S => None,
+                    _ if self.way.blind_s < KICK_WAITS_S => None,
                     Ground { floor: false, .. } => Some(Outcome::Blind),
                     ground if !ground.is_clear() => Some(Outcome::Blocked),
                     _ => Some(Outcome::GaveUp),

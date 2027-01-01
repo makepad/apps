@@ -1,9 +1,9 @@
 //! The whole companion in a room of its own: what it sends moves a duck, and what that duck then
 //! senses is all it knows.
-use super::host::{ground, Around, Companion, Trackers};
+use super::host::{ground, Around, Companion, Idle, Trackers};
 use super::play_modes::{BeatTracker, BALL_RADIUS_M, COME_M, FOLLOW_M, NEAR_M};
 use super::*;
-use crate::ai::room::sightings_of;
+use crate::ai::room::{sightings_of, wonders_of};
 use crate::ai::wake::{understand, Heard};
 use crate::world::entities::{EntityKind, WorldEntity};
 use crate::world::WorldSnapshot;
@@ -44,6 +44,7 @@ struct Room {
     walk: [f32; 3],
     head: Head,
     time: f64,
+    hands: bool,
     acts: Vec<Act>,
     cues: Vec<Cue>,
     skills: Vec<SkillRequest>,
@@ -62,7 +63,7 @@ impl Room {
         companion.trackers = Trackers { person: true, ball: true };
         let mut room = Self {
             companion, duck, around: Around::default(), world, floor_to: f64::INFINITY, person: None, at: [0.; 2], heading: 0., walk: [0.; 3], head: [0.; 4],
-            time: 0., acts: Vec::with_capacity(64), cues: Vec::with_capacity(64), skills: Vec::with_capacity(8), objects: None, says: Notice::None,
+            time: 0., hands: false, acts: Vec::with_capacity(64), cues: Vec::with_capacity(64), skills: Vec::with_capacity(8), objects: None, says: Notice::None,
         };
         room.sense();
         room
@@ -103,7 +104,7 @@ impl Room {
         const DT: f32 = 1. / 60.;
         self.time += f64::from(DT);
         self.acts.clear();
-        let now = Now { at: self.time, duck: &self.duck, stopped: false, paused: false, hands: false, sees: true, mute: None, docked: false };
+        let now = Now { at: self.time, duck: &self.duck, stopped: false, paused: false, hands: self.hands, sees: true, mute: None, docked: false };
         self.cues.extend(self.companion.tick(&now, &self.around, &mut self.acts));
         for act in &self.acts {
             if let (Some(notice), Act::Send(command)) = (self.objects, act) {
@@ -153,7 +154,7 @@ fn inputs() -> CompanionInputs {
         e_stop: false, in_hand: false, fallen: false, rising: false, can_rise: true, balancing: true, is_busy: false, is_walking: true, lean_rad: 0., place: [0.; 2], heading: 0.,
         torso: [1., 0., 0., 0.], head_at: [0.02, 0., 0.22], feet: [[0.05, 0.03], [0.05, -0.03]], is_stock_body: false,
         gait: Gait { cruise: 0.1, slow: 0.06, turn: 0.6 }, person: None, ball: None, ground: Ground { floor: true, ..Ground::default() }, listening: false,
-        thinking: false, ponders: false, hint: None, docked: false, dark: false, speech: None, shown: false, beat: None,
+        thinking: false, ponders: false, hint: None, docked: false, dark: false, speech: None, shown: false, beat: None, alone: Alone { roams: true, has_tof: true, ..Alone::default() },
     }
 }
 
@@ -773,6 +774,9 @@ fn a_frame_allocates_nothing_whatever_it_plays() {
         });
         assert_eq!(allocations, 0, "{play:?}");
     }
+    let mut room = loose(Idle::Full, true);
+    (room.cues, room.skills) = (Vec::with_capacity(256), Vec::with_capacity(64));
+    assert_eq!(measured(|| (0..3600).for_each(|_| room.frame())), 0, "let loose");
     let mut engine = awake();
     let i = CompanionInputs { person: seen(FACE), listening: true, ..inputs() };
     assert_eq!(measured(|| (0..500).for_each(|_| _ = engine.step(STEP_S, &i))), 0);
@@ -951,4 +955,169 @@ fn a_robot_that_is_stopped_or_gone_is_sent_nothing() {
         (0..60).for_each(|_| room.frame());
         assert!(room.acts.is_empty() && room.companion.engine.playing().is_none());
     }
+}
+
+/// A duck that the operator has let loose.
+fn loose(idle: Idle, sees_floor: bool) -> Room {
+    let mut room = Room::new();
+    room.companion.idle = idle;
+    if !sees_floor {
+        room.floor_to = f64::NEG_INFINITY;
+        room.sense();
+    }
+    let now = Now { at: 0., duck: &room.duck, stopped: false, paused: false, hands: false, sees: true, mute: None, docked: false };
+    assert_eq!(room.companion.animate(&now), Ok(()));
+    room
+}
+
+fn status(room: &Room) -> String {
+    let mut out = String::new();
+    room.companion.tell_animate(&mut out);
+    out
+}
+
+#[test]
+fn let_loose_it_looks_around_roams_picks_and_gets_up_again() {
+    for sees_floor in [true, false] {
+        let mut room = loose(Idle::Full, sees_floor);
+        let (mut told, mut far) = (Vec::new(), 0f32);
+        for _ in 0..120 * 60 {
+            room.frame();
+            let [ahead, _, turn] = room.walk;
+            assert!(ahead == 0. || ahead.abs() >= 0.25, "{ahead} m/s does not move it");
+            assert!(ahead != 0. || turn == 0. || turn.abs() >= 1.2 - 1e-4, "{turn} rad/s does not turn it");
+            far = far.max(room.at[0].hypot(room.at[1]));
+            let words = room.companion.engine.animated().unwrap().words();
+            if !told.contains(&words) {
+                told.push(words);
+            }
+        }
+        assert!(["looking around", "roaming", "trying ground pick", "inspecting"].iter().all(|words| told.contains(words)), "{told:?}");
+        assert!(status(&room).starts_with("Animate · ") && room.skills.contains(&SkillRequest::GroundPick) && (0.3..2.5).contains(&far), "{far} m, {:?}", room.skills);
+
+        // It falls, and nothing gets it up.
+        room.skills.clear();
+        (room.duck.mode, room.duck.stop, room.duck.fallen) = (DuckMode::EmergencyStop, Some(StopCause::Fell), true);
+        for _ in 0..60 * 60 {
+            room.frame();
+            assert_eq!(room.walk, [0.; 3]);
+        }
+        assert_eq!(room.skills, [SkillRequest::StandUp; 3]);
+        assert_eq!(status(&room), "Animate · paused: it lies there, put it on its feet");
+        // Somebody has put it on its feet.
+        (room.duck.mode, room.duck.stop, room.duck.fallen) = (DuckMode::Stand, None, false);
+        room.skills.clear();
+        assert!((0..60 * 60).any(|_| { room.frame(); room.walk != [0.; 3] }) && !room.skills.contains(&SkillRequest::StandUp));
+    }
+}
+
+#[test]
+fn let_loose_on_a_desk_only_its_head_lives() {
+    for idle in [Idle::HeadOnly, Idle::Still] {
+        let mut room = loose(idle, true);
+        let (mut yaw, mut beak) = ([0f32; 2], 0);
+        for _ in 0..60 * 60 {
+            room.frame();
+            yaw = [yaw[0].min(room.head[2]), yaw[1].max(room.head[2])];
+            beak += room.acts.iter().filter(|act| matches!(act, Act::Send(UiCmd::Scoped(_, Motion::Beak(_))))).count();
+            assert!(!room.acts.iter().any(|act| matches!(act, Act::Send(UiCmd::Drive(_) | UiCmd::Init | UiCmd::Enable))), "{:?}", room.acts);
+        }
+        assert!(room.skills.is_empty() && yaw[0] < -0.2 && yaw[1] > 0.2 && beak > 0 && !room.cues.is_empty(), "{yaw:?} {beak} {:?}", room.cues);
+        assert!(status(&room).starts_with("Animate (head-only): legs are held still."));
+    }
+}
+
+#[test]
+fn let_loose_it_yields_to_the_operator_and_rests_its_legs_when_it_must() {
+    let walks = |room: &mut Room| (0..60 * 60).any(|_| { room.frame(); room.walk != [0.; 3] });
+    let causes: [(fn(&mut Room, bool), &str); 4] = [
+        (|room, on| room.hands = on, "you drive"),
+        (|room, on| room.duck.picked_up = on, "held in a hand"),
+        (|room, on| room.duck.telemetry.motor_max_c = if on { 53. } else { 30. }, "motors are hot"),
+        (|room, on| room.duck.telemetry.battery_pct = if on { 14. } else { 90. }, "battery is low"),
+    ];
+    for (cause, words) in causes {
+        let mut room = loose(Idle::Full, true);
+        // Its own voice is no reason to stop, nor one to go on.
+        room.around.speech = Some(0.3);
+        assert!(walks(&mut room), "{words}");
+        cause(&mut room, true);
+        room.frame();
+        if room.hands {
+            // The stick is the operator's from now on.
+            assert!(!room.acts.iter().any(|act| matches!(act, Act::Send(UiCmd::Drive(_)))));
+            room.walk = [0.; 3];
+        }
+        room.skills.clear();
+        for _ in 0..30 * 60 {
+            room.frame();
+            assert_eq!(room.walk, [0.; 3], "{words}");
+        }
+        assert!(room.skills.is_empty() && status(&room).contains(words), "{words}: {:?} {}", room.skills, status(&room));
+        cause(&mut room, false);
+        assert!(walks(&mut room), "{words}");
+    }
+    // A stop is no pause.
+    let mut room = loose(Idle::Full, true);
+    assert!(walks(&mut room));
+    room.duck.operator_stop = OperatorStop::Holds;
+    room.frame();
+    assert!(!room.companion.is_animated() && room.acts.is_empty() && status(&room).is_empty());
+    room.duck.operator_stop = OperatorStop::None;
+    (0..600).for_each(|_| room.frame());
+    assert!(!room.companion.is_animated());
+}
+
+#[test]
+fn a_robot_that_was_relaxed_where_it_lies_is_left_so_also_when_let_loose() {
+    for (mode, gets_up) in [(DuckMode::Stand, true), (DuckMode::Limp, false)] {
+        let mut room = Room::new();
+        room.duck.source = DuckSource::LiveLink;
+        room.companion.idle = Idle::Full;
+        let now = Now { at: 0., duck: &room.duck, stopped: false, paused: false, hands: false, sees: true, mute: None, docked: false };
+        room.companion.animate(&now).unwrap();
+        (0..60).for_each(|_| room.frame());
+        room.skills.clear();
+        (room.duck.mode, room.duck.fallen) = (mode, true);
+        (0..600).for_each(|_| room.frame());
+        assert_eq!(room.skills.contains(&SkillRequest::StandUp), gets_up, "{mode:?}");
+    }
+}
+
+#[test]
+fn let_loose_without_torque_it_stands_up_first_or_gives_up() {
+    let mut room = Room::new();
+    room.companion.idle = Idle::Full;
+    room.duck.mode = DuckMode::Limp;
+    let now = Now { at: 0., duck: &room.duck, stopped: false, paused: false, hands: false, sees: true, mute: None, docked: false };
+    room.companion.animate(&now).unwrap();
+    let mut power = Vec::new();
+    for _ in 0..12 * 60 {
+        room.frame();
+        power.extend(room.acts.iter().filter(|act| matches!(act, Act::Send(UiCmd::Init | UiCmd::Enable))).cloned());
+    }
+    assert_eq!(power, [Act::Send(UiCmd::Init), Act::Send(UiCmd::Enable)]);
+    assert!(!room.companion.is_animated() && room.companion.gave_up.is_some());
+}
+
+#[test]
+fn what_the_map_knows_of_is_where_a_loose_duck_goes() {
+    let room = Room::new();
+    let mut world = WorldSnapshot { at: 1., source: DuckSource::Sim, ..WorldSnapshot::default() };
+    (world.stance.at, world.stance.yaw) = ([2., -1.], std::f32::consts::FRAC_PI_2);
+    let thing = |far: f32, size: f32, seen_at: f64| {
+        let mut thing = WorldEntity::default();
+        (thing.kind, thing.center, thing.last_seen_s) = (EntityKind::Object, [2., -1. + far, size / 2.], seen_at);
+        (thing.low, thing.high) = (thing.center.map(|v| v - size / 2.), thing.center.map(|v| v + size / 2.));
+        thing
+    };
+    // Too large, too long ago, too far away, and the one.
+    for (entity, seen) in world.entities.iter_mut().zip([thing(0.4, 0.5, 1.), thing(0.3, 0.05, -60.), thing(2.5, 0.05, 1.), thing(0.8, 0.05, 1.)]) {
+        *entity = Some(seen);
+    }
+    let (_, found) = wonders_of(&world, &room.duck, 1.);
+    let [x, y, _] = found.unwrap().at;
+    assert!((x - 0.8).abs() < 1e-3 && y.abs() < 1e-3, "{x} {y}");
+    world.source = DuckSource::LiveLink;
+    assert!(wonders_of(&world, &room.duck, 1.).1.is_none(), "another duck's map");
 }

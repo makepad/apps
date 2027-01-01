@@ -4,6 +4,7 @@ use crate::companion::gaze::for_body;
 use crate::companion::host::Idle;
 use crate::daemon::tof::HEAD_LINK;
 use crate::gauges::lean;
+use crate::get_up::Goal;
 use crate::home::{Action, HomeOrder};
 use crate::types::JOINT_NAMES;
 use crate::web_remote::{Ports, Told, WebDrive, WebRemote, What, PICTURE_EVERY};
@@ -83,7 +84,6 @@ const CELL: f32 = 0.05;
 const MOST_CELLS: f32 = 240.;
 /// How long each pose of a gesture is held.
 const BEAT: Duration = Duration::from_millis(280);
-const DESK_MODE: &str = "Desk mode: only its head moves. Set Desk Idle in the Duck app to change that.";
 
 /// The head's poses, in turn: neck, pitch, yaw and roll in radians.
 const NOD: &[[f32; 4]] = &[[0., 0.3, 0., 0.], [0., -0.1, 0., 0.], [0., 0.3, 0., 0.], [0.; 4]];
@@ -133,9 +133,6 @@ impl Web {
 fn can_drive(duck: &DuckSnapshot, stopped: bool, docked: bool) -> bool {
     (duck.source == DuckSource::Sim || duck.connected) && !duck.is_bridge && !stopped && !docked
 }
-
-/// Whether a browser may set that: it never sets a duck free that sits on a desk.
-fn can_idle(docked: bool, to: Idle) -> bool { !docked || to == Idle::HeadOnly }
 
 /// The head as this duck's body takes it. The stock system takes no roll.
 fn head_for(duck: &DuckSnapshot, mut head: [f32; 4]) -> [f32; 4] {
@@ -228,13 +225,11 @@ impl App {
                 self.ai.yield_walk(secs);
                 let sits = self.shown.skill == Some(SkillRequest::SitToggle);
                 match to {
-                    Stance::Stand if self.shown.fallen => self.send(UiCmd::Skill(SkillRequest::StandUp)),
-                    Stance::Stand if sits => self.send(UiCmd::Skill(SkillRequest::SitToggle)),
-                    Stance::Stand => self.send(UiCmd::Enable),
+                    Stance::Stand => self.get_up(cx, Goal::Stand),
                     Stance::Sit if sits => {}
                     Stance::Sit => self.send(UiCmd::Skill(SkillRequest::SitToggle)),
                     Stance::Relax => self.send(UiCmd::Relax),
-                    Stance::Wake => self.send(UiCmd::Init),
+                    Stance::Wake => self.get_up(cx, Goal::Hold),
                 }
             }
             Command::Emote(emote) => self.feel_web(emote),
@@ -263,8 +258,8 @@ impl App {
                 }
             }
             Command::Idle(idle) => {
-                let idle = match idle { proto::Idle::HeadOnly => Idle::HeadOnly, proto::Idle::Full => Idle::Full, proto::Idle::Still => Idle::Still };
-                if can_idle(self.ai.companion.is_docked(), idle) { self.set_idle(idle); } else { self.own_notice = DESK_MODE.into(); }
+                // Nobody at the screen could free a duck again that may move its head alone: it keeps still instead.
+                self.set_idle(match idle { proto::Idle::Full => Idle::Full, proto::Idle::HeadOnly | proto::Idle::Still => Idle::Still });
             }
             Command::Ping(_) => {}
         }
@@ -443,10 +438,10 @@ fn remote_told(app: &App) -> Told {
     let sim = duck.source == DuckSource::Sim;
     let known = sim || duck.connected;
     let mut note = app.own_notice.clone();
+    if let Some(trouble) = what_holds(duck).filter(|_| note.is_empty()) { trouble.explain(duck, &mut note); }
     if note.is_empty() { notice_text(duck.notice, &app.models, &mut note); }
     let stopped = app.is_stopped();
-    if note.is_empty() && known && stopped { note.push_str("Emergency stop. Wake lets the motors hold again."); }
-    if note.is_empty() && known && app.ai.companion.is_docked() { note.push_str(DESK_MODE); }
+    if note.is_empty() && known && stopped { note.push_str("Emergency stop. Stand gets him up again, Wake only clears the stop."); }
     if note.is_empty() && known && duck.is_bridge { note.push_str("On its stock system this robot is not driven from here."); }
     let measured = |value: f32| Some(value).filter(|value| known && value.is_finite() && *value > 0.);
     let turned = |imu: &fab_microduck::imu::ImuSample| imu.orientation_us.filter(|_| known).map(|_| lean(imu.quat_wxyz));
@@ -605,7 +600,7 @@ mod tests {
     }
 
     #[test]
-    fn a_browser_drives_neither_a_stopped_duck_nor_one_on_a_desk_and_does_not_set_it_free() {
+    fn a_browser_drives_neither_a_stopped_duck_nor_one_on_a_desk() {
         let mut duck = DuckSnapshot::new(DuckSource::LiveLink);
         assert!(!can_drive(&duck, false, false), "nobody is connected");
         duck.connected = true;
@@ -614,8 +609,6 @@ mod tests {
         assert!(duck.operator_stop == OperatorStop::None && !can_drive(&duck, true, false));
         duck.is_bridge = true;
         assert!(!can_drive(&duck, false, false));
-        assert_eq!(Idle::ALL.map(|to| can_idle(true, to)), Idle::ALL.map(|to| to == Idle::HeadOnly));
-        assert!(Idle::ALL.into_iter().all(|to| can_idle(false, to)));
     }
 
     #[test]

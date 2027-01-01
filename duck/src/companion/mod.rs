@@ -6,6 +6,7 @@
 //!
 //! The operator's stop wins over everything here: while it holds, the output is empty and what was
 //! under way is over. In a hand, on its side or leaning too far, the duck stops walking in that step.
+pub mod animate;
 pub mod gaze;
 pub mod host;
 pub mod micro_life;
@@ -14,6 +15,7 @@ pub mod play_modes;
 use crate::audio::Call;
 use crate::link::SkillRequest;
 use crate::types::{Emotion, EMOTIONS};
+use animate::{Alone, Animate, Rest};
 use gaze::{aim, clamped, for_body, look, Gaze, Head};
 use micro_life::{ease, MicroLife};
 use play_modes::{Beat, Game, Look, Play, LOST_S, NEAR_M};
@@ -58,6 +60,8 @@ pub enum CompanionMode {
     KickBall,
     ShowAndTell,
     DanceParty,
+    /// Let loose by the operator, see [`animate`].
+    Animate,
 }
 
 impl From<Play> for CompanionMode {
@@ -129,6 +133,11 @@ pub enum Cue {
     Dances,
     PickedUp,
     Recovered,
+    /// Sounds without words.
+    Chirps,
+    Quacks,
+    /// Before it picks something up.
+    Wonders,
 }
 
 impl Cue {
@@ -158,6 +167,9 @@ impl Cue {
             Self::Dances => ("Dance party!", Call::Trill),
             Self::PickedUp => ("Whee! I'm flying!", Call::Trill),
             Self::Recovered => ("Oopsie! I'm okay!", Call::Quack),
+            Self::Chirps => ("", Call::Chirp),
+            Self::Quacks => ("", Call::Quack),
+            Self::Wonders => ("Ooh, what's this?", Call::Chirp),
         }
     }
 }
@@ -255,6 +267,7 @@ pub struct CompanionInputs {
     pub shown: bool,
     /// The music, from whatever hears it.
     pub beat: Option<Beat>,
+    pub alone: Alone,
 }
 
 impl CompanionInputs {
@@ -278,7 +291,8 @@ impl CompanionInputs {
     fn sound(&self) -> Self {
         let is_placed = self.heading.is_finite() && self.place.iter().all(|v| v.is_finite());
         let sound = |sighting: Option<Sighting>| sighting.filter(|sighting| is_placed && sighting.is_sound());
-        Self { person: sound(self.person), ball: sound(self.ball), hint: sound(self.hint), ..*self }
+        let alone = Alone { frontier: sound(self.alone.frontier), thing: sound(self.alone.thing), ..self.alone };
+        Self { person: sound(self.person), ball: sound(self.ball), hint: sound(self.hint), alone, ..*self }
     }
 }
 
@@ -337,14 +351,16 @@ pub struct CompanionEngine {
     ball_lay: Option<[f32; 3]>,
     ball_rolls_s: f32,
     said: Option<(Cue, f32)>,
+    /// The operator has let it loose: this is what it is up to.
+    animate: Option<Animate>,
 }
-const _: () = assert!(size_of::<CompanionEngine>() <= 512 && !std::mem::needs_drop::<CompanionEngine>());
+const _: () = assert!(size_of::<CompanionEngine>() <= 768 && !std::mem::needs_drop::<CompanionEngine>());
 
 impl Default for CompanionEngine {
     fn default() -> Self {
         Self {
             never_rests: false, awake: false, calm_s: 0., life: MicroLife::default(), gaze: Gaze::default(), game: None, held_head: None, body_rest: [0.; 3],
-            head: Gaze::default(), body: [0.; 3], walk: [0.; 3], beak: 0., shown_s: 0., was_thinking: false, lock: 0., ball_lay: None, ball_rolls_s: 0., said: None,
+            head: Gaze::default(), body: [0.; 3], walk: [0.; 3], beak: 0., shown_s: 0., was_thinking: false, lock: 0., ball_lay: None, ball_rolls_s: 0., said: None, animate: None,
         }
     }
 }
@@ -381,8 +397,31 @@ impl CompanionEngine {
         ended
     }
 
+    /// Lets it loose until it sleeps, or takes that back. `seed`: another one for another life.
+    pub fn animate(&mut self, seed: Option<u32>) {
+        if self.plays_alone() {
+            self.stop(Outcome::Stopped);
+        }
+        (self.animate, self.held_head) = (seed.map(Animate::new), None);
+    }
+
+    pub fn animated(&self) -> Option<&Animate> {
+        self.animate.as_ref()
+    }
+
+    pub fn animated_mut(&mut self) -> Option<&mut Animate> {
+        self.animate.as_mut()
+    }
+
+    /// The game under way is its own idea.
+    pub fn plays_alone(&self) -> bool {
+        self.game.is_some() && self.animate.is_some_and(|animate| animate.plays_ball)
+    }
+
     pub fn stop(&mut self, why: Outcome) -> Option<(Play, Outcome)> {
-        self.game.take().map(|game| (game.play, why))
+        let game = self.game.take()?;
+        self.animate.iter_mut().for_each(Animate::end_ball);
+        Some((game.play, why))
     }
 
     /// The model or the operator put the head there, as this body takes it: it stays until something else is
@@ -424,10 +463,29 @@ impl CompanionEngine {
         if !self.awake {
             return CompanionOutput::STILL;
         }
-        let i = &i.sound();
         let seconds = if seconds.is_finite() { seconds.clamp(0., 0.1) } else { 0. };
+        if self.plays_alone() && self.animate.as_mut().is_some_and(|animate| !animate.may_play_on(&i.alone)) {
+            self.stop(Outcome::Stopped);
+        }
+        let mut sound = i.sound();
+        let is_wanted = i.listening || i.thinking || i.shown || self.shown_s > seconds;
+        let attends = is_wanted || i.speech.is_some();
+        // Its own voice, and be it a chirp, keeps one that is let loose from nothing.
+        let is_alone = self.animate.is_some() && self.game.is_none() && !is_wanted && !i.alone.is_taken;
+        if is_alone && !i.alone.has_tof {
+            // Nothing tells it of the floor: it takes a few steps at a time, see [`animate`].
+            sound.ground = Ground { floor: true, ..Ground::default() };
+        }
+        let i = &sound;
         let reaction = self.life.react(i, seconds);
         let (mut cue, mut skill) = (reaction.cue, reaction.skill);
+        if let Some(animate) = &mut self.animate {
+            // It tries more than once, and only where it may use its legs.
+            skill = animate.rise(i, seconds);
+            if !is_alone {
+                animate.pause(if i.alone.is_taken { Some(Rest::Waits) } else { None });
+            }
+        }
         let is_safe = i.is_safe();
         let mut ended = match (i.in_hand, i.fallen) {
             (true, _) => self.stop(Outcome::PickedUp),
@@ -441,7 +499,6 @@ impl CompanionEngine {
             cue = cue.or(Some(Cue::Thinks));
         }
         self.was_thinking = i.thinking;
-        let attends = i.listening || i.thinking || i.speech.is_some() || is_shown;
         if attends || self.game.is_some() || self.life.is_stirred() {
             self.calm_s = 0.;
         }
@@ -455,10 +512,15 @@ impl CompanionEngine {
 
         // Where to look, how it feels, and what a game wants.
         let sight = self.worth_a_look(i, attends, seconds);
-        let mut wish = self.game.as_mut().map(|game| game.step(i, seconds));
+        let mut wish = match (&mut self.game, &mut self.animate) {
+            (Some(game), _) => Some(game.step(i, seconds)),
+            (None, Some(animate)) if is_alone => Some(animate.step(i, seconds)),
+            _ => None,
+        };
         let mode = match &self.game {
             Some(game) => game.play.into(),
             _ if is_shown => CompanionMode::ShowAndTell,
+            _ if is_alone => CompanionMode::Animate,
             _ if i.speech.is_some() => CompanionMode::Speaking,
             _ if attends => CompanionMode::Listening,
             _ => CompanionMode::IdleAlive,
@@ -522,6 +584,16 @@ impl CompanionEngine {
             self.walk = [0.; 3];
         } else {
             let most = [i.gait.cruise, 0., i.gait.turn];
+            if is_alone {
+                // The policies do not begin to walk below these.
+                let turns_only = wanted[0] == 0.;
+                for (k, least) in [(0, i.gait.slow), (2, if turns_only { i.gait.turn } else { 0. })] {
+                    let least = least.min(wanted[k].abs());
+                    if self.walk[k] * wanted[k].signum() < least {
+                        self.walk[k] = least.copysign(wanted[k]);
+                    }
+                }
+            }
             for k in 0..3 {
                 let speed = WALK_ACCEL[k] * seconds;
                 self.walk[k] = (self.walk[k] + (wanted[k] - self.walk[k]).clamp(-speed, speed)).clamp(-most[k], most[k]);
@@ -535,7 +607,13 @@ impl CompanionEngine {
                 self.walk[0] = self.walk[0].max(0.);
             }
         }
-        if let Some(game) = &mut self.game {
+        if let (Some(animate), true) = (&mut self.animate, is_alone) {
+            animate.went(self.walk[0], i.heading, seconds);
+            if std::mem::take(&mut animate.wants_ball) {
+                animate.plays_ball = true;
+                self.game = Some(Game::new(Play::KickBall));
+            }
+        } else if let Some(game) = &mut self.game {
             game.went(if i.is_walking && !i.is_busy { self.walk[0] } else { 0. }, i.heading, seconds);
         }
 

@@ -308,18 +308,14 @@ struct Stage {
 
 #[derive(Default)]
 pub(crate) struct Stages {
-    stages: HashMap<String, Stage>,
+    stages: HashMap<String, std::cell::RefCell<Stage>>,
     /// Containers of scenes that went, for the next one: their passes stay in the pass tree.
     spare: Vec<RenderTarget>,
 }
 
 impl Stages {
-    fn drawn(&self) -> impl Iterator<Item = &Stage> {
-        self.stages.values().filter(|stage| stage.idle == 0)
-    }
-
     pub fn begin_frame(&mut self, cx: &mut Cx) {
-        self.stages.values_mut().for_each(|stage| stage.idle += 1);
+        self.stages.values_mut().for_each(|stage| stage.get_mut().idle += 1);
         self.release(cx, |stage| stage.idle > SCENE_IDLE_FRAMES);
     }
 
@@ -328,9 +324,10 @@ impl Stages {
     }
 
     fn release(&mut self, cx: &mut Cx, goes: impl Fn(&Stage) -> bool) {
-        let gone: Vec<String> = self.stages.iter().filter(|(_, stage)| goes(stage)).map(|(path, _)| path.clone()).collect();
+        let gone: Vec<String> = self.stages.iter().filter(|(_, stage)| goes(&stage.borrow())).map(|(path, _)| path.clone()).collect();
         for path in gone {
-            let Some(mut stage) = self.stages.remove(&path) else { continue };
+            let Some(stage) = self.stages.remove(&path) else { continue };
+            let mut stage = stage.into_inner();
             stage.layer.renderer.release_targets(cx);
             stage.container.release(cx);
             self.spare.push(stage.container);
@@ -338,15 +335,23 @@ impl Stages {
     }
 
     pub fn errors(&self) -> Vec<String> {
-        self.stages.iter().flat_map(|(path, stage)| stage.layer.renderer.errors.iter().map(move |e| format!("{path}: {e}"))).collect()
+        self.stages.iter().flat_map(|(path, stage)| {
+            stage.borrow().layer.renderer.errors.iter().map(|e| format!("{path}: {e}")).collect::<Vec<_>>()
+        }).collect()
     }
 
     pub fn environment_pending(&self) -> bool {
-        self.drawn().any(|stage| stage.layer.renderer.environment_pending())
+        self.stages.values().any(|stage| {
+            let stage = stage.borrow();
+            stage.idle == 0 && stage.layer.renderer.environment_pending()
+        })
     }
 
     pub fn painted(&self, cx: &Cx) -> bool {
-        self.drawn().all(|stage| stage.layer.renderer.painted(cx))
+        self.stages.values().all(|stage| {
+            let stage = stage.borrow();
+            stage.idle != 0 || stage.layer.renderer.painted(cx)
+        })
     }
 
     /// An environment that is prepared elsewhere lands in a draw.
@@ -356,8 +361,11 @@ impl Stages {
         }
     }
 
-    pub fn reattach(&mut self, cx: &mut Cx2d) {
-        for stage in self.stages.values_mut().filter(|stage| stage.idle == 0) {
+    pub fn reattach(&self, cx: &mut Cx2d) {
+        for cell in self.stages.values() {
+            let mut stage = cell.borrow_mut();
+            let stage = &mut *stage;
+            if stage.idle != 0 { continue; }
             stage.layer.renderer.reattach(cx);
             stage.owned.extend(stage.layer.renderer.recorded_passes());
             adopt(cx, &stage.owned, stage.container.pass.draw_pass_id());
@@ -366,7 +374,7 @@ impl Stages {
     }
 
     pub fn anchor(&self, path: &str, node: &str) -> Option<([f64; 2], bool)> {
-        let stage = self.stages.get(path)?;
+        let stage = self.stages.get(path)?.borrow();
         let anchor = stage.layer.anchors().iter().find(|anchor| anchor.name == node)?;
         let (place, size) = &stage.placed;
         Some((place.apply([anchor.screen[0] as f64 * size[0], anchor.screen[1] as f64 * size[1]]), anchor.in_front))
@@ -382,7 +390,7 @@ pub(crate) fn render(md: &mut MotionDraw, cx: &mut Cx2d, item: &Item, scale: f64
     let pictures = layer_pictures(md, cx, &item.path, layers, *size, px, |_, _| false);
     let hdr = md.hdr;
     let mut stage = match md.stages.stages.remove(&item.path) {
-        Some(stage) => stage,
+        Some(stage) => stage.into_inner(),
         None => Stage {
             layer: SceneFrameLayer::default(), container: md.stages.spare.pop().unwrap_or_else(|| RenderTarget::new(cx, "motion_scene3d")),
             owned: HashSet::new(), placed: (Affine::IDENTITY, *size), idle: 0,
@@ -412,7 +420,7 @@ pub(crate) fn render(md: &mut MotionDraw, cx: &mut Cx2d, item: &Item, scale: f64
     }
     stage.container.end(cx);
     let out = stage.container.texture.clone();
-    md.stages.stages.insert(item.path.clone(), stage);
+    md.stages.stages.insert(item.path.clone(), std::cell::RefCell::new(stage));
     md.note_kind(&format!("scene3d {}", item.path));
     md.spans.push((deepest.unwrap_or(container), container));
     md.passes.push(container);

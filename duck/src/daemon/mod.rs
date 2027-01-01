@@ -9,7 +9,7 @@ pub mod world;
 use crate::types::{DuckSnapshot, DuckSource, Feed, OperatorStop, UiCmd};
 use makepad_lock_free::{ring, triple_buffer, Consumer, Producer, Reader, Writer};
 use makepad_widgets::makepad_platform::thread::{SignalToUI, SpawnError, ThreadOptions, ThreadSpawner};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
 /// Asked for from the screen, seen by the worker in its next step whatever its ring holds.
@@ -19,13 +19,24 @@ pub struct Control {
     pub emergency_stop: AtomicBool,
     /// The worker's answer to `quit`: its thread has nothing left to do.
     pub ended: AtomicBool,
+    /// The robot's microphone is to be open.
+    pub listens: AtomicBool,
+    /// The robot has something to say, or is saying it.
+    pub speaks: AtomicBool,
+    /// Counts the times that the robot was told to fall silent. Of what it was given to say only that with
+    /// the newest count is still wanted.
+    pub hushes: AtomicU32,
 }
+
+/// Sound for the robot's speaker, mono at 24 kHz, and [`Control::hushes`] as it was when that was given.
+pub type Speech = (u32, Vec<i16>);
 
 /// The worker's side.
 pub struct Ends {
     pub commands: Consumer<UiCmd>,
     pub snapshots: Writer<DuckSnapshot>,
     pub feed: Producer<Feed>,
+    pub speech: Consumer<Speech>,
     pub control: Arc<Control>,
 }
 
@@ -58,17 +69,19 @@ pub struct Worker {
     waiting: Vec<UiCmd>,
     snapshots: Reader<DuckSnapshot>,
     feed: Consumer<Feed>,
+    speech: Producer<Speech>,
     control: Arc<Control>,
 }
 
 pub fn channels(source: DuckSource) -> (Worker, Ends) {
     let (commands, taken) = ring(64);
     let (writer, snapshots) = triple_buffer(DuckSnapshot::new(source));
-    // A few pictures and sounds; what does not fit is dropped, as newer ones follow.
-    let (feed, fed) = ring(16);
+    // Over a second of sound; what does not fit is dropped, as newer follows.
+    let (feed, fed) = ring(64);
+    let (speech, spoken) = ring(64);
     let control = Arc::new(Control::default());
-    let ends = Ends { commands: taken, snapshots: writer, feed, control: control.clone() };
-    (Worker { commands, waiting: Vec::new(), snapshots, feed: fed, control }, ends)
+    let ends = Ends { commands: taken, snapshots: writer, feed, speech: spoken, control: control.clone() };
+    (Worker { commands, waiting: Vec::new(), snapshots, feed: fed, speech, control }, ends)
 }
 
 impl Worker {
@@ -115,13 +128,20 @@ impl Worker {
         self.waiting.retain(|kept| !kept.moves());
     }
 
-    /// The operator stopped this duck and has not taken it back.
+    /// An emergency stop was asked for which the worker has not seen yet. Afterwards its snapshots tell of it.
+    pub fn is_stop_asked(&self) -> bool {
+        self.control.emergency_stop.load(Ordering::Acquire)
+    }
+
+    /// The operator stopped this duck and has not taken it back, by the newest there is to know. Within a frame the
+    /// frame's own snapshot tells that.
     pub fn is_stopped(&mut self) -> bool {
-        self.control.emergency_stop.load(Ordering::Acquire) || self.latest().operator_stop != OperatorStop::None
+        self.is_stop_asked() || self.latest().operator_stop != OperatorStop::None
     }
 
     pub fn emergency_stop(&mut self) {
         self.waiting.clear();
+        self.hush_speaker();
         self.control.emergency_stop.store(true, Ordering::Release);
     }
 
@@ -131,6 +151,35 @@ impl Worker {
 
     pub fn take_feed(&mut self) -> Option<Feed> {
         self.feed.pop()
+    }
+
+    /// Gives the robot something to say, mono at 24 kHz and as long as you like, after all it was given before.
+    /// Gives it back where it is not taken: without a robot that speaks, or while very much waits. `duck`: the robot as
+    /// it is in this frame.
+    pub fn speak(&mut self, pcm: Vec<i16>, duck: &DuckSnapshot) -> Result<(), Vec<i16>> {
+        if !(duck.connected && duck.has_speaker) {
+            return Err(pcm);
+        }
+        if !pcm.is_empty() {
+            self.speech.push((self.control.hushes.load(Ordering::Relaxed), pcm)).map_err(|(_, pcm)| pcm)?;
+            self.control.speaks.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    /// The robot falls silent, and forgets what it still had to say.
+    pub fn hush_speaker(&mut self) {
+        self.control.hushes.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Whether the robot has something to say or is just saying it.
+    pub fn is_speaking(&self) -> bool {
+        self.control.speaks.load(Ordering::Acquire)
+    }
+
+    /// Opens the robot's microphone, if it has one, or closes it. It holds for every robot of this link.
+    pub fn listen(&self, on: bool) {
+        self.control.listens.store(on, Ordering::Release);
     }
 
     /// Tells the thread to end. A link first stops its robot; see [`Self::has_ended`].

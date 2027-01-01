@@ -379,10 +379,6 @@ impl Body for PolicyDuck {
         &mut self.bus
     }
 
-    fn beak_m(&self) -> [f64; 3] {
-        [0.07, 0., -0.01]
-    }
-
     fn shove(&self) -> [f64; 2] {
         // Hard enough to knock it over: it gets up.
         [0., 0.9]

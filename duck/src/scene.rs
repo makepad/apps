@@ -10,7 +10,10 @@ use crate::duck_stage::{to_render, Stage, BACKDROP};
 use crate::link::TOF_ZONES;
 use crate::mesh_upload::{cube, sphere};
 use crate::stream::video_router::StampedFrame;
+use crate::ai::room::Shift;
 use crate::types::{tof_is_usable, DuckSnapshot, DuckSource, FallRecoveryBadge, OperatorStop, NO_POLICY};
+use crate::world::render_data::{Line, WorldOverlayMesh};
+use crate::world::voxel_map::ChunkKey;
 use fab_microduck::behavior::DuckMode;
 use fab_microduck::sim::{LinkPose, LINK_POSES};
 use makepad_render::{set_pass_camera, DrawSceneSky, DrawSceneSkinned};
@@ -37,11 +40,17 @@ script_mod! {
         draw_list: uniform_buffer(draw.DrawListUniforms)
         geom: vertex_buffer(geom.IcoVertex, geom.IcoGeom)
         world: varying(vec3f)
+        own_color: varying(vec3f)
 
         // Z is up here, and Y for the cameras.
         vertex: fn() {
             let p = self.model * self.geom.pos
             self.world = p.xyz
+            // The map's squares bring their own colour, three bytes in one number, and are lit from above.
+            let packed = self.geom.normal.w
+            let red = floor(packed / 65536.0)
+            let green = floor((packed - red * 65536.0) / 256.0)
+            self.own_color = vec3(red, green, packed - red * 65536.0 - green * 256.0) / 255.0 * (0.62 + 0.38 * abs(self.geom.normal.z))
             self.vertex_pos = self.draw_pass.camera_projection * (self.draw_pass.camera_view * vec4(p.x, p.z, -p.y, 1.0))
         }
 
@@ -69,6 +78,9 @@ script_mod! {
         }
 
         pixel: fn() {
+            if self.finish > 1.5 {
+                return vec4(self.own_color, 1.0)
+            }
             if self.finish > 0.5 {
                 return vec4(self.color.xyz, 1.0)
             }
@@ -118,7 +130,7 @@ pub struct DuckSurface {
     #[deref] draw_vars: DrawVars,
     #[live] model: Mat4f,
     #[live] color: Vec4f,
-    /// 0 the floor, which fades to its colour far away; 1 its plain colour.
+    /// 0 the floor, which fades to its colour far away; 1 its plain colour; 2 the colours of a map's mesh.
     #[live] finish: f32,
     #[live] shadow_body: Vec4f,
     #[live] shadow_left: Vec4f,
@@ -128,8 +140,15 @@ pub struct DuckSurface {
     #[live] lamp_color: Vec4f,
 }
 
+/// Where the duck was sent, and the named places: known ones, and those of a robot that was away since.
+const GOAL: Vec4f = Vec4f { x: 0.30, y: 0.92, z: 1., w: 1. };
+const GOAL_EDGE: Vec4f = Vec4f { x: 0.98, y: 0.74, z: 0.28, w: 1. };
+const PLACE: Vec4f = Vec4f { x: 0.62, y: 0.95, z: 0.62, w: 1. };
+const DOUBTED: Vec4f = Vec4f { x: 0.55, y: 0.60, z: 0.62, w: 1. };
+
 const FLOOR: f32 = 0.;
 const PLAIN: f32 = 1.;
+const MAPPED: f32 = 2.;
 
 impl DuckSurface {
     fn draw(&mut self, cx: &mut Cx2d, geometry: &Geometry, model: Mat4f, color: Vec4f, finish: f32) {
@@ -148,6 +167,40 @@ pub fn narrow(p: [f64; 3]) -> Vec3f {
 
 fn affine(x: Vec3f, y: Vec3f, z: Vec3f, t: Vec3f) -> Mat4f {
     Mat4f { v: [x.x, x.y, x.z, 0., y.x, y.y, y.z, 0., z.x, z.y, z.z, 0., t.x, t.y, t.z, 1.] }
+}
+
+/// A chunk of the map on the GPU.
+struct MappedChunk {
+    key: ChunkKey,
+    version: u32,
+    geometry: Geometry,
+}
+
+/// The map of the room as it is drawn: a copy, as the world's thread goes on with its own.
+#[derive(Default)]
+struct MapView {
+    chunks: Vec<MappedChunk>,
+    lines: Vec<Line>,
+    /// What is written beside things and places, and where, in the map's frame.
+    names: Vec<([f32; 3], String, Vec4f)>,
+    shift: Shift,
+    goal: Option<[f32; 2]>,
+    /// Buffers that the GPU gave back.
+    spare: (Vec<u32>, Vec<f32>),
+}
+
+/// What the map has beside its mesh.
+pub struct MapNotes<'a, 'b> {
+    pub shift: Shift,
+    pub goal: Option<[f32; 2]>,
+    /// Named places, and whether each is still sure to be there.
+    pub places: &'a mut (dyn Iterator<Item = (&'b str, [f32; 2], bool)> + 'b),
+}
+
+fn color_of([r, g, b, a]: [u8; 4]) -> Vec4f {
+    // Nothing here is seen through: what should be faint is dark.
+    let part = f32::from(a) / 255. / 255.;
+    vec4(f32::from(r) * part, f32::from(g) * part, f32::from(b) * part, 1.)
 }
 
 pub fn model(pose: &LinkPose) -> Mat4f {
@@ -383,9 +436,15 @@ pub struct DuckScene {
     #[rust] followed: Vec3f,
     #[rust(true)] pub shows_balance: bool,
     #[rust] pub shows_rays: bool,
+    /// The map of the room, while it is shown.
+    #[rust] map: Option<MapView>,
+    /// Where the duck was sent, in its own frame.
+    #[rust] goal: Option<[f32; 2]>,
     #[rust] last_drag: Vec2d,
     #[rust] pans: bool,
     #[rust] caption: String,
+    /// Where the head camera's picture was last drawn, with its frame.
+    #[rust] eye_rect: Option<Rect>,
     #[rust] asked: Option<ReadbackTicket>,
 }
 
@@ -424,7 +483,7 @@ impl DuckScene {
         // Far away it is a reset or another duck, not a walk.
         self.followed += if to.length() > 0.5 { to } else { to * 0.12 };
         let settles = self.stage.as_mut().is_some_and(|stage| stage.poll(cx) || stage.settles(cx));
-        let moves = glides || to.length() > 1e-4 || settles;
+        let moves = glides || to.length() > 1e-4 || settles || self.goal.is_some();
         if moves {
             self.area.redraw(cx);
         }
@@ -446,6 +505,76 @@ impl DuckScene {
     pub fn show_overlays(&mut self, cx: &mut Cx, balance: bool, rays: bool) {
         (self.shows_balance, self.shows_rays) = (balance, rays);
         self.area.redraw(cx);
+    }
+
+    /// Shows the map, or hides it. Only chunks that changed go to the GPU.
+    pub fn show_map(&mut self, cx: &mut Cx, mesh: Option<&WorldOverlayMesh>, notes: MapNotes) {
+        let goal = notes.goal.map(|at| notes.shift.apply(at));
+        let mut is_new = std::mem::replace(&mut self.goal, goal) != goal;
+        let Some(mesh) = mesh else {
+            if self.map.take().is_some() || is_new {
+                self.area.redraw(cx);
+            }
+            return;
+        };
+        let map = self.map.get_or_insert_default();
+        is_new |= map.chunks.len() > mesh.chunks.len();
+        map.chunks.truncate(mesh.chunks.len());
+        for (i, chunk) in mesh.chunks.iter().enumerate() {
+            if let Some(from) = map.chunks.iter().skip(i).position(|shown| shown.key == chunk.key) {
+                map.chunks.swap(i, i + from);
+            } else {
+                map.chunks.push(MappedChunk { key: chunk.key, version: 0, geometry: Geometry::new(cx) });
+                let last = map.chunks.len() - 1;
+                map.chunks.swap(i, last);
+            }
+            let shown = &mut map.chunks[i];
+            if shown.version == chunk.version {
+                continue;
+            }
+            (shown.version, is_new) = (chunk.version, true);
+            let (indices, vertices) = &mut map.spare;
+            indices.clear();
+            vertices.clear();
+            indices.extend_from_slice(&chunk.indices);
+            for vertex in &chunk.vertices {
+                let ([x, y, z], [nx, ny, nz, _], [r, g, b, _]) = (vertex.at, vertex.normal.map(|v| f32::from(v) / 127.), vertex.rgba.map(f32::from));
+                vertices.extend_from_slice(&[x, y, z, 1., nx, ny, nz, r * 65536. + g * 256. + b]);
+            }
+            shown.geometry.update_with_recycled_buffers(cx, indices, vertices);
+        }
+        map.chunks.truncate(mesh.chunks.len());
+        if map.lines != mesh.lines {
+            map.lines.clone_from(&mesh.lines);
+            is_new = true;
+        }
+        is_new |= (map.shift, map.goal) != (notes.shift, notes.goal);
+        (map.shift, map.goal) = (notes.shift, notes.goal);
+        let mut count = 0;
+        let mut name = |at: [f32; 3], text: &str, color: Vec4f| {
+            match map.names.get_mut(count) {
+                Some(kept) if kept.0 == at && kept.1 == text && kept.2 == color => {}
+                Some(kept) => {
+                    (kept.0, kept.2, is_new) = (at, color, true);
+                    kept.1.clear();
+                    kept.1.push_str(text);
+                }
+                None => {
+                    map.names.push((at, text.into(), color));
+                    is_new = true;
+                }
+            }
+            count += 1;
+        };
+        mesh.tags.iter().for_each(|tag| name(tag.at, tag.label.as_str(), color_of(tag.rgba)));
+        for (text, [x, y], is_sure) in notes.places {
+            name([x, y, 0.1], text, if is_sure { PLACE } else { DOUBTED });
+        }
+        is_new |= map.names.len() > count;
+        map.names.truncate(count);
+        if is_new {
+            self.area.redraw(cx);
+        }
     }
 
     /// Shows a picture that came from the robot. The texture's memory is used again.
@@ -505,13 +634,23 @@ impl DuckScene {
         if self.snapshot.is_stock_body { STOCK_EYE_M } else { EYE_M }
     }
 
+    /// Where whoever looks at the simulated duck would stand or crouch in its room.
+    pub fn viewer(&self) -> Option<[f32; 3]> {
+        if self.view == View3d::Head {
+            return None;
+        }
+        let at = self.middle() + self.camera.back() * self.camera.radius;
+        Some([at.x, at.y, at.z.clamp(0.3, 1.6)])
+    }
+
     fn middle(&self) -> Vec3f {
         self.camera.target + if self.view == View3d::Studio { vec3(0., 0., 0.) } else { self.followed }
     }
 
     /// Where a point of the view is on the floor, if it shows floor.
     fn floor_at(&self, rect: Rect, abs: Vec2d) -> Option<[f32; 2]> {
-        if self.view == View3d::Head {
+        // The head camera's picture lies over it.
+        if self.view == View3d::Head || self.eye_rect.is_some_and(|eye| eye.contains(abs)) {
             return None;
         }
         let half = (FIELD_OF_VIEW.to_radians() * 0.5).tan();
@@ -524,6 +663,19 @@ impl DuckScene {
         let at = from + ray * far;
         // Beyond this it is the horizon that was clicked.
         (ray.z < 0. && far > 0. && (at - self.followed).length() < 4.).then_some([at.x, at.y])
+    }
+
+    /// Where a point of the scene is in the view, if that is before the camera and in the view.
+    fn place_in(&self, rect: Rect, at: Vec3f) -> Option<Vec2d> {
+        let (back, right) = (self.camera.back(), self.camera.right());
+        let from = at - (self.middle() + back * self.camera.radius);
+        let far = -from.dot(back);
+        if self.view == View3d::Head || far < 0.02 {
+            return None;
+        }
+        let half = (FIELD_OF_VIEW.to_radians() * 0.5).tan() * far;
+        let (x, y) = (f64::from(from.dot(right) / half) * rect.size.y / rect.size.x, f64::from(from.dot(Vec3f::cross(back, right)) / half));
+        (x.abs() < 1. && y.abs() < 1.).then(|| rect.pos + dvec2((x + 1.) * 0.5 * rect.size.x, (1. - y) * 0.5 * rect.size.y))
     }
 
     fn segment(&mut self, cx: &mut Cx2d, a: Vec3f, b: Vec3f, width: f32, color: Vec4f) {
@@ -585,8 +737,80 @@ impl DuckScene {
         }
     }
 
+    /// The surfaces that the duck knows, its own way, and what it takes for floor and for an edge.
+    fn draw_map(&mut self, cx: &mut Cx2d, stroke: f32) {
+        // Taken out, as drawing borrows the rest.
+        let Some(map) = self.map.take() else { return };
+        let (sin, cos) = map.shift.turn.sin_cos();
+        let [x, y] = map.shift.apply([0., 0.]);
+        let model = affine(vec3(cos, sin, 0.), vec3(-sin, cos, 0.), vec3(0., 0., 1.), vec3(x, y, 0.));
+        for chunk in &map.chunks {
+            self.draw_surface.draw(cx, &chunk.geometry, model, vec4(1., 1., 1., 1.), MAPPED);
+        }
+        let to_scene = |[x, y, z]: [f32; 3]| {
+            let [x, y] = map.shift.apply([x, y]);
+            vec3(x, y, z)
+        };
+        for line in &map.lines {
+            self.segment(cx, to_scene(line.from), to_scene(line.to), stroke * line.width, color_of(line.rgba));
+        }
+        for (at, _, color) in map.names.iter().filter(|(_, _, color)| *color == PLACE || *color == DOUBTED) {
+            let top = to_scene(*at);
+            self.segment(cx, vec3(top.x, top.y, 0.), top, stroke * 1.6, *color);
+            self.dot(cx, top, stroke * 8., *color);
+        }
+        self.map = Some(map);
+    }
+
+    /// Where the duck was sent: a ring that breathes, and a dashed line to it.
+    fn draw_goal(&mut self, cx: &mut Cx2d, stroke: f32) {
+        const SIDES: usize = 28;
+        const DASH_M: f32 = 0.025;
+        let Some([x, y]) = self.goal else { return };
+        let breath = (cx.time() as f32 * 3.6).sin() * 0.5 + 0.5;
+        for (radius, color, width) in [(0.045 + 0.006 * breath, GOAL, 3.), (0.060 + 0.016 * breath, GOAL_EDGE * (1. - 0.6 * breath), 1.6)] {
+            let at = |i: usize| {
+                let (sin, cos) = (i as f32 * std::f32::consts::TAU / SIDES as f32).sin_cos();
+                vec3(x + cos * radius, y + sin * radius, 0.004)
+            };
+            for i in 0..SIDES {
+                self.segment(cx, at(i), at(i + 1), stroke * width, vec4(color.x, color.y, color.z, 1.));
+            }
+        }
+        // Straight ahead where no map shows the way that it takes.
+        if self.map.is_none() {
+            let (duck, goal) = (narrow(self.poses()[0].pos), vec3(x, y, 0.004));
+            let from = vec3(duck.x, duck.y, 0.004);
+            let long = (goal - from).length();
+            let along = (goal - from) * (1. / long.max(1e-3));
+            for dash in 0..(long / (DASH_M * 2.)) as usize {
+                let start = from + along * (dash as f32 * DASH_M * 2.);
+                self.segment(cx, start, start + along * DASH_M, stroke * 2., GOAL);
+            }
+        }
+    }
+
+    /// The names of things and places, over the picture.
+    fn draw_names(&mut self, cx: &mut Cx2d, scene: Rect) {
+        let Some(map) = self.map.take() else { return };
+        for ([x, y, z], text, color) in &map.names {
+            let [x, y] = map.shift.apply([*x, *y]);
+            let Some(at) = self.place_in(scene, vec3(x, y, *z)) else { continue };
+            let size = self.draw_text.layout(cx, 0., 0., None, false, Align::default(), text).size_in_lpxs;
+            let size = dvec2(f64::from(size.width) + 12., f64::from(size.height) + 6.);
+            let frame = Rect { pos: at - dvec2(size.x * 0.5, size.y + 6.), size };
+            self.draw_frame.draw_abs(cx, frame);
+            let usual = std::mem::replace(&mut self.draw_text.color, *color);
+            self.draw_text.draw_abs(cx, frame.pos + dvec2(6., 3.), text);
+            self.draw_text.color = usual;
+        }
+        self.map = Some(map);
+    }
+
     /// Markers for whoever watches, which the head camera does not see. `stroke` is about a pixel.
     fn draw_overlays(&mut self, cx: &mut Cx2d, stroke: f32) {
+        self.draw_map(cx, stroke);
+        self.draw_goal(cx, stroke);
         if let Some([x, y]) = self.snapshot.waypoint {
             self.block(cx, vec3(0.03, 0.03, 0.003), vec3(x, y, 0.002), vec4(0.98, 0.78, 0.30, 1.), PLAIN);
             self.segment(cx, vec3(x, y, 0.), vec3(x, y, 0.06), stroke * 2., vec4(0.98, 0.78, 0.30, 1.));
@@ -692,6 +916,7 @@ impl DuckScene {
                 None
             }
         };
+        self.eye_rect = None;
         const EDGE: f64 = 5.;
         const CAPTION: f64 = 20.;
         // On a narrow view it gives way to the duck.
@@ -706,6 +931,7 @@ impl DuckScene {
         }
         let frame = Rect { pos: scene.pos + scene.size - shown - dvec2(14. + 2. * EDGE, 14. + EDGE + CAPTION), size: shown + dvec2(2. * EDGE, EDGE + CAPTION) };
         self.draw_frame.draw_abs(cx, frame);
+        self.eye_rect = Some(frame);
         if size.is_some() {
             self.draw_eye.draw_vars.set_texture(0, if live { &self.live_texture } else { &self.eye_texture });
             self.draw_eye.draw_abs(cx, Rect { pos: frame.pos + dvec2(EDGE, EDGE), size: shown });
@@ -760,6 +986,7 @@ impl Widget for DuckScene {
         self.draw_image.draw_abs(cx, rect);
         self.area = self.draw_image.area();
         cx.set_pass_area(&self.pass, self.area);
+        self.draw_names(cx, rect);
         self.draw_eye_view(cx, rect);
         self.draw_policy(cx, rect);
         DrawStep::done()
@@ -793,7 +1020,7 @@ impl Widget for DuckScene {
             }
             Hit::FingerUp(e) => {
                 cx.set_cursor(MouseCursor::Grab);
-                if e.was_tap() && !self.pans {
+                if e.was_tap() {
                     if let Some(at) = self.floor_at(rect, e.abs) {
                         cx.widget_action(self.uid, DuckSceneAction::Floor(at));
                     }
@@ -847,6 +1074,36 @@ mod tests {
         assert_eq!(caption(&s, 4), "RL: velstand.onnx  ·  held  ·  stopped", "by somebody else");
         (s.operator_stop, s.connected) = (OperatorStop::Unsent, false);
         assert_eq!(caption(&s, 4), "RL: no robot  ·  stop unsent");
+    }
+
+    #[test]
+    fn a_place_is_drawn_where_a_click_finds_it() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        let root = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            makepad_render::script_mod(vm);
+            super::script_mod(vm);
+            let value = script_eval!(vm, {use mod.widgets.* DuckScene{}});
+            WidgetRef::script_from_value(vm, value)
+        });
+        let mut scene = root.borrow_mut::<DuckScene>().unwrap();
+        let rect = Rect { pos: dvec2(40., 60.), size: dvec2(900., 600.) };
+        for view in [View3d::Follow, View3d::Studio, View3d::Top] {
+            scene.set_view(&mut cx, view);
+            for at in [[0.1, 0.05], [-0.12, 0.08], [0., -0.1]] {
+                let on_screen = scene.place_in(rect, vec3(at[0], at[1], 0.)).unwrap();
+                let [x, y] = scene.floor_at(rect, on_screen).unwrap();
+                assert!((x - at[0]).abs() < 1e-3 && (y - at[1]).abs() < 1e-3, "{view:?}: {at:?} became {x} {y}");
+            }
+        }
+        assert!(scene.viewer().unwrap()[2] >= 0.3);
+        // The head camera's picture is no floor, and next to it there is some.
+        let at = scene.place_in(rect, vec3(0.1, 0.05, 0.)).unwrap();
+        scene.eye_rect = Some(Rect { pos: at - dvec2(5., 5.), size: dvec2(10., 10.) });
+        assert!(scene.floor_at(rect, at).is_none() && scene.floor_at(rect, at + dvec2(8., 0.)).is_some());
+        scene.set_view(&mut cx, View3d::Head);
+        assert!(scene.viewer().is_none() && scene.place_in(rect, vec3(0.1, 0., 0.)).is_none());
     }
 
     #[test]

@@ -33,14 +33,14 @@ script_mod! {
     startup() do #(App::script_component(vm)){
         ui: Root{
             main_window := Window{
-                window.title: "Duck"
+                window.title: "Elvis the MicroDuck"
                 window.inner_size: vec2(1400, 880)
                 body +: {
                     flow: Down
                     RectView{
                         width: Fill height: 52 flow: Right align: Align{y: 0.5} spacing: 10
                         padding: Inset{left: 18 right: 14} draw_bg.color: #x1b2529
-                        Label{text: "Duck" draw_text +: {color: #xf5f5e9 text_style: theme.font_bold{font_size: 17}}}
+                        Label{text: "Elvis" draw_text +: {color: #xf5f5e9 text_style: theme.font_bold{font_size: 17}}}
                         // These first, so that a narrow window never hides them.
                         estop := Action{
                             width: 128 height: 36 text: "E-STOP (Esc)"
@@ -71,6 +71,13 @@ script_mod! {
                                 reset := Action{text: "Reset"}
                                 camera := Tabs{options: ["Follow" "Studio" "Front" "Top" "Head"]}
                                 colors := Tabs{options: ["Cream" "Yellow" "Graphite" "Lavender" "Sky"]}
+                                map := Action{text: "SLAM Overlay"}
+                                click_go := Action{text: "Click to Go"}
+                                Group{
+                                    padding: 0.
+                                    Caption{text: "Desk Idle"}
+                                    idle := Tabs{options: ["Head-Only" "Full" "Still"]}
+                                }
                             }
                             scene := DuckScene{width: Fill height: Fill}
                             View{
@@ -81,7 +88,7 @@ script_mod! {
                         RectView{width: 1 height: Fill draw_bg.color: #x394349}
                         RectView{
                             width: Fill{weight: 54 min: 470 max: 490} height: Fill flow: Down padding: Inset{left: 14 right: 4 top: 10 bottom: 6} spacing: 8 draw_bg.color: #x20292e
-                            pages := Tabs{options: ["Status" "Sensors" "Pose" "AI"]}
+                            pages := Tabs{options: ["Status" "Sensors" "Pose" "AI" "Home"]}
                             ai_panel := View{
                                 visible: false width: Fill height: Fill flow: Down spacing: 10 padding: Inset{right: 10 bottom: 8}
                                 Row{
@@ -103,15 +110,28 @@ script_mod! {
                                     ai_speaks := CheckBoxFlat{text: "Speak" active: true}
                                 }
                                 Row{
+                                    Caption{text: "Frontier Brain"}
+                                    ai_big := Tabs{options: ["Auto (complex questions)" "Always" "Local only"]}
+                                }
+                                Row{
+                                    Caption{text: "Asks"}
+                                    ai_provider := Tabs{options: ["Claude" "Codex"]}
+                                    Info{max_lines: 2 text_overflow: Ellipsis text: "Only the question leaves this house: no names, faces, voices or pictures." draw_text +: {color: #x8fa3a8 text_style.font_size: 9}}
+                                }
+                                Row{
                                     ai_talk := Action{width: Fill height: 36 text: "Hold to talk (Space)"}
                                     ai_open := Action{height: 36 text: "Hands-free"}
                                 }
-                                ai_text := TextInput{width: Fill height: 34 margin: 0. empty_text: "Ask the duck something" draw_text.text_style.font_size: 11}
+                                ai_text := TextInput{width: Fill height: 34 margin: 0. empty_text: "Ask Elvis something" draw_text.text_style.font_size: 11}
                                 Row{
                                     ai_ask := Action{width: Fill text: "Ask"}
                                     ai_look := Action{width: Fill text: "Look and ask"}
                                     ai_stop := Action{width: Fill text: "Interrupt"}
                                 }
+                            }
+                            home_panel := ScrollYView{
+                                visible: false width: Fill height: Fill flow: Down padding: Inset{right: 10 bottom: 8}
+                                home := DuckHome{}
                             }
                             policy_tools := Row{
                                 height: 28 padding: Inset{right: 10}

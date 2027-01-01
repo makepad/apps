@@ -49,6 +49,15 @@ const PAST: [u8; 4] = [70, 110, 150, 160];
 const TRAIL: [u8; 4] = [90, 220, 190, 220];
 const PATH: [u8; 4] = [250, 200, 76, 255];
 const CLIFF: [u8; 4] = [255, 70, 60, 255];
+const WALL: [u8; 4] = [255, 160, 70, 255];
+const UNKNOWN: [u8; 4] = [90, 130, 160, 110];
+
+/// What only the distance beams have found has no colour of its own; the map holds it as grey.
+const COLORLESS: [u8; 3] = [128; 3];
+const SENSED: [u8; 3] = [58, 134, 142];
+/// A square leaves room around it, so that the thing itself is seen through the map, and lies a little over it.
+const HALF_SQUARE_M: f32 = VOXEL_M * 0.28;
+const OVER_M: f32 = 0.003;
 
 fn tint(kind: EntityKind) -> [u8; 4] {
     match kind {
@@ -110,12 +119,13 @@ impl WorldOverlayMesh {
                 if voxel.hits < 2 {
                     continue;
                 }
-                let (at, normal) = (chunk.point(cell), unit_normal(voxel));
+                let normal = unit_normal(voxel);
+                let at = add(chunk.point(cell), scale(normal, OVER_M));
                 let side = cross(if normal[2].abs() > 0.9 { [1., 0., 0.] } else { [0., 0., 1.] }, normal);
-                let side = scale(side, VOXEL_M * 0.55 / length(side));
+                let side = scale(side, HALF_SQUARE_M / length(side));
                 let up = cross(normal, side);
                 let first = mesh.vertices.len() as u32;
-                let [r, g, b] = voxel.rgb;
+                let [r, g, b] = if voxel.rgb == COLORLESS { SENSED } else { voxel.rgb };
                 let packed = normal.map(|v| (v * 127.) as i8);
                 for (s, u) in [(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)] {
                     let corner = add(at, add(scale(side, s), scale(up, u)));
@@ -132,7 +142,7 @@ impl WorldOverlayMesh {
         }
         self.camera(&lens, &map.world_from_cam, 0.12, CAMERA, 1.6);
         self.polyline(map.trail.iter().copied(), 0.004, TRAIL, 1.6);
-        self.polyline(std::iter::once(map.stance.at).filter(|_| !path.is_empty()).chain(path.iter().copied()), 0.008, PATH, 2.4);
+        self.way(std::iter::once(map.stance.at).filter(|_| !path.is_empty()).chain(path.iter().copied()));
         map.entities.iter().for_each(|entity| self.entity(entity));
         self.cliffs(map);
     }
@@ -147,6 +157,27 @@ impl WorldOverlayMesh {
             let at = [x, y, height];
             if let Some(from) = before.replace(at) {
                 self.line(from, at, rgba, width);
+            }
+        }
+    }
+
+    /// The way that the duck will take, dashed: what is walked already is a whole line.
+    fn way(&mut self, places: impl Iterator<Item = [f32; 2]>) {
+        const DASH_M: f32 = 0.025;
+        let (mut before, mut gone) = (None, 0.);
+        for [x, y] in places {
+            let to = [x, y, 0.008];
+            let Some(from) = before.replace(to) else { continue };
+            let (along, mut at) = (sub(to, from), 0.);
+            let long = length(along);
+            while at < long {
+                // The dashes go on around a corner.
+                let left = DASH_M - gone % DASH_M;
+                let end = (at + left.max(1e-4)).min(long);
+                if (gone / DASH_M) as u32 % 2 == 0 {
+                    self.line(add(from, scale(along, at / long)), add(from, scale(along, end / long)), PATH, 2.4);
+                }
+                (gone, at) = (gone + end - at, end);
             }
         }
     }
@@ -176,11 +207,11 @@ impl WorldOverlayMesh {
         self.tags.push(Tag { at: above, label: entity.label, id: entity.id, confidence: entity.confidence, rgba });
     }
 
-    /// The edges where known floor ends in a drop.
+    /// Where the known floor ends: at a drop, before something that stands there, and where nobody has looked yet.
     fn cliffs(&mut self, map: &DuckWorldMap) {
         const HALF: f32 = CELL_M * 0.5;
         let grounds = map.costmap.grounds();
-        for (cell, _) in grounds.iter().enumerate().filter(|(_, ground)| **ground == Ground::Cliff) {
+        for (cell, _) in grounds.iter().enumerate().filter(|(_, ground)| **ground == Ground::Floor) {
             let [x, y] = map.costmap.place(cell);
             let (column, row) = (cell % ACROSS, cell / ACROSS);
             let sides = [
@@ -189,8 +220,14 @@ impl WorldOverlayMesh {
                 (row > 0, cell.wrapping_sub(ACROSS), [-HALF, -HALF], [HALF, -HALF]),
                 (row + 1 < ACROSS, cell + ACROSS, [-HALF, HALF], [HALF, HALF]),
             ];
-            for (_, _, a, b) in sides.into_iter().filter(|(is_inside, next, ..)| *is_inside && grounds[*next] == Ground::Floor) {
-                self.line([x + a[0], y + a[1], 0.006], [x + b[0], y + b[1], 0.006], CLIFF, 3.);
+            for (_, next, a, b) in sides.into_iter().filter(|(is_inside, ..)| *is_inside) {
+                let (rgba, width) = match grounds[next] {
+                    Ground::Floor => continue,
+                    Ground::Cliff => (CLIFF, 3.),
+                    Ground::Obstacle => (WALL, 2.),
+                    _ => (UNKNOWN, 1.),
+                };
+                self.line([x + a[0], y + a[1], 0.006], [x + b[0], y + b[1], 0.006], rgba, width);
             }
         }
     }

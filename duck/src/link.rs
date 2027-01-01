@@ -164,6 +164,9 @@ pub struct RobotState {
     /// The duck answers [`Message::RequestVideo`]. One from before there was video leaves this unsaid, and
     /// would end the connection if it were asked; a driver from then does not look at it.
     pub streams_video: bool,
+    /// The duck answers [`Message::Listen`], and plays [`Message::Speaker24k`]. Left unsaid like the video.
+    pub offers_mic: bool,
+    pub has_speaker: bool,
     pub telemetry: Telemetry,
 }
 
@@ -245,13 +248,14 @@ pub enum Message {
     // From the duck.
     State(RobotState),
     Tof(TofFrame),
-    /// The tag at the head; 0 when it left.
-    Nfc(u8),
     Camera(CameraFrame),
     Mic16k(Vec<i16>),
     /// This duck cannot do the command of that kind.
     Refused(u8),
     Video(VideoFrame),
+    /// What the duck's microphones hear at 16 kHz: one channel, or two with the left one first, in turns.
+    /// Only for a driver that [listens](Self::Listen).
+    Mic { channels: u8, pcm: Vec<i16> },
     // To the duck.
     Init,
     /// Hands the duck to its policy.
@@ -270,6 +274,7 @@ pub enum Message {
     Skill(SkillRequest),
     Flashlight([u8; 3]),
     Quack,
+    /// Sound to play, one channel. Only for a duck that [has a speaker](RobotState::has_speaker).
     Speaker24k(Vec<i16>),
     /// Asks for one picture. Asking again when it came keeps a slow link from filling up.
     RequestCamera,
@@ -277,16 +282,21 @@ pub enum Message {
     /// [streams](RobotState::streams_video). With two asked for at a time the next one is on its way while
     /// one arrives, and never more than two wait anywhere.
     RequestVideo,
+    /// Opens the duck's microphone, or closes it. Only for a duck that [offers it](RobotState::offers_mic).
+    Listen(bool),
+    /// Whatever the speaker still has to say is dropped.
+    HushSpeaker,
 }
 
 pub mod kind {
     pub const STATE: u8 = 0x01;
     pub const TOF: u8 = 0x02;
-    pub const NFC: u8 = 0x03;
+    // 0x03 was used by an older version.
     pub const CAMERA: u8 = 0x04;
     pub const MIC: u8 = 0x05;
     pub const REFUSED: u8 = 0x06;
     pub const VIDEO: u8 = 0x07;
+    pub const STEREO_MIC: u8 = 0x08;
     pub const INIT: u8 = 0x40;
     pub const ENABLE: u8 = 0x41;
     pub const RELAX: u8 = 0x42;
@@ -301,6 +311,8 @@ pub mod kind {
     pub const SPEAKER: u8 = 0x4b;
     pub const REQUEST_CAMERA: u8 = 0x4c;
     pub const REQUEST_VIDEO: u8 = 0x4d;
+    pub const LISTEN: u8 = 0x4e;
+    pub const HUSH_SPEAKER: u8 = 0x4f;
 }
 
 /// Why a stream cannot be read on. It has no way back into step, so the connection must close.
@@ -331,11 +343,11 @@ impl Message {
         match self {
             Self::State(_) => kind::STATE,
             Self::Tof(_) => kind::TOF,
-            Self::Nfc(_) => kind::NFC,
             Self::Camera(_) => kind::CAMERA,
             Self::Mic16k(_) => kind::MIC,
             Self::Refused(_) => kind::REFUSED,
             Self::Video(_) => kind::VIDEO,
+            Self::Mic { .. } => kind::STEREO_MIC,
             Self::Init => kind::INIT,
             Self::Enable => kind::ENABLE,
             Self::Relax => kind::RELAX,
@@ -350,6 +362,8 @@ impl Message {
             Self::Speaker24k(_) => kind::SPEAKER,
             Self::RequestCamera => kind::REQUEST_CAMERA,
             Self::RequestVideo => kind::REQUEST_VIDEO,
+            Self::Listen(_) => kind::LISTEN,
+            Self::HushSpeaker => kind::HUSH_SPEAKER,
         }
     }
 
@@ -361,6 +375,7 @@ impl Message {
             Self::Camera(frame) => frame.is_whole() && frame.rgb.len() <= MAX_PAYLOAD - 4,
             Self::Video(frame) => frame.is_whole() && frame.jpeg.len() <= MAX_PAYLOAD - VideoFrame::HEAD,
             Self::Mic16k(pcm) | Self::Speaker24k(pcm) => pcm.len() <= MAX_PAYLOAD / 2,
+            Self::Mic { channels, pcm } => is_sound(*channels, pcm) && pcm.len() < MAX_PAYLOAD / 2,
             Self::Beak(open) => (0. ..=1.).contains(open),
             _ => true,
         };
@@ -370,7 +385,7 @@ impl Message {
         out.extend_from_slice(&[b'D', b'K', VERSION, self.kind(), 0, 0, 0, 0]);
         match self {
             Self::State(s) => {
-                out.extend_from_slice(&[s.mode as u8, u8::from(s.fallen) | u8::from(s.limp) << 1 | u8::from(s.picked_up) << 2 | u8::from(s.streams_video) << 3]);
+                out.extend_from_slice(&[s.mode as u8, u8::from(s.fallen) | u8::from(s.limp) << 1 | u8::from(s.picked_up) << 2 | u8::from(s.streams_video) << 3 | u8::from(s.offers_mic) << 4 | u8::from(s.has_speaker) << 5]);
                 for values in [&s.quat_wxyz[..], &s.gyro_rad_s, &s.position_m, &s.joints_rad, &s.goals_rad, &s.velocities_rad_s, &s.currents_ma, &s.temps_c, &[s.battery_v, s.cpu_temp_c, s.loop_hz]] {
                     put_floats(out, values);
                 }
@@ -378,7 +393,7 @@ impl Message {
                 put_telemetry(out, &s.telemetry);
             }
             Self::Tof(frame) => put_tof(out, frame),
-            Self::Nfc(byte) | Self::Refused(byte) => out.push(*byte),
+            Self::Refused(byte) => out.push(*byte),
             Self::Camera(frame) => {
                 out.extend_from_slice(&frame.width.to_le_bytes());
                 out.extend_from_slice(&frame.height.to_le_bytes());
@@ -401,12 +416,17 @@ impl Message {
                 out.extend_from_slice(&frame.jpeg);
             }
             Self::Mic16k(pcm) | Self::Speaker24k(pcm) => out.extend(pcm.iter().flat_map(|v| v.to_le_bytes())),
+            Self::Mic { channels, pcm } => {
+                out.push(*channels);
+                out.extend(pcm.iter().flat_map(|v| v.to_le_bytes()));
+            }
+            Self::Listen(on) => out.push(u8::from(*on)),
             Self::Drive(v) | Self::BodyPose(v) => put_floats(out, v),
             Self::Head(v) => put_floats(out, v),
             Self::Beak(v) => put_floats(out, &[*v]),
             Self::Skill(skill) => out.push(*skill as u8),
             Self::Flashlight(rgb) => out.extend_from_slice(rgb),
-            Self::Init | Self::Enable | Self::Relax | Self::EStop | Self::Quack | Self::RequestCamera | Self::RequestVideo => {}
+            Self::Init | Self::Enable | Self::Relax | Self::EStop | Self::Quack | Self::RequestCamera | Self::RequestVideo | Self::HushSpeaker => {}
         }
         let len = (out.len() - start - HEADER) as u32;
         out[start + 4..start + HEADER].copy_from_slice(&len.to_le_bytes());
@@ -424,7 +444,6 @@ impl Message {
         Ok(match kind {
             kind::STATE => input.state().map(Self::State),
             kind::TOF => input.tof().map(Self::Tof),
-            kind::NFC => input.byte().map(Self::Nfc),
             kind::REFUSED => input.byte().map(Self::Refused),
             kind::CAMERA => input.camera().map(Self::Camera),
             kind::VIDEO => input.video().map(Self::Video),
@@ -443,9 +462,20 @@ impl Message {
             kind::QUACK => Some(Self::Quack),
             kind::REQUEST_CAMERA => Some(Self::RequestCamera),
             kind::REQUEST_VIDEO => Some(Self::RequestVideo),
+            kind::STEREO_MIC => {
+                let channels = input.byte();
+                channels.zip(input.pcm()).filter(|(channels, pcm)| is_sound(*channels, pcm)).map(|(channels, pcm)| Self::Mic { channels, pcm })
+            }
+            kind::LISTEN => input.byte().filter(|on| *on <= 1).map(|on| Self::Listen(on == 1)),
+            kind::HUSH_SPEAKER => Some(Self::HushSpeaker),
             other => return Err(LinkError::UnknownKind(other)),
         })
     }
+}
+
+/// One or two channels, and as many samples of each.
+fn is_sound(channels: u8, pcm: &[i16]) -> bool {
+    matches!(channels, 1 | 2) && pcm.len() % usize::from(channels) == 0
 }
 
 fn put_floats(out: &mut Vec<u8>, values: &[f32]) {
@@ -553,6 +583,7 @@ impl Payload<'_> {
         let missed_ticks = self.u32()?;
         Some(RobotState {
             mode, fallen: flags & 1 != 0, limp: flags & 2 != 0, picked_up: flags & 4 != 0, streams_video: flags & 8 != 0,
+            offers_mic: flags & 16 != 0, has_speaker: flags & 32 != 0,
             quat_wxyz, gyro_rad_s, position_m, joints_rad, goals_rad, velocities_rad_s, currents_ma, temps_c,
             battery_v, cpu_temp_c, loop_hz, missed_ticks, telemetry: self.telemetry()?,
         })
@@ -761,16 +792,16 @@ mod tests {
     }
 
     #[test]
-    fn a_state_from_before_there_was_video_offers_none() {
+    fn a_state_from_before_there_was_video_or_sound_offers_none() {
         let mut wire = Vec::new();
-        Message::State(RobotState { picked_up: true, streams_video: true, ..Default::default() }).encode_into(&mut wire);
-        assert_eq!(wire[HEADER + 1], 0b1100, "one more bit where an older reader looks at three");
+        Message::State(RobotState { picked_up: true, streams_video: true, offers_mic: true, has_speaker: true, ..Default::default() }).encode_into(&mut wire);
+        assert_eq!(wire[HEADER + 1], 0b111100, "more bits where an older reader looks at three");
         wire[HEADER + 1] = 0b100;
         assert_eq!(read(&wire), Ok(Some(Message::State(RobotState { picked_up: true, ..Default::default() }))));
     }
 
     fn every_message() -> Vec<Message> {
-        let mut state = RobotState { mode: WireMode::Walk, limp: true, quat_wxyz: [1., 0., 0., 0.], battery_v: 7.1, missed_ticks: 9, streams_video: true, ..Default::default() };
+        let mut state = RobotState { mode: WireMode::Walk, limp: true, quat_wxyz: [1., 0., 0., 0.], battery_v: 7.1, missed_ticks: 9, streams_video: true, offers_mic: true, ..Default::default() };
         state.joints_rad = std::array::from_fn(|i| i as f32 * 0.1);
         state.temps_c[14] = 32.;
         (state.velocities_rad_s[3], state.currents_ma[9]) = (-1.5, 240.);
@@ -778,9 +809,10 @@ mod tests {
         let mut messages = vec![
             Message::State(state),
             Message::Tof(TofFrame { dist_mm: std::array::from_fn(|i| i as u16 * 60), status: std::array::from_fn(|i| i as u8) }),
-            Message::Nfc(3),
             Message::Camera(CameraFrame { width: 320, height: 180, rgb: (0..320 * 180 * 3).map(|i| i as u8).collect() }),
             Message::Mic16k(vec![-5, i16::MIN, i16::MAX]),
+            Message::Mic { channels: 1, pcm: vec![-5] },
+            Message::Mic { channels: 2, pcm: vec![-5, i16::MIN, i16::MAX, 0] },
             Message::Refused(kind::DRIVE),
             Message::Init,
             Message::Enable,
@@ -795,6 +827,9 @@ mod tests {
             Message::Speaker24k(vec![]),
             Message::RequestCamera,
             Message::RequestVideo,
+            Message::Listen(true),
+            Message::Listen(false),
+            Message::HushSpeaker,
         ];
         let (pose, tof) = (Some(sample(0.5, 1.)), Some(TofFrame { dist_mm: [700; TOF_ZONES], status: [5; TOF_ZONES] }));
         for stamp in [FrameStamp::default(), FrameStamp { timestamp_ms: 1 << 40, pose, tof: None }, FrameStamp { timestamp_ms: 7, pose: None, tof }, FrameStamp { timestamp_ms: 8, pose, tof }] {
@@ -845,9 +880,15 @@ mod tests {
         assert_eq!(read(&frame(0x7f, &[])), Err(LinkError::UnknownKind(0x7f)));
         for (kind, payload) in [
             (kind::INIT, &[0u8][..]),
-            (kind::NFC, &[]),
             (kind::SKILL, &[6]),
             (kind::MIC, &[1, 2, 3]),
+            // Half a pair, no channel, too many, and half a sample.
+            (kind::STEREO_MIC, &[2, 1, 2]),
+            (kind::STEREO_MIC, &[0, 1, 2]),
+            (kind::STEREO_MIC, &[3, 1, 2, 1, 2, 1, 2]),
+            (kind::STEREO_MIC, &[1, 1]),
+            (kind::STEREO_MIC, &[]),
+            (kind::LISTEN, &[2]),
             (kind::BEAK, &f32::NAN.to_le_bytes()),
             (kind::BEAK, &1.01f32.to_le_bytes()),
             (kind::BEAK, &(-0.01f32).to_le_bytes()),
@@ -887,6 +928,8 @@ mod tests {
             Message::Beak(1.5),
             Message::Beak(f32::NAN),
             Message::Mic16k(vec![0; MAX_PAYLOAD / 2 + 1]),
+            Message::Mic { channels: 1, pcm: vec![0; MAX_PAYLOAD / 2] },
+            Message::Mic { channels: 2, pcm: vec![0; 3] },
             Message::Camera(CameraFrame { width: 2, height: 1, rgb: vec![0; 5] }),
             Message::Video(VideoFrame { width: 2, height: 1, stamp: FrameStamp::default(), jpeg: vec![0; 5] }),
             Message::Video(VideoFrame { width: 2, height: 1, stamp: FrameStamp::default(), jpeg: [vec![0xff, 0xd8], vec![0; MAX_PAYLOAD], vec![0xff, 0xd9]].concat() }),

@@ -1,7 +1,7 @@
 //! The questions to the AI Hub's vision models, and their answers in metres. Four models, each on a thread of
 //! its own: how far things are (`depth`), where the camera really was (`multiview`), what is where
-//! (`segment`), and how a person stands (`body`). Pictures go to this machine's hub, which may hand a job to
-//! the person's own other machines; no hub keeps them.
+//! (`segment`), and how a person stands (`body`). Pictures go to this machine's hub alone, which does
+//! the work itself and does not keep them: what the duck sees never leaves the computer.
 //!
 //! [`perform`] is a whole question with its answer and only needs a [`VisionHub`], so the tests answer in the
 //! models' own formats. [`Perception`] decides what is asked next. It never waits for an answer.
@@ -11,7 +11,7 @@ use super::{add, length, median, scale, DuckWorldMap, Lens, Point, sub, Pose, Se
 use crate::link::CameraFrame;
 use crate::scene::Picture;
 use makepad_ai_hub::client::{ContentProvider, LocalService};
-use makepad_ai_hub::hub_order::{is_this_machine, order, pinned_bases, APP_PORT};
+use makepad_ai_hub::hub_order::{is_loopback, order, pinned_bases, APP_PORT};
 use makepad_ai_hub::makepad_base64::{base64_encode, BASE64_STANDARD};
 use makepad_ai_hub::node_conf::NodeConf;
 use makepad_ai_hub::protocol::{GenerateRequestJson, NamedInputJson};
@@ -185,11 +185,18 @@ pub trait VisionHub: Send + Sync {
     fn run(&self, domain: Domain, request: GenerateRequestJson, quit: &AtomicBool) -> Result<Vec<Vec<u8>>, String>;
 }
 
-/// The hub on this machine, or the one that this person pinned.
+/// The hub on this machine. One that is pinned elsewhere is not asked.
 #[derive(Default)]
 pub struct AiHub {
     /// The one that answered last.
     service: Mutex<Option<Arc<LocalService>>>,
+}
+
+/// Those hubs that a picture may go to: at an address that cannot be another machine's.
+fn at_home(bases: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut bases: Vec<_> = bases.into_iter().filter(|base| is_loopback(base)).collect();
+    order(&mut bases);
+    bases
 }
 
 impl AiHub {
@@ -198,10 +205,8 @@ impl AiHub {
         if let Some(service) = &*known {
             return Ok(service.clone());
         }
-        let mut bases = pinned_bases();
-        bases.extend(NodeConf::load_from(&NodeConf::path()).base_url());
-        bases.push(format!("https://127.0.0.1:{APP_PORT}"));
-        order(&mut bases);
+        let own = NodeConf::load_from(&NodeConf::path()).base_url();
+        let bases = at_home(pinned_bases().into_iter().chain(own).chain([format!("https://127.0.0.1:{APP_PORT}")]));
         let found = bases.iter().map(|base| LocalService::new(base)).find(|service| service.health().is_ok());
         let service = Arc::new(found.ok_or("no AI Hub answers on this computer")?);
         *known = Some(service.clone());
@@ -230,16 +235,7 @@ impl AiHub {
 impl VisionHub for AiHub {
     fn run(&self, domain: Domain, request: GenerateRequestJson, quit: &AtomicBool) -> Result<Vec<Vec<u8>>, String> {
         let service = self.service()?;
-        // A hub only hands jobs on for the apps of its own machine. A pinned one elsewhere does them itself.
-        let is_ours = is_this_machine(service.base_url());
-        let request = GenerateRequestJson {
-            // It may be a child's room: nothing of it stays on a disk.
-            memory_only: Some(true),
-            queue_class: Some("interactive".into()),
-            route: is_ours.then(|| "fleet".into()),
-            route_domain: is_ours.then(|| domain.as_str().into()),
-            ..request
-        };
+        let request = kept_here(request);
         let began = Instant::now();
         let job = service.request_pending(domain, &request, &|| quit.load(Ordering::Acquire) || began.elapsed() >= ADMISSION, &mut |_| {});
         let result = job.map_err(|why| why.to_string()).and_then(|job| {
@@ -253,6 +249,11 @@ impl VisionHub for AiHub {
         }
         result
     }
+}
+
+/// It may be a child's room: nothing of it stays on a disk, and the hub hands it to no other machine.
+fn kept_here(request: GenerateRequestJson) -> GenerateRequestJson {
+    GenerateRequestJson { memory_only: Some(true), queue_class: Some("interactive".into()), route: None, route_domain: None, ..request }
 }
 
 fn base64(bytes: &[u8]) -> String {
@@ -819,6 +820,16 @@ fn serve(hub: &dyn VisionHub, jobs: Receiver<Job>, tell: Sender<Answer>, quit: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_picture_goes_to_another_machine() {
+        let bases = ["https://192.0.2.7:8123", "https://127.0.0.1:8124", "http://localhost:8123", "http://[::1]:8123", "https://127.0.0.1.example.org:8123"].map(String::from);
+        let mut asked = at_home(bases);
+        asked.sort();
+        assert_eq!(asked, ["http://[::1]:8123", "https://127.0.0.1:8124"]);
+        let sent = kept_here(GenerateRequestJson { route: Some("fleet".into()), route_domain: Some("depth".into()), ..ask(DEPTH_MODEL, &[1], None) });
+        assert!(sent.route.is_none() && sent.route_domain.is_none() && sent.memory_only == Some(true));
+    }
 
     #[test]
     fn no_picture_beyond_4k_is_decoded() {

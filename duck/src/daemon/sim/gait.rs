@@ -182,11 +182,6 @@ impl Body for GaitDuck {
         &mut self.duck.robot.bus
     }
 
-    fn beak_m(&self) -> [f64; 3] {
-        let [x, _, z] = self.model.beak.origin_m;
-        [x + 0.02, 0., z]
-    }
-
     fn shove(&self) -> [f64; 2] {
         // Any harder, and it falls and stays down.
         [0.03, 0.045]

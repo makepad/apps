@@ -4,7 +4,7 @@ use crate::stream::audio_duplex::{BeakEnvelope, Echo, VoiceTap};
 use makepad_lock_free::{ring, Consumer, Producer};
 use makepad_widgets::makepad_platform::audio::AudioBuffer;
 use std::f32::consts::TAU;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,6 +95,8 @@ pub struct Voice {
     pub meter: Meter,
     /// What else the audio thread knows of the voice.
     pub tap: VoiceTap,
+    /// The speech sounds from the robot: here it only moves the beak and the meter.
+    elsewhere: Arc<AtomicBool>,
 }
 
 /// How far the speech is, both counted in samples since the start.
@@ -111,10 +113,10 @@ impl Voice {
         let ((calls, called), (mic, heard)) = (ring(8), ring(MIC_RATE as usize / 2));
         let (speech, said) = ring(SPEECH_RATE as usize * SPEECH_AHEAD_S);
         let (level, marks, meter) = (Arc::new(AtomicU32::new(0)), Arc::new(SpeechMarks::default()), Meter::default());
-        let tap = VoiceTap::default();
+        let (tap, elsewhere) = (VoiceTap::default(), Arc::new(AtomicBool::new(false)));
         let speaking = Speech { ring: said, marks: marks.clone(), popped: 0, resampler: Resampler::default() };
-        let synth = Synth { calls: called, mic: heard, speech: speaking, level: level.clone(), meter: meter.clone(), tap: tap.clone(), beak: BeakEnvelope::default(), echo: Echo::default(), mic_gain: 1., call: None, phase: 0., body: [Resonance::default(); 2], mic_at: 0., mic_now: 0., mic_next: 0., sum: 0., summed: 0 };
-        (Self { calls, mic, speech, spoken: 0, spoken_ms: 0, marks, level, meter, tap }, synth)
+        let synth = Synth { elsewhere: elsewhere.clone(), calls: called, mic: heard, speech: speaking, level: level.clone(), meter: meter.clone(), tap: tap.clone(), beak: BeakEnvelope::default(), echo: Echo::default(), mic_gain: 1., call: None, phase: 0., body: [Resonance::default(); 2], mic_at: 0., mic_now: 0., mic_next: 0., sum: 0., summed: 0 };
+        (Self { calls, mic, speech, spoken: 0, spoken_ms: 0, marks, level, meter, tap, elsewhere }, synth)
     }
 
     /// Eight calls wait at most: a ninth in that second is not missed.
@@ -125,6 +127,11 @@ impl Voice {
     /// Half a second waits at most, so what is heard stays close to now.
     pub fn hear(&mut self, pcm: &[i16]) {
         self.mic.push_slice(pcm);
+    }
+
+    /// Whether the robot's own loudspeaker plays the speech, so that this computer's must not.
+    pub fn speak_elsewhere(&self, is_elsewhere: bool) {
+        self.elsewhere.store(is_elsewhere, Ordering::Relaxed);
     }
 
     /// Speaks mono samples at [`SPEECH_RATE`]. Returns how many there was room for; the rest is to be
@@ -143,6 +150,11 @@ impl Voice {
         self.marks.hushed.store(self.spoken, Ordering::Release);
     }
 
+    /// Speech samples that were handed over and are still to sound.
+    pub fn unplayed(&self) -> u64 {
+        self.spoken.saturating_sub(self.marks.hushed.load(Ordering::Relaxed).max(self.marks.played.load(Ordering::Acquire)))
+    }
+
     /// It has something to say, says it, or the room still rings with it: what a microphone hears now
     /// may be the duck itself. What waits for a loudspeaker that is gone is not heard, and does not count.
     pub fn is_speaking(&self) -> bool {
@@ -151,7 +163,7 @@ impl Voice {
 
     fn is_speaking_at(&self, now_ms: u64) -> bool {
         let plays = self.tap.plays_at(now_ms) || now_ms.saturating_sub(self.spoken_ms) < VoiceTap::HOLDS_MS;
-        self.tap.rings_at(now_ms) || plays && self.marks.hushed.load(Ordering::Relaxed).max(self.marks.played.load(Ordering::Acquire)) < self.spoken
+        self.tap.rings_at(now_ms) || plays && self.unplayed() > 0
     }
 }
 
@@ -227,6 +239,7 @@ impl Resonance {
 
 /// The audio thread's side.
 pub struct Synth {
+    elsewhere: Arc<AtomicBool>,
     calls: Consumer<Call>,
     mic: Consumer<i16>,
     speech: Speech,
@@ -286,10 +299,13 @@ impl Synth {
         self.speech.heed_hush();
         // In a few ms, so that it does not click.
         let fade = 1. - (-1. / (MIC_FADE_S * rate)).exp();
+        let is_elsewhere = self.elsewhere.load(Ordering::Relaxed);
         for frame in 0..out.frame_count() {
-            let voice = self.voice(rate) + self.speech.next(rate);
+            let (call, speech) = (self.voice(rate), self.speech.next(rate));
+            let voice = call + speech;
             self.mic_gain += (self.echo.gain() - self.mic_gain) * fade;
-            let sound = (voice + self.microphone(rate) * self.mic_gain).clamp(-1., 1.);
+            let here = if is_elsewhere { call } else { voice };
+            let sound = (here + self.microphone(rate) * self.mic_gain).clamp(-1., 1.);
             for channel in 0..out.channel_count() {
                 out.channel_mut(channel)[frame] = sound;
             }

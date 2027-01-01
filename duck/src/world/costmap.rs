@@ -526,6 +526,8 @@ pub enum Errand {
     AlignAndKickBall(Label),
     /// Beside a thing.
     GoTo(Label),
+    /// Onto a place on the floor, in the map's frame.
+    GoToPoint([f32; 2]),
     /// Turns until the thing is seen.
     Find(Label),
     /// Once around, looking at the floor and up.
@@ -579,6 +581,8 @@ pub struct Steering {
     pub outcome: Option<Outcome>,
 }
 
+/// How near a place on the floor is near enough, m.
+const POINT_M: f32 = 0.07;
 /// How near it comes to a person, how near it follows one, and between what distances it then rests, m.
 pub const STANDOFF_M: f32 = 0.65;
 pub const FOLLOW_M: f32 = 0.75;
@@ -741,7 +745,7 @@ impl Navigator {
         match self.errand? {
             Errand::ApproachPerson | Errand::FollowPerson => Some(Label::of("person")),
             Errand::AlignAndKickBall(label) | Errand::GoTo(label) | Errand::Find(label) => Some(label),
-            Errand::Scan => None,
+            Errand::Scan | Errand::GoToPoint(_) => None,
         }
     }
 
@@ -758,6 +762,8 @@ impl Navigator {
             Errand::FollowPerson => self.follow_person(map, now),
             Errand::AlignAndKickBall(label) => self.align_and_kick(map, label, now),
             Errand::GoTo(label) => self.go_to(map, label, now),
+            Errand::GoToPoint(at) if map.stance.to(at).0 <= POINT_M => self.ended(Outcome::Arrived),
+            Errand::GoToPoint(at) => self.walk(map, Goal { at, within: POINT_M * 0.7 }, now),
             Errand::Find(label) => match map.entities.best(None, label.as_str()) {
                 Some(found) if is_fresh(now, found.last_seen_s, now - self.began) => self.ended(Outcome::Found),
                 known => self.seek(known.map(|known| map.stance.to(known.floor()).1), now),

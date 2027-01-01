@@ -170,8 +170,6 @@ pub struct DuckSnapshot {
     pub tof_at: Option<Instant>,
     /// Where the head was when it measured them.
     pub tof_head: LinkPose,
-    /// The tag at the beak, 0 for none.
-    pub nfc_tag_id: u8,
     pub battery_v: f32,
     /// Zero when not measured.
     pub cpu_temp_c: f32,
@@ -207,6 +205,12 @@ pub struct DuckSnapshot {
     pub connected: bool,
     /// Counts the times a robot began to answer. A stick held since before does not count for it.
     pub session: u32,
+    /// The robot plays what it is given to say, and its microphone can be opened. Neither counts any more
+    /// once it has refused it.
+    pub has_speaker: bool,
+    pub has_mic: bool,
+    /// How many channels its microphone sends now, 0 while it is closed.
+    pub mic_channels: u8,
 }
 const _: () = assert!(size_of::<DuckSnapshot>() <= 8192 && !std::mem::needs_drop::<DuckSnapshot>());
 
@@ -230,7 +234,6 @@ impl DuckSnapshot {
             tof_status: [TOF_NO_TARGET; TOF_ZONES],
             tof_at: None,
             tof_head: LinkPose { pos: [0.; 3], quat: [1., 0., 0., 0.] },
-            nfc_tag_id: 0,
             battery_v: 0.,
             cpu_temp_c: 0.,
             fallen: false,
@@ -258,6 +261,9 @@ impl DuckSnapshot {
             ball: [0.; 3],
             connected: false,
             session: 0,
+            has_speaker: false,
+            has_mic: false,
+            mic_channels: 0,
         }
     }
 
@@ -404,5 +410,17 @@ impl Stick {
 
 /// What a worker hands over besides snapshots.
 pub enum Feed {
-    Mic(Vec<i16>),
+    /// What the robot's microphones hear at 16 kHz; two channels in turns, the left one first.
+    /// `at` is when it came here, however late it is looked at.
+    Mic { pcm: Vec<i16>, channels: u8, at: Instant },
+}
+
+/// The mean of the channels.
+pub fn mono(mut pcm: Vec<i16>, channels: u8) -> Vec<i16> {
+    if channels == 2 {
+        let pairs = pcm.len() / 2;
+        (0..pairs).for_each(|i| pcm[i] = ((i32::from(pcm[2 * i]) + i32::from(pcm[2 * i + 1])) / 2) as i16);
+        pcm.truncate(pairs);
+    }
+    pcm
 }

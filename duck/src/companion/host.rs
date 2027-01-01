@@ -4,6 +4,7 @@ use super::gaze::Head;
 use super::play_modes::{BeatTracker, Play, BALL_RADIUS_M};
 use super::{CompanionEngine, CompanionInputs, Cue, Gait, Ground, Outcome, Sighting, STEP_S};
 use crate::ai::tools::{Act, Now, LIVE_WALK_MOST};
+use crate::ai::voice::Direction;
 use crate::daemon::tof::{direction, place, turn, sensor_m, HEAD_LINK};
 use crate::link::{kind, SkillRequest};
 use crate::types::{tof_is_usable, DuckSnapshot, DuckSource, FallRecoveryBadge, Motion, Notice, OperatorStop, Stick, UiCmd, TOF_NO_TARGET};
@@ -20,6 +21,8 @@ const LAMP_EVERY: f64 = 0.08;
 const HEAD_LEAST: f32 = 0.003;
 const BODY_LEAST: f32 = 0.0004;
 const BEAK_LEAST: f32 = 0.03;
+/// How long the duck does not idle after somebody posed it, or while it has something to tell, s.
+const IDLE_WAITS: f64 = 6.;
 /// What was seen longer ago than this is forgotten, s.
 const FORGET_S: f32 = 12.;
 /// How long a refusal from before a command may still stand in the duck's state, s.
@@ -38,11 +41,27 @@ pub struct Trackers {
     pub ball: bool,
 }
 
+/// How the duck lives when nobody wants anything of it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Idle {
+    /// Not at all, a little while after it was last talked to.
+    #[default]
+    Still,
+    /// With its head and beak alone, and nothing else ever moves: for a desk and a charger.
+    HeadOnly,
+    Full,
+}
+
+impl Idle {
+    pub const ALL: [Self; 3] = [Self::HeadOnly, Self::Full, Self::Still];
+}
+
 /// What goes on around the duck that its state does not tell.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Around {
     pub listening: bool,
     pub thinking: bool,
+    pub ponders: bool,
     pub speech: Option<f32>,
     pub shown: bool,
     /// How loud the microphone hears it, while it is open.
@@ -52,6 +71,15 @@ pub struct Around {
     /// The duck may still object to another command, which one more would wipe out.
     pub settles: bool,
 }
+
+/// The least time between two turns to a voice, s; the head is at rest below this, rad/s; so long after that what
+/// the robot hears was heard at rest too, s; and a voice is as good as ahead within this, rad.
+const VOICE_SETTLES: f64 = 0.4;
+const VOICE_RESTS: f32 = 0.15;
+const VOICE_LAGS: f64 = 0.12;
+const VOICE_OFF: f32 = 0.1;
+/// Whoever talks is above it, rad.
+const VOICE_UP: f32 = 0.3;
 
 /// A kind of command that the duck may refuse from now on.
 #[derive(Clone, Copy)]
@@ -99,8 +127,28 @@ pub struct Companion {
     pub person: Option<Sighting>,
     pub ball: Option<Sighting>,
     pub trackers: Trackers,
+    pub idle: Idle,
+    /// The robot is plugged in.
+    pub charges: bool,
+    /// What its eye sees is dark.
+    pub dark: bool,
+    /// Where somebody was heard or seen last, and that same not yet turned into a place: to the left and up
+    /// from where the head looks, rad.
+    hint: Option<Sighting>,
+    toward: Option<[f32; 2]>,
+    /// Somebody began to talk while it could not turn to them: where that was, and how long ago.
+    onset: Option<Sighting>,
+    /// When it last turned to a voice, when it last heard one, and when its neck last turned its head.
+    voiced: Option<f64>,
+    heard: Option<f64>,
+    turned: Option<f64>,
+    /// Somebody else poses or tells the duck something: until then it does not idle.
+    holds_until: f64,
+    stale_notice: Notice,
     /// How the last game ended, until it was told.
     pub ended: Option<(Play, Outcome)>,
+    /// Somebody talks to it, or it answers.
+    attends: bool,
     beat: BeatTracker,
     at: Option<f64>,
     owed_s: f64,
@@ -121,6 +169,74 @@ impl Companion {
         self.ended = None;
         (self.sent.walk, self.sent.kick) = (None, None);
         self.engine.play(play);
+    }
+
+    /// Only its head and its beak may move, whoever asks.
+    pub fn is_docked(&self) -> bool {
+        self.charges || self.idle == Idle::HeadOnly
+    }
+
+    /// Somebody talks there: it turns to them at once, and after them if somebody else goes on.
+    ///
+    /// The robot's sound comes a tenth of a second after the pose of its head. While the head turns, a voice seems
+    /// to move the other way, and a duck that ran after that would shake its head at whoever talks. So between two
+    /// turns the head comes to rest, and what is right before it already is no reason for another. Whoever begins
+    /// meanwhile is not forgotten: the next voice that it can place is theirs, and without one it turns to where they
+    /// seemed to be.
+    pub fn hear_voice(&mut self, from: Direction, now: &Now) {
+        if !from.left.is_finite() {
+            return;
+        }
+        self.heard = Some(now.at);
+        self.note_turn(now);
+        let since = |last: Option<f64>| last.map_or(f64::INFINITY, |last| now.at - last);
+        // Its legs may turn it for long, as in a walk, and it looks at whoever talks all the same. What its own neck
+        // does is over soon, and always waited for.
+        let stands = now.duck.body_imu.gyro_rad_s[2].abs() < VOICE_RESTS || since(self.voiced) >= 2. * VOICE_SETTLES;
+        if since(self.voiced) < VOICE_SETTLES || since(self.turned) < VOICE_LAGS || !stands {
+            if from.is_onset {
+                let age_s = self.onset.map_or(0., |onset| onset.age_s);
+                self.onset = Some(Sighting { at: toward(now.duck, [from.left, VOICE_UP]), age_s });
+            }
+            return;
+        }
+        let is_onset = self.onset.take().is_some() || from.is_onset;
+        if !is_onset && from.left.abs() < VOICE_OFF {
+            // Still the same one: they are not forgotten while they talk.
+            if let Some(hint) = &mut self.hint {
+                hint.age_s = 0.;
+            }
+            return;
+        }
+        self.voiced = Some(now.at);
+        self.look_toward(from.left, VOICE_UP);
+    }
+
+    /// Notes whether its neck turns its head now.
+    fn note_turn(&mut self, now: &Now) {
+        if now.duck.servo_health[Joint::HeadYaw as usize].vel_rad_s.abs() >= VOICE_RESTS {
+            self.turned = Some(now.at);
+        }
+    }
+
+    /// Whether somebody talks, or did so just now: it still looks there.
+    pub fn hears_voice(&self, at: f64) -> bool {
+        self.heard.is_some_and(|heard| at - heard < f64::from(super::HINT_S))
+    }
+
+    /// Turns to somebody that far to the left of and above where the head looks, rad.
+    pub fn look_toward(&mut self, left: f32, up: f32) {
+        self.toward = Some([left, up]).filter(|to| to.iter().all(|v| v.is_finite()));
+    }
+
+    /// The operator poses it: its idle life waits a while.
+    pub fn hold_idle(&mut self, at: f64) {
+        self.holds_until = at + IDLE_WAITS;
+    }
+
+    /// Nobody wants anything of it: what it does now it does by itself.
+    pub fn idles(&self) -> bool {
+        self.engine.never_rests && !self.attends && self.engine.playing().is_none()
     }
 
     /// Ends the game. Returns whether the duck was walking for it: it must be told to stand.
@@ -151,7 +267,7 @@ impl Companion {
         self.engine.sleep();
         // The lamp and the beak are put right when there is a duck to tell.
         let sent = Sent { beak: self.sent.beak, lamp_was: self.sent.lamp_was, ..Sent::default() };
-        *self = Self { engine: self.engine, trackers: self.trackers, ended: self.ended, refused: self.refused, leaves_it: self.leaves_it, has_tof: self.has_tof, sent, ..Self::default() };
+        *self = Self { engine: self.engine, trackers: self.trackers, ended: self.ended, refused: self.refused, leaves_it: self.leaves_it, has_tof: self.has_tof, idle: self.idle, charges: self.charges, dark: self.dark, holds_until: self.holds_until, sent, ..Self::default() };
         walked
     }
 
@@ -216,6 +332,13 @@ impl Companion {
         if duck.tof_status.iter().any(|status| *status != TOF_NO_TARGET) {
             self.has_tof = Some(duck.session);
         }
+        self.note_turn(now);
+        if let Some(to) = self.toward.take() {
+            self.hint = Some(Sighting { at: toward(duck, to), age_s: 0. });
+        }
+        if let Some(onset) = self.onset.take_if(|onset| f64::from(onset.age_s) >= 2. * VOICE_SETTLES) {
+            (self.hint, self.voiced) = (Some(Sighting { age_s: 0., ..onset }), Some(now.at));
+        }
         self.leaves_it &= duck.fallen || !duck.mode.is_balancing();
         if around.is_walked {
             // A tool has replaced this stick already.
@@ -233,6 +356,16 @@ impl Companion {
             return None;
         }
         let attends = around.listening || around.thinking || around.speech.is_some() || around.shown;
+        self.attends = attends;
+        self.engine.never_rests = self.idle != Idle::Still;
+        // A command wipes out what the duck last said on the screen, so for a while there is none.
+        if duck.notice != std::mem::replace(&mut self.stale_notice, duck.notice) && duck.notice != Notice::None {
+            self.holds_until = self.holds_until.max(now.at + IDLE_WAITS);
+        }
+        if self.idles() && (now.hands || now.at < self.holds_until || !duck.mode.has_torque() && !duck.fallen) {
+            self.owed_s = 0.;
+            return None;
+        }
         if attends || self.engine.playing().is_some() || self.engine.never_rests {
             self.engine.wake(head_of(duck), duck.is_stock_body);
         }
@@ -275,7 +408,7 @@ impl Companion {
                 *head = Some(out.head);
                 send(Motion::Head(out.head));
             }
-            if !no_body && differs(&out.body, body.as_ref().map(|v| &v[..]), BODY_LEAST) {
+            if !no_body && !inputs.docked && differs(&out.body, body.as_ref().map(|v| &v[..]), BODY_LEAST) {
                 *body = Some(out.body);
                 send(Motion::BodyPose(out.body));
             }
@@ -320,7 +453,10 @@ impl Companion {
     /// Why the game cannot go on, apart from what the engine senses by itself.
     fn hindrance(&mut self, now: &Now) -> Option<Outcome> {
         let duck = now.duck;
-        self.engine.playing()?;
+        // A dance is possible with the head alone.
+        if self.engine.playing()? != Play::Dance && self.is_docked() {
+            return Some(Outcome::Docked);
+        }
         if !duck.mode.has_torque() && !duck.picked_up && !duck.fallen {
             let falls = duck.stop == Some(StopCause::Fell) || duck.recovery == FallRecoveryBadge::Falling;
             return Some(if falls { Outcome::Fell } else { Outcome::Stopped });
@@ -339,7 +475,7 @@ impl Companion {
     }
 
     fn grow_old(&mut self, seconds: f32) {
-        for seen in [&mut self.person, &mut self.ball] {
+        for seen in [&mut self.person, &mut self.ball, &mut self.hint, &mut self.onset] {
             if let Some(sighting) = seen {
                 sighting.age_s += seconds;
             }
@@ -389,6 +525,10 @@ impl Companion {
             ground: if self.has_tof == Some(duck.session) { ground(duck, place, heading, ball) } else { Ground::default() },
             listening: around.listening,
             thinking: around.thinking,
+            ponders: around.ponders,
+            hint: self.hint,
+            docked: self.is_docked(),
+            dark: self.dark,
             speech: around.speech,
             shown: around.shown,
             beat: None,
@@ -405,6 +545,15 @@ fn fell_in_sim(duck: &DuckSnapshot) -> bool {
 /// The duck itself says that it is stopped, whoever did it.
 fn is_stopped(duck: &DuckSnapshot) -> bool {
     !fell_in_sim(duck) && (duck.mode == DuckMode::EmergencyStop || duck.stop.is_some())
+}
+
+/// A place that far to the left of and above where the head looks, one metre away.
+fn toward(duck: &DuckSnapshot, [left, up]: [f32; 2]) -> [f32; 3] {
+    let head = &duck.link_poses[HEAD_LINK];
+    // Along the way the depth sensor's middle looks, on the floor: a head that nods hears no better.
+    let [x, y, _] = turn(head.quat, [1., 0., 0.]);
+    let heading = (y as f32).atan2(x as f32) + left;
+    [head.pos[0] as f32 + heading.cos() * up.cos(), head.pos[1] as f32 + heading.sin() * up.cos(), head.pos[2] as f32 + up.sin()]
 }
 
 /// The speeds that carry this duck. The simulator's trained policies stand still when asked for less than
@@ -480,4 +629,112 @@ pub fn ground(duck: &DuckSnapshot, at: [f32; 2], heading: f32, but: Option<[f32;
     // One zone alone may just have missed.
     out.edge = gone >= 2;
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn it_looks_after_whoever_talks_and_never_shakes_its_head_at_them() {
+        let mut companion = Companion::default();
+        let mut hear_turned = |at: f64, left: f32, is_onset: bool, [head, body]: [f32; 2]| {
+            let mut duck = DuckSnapshot::new(DuckSource::LiveLink);
+            (duck.servo_health[Joint::HeadYaw as usize].vel_rad_s, duck.body_imu.gyro_rad_s[2]) = (head, body);
+            companion.hear_voice(Direction { left, is_onset }, &Now { at, duck: &duck, stopped: false, paused: false, hands: false, sees: true, mute: None, docked: true });
+            companion.toward.take().map(|[left, _]| left)
+        };
+        // Its legs turn it for as long as they like, and its neck never goes unnoticed.
+        assert_eq!(hear_turned(-9., 0.5, true, [0., 0.]), Some(0.5));
+        assert_eq!((hear_turned(-8.5, 0.6, false, [0., 1.]), hear_turned(-8.1, 0.6, false, [0., 1.])), (None, Some(0.6)));
+        for at in [-7.6, -7., -6., -4.] {
+            assert_eq!(hear_turned(at, 0.6, false, [-1., 1.]), None, "the two do not cancel out, {at}");
+        }
+        assert_eq!((hear_turned(-3.95, 0.6, false, [0.; 2]), hear_turned(-3.8, 0.6, false, [0.; 2])), (None, Some(0.6)), "what it hears is older than its pose");
+        let mut hear = |at: f64, left: f32, is_onset: bool, turns: f32| hear_turned(at, left, is_onset, [turns, 0.]);
+        assert_eq!(hear(0., 0.8, true, 0.), Some(0.8), "at once");
+        // While the head goes there the voice seems to be elsewhere.
+        for (at, left) in [(0.1, 0.4), (0.2, -0.3), (0.39, -0.5)] {
+            assert_eq!(hear(at, left, false, 2.), None, "{at}");
+        }
+        assert_eq!(hear(0.5, -0.3, false, 2.), None, "it still turns");
+        assert_eq!((hear(0.5, 0.05, false, 0.), hear(0.6, -0.08, false, 0.)), (None, None), "right before it");
+        // Somebody else goes on, without a pause.
+        assert_eq!(hear(0.7, -0.9, false, 0.), Some(-0.9));
+        assert_eq!(hear(9., f32::NAN, true, 0.), None);
+        // However long they talk, each second at most two or three turns.
+        let turns = (0..1000).filter(|i| hear(10. + f64::from(*i) * 0.03, if i % 2 == 0 { 0.5 } else { -0.5 }, false, 0.).is_some()).count();
+        assert!((60..=76).contains(&turns), "{turns} in 30 s");
+    }
+
+    /// Somebody in view says nothing. Another one begins to talk while the neck turns, and is heard once more when it
+    /// rests, or never again.
+    #[test]
+    fn whoever_begins_to_talk_while_the_head_turns_is_looked_at_and_not_who_is_in_view() {
+        const FRAME: f64 = 1. / 60.;
+        for (goes_on, rests, old_hint) in [(true, true, false), (true, true, true), (false, true, false), (false, false, false)] {
+            let mut companion = Companion { trackers: Trackers { person: true, ball: false }, ..Companion::default() };
+            let mut duck = DuckSnapshot::new(DuckSource::LiveLink);
+            duck.link_poses[0].quat = [1., 0., 0., 0.];
+            duck.link_poses[HEAD_LINK].quat = [1., 0., 0., 0.];
+            let silent = toward(&duck, [-0.8, 0.3]);
+            if old_hint {
+                companion.hint = Some(Sighting { at: silent, age_s: 1. });
+            }
+            let mut waited = false;
+            for frame in 0..90 {
+                let turns = !rests || frame < 12;
+                duck.servo_health[Joint::HeadYaw as usize].vel_rad_s = if turns { 1. } else { 0. };
+                let now = Now { at: f64::from(frame) * FRAME, duck: &duck, stopped: false, paused: false, hands: false, sees: true, mute: None, docked: true };
+                companion.person = Some(Sighting { at: silent, age_s: 0. });
+                if frame == 3 {
+                    companion.hear_voice(Direction { left: 0.6, is_onset: true }, &now);
+                    assert!(companion.toward.is_none() && companion.onset.is_some(), "not while it turns");
+                }
+                if goes_on && frame > 3 && frame % 4 == 0 {
+                    // The head has come to rest right before them.
+                    companion.hear_voice(Direction { left: 0.02, is_onset: false }, &now);
+                }
+                waited |= companion.onset.is_some();
+                companion.tick(&now, &Around::default(), &mut Vec::new());
+            }
+            assert!(waited && companion.onset.is_none(), "it waits, and not forever");
+            let inputs = companion.inputs(&duck, &Around::default());
+            let looks = companion.engine.worth_a_look(&inputs, false, 0.).unwrap();
+            let want = toward(&duck, [if goes_on { 0.02 } else { 0.6 }, 0.3]);
+            assert!((0..3).all(|i| (looks[i] - want[i]).abs() < 1e-3), "{looks:?} {want:?}, not {silent:?}");
+        }
+    }
+
+    /// The whole loop: the head turns to where a voice seems to be, and what its microphones hear of that comes late.
+    #[test]
+    fn a_voice_that_comes_late_makes_its_head_turn_once_and_never_back() {
+        const FRAME: f64 = 1. / 60.;
+        for (late, voice, fastest) in [(3, 0.8f32, 3f32), (5, 0.8, 3.), (5, -0.6, 3.), (6, 0.8, 3.), (5, 0.8, 0.4), (6, -0.8, 0.25)] {
+            let mut companion = Companion::default();
+            let mut duck = DuckSnapshot::new(DuckSource::LiveLink);
+            let (mut yaw, mut target, mut turns) = (0f32, 0f32, 0);
+            let mut was = std::collections::VecDeque::from(vec![0f32; late]);
+            // They talk on for ten seconds.
+            for frame in 0..600 {
+                let now = Now { at: f64::from(frame) * FRAME, duck: &duck, stopped: false, paused: false, hands: false, sees: true, mute: None, docked: true };
+                companion.note_turn(&now);
+                let heard_at = was.pop_front().unwrap();
+                // Every 60 ms or so they are placed, never quite the same.
+                if frame % 4 == 0 {
+                    let blur = if frame % 8 == 0 { 0.03 } else { -0.03 };
+                    companion.hear_voice(Direction { left: voice - heard_at + blur, is_onset: frame == 0 }, &now);
+                }
+                if let Some([left, _]) = companion.toward.take() {
+                    (target, turns) = (yaw + left, turns + 1);
+                }
+                let speed = (9. * (target - yaw)).clamp(-fastest, fastest);
+                assert!(speed * voice.signum() > -1e-3, "{late} frames late, at {fastest} rad/s: back at {:.2} s", now.at);
+                yaw += speed * FRAME as f32;
+                duck.servo_health[Joint::HeadYaw as usize].vel_rad_s = speed;
+                was.push_back(yaw);
+            }
+            assert!(turns == 1 && (yaw - voice).abs() < 0.05, "{late} frames late, at {fastest} rad/s: {turns} turns, to {yaw}");
+        }
+    }
 }

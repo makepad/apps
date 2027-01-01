@@ -18,7 +18,9 @@ pub mod tools;
 pub mod voxel_map;
 
 use crate::daemon::tof::{direction, place, sensor_m, turn, HEAD_LINK};
-use crate::link::TOF_ZONES;
+use crate::daemon::world::SimWorld;
+use crate::link::{CameraPose, TOF_ZONES};
+use crate::stream::video_router::{stock_camera, STOCK_EYE_M};
 use crate::types::{tof_is_usable, DuckSnapshot, DuckSource, TOF_NO_TARGET};
 use costmap::{Costmap, Errand, Navigator, Steering};
 use fab_microduck::sim::LinkPose;
@@ -99,6 +101,10 @@ impl Pose {
             [2. * (x * z - w * y), 2. * (y * z + w * x), 1. - 2. * (x * x + y * y)],
         ];
         Some(Self { rot, pos })
+    }
+
+    pub fn of_camera(CameraPose { position_m, quat_wxyz: [w, x, y, z] }: &CameraPose) -> Option<Self> {
+        Self::from_xyzw([*x, *y, *z, *w], *position_m)
     }
 
     /// The rotation as a quaternion, x first.
@@ -216,6 +222,9 @@ pub struct WorldConfig {
     pub window: usize,
     pub segment_every: f64,
     pub body_every: f64,
+    /// In the simulator it knows what is around it without a model that measures pictures: the floor and the
+    /// blocks are asked for themselves. It changes nothing for a robot.
+    pub knows_sim: bool,
 }
 
 impl Default for WorldConfig {
@@ -230,6 +239,7 @@ impl Default for WorldConfig {
             window: 6,
             segment_every: 0.5,
             body_every: 0.7,
+            knows_sim: false,
         }
     }
 }
@@ -285,9 +295,8 @@ pub struct Sensed {
 
 /// The camera's axes in the head's frame, whose x is ahead and whose y is left.
 const HEAD_FROM_CAM: [[f32; 3]; 3] = [[0., 0., 1.], [-1., 0., 0.], [0., -1., 0.]];
-/// The camera's place in the drawn duck's head and in the stock robot's, m.
+/// The camera's place in the drawn duck's head, m. The stock robot's is [`STOCK_EYE_M`].
 const EYE_M: [f64; 3] = [0.047, 0., 0.024];
-const STOCK_EYE_M: [f64; 3] = [0.057, 0., 0.012];
 /// Between these the range finder tells where a surface is. From farther away it only tells that nothing is nearer, m.
 pub const TOF_RANGE: [f32; 2] = [0.05, 2.];
 /// Ranges that are older than this were measured from somewhere else.
@@ -300,6 +309,9 @@ impl Sensed {
         let torso = &duck.link_poses[0];
         let eye_m = if duck.is_stock_body { STOCK_EYE_M } else { EYE_M };
         let camera = |head: &LinkPose| {
+            if let Some(pose) = duck.is_stock_body.then(|| Pose::of_camera(&stock_camera(head))).flatten() {
+                return pose;
+            }
             let axes = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]].map(|axis| narrow(turn(head.quat, axis)));
             let odom_from_head = Pose { rot: std::array::from_fn(|r| std::array::from_fn(|c| axes[c][r])), pos: narrow(place(head, eye_m)) };
             odom_from_head.after(&Pose { rot: HEAD_FROM_CAM, pos: [0.; 3] })
@@ -404,6 +416,7 @@ pub struct DuckWorldMap {
     ranged: f64,
     beams: Option<Instant>,
     next_keyframe: u32,
+    sim_turn: u32,
 }
 
 impl DuckWorldMap {
@@ -424,6 +437,7 @@ impl DuckWorldMap {
             ranged: f64::NEG_INFINITY,
             beams: None,
             next_keyframe: 1,
+            sim_turn: 0,
         }
     }
 
@@ -452,6 +466,26 @@ impl DuckWorldMap {
             self.voxels.fuse_beams(&self.to_world(&sensed.ranged_from), &sensed.beams, self.anchor());
         }
         self.settle();
+    }
+
+    /// A share of the simulated room as rays from the duck's eye would meet it, all around. Every few calls the
+    /// round is whole.
+    fn look_around_sim(&mut self) {
+        const ROUND: u32 = 24;
+        let (from, room) = (self.world_from_cam.pos, SimWorld { ball: [1e6; 3], ..SimWorld::default() });
+        self.sim_turn = self.sim_turn.wrapping_add(1);
+        let eye = from.map(f64::from);
+        let beams: [Beam; TOF_ZONES] = std::array::from_fn(|i| {
+            // The same few rays would always meet the same few voxels.
+            let part = (self.sim_turn as f32 * 0.618_034).fract();
+            let around = ((self.sim_turn % ROUND) as f32 + (i % 8) as f32 / 8. + part / 8.) / ROUND as f32 * std::f32::consts::TAU;
+            // Evenly over the floor from the feet to where the range finder ends.
+            let out = 0.03 + 1.5 * ((i / 8) as f32 + part) / 8.;
+            let down = from[2].max(0.02).atan2(out);
+            let along = [around.cos() * down.cos(), around.sin() * down.cos(), -down.sin()];
+            Beam { from: [0.; 3], along, far: room.cast(eye, along.map(f64::from)) as f32 }
+        });
+        self.voxels.fuse_beams(&Pose { pos: from, ..Pose::IDENTITY }, &beams, self.anchor());
     }
 
     /// Brings the grid up to date, and then gives back what the voxels need no more.
@@ -593,6 +627,8 @@ pub struct WorldSnapshot {
     /// Whose room it is.
     pub source: DuckSource,
     pub session: u32,
+    /// How many [`Order::StartOver`]s it knows of. With fewer than [`World::robot`] it tells of a map that is over.
+    pub reset_gen: u32,
 }
 const _: () = assert!(size_of::<WorldSnapshot>() <= 8192 && !std::mem::needs_drop::<WorldSnapshot>());
 
@@ -611,6 +647,7 @@ impl Default for WorldSnapshot {
             answered: 0,
             source: DuckSource::Sim,
             session: 0,
+            reset_gen: 0,
         }
     }
 }
@@ -672,6 +709,9 @@ impl WorldEngine {
         self.heard = (sensed.at, Instant::now());
         self.navigator.limits = costmap::Gait::of(sensed.source);
         self.map.sense(sensed);
+        if self.map.config.knows_sim && sensed.source == DuckSource::Sim {
+            self.map.look_around_sim();
+        }
     }
 
     fn start_over(&mut self) {
@@ -723,7 +763,8 @@ impl WorldEngine {
             *place = Some(*entity);
         }
         WorldSnapshot {
-            at: map.at,
+            // A map that has begun anew knows no time and no place before the duck has told where it stands.
+            at: if self.session.is_some() { map.at } else { f64::NEG_INFINITY },
             stance: map.stance,
             entities,
             cliff: map.costmap.nearest(costmap::Ground::Cliff, &map.stance),
@@ -735,6 +776,7 @@ impl WorldEngine {
             answered: self.perception.answered(),
             source: self.session.unwrap_or_default().0,
             session: self.session.unwrap_or_default().1,
+            reset_gen: self.robot,
         }
     }
 }
@@ -767,6 +809,14 @@ impl World {
         let options = ThreadOptions { name: Some("duck-world".into()), ..Default::default() };
         spawner.spawn_worker(options, move || run(WorldEngine::new(config), taken, workers, snapshot, overlay, &quit))?.detach();
         Ok(world)
+    }
+
+    /// One without threads: what it tells is written there, and the orders it was given are read.
+    #[cfg(test)]
+    pub(crate) fn detached() -> (Self, Writer<WorldSnapshot>, impl FnMut() -> Vec<Order>) {
+        let ((inputs, mut taken), (snapshot, snapshots)) = (ring(16), triple_buffer(WorldSnapshot::default()));
+        let world = Self { inputs, waiting: Vec::new(), robot: 0, snapshots, overlays: triple_buffer(WorldOverlayMesh::default()).1, quit: Arc::default() };
+        (world, snapshot, move || std::iter::from_fn(|| taken.pop()).filter_map(|input| if let Input::Order(order) = input { Some(order) } else { None }).collect())
     }
 
     /// What does not fit is dropped, as newer ones follow.
@@ -822,13 +872,21 @@ impl Drop for World {
 fn run(mut engine: WorldEngine, mut inputs: Consumer<Input>, mut workers: HubWorkers, mut snapshots: Writer<WorldSnapshot>, mut overlays: Writer<WorldOverlayMesh>, quit: &AtomicBool) {
     let (mut jobs, mut next, mut step) = (Vec::new(), Instant::now(), 0u32);
     while !quit.load(Ordering::Acquire) {
+        // Of several in a row only the newest tells where the duck is: a slow step must not leave the map behind.
+        let mut newest = None;
         while let Some(input) = inputs.pop() {
+            if let Input::Sensed(sensed) = input {
+                newest = Some(sensed);
+                continue;
+            }
+            newest.take().iter().for_each(|sensed| engine.sense(sensed));
             match input {
-                Input::Sensed(sensed) => engine.sense(&sensed),
                 Input::Shot(shot) => engine.see(shot),
                 Input::Order(order) => engine.order(order),
+                Input::Sensed(_) => {}
             }
         }
+        newest.iter().for_each(|sensed| engine.sense(sensed));
         while let Some(answer) = workers.take() {
             engine.learn(answer);
         }

@@ -9,8 +9,8 @@
 //! own. So a stop and the end of the link are seen within a few ms, whatever the network does.
 use super::tof::HEAD_LINK;
 use super::Ends;
-use crate::link::{hear, kind, FrameReader, Heard, LinkError, Message, Outbox, RobotState, WireMode};
-use crate::stream::video_router::{stamp_from, Arrived};
+use crate::link::{hear, kind, CameraPose, FrameReader, Heard, LinkError, Message, Outbox, RobotState, WireMode, HEADER};
+use crate::stream::video_router::{stamp_from, stock_camera, Arrived};
 use crate::types::{DuckSnapshot, DuckSource, FallRecoveryBadge, Feed, Notice, OperatorStop, Stick, UiCmd, DEADMAN_MS};
 use fab_microduck::alpha;
 use fab_microduck::behavior::{DuckMode, StopCause};
@@ -18,8 +18,10 @@ use fab_microduck::dynamixel::{xl330, ServoHealth};
 use fab_microduck::imu::{normalized, tilt};
 use fab_microduck::sim::{Physics, Simulator};
 use fab_microduck::JOINTS;
+use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{channel, Receiver, Sender, SyncSender, TryRecvError, TrySendError};
 use std::time::{Duration, Instant};
 
@@ -38,6 +40,11 @@ const STICK: Duration = Duration::from_millis(DEADMAN_MS * 3 / 5);
 const PICTURE: Duration = Duration::from_secs(1);
 /// How long it is asked for none after it refused one: a camera that is off is not asked without a pause.
 const REFUSED: Duration = Duration::from_millis(100);
+/// Samples of a frame of speech, 20 ms: a stop never has a longer one before it.
+const SPOKEN: usize = 480;
+const SPOKEN_TIME: Duration = Duration::from_millis(20);
+/// How far speech runs ahead of its sound. A shaky network has this long to catch up.
+const SPEECH_AHEAD: Duration = Duration::from_millis(120);
 const RETRY_FIRST: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 500 });
 const RETRY_MOST: Duration = Duration::from_secs(4);
 /// The last word to a robot gets this long to leave.
@@ -141,6 +148,11 @@ fn connector(host: String) -> std::io::Result<(Sender<()>, Receiver<Option<TcpSt
     Ok((ask, answers))
 }
 
+/// How long the robot says that many samples.
+fn takes(samples: usize) -> Duration {
+    SPOKEN_TIME.mul_f64(samples as f64 / SPOKEN as f64)
+}
+
 /// Whether a message of this kind makes the robot move or push.
 fn is_motion(of: u8) -> bool {
     matches!(of, kind::INIT | kind::ENABLE | kind::DRIVE | kind::HEAD | kind::BODY_POSE | kind::BEAK | kind::SKILL)
@@ -159,6 +171,19 @@ impl Outbox {
                 at = end;
             }
         }
+    }
+
+    /// How many bytes the waiting frames of this kind carry, one that has left in part among them.
+    fn carries(&self, of: u8) -> usize {
+        let (mut at, mut bytes) = (self.begun, 0);
+        while at < self.bytes.len() {
+            let end = self.frame_end(at);
+            if self.bytes[at + 3] == of {
+                bytes += end - at - HEADER;
+            }
+            at = end;
+        }
+        bytes
     }
 
     /// Whether the socket took a part of a movement, but not all of it. Init moves nothing by itself.
@@ -197,6 +222,26 @@ struct Going {
     inits: u32,
     /// The stop waits in `out`, or the rest of it.
     estop: bool,
+    voice: Voice,
+    /// The robot was told to open its microphone, down to the last byte, and has not been told to close it.
+    listens: bool,
+    /// What the word for the microphone says that is on its way. A stop can take that back.
+    opens: bool,
+}
+
+/// What the robot is given to say on one connection.
+#[derive(Default)]
+struct Voice {
+    /// The sound that is on its way, from the first sample that the socket may still give back, and how
+    /// far of it is in [`Going::out`].
+    pcm: Vec<i16>,
+    at: usize,
+    /// When the robot has said all that was sent.
+    until: Option<Instant>,
+    /// The [`crate::daemon::Control::hushes`] that the robot knows of.
+    hushes: u32,
+    /// Something was sent since then.
+    spoke: bool,
 }
 
 /// How the robot answered when it was asked for pictures.
@@ -213,6 +258,19 @@ impl Going {
             self.out.push_urgent(&Message::EStop);
             (self.stick, self.inits, self.estop) = (None, 0, true);
         }
+    }
+
+    /// Takes back the speech that the socket has not begun to take, to be handed over again later.
+    fn take_speech_back(&mut self) {
+        let waits = self.out.carries(kind::SPEAKER);
+        if waits == 0 {
+            return;
+        }
+        self.out.withdraw(|of| of == kind::SPEAKER);
+        let samples = (waits - self.out.carries(kind::SPEAKER)) / 2;
+        let voice = &mut self.voice;
+        voice.at = voice.at.saturating_sub(samples);
+        voice.until = voice.until.and_then(|until| until.checked_sub(takes(samples)));
     }
 }
 
@@ -249,11 +307,63 @@ struct Link {
     /// For each lamp command that the robot may still refuse, oldest first: the colour before it, and
     /// when it was asked for. A refusal does not say which one it means, so it counts for the newest.
     lamps: Vec<([u8; 3], Instant)>,
+    /// On this connection the robot said that it does not play sound, and that it hears nothing.
+    is_mute: bool,
+    is_deaf: bool,
+    lifts: Lifts,
+}
+
+/// How far the torso of the twin, which stands on the floor, is above where odometry has it, m, in the robot's last
+/// states, oldest first, each with where odometry has the camera. A picture comes later than the state it was taken
+/// in, and its clock is the robot's: its own pose tells which one that was.
+#[derive(Default)]
+struct Lifts(VecDeque<(CameraPose, f32)>);
+
+impl Lifts {
+    /// Over a second of states, 50 of which come in one.
+    const KEPT: usize = 64;
+    /// A turn of the camera counts as much as a way of this length, m.
+    const TURN_M: f32 = 0.1;
+
+    fn push(&mut self, mut camera: CameraPose, lift_m: f32) {
+        camera.position_m[2] -= lift_m;
+        if self.0.len() == Self::KEPT {
+            self.0.pop_front();
+        }
+        self.0.push_back((camera, lift_m));
+    }
+
+    /// The lift when the camera was there by odometry: between the two states that it passed there.
+    fn of(&self, camera: &CameraPose) -> Option<f32> {
+        // From the camera to where it was in a state.
+        let way = |kept: &CameraPose| -> [f32; 7] {
+            // A quaternion and its negative are the same turn.
+            let sign = if (0..4).map(|i| camera.quat_wxyz[i] * kept.quat_wxyz[i]).sum::<f32>() < 0. { -1. } else { 1. };
+            std::array::from_fn(|i| if i < 3 { kept.position_m[i] - camera.position_m[i] } else { (sign * kept.quat_wxyz[i - 3] - camera.quat_wxyz[i - 3]) * Self::TURN_M })
+        };
+        let dot = |a: &[f32; 7], b: &[f32; 7]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f32>();
+        let (mut lift_m, mut least) = (self.0.back()?.1, f32::INFINITY);
+        let mut newer = None;
+        for (kept, lift) in self.0.iter().rev() {
+            let here = way(kept);
+            let (next, next_lift) = newer.replace((here, *lift)).unwrap_or((here, *lift));
+            let step: [f32; 7] = std::array::from_fn(|i| next[i] - here[i]);
+            let length = dot(&step, &step);
+            let part = if length > 0. { (-dot(&here, &step) / length).clamp(0., 1.) } else { 0. };
+            let off: [f32; 7] = std::array::from_fn(|i| here[i] + step[i] * part);
+            let off = dot(&off, &off);
+            // Of two that are as near, to a few hundredths of a mm, the newer one counts.
+            if off + 1e-9 < least {
+                (lift_m, least) = (lift + (next_lift - lift) * part, off);
+            }
+        }
+        Some(lift_m)
+    }
 }
 
 impl Link {
     fn new(ends: Ends, video: SyncSender<Arrived>) -> Self {
-        Self { ends, twin: Twin::new(), snapshot: DuckSnapshot::new(DuckSource::LiveLink), video, owes_gone: false, streams: false, began: Instant::now(), stop: Stop::None, inits: 0, state_at: None, lamps: Vec::new() }
+        Self { ends, twin: Twin::new(), snapshot: DuckSnapshot::new(DuckSource::LiveLink), video, owes_gone: false, streams: false, began: Instant::now(), stop: Stop::None, inits: 0, state_at: None, lamps: Vec::new(), is_mute: false, is_deaf: false, lifts: Lifts::default() }
     }
 
     fn publish(&mut self) {
@@ -267,6 +377,7 @@ impl Link {
         (s.notice, s.connected) = (notice, false);
         (s.body_imu.orientation_us, s.body_imu.gyro_us) = (None, None);
         s.forget_tof();
+        (s.has_speaker, s.has_mic, s.mic_channels) = (false, false, 0);
         self.owes_gone = true;
         self.tell_gone();
         self.publish();
@@ -287,6 +398,11 @@ impl Link {
         if matches!(self.snapshot.notice, Notice::Refused(kind::REQUEST_CAMERA | kind::REQUEST_VIDEO)) {
             self.snapshot.notice = Notice::None;
         }
+    }
+
+    fn hear(&mut self, pcm: Vec<i16>, channels: u8) {
+        self.snapshot.mic_channels = channels;
+        let _ = self.ends.feed.push(Feed::Mic { pcm, channels, at: Instant::now() });
     }
 
     fn set_stop(&mut self, stop: Stop) {
@@ -352,13 +468,80 @@ impl Link {
         Some(message)
     }
 
+    /// Drops what the robot shall not say any more, and tells it.
+    fn hush(&mut self, going: &mut Going) {
+        let hushes = self.ends.control.hushes.load(Ordering::Acquire);
+        if going.voice.hushes != hushes {
+            going.out.withdraw(|of| of == kind::SPEAKER);
+            if going.voice.spoke {
+                going.out.push(&Message::HushSpeaker);
+            }
+            going.voice = Voice { hushes, ..Voice::default() };
+        }
+    }
+
+    /// Hands over as much speech as the robot needs for the next moment.
+    fn speak(&mut self, going: &mut Going) {
+        let now = Instant::now();
+        let can = self.snapshot.has_speaker && self.is_fresh() && self.stop != Stop::Owed;
+        if !can {
+            (going.voice.at, going.voice.until) = (going.voice.pcm.len(), None);
+        }
+        while !can || going.voice.until.is_none_or(|until| until < now + SPEECH_AHEAD) {
+            if going.voice.at == going.voice.pcm.len() {
+                let Some((hushes, pcm)) = self.ends.speech.pop() else { break };
+                // It may be from after a hush that was not seen yet.
+                if hushes != going.voice.hushes {
+                    self.hush(going);
+                }
+                if can && hushes == going.voice.hushes {
+                    // What has not left yet may still come back.
+                    let waits = going.out.carries(kind::SPEAKER) / 2;
+                    let voice = &mut going.voice;
+                    voice.pcm.drain(..voice.at.saturating_sub(waits));
+                    voice.at = voice.pcm.len();
+                    voice.pcm.extend(pcm);
+                }
+                continue;
+            }
+            let voice = &mut going.voice;
+            let end = voice.pcm.len().min(voice.at + SPOKEN);
+            going.out.push(&Message::Speaker24k(voice.pcm[voice.at..end].to_vec()));
+            voice.until = Some(voice.until.map_or(now, |until| until.max(now)) + takes(end - voice.at));
+            (voice.at, voice.spoke) = (end, true);
+        }
+        let speaks = going.voice.at < going.voice.pcm.len() || going.voice.until.is_some_and(|until| until > now);
+        if speaks || self.ends.speech.is_empty() {
+            self.ends.control.speaks.store(speaks, Ordering::Release);
+        }
+    }
+
+    /// Opens or closes the robot's microphone when that is wanted. Call it while nothing waits in the socket.
+    fn listen(&mut self, going: &mut Going) {
+        // While the robot is silent nobody knows what it has, but one that was opened is open still.
+        let has_mic = self.snapshot.has_mic || going.listens && !self.snapshot.connected;
+        let listens = has_mic && self.ends.control.listens.load(Ordering::Acquire);
+        if listens != going.listens {
+            going.opens = listens;
+            going.out.push(&Message::Listen(listens));
+        }
+        if !listens && self.snapshot.mic_channels != 0 {
+            self.snapshot.mic_channels = 0;
+            self.publish();
+        }
+    }
+
     /// Hands the socket what the operator asked for, a stop first. Returns whether it took any. An error
     /// ends the connection, also where only that keeps an old movement from the robot.
     fn send(&mut self, going: &mut Going, to: &mut impl Write) -> std::io::Result<bool> {
         self.take_stop();
+        // Speech makes room when the socket is full: nothing waits for its frames.
+        going.take_speech_back();
         if self.stop == Stop::Owed {
             going.push_stop();
         }
+        self.hush(going);
+        let has_room = going.out.bytes.len() == going.out.sent;
         // While the socket is full commands wait in their ring, where a drive grows old and a stop
         // can still overtake them. But a drive that waits here must hear that the stick was let go, and
         // what was asked of a robot that has gone silent must not wait there until it is back.
@@ -419,10 +602,15 @@ impl Link {
             (going.asked, going.due) = (Some(Instant::now()), going.due + 1);
             going.out.push(&if self.streams { Message::RequestVideo } else { Message::RequestCamera });
         }
+        if has_room {
+            self.listen(going);
+            self.speak(going);
+        }
         // What has left whole can be answered, also while a frame behind it waits.
         let (mut told, mut inits) = (false, 0);
         let wrote = going.out.flush(to, |of| match of {
             kind::ESTOP => (going.estop, told) = (false, true),
+            kind::LISTEN => going.listens = going.opens,
             kind::INIT if going.inits > 0 => (going.inits, inits) = (going.inits - 1, inits + 1),
             _ => {}
         });
@@ -441,9 +629,13 @@ impl Link {
         (self.state_at, self.inits) = (None, 0);
         // What an earlier connection was asked for is not refused on this one.
         self.lamps.clear();
+        self.lifts.0.clear();
+        (self.is_mute, self.is_deaf) = (false, false);
+        while self.ends.speech.pop().is_some() {}
         let mut reader = FrameReader::default();
         let mut input = vec![0; 64 * 1024];
         let mut going = Going::default();
+        going.voice.hushes = self.ends.control.hushes.load(Ordering::Acquire);
         let began = Instant::now();
         let notice = loop {
             // Before anything more is sent: what waits must not move the robot now.
@@ -475,6 +667,7 @@ impl Link {
                 std::thread::sleep(REST);
             }
         };
+        self.ends.control.speaks.store(false, Ordering::Release);
         self.farewell(stream, going);
         // A stop without an answer may not have reached the robot. An Init may have: `Leaving` stays,
         // so that a robot found standing on the next link is not stopped for having obeyed it.
@@ -488,6 +681,7 @@ impl Link {
     /// this when it is not heard any more.
     fn farewell(&mut self, mut stream: TcpStream, mut going: Going) {
         self.take_stop();
+        going.out.withdraw(|of| of == kind::SPEAKER);
         if matches!(self.stop, Stop::Owed | Stop::Told) {
             going.push_stop();
         } else if going.out.has_cut_motion() {
@@ -542,6 +736,8 @@ impl Link {
                         self.snapshot.notice = Notice::None;
                     }
                     take_state(&state, self.began.elapsed().as_micros() as u64, &mut self.twin, &mut self.snapshot);
+                    self.lifts.push(stock_camera(&self.snapshot.link_poses[HEAD_LINK]), self.snapshot.link_poses[0].pos[2] as f32 - state.position_m[2]);
+                    (self.snapshot.has_speaker, self.snapshot.has_mic) = (state.has_speaker && !self.is_mute, state.offers_mic && !self.is_deaf);
                     match self.stop {
                         Stop::Told if self.is_stopped() => self.set_stop(Stop::Holds),
                         // Somebody else got it up, so it is stopped again.
@@ -551,11 +747,14 @@ impl Link {
                     }
                 }
                 Message::Tof(frame) => self.snapshot.set_tof(&frame, self.snapshot.link_poses[HEAD_LINK]),
-                Message::Nfc(tag) => self.snapshot.nfc_tag_id = tag,
                 Message::Video(mut frame) => {
                     answers.pictures = answers.pictures.saturating_add(1);
                     if frame.stamp.tof.is_none() {
                         frame.stamp.tof = stamp_from(&self.snapshot, 0).tof;
+                    }
+                    // Odometry's height drifts. The map's floor is where the twin's feet are.
+                    if let Some(pose) = &mut frame.stamp.pose {
+                        pose.camera.position_m[2] += self.lifts.of(&pose.camera).unwrap_or(0.);
                     }
                     self.show(Arrived::Video(frame, self.snapshot.session));
                 }
@@ -564,7 +763,12 @@ impl Link {
                     let stamp = stamp_from(&self.snapshot, self.began.elapsed().as_millis() as u64);
                     self.show(Arrived::Raw(frame, stamp, self.snapshot.session));
                 }
-                Message::Mic16k(pcm) => _ = self.ends.feed.push(Feed::Mic(pcm)),
+                Message::Mic16k(pcm) => self.hear(pcm, 1),
+                // Some is still on its way when it is closed.
+                Message::Mic { channels, pcm } if self.ends.control.listens.load(Ordering::Acquire) => self.hear(pcm, channels),
+                // Nobody asked for that by hand. The sound then goes another way.
+                Message::Refused(kind::SPEAKER) => (self.is_mute, self.snapshot.has_speaker) = (true, false),
+                Message::Refused(kind::LISTEN) => (self.is_deaf, self.snapshot.has_mic, self.snapshot.mic_channels) = (true, false, 0),
                 Message::Refused(refused) => {
                     self.snapshot.notice = Notice::Refused(refused);
                     if matches!(refused, kind::REQUEST_CAMERA | kind::REQUEST_VIDEO) {
@@ -638,9 +842,11 @@ pub fn run(host: String, ends: Ends, video: SyncSender<Arrived>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::tof::place;
     use crate::daemon::{channels, Worker};
-    use crate::link::{CameraFrame, FrameStamp, SkillRequest, TofFrame, VideoFrame, HEADER, SERVOS, TOF_ZONES};
+    use crate::link::{CameraFrame, FrameStamp, PoseSample, SkillRequest, TofFrame, VideoFrame, SERVOS, TOF_ZONES};
     use crate::types::{Motion, TOF_NO_TARGET, TOF_VALID};
+    use fab_microduck::sim::LinkPose;
     use std::net::TcpListener;
     use std::sync::mpsc::sync_channel;
 
@@ -697,6 +903,11 @@ mod tests {
         };
         robot.stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         answer
+    }
+
+    fn speak(worker: &mut Worker, pcm: Vec<i16>) -> Result<(), Vec<i16>> {
+        let duck = *worker.latest();
+        worker.speak(pcm, &duck)
     }
 
     fn standing() -> RobotState {
@@ -852,6 +1063,12 @@ mod tests {
                 assert!(((pos[axis] - torso[axis]) * 1e3 - at_mm[axis]).abs() < 0.05, "link {link}: {pos:?}");
             }
         }
+        // And its camera, which it told in the same breath: where that is and how it is turned.
+        let (camera, torso) = (stock_camera(&out.link_poses[HEAD_LINK]), out.link_poses[0].pos);
+        let (told, quat) = ([-0.052652, -0.035252, 0.099735], [-0.071558, 0.338952, 0.710273, -0.612783f32]);
+        assert!((0..3).all(|i| (f64::from(camera.position_m[i]) - torso[i] - told[i]).abs() < 2e-4), "{camera:?} {torso:?}");
+        let along: f32 = camera.quat_wxyz.iter().zip(quat).map(|(a, b)| a * b).sum();
+        assert!(along.abs() > 0.99999, "{camera:?}");
     }
 
     #[test]
@@ -1059,6 +1276,243 @@ mod tests {
         assert!(message.encode_into(&mut bytes));
         reader.push(&bytes);
         link.take_messages(&mut reader).unwrap();
+    }
+
+    #[test]
+    fn speech_leaves_in_short_frames_a_little_ahead_and_a_hush_drops_the_rest() {
+        let (mut worker, mut link, mut going, mut socket) = linked(usize::MAX);
+        link.publish();
+        assert_eq!(speak(&mut worker, vec![1; 480]), Err(vec![1; 480]), "it has no speaker");
+        let speaks = || Message::State(RobotState { has_speaker: true, offers_mic: true, ..standing() });
+        tell(&mut link, speaks());
+        assert!(speak(&mut worker, vec![1; 24_000]).is_ok() && worker.is_speaking());
+        link.send(&mut going, &mut socket).unwrap();
+        let sent = took(&mut socket);
+        let is_short = |message: &Message| matches!(message, Message::Speaker24k(pcm) if pcm.len() == SPOKEN && pcm[0] == 1);
+        assert!((6..=8).contains(&sent.len()) && sent.iter().all(is_short), "{} frames", sent.len());
+        // What is given after the hush is said, however soon that was.
+        worker.hush_speaker();
+        speak(&mut worker, vec![2; 100]).unwrap();
+        link.send(&mut going, &mut socket).unwrap();
+        link.send(&mut going, &mut socket).unwrap();
+        assert_eq!(took(&mut socket), [Message::HushSpeaker, Message::Speaker24k(vec![2; 100])]);
+        std::thread::sleep(Duration::from_millis(10));
+        link.send(&mut going, &mut socket).unwrap();
+        assert!(!worker.is_speaking());
+
+        // In a full socket speech makes room for a movement; a stop is the next word, and nothing is said after it.
+        speak(&mut worker, vec![3; 24_000]).unwrap();
+        socket.room = HEADER + 3;
+        link.send(&mut going, &mut socket).unwrap();
+        let drive = UiCmd::Drive(Stick::now([0.1, 0., 0.], link.snapshot.session));
+        worker.send(drive);
+        worker.emergency_stop();
+        socket.room = usize::MAX;
+        (0..3).for_each(|_| _ = link.send(&mut going, &mut socket).unwrap());
+        let sent = took(&mut socket);
+        assert!(matches!(sent[..], [Message::Speaker24k(_), Message::EStop] | [Message::Speaker24k(_), Message::EStop, Message::HushSpeaker]), "{sent:?}");
+        assert!(!worker.is_speaking());
+
+        // It takes no more of it once it has refused some.
+        tell(&mut link, Message::Refused(kind::SPEAKER));
+        tell(&mut link, speaks());
+        assert!(speak(&mut worker, vec![1; 480]).is_err() && worker.latest().notice == Notice::None);
+
+        // While much waits the rest is given back whole, to be handed over later.
+        let (mut worker, mut link, ..) = linked(0);
+        tell(&mut link, speaks());
+        let given = (0..1000).find_map(|i| speak(&mut worker, vec![i; 3]).err().map(|pcm| (i, pcm)));
+        assert!(given.is_some_and(|(i, pcm)| i > 0 && pcm == [i; 3]));
+    }
+
+    #[test]
+    fn the_microphone_is_opened_where_there_is_one_and_closed_again() {
+        let (mut worker, mut link, mut going, mut socket) = linked(usize::MAX);
+        worker.listen(true);
+        link.send(&mut going, &mut socket).unwrap();
+        assert!(took(&mut socket).is_empty(), "one from before there was sound would end the link");
+        tell(&mut link, Message::State(RobotState { offers_mic: true, ..standing() }));
+        (0..3).for_each(|_| _ = link.send(&mut going, &mut socket).unwrap());
+        assert_eq!(took(&mut socket), [Message::Listen(true)]);
+        let pairs = || Message::Mic { channels: 2, pcm: vec![4, 8, -3, -5] };
+        tell(&mut link, pairs());
+        assert_eq!(worker.latest().mic_channels, 2);
+        let Some(Feed::Mic { pcm, channels, .. }) = worker.take_feed() else { panic!("no sound") };
+        assert_eq!((crate::types::mono(pcm, channels), crate::types::mono(vec![7], 1)), (vec![6, -4], vec![7]));
+        worker.listen(false);
+        link.send(&mut going, &mut socket).unwrap();
+        tell(&mut link, pairs());
+        assert_eq!((took(&mut socket), worker.latest().mic_channels, worker.take_feed().is_none()), (vec![Message::Listen(false)], 0, true));
+    }
+
+    #[test]
+    fn a_microphone_that_a_stop_kept_open_is_closed_after_it() {
+        for room in [0, 1] {
+            let (mut worker, mut link, mut going, mut socket) = linked(usize::MAX);
+            tell(&mut link, Message::State(RobotState { offers_mic: true, ..standing() }));
+            worker.listen(true);
+            link.send(&mut going, &mut socket).unwrap();
+            assert_eq!(took(&mut socket), [Message::Listen(true)]);
+            // The word to close it waits in a full socket, where the stop comes before it.
+            worker.listen(false);
+            socket.room = room;
+            link.send(&mut going, &mut socket).unwrap();
+            assert!(going.listens, "nothing of it has left whole");
+            worker.emergency_stop();
+            socket.room = usize::MAX;
+            (0..3).for_each(|_| _ = link.send(&mut going, &mut socket).unwrap());
+            let mut sent = took(&mut socket);
+            assert_eq!((sent.len(), going.listens), (2, false), "{sent:?}");
+            sent.retain(|message| *message != Message::EStop);
+            assert_eq!(sent, [Message::Listen(false)], "once, {room} bytes taken");
+        }
+    }
+
+    #[test]
+    fn a_microphone_that_was_open_as_the_robot_fell_silent_is_closed_when_nobody_listens() {
+        let hears = || Message::State(RobotState { offers_mic: true, ..standing() });
+        let opened = || {
+            let (mut worker, mut link, mut going, mut socket) = linked(usize::MAX);
+            tell(&mut link, hears());
+            worker.listen(true);
+            link.send(&mut going, &mut socket).unwrap();
+            assert_eq!(took(&mut socket), [Message::Listen(true)]);
+            // It tells no state for more than half a second, and the connection stays.
+            link.state_at = link.state_at.map(|at| at - FRESH);
+            link.tell(Notice::NoState);
+            link.send(&mut going, &mut socket).unwrap();
+            assert!(took(&mut socket).is_empty() && going.listens && !worker.latest().has_mic);
+            (worker, link, going, socket)
+        };
+        // It is back, and then the user stops listening.
+        let (worker, mut link, mut going, mut socket) = opened();
+        tell(&mut link, hears());
+        link.send(&mut going, &mut socket).unwrap();
+        assert!(took(&mut socket).is_empty(), "it is open already");
+        worker.listen(false);
+        (0..2).for_each(|_| _ = link.send(&mut going, &mut socket).unwrap());
+        assert_eq!((took(&mut socket), going.listens), (vec![Message::Listen(false)], false));
+
+        // The user stops listening while it is silent, and the socket is full just then.
+        let (worker, mut link, mut going, mut socket) = opened();
+        worker.listen(false);
+        socket.room = 1;
+        link.send(&mut going, &mut socket).unwrap();
+        assert!(going.listens, "it has not left whole");
+        socket.room = usize::MAX;
+        (0..2).for_each(|_| _ = link.send(&mut going, &mut socket).unwrap());
+        assert_eq!((took(&mut socket), going.listens), (vec![Message::Listen(false)], false));
+
+        // It is back without one.
+        let (_worker, mut link, mut going, mut socket) = opened();
+        tell(&mut link, Message::State(standing()));
+        (0..2).for_each(|_| _ = link.send(&mut going, &mut socket).unwrap());
+        assert_eq!((took(&mut socket), going.listens), (vec![Message::Listen(false)], false));
+    }
+
+    #[test]
+    fn speech_that_a_full_socket_did_not_take_is_said_later_and_only_once() {
+        let (mut worker, mut link, mut going, mut socket) = linked(0);
+        tell(&mut link, Message::State(RobotState { has_speaker: true, ..standing() }));
+        let said: Vec<i16> = (0..2000).collect();
+        // Shorter and longer than a frame, so that several are on their way at a time.
+        for part in [&said[..100], &said[100..130], &said[130..900], &said[900..]] {
+            speak(&mut worker, part.to_vec()).unwrap();
+        }
+        let mut heard = Vec::new();
+        let since = Instant::now();
+        // Nothing, then a few bytes at a time, which ends inside of a frame more often than not.
+        for room in [0, 0, 5, 0, 300, 1].into_iter().chain(std::iter::repeat(217)) {
+            socket.room = room;
+            link.state_at = Some(Instant::now());
+            link.send(&mut going, &mut socket).unwrap();
+            if !worker.is_speaking() || since.elapsed() > Duration::from_secs(5) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        socket.room = usize::MAX;
+        link.send(&mut going, &mut socket).unwrap();
+        for message in took(&mut socket) {
+            let Message::Speaker24k(pcm) = message else { panic!("{message:?}") };
+            heard.extend(pcm);
+        }
+        assert!(heard == said, "{} of {} samples", heard.len(), said.len());
+    }
+
+    /// A robot whose odometry has sunk or climbed: a picture's own pose, and the pose that is taken for a
+    /// picture without one, are the same place over the same floor.
+    #[test]
+    fn a_picture_is_taken_from_the_same_height_whoever_says_where_the_camera_is() {
+        let joints_rad = [0.179476, -0.213223, -1.431204, 0.339010, -1.267068, -1.293146, -0.377359, 0.184078, -1.550855, -0.648874, 0.855961, 0.423379, -2.176719, 0.033748, 0.];
+        for (z, quat_wxyz) in [(0.0587, [1., 0., 0., 0.]), (-0.4, [0.9238795, 0., 0., 0.3826834]), (0.9, [0.9689124, 0.1, 0.2, 0.1]), (0.05, [0.28757340, 0.80517578, 0.175537109, -0.488037109])] {
+            let (_worker, ends) = channels(DuckSource::LiveLink);
+            let (video, arrivals) = sync_channel(2);
+            let mut link = Link::new(ends, video);
+            let state = RobotState { joints_rad, quat_wxyz, position_m: [1.5, -2., z], ..standing() };
+            tell(&mut link, Message::State(state));
+            // The robot places its camera where that is in its torso, as it told for these joints, and its torso by
+            // its attitude and its odometry.
+            let fallback = stamp_from(&link.snapshot, 0).pose.unwrap();
+            let torso = LinkPose { pos: [1.5, -2., f64::from(z)], quat: link.snapshot.link_poses[0].quat };
+            let mut told = fallback;
+            told.camera.position_m = place(&torso, [-0.052652, -0.035252, 0.099735]).map(|v| v as f32);
+            let stamp = FrameStamp { timestamp_ms: 1, pose: Some(told), tof: None };
+            tell(&mut link, Message::Video(VideoFrame { width: 1, height: 1, stamp, jpeg: vec![0xff, 0xd8, 0xff, 0xd9] }));
+            let Ok(Arrived::Video(frame, _)) = arrivals.try_recv() else { panic!("no picture") };
+            let got = frame.stamp.pose.unwrap();
+            let seen = |pose: &PoseSample| crate::world::Pose::of_camera(&pose.camera).unwrap();
+            let sensed = crate::world::Sensed::of(&link.snapshot, 0, 0.).odom_from_cam;
+            // A point half a metre before the camera lies at the same place in the world for all three.
+            let point = |pose: crate::world::Pose| -> [f32; 3] { std::array::from_fn(|i| pose.pos[i] + 0.5 * pose.rot[i][2]) };
+            let want = point(sensed);
+            for (who, pose) in [("its own", seen(&got)), ("none", seen(&fallback))] {
+                let at = point(pose);
+                assert!((0..3).all(|i| (at[i] - want[i]).abs() < 5e-4), "{who}, odometry at {z}: {at:?} {want:?}");
+            }
+        }
+    }
+
+    /// States go on while a picture is on its way: odometry jumps, and then the duck crouches.
+    #[test]
+    fn a_picture_is_lifted_by_what_odometry_was_off_when_it_was_taken() {
+        let (_worker, ends) = channels(DuckSource::LiveLink);
+        let (video, arrivals) = sync_channel(2);
+        let mut link = Link::new(ends, video);
+        let mut joints_rad = standing().joints_rad;
+        // Where odometry has the camera, as the robot stamps it, and where it is over the floor.
+        let state = |link: &mut Link, z: f32, joints_rad| {
+            tell(link, Message::State(RobotState { joints_rad, quat_wxyz: [1., 0., 0., 0.], position_m: [1.5, -2., z], ..standing() }));
+            let real = stamp_from(&link.snapshot, 0).pose.unwrap();
+            let mut told = real;
+            told.camera.position_m[2] += z - link.snapshot.link_poses[0].pos[2] as f32;
+            (told, real.camera.position_m)
+        };
+        let lifted = |link: &mut Link, pose: PoseSample| {
+            let stamp = FrameStamp { timestamp_ms: 1, pose: Some(pose), tof: None };
+            tell(link, Message::Video(VideoFrame { width: 1, height: 1, stamp, jpeg: vec![0xff, 0xd8, 0xff, 0xd9] }));
+            let Ok(Arrived::Video(frame, _)) = arrivals.try_recv() else { panic!("no picture") };
+            frame.stamp.pose.unwrap().camera.position_m
+        };
+        let near = |a: [f32; 3], b: [f32; 3]| (0..3).all(|i| (a[i] - b[i]).abs() < 1e-4);
+        let (before, real) = state(&mut link, 0.05, joints_rad);
+        let (jumped, still) = state(&mut link, 0.10, joints_rad);
+        assert!(near(real, still), "only odometry has moved");
+        // Both knees give way.
+        (joints_rad[3], joints_rad[8]) = (joints_rad[3] + 0.5, joints_rad[8] - 0.5);
+        let (crouched, low) = state(&mut link, 0.12, joints_rad);
+        assert!((low[2] - still[2]).abs() > 2e-3, "{low:?} {still:?}");
+        for (pose, want) in [(before, real), (jumped, still), (crouched, low), (before, real)] {
+            let got = lifted(&mut link, pose);
+            assert!(near(got, want), "{got:?} {want:?}");
+        }
+        // Taken between two states.
+        let mut between = before;
+        between.camera.position_m[2] = (before.camera.position_m[2] + jumped.camera.position_m[2]) / 2.;
+        let got = lifted(&mut link, between);
+        assert!(near(got, real), "{got:?} {real:?}");
+        (0..200).for_each(|_| _ = state(&mut link, 0.3, joints_rad));
+        assert_eq!(link.lifts.0.len(), Lifts::KEPT);
     }
 
     #[test]

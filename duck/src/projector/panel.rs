@@ -100,6 +100,8 @@ pub struct Panel {
     /// The program is shown, and the order that it is of.
     reads: bool,
     read: u64,
+    /// The page's address that was last put where one can be typed.
+    told: String,
     words: String,
 }
 
@@ -108,7 +110,7 @@ impl Panel {
         let (show, out) = Show::new();
         // The robot's own projector takes this place once there is one.
         show.borrow_mut().projector.attach(Box::new(NullSink));
-        (Self { show, middle: Middle::Duck, out: false, open: None, to_robot: false, reads: false, read: 0, words: String::new() }, out)
+        (Self { show, middle: Middle::Duck, out: false, open: None, to_robot: false, reads: false, read: 0, told: String::new(), words: String::new() }, out)
     }
 
     pub fn start(&self, cx: &mut Cx, ui: &WidgetRef) {
@@ -294,6 +296,8 @@ impl Panel {
             show.borrow_mut().projector.rerun(&text);
         } else if clicked(cx, ids!(page_go)) || ui.text_input(cx, ids!(page_url)).returned(actions).is_some() {
             let url = ui.widget(cx, ids!(page_url)).text();
+            // It shows where the page goes from here.
+            cx.set_key_focus(Area::Empty);
             show.borrow_mut().projector.show(typed_page(&url));
         } else if let Some(open) = &self.open {
             let act = [(ids!(page_back) as &[LiveId], -1), (ids!(page_forward), 1), (ids!(page_reload), 0)].into_iter().find(|(id, _)| clicked(cx, id));
@@ -406,9 +410,12 @@ impl Panel {
                 ui.button(cx, ids!(page_back)).set_enabled(cx, page.can_go_back);
                 ui.button(cx, ids!(page_forward)).set_enabled(cx, page.can_go_forward);
                 let input = ui.text_input(cx, ids!(page_url));
-                // Not while somebody writes there.
-                if !input.key_focus(cx) {
-                    input.set_text(cx, if open.at.is_empty() { &open.url } else { &open.at });
+                let at = if open.at.is_empty() { &open.url } else { &open.at };
+                // Only a page that went on changes what is there, and not while somebody writes: a press on
+                // Go takes the focus before it counts.
+                if *at != self.told && !input.key_focus(cx) {
+                    input.set_text(cx, at);
+                    self.told.clone_from(at);
                 }
             }
         }

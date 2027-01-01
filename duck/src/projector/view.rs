@@ -526,7 +526,8 @@ impl Show {
             Made::Film(_) => {
                 let moves = self.cinema.advance(cx, at, now, &mut self.projector.bench);
                 let waits = self.pictured == Some(slide.id) && !self.projector.is_seen();
-                match (&moves, if waits { self.cinema.came_out(cx) } else { None }) {
+                let came_out = if waits { self.cinema.came_out(cx) } else { None };
+                match (&moves, &came_out) {
                     (Err(why), _) | (_, Some(Err(why))) => self.projector.withdraw(slide.id, why.clone()),
                     (_, Some(Ok(()))) => self.projector.saw(slide.id),
                     _ => {}
@@ -845,11 +846,12 @@ mod tests {
         let (began, mut longest) = (std::time::Instant::now(), 0f64);
         while !is_there(show) {
             assert!(began.elapsed().as_secs() < 60, "{:?}", show.projector.fault());
-            *now += 1e-3;
+            // Slower than the clock: how long a build may take is no matter here.
+            *now += 1e-4;
             let frame = std::time::Instant::now();
             show.advance(cx, *now, None, |_, _| 0);
             longest = longest.max(frame.elapsed().as_secs_f64());
-            std::thread::yield_now();
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
         longest
     }

@@ -213,7 +213,7 @@ mod tests {
         let mesh = |bad: f32, at: usize, axis: usize| {
             let mut positions = vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]];
             positions[at][axis] = bad;
-            Mesh { normals: vec![[0., 0., 1.]; 3], positions }
+            Mesh { normals: vec![[0., 0., 1.]; 3], positions, ..Mesh::default() }
         };
         assert!(prepared(&mesh(0., 0, 0), [1.; 3], 0.5).is_ok());
         for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {

@@ -163,7 +163,6 @@ impl Cancel {
 
 /// A slide to be built.
 pub struct Order {
-    pub id: u64,
     pub content: ProjectorContent,
     /// Called off when another slide is wanted.
     pub control: Cancel,
@@ -449,7 +448,7 @@ impl Projector {
         }
         let control = Cancel::default();
         self.building = Some((id, control.clone()));
-        self.ordered = Some(Order { id, content: entry.content.clone(), control });
+        self.ordered = Some(Order { content: entry.content.clone(), control });
         id
     }
 
@@ -483,6 +482,8 @@ impl Projector {
         self.others.iter_mut().for_each(|sink| sink.clear());
     }
 
+    /// Builds it elsewhere than on the pool.
+    #[cfg(test)]
     pub fn take_order(&mut self) -> Option<Order> {
         self.ordered.take()
     }
@@ -574,8 +575,9 @@ mod tests {
     fn settle(projector: &mut Projector) {
         while let Some(order) = projector.take_order() {
             let made = built(&order);
-            assert!(projector.finish(order.id, made));
-            projector.saw(order.id);
+            let id = projector.last_order();
+            assert!(projector.finish(id, made));
+            projector.saw(id);
         }
     }
 
@@ -598,7 +600,7 @@ mod tests {
         let text = faults(all);
         assert!(text.starts_with("1:1: Expected expression\n2:1: ") && text.ends_with("\n6:1: Expected expression\nand 3 more"), "{text}");
         for (kind, content) in [("film", Preset::SolarSystem), ("model", Preset::Rocket), ("part", Preset::DuckBadge), ("tune", Preset::Chiptune)] {
-            let order = Order { id: 1, content: content.content(false).with_source("let x = {\n  a: }"), control: Cancel::default() };
+            let order = Order { content: content.content(false).with_source("let x = {\n  a: }"), control: Cancel::default() };
             let why = build(&order).err().unwrap();
             assert!(!why.is_empty() && !why.contains(".rs") && !why.contains(env!("CARGO_MANIFEST_DIR")), "{kind}: {why}");
         }

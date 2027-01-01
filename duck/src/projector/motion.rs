@@ -72,10 +72,12 @@ mod tests {
     #[test]
     fn a_film_reaches_for_no_file_at_any_time_of_it() {
         for path in ["/etc/passwd", "/dev/zero"] {
-            // Between two looks, so that none of them shows it.
-            let source = format!("use mod.motion.*\nuse mod.std.*\nMotion{{size: vec2(320, 180) duration: 12.0 layers: [Scene3D{{\n  path: \"{path}\" size: vec2(320, 180) span: [0.5, 1.5]\n}}]}}");
-            let why = load(&source, None, &Cancel::default()).err().unwrap_or_else(|| panic!("{path} was let in"));
-            assert!(why.contains("a projected film has no files"), "{why}");
+            for child in [format!("scene.Model{{src: \"{path}\"}}"), format!("scene.Mesh{{geometry: scene.SvgGeometry{{src: \"{path}\"}}}}")] {
+                // Between two looks, so that none of them shows it.
+                let source = format!("use mod.motion.*; use mod.scene\nMotion{{size: vec2(320, 180) duration: 12.0 layers: [Scene3D{{span: [0.5, 1.5] camera: Camera{{}} lights: [scene.AmbientLight{{}}] children: [{child}]}}]}}");
+                let why = load(&source, None, &Cancel::default()).err().unwrap_or_else(|| panic!("{source}"));
+                assert!(why.contains("a projected film has no files"), "{why}");
+            }
         }
     }
 

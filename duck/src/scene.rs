@@ -1151,6 +1151,7 @@ mod tests {
         let root = cx.with_vm(|vm| {
             makepad_widgets::script_mod(vm);
             makepad_render::script_mod(vm);
+            holo::script_mod(vm);
             super::script_mod(vm);
             let value = script_eval!(vm, {use mod.widgets.* DuckScene{}});
             WidgetRef::script_from_value(vm, value)

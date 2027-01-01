@@ -19,11 +19,11 @@ test = false
 bench = false
 
 [features]
-perf-trace = ["makepad-os-jit-host/perf-trace", "makepad-dso/perf-trace"]
+perf-trace = ["makepad-os-relax-host/perf-trace", "makepad-dso/perf-trace"]
 
 [dependencies]
 makepad-dso = { path = "../dso" }
-makepad-os-jit-host = { path = "../../../os/jit_host", default-features = false, features = ["gpu-mali"] }
+makepad-os-relax-host = { path = "../../../os/relax_host", default-features = false, features = ["gpu-mali"] }
 
 [profile.release]
 panic = "unwind"

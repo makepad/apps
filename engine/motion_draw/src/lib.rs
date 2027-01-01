@@ -1788,7 +1788,7 @@ impl MotionDraw {
     /// Keep the recorded frame attached while it has not painted: every
     /// pass of it, in recording order (the platform drops a pass the host's
     /// list no longer attaches).
-    pub fn reattach(&mut self, cx: &mut Cx2d) {
+    pub fn reattach(&self, cx: &mut Cx2d) {
         if self.recorded.is_none() {
             return;
         }

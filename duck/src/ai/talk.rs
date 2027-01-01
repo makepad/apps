@@ -237,6 +237,7 @@ impl Brain {
         } else {
             // The robot's own eyes look for whoever called, sooner than a picture is here.
             self.acts.push(Act::Send(UiCmd::WakeScan));
+            self.companion.yield_to_robot(self.talk.at);
         }
         let heard = clip.ended;
         if let Some(name) = self.talk.person().map(String::from) {

@@ -1073,7 +1073,7 @@ impl Link {
     /// What goes out for a command, if anything does.
     fn command(&mut self, command: UiCmd) -> Option<Message> {
         // A bridge from before there was this message would end the connection.
-        if command == UiCmd::WakeScan && self.snapshot.is_bridge {
+        if command.unscoped() == UiCmd::WakeScan && self.snapshot.is_bridge {
             return None;
         }
         // Nor does Init count before the robot has the stop and says so.
@@ -1457,7 +1457,8 @@ impl Link {
                     }
                 }
                 Message::Tof(frame) => self.snapshot.set_tof(&frame, self.snapshot.link_poses[HEAD_LINK]),
-                Message::FaceReflex(reflex) => self.snapshot.face_reflex = Some(reflex),
+                // One that comes late, after the robot fell silent, tells nothing of now.
+                Message::FaceReflex(reflex) => if self.snapshot.connected { self.snapshot.face_reflex = Some(reflex) },
                 Message::Video(mut frame) => {
                     answers.pictures = answers.pictures.saturating_add(1);
                     if frame.stamp.tof.is_none() {
@@ -2515,7 +2516,7 @@ mod tests {
         }
     }
 
-    const MOTIONS: [Motion; 5] = [Motion::Head([0.1; 4]), Motion::BodyPose([0.; 3]), Motion::Beak(1.), Motion::Skill(SkillRequest::StandUp), Motion::Enable];
+    const MOTIONS: [Motion; 6] = [Motion::Head([0.1; 4]), Motion::BodyPose([0.; 3]), Motion::Beak(1.), Motion::Skill(SkillRequest::StandUp), Motion::WakeScan, Motion::Enable];
 
     #[test]
     fn a_movement_is_only_for_the_session_it_was_asked_for_in() {
@@ -2527,7 +2528,7 @@ mod tests {
             MOTIONS.iter().for_each(|_| _ = link.send(&mut going, &mut socket).unwrap());
             took(&mut socket)
         };
-        assert_eq!(hears(&mut link, session), [Message::Head([0.1; 4]), Message::BodyPose([0.; 3]), Message::Beak(1.), Message::Skill(SkillRequest::StandUp), Message::Enable]);
+        assert_eq!(hears(&mut link, session), [Message::Head([0.1; 4]), Message::BodyPose([0.; 3]), Message::Beak(1.), Message::Skill(SkillRequest::StandUp), Message::WakeScan, Message::Enable]);
         link.tell(Notice::NoState);
         assert_eq!(hears(&mut link, session), [], "it is away");
         tell(&mut link, Message::State(standing()));
@@ -2572,7 +2573,7 @@ mod tests {
         let mut call = |link: &mut Link| {
             // The first look finds a new session.
             link.send(&mut going, &mut socket).unwrap();
-            worker.send(UiCmd::WakeScan);
+            worker.send(UiCmd::WakeScan.scoped(link.snapshot.session));
             link.send(&mut going, &mut socket).unwrap();
             took(&mut socket).contains(&Message::WakeScan)
         };
@@ -2586,9 +2587,15 @@ mod tests {
         link.state_at = link.state_at.map(|at| at - FRESH);
         tell(&mut link, Message::State(standing()));
         assert_eq!(link.snapshot.face_reflex, None);
-        tell(&mut link, Message::FaceReflex(seen));
-        link.tell(Notice::LinkLost);
-        assert_eq!(link.snapshot.face_reflex, None);
+        for away in [Notice::NoState, Notice::LinkLost] {
+            tell(&mut link, Message::State(standing()));
+            tell(&mut link, Message::FaceReflex(seen));
+            assert_eq!(link.snapshot.face_reflex, Some(seen));
+            link.tell(away);
+            assert_eq!(link.snapshot.face_reflex, None);
+            tell(&mut link, Message::FaceReflex(seen));
+            assert_eq!(link.snapshot.face_reflex, None, "it was late");
+        }
         // A bridge may be too old to know the message, and a stopped robot keeps its head still.
         tell(&mut link, Message::State(RobotState { is_bridge: true, ..standing() }));
         assert!(!call(&mut link));
@@ -2604,8 +2611,8 @@ mod tests {
         while worker.waiting.is_empty() {
             worker.send(UiCmd::Quack);
         }
-        [UiCmd::Enable, UiCmd::Skill(SkillRequest::StandUp)].into_iter().for_each(|command| worker.send(command.scoped(1)));
-        assert_eq!(worker.waiting.len(), 3);
+        [UiCmd::Enable, UiCmd::Skill(SkillRequest::StandUp), UiCmd::WakeScan].into_iter().for_each(|command| worker.send(command.scoped(1)));
+        assert_eq!(worker.waiting.len(), 4);
         link.state_at = link.state_at.map(|at| at - FRESH);
         tell(&mut link, Message::State(standing()));
         // The link has emptied the ring for the new session before the next click fills it with what waited.

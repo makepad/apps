@@ -363,6 +363,7 @@ pub enum Motion {
     BodyPose([f32; 3]),
     Beak(f32),
     Skill(SkillRequest),
+    WakeScan,
 }
 
 impl UiCmd {
@@ -374,6 +375,7 @@ impl UiCmd {
             Self::BodyPose(pose) => Motion::BodyPose(pose),
             Self::Beak(open) => Motion::Beak(open),
             Self::Skill(skill) => Motion::Skill(skill),
+            Self::WakeScan => Motion::WakeScan,
             command => return command,
         };
         Self::Scoped(session, motion)
@@ -387,6 +389,7 @@ impl UiCmd {
             Self::Scoped(_, Motion::BodyPose(pose)) => Self::BodyPose(pose),
             Self::Scoped(_, Motion::Beak(open)) => Self::Beak(open),
             Self::Scoped(_, Motion::Skill(skill)) => Self::Skill(skill),
+            Self::Scoped(_, Motion::WakeScan) => Self::WakeScan,
             command => command,
         }
     }

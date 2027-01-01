@@ -853,6 +853,7 @@ const ROBOT_GONE: Duration = Duration::from_millis(500);
 #[derive(Default)]
 struct RobotEar {
     gate: Gate,
+    meter: Meter,
     /// What does not fill a block yet, and the newest of both sides for the direction.
     mono: Vec<f32>,
     sides: [Vec<f32>; 2],
@@ -1118,6 +1119,7 @@ impl Ears {
             return;
         }
         self.robot.fed = Some(Instant::now());
+        let start = self.robot.mono.len();
         match channels {
             1 => self.robot.mono.extend(from_robot(pcm)),
             2 => {
@@ -1132,6 +1134,10 @@ impl Ears {
             }
             _ => return,
         }
+        if self.robot.mono.len() > start {
+            let added = &self.robot.mono[start..];
+            self.robot.meter.hear(rms(added.iter().copied()), added.len() as f32 / STT_SAMPLE_RATE as f32);
+        }
         if self.hears_through_robot() {
             // The computer heard the same.
             self.drain();
@@ -1145,11 +1151,10 @@ impl Ears {
             let talked = self.robot.gate.talks;
             let gated = self.robot.gate.pass(block, &mut heard);
             if !talked && gated != Gated::Quiet {
-                (self.robot.blocks, self.robot.is_placed) = (0, false);
-            }
-            // Also in the middle, once the computer's has heard its own utterance to the end.
-            if gated == Gated::Talk && !self.robot.carries && !self.gate.talks {
-                (self.robot.carries, self.begun, self.over_speech) = (true, self.generation, false);
+                (self.robot.carries, self.robot.blocks, self.robot.is_placed) = (!self.gate.talks, 0, false);
+                if self.robot.carries {
+                    (self.begun, self.over_speech) = (self.generation, false);
+                }
             }
             self.robot.blocks = self.robot.blocks.wrapping_add(1);
             // In a pause it is the room that would be placed.
@@ -1203,10 +1208,11 @@ impl Ears {
     /// What the robot heard so far of an utterance is its own voice, or nobody listens, or it is gone: the
     /// computer's microphone counts again.
     pub fn leave_robot(&mut self) {
-        if std::mem::take(&mut self.robot.carries) && self.fed > 0 {
+        let drop = self.robot.carries && self.fed > 0;
+        (self.robot, self.direction) = (RobotEar::default(), None);
+        if drop {
             self.forget();
         }
-        (self.robot, self.direction) = (RobotEar::default(), None);
     }
 
     /// Where somebody talks now, once. Ask in every frame: an old one is of a head that was turned otherwise.
@@ -1287,7 +1293,7 @@ impl Ears {
 
     /// How loud the microphone hears it now, while it is open.
     pub fn loudness(&self) -> Option<f32> {
-        (self.mic != Mic::Off).then(|| self.meter.rms())
+        (self.mic != Mic::Off).then(|| if self.hears_through_robot() { self.robot.meter.rms() } else { self.meter.rms() })
     }
 
     /// Whether someone is talking to it just now: known within a block of sound, long before the words.
@@ -2013,8 +2019,36 @@ mod tests {
         assert!(ears.fed == SHORT_PAUSE * BLOCK && !ears.hears_through_robot());
         computer_hears(&mut ears, 0.);
         assert!(ears.fed == 0 && ears.hears_through_robot());
+        // The robot's late tail of that same utterance is ignored, not sent as a second one.
+        robot_hears(&mut ears, 0, 4);
+        assert!(!ears.robot.carries && ears.fed == 0);
+        ears.feed_robot_pcm(&vec![0; SHORT_PAUSE * BLOCK], 1, Instant::now());
+        assert!(!ears.robot.gate.talks && ears.fed == 0);
+        // The next utterance after the pause is the robot's, and loudness follows its microphones.
         robot_hears(&mut ears, 0, 8);
-        assert!(ears.robot.carries && ears.fed >= 7 * BLOCK);
+        assert!(ears.robot.carries && ears.fed >= 7 * BLOCK && ears.loudness().is_some_and(|v| v > 0.01));
+    }
+
+    #[test]
+    fn deafening_the_robot_mid_utterance_drops_its_tail_on_the_computers_microphone_too() {
+        let ring = Arc::new(MicRing::new());
+        let mut ears = Ears { mic: Mic::Open, ring: Some(ring.clone()), ..Ears::default() };
+        robot_hears(&mut ears, 0, 8);
+        assert!(ears.robot.carries && ears.hears_through_robot() && ears.fed >= 7 * BLOCK);
+        // Ongoing speech waits in the computer's ring while the robot suddenly deafens itself.
+        (0..8 * BLOCK).for_each(|_| _ = ring.push(0.1));
+        ears.deafen_robot(Duration::from_secs(1));
+        ears.feed_robot_pcm(&[0; 2 * BLOCK], 1, Instant::now());
+        assert!(!ears.hears_through_robot() && ears.fed == 0);
+        // The rest of the cut-off utterance on the computer's microphone is dropped until a pause.
+        (0..8 * BLOCK).for_each(|_| _ = ring.push(0.1));
+        ears.tick(false, false);
+        assert_eq!(ears.fed, 0);
+        (0..PAUSE_BLOCKS * BLOCK).for_each(|_| _ = ring.push(0.));
+        ears.tick(false, false);
+        (0..8 * BLOCK).for_each(|_| _ = ring.push(0.1));
+        ears.tick(false, false);
+        assert!(ears.fed >= 8 * BLOCK);
     }
 
     #[test]

@@ -104,6 +104,7 @@ fn message(command: UiCmd) -> Option<Message> {
         UiCmd::Skill(skill) => Message::Skill(skill),
         UiCmd::Flashlight(rgb) => Message::Flashlight(rgb),
         UiCmd::Quack => Message::Quack,
+        UiCmd::WakeScan => Message::WakeScan,
         UiCmd::Scoped(..) | UiCmd::Express(_) | UiCmd::WalkTo(_) | UiCmd::Shove | UiCmd::DropFront | UiCmd::DropBack | UiCmd::Reset | UiCmd::LoadModels | UiCmd::Speed(_) | UiCmd::DropPerMille(_) | UiCmd::ToggleServo(_) => return None,
     })
 }
@@ -502,7 +503,7 @@ fn takes(samples: usize) -> Duration {
 
 /// Whether a message of this kind makes the robot move or push.
 fn is_motion(of: u8) -> bool {
-    matches!(of, kind::INIT | kind::ENABLE | kind::DRIVE | kind::HEAD | kind::BODY_POSE | kind::BEAK | kind::SKILL)
+    matches!(of, kind::INIT | kind::ENABLE | kind::DRIVE | kind::HEAD | kind::BODY_POSE | kind::BEAK | kind::SKILL | kind::WAKE_SCAN)
 }
 
 impl Outbox {
@@ -996,6 +997,7 @@ impl Link {
         (s.notice, s.connected) = (notice, false);
         (s.body_imu.orientation_us, s.body_imu.gyro_us) = (None, None);
         s.forget_tof();
+        s.face_reflex = None;
         (s.has_speaker, s.has_mic, s.mic_channels) = (false, false, 0);
         self.owes_gone = true;
         self.tell_gone();
@@ -1070,6 +1072,10 @@ impl Link {
 
     /// What goes out for a command, if anything does.
     fn command(&mut self, command: UiCmd) -> Option<Message> {
+        // A bridge from before there was this message would end the connection.
+        if command == UiCmd::WakeScan && self.snapshot.is_bridge {
+            return None;
+        }
         // Nor does Init count before the robot has the stop and says so.
         if self.stop != Stop::None && command.moves() || command == UiCmd::Init && matches!(self.stop, Stop::Owed | Stop::Told) {
             self.snapshot.notice = Notice::Stopped;
@@ -1429,6 +1435,7 @@ impl Link {
                         // Whoever held the stick before this has to press it again.
                         self.snapshot.session = self.snapshot.session.wrapping_add(1).max(1);
                         self.snapshot.forget_tof();
+                        self.snapshot.face_reflex = None;
                     }
                     if matches!(self.snapshot.notice, Notice::Connecting | Notice::CannotReach | Notice::LinkLost | Notice::NoState) {
                         self.snapshot.notice = Notice::None;
@@ -1450,6 +1457,7 @@ impl Link {
                     }
                 }
                 Message::Tof(frame) => self.snapshot.set_tof(&frame, self.snapshot.link_poses[HEAD_LINK]),
+                Message::FaceReflex(reflex) => self.snapshot.face_reflex = Some(reflex),
                 Message::Video(mut frame) => {
                     answers.pictures = answers.pictures.saturating_add(1);
                     if frame.stamp.tof.is_none() {
@@ -1481,6 +1489,8 @@ impl Link {
                 Message::Refused(kind::REQUEST_CAMERA | kind::REQUEST_VIDEO) => answers.refused = answers.refused.saturating_add(1),
                 // It is asked for single pictures instead.
                 Message::Refused(kind::REQUEST_H264) => self.film.may_ask = false,
+                // Nobody asked for that by hand either. It has no eyes yet, or something else to do.
+                Message::Refused(kind::WAKE_SCAN) => {}
                 Message::Refused(refused) => {
                     self.snapshot.notice = Notice::Refused(refused);
                     if let Some((before, _)) = self.lamps.pop_if(|_| refused == kind::FLASHLIGHT) {
@@ -1554,7 +1564,7 @@ mod tests {
     use super::*;
     use crate::daemon::tof::place;
     use crate::daemon::{channels, Worker};
-    use crate::link::{PoseSample, SkillRequest, TofFrame, VideoFrame, SERVOS, TOF_ZONES};
+    use crate::link::{FaceReflexState, PoseSample, ReflexPhase, SkillRequest, TofFrame, VideoFrame, SERVOS, TOF_ZONES};
     use crate::types::{Motion, TOF_NO_TARGET, TOF_VALID};
     use fab_microduck::sim::LinkPose;
     use std::net::TcpListener;
@@ -2554,6 +2564,38 @@ mod tests {
             let s = &link.snapshot;
             assert_eq!((s.session, s.tof_dist_mm, s.tof_status), (session + 1, [0; TOF_ZONES], [TOF_NO_TARGET; TOF_ZONES]), "{is_noticed}");
         }
+    }
+
+    #[test]
+    fn a_call_by_its_name_goes_to_the_robot_and_what_its_eyes_see_comes_back() {
+        let (mut worker, mut link, mut going, mut socket) = linked(usize::MAX);
+        let mut call = |link: &mut Link| {
+            // The first look finds a new session.
+            link.send(&mut going, &mut socket).unwrap();
+            worker.send(UiCmd::WakeScan);
+            link.send(&mut going, &mut socket).unwrap();
+            took(&mut socket).contains(&Message::WakeScan)
+        };
+        assert!(call(&mut link) && link.snapshot.face_reflex.is_none());
+        let seen = FaceReflexState { phase: ReflexPhase::Tracking, faces: 1, yaw_mrad: -300, ..Default::default() };
+        tell(&mut link, Message::FaceReflex(seen));
+        assert_eq!(link.snapshot.face_reflex, Some(seen));
+        tell(&mut link, Message::Refused(kind::WAKE_SCAN));
+        assert_eq!(link.snapshot.notice, Notice::None, "nobody asked for that by hand");
+        // What it saw before it was away is not what it sees now.
+        link.state_at = link.state_at.map(|at| at - FRESH);
+        tell(&mut link, Message::State(standing()));
+        assert_eq!(link.snapshot.face_reflex, None);
+        tell(&mut link, Message::FaceReflex(seen));
+        link.tell(Notice::LinkLost);
+        assert_eq!(link.snapshot.face_reflex, None);
+        // A bridge may be too old to know the message, and a stopped robot keeps its head still.
+        tell(&mut link, Message::State(RobotState { is_bridge: true, ..standing() }));
+        assert!(!call(&mut link));
+        tell(&mut link, Message::State(standing()));
+        assert!(call(&mut link));
+        link.set_stop(Stop::Holds);
+        assert!(!call(&mut link));
     }
 
     #[test]

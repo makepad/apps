@@ -268,6 +268,53 @@ impl H264Frame {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ReflexPhase {
+    /// Nobody is there, or the head is the driver's.
+    #[default]
+    Idle,
+    /// The head follows a face.
+    Tracking,
+    /// It was called, and is about to tell by whom.
+    WakeVerify,
+    /// It looks for whoever called.
+    Scanning,
+}
+
+impl ReflexPhase {
+    pub const ALL: [Self; 4] = [Self::Idle, Self::Tracking, Self::WakeVerify, Self::Scanning];
+}
+
+/// A face in the duck's picture. Places and sizes are shares of the picture, 65535 for all of it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WireFace {
+    /// Its middle, from the top left.
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+}
+
+/// What the duck's own eyes see, and what its head makes of that.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FaceReflexState {
+    pub phase: ReflexPhase,
+    /// Whoever the head follows spoke when the duck was called, or speaks now.
+    pub lip_talking: bool,
+    /// Somebody speaks, seen or not. Never while the microphone is closed.
+    pub hears_speech: bool,
+    /// How many faces the last picture showed.
+    pub faces: u8,
+    /// How well the followed face's lips go with the sound, 255 for entirely.
+    pub lip_score: u8,
+    /// The followed face, if the last picture showed it.
+    pub face: Option<WireFace>,
+    /// Where the duck turns its own head, in thousandths of a rad from the standing pose: to the left, and down.
+    pub yaw_mrad: i16,
+    pub pitch_mrad: i16,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Message {
     // From the duck.
@@ -282,6 +329,8 @@ pub enum Message {
     /// Only for a driver that [listens](Self::Listen).
     Mic { channels: u8, pcm: Vec<i16> },
     H264(H264Frame),
+    /// Only for a driver that has sent [`Self::WakeScan`].
+    FaceReflex(FaceReflexState),
     // To the duck.
     Init,
     /// Hands the duck to its policy.
@@ -315,6 +364,8 @@ pub enum Message {
     /// Asks for H.264 pictures as they are made, for the next 2 s. Whoever looks on repeats it. Only MakepadOS
     /// knows it.
     RequestH264,
+    /// Somebody called the duck by its name: it looks for whoever that was. Only MakepadOS knows it.
+    WakeScan,
 }
 
 pub mod kind {
@@ -327,6 +378,7 @@ pub mod kind {
     pub const VIDEO: u8 = 0x07;
     pub const STEREO_MIC: u8 = 0x08;
     pub const H264: u8 = 0x09;
+    pub const FACE_REFLEX: u8 = 0x0a;
     pub const INIT: u8 = 0x40;
     pub const ENABLE: u8 = 0x41;
     pub const RELAX: u8 = 0x42;
@@ -344,6 +396,7 @@ pub mod kind {
     pub const LISTEN: u8 = 0x4e;
     pub const HUSH_SPEAKER: u8 = 0x4f;
     pub const REQUEST_H264: u8 = 0x50;
+    pub const WAKE_SCAN: u8 = 0x51;
 }
 
 /// Why a stream cannot be read on. It has no way back into step, so the connection must close.
@@ -380,6 +433,7 @@ impl Message {
             Self::Video(_) => kind::VIDEO,
             Self::Mic { .. } => kind::STEREO_MIC,
             Self::H264(_) => kind::H264,
+            Self::FaceReflex(_) => kind::FACE_REFLEX,
             Self::Init => kind::INIT,
             Self::Enable => kind::ENABLE,
             Self::Relax => kind::RELAX,
@@ -397,6 +451,7 @@ impl Message {
             Self::Listen(_) => kind::LISTEN,
             Self::HushSpeaker => kind::HUSH_SPEAKER,
             Self::RequestH264 => kind::REQUEST_H264,
+            Self::WakeScan => kind::WAKE_SCAN,
         }
     }
 
@@ -461,13 +516,14 @@ impl Message {
                 out.extend_from_slice(&frame.pts_ms.to_le_bytes());
                 out.extend_from_slice(&frame.annex_b);
             }
+            Self::FaceReflex(reflex) => put_face_reflex(out, reflex),
             Self::Listen(on) => out.push(u8::from(*on)),
             Self::Drive(v) | Self::BodyPose(v) => put_floats(out, v),
             Self::Head(v) => put_floats(out, v),
             Self::Beak(v) => put_floats(out, &[*v]),
             Self::Skill(skill) => out.push(*skill as u8),
             Self::Flashlight(rgb) => out.extend_from_slice(rgb),
-            Self::Init | Self::Enable | Self::Relax | Self::EStop | Self::Quack | Self::RequestCamera | Self::RequestVideo | Self::HushSpeaker | Self::RequestH264 => {}
+            Self::Init | Self::Enable | Self::Relax | Self::EStop | Self::Quack | Self::RequestCamera | Self::RequestVideo | Self::HushSpeaker | Self::RequestH264 | Self::WakeScan => {}
         }
         let len = (out.len() - start - HEADER) as u32;
         out[start + 4..start + HEADER].copy_from_slice(&len.to_le_bytes());
@@ -511,6 +567,8 @@ impl Message {
             kind::HUSH_SPEAKER => Some(Self::HushSpeaker),
             kind::H264 => input.h264().map(Self::H264),
             kind::REQUEST_H264 => Some(Self::RequestH264),
+            kind::FACE_REFLEX => input.face_reflex().map(Self::FaceReflex),
+            kind::WAKE_SCAN => Some(Self::WakeScan),
             other => return Err(LinkError::UnknownKind(other)),
         })
     }
@@ -532,6 +590,17 @@ fn put_tof(out: &mut Vec<u8>, frame: &TofFrame) {
         out.extend_from_slice(&mm.to_le_bytes());
     }
     out.extend_from_slice(&frame.status);
+}
+
+fn put_face_reflex(out: &mut Vec<u8>, s: &FaceReflexState) {
+    let flags = u8::from(s.face.is_some()) | u8::from(s.lip_talking) << 1 | u8::from(s.hears_speech) << 2;
+    out.extend_from_slice(&[s.phase as u8, flags, s.faces, s.lip_score]);
+    let WireFace { x, y, width, height } = s.face.unwrap_or_default();
+    for value in [x, y, width, height] {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    out.extend_from_slice(&s.yaw_mrad.to_le_bytes());
+    out.extend_from_slice(&s.pitch_mrad.to_le_bytes());
 }
 
 fn put_text<const N: usize>(out: &mut Vec<u8>, text: &ShortStr<N>) {
@@ -672,6 +741,17 @@ impl Payload<'_> {
     fn h264(&mut self) -> Option<H264Frame> {
         let (width, height, flags, pts_ms) = (self.u16()?, self.u16()?, self.byte()?, self.u32()?);
         Some(H264Frame { width, height, flags, pts_ms, annex_b: std::mem::take(&mut self.0).to_vec() }).filter(H264Frame::is_whole)
+    }
+
+    /// Flags that are not known are left out, so that there can be more.
+    fn face_reflex(&mut self) -> Option<FaceReflexState> {
+        let phase = *ReflexPhase::ALL.get(usize::from(self.byte()?))?;
+        let [flags, faces, lip_score] = self.bytes()?;
+        let face = WireFace { x: self.u16()?, y: self.u16()?, width: self.u16()?, height: self.u16()? };
+        let (yaw_mrad, pitch_mrad) = (i16::from_le_bytes(self.bytes()?), i16::from_le_bytes(self.bytes()?));
+        Some(FaceReflexState {
+            phase, lip_talking: flags & 2 != 0, hears_speech: flags & 4 != 0, faces, lip_score, face: (flags & 1 != 0).then_some(face), yaw_mrad, pitch_mrad,
+        })
     }
 
     fn pcm(&mut self) -> Option<Vec<i16>> {
@@ -848,6 +928,12 @@ mod tests {
         assert_eq!(read(&wire), Ok(Some(Message::State(RobotState { picked_up: true, ..Default::default() }))));
     }
 
+    /// As in `duck_ctl`'s own test.
+    const REFLEX: FaceReflexState = FaceReflexState {
+        phase: ReflexPhase::Tracking, lip_talking: true, hears_speech: false, faces: 2, lip_score: 200,
+        face: Some(WireFace { x: 0x8001, y: 0x6002, width: 0x1003, height: 0x2004 }), yaw_mrad: -300, pitch_mrad: 80,
+    };
+
     fn every_message() -> Vec<Message> {
         let mut state = RobotState { mode: WireMode::Walk, limp: true, quat_wxyz: [1., 0., 0., 0.], battery_v: 7.1, missed_ticks: 9, streams_video: true, offers_mic: true, is_bridge: true, ..Default::default() };
         state.joints_rad = std::array::from_fn(|i| i as f32 * 0.1);
@@ -880,7 +966,10 @@ mod tests {
             Message::HushSpeaker,
             Message::H264(H264Frame { width: 640, height: 360, flags: 1, pts_ms: 0x01020304, annex_b: vec![7] }),
             Message::RequestH264,
+            Message::FaceReflex(FaceReflexState { face: None, lip_talking: false, ..REFLEX }),
+            Message::WakeScan,
         ];
+        messages.extend(ReflexPhase::ALL.map(|phase| Message::FaceReflex(FaceReflexState { phase, ..REFLEX })));
         let (pose, tof) = (Some(sample(0.5, 1.)), Some(TofFrame { dist_mm: [700; TOF_ZONES], status: [5; TOF_ZONES] }));
         for stamp in [FrameStamp::default(), FrameStamp { timestamp_ms: 1 << 40, pose, tof: None }, FrameStamp { timestamp_ms: 7, pose: None, tof }, FrameStamp { timestamp_ms: 8, pose, tof }] {
             messages.push(Message::Video(VideoFrame { width: 640, height: 360, stamp, jpeg: vec![0xff, 0xd8, 1, 2, 3, 0xff, 0xd9] }));
@@ -945,6 +1034,10 @@ mod tests {
             (kind::H264, &[0, 0, 1, 0, 1, 0, 0, 0, 0, 9]),
             (kind::H264, &[2, 0, 0, 0, 1, 0, 0, 0, 0, 9]),
             (kind::REQUEST_H264, &[1]),
+            // No such phase, a byte too many, and a call that says more.
+            (kind::FACE_REFLEX, &[4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            (kind::FACE_REFLEX, &[0; 17]),
+            (kind::WAKE_SCAN, &[1]),
             (kind::BEAK, &f32::NAN.to_le_bytes()),
             (kind::BEAK, &1.01f32.to_le_bytes()),
             (kind::BEAK, &(-0.01f32).to_le_bytes()),
@@ -1013,5 +1106,19 @@ mod tests {
         wire.clear();
         assert!(Message::RequestH264.encode_into(&mut wire));
         assert_eq!(wire, [b'D', b'K', 2, 0x50, 0, 0, 0, 0]);
+    }
+
+    /// Byte for byte as MakepadOS's `duck_ctl` has them in its own test.
+    #[test]
+    fn the_reflex_frames_are_laid_out_as_makepad_os_has_them() {
+        let mut wire = Vec::new();
+        assert!(Message::FaceReflex(REFLEX).encode_into(&mut wire));
+        assert_eq!(wire, [b'D', b'K', 2, 0x0a, 16, 0, 0, 0, 1, 0b011, 2, 200, 1, 0x80, 2, 0x60, 3, 0x10, 4, 0x20, 0xd4, 0xfe, 80, 0]);
+        // A flag of a later version.
+        wire[HEADER + 1] |= 0x80;
+        assert_eq!(read(&wire), Ok(Some(Message::FaceReflex(REFLEX))));
+        wire.clear();
+        assert!(Message::WakeScan.encode_into(&mut wire));
+        assert_eq!(wire, [b'D', b'K', 2, 0x51, 0, 0, 0, 0]);
     }
 }

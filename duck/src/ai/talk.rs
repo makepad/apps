@@ -13,7 +13,7 @@ use crate::audio::{Call, Voice};
 use crate::companion::play_modes::Play;
 use crate::companion::Sighting;
 use crate::people::{PeopleEvent, Traits};
-use crate::types::DuckSource;
+use crate::types::{DuckSource, UiCmd};
 use makepad_ai_hub::local_llm::ChatEvent;
 use std::time::Instant;
 
@@ -234,6 +234,9 @@ impl Brain {
     fn greet(&mut self, clip: Clip) {
         if self.duck.0 == DuckSource::Sim {
             self.acts.push(Act::Call(Call::Chirp));
+        } else {
+            // The robot's own eyes look for whoever called, sooner than a picture is here.
+            self.acts.push(Act::Send(UiCmd::WakeScan));
         }
         let heard = clip.ended;
         if let Some(name) = self.talk.person().map(String::from) {
@@ -657,7 +660,7 @@ mod tests {
     use crate::ai::tools::stands_still;
     use crate::ai::voice::{Direction, Source};
     use crate::home::HomeOrder;
-    use crate::types::{DuckSnapshot, UiCmd};
+    use crate::types::DuckSnapshot;
     use crate::people::People;
     use crate::world::{World, WorldSnapshot};
     use makepad_ai_speech::voiceprint::VOICEPRINT_DIM;
@@ -701,6 +704,17 @@ mod tests {
         brain.ask("Elvis?", false, None);
         assert_eq!(quick(&mut brain), [QuickReply::YesTo("Mia".into())], "she was here just now");
         assert!(script.told().is_empty() && !brain.is_busy(), "no model is asked for that");
+    }
+
+    #[test]
+    fn a_robot_called_by_its_name_looks_for_whoever_called() {
+        let scans = |brain: &mut Brain| brain.acts.drain(..).filter(|act| *act == Act::Send(UiCmd::WakeScan)).count();
+        for (source, text, wanted) in [(DuckSource::LiveLink, "Hey Elvis!", 1), (DuckSource::LiveLink, "Why is the sky blue?", 0), (DuckSource::Sim, "Hey Elvis!", 0)] {
+            let (mut brain, ..) = talker();
+            brain.duck = (source, source == DuckSource::LiveLink, 1);
+            brain.ask(text, false, None);
+            assert_eq!(scans(&mut brain), wanted, "{source:?}: {text}");
+        }
     }
 
     #[test]

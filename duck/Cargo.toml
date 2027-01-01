@@ -21,6 +21,12 @@ makepad-ai-vision = { path = "../../../libs/ai/models/vision" }
 # The house's lights over Art-Net.
 makepad-show-control = { path = "../../../libs/show_control" }
 makepad-strict-json = { path = "../../../libs/strict_json" }
+# The remote in a browser: its page, the links to it, and the pictures it gets.
+makepad-duck-remote-proto = { path = "remote/proto" }
+makepad-wasm-remote = { path = "../../../libs/wasm_remote" }
+makepad-core-util = { path = "../../../libs/core_util" }
+makepad-qr = { path = "../../../libs/qr" }
+jpeg-encoder = { path = "../../../libs/jpeg-encoder" }
 # The robot's looks: sculpted as distance fields, meshed once, lit by a studio.
 makepad-csg-sdf = { path = "../../../libs/csg/csg_sdf" }
 makepad-csg-math = { path = "../../../libs/csg/csg_math" }

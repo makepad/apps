@@ -34,7 +34,7 @@ pub mod world;
 
 use ai::frontier::{Asks, PROVIDERS};
 use ai::room::{Places, Room};
-use ai::voice::{Mic, ROBOT_LATE, ROBOT_QUACKS};
+use ai::voice::{Mic, ROBOT_QUACKS};
 use ai::Brain;
 use companion::host::Idle;
 use home::{Action, ElvisOrder, Home, HomeEvent, HomeOrder};
@@ -321,6 +321,17 @@ fn leaves_desk(command: UiCmd) -> bool {
     }
 }
 
+/// The robot's state and that of the duck shown, by one look at each. What may be done, for whom it is done and what
+/// the screen shows all come from this: with a second look a robot could be back in a new session between them, and
+/// do what was allowed in the last one.
+fn look_at_ducks(source: DuckSource, sim: Option<&mut Worker>, link: Option<&mut Worker>) -> [Option<DuckSnapshot>; 2] {
+    let robot = link.map(|link| *link.latest());
+    [robot, match source {
+        DuckSource::Sim => sim.map(|sim| *sim.latest()),
+        DuckSource::LiveLink => robot,
+    }]
+}
+
 /// How freely the simulated duck and the robot each may move, as the operator has last set it.
 struct Freedom {
     /// A click on the floor sends it there.
@@ -354,6 +365,9 @@ impl Freedom {
     }
 }
 
+/// The robot's address as it was typed last, in [`data_dir`].
+const LAST_HOST: &str = "last_host.txt";
+
 /// Where the duck keeps whom and what it knows: people, places and the home.
 fn memory_dir() -> PathBuf {
     makepad_widgets::makepad_platform::home::makepad_home().join("duck")
@@ -366,9 +380,10 @@ fn data_dir() -> Option<PathBuf> {
 fn save_picture(dir: PathBuf, picture: Picture) -> Result<String, String> {
     let png = Cx::encode_rgba_as_png(picture.width as u32, picture.height as u32, &picture.rgba)?;
     let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?;
-    let path = dir.join(format!("duck-eye-{}.png", since.as_millis()));
-    std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, png)).map_err(|e| e.to_string())?;
-    Ok(format!("Picture: {}", path.display()))
+    let name = format!("duck-eye-{}.png", since.as_millis());
+    // It shows somebody's home.
+    home::store::save_bytes(&dir, &name, &png)?;
+    Ok(format!("Picture: {}", dir.join(name).display()))
 }
 
 /// The pictures of a robot's link, for the screen.
@@ -442,6 +457,8 @@ pub struct App {
     /// The map of the room is drawn.
     #[rust(true)] maps: bool,
     #[rust] may: Freedom,
+    /// The session that the robot was in at the last look, or `None` while it was away.
+    #[rust] robot: Option<u32>,
     #[rust] home_events: Vec<HomeEvent>,
     #[rust] robot_mic: RobotMic,
     #[rust] frame: NextFrame,
@@ -467,7 +484,7 @@ impl App {
             Err(e) => self.own_notice = format!("The simulator cannot start: {e}"),
         }
         self.wake_ai(cx);
-        if let Some(host) = data_dir().and_then(|dir| std::fs::read_to_string(dir.join("last_host.txt")).ok()) {
+        if let Some(host) = data_dir().and_then(|dir| std::fs::read_to_string(dir.join(LAST_HOST)).ok()) {
             self.ui.widget(cx, ids!(host)).set_text(cx, host.trim());
         }
     }
@@ -550,12 +567,13 @@ impl App {
     /// Takes the newest state of the duck shown. Call it before [`Self::run_ai`]: a link goes down and
     /// comes back by itself, and what the model was asked before that counts no more.
     fn follow_duck(&mut self) {
-        let session = self.link.as_mut().map(|link| *link.latest()).filter(|robot| robot.connected).map(|robot| robot.session);
-        if self.may.follow(session) && self.source == DuckSource::LiveLink {
+        let [robot, shown] = look_at_ducks(self.source, self.sim.as_mut(), self.link.as_mut());
+        self.robot = robot.filter(|robot| robot.connected).map(|robot| robot.session);
+        if self.may.follow(self.robot) && self.source == DuckSource::LiveLink {
             self.ai.companion.idle = self.may.idle[self.source as usize];
             self.ai.stop_walking();
         }
-        match self.worker().map(|worker| *worker.latest()).filter(|snapshot| snapshot.step > 0) {
+        match shown.filter(|snapshot| snapshot.step > 0) {
             // Without a link, or before its thread has published, a standing duck is shown, not what the
             // duck before it last did.
             None => {
@@ -661,12 +679,10 @@ impl App {
 
     /// Hands over what the robot is to say with its own loudspeaker.
     fn speak_on_robot(&mut self) {
+        self.ai.cover_own_voice(self.link.as_ref().is_some_and(Worker::is_speaking));
         let mouth = &mut self.ai.mouth;
         let (hushes, pcm) = (std::mem::take(&mut mouth.hushes_robot), std::mem::take(&mut mouth.for_robot));
         let Some(link) = &mut self.link else { return };
-        if link.is_speaking() || !pcm.is_empty() {
-            self.ai.ears.deafen_robot(ROBOT_LATE);
-        }
         if hushes {
             link.hush_speaker();
         }
@@ -907,7 +923,9 @@ impl App {
             return;
         }
         if let Some(dir) = data_dir() {
-            let _ = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(dir.join("last_host.txt"), &host));
+            if let Err(why) = home::store::save(&dir, LAST_HOST, &host) {
+                log!("duck: the robot's address is not kept: {why}");
+            }
         }
         self.disconnect(cx);
         self.own_notice.clear();
@@ -1024,8 +1042,8 @@ impl App {
         self.frame = cx.new_next_frame();
         self.follow_duck();
         // Before the model looks through the eye.
-        let (live, session) = self.link.as_mut().map_or((false, 0), |link| (link.latest().connected, link.latest().session));
-        let look = self.eye.as_mut().map_or(Look::Goes, |eye| eye.look(live.then_some(session)));
+        let robot = self.robot;
+        let look = self.eye.as_mut().map_or(Look::Goes, |eye| eye.look(robot));
         match &look {
             Look::New(picture) if self.source == DuckSource::LiveLink => {
                 self.ai.sight = Some(picture.clone());
@@ -1054,10 +1072,10 @@ impl App {
             worker.flush();
         }
         while let Some(feed) = self.link.as_mut().and_then(Worker::take_feed) {
-            match feed {
-                Feed::Mic { pcm, channels } if live => {
+            match (feed, robot) {
+                (Feed::Mic { pcm, channels, at }, Some(session)) => {
                     if self.source == DuckSource::LiveLink {
-                        self.ai.ears.feed_robot_pcm(&pcm, channels);
+                        self.ai.ears.feed_robot_pcm(&pcm, channels, at);
                     }
                     let pcm = types::mono(pcm, channels);
                     self.robot_mic.hear(&pcm, session, self.clock.elapsed().as_secs_f64());
@@ -1493,6 +1511,32 @@ mod tests {
         for command in [stick(0.), UiCmd::Head([0.1; 4]).scoped(3), UiCmd::Beak(1.), UiCmd::Flashlight([9; 3]), UiCmd::Quack, UiCmd::Relax] {
             assert!(!leaves_desk(command), "{command:?}");
         }
+    }
+
+    #[test]
+    fn what_was_allowed_in_one_session_moves_nothing_in_the_next_however_soon_that_comes() {
+        let (mut worker, mut ends) = daemon::channels(DuckSource::LiveLink);
+        let robot = |step, session| DuckSnapshot { step, session, connected: true, ..DuckSnapshot::new(DuckSource::LiveLink) };
+        let here = DuckSource::LiveLink as usize;
+        let mut may = Freedom::default();
+        let mut frame = |may: &mut Freedom, comes: Option<DuckSnapshot>| {
+            let [robot, shown] = look_at_ducks(DuckSource::LiveLink, None, Some(&mut worker));
+            // It is back in a new session in the middle of the frame.
+            comes.into_iter().for_each(|robot| ends.snapshots.publish(robot));
+            may.follow(robot.filter(|robot| robot.connected).map(|robot| robot.session));
+            let command = UiCmd::Skill(SkillRequest::Roulade).scoped(shown.unwrap().session);
+            // The session it is for, if it may leave the desk at all.
+            (may.idle[here] != Idle::HeadOnly && may.goes[here]).then(|| match command {
+                UiCmd::Scoped(session, _) => session,
+                other => panic!("{other:?}"),
+            })
+        };
+        assert_eq!(frame(&mut may, Some(robot(1, 1))), None);
+        assert_eq!(frame(&mut may, None), None);
+        (may.goes[here], may.idle[here]) = (true, Idle::Full);
+        // The link refuses what is for the session before.
+        assert_eq!((frame(&mut may, Some(robot(2, 2))), frame(&mut may, None)), (Some(1), None));
+        assert_eq!((may.goes[here], may.idle[here], may.session), (false, Idle::HeadOnly, Some(2)));
     }
 
     #[test]

@@ -57,9 +57,8 @@ pub fn spec() -> ToolSpec {
 /// The most digits that a run of them may have: a year or a distance passes, a telephone number does not.
 const MOST_DIGITS: usize = 6;
 
-/// What may stand between the digits of one number, as people write and as an engine hears them.
-fn joins_digits(c: char) -> bool {
-    c.is_whitespace() || c.is_control() || matches!(c, '-' | '\u{2010}'..='\u{2015}' | '.' | ',' | '/' | '(' | ')' | '+' | ':' | '_')
+fn has_too_many_digits(text: &str) -> bool {
+    text.chars().filter(|c| c.is_numeric()).count() > MOST_DIGITS
 }
 
 /// Whether the text has four numbers up to 255 with dots between them.
@@ -71,24 +70,18 @@ fn has_dotted_quad(text: &str) -> bool {
 }
 
 /// Puts "something" in the place of every number that somebody could be reached or found by, however it is
-/// broken into groups.
+/// broken into groups: whatever is no letter may stand between the digits of one number.
 fn without_numbers(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(from) = rest.find(|c: char| c.is_ascii_digit()) {
+    while let Some(from) = rest.find(char::is_numeric) {
         let run = &rest[from..];
         // It ends with its last digit; what joined it to nothing more stays.
-        let (mut end, mut digits) = (0, 0);
-        for (at, c) in run.char_indices() {
-            if c.is_ascii_digit() {
-                (end, digits) = (at + 1, digits + 1);
-            } else if !joins_digits(c) {
-                break;
-            }
-        }
+        let reach = run.find(char::is_alphabetic).unwrap_or(run.len());
+        let end = run[..reach].char_indices().rfind(|(_, c)| c.is_numeric()).map_or(reach, |(at, c)| at + c.len_utf8());
         out.push_str(&rest[..from]);
         let number = &run[..end];
-        if digits > MOST_DIGITS || has_dotted_quad(number) { out.push_str(" something ") } else { out.push_str(number) }
+        if has_too_many_digits(number) || has_dotted_quad(number) { out.push_str(" something ") } else { out.push_str(number) }
         rest = &run[end..];
     }
     out + rest
@@ -97,15 +90,10 @@ fn without_numbers(text: &str) -> String {
 /// The question as it may leave the house: nobody's name, no address, no number that somebody could be reached
 /// or found by. `names` are those the duck knows.
 pub fn clean<'a>(question: &str, names: impl IntoIterator<Item = &'a str>) -> String {
-    let is_dash = |c: char| c == '-' || ('\u{2010}'..='\u{2015}').contains(&c);
-    let parts: Vec<String> = names.into_iter().flat_map(|name| name.split(|c: char| c.is_whitespace() || is_dash(c))).filter(|part| part.chars().count() > 1).map(str::to_lowercase).collect();
-    let is_part = |word: &str| {
-        let core = word.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
-        let core = core.strip_suffix("'s").or(core.strip_suffix("’s")).unwrap_or(&core);
-        parts.iter().any(|part| part == core)
-    };
-    // "Anna-Lena" is Anna Lena, and "Mia-like" still names Mia.
-    let is_named = |word: &str| word.split(is_dash).any(is_part);
+    // "Anna-Lena" is Anna Lena, "Mia/Noah" are two, and "Alice's" still names Alice.
+    let between = |c: char| !c.is_alphanumeric();
+    let parts: Vec<String> = names.into_iter().flat_map(|name| name.split(between)).filter(|part| part.chars().count() > 1).map(str::to_lowercase).collect();
+    let is_named = |word: &str| word.split(between).map(str::to_lowercase).any(|core| parts.contains(&core));
     let is_address = |word: &str| word.contains('@') || word.contains("://") || word.to_ascii_lowercase().starts_with("www.");
     // Addresses go first, whole: their digits are no number of their own.
     let words = question.split(|c: char| c.is_whitespace() || c.is_control()).map(|word| if is_address(word) { "something" } else { word });
@@ -116,6 +104,9 @@ pub fn clean<'a>(question: &str, names: impl IntoIterator<Item = &'a str>) -> St
             // Two parts of one name are one friend.
             if out.ends_with("a friend") { continue }
             "a friend"
+        } else if has_too_many_digits(word) {
+            // Letters between them, as in the number of a bank account.
+            "something"
         } else {
             word
         };
@@ -175,6 +166,12 @@ mod tests {
             ("Is 192.0.2.7 near http://192.0.2.7:80/x?", "Is something near something"),
             ("Anna-Lena's dog and Lena\u{2013}Anna", "a friend dog and a friend"),
             ("Was it hot in 1914, and 1 2 3 years later?", "Was it hot in 1914, and 1 2 3 years later?"),
+            ("Are Alice/Jo, \"Anna\", jo_lena and (Alice)\u{b7}x friends?", "Are a friend and a friend friends?"),
+            ("Who is Alice\u{b7}Jo or Lena.Anna or jo's", "Who is a friend or a friend or a friend"),
+            ("Call 555\u{b7}010\u{b7}0200 or 555/010/0200 or 555.010.0200 or 555\u{2011}010\u{2011}0200 now", "Call something or something or something or something now"),
+            ("Call 555 \u{2022} 010 | 0200 or 555*010#0200 or \"555\" '010' ~0200 now", "Call something or something or \" something now"),
+            ("Is AB12CD34EF56GH7 mine, and is R2D2 or a 747-400 yours?", "Is something mine, and is R2D2 or a 747-400 yours?"),
+            ("Call \u{665}\u{665}\u{665}\u{660}\u{661}\u{660}\u{660}\u{662} now", "Call something now"),
             ("What is\n\u{7}www.example.org  for?", "What is something for?"),
         ] {
             assert_eq!(clean(question, names).trim_end_matches('?'), cleaned.trim_end_matches('?'), "{question}");

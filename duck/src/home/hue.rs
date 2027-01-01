@@ -309,7 +309,8 @@ impl HomeBackend for PhilipsHueBackend {
         Some(LOOK_EVERY)
     }
 
-    /// Lights that all become the same and are one group are switched with one request, at one moment.
+    /// Lights that all become the same and are one group are switched with one request, at one moment. Where that
+    /// fails, and for all others, each is told by itself: one that does not obey leaves no other one as it was.
     fn apply(&mut self, wants: &[Want], _: &mut Vec<HomeEvent>) -> Result<(), String> {
         let kind = |id: &str| self.devices.iter().find(|device| device.id == id).map(|device| device.kind);
         let Some(first) = wants.first() else { return Ok(()) };
@@ -317,19 +318,27 @@ impl HomeBackend for PhilipsHueBackend {
         let mut ids: Vec<_> = wants.iter().map(|want| want.id.clone()).collect();
         ids.sort();
         let group = self.groups.iter().find(|group| wants.len() > 1 && group.lights == ids && wants.iter().all(is_alike));
-        if let Some(group) = group {
-            self.ask("PUT", &group.path, &self.told(first, kind(&first.id).unwrap_or(DeviceKind::Switch)))?;
-        }
-        let by_one = group.is_none();
+        let by_one = group.is_none_or(|group| self.ask("PUT", &group.path, &self.told(first, kind(&first.id).unwrap_or(DeviceKind::Switch))).is_err());
+        let mut failed: Vec<(String, String)> = Vec::new();
         for want in wants {
             // One that is gone meanwhile.
             let Some(i) = self.devices.iter().position(|device| device.id == want.id) else { continue };
             if by_one {
-                self.ask("PUT", &format!("lights/{}/state", want.id.trim_start_matches("hue:")), &self.told(want, self.devices[i].kind))?;
+                let told = self.ask("PUT", &format!("lights/{}/state", want.id.trim_start_matches("hue:")), &self.told(want, self.devices[i].kind));
+                if let Err(why) = told {
+                    match failed.iter_mut().find(|(_, known)| *known == why) {
+                        Some((names, _)) => *names += &format!(", {}", self.devices[i].name),
+                        None => failed.push((self.devices[i].name.clone(), why)),
+                    }
+                    continue;
+                }
             }
             want.put(&mut self.devices[i]);
         }
-        Ok(())
+        if failed.is_empty() {
+            return Ok(());
+        }
+        Err(failed.into_iter().map(|(names, why)| format!("{names}: {why}")).collect::<Vec<_>>().join(" "))
     }
 
     fn devices(&self) -> &[HomeDevice] {
@@ -455,6 +464,26 @@ mod tests {
             r#"PUT /api/a-secret-key/lights/2/state {"on":true,"bri":254,"ct":153}"#,
         ]);
         assert!(hue.devices[1].is_on && !hue.devices[2].is_on);
+    }
+
+    #[test]
+    fn one_light_that_does_not_obey_leaves_no_other_one_on() {
+        let (done, away) = (|| ok(r#"[{"success":{}}]"#), || ok(r#"[{"error":{"type":201,"address":"","description":"device is set to off"}}]"#));
+        // Two that are no group, then a group that fails and with it one of its lights, then all of them fail.
+        let (at, asked) = bridge(vec![ok(LIGHTS), ok(GROUPS), away(), done(), away(), done(), away(), away(), away()]);
+        let mut hue = paired("hue-fails", at);
+        hue.refresh().unwrap();
+        let off = |ids: &[&str]| ids.iter().map(|id| want(id, false, None, None)).collect::<Vec<_>>();
+        let (on, mut out) = (|hue: &PhilipsHueBackend| [0, 1, 2].map(|i| hue.devices[i].is_on), Vec::new());
+        let why = hue.apply(&off(&["hue:1", "hue:7"]), &mut out).unwrap_err();
+        assert!(why.contains("Desk lamp") && why.contains("device is set to off") && !why.contains("Plug"), "{why}");
+        assert_eq!((on(&hue), asked.lock().unwrap()[2..].to_vec()), ([true, false, false], ["1", "7"].map(|id| format!(r#"PUT /api/a-secret-key/lights/{id}/state {{"on":false}}"#)).to_vec()));
+        (hue.devices[1].is_on, hue.devices[2].is_on) = (true, true);
+        let why = hue.apply(&off(&["hue:2", "hue:1"]), &mut out).unwrap_err();
+        assert!(!why.contains("Ceiling") && why.contains("Desk lamp"), "{why}");
+        assert_eq!((on(&hue), asked.lock().unwrap().len()), ([true, false, true], 7));
+        let why = hue.apply(&off(&["hue:7", "hue:1"]), &mut out).unwrap_err();
+        assert_eq!((why.matches("device is set to off").count(), why.contains("Plug, Desk lamp")), (1, true), "{why}");
     }
 
     #[test]

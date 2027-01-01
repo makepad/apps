@@ -104,6 +104,13 @@ impl Talk {
         self.person.as_ref().filter(|(_, at)| self.at - at < STAYS).map(|(name, _)| name.as_str())
     }
 
+    /// Forgets the face and the voice of somebody who has not told their name in time. Call it before anything
+    /// gives them more time: whoever talks now may be somebody else.
+    pub(super) fn drop_late_stranger(&mut self) {
+        let at = self.at;
+        self.stranger.take_if(|stranger| at >= stranger.until);
+    }
+
     /// Another duck is shown: nobody has talked to that one.
     pub(super) fn part(&mut self) {
         *self = Self { at: self.at, lookup: self.lookup, forgotten: self.forgotten, ..Self::default() };
@@ -133,6 +140,7 @@ impl Brain {
 
     /// Does what was understood, or hands it to the model.
     pub(super) fn obey(&mut self, heard: Heard, text: &str, look: bool, clip: Clip, voice: Option<&mut Voice>) -> bool {
+        self.talk.drop_late_stranger();
         let walked = self.end_turn(voice) | (halt(text) != Halt::No && self.stop_moving());
         self.log.add(Who::Operator, text);
         (self.talk.is_engaged, self.talk.awake_until) = (true, self.talk.at + AFTER_WAKE);
@@ -433,7 +441,7 @@ impl Brain {
         }
         // In the simulator the person is whoever looks at it.
         let plays = matches!(self.companion.engine.playing(), Some(Play::ComeOver | Play::FollowMe));
-        let attends = plays || self.turn != Turn::None || self.talk.is_awake() || self.is_addressed() && (self.ears.hears() || self.ears.awaits());
+        let attends = plays || !self.turn.is_none() || self.talk.is_awake() || self.is_addressed() && (self.ears.hears() || self.ears.awaits());
         if let Some(at) = self.viewer.filter(|_| now.duck.source == DuckSource::Sim && attends) {
             self.companion.person = Some(Sighting { at, age_s: 0. });
         }
@@ -482,7 +490,7 @@ impl Brain {
             None => {}
         }
         self.look_for_faces(at);
-        let is_busy = voice.is_speaking() || self.turn != Turn::None || self.ears.hears() || self.ears.awaits() || !self.talk.lookups.is_empty();
+        let is_busy = voice.is_speaking() || !self.turn.is_none() || self.ears.hears() || self.ears.awaits() || !self.talk.lookups.is_empty();
         if self.talk.is_engaged && is_busy {
             self.talk.awake_until = self.talk.awake_until.max(at + AFTER_SPEECH);
             if let Some(stranger) = self.talk.stranger.as_mut().filter(|_| voice.is_speaking()) {
@@ -559,7 +567,7 @@ impl Brain {
         let step = (sight.rgb.len() / 600).max(1);
         let (sum, count) = sight.rgb.iter().step_by(step).fold((0u32, 0u32), |(sum, count), v| (sum + u32::from(*v), count + 1));
         self.companion.dark = count > 0 && sum / count < 10;
-        if let Some(people) = self.people.as_mut().filter(|_| self.turn == Turn::None) {
+        if let Some(people) = self.people.as_mut().filter(|_| self.turn.is_none()) {
             people.watch(sight);
         }
     }
@@ -567,8 +575,12 @@ impl Brain {
     /// Somebody is in view: now and then it turns to them by itself.
     fn notice_faces(&mut self, faces: &[crate::people::Seen]) {
         let (Some(face), Some(sight)) = (faces.first(), &self.sight) else { return };
-        let is_calm = self.turn == Turn::None && self.companion.engine.playing().is_none() && self.room.as_ref().is_none_or(|room| !room.is_busy());
+        let is_calm = self.turn.is_none() && self.companion.engine.playing().is_none() && self.room.as_ref().is_none_or(|room| !room.is_busy());
         if !is_calm || self.talk.at - self.talk.glanced < GLANCES_EVERY || sight.height == 0 {
+            return;
+        }
+        // Somebody who talks is not left for somebody who is only there.
+        if self.companion.hears_voice(self.talk.at) {
             return;
         }
         self.talk.glanced = self.talk.at;
@@ -606,14 +618,16 @@ mod tests {
     use crate::ai::frontier::TOOL;
     use crate::ai::room::{Places, Room};
     use crate::ai::tools::stands_still;
-    use crate::ai::voice::Source;
+    use crate::ai::voice::{Direction, Source};
     use crate::home::HomeOrder;
     use crate::types::{DuckSnapshot, UiCmd};
     use crate::people::People;
     use crate::world::{World, WorldSnapshot};
     use makepad_ai_speech::voiceprint::VOICEPRINT_DIM;
     use std::cell::RefCell;
+    use crate::stream::video_router::StampedFrame;
     use std::rc::Rc;
+    use std::sync::Arc;
 
     /// One that may speak: what it wants to say is in its acts, and no engine is asked before the app does them.
     fn talker() -> (Brain, Script, DuckSnapshot, Voice) {
@@ -859,6 +873,49 @@ mod tests {
             brain.learn("Max".into(), Clip::default());
             assert_eq!(asked().contains(&"enroll Max".to_string()), enrolls, "{late} s later");
         }
+    }
+
+    #[test]
+    fn a_face_does_not_take_its_look_away_from_a_voice_that_it_has_just_heard() {
+        let (mut brain, _script, duck, _) = talker();
+        brain.sight = Some(Arc::new(StampedFrame { width: 640, height: 360, ..Default::default() }));
+        let face = [crate::people::Seen { place: [0.1, 0.2, 0.2, 0.4], name: None }];
+        let mut look = |at: f64, voice: Option<f32>| {
+            brain.talk.at = at;
+            if let Some(left) = voice {
+                brain.companion.hear_voice(Direction { left, is_onset: true }, &now(at, &duck));
+            }
+            brain.notice_faces(&face);
+            brain.talk.glanced == at
+        };
+        assert!(look(20., None), "nobody talks");
+        assert!(!look(40., Some(-0.7)) && !look(42., None) && !look(44., Some(0.4)) && !look(48., None));
+        assert!(look(50., None), "nobody has for a while");
+    }
+
+    #[test]
+    fn a_second_call_does_not_keep_a_stranger_for_whoever_comes_next() {
+        let (mut brain, _script, duck, mut voice) = talker();
+        let (people, mut asked) = People::detached();
+        brain.people = Some(people);
+        brain.tick(&now(0., &duck), &mut voice);
+        brain.know(Why::Wake { heard: None, until: 0. }, None, voice_of_somebody());
+        assert!(brain.talk.awaits_name());
+        // Nothing for longer than it waits. Then somebody calls it, and while it speaks they say who they are.
+        assert!(voice.speak_pcm(&[0.; 24_000]) > 0 && voice.is_speaking());
+        brain.tick(&now(NAME_WITHIN + 0.1, &duck), &mut voice);
+        assert!(brain.talk.stranger.is_none(), "not kept by its own voice");
+        brain.ask("Hey Elvis!", false, None);
+        brain.tick(&now(NAME_WITHIN + 0.2, &duck), &mut voice);
+        brain.ask("My name is Max", false, None);
+        brain.tick(&now(NAME_WITHIN + 0.3, &duck), &mut voice);
+        assert!(!asked().contains(&"enroll Max".to_string()));
+
+        // The same where the call comes before the next frame.
+        brain.await_name(voice_of_somebody());
+        brain.talk.at += NAME_WITHIN + 0.1;
+        brain.ask("Hey Elvis!", false, None);
+        assert!(brain.talk.stranger.is_none());
     }
 
     #[test]

@@ -298,12 +298,14 @@ impl Log {
 }
 
 /// How far the turn is.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default)]
 enum Turn {
     #[default]
     None,
     /// The question waits for its picture until then.
     Sees { question: String, until: Option<f64> },
+    /// The question waits until the model has ended the turn that it handed to the big brain, but no longer than that.
+    Waits { question: String, image: Option<ToolImage>, until: f64 },
     /// The model writes.
     Thinks,
     /// The big brain was asked, and the local model answers if it says nothing until then.
@@ -312,13 +314,19 @@ enum Turn {
     Acts,
 }
 
+impl Turn {
+    fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+}
+
 pub struct Brain {
     chat: Option<Box<dyn Chat>>,
     /// The question that the big brain has now. Each has a session of its own.
     big: Option<Box<dyn Chat>>,
     start_big: Box<dyn Fn(Provider, WakeHook) -> Box<dyn Chat>>,
     /// The model has handed its turn to the big brain and has not ended it yet. All that still counts of it is an
-    /// emergency stop.
+    /// emergency stop, whatever becomes of the big brain's answer and whoever speaks meanwhile.
     trails: bool,
     pub asks: Asks,
     /// Which of [`frontier::PROVIDERS`].
@@ -431,11 +439,24 @@ impl Brain {
         }
     }
 
-    /// Sends the question that waited.
+    /// Sends the question that waited for its picture.
     fn pose_question(&mut self, image: Option<ToolImage>) {
         let Turn::Sees { question, .. } = std::mem::take(&mut self.turn) else { return };
+        self.turn = Turn::Waits { question, image, until: self.talk.at + frontier::PATIENCE };
+        self.go_ahead();
+    }
+
+    /// Sends the question that waits, unless the model is still at the turn that it handed on.
+    fn go_ahead(&mut self) {
+        let Turn::Waits { until, .. } = self.turn else { return };
+        if self.trails && self.talk.at > until {
+            self.end_trail();
+        }
+        if self.trails {
+            return;
+        }
+        let Turn::Waits { question, image, .. } = std::mem::take(&mut self.turn) else { return };
         let question = self.with_notes(question);
-        self.end_trail();
         let chat = self.chat.get_or_insert_with(|| start_chat(&self.wake, self.skip_preferred));
         if let Some(Err(why)) = image.map(|image| chat.attach(image)) {
             self.log.add(Who::Note, format!("Without a picture: {why}"));
@@ -483,6 +504,7 @@ impl Brain {
     /// Ends the turn, the game, all movements for them and the speech. Returns whether the duck was
     /// walking for it.
     pub fn cancel(&mut self, voice: Option<&mut Voice>) -> bool {
+        self.end_trail();
         self.end_turn(voice) | self.stop_moving()
     }
 
@@ -508,11 +530,13 @@ impl Brain {
         walked
     }
 
+    /// Ends the turn. One that the model handed on goes on behind it, as an emergency stop may still be in it.
     fn end_turn(&mut self, voice: Option<&mut Voice>) -> bool {
-        self.end_trail();
         let asked = if matches!(self.turn, Turn::Ponders { .. }) { &self.big } else { &self.chat };
-        if let Some(chat) = asked.as_ref().filter(|_| self.turn != Turn::None) {
-            chat.stop();
+        if let Some(chat) = asked.as_ref().filter(|_| !self.turn.is_none()) {
+            if matches!(self.turn, Turn::Ponders { .. }) || !self.trails {
+                chat.stop();
+            }
             self.log.add(Who::Note, "Interrupted.");
         }
         self.big = None;
@@ -529,7 +553,7 @@ impl Brain {
         self.runner.clear() | walked
     }
 
-    /// The model that handed on its turn need not end it any more.
+    /// The turn that the model handed on is over, or nobody waits for its end any more.
     fn end_trail(&mut self) {
         if let (true, Some(chat)) = (std::mem::take(&mut self.trails), &self.chat) {
             chat.stop();
@@ -603,7 +627,7 @@ impl Brain {
 
     /// Whether there is something to interrupt: a turn, or a game that goes on without one.
     pub fn is_busy(&self) -> bool {
-        self.turn != Turn::None || self.companion.engine.playing().is_some() || self.room.as_ref().is_some_and(Room::is_busy)
+        !self.turn.is_none() || self.companion.engine.playing().is_some() || self.room.as_ref().is_some_and(Room::is_busy)
     }
 
     /// Speaks whole sentences as they come; `all` also what has no end yet. The first words of an answer do not
@@ -659,6 +683,14 @@ impl Brain {
                 self.fail("The conversation is full; the next question starts a new one.".into());
                 (self.chat, self.ever_replied) = (None, false);
             }
+        }
+    }
+
+    /// The robot's microphones hear what the duck says, also where only this computer says it. Call it in each frame
+    /// before they are listened to. `robot_speaks`: the robot itself is still saying something.
+    pub fn cover_own_voice(&mut self, robot_speaks: bool) {
+        if self.mouth.take_began() || robot_speaks || !self.mouth.for_robot.is_empty() {
+            self.ears.deafen_robot(voice::ROBOT_LATE);
         }
     }
 
@@ -722,21 +754,25 @@ impl Brain {
         }
         self.was_stopped = now.stopped;
         self.talk.at = now.at;
+        self.talk.drop_late_stranger();
         self.look_at_room(now);
         let events = self.chat.as_ref().map(|chat| chat.poll()).unwrap_or_default();
         // A stop among the calls comes before all of them, wherever it is, and nothing after it.
         if events.iter().any(|event| matches!(event, ChatEvent::ToolCall { name, .. } if name == tools::EMERGENCY_STOP)) {
             self.log.add(Who::Tool, tools::EMERGENCY_STOP);
+            self.end_trail();
             self.acts.clear();
             return self.acts.push(Act::EmergencyStop);
         }
         for event in events {
-            if !matches!(self.turn, Turn::Ponders { .. }) {
+            if !self.trails {
                 self.hear_model(event, now);
             } else if matches!(event, ChatEvent::TurnDone { .. } | ChatEvent::Failed(_) | ChatEvent::ContextFull) {
                 self.end_trail();
+                break;
             }
         }
+        self.go_ahead();
         self.hear_big();
         if let Some((id, done)) = self.encoding.as_mut().and_then(|(id, task)| Some((*id, task.try_take()?))) {
             self.encoding = None;
@@ -781,7 +817,7 @@ impl Brain {
         for number in self.room.as_mut().map(Room::take_displaced).unwrap_or_default() {
             self.runner.answer(number, tools::failed("walk", "it was sent elsewhere"));
         }
-        if self.turn == Turn::Acts {
+        if matches!(self.turn, Turn::Acts) {
             if let (Some(replies), Some(chat)) = (self.runner.take_replies(), &self.chat) {
                 for (reply, is_error) in &replies {
                     self.log.add(Who::Tool, format!("{} {reply}", if *is_error { "✗" } else { "✓" }));
@@ -808,7 +844,7 @@ impl Brain {
     fn live(&mut self, now: &Now, voice: &Voice) {
         let around = Around {
             listening: self.is_addressed() && self.ears.hears(),
-            thinking: self.turn != Turn::None || self.is_addressed() && self.ears.awaits(),
+            thinking: !self.turn.is_none() || self.is_addressed() && self.ears.awaits(),
             speech: voice.is_speaking().then(|| f32::from_bits(voice.level.load(Ordering::Relaxed))),
             ponders: matches!(self.turn, Turn::Ponders { .. }),
             shown: matches!(self.turn, Turn::Sees { .. }) || self.runner.looks(),
@@ -853,7 +889,7 @@ impl Brain {
             _ if self.ears.awaits() => "Understanding…",
             (_, Mic::Held) => "Listening: let go when you are done",
             (Turn::Sees { .. }, _) => "Looking…",
-            (Turn::Thinks, _) => "Thinking…",
+            (Turn::Thinks | Turn::Waits { .. }, _) => "Thinking…",
             (Turn::Ponders { .. }, _) => "Asking the big brain…",
             (Turn::Acts, _) => "Acting…",
             (Turn::None, Mic::Open) if self.talk.awaits_name() => "Listening for your name",
@@ -1142,6 +1178,80 @@ mod tests {
             assert_eq!(brain.acts, [Act::EmergencyStop]);
             assert!(big.told().is_empty());
         }
+    }
+
+    /// The model hands a question on and has not ended that turn; the big brain has then ended so.
+    fn handed_on(ends: [ChatEvent; 2]) -> (Brain, Script, DuckSnapshot, Voice) {
+        let (mut brain, script, duck, mut voice) = brain();
+        let big = Script::default();
+        let asked = big.clone();
+        brain.start_big = Box::new(move |_, _| Box::new(asked.clone()));
+        brain.ask("Careful!", false, None);
+        script.says([call(frontier::TOOL, &[("question", "Why is the sky blue?")])]);
+        brain.tick(&now(0., &duck), &mut voice);
+        assert!(brain.trails && big.told().len() == 1 && script.told().len() == 1);
+        big.says(ends);
+        brain.tick(&now(0.1, &duck), &mut voice);
+        assert!(brain.trails && brain.big.is_none());
+        brain.acts.clear();
+        (brain, script, duck, voice)
+    }
+
+    fn walk() -> ChatEvent {
+        call("walk", &[("vx", "0.2"), ("duration_s", "1")])
+    }
+
+    fn is_walk(act: &Act) -> bool {
+        matches!(act, Act::Send(command) if matches!(command.unscoped(), UiCmd::Drive(stick) if stick.speeds != [0.; 3]))
+    }
+
+    #[test]
+    fn a_late_stop_is_obeyed_though_the_big_brain_has_failed_early() {
+        let (mut brain, script, duck, mut voice) = handed_on([ChatEvent::Failed("nobody is logged in".into()), done(0)]);
+        // The question is the local model's again, which is asked only when it has ended the old turn.
+        assert!(script.told().is_empty() && brain.is_busy());
+        script.says([walk(), ChatEvent::Delta("Hm.".into())]);
+        brain.tick(&now(0.2, &duck), &mut voice);
+        assert!(!brain.acts.iter().any(is_walk) && brain.unspoken.is_empty() && script.told().is_empty());
+        script.says([walk(), call("emergency_stop", &[]), done(3)]);
+        brain.tick(&now(0.3, &duck), &mut voice);
+        assert_eq!(brain.acts, [Act::EmergencyStop]);
+
+        // Without a stop in it the question follows its end, and is answered as ever.
+        let (mut brain, script, duck, mut voice) = handed_on([ChatEvent::Failed("nobody is logged in".into()), done(0)]);
+        script.says([walk(), done(2)]);
+        brain.tick(&now(0.2, &duck), &mut voice);
+        assert_eq!(script.told(), [Told::Stop, Told::Ask("Why is the sky blue?".into())]);
+        script.says([walk(), done(1)]);
+        brain.tick(&now(0.3, &duck), &mut voice);
+        brain.tick(&now(0.4, &duck), &mut voice);
+        assert!(brain.acts.iter().any(is_walk), "{:?}", brain.acts);
+    }
+
+    #[test]
+    fn a_late_stop_is_obeyed_though_the_big_brain_has_answered_early() {
+        let answers = || [ChatEvent::Delta("Blue light bounces.".into()), done(0)];
+        let (mut brain, script, duck, mut voice) = handed_on(answers());
+        assert!(!brain.is_busy());
+        script.says([walk(), call("run_skill", &[("skill", "kick_left")])]);
+        for at in [0.2, 0.3] {
+            brain.tick(&now(at, &duck), &mut voice);
+            assert!(!brain.acts.iter().any(|act| is_walk(act) || matches!(act, Act::Send(command) if matches!(command.unscoped(), UiCmd::Skill(_)))), "{:?}", brain.acts);
+        }
+        // Nor does the next question hide it, or let what it still wants pass for its answer.
+        brain.ask("And the sea?", false, None);
+        script.says([walk()]);
+        brain.tick(&now(0.4, &duck), &mut voice);
+        assert!(!brain.acts.iter().any(is_walk) && script.told().is_empty() && brain.is_busy());
+        script.says([call("emergency_stop", &[]), done(4)]);
+        brain.tick(&now(0.5, &duck), &mut voice);
+        assert_eq!(brain.acts, [Act::EmergencyStop]);
+
+        // One that never ends its turn does not hold up the next question forever.
+        let (mut brain, script, duck, mut voice) = handed_on(answers());
+        brain.ask("And the sea?", false, None);
+        brain.tick(&now(0.2 + frontier::PATIENCE, &duck), &mut voice);
+        assert!(matches!(&script.told()[..], [Told::Stop, Told::Ask(text)] if text.starts_with("And the sea?")));
     }
 
     #[test]

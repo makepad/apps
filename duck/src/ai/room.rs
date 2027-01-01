@@ -210,8 +210,10 @@ pub struct Room {
     /// The answers of walks that another one has replaced: the model still waits for them.
     displaced: Vec<usize>,
     orders: Vec<Order>,
-    /// The newest of it, for this frame.
+    /// The newest of it, for this frame, and when that is. Of a map that is over nothing is kept: until the new one
+    /// has the duck's place in it, this is of no duck and no time.
     now: WorldSnapshot,
+    at: f64,
     /// Whose map it is: which duck, and in which session.
     of: (DuckSource, u32),
     /// Where the duck was last sent, in the map's frame.
@@ -249,7 +251,7 @@ impl Shift {
 
 impl Room {
     pub fn new(world: World, places: Places) -> Self {
-        Self { world, tools: WorldTools::default(), places, asker: None, displaced: Vec::new(), orders: Vec::new(), now: WorldSnapshot::default(), of: (DuckSource::Sim, 0), goal: None, seen: f64::NEG_INFINITY, is_held: false }
+        Self { world, tools: WorldTools::default(), places, asker: None, displaced: Vec::new(), orders: Vec::new(), now: WorldSnapshot::default(), at: 0., of: (DuckSource::Sim, 0), goal: None, seen: f64::NEG_INFINITY, is_held: false }
     }
 
     pub fn config() -> WorldConfig {
@@ -276,13 +278,15 @@ impl Room {
                 self.world.sense(Sensed::of(duck, self.world.robot(), at));
             }
         }
-        self.now = *self.world.latest();
+        self.at = at;
+        self.now = Some(*self.world.latest()).filter(|now| now.reset_gen == self.world.robot()).unwrap_or_default();
     }
 
     /// Another robot is linked, or this one is carried somewhere: the map begins anew where it then stands.
     pub fn change_robot(&mut self) {
         self.places.doubt();
         self.world.order(Order::StartOver);
+        self.now = WorldSnapshot::default();
     }
 
     /// Shows it a picture that has just come from the duck, which is like that.
@@ -374,7 +378,7 @@ impl Room {
 
     /// Names the place where the duck stands.
     pub fn save_place(&mut self, name: &str, duck: &DuckSnapshot) -> Result<String, String> {
-        if self.is_held || !self.now.at.is_finite() || (self.now.source, self.now.session) != (duck.source, duck.session) {
+        if self.is_held || !self.is_of(duck, self.at) {
             return Err("the duck does not know yet where it is".into());
         }
         self.places.set(name, self.now.stance.at, duck.source)
@@ -599,10 +603,28 @@ mod tests {
         assert_eq!(orders(), [Order::StartOver], "once");
         assert!(!is_sure(&room) && room.save_place("desk", &duck).is_err());
         duck.picked_up = false;
+        // Put down, the newest that is told is still of the old map, also where the world goes on telling it; then the
+        // new map begins, and does not know yet where in it the duck stands.
+        let told = WorldSnapshot { at: 1.2, source: DuckSource::LiveLink, session: 1, ..WorldSnapshot::default() };
+        let stale = [None, Some(told), Some(WorldSnapshot { reset_gen: 1, ..WorldSnapshot::default() }), Some(WorldSnapshot { reset_gen: 1, at: 0.5, ..told })];
+        let mut acts = Vec::new();
+        for (i, tells_it) in stale.into_iter().enumerate() {
+            tells_it.into_iter().for_each(|told| tells.publish(told));
+            room.sense(&duck, 1.2);
+            let now = Now { at: 1.2, duck: &duck, stopped: false, paused: false, hands: false, sees: true, mute: None, docked: false };
+            assert!(room.save_place("desk", &duck).is_err() && !is_sure(&room), "{i}: it was put down somewhere else");
+            assert!(room.go_to("desk", &now, &mut acts).is_err() && room.go_to_floor([0.5, 0.], &now, &mut acts).is_err(), "{i}");
+            let calls: [(&str, Vec<(String, String)>); 2] = [("save_place", vec![("name".into(), "desk".into())]), ("scan_surroundings", vec![])];
+            assert!(calls.iter().all(|(name, args)| room.call(1, name, args, &now, &mut acts).is_some_and(|(_, is_error)| is_error)), "{i}");
+            assert!(orders().is_empty() && acts.is_empty() && !room.is_busy(), "{i}: {acts:?}");
+        }
+        tells.publish(WorldSnapshot { reset_gen: 1, stance: crate::world::Stance { at: [0.3, 0.1], ..told.stance }, ..told });
         room.sense(&duck, 1.2);
-        assert!(orders().is_empty() && !is_sure(&room), "it was put down somewhere else");
         room.save_place("desk", &duck).unwrap();
-        assert!(is_sure(&room));
+        assert!(is_sure(&room) && room.places.find("desk", DuckSource::LiveLink).unwrap().at == [0.3, 0.1]);
+        let now = Now { at: 1.2, duck: &duck, stopped: false, paused: false, hands: false, sees: true, mute: None, docked: false };
+        room.go_to("desk", &now, &mut acts).unwrap();
+        assert!(matches!(orders()[..], [Order::Begin(_, Errand::GoToPoint([0.3, 0.1]))]) && room.is_busy());
     }
 
     #[test]

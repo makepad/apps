@@ -2,8 +2,10 @@
 //!
 //! It runs on the robot and asks the robot's own `robotctl` for everything, which talks to the
 //! daemons' sockets: the robot's fall guard, limits and policies stay in charge. What `robotctl` has
-//! no command for (driving, the head, the body's pose, the beak) is answered with
-//! `Refused`, and nothing is guessed at a walking robot. The depth sensor's stream has no documented
+//! no command for (driving, the joints of the head, the body's pose, the beak) is answered with
+//! `Refused`, and nothing is guessed at a walking robot. So a head that follows whoever talks needs MakepadOS on
+//! the robot, which takes `Head` itself. `robotctl robot look` points the camera at a place before the torso: a
+//! whole command for each look, and no pose of the head, so it does not stand in for that. The depth sensor's stream has no documented
 //! form either and is not sent.
 //!
 //! The camera is only had as single raw pictures of 1.8 MB. On the robot they are made into small JPEG

@@ -32,6 +32,8 @@ const LEAN_MOST: f32 = 0.45;
 const LINGERS_S: f32 = 12.;
 /// How long it looks towards somebody whom it heard or saw once, s.
 const HINT_S: f32 = 5.;
+/// Somebody in view is the one who was heard if they are this close to where that was, rad.
+const THEIR_RAD: f32 = 0.15;
 /// It dozes when nothing has happened for this long, s, and sooner in the dark.
 const DOZES_S: f32 = 240.;
 const DOZES_DARK_S: f32 = 30.;
@@ -407,8 +409,8 @@ impl CompanionEngine {
             (_, Some(ball)) if self.ball_rolls_s > 0. && !attends => Some(ball),
             (person, _) => {
                 let Some(hint) = i.hint.filter(|hint| hint.age_s < HINT_S) else { return person };
-                // The person who is followed may not be the one who calls.
-                let is_them = i.person.is_some_and(|seen| seen.age_s < 1. && wrap(i.to(seen.at).1 - i.to(hint.at).1).abs() < 0.6);
+                // Whoever is in view may not be the one who calls, however close they sit: only right there is it them.
+                let is_them = i.person.is_some_and(|seen| seen.age_s < 1. && wrap(i.to(seen.at).1 - i.to(hint.at).1).abs() < THEIR_RAD);
                 if is_them { person } else { Some(hint.at) }
             }
         }

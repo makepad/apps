@@ -766,6 +766,8 @@ fn an_answer_counts_for_its_own_room_and_its_own_scale() {
     let old = life.engine.map.voxels.clock();
     // Another robot whose session has the same number: only the order tells.
     life.engine.order(Order::StartOver);
+    let empty = life.engine.snapshot();
+    assert_eq!((empty.reset_gen, empty.at), (1, f64::NEG_INFINITY), "it knows of the order, and of no place yet");
     let other = Sensed { at: 1.1, ranged: None, robot: 1, ..sensed };
     life.engine.sense(&other);
     // What the first one still sent comes after the first word of the second: a picture, and where it stood.
@@ -773,6 +775,7 @@ fn an_answer_counts_for_its_own_room_and_its_own_scale() {
     life.engine.sense(&Sensed { at: 1.05, stance: Stance { at: [5.; 2], ..sensed.stance }, ..sensed });
     life.engine.tick(1.1, &mut jobs);
     assert!(jobs.is_empty() && life.map().stance == other.stance);
+    assert_eq!((life.engine.snapshot().reset_gen, life.engine.snapshot().at), (1, 1.1));
     let sensed = other;
     life.engine.learn(late);
     assert_eq!((life.map().voxels.occupied(), life.map().keyframes.len()), (0, 0));

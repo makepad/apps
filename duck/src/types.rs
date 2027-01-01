@@ -411,7 +411,8 @@ impl Stick {
 /// What a worker hands over besides snapshots.
 pub enum Feed {
     /// What the robot's microphones hear at 16 kHz; two channels in turns, the left one first.
-    Mic { pcm: Vec<i16>, channels: u8 },
+    /// `at` is when it came here, however late it is looked at.
+    Mic { pcm: Vec<i16>, channels: u8, at: Instant },
 }
 
 /// The mean of the channels.

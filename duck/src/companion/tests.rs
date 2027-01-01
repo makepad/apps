@@ -305,6 +305,19 @@ fn its_beak_and_its_eyes_go_with_the_conversation() {
 }
 
 #[test]
+fn of_two_who_sit_side_by_side_it_looks_at_the_one_it_hears() {
+    let at = |yaw: f32| [2. * yaw.cos(), 2. * yaw.sin(), 0.5];
+    let mut engine = awake();
+    // One is in view all the time, and the other one, a bit to the left, speaks up.
+    for (voice, age_s, looks) in [(None, 0., 0.), (Some(0.45), 0., 0.45), (Some(0.45), HINT_S - 0.5, 0.45), (Some(-0.45), 0., -0.45), (Some(0.14), 0., 0.), (Some(0.45), HINT_S + 0.1, 0.)] {
+        let hint = voice.map(|yaw| Sighting { at: at(yaw), age_s });
+        let input = CompanionInputs { person: seen(at(0.)), hint, listening: true, ..inputs() };
+        let yaw = (0..180).map(|_| engine.step(1. / 60., &input).head[2]).last().unwrap();
+        assert!((yaw - looks).abs() < 0.12, "{voice:?} heard {age_s} s ago: {yaw}");
+    }
+}
+
+#[test]
 fn it_comes_over_around_what_stands_in_the_way_and_looks_up() {
     for (blocks, person) in [
         ([FAR_AWAY; 3], [1.6, 0.4, 0.9]),

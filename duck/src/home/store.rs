@@ -94,8 +94,12 @@ pub fn load(dir: &Path) -> Result<Stored, String> {
     Ok(read(dir, HOME)?.map(|value| Stored::from_json(&value)).unwrap_or_default())
 }
 
-/// Writes the file beside the old one and then takes its place.
 pub fn save(dir: &Path, name: &str, text: &str) -> Result<(), String> {
+    save_bytes(dir, name, text.as_bytes())
+}
+
+/// Writes the file beside the old one and then takes its place.
+pub fn save_bytes(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
     let write = || {
         let (mut folder, mut options) = (DirBuilder::new(), OpenOptions::new());
         folder.recursive(true);
@@ -123,7 +127,7 @@ pub fn save(dir: &Path, name: &str, text: &str) -> Result<(), String> {
             _ => {}
         }
         let mut file = options.open(&beside)?;
-        file.write_all(text.as_bytes())?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         std::fs::rename(&beside, dir.join(name))
     };

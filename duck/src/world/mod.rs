@@ -627,6 +627,8 @@ pub struct WorldSnapshot {
     /// Whose room it is.
     pub source: DuckSource,
     pub session: u32,
+    /// How many [`Order::StartOver`]s it knows of. With fewer than [`World::robot`] it tells of a map that is over.
+    pub reset_gen: u32,
 }
 const _: () = assert!(size_of::<WorldSnapshot>() <= 8192 && !std::mem::needs_drop::<WorldSnapshot>());
 
@@ -645,6 +647,7 @@ impl Default for WorldSnapshot {
             answered: 0,
             source: DuckSource::Sim,
             session: 0,
+            reset_gen: 0,
         }
     }
 }
@@ -760,7 +763,8 @@ impl WorldEngine {
             *place = Some(*entity);
         }
         WorldSnapshot {
-            at: map.at,
+            // A map that has begun anew knows no time and no place before the duck has told where it stands.
+            at: if self.session.is_some() { map.at } else { f64::NEG_INFINITY },
             stance: map.stance,
             entities,
             cliff: map.costmap.nearest(costmap::Ground::Cliff, &map.stance),
@@ -772,6 +776,7 @@ impl WorldEngine {
             answered: self.perception.answered(),
             source: self.session.unwrap_or_default().0,
             session: self.session.unwrap_or_default().1,
+            reset_gen: self.robot,
         }
     }
 }

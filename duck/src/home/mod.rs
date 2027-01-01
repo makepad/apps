@@ -18,7 +18,9 @@ use makepad_widgets::makepad_platform::thread::{SpawnError, ThreadOptions, Threa
 use std::collections::VecDeque;
 use std::fmt::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use store::Stored;
 pub use words::understand;
@@ -298,8 +300,8 @@ enum Job {
     Want(Vec<Want>),
     Enable(Backend, bool),
     Address(Backend, String),
-    /// With the one at this address, if there is a new one.
-    Pair(Backend, Option<String>),
+    /// With the one at this address, if there is a new one; and its number, see [`Home::pairings`].
+    Pair(Backend, Option<String>, u64),
     Save(Stored),
 }
 
@@ -307,14 +309,14 @@ enum Job {
 enum News {
     Loaded(Stored),
     /// As it is after the job with that number.
-    State { after: u64, view: BackendView, devices: Vec<HomeDevice>, address: String, is_pairing: bool },
+    State { after: u64, view: BackendView, devices: Vec<HomeDevice>, address: String, pairing: Option<u64> },
     Event(HomeEvent),
 }
 
 /// Jobs under way; what finds no room waits on the screen's side, where newer ones take the place of older.
 const JOBS: usize = 64;
 const PAIR_FOR: Duration = Duration::from_secs(30);
-const PAIR_EVERY: Duration = Duration::from_secs(1);
+const PAIR_EVERY: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 1000 });
 /// The step of "dim" and "brighter" without a number.
 const STEP: f32 = 0.3;
 const DARKEST: f32 = 0.1;
@@ -326,6 +328,9 @@ pub struct Home {
     waiting: VecDeque<Job>,
     /// Counts the jobs handed over.
     sent: u64,
+    /// Counts the pairings that were begun and called off. A bridge can take seconds to answer, and its answer to
+    /// one that is over by then counts no more.
+    pairings: Arc<AtomicU64>,
     events: Vec<HomeEvent>,
 }
 
@@ -349,7 +354,8 @@ impl Home {
         let ((jobs, taken), (tell, news)) = (sync_channel(JOBS), sync_channel(JOBS));
         let backends = backends.map(|backend| BackendView { backend, enabled: false, status: String::new() }).collect();
         let view = HomeView { rooms: Vec::new(), devices: Vec::new(), scenes: scenes(), backends, hue_address: String::new(), is_pairing: false };
-        (Self { view, jobs, news, waiting: VecDeque::new(), sent: 0, events: Vec::new() }, Ends { jobs: taken, news: tell })
+        let pairings = Arc::new(AtomicU64::new(0));
+        (Self { view, jobs, news, waiting: VecDeque::new(), sent: 0, pairings: pairings.clone(), events: Vec::new() }, Ends { jobs: taken, news: tell, pairings })
     }
 
     pub fn view(&self) -> &HomeView {
@@ -472,21 +478,33 @@ impl Home {
     pub fn set_enabled(&mut self, backend: Backend, on: bool) {
         let Some(view) = self.view.backends.iter_mut().find(|view| view.backend == backend) else { return };
         view.enabled = on;
+        if !on && backend == Backend::Hue {
+            self.call_pairing_off();
+        }
         self.send(Job::Enable(backend, on));
         self.save();
     }
 
     /// Where the Hue bridge is, as the operator has typed it.
     pub fn set_hue_address(&mut self, address: &str) {
+        self.call_pairing_off();
         self.send(Job::Address(Backend::Hue, address.trim().into()));
+    }
+
+    /// Whoever switches the bridge off or looks for another one does not want it paired any more. Returns the
+    /// number of the next pairing.
+    fn call_pairing_off(&mut self) -> u64 {
+        self.view.is_pairing = false;
+        self.pairings.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     /// Makes friends with the bridge while its button is pressed; tries for half a minute.
     /// `address`: where it is, if that is another place than before.
     pub fn pair_hue(&mut self, address: Option<&str>) {
+        let number = self.call_pairing_off();
         self.view.is_pairing = true;
         self.events.push(HomeEvent::Changed);
-        self.send(Job::Pair(Backend::Hue, address.map(|address| address.trim().into())));
+        self.send(Job::Pair(Backend::Hue, address.map(|address| address.trim().into()), number));
     }
 
     /// Takes the news in; call it every frame.
@@ -514,9 +532,10 @@ impl Home {
                 }
                 self.view.devices = stored.devices;
             }
-            News::State { after, view, devices, address, is_pairing } => {
+            News::State { after, view, devices, address, pairing } => {
                 if view.backend == Backend::Hue {
-                    (self.view.hue_address, self.view.is_pairing) = (address, is_pairing);
+                    self.view.hue_address = address;
+                    self.view.is_pairing = pairing == Some(self.pairings.load(Ordering::Acquire));
                 }
                 // What was asked for since then is not in it yet; another one follows.
                 let is_newest = after == self.sent && self.waiting.iter().all(|job| matches!(job, Job::Save(_)));
@@ -615,15 +634,16 @@ fn want(device: &HomeDevice, action: Action, level: Option<f32>, color: Option<[
 struct Ends {
     jobs: Receiver<(u64, Job)>,
     news: SyncSender<News>,
+    pairings: Arc<AtomicU64>,
 }
 
 impl Ends {
     fn run(self, dir: PathBuf, backends: Vec<Box<dyn HomeBackend>>, wake: WakeHook) {
-        let mut works = Works { dir, backends: Vec::new(), news: self.news, wake, after: 0, pairing: None };
+        let mut works = Works { dir, backends: Vec::new(), news: self.news, wake, after: 0, pairing: None, pairings: self.pairings };
         works.load(backends);
         loop {
             let now = Instant::now();
-            let due = works.backends.iter().filter_map(|of| of.due).chain(works.pairing.map(|(_, next, _)| next)).min();
+            let due = works.backends.iter().filter_map(|of| of.due).chain(works.pairing.map(|pairing| pairing.next)).min();
             let first = match due {
                 Some(due) => self.jobs.recv_timeout(due.saturating_duration_since(now)),
                 None => self.jobs.recv().map_err(|_| RecvTimeoutError::Disconnected),
@@ -649,6 +669,16 @@ struct Hosted {
     trouble: Option<String>,
 }
 
+#[derive(Clone, Copy)]
+struct PairingWith {
+    backend: Backend,
+    /// Its number among [`Home::pairings`].
+    number: u64,
+    /// When it is tried next, and until when.
+    next: Instant,
+    until: Instant,
+}
+
 struct Works {
     dir: PathBuf,
     backends: Vec<Hosted>,
@@ -656,8 +686,8 @@ struct Works {
     wake: WakeHook,
     /// The number of the last job that was done.
     after: u64,
-    /// Whom with, when it is tried next, and until when.
-    pairing: Option<(Backend, Instant, Instant)>,
+    pairing: Option<PairingWith>,
+    pairings: Arc<AtomicU64>,
 }
 
 impl Works {
@@ -694,8 +724,8 @@ impl Works {
         let Some(of) = self.backends.get(i) else { return };
         let backend = of.backend.backend();
         let view = BackendView { backend, enabled: of.enabled, status: of.trouble.clone().unwrap_or_else(|| of.backend.status()) };
-        let is_pairing = self.pairing.is_some_and(|(with, ..)| with == backend);
-        self.tell(News::State { after: self.after, view, devices: of.backend.devices().to_vec(), address: of.backend.address(), is_pairing });
+        let pairing = self.pairing.filter(|pairing| pairing.backend == backend).map(|pairing| pairing.number);
+        self.tell(News::State { after: self.after, view, devices: of.backend.devices().to_vec(), address: of.backend.address(), pairing });
     }
 
     fn work(&mut self, jobs: impl Iterator<Item = (u64, Job)>) {
@@ -708,14 +738,20 @@ impl Works {
             match job {
                 Job::Want(new) => join(&mut wants, new),
                 Job::Save(stored) => save = Some(stored),
-                Job::Enable(backend, on) => self.with(backend, |of| {
-                    (of.enabled, of.trouble) = (on, None);
-                    of.backend.enable(on);
-                    of.due = (on && of.backend.refresh_every().is_some()).then(Instant::now);
-                    Ok(())
-                }),
-                Job::Address(backend, address) => self.with(backend, |of| of.backend.set_address(&address)),
-                Job::Pair(backend, address) => {
+                Job::Enable(backend, on) => {
+                    self.pairing.take_if(|pairing| !on && pairing.backend == backend);
+                    self.with(backend, |of| {
+                        (of.enabled, of.trouble) = (on, None);
+                        of.backend.enable(on);
+                        of.due = (on && of.backend.refresh_every().is_some()).then(Instant::now);
+                        Ok(())
+                    });
+                }
+                Job::Address(backend, address) => {
+                    self.pairing.take_if(|pairing| pairing.backend == backend);
+                    self.with(backend, |of| of.backend.set_address(&address));
+                }
+                Job::Pair(backend, address, number) => {
                     self.pairing = None;
                     let mut is_there = true;
                     if let Some(address) = address {
@@ -725,7 +761,7 @@ impl Works {
                         continue;
                     }
                     let now = Instant::now();
-                    self.pairing = Some((backend, now, now + PAIR_FOR));
+                    self.pairing = Some(PairingWith { backend, number, next: now, until: now + PAIR_FOR });
                     self.pair(now);
                 }
             }
@@ -770,7 +806,7 @@ impl Works {
 
     /// Does what time brings: looks at the devices, and pairs on.
     fn look(&mut self, now: Instant) {
-        if self.pairing.is_some_and(|(_, next, _)| next <= now) {
+        if self.pairing.is_some_and(|pairing| pairing.next <= now) {
             self.pair(now);
         }
         for i in 0..self.backends.len() {
@@ -783,12 +819,19 @@ impl Works {
     }
 
     fn pair(&mut self, now: Instant) {
-        let Some((with, _, until)) = self.pairing else { return };
+        let Some(PairingWith { backend: with, number, until, .. }) = self.pairing else { return };
         let Some(i) = self.backends.iter().position(|of| of.backend.backend() == with) else { return };
+        let is_over = || self.pairings.load(Ordering::Acquire) != number;
+        // Before the bridge is asked, and again once it has answered: what was called off brings nothing with it.
+        let answer = if is_over() { None } else { Some(self.backends[i].backend.pair()).filter(|_| !is_over()) };
+        let Some(answer) = answer else {
+            self.pairing = None;
+            return self.tell_state(i);
+        };
         let of = &mut self.backends[i];
-        let why = match of.backend.pair() {
+        let why = match answer {
             Pairing::Waits if now < until => {
-                self.pairing = Some((with, Instant::now() + PAIR_EVERY, until));
+                self.pairing = Some(PairingWith { backend: with, number, next: Instant::now() + PAIR_EVERY, until });
                 return self.tell_state(i);
             }
             Pairing::Done => {

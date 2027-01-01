@@ -254,6 +254,71 @@ fn it_is_paired_at_the_address_given_or_not_at_all() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A bridge whose button is not pressed yet. Each time it is asked it says so here, and waits for its answer.
+struct SlowBridge(std::sync::mpsc::Sender<()>, Receiver<Pairing>);
+
+impl HomeBackend for SlowBridge {
+    fn backend(&self) -> Backend {
+        Backend::Hue
+    }
+    fn load(&mut self, _: Vec<HomeDevice>) -> bool {
+        false
+    }
+    fn apply(&mut self, _: &[Want], _: &mut Vec<HomeEvent>) -> Result<(), String> {
+        Ok(())
+    }
+    fn devices(&self) -> &[HomeDevice] {
+        &[]
+    }
+    fn status(&self) -> String {
+        "ready".into()
+    }
+    fn set_address(&mut self, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn pair(&mut self) -> Pairing {
+        self.0.send(()).unwrap();
+        self.1.recv().unwrap()
+    }
+}
+
+#[test]
+fn a_pairing_that_was_called_off_switches_nothing_on() {
+    let call_offs: [fn(&mut Home); 2] = [|home| home.set_enabled(Backend::Hue, false), |home| home.set_hue_address("192.0.2.9")];
+    for call_off in call_offs {
+        // While it waits for its next try, and while the bridge is just answering that it is paired.
+        for answers_late in [false, true] {
+            let ((ask, asked), (answer, answers), dir) = (std::sync::mpsc::channel(), std::sync::mpsc::channel(), folder("called-off"));
+            let mut home = begin(vec![Box::new(SlowBridge(ask, answers))], &dir);
+            home.pair_hue(None);
+            asked.recv().unwrap();
+            if answers_late {
+                call_off(&mut home);
+                answer.send(Pairing::Done).unwrap();
+            } else {
+                answer.send(Pairing::Waits).unwrap();
+                asked.recv().unwrap();
+                answer.send(Pairing::Waits).unwrap();
+                call_off(&mut home);
+            }
+            assert!(!home.view.is_pairing);
+            let (mut events, began) = (Vec::new(), Instant::now());
+            while began.elapsed() < PAIR_EVERY * 3 {
+                home.poll(&mut events);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(!home.view.is_enabled(Backend::Hue) && !home.view.is_pairing, "{:?}", home.view);
+            assert!(!events.iter().any(|event| matches!(event, HomeEvent::Paired(..))) && asked.try_recv().is_err(), "{events:?}");
+            // It can be paired all the same when that is asked for anew.
+            answer.send(Pairing::Done).unwrap();
+            home.pair_hue(None);
+            until(&mut home, |home, events| events.contains(&HomeEvent::Paired(Backend::Hue, 0)) && home.view.is_enabled(Backend::Hue));
+            drop(home);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_file_is_read_for_the_operator_alone_and_never_through_a_link() {
@@ -267,6 +332,10 @@ fn a_file_is_read_for_the_operator_alone_and_never_through_a_link() {
     assert_eq!(rights(), 0o644, "what a link leads to is left alone");
     assert!(store::read(&dir, "other.json").unwrap().is_some());
     assert_eq!(rights(), 0o600);
+    // One that everybody may read gives way to one that nobody else may.
+    std::fs::set_permissions(dir.join("other.json"), std::fs::Permissions::from_mode(0o644)).unwrap();
+    store::save_bytes(&dir, "other.json", &[0, 255]).unwrap();
+    assert_eq!((rights(), std::fs::read(dir.join("other.json")).unwrap()), (0o600, vec![0, 255]));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

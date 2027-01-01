@@ -129,6 +129,8 @@ impl App {
     }
 
     fn hear(&mut self, cx: &mut Cx, told: Telemetry, now: f64) {
+        // Whoever stopped the duck: what is held here must be let go too before it drives again.
+        if told.stopped && !self.told.stopped { self.control.stop(); }
         self.told = told;
         self.heard = now;
         self.show(cx, now);

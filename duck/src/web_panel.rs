@@ -1,5 +1,6 @@
 //! The browsers' remote on the screen's thread: does what they ask for, tells them how the duck is, and
 //! shows the sheet with the ways in.
+use crate::companion::gaze::for_body;
 use crate::companion::host::Idle;
 use crate::daemon::tof::HEAD_LINK;
 use crate::gauges::lean;
@@ -82,6 +83,7 @@ const CELL: f32 = 0.05;
 const MOST_CELLS: f32 = 240.;
 /// How long each pose of a gesture is held.
 const BEAT: Duration = Duration::from_millis(280);
+const DESK_MODE: &str = "Desk mode: only its head moves. Set Desk Idle in the Duck app to change that.";
 
 /// The head's poses, in turn: neck, pitch, yaw and roll in radians.
 const NOD: &[[f32; 4]] = &[[0., 0.3, 0., 0.], [0., -0.1, 0., 0.], [0., 0.3, 0., 0.], [0.; 4]];
@@ -109,6 +111,39 @@ pub struct Web {
     copied: &'static str,
 }
 
+impl Web {
+    /// Ends what a browser drives and plays. Returns whether the duck was told to drive, and not yet to stand still.
+    fn stop(&mut self) -> bool {
+        self.gesture = None;
+        self.drive.stop()
+    }
+
+    /// What to tell the duck now. Nothing while the operator drives or it may not be driven: the browser's sticks
+    /// must then be let go first.
+    fn step(&mut self, hands: &Hands, can_drive: bool, now: Instant) -> Option<([f32; 3], Instant)> {
+        if hands.is_driving() || !can_drive {
+            _ = self.drive.stop();
+            return None;
+        }
+        self.drive.step(now)
+    }
+}
+
+/// Whether browsers may drive this duck. `stopped`: as [`App::is_stopped`] has it, which is ahead of the snapshot.
+fn can_drive(duck: &DuckSnapshot, stopped: bool, docked: bool) -> bool {
+    (duck.source == DuckSource::Sim || duck.connected) && !duck.is_bridge && !stopped && !docked
+}
+
+/// Whether a browser may set that: it never sets a duck free that sits on a desk.
+fn can_idle(docked: bool, to: Idle) -> bool { !docked || to == Idle::HeadOnly }
+
+/// The head as this duck's body takes it. The stock system takes no roll.
+fn head_for(duck: &DuckSnapshot, mut head: [f32; 4]) -> [f32; 4] {
+    if duck.is_bridge { head[3] = 0.; }
+    for (value, limit) in head[1..].iter_mut().zip(HEAD_LIMITS) { *value = value.clamp(-limit, limit); }
+    for_body(head, duck.is_stock_body)
+}
+
 impl App {
     pub(crate) fn start_web(&mut self) {
         let args: Vec<String> = std::env::args().collect();
@@ -133,10 +168,8 @@ impl App {
 
     pub(crate) fn web_drives(&self) -> bool { self.web.drive.is_held() }
 
-    pub(crate) fn stop_web(&mut self) {
-        self.web.drive.stop();
-        self.web.gesture = None;
-    }
+    /// Returns whether a browser drove: the duck is then still to be told to stand still.
+    pub(crate) fn stop_web(&mut self) -> bool { self.web.stop() }
 
     /// Does what browsers asked for, and tells them how the duck is.
     pub(crate) fn run_web(&mut self, cx: &mut Cx) {
@@ -161,9 +194,10 @@ impl App {
     }
 
     fn drive_web(&mut self, now: Instant) {
-        // Whoever stands at the keyboard goes first. A word that is late by then is late for the duck as well.
-        if self.hands.held() != 0 || !self.can_web_drive() { _ = self.web.drive.stop(); return; }
-        if let Some((shares, at)) = self.web.drive.step(now) {
+        // Whoever stands here with the keys or a controller goes first. A word that is late by then is late for
+        // the duck as well.
+        let can_drive = self.can_web_drive();
+        if let Some((shares, at)) = self.web.step(&self.hands, can_drive, now) {
             let top = self.web_speeds();
             self.send(UiCmd::Drive(Stick { speeds: std::array::from_fn(|i| shares[i] * top[i]), at, session: self.shown.session }));
         }
@@ -173,10 +207,7 @@ impl App {
         match self.source { DuckSource::Sim => SIM_SPEEDS, DuckSource::LiveLink => LIVE_SPEEDS }
     }
 
-    fn can_web_drive(&self) -> bool {
-        let duck = &self.shown;
-        (duck.source == DuckSource::Sim || duck.connected) && !duck.is_bridge && duck.operator_stop == OperatorStop::None && !self.ai.companion.is_docked()
-    }
+    fn can_web_drive(&self) -> bool { can_drive(&self.shown, self.is_stopped(), self.ai.companion.is_docked()) }
 
     fn obey_web(&mut self, cx: &mut Cx, viewer: u32, at: Instant, command: Command) {
         let secs = self.clock.elapsed().as_secs_f64();
@@ -231,7 +262,10 @@ impl App {
                     self.own_notice = "It does not know yet where it is.".into();
                 }
             }
-            Command::Idle(idle) => self.set_idle(match idle { proto::Idle::HeadOnly => Idle::HeadOnly, proto::Idle::Full => Idle::Full, proto::Idle::Still => Idle::Still }),
+            Command::Idle(idle) => {
+                let idle = match idle { proto::Idle::HeadOnly => Idle::HeadOnly, proto::Idle::Full => Idle::Full, proto::Idle::Still => Idle::Still };
+                if can_idle(self.ai.companion.is_docked(), idle) { self.set_idle(idle); } else { self.own_notice = DESK_MODE.into(); }
+            }
             Command::Ping(_) => {}
         }
     }
@@ -242,11 +276,8 @@ impl App {
     }
 
     /// Turns the head, and lets its own life go on from there a little later.
-    fn pose_web(&mut self, cx: &mut Cx, mut head: [f32; 4]) {
-        // The stock system takes no roll.
-        if self.shown.is_bridge { head[3] = 0.; }
-        for (value, limit) in head[1..].iter_mut().zip(HEAD_LIMITS) { *value = value.clamp(-limit, limit); }
-        let command = UiCmd::Head(head);
+    fn pose_web(&mut self, cx: &mut Cx, head: [f32; 4]) {
+        let command = UiCmd::Head(head_for(&self.shown, head));
         self.send(command);
         self.show_pose(cx, command);
         self.ai.companion.heed(&Act::Send(command), self.shown.is_stock_body);
@@ -306,7 +337,14 @@ impl App {
         if self.source == DuckSource::Sim && self.web.shot.is_none_or(|at| now.duration_since(at) >= PICTURE_EVERY) {
             // The model and an agent wait for theirs: they come first.
             let asks = self.scene(cx, |cx, scene| (!scene.is_capturing()).then(|| scene.capture_eye(cx)));
-            if let Some(Some(Ok(None))) = asks { (self.web.shot, self.web.captures) = (Some(now), true); }
+            match asks.flatten() {
+                Some(Ok(Some(picture))) => {
+                    self.web.shot = Some(now);
+                    remote.show(picture);
+                }
+                Some(Ok(None)) => (self.web.shot, self.web.captures) = (Some(now), true),
+                Some(Err(_)) | None => {}
+            }
         }
     }
 
@@ -406,9 +444,9 @@ fn remote_told(app: &App) -> Told {
     let known = sim || duck.connected;
     let mut note = app.own_notice.clone();
     if note.is_empty() { notice_text(duck.notice, &app.models, &mut note); }
-    let stopped = duck.operator_stop != OperatorStop::None;
+    let stopped = app.is_stopped();
     if note.is_empty() && known && stopped { note.push_str("Emergency stop. Wake lets the motors hold again."); }
-    if note.is_empty() && known && app.ai.companion.is_docked() { note.push_str("Desk mode: only its head moves. Set Idle to Full or Still to drive."); }
+    if note.is_empty() && known && app.ai.companion.is_docked() { note.push_str(DESK_MODE); }
     if note.is_empty() && known && duck.is_bridge { note.push_str("On its stock system this robot is not driven from here."); }
     let measured = |value: f32| Some(value).filter(|value| known && value.is_finite() && *value > 0.);
     let turned = |imu: &fab_microduck::imu::ImuSample| imu.orientation_us.filter(|_| known).map(|_| lean(imu.quat_wxyz));
@@ -564,6 +602,54 @@ mod tests {
             assert_eq!(poses.last(), Some(&[0.; 4]));
             assert!(poses.iter().all(|pose| pose[1..].iter().zip(HEAD_LIMITS).all(|(value, limit)| value.abs() <= limit)));
         }
+    }
+
+    #[test]
+    fn a_browser_drives_neither_a_stopped_duck_nor_one_on_a_desk_and_does_not_set_it_free() {
+        let mut duck = DuckSnapshot::new(DuckSource::LiveLink);
+        assert!(!can_drive(&duck, false, false), "nobody is connected");
+        duck.connected = true;
+        assert!(can_drive(&duck, false, false) && !can_drive(&duck, false, true));
+        // The snapshot is of before the stop.
+        assert!(duck.operator_stop == OperatorStop::None && !can_drive(&duck, true, false));
+        duck.is_bridge = true;
+        assert!(!can_drive(&duck, false, false));
+        assert_eq!(Idle::ALL.map(|to| can_idle(true, to)), Idle::ALL.map(|to| to == Idle::HeadOnly));
+        assert!(Idle::ALL.into_iter().all(|to| can_idle(false, to)));
+    }
+
+    #[test]
+    fn keys_and_a_controller_go_before_a_browser() {
+        let now = Instant::now();
+        for hands in [Hands { keys: 1, ..Hands::default() }, Hands { stick: [0.1, 0., 0.], ..Hands::default() }] {
+            let mut web = Web::default();
+            web.drive.hear(1, [1., 0., 0.], now);
+            assert_eq!(web.step(&hands, true, now), None);
+            web.drive.hear(1, [1., 0., 0.], now);
+            assert_eq!(web.step(&Hands::default(), true, now), None, "its stick is still held");
+        }
+    }
+
+    #[test]
+    fn whoever_stops_a_browser_learns_once_whether_the_duck_still_walks() {
+        let (mut web, now) = (Web::default(), Instant::now());
+        assert!(!web.stop());
+        web.drive.hear(1, [1., 0., 0.], now);
+        web.gesture = Some((NOD, 0, now));
+        assert_eq!(web.step(&Hands::default(), true, now), Some(([1., 0., 0.], now)));
+        assert!(web.stop() && web.gesture.is_none() && !web.stop());
+    }
+
+    #[test]
+    fn the_head_rolls_the_same_way_on_either_body() {
+        let mut duck = DuckSnapshot::new(DuckSource::LiveLink);
+        (duck.is_stock_body, duck.is_bridge) = (false, false);
+        assert_eq!(head_for(&duck, [0., 0.1, 0.2, 0.3]), [0., 0.1, 0.2, 0.3]);
+        duck.is_stock_body = true;
+        assert_eq!(head_for(&duck, [0., 0.1, 0.2, 0.3]), [0., 0.1, 0.2, -0.3]);
+        assert_eq!(head_for(&duck, [0., 9., 0., -9.]), [0., HEAD_LIMITS[0], 0., HEAD_LIMITS[2]]);
+        duck.is_bridge = true;
+        assert_eq!(head_for(&duck, [0., 0., 0., 0.3])[3], 0.);
     }
 
     #[test]

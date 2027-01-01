@@ -4,7 +4,7 @@ use makepad_duck_remote_proto::Command;
 #[cfg(not(target_arch = "wasm32"))]
 use makepad_duck_remote_proto::SOCKET;
 #[cfg(not(target_arch = "wasm32"))]
-use makepad_widgets::makepad_network::{WebSocketTransport, WsMessage, WsSend};
+use makepad_widgets::makepad_network::{WsMessage, WsSend};
 use makepad_widgets::*;
 
 /// The channels of `makepad-wasm-remote`: whether the link is up, which only the page tells, what matters
@@ -80,8 +80,7 @@ impl Link {
         let Self::Socket { url, id, tries, retry } = self else { return };
         *tries += 1;
         *id = live_id_num!(duck_remote, *tries);
-        let mut request = HttpRequest::new(url.clone(), HttpMethod::GET);
-        request.set_websocket_transport(WebSocketTransport::PlainTcp);
+        let request = HttpRequest::new(url.clone(), HttpMethod::GET);
         if let Err(why) = cx.net.ws_open(*id, request) {
             log!("{url}: {why:?}");
             *retry = cx.start_timeout(RETRY);

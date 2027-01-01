@@ -1164,6 +1164,10 @@ impl App {
         }
         self.part_ai();
         self.release_keys();
+        // A browser's drive ends with the duck it was for.
+        if self.stop_web() {
+            self.send(UiCmd::Drive(Stick::now([0.; 3], self.shown.session)));
+        }
         self.source = source;
         self.ai.companion.idle = self.may.idle[source as usize];
         self.own_notice.clear();

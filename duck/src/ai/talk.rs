@@ -132,7 +132,7 @@ impl Brain {
             // A small model writes this for a breath or a door.
             let is_noise = matches!(text.trim().trim_end_matches(['.', '!', '?']).to_ascii_lowercase().as_str(), "you" | "thank you" | "bye" | "");
             let is_meant = is_named || self.talk.is_awake() || self.talk.awaits_name() && !matches!(heard, Heard::Ask(_));
-            let stops = is_stop && (self.is_busy() || voice.is_speaking());
+            let stops = is_stop && (self.is_busy() || self.mouth.is_speaking(voice) || self.mouth.awaits_sound());
             if !stops && (!is_meant || is_noise) {
                 return false;
             }
@@ -516,10 +516,10 @@ impl Brain {
             None => {}
         }
         self.look_for_faces(at);
-        let is_busy = voice.is_speaking() || !self.turn.is_none() || self.ears.hears() || self.ears.awaits() || !self.talk.lookups.is_empty();
+        let is_busy = self.mouth.is_speaking(voice) || !self.turn.is_none() || self.ears.hears() || self.ears.awaits() || !self.talk.lookups.is_empty();
         if self.talk.is_engaged && is_busy {
             self.talk.awake_until = self.talk.awake_until.max(at + AFTER_SPEECH);
-            if let Some(stranger) = self.talk.stranger.as_mut().filter(|_| voice.is_speaking()) {
+            if let Some(stranger) = self.talk.stranger.as_mut().filter(|_| self.mouth.is_speaking(voice)) {
                 stranger.until = at + NAME_WITHIN;
             }
             if let Some((_, last)) = &mut self.talk.person {
@@ -571,6 +571,15 @@ impl Brain {
             let names: Vec<_> = self.people.iter().flat_map(|people| people.known()).map(|known| known.name.clone()).collect();
             self.mouth.prime(names, &self.wake);
         }
+    }
+
+    /// The duck speaks with that voice from now on, and lets it be heard.
+    pub fn choose_voice(&mut self, id: &str, mut voice: Option<&mut Voice>) {
+        self.mouth.choose(id, voice.as_deref_mut());
+        if self.speaks {
+            self.mouth.sample(voice, &self.wake);
+        }
+        self.prime();
     }
 
     /// Looks who is there when nothing else goes on, and at whoever has a name but no face yet.

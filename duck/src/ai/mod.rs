@@ -1074,7 +1074,7 @@ impl Brain {
         }
         // While it says that it comes, it can already be told not to.
         let may_interrupt = self.companion.engine.playing().is_some() || self.runner.walks() || self.room.as_ref().is_some_and(Room::is_busy);
-        for Utterance { text, clip } in self.ears.tick(voice.is_speaking() || self.mouth.robot_sounds, may_interrupt) {
+        for Utterance { text, clip } in self.ears.tick(self.mouth.is_speaking(voice), may_interrupt) {
             let must_stand = self.hear(&text, clip, voice);
             self.stand_after(must_stand);
         }
@@ -1137,7 +1137,7 @@ impl Brain {
         let around = Around {
             listening: attends && self.ears.hears(),
             thinking: !self.turn.is_none() || attends && self.ears.awaits(),
-            speech: voice.is_speaking().then(|| f32::from_bits(voice.level.load(Ordering::Relaxed))),
+            speech: self.mouth.is_speaking(voice).then(|| self.mouth.beak(voice)),
             ponders: matches!(self.turn, Turn::Ponders { .. }),
             shown: matches!(self.turn, Turn::Sees { .. }) || self.runner.looks(),
             loudness: self.ears.loudness(),

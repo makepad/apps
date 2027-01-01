@@ -822,6 +822,7 @@ impl Link {
                     take_state(&state, self.began.elapsed().as_micros() as u64, &mut self.twin, &mut self.snapshot);
                     self.lifts.push(stock_camera(&self.snapshot.link_poses[HEAD_LINK]), self.snapshot.link_poses[0].pos[2] as f32 - state.position_m[2]);
                     (self.snapshot.has_speaker, self.snapshot.has_mic) = (state.has_speaker && !self.is_mute, state.offers_mic && !self.is_deaf);
+                    self.snapshot.is_bridge = state.is_bridge;
                     match self.stop {
                         Stop::Told if self.is_stopped() => self.set_stop(Stop::Holds),
                         // Somebody else got it up, so it is stopped again.

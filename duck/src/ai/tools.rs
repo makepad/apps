@@ -408,6 +408,7 @@ fn refusal(call: &ToolCall, now: &Now) -> Option<String> {
         ToolCall::Walk(..) | ToolCall::Play(_) if now.hands => "the operator is driving",
         ToolCall::Walk(..) | ToolCall::Play(_) if !duck.mode.is_balancing() => "the duck is not standing; the operator must press Init, then Enable",
         ToolCall::Head(_) | ToolCall::BodyPose(_) if !duck.mode.has_torque() => "the servos are off; the operator must press Init, then Enable",
+        ToolCall::BodyPose(_) if duck.is_bridge => "the robot's own system does not lean its body; use look_head",
         ToolCall::Emotion(_) if live => "the robot takes no emotions; use look_head or sound_call",
         ToolCall::Sound(call) if live && *call != Call::Quack => "the robot can only quack",
         _ => return None,
@@ -1174,6 +1175,12 @@ mod tests {
         assert_eq!(run("sound_call", &[("call", "quack")], |at| now(at, robot)).0, [Act::Send(UiCmd::Quack)]);
         assert!(run("sound_call", &[("call", "chirp")], |at| now(at, robot)).2);
         assert!(run("set_emotion", &[("emotion", "happy")], |at| now(at, robot)).2);
+        // One on its stock system moves its head, and is not even asked to lean.
+        let bridge = leaked(DuckSnapshot { is_bridge: true, ..standing(DuckSource::LiveLink) });
+        let (acts, reply, is_error) = run("set_body_pose", &[("height", "-0.01")], |at| now(at, bridge));
+        assert!(acts.is_empty() && is_error && error(&reply).contains("look_head"), "{reply:?}");
+        assert_eq!(run("look_head", &[], |at| now(at, bridge)).0.len(), 1);
+        assert_eq!(run("set_body_pose", &[], |at| now(at, robot)).0.len(), 1);
         let gone = leaked(DuckSnapshot::new(DuckSource::LiveLink));
         for (name, pairs) in [("walk", &[("duration_s", "1")][..]), ("look_camera", &[]), ("set_lamp", &[("r", "1"), ("g", "1"), ("b", "1")])] {
             assert_eq!(error(&run(name, pairs, |at| now(at, gone)).1), "no robot is connected");

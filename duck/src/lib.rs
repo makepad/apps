@@ -36,7 +36,7 @@ pub mod world;
 
 use ai::frontier::{Asks, PROVIDERS};
 use ai::room::{Places, Room};
-use ai::voice::{Mic, ROBOT_QUACKS};
+use ai::voice::{Choice, Mic, ROBOT_QUACKS};
 use ai::Brain;
 use companion::host::Idle;
 use embodied::remote::Remote;
@@ -296,6 +296,11 @@ fn notice_text(notice: Notice, models: &Path, out: &mut String) {
     };
 }
 
+/// Whether the duck may do that as it is now. On the stock system a policy must be driving it for all but getting up.
+fn can_do(skill: SkillRequest, duck: &DuckSnapshot) -> bool {
+    !duck.is_bridge || skill == SkillRequest::StandUp || matches!(duck.mode, DuckMode::Stand | DuckMode::Walk)
+}
+
 /// The word for what the duck is doing, and its colour.
 fn state_word(s: &DuckSnapshot, linked: bool) -> (&'static str, Vec4f) {
     const QUIET: Vec4f = Vec4f { x: 0.66, y: 0.73, z: 0.75, w: 1. };
@@ -519,6 +524,9 @@ pub struct App {
     #[rust] robot_mic: RobotMic,
     #[rust] frame: NextFrame,
     #[rust] saving: Option<TaskHandle<Result<String, String>>>,
+    /// The chosen voice is being kept, and the newest choice that is to be kept after it.
+    #[rust] keeping_voice: Option<TaskHandle<Result<(), String>>>,
+    #[rust] unkept_voice: Option<String>,
     /// What the screen itself has to say, before the duck's own notice.
     #[rust] own_notice: String,
     #[rust] words: String,
@@ -546,6 +554,8 @@ impl App {
             Err(e) => self.own_notice = format!("The simulator cannot start: {e}"),
         }
         self.wake_ai(cx);
+        self.ai.mouth.choice.load(&memory_dir());
+        self.ai.mouth.choice.settle(&makepad_ai_hub::speech::weights::kokoro_voices());
         self.ai.mind.borrow_mut().clean_up();
         self.remote = Some(Remote::open(cx, self.ai.mind.clone(), self.clock));
         if let Some(host) = data_dir().and_then(|dir| std::fs::read_to_string(dir.join(LAST_HOST)).ok()) {
@@ -783,9 +793,8 @@ impl App {
         let stopped = self.is_stopped();
         let Some(mut voice) = self.voice.take() else { return };
         self.ai.may_walk = self.may.goes[self.source as usize];
-        self.ai.mouth.robot_speaks = self.ducks.robot_speaks(self.source);
+        self.ai.mouth.speak_through(self.ducks.robot_speaks(self.source), &mut voice);
         self.ai.mouth.robot_sounds = self.link.as_ref().is_some_and(Worker::is_speaking);
-        voice.speak_elsewhere(self.ai.mouth.robot_speaks);
         let duck = self.shown;
         let now = self.now(&duck, stopped);
         self.ai.tick(&now, &mut voice);
@@ -842,15 +851,17 @@ impl App {
     fn speak_on_robot(&mut self) {
         self.ai.cover_own_voice(self.link.as_ref().is_some_and(Worker::is_speaking), self.voice.as_ref());
         let mouth = &mut self.ai.mouth;
-        let (hushes, pcm) = (std::mem::take(&mut mouth.hushes_robot), std::mem::take(&mut mouth.for_robot));
+        // Without a link it waits, as the mouth counts it, until the mouth is told of another loudspeaker.
         let (Some(link), Some(robot)) = (&mut self.link, &self.ducks.robot) else { return };
+        let (hushes, pcm) = (std::mem::take(&mut mouth.hushes_robot), std::mem::take(&mut mouth.for_robot));
         if hushes {
             link.hush_speaker();
         }
         if !pcm.is_empty() {
-            if let Err(pcm) = link.speak(pcm, robot) {
+            match link.speak(pcm, robot) {
+                Ok(()) => mouth.robot_took(),
                 // Much is on its way to it already: this goes with the next frames.
-                mouth.for_robot = if mouth.robot_speaks { pcm } else { Vec::new() };
+                Err(pcm) => mouth.for_robot = if mouth.robot_speaks { pcm } else { Vec::new() },
             }
         }
     }
@@ -984,16 +995,20 @@ impl App {
         }
     }
 
+    fn is_speaking(&self) -> bool {
+        self.voice.as_ref().is_some_and(|voice| self.ai.mouth.is_speaking(voice))
+    }
+
     /// The robot's beak follows what the duck says here; the simulator's does so by itself.
     fn move_robots_beak(&mut self, cx: &mut Cx, now: f64) {
-        let speaks = self.voice.as_ref().is_some_and(Voice::is_speaking);
-        let can = self.source == DuckSource::LiveLink && self.shown.connected && self.shown.mode.has_torque() && !self.is_stopped();
+        let speaks = self.is_speaking();
+        let can = self.source == DuckSource::LiveLink && self.shown.connected && !self.shown.is_bridge && self.shown.mode.has_torque() && !self.is_stopped();
         let settles = self.ai.settles(self.clock.elapsed().as_secs_f64());
         if !self.beak.is_due(now, &self.shown, can, speaks, settles) {
             return;
         }
         let (asked, session) = (self.slider(cx, 7) / 100., self.shown.session);
-        let level = self.voice.as_ref().filter(|_| speaks).map_or(0., |voice| f32::from_bits(voice.level.load(std::sync::atomic::Ordering::Relaxed)));
+        let level = self.voice.as_ref().filter(|_| speaks).map_or(0., |voice| self.ai.mouth.beak(voice));
         if let Some(worker) = self.worker() {
             worker.send(UiCmd::Scoped(session, Motion::Beak(asked.max(level))));
         }
@@ -1049,7 +1064,57 @@ impl App {
         self.ui.button(cx, ids!(ai_talk)).set_active(cx, mic == Mic::Held);
         self.ui.button(cx, ids!(ai_open)).set_active(cx, mic == Mic::Open);
         self.ui.button(cx, ids!(ai_look)).set_enabled(cx, self.ai.sees);
-        self.ui.button(cx, ids!(ai_stop)).set_enabled(cx, self.ai.is_busy() || self.voice.as_ref().is_some_and(Voice::is_speaking));
+        self.ui.button(cx, ids!(ai_stop)).set_enabled(cx, self.ai.is_busy() || self.is_speaking() || self.ai.mouth.awaits_sound());
+        self.show_voice(cx);
+    }
+
+    /// The voice that was chosen, out of those the engine has, and who sounds with it.
+    fn show_voice(&mut self, cx: &mut Cx) {
+        let choice = &self.ai.mouth.choice;
+        let voices = self.ui.drop_down(cx, ids!(ai_voice));
+        if !voices.has_labels(&choice.names) {
+            voices.set_labels(cx, choice.names.clone());
+        }
+        voices.set_selected_item(cx, choice.index());
+        let mut words = std::mem::take(&mut self.words);
+        words.clear();
+        if let Some(engine) = &choice.engine {
+            let _ = write!(words, "{engine} · ");
+        }
+        words.push_str(match self.ai.mouth.robot_speaks {
+            true => "Robot speaker",
+            false if cfg!(target_os = "macos") => "Mac speaker",
+            false => "Computer speaker",
+        });
+        self.ui.label(cx, ids!(ai_voice_from)).set_text(cx, &words);
+        self.words = words;
+    }
+
+    fn choose_voice(&mut self, cx: &mut Cx, i: usize) {
+        let Some(id) = self.ai.mouth.choice.ids.get(i).cloned() else { return };
+        self.ai.choose_voice(&id, self.voice.as_mut());
+        self.unkept_voice = Some(self.ai.mouth.choice.kept().into());
+        self.keep_voice(cx);
+    }
+
+    /// Has the chosen voice written down, one choice after the other so that the newest stays.
+    fn keep_voice(&mut self, cx: &mut Cx) {
+        let mut failed = None;
+        if let Some(done) = self.keeping_voice.as_mut().and_then(TaskHandle::try_take) {
+            self.keeping_voice = None;
+            failed = done.unwrap_or_else(|e| Err(format!("{e:?}"))).err();
+        }
+        if self.keeping_voice.is_none() {
+            if let Some(id) = self.unkept_voice.take() {
+                match cx.task_pool().submit(Class::Background, move || Choice::save(&memory_dir(), &id)) {
+                    Ok(task) => self.keeping_voice = Some(task),
+                    Err(e) => failed = Some(format!("{e:?}")),
+                }
+            }
+        }
+        if let Some(why) = failed {
+            self.own_notice = format!("The voice is not kept: {why}");
+        }
     }
 
     fn release_keys(&mut self) {
@@ -1058,6 +1123,9 @@ impl App {
     }
 
     fn drive(&mut self, now: f64) {
+        if self.shown.is_bridge {
+            return self.hands.clear();
+        }
         if let Some(stick) = self.hands.drive(now, self.source) {
             self.send(UiCmd::Drive(stick));
         }
@@ -1190,6 +1258,9 @@ impl App {
     }
 
     fn send_pose(&mut self, cx: &mut Cx, changed: usize) {
+        if self.source == DuckSource::LiveLink && self.shown.is_bridge && changed > 2 {
+            return;
+        }
         let value: [f32; 8] = std::array::from_fn(|i| self.slider(cx, i));
         let rad = |i: usize| value[i].to_radians();
         let command = match changed {
@@ -1259,13 +1330,14 @@ impl App {
                     }
                     let pcm = types::mono(pcm, channels);
                     self.robot_mic.hear(&pcm, session, self.clock.elapsed().as_secs_f64());
-                    if let Some(voice) = self.voice.as_mut().filter(|_| self.listens && self.source == DuckSource::LiveLink) {
+                    if let Some(voice) = self.voice.as_mut().filter(|_| self.listens && self.source == DuckSource::LiveLink && !self.ai.mouth.echoes_afar(at)) {
                         voice.hear(&pcm);
                     }
                 }
                 _ => {}
             }
         }
+        self.keep_voice(cx);
         self.advance_projector(cx, now);
         let shown = self.shown;
         self.scene(cx, |cx, scene| scene.advance(cx, &shown, now));
@@ -1320,7 +1392,7 @@ impl App {
 
     /// Puts the state on screen. Every setter skips a value it already shows.
     fn show(&mut self, cx: &mut Cx) {
-        let shown = DuckSnapshot { mic_rms: self.mic_rms(), spk_rms: self.voice.as_ref().map_or(0., |voice| voice.meter.rms()), ..self.shown };
+        let shown = DuckSnapshot { mic_rms: self.mic_rms(), spk_rms: self.voice.as_ref().map_or(0., |voice| self.ai.mouth.loudness(voice)), ..self.shown };
         let sim = self.source == DuckSource::Sim;
         let (word, color) = state_word(&shown, self.link.is_some());
         let state = self.ui.label(cx, ids!(state));
@@ -1364,6 +1436,7 @@ impl App {
         if words.is_empty() {
             words.push_str(match (sim, self.link.is_some()) {
                 (true, _) | (_, true) if self.may.goes[self.source as usize] => "Click the floor to walk there  ·  WASD, QE drive  ·  Drag to orbit",
+                _ if shown.is_bridge => "Drag to orbit, scroll to zoom, shift-drag to pan",
                 (true, _) | (_, true) => "WASD, QE drive  ·  Drag to orbit, scroll to zoom, shift-drag to pan",
                 _ => "Not connected. Enter the robot's host and port, then press Connect.",
             });
@@ -1402,8 +1475,20 @@ impl App {
         self.ui.view(cx, ids!(sensor_tools)).set_visible(cx, self.page == Page::Sensors);
         self.ui.widget(cx, ids!(drop_rate)).set_visible(cx, sim);
         let can = sim || shown.connected;
-        for id in POWER.map(|(id, _)| id).into_iter().chain(SKILLS.map(|(id, _)| id)).chain(DRIVE.map(|(id, _, _)| id)).chain([ids!(quack) as &[LiveId]]) {
+        for id in POWER.map(|(id, _)| id).into_iter().chain([ids!(quack) as &[LiveId]]) {
             self.ui.button(cx, id).set_enabled(cx, can);
+        }
+        for (id, skill) in SKILLS {
+            self.ui.button(cx, id).set_enabled(cx, can && can_do(skill, &shown));
+        }
+        for id in DRIVE.map(|(id, _, _)| id).into_iter().chain([ids!(click_go) as &[LiveId]]) {
+            self.ui.button(cx, id).set_enabled(cx, can && !shown.is_bridge);
+        }
+        for id in [ids!(tip) as &[LiveId], ids!(lift), ids!(bank), ids!(bow), ids!(beak)] {
+            self.ui.widget(cx, id).set_visible(cx, !shown.is_bridge);
+        }
+        for id in [ids!(drive_note) as &[LiveId], ids!(pose_note)] {
+            self.ui.widget(cx, id).set_visible(cx, shown.is_bridge);
         }
         for (id, _, _) in EMOTIONS {
             self.ui.button(cx, id).set_enabled(cx, sim);
@@ -1414,7 +1499,7 @@ impl App {
         for (id, on) in [(ids!(balance), self.balance), (ids!(rays), self.rays), (ids!(listen), self.listens), (ids!(map), self.maps), (ids!(click_go), self.may.goes[self.source as usize])] {
             self.ui.button(cx, id).set_active(cx, on);
         }
-        self.ui.button(cx, ids!(listen)).set_enabled(cx, !sim);
+        self.ui.button(cx, ids!(listen)).set_enabled(cx, self.listens || !sim && shown.has_mic);
         self.ui.button(cx, ids!(picture)).set_enabled(cx, self.saving.is_none());
         let idle = Idle::ALL.iter().position(|idle| *idle == self.may.idle[self.source as usize]).unwrap_or(0);
         self.ui.segmented_control(cx, ids!(idle)).set_selected(cx, idle);
@@ -1465,6 +1550,13 @@ impl MatchEvent for App {
         if let Some(speaks) = self.ui.check_box(cx, ids!(ai_speaks)).changed(actions) {
             self.ai.speaks = speaks;
             self.ai.mouth.restart(self.voice.as_mut());
+        }
+        if let Some(i) = self.ui.drop_down(cx, ids!(ai_voice)).changed(actions) {
+            self.choose_voice(cx, i);
+        }
+        if clicked(cx, ids!(ai_voice_test)) {
+            let wake = self.ai.wake.clone();
+            self.ai.mouth.sample(self.voice.as_mut(), &wake);
         }
         if let Some(&(_, command)) = POWER.iter().chain(&SIM_COMMANDS).find(|(id, _)| clicked(cx, id)) {
             if !matches!(command, UiCmd::Shove | UiCmd::DropFront | UiCmd::DropBack) {
@@ -1708,7 +1800,7 @@ impl AppMain for App {
             }
             // A key that only repeats was pressed before, perhaps before a stop or for another duck.
             Event::KeyDown(key) if !key.is_repeat && !cx.text_input_has_focus() && !(key.modifiers.control || key.modifiers.logo || key.modifiers.alt) => {
-                if let Some(i) = DRIVE.iter().position(|(_, code, _)| *code == key.key_code) {
+                if let Some(i) = DRIVE.iter().position(|(_, code, _)| *code == key.key_code && !self.shown.is_bridge) {
                     self.hands.due = 0.;
                     self.hands.keys |= 1 << i;
                 }

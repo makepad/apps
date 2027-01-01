@@ -426,8 +426,10 @@ impl Companion {
         if duck.session != self.refused.0 {
             self.refused = (duck.session, [false; 4]);
         }
-        if let Notice::Refused(of) = duck.notice {
-            (0..KINDS.len()).filter(|i| KINDS[*i] == of).for_each(|i| self.refused.1[i] = true);
+        if duck.mode.has_torque() {
+            if let Notice::Refused(of) = duck.notice {
+                (0..KINDS.len()).filter(|i| KINDS[*i] == of).for_each(|i| self.refused.1[i] = true);
+            }
         }
         self.heed_refusals(now);
         if let Some(why) = self.hindrance(now) {

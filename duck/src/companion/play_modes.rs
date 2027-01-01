@@ -461,10 +461,11 @@ impl Dance {
         let part = self.beats.rem_euclid(1.);
         // In from standing, and out again.
         let share = self.seconds.min(DANCE_S - self.seconds).clamp(0., 1.);
-        let (nod, swing) = ((part * TAU).cos(), (self.beats * PI).cos());
+        let (nod, swing, phrase) = ((part * TAU).cos(), (self.beats * PI).cos(), (self.beats * PI / 2.).sin());
         let mut wish = Wish::new(Look::To([0.; 4]), Emotion::Happy);
-        wish.sway = [0., 0.13 * nod, 0.1 * (self.beats * PI / 2.).sin(), 0.16 * swing].map(|v| v * share);
-        wish.body = [share * -0.005 * (1. + nod), share * 0.05 * swing, 0.];
+        wish.sway = [0.12 * swing, 0.20 * nod, 0.22 * phrase, 0.22 * swing].map(|v| v * share);
+        // Deep knee bounce on the beat, big hip sway and torso groove with feet planted safely on the spot.
+        wish.body = [share * -0.014 * (1. + nod), share * 0.13 * swing, share * 0.10 * phrase];
         // Snaps shut on the beat.
         wish.beak = if part > 0.7 { share * 0.7 * ((part - 0.7) / 0.3 * PI).sin() } else { 0. };
         const COLORS: [[f32; 3]; 4] = [[255., 90., 20.], [255., 30., 120.], [40., 90., 255.], [30., 220., 120.]];

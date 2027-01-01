@@ -736,6 +736,28 @@ fn it_dances_on_the_beat_and_gives_the_lamp_back() {
     engine.play(Play::Dance);
     let ended = (0..2000).find_map(|_| engine.step(STEP_S, &inputs()).ended);
     assert_eq!(ended, Some((Play::Dance, Outcome::Done)));
+
+    // Standing freely: deep knee bounce, big hip sway and torso lean with feet safely planted (no Drive).
+    let mut engine = awake();
+    engine.play(Play::Dance);
+    let (mut min_h, mut max_roll, mut max_pitch) = (0f32, 0f32, 0f32);
+    for _ in 0..300 {
+        let out = engine.step(STEP_S, &inputs());
+        min_h = min_h.min(out.body[0]);
+        max_roll = max_roll.max(out.body[1].abs());
+        max_pitch = max_pitch.max(out.body[2].abs());
+        assert_eq!(out.walk, [0.; 3]);
+    }
+    assert!(min_h < -0.020 && max_roll > 0.10 && max_pitch > 0.07, "{min_h} {max_roll} {max_pitch}");
+
+    // A transient refusal while limp before standing never locks out Dance once standing.
+    let mut room = Room::new();
+    (room.duck.source, room.duck.mode, room.duck.notice) = (DuckSource::LiveLink, DuckMode::Limp, Notice::Refused(kind::HEAD));
+    room.frame();
+    (room.duck.mode, room.duck.notice) = (DuckMode::Stand, Notice::None);
+    room.companion.begin(Play::Dance);
+    (0..120).for_each(|_| room.frame());
+    assert_eq!((room.companion.engine.playing(), room.companion.ended), (Some(Play::Dance), None));
 }
 
 #[test]

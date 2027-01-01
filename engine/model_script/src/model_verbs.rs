@@ -733,11 +733,13 @@ fn method_call(vm: &mut ScriptVm, host: &dyn ModelHost, args: ScriptObject, meth
     let Some(handle) = this.as_handle() else { return NIL };
     if vm.bx.heap_ref().handle_ref::<BuilderHandle>(handle).is_none() { return NIL; }
     let m = method.to_string();
+    let ip = vm.trap_ip();
     let mut recorder = Recorder { vm, host, args, handle, method: m.clone(), error: None };
     let result = recorder.dispatch(&m);
     if let Some(error) = recorder.error.take() {
         let name = vm.bx.heap_ref().handle_ref::<BuilderHandle>(handle).map(|b| b.0.name.clone()).unwrap_or_default();
-        host.error(format!("model '{name}'.{m}: {error}"));
+        let at = vm.ip_to_loc(ip).map(|loc| format!("{loc}: ")).unwrap_or_default();
+        host.error(format!("{at}model '{name}'.{m}: {error}"));
     }
     result
 }

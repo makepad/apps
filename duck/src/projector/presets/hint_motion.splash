@@ -1,0 +1,11 @@
+use mod.motion.*; use mod.scene; use mod.post
+Motion{size: vec2(1920, 1080) duration: 6.0 background: #0b0d12 layers: [
+    Scene3D{
+        background: #0b0d12 environment: scene.Environment{preset: @studio}
+        camera: Camera{position: vec3(0, 1, 6) target: vec3(0, 0, 0) focal_length: 35}
+        lights: [scene.DirectionalLight{position: vec3(3, 5, 4) intensity: 2}]
+        children: [scene.Mesh{geometry: scene.BoxGeometry{width: 1.5 height: 1.5 depth: 1.5} rotation: scene.spin(vec3(0, 60, 0)) material: scene.MeshStandardMaterial{color: #ff8a3d roughness: 0.4}}]
+    }
+    Text{text: "A cube has 6 faces" font: Font{family: "Inter" weight: 800} size: 56 color: #f4f7fa at: vec2(90, 80) opacity: tween(0, 1, 0.2, 0.7, @ease_out)}
+    Ellipse{size: vec2(90, 90) fill: #35d0ba at: vec2(1700, 900) scale: tween(0, 1, 0.5, 1.0, @ease_out_back)}
+]}

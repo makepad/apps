@@ -19,6 +19,7 @@ mod duck_stage;
 mod gauges;
 mod link;
 mod mesh_upload;
+mod projector;
 mod scene;
 mod stl_override;
 pub mod stream;
@@ -37,6 +38,7 @@ use fab_microduck::behavior::{DuckMode, StopCause};
 use fab_microduck::sim::{FootContact, LinkPose, LINK_POSES};
 use gauges::{DuckGauges, GaugesAction, Page};
 use link::{kind, SkillRequest};
+use projector::panel::Panel;
 use stream::video_router::{self, FrameRouter, FrameSubscription, StampedFrame};
 use scene::{DuckScene, DuckSceneAction, Picture, View3d};
 use types::{DuckSnapshot, DuckSource, Emotion, FallRecoveryBadge, Feed, Motion, Notice, OperatorStop, SimSpeed, Stick, UiCmd};
@@ -254,6 +256,7 @@ fn notice_text(notice: Notice, models: &Path, out: &mut String) {
             kind::SKILL => "this skill",
             kind::FLASHLIGHT => "its lamp",
             kind::QUACK => "quacking",
+            kind::SPEAKER => "playing sound",
             kind::REQUEST_CAMERA | kind::REQUEST_VIDEO => "sending pictures",
             _ => "this command",
         }),
@@ -357,6 +360,11 @@ pub struct App {
     #[rust] closes: bool,
     #[rust] numbers_due: f64,
     #[rust] page: Page,
+    #[rust] panel: Option<Panel>,
+    /// The slide that the model waits for.
+    #[rust] ai_slide: Option<u64>,
+    /// The robot's session in which it said that it plays no sound.
+    #[rust] mute_robot: Option<u32>,
     /// The model's page is shown instead of one of the gauges'.
     #[rust] ai_page: bool,
     #[rust] ai: Brain,
@@ -386,7 +394,13 @@ impl App {
         let (voice, mut synth) = Voice::new();
         let level = voice.level.clone();
         self.voice = Some(voice);
-        cx.audio_output(0, move |info, out| synth.fill(info.sample_rate as f32, out));
+        let (panel, mut music) = Panel::new();
+        panel.start(cx, &self.ui);
+        self.panel = Some(panel);
+        cx.audio_output(0, move |info, out| {
+            synth.fill(info.sample_rate as f32, out);
+            music.mix(info.sample_rate as f32, out);
+        });
         let models = self.models.clone();
         let sim = Worker::spawn(&cx.thread_spawner(), "duck-sim", DuckSource::Sim, move |ends| match SimTransport::new(level, models) {
             Ok(sim) => sim.run(ends),
@@ -424,6 +438,7 @@ impl App {
             worker.emergency_stop();
         }
         self.ai.on_estop(self.voice.as_mut());
+        self.panel.iter_mut().for_each(Panel::silence);
         self.beak.due = None;
     }
 
@@ -527,6 +542,8 @@ impl App {
                     self.ai.mouth.say(&text, &wake);
                 }
                 Act::EmergencyStop => self.emergency_stop(),
+                Act::Project(content) => self.ai_slide = self.panel.as_mut().map(|panel| panel.project(cx, &self.ui, content)),
+                Act::ClearProjector => _ = self.panel.as_mut().map(|panel| panel.show.borrow_mut().projector.clear()),
             }
         }
         // Its room is used again, unless something was asked for meanwhile.
@@ -691,6 +708,7 @@ impl App {
         self.hands.change_robot();
         self.beak = BeakSync::default();
         self.robot_mic = RobotMic::default();
+        self.mute_robot = None;
         // Its thread stops the robot and ends by itself.
         if let Some(mut link) = self.link.take() {
             if link.is_stopped() {
@@ -786,6 +804,7 @@ impl App {
                 _ => {}
             }
         }
+        self.advance_projector(cx, now);
         let shown = self.shown;
         self.scene(cx, |cx, scene| scene.advance(cx, &shown, now));
         if now >= self.numbers_due {
@@ -800,6 +819,31 @@ impl App {
                 Err(e) => format!("The picture was not saved: {e:?}"),
             };
         }
+    }
+
+    /// The projector goes on by a frame, with its beam in the scene, and the model hears of its slide.
+    fn advance_projector(&mut self, cx: &mut Cx, now: f64) {
+        let Some(mut panel) = self.panel.take() else { return };
+        let mut link = self.link.as_mut();
+        let robot = link.as_mut().and_then(|link| {
+            let stopped = link.is_stopped();
+            let duck = link.latest();
+            if duck.notice == Notice::Refused(kind::SPEAKER) {
+                self.mute_robot = Some(duck.session);
+            }
+            (!stopped && duck.connected && self.mute_robot != Some(duck.session)).then_some(duck.session)
+        });
+        panel.advance(cx, &self.ui, now, robot, |pcm| link.map_or(0, |link| link.play(pcm)));
+        let (kind, picture) = {
+            let show = panel.show.borrow();
+            if let Some(shown) = self.ai_slide.filter(|_| self.ai.projects()).and_then(|id| show.projector.outcome(id)) {
+                self.ai_slide = None;
+                self.ai.projected(shown);
+            }
+            (show.slide().map(|slide| slide.content.kind()), show.picture())
+        };
+        self.scene(cx, |_, scene| scene.set_beam(kind, picture));
+        self.panel = Some(panel);
     }
 
     /// How loud the duck's ear hears it: the robot's own microphone, or the computer's.
@@ -907,6 +951,9 @@ impl App {
         self.ui.button(cx, ids!(listen)).set_enabled(cx, !sim);
         self.ui.button(cx, ids!(picture)).set_enabled(cx, self.saving.is_none());
         self.show_ai_page(cx);
+        if let Some(panel) = &mut self.panel {
+            panel.show(cx, &self.ui, word);
+        }
         if let Some(mut gauges) = self.ui.widget(cx, ids!(gauges)).borrow_mut::<DuckGauges>() {
             // The status fills the page's height, whatever that is, so that all of it is seen at once.
             let room = self.ui.view(cx, ids!(inspector)).area().rect(cx).size.y;
@@ -933,6 +980,9 @@ impl MatchEvent for App {
             } else if button.clicked(actions) || button.released(actions) {
                 self.hands.pads &= !(1 << i);
             }
+        }
+        if let Some(panel) = &mut self.panel {
+            panel.handle_actions(cx, &self.ui, actions);
         }
         let talk = self.ui.button(cx, ids!(ai_talk));
         if talk.pressed(actions) {
@@ -1052,6 +1102,9 @@ impl AppMain for App {
     fn script_mod(vm: &mut ScriptVm) -> ScriptValue {
         makepad_widgets::script_mod(vm);
         makepad_render::script_mod(vm);
+        makepad_motion_draw::script_mod(vm);
+        projector::holo::script_mod(vm);
+        projector::view::script_mod(vm);
         scene::script_mod(vm);
         gauges::script_mod(vm);
         ui::script_mod(vm)
@@ -1118,13 +1171,28 @@ impl AppMain for App {
                     quit.handled.set(true);
                 }
             }
+            // The projector's window goes back into the main one, whose own end is the app's.
+            Event::WindowCloseRequested(close) if self.ui.window(cx, ids!(projector_window)).window_id() == Some(close.window_id) => {
+                close.accept_close.set(false);
+                if let Some(panel) = &mut self.panel {
+                    panel.pop_out(cx, &self.ui, false);
+                }
+            }
             Event::WindowCloseRequested(close) => {
                 if self.holds_quit() {
                     close.accept_close.set(false);
+                } else {
+                    cx.quit();
                 }
             }
             // Works in the text field too.
             Event::KeyDown(key) if key.key_code == KeyCode::Escape => self.emergency_stop(),
+            Event::KeyDown(key) if key.key_code == KeyCode::KeyP && key.modifiers.shift && key.modifiers.is_primary() && !key.is_repeat => {
+                if let Some(panel) = &mut self.panel {
+                    let out = !panel.is_out();
+                    panel.pop_out(cx, &self.ui, out);
+                }
+            }
             // On the model's page Space is for talking, not for the button that was clicked last.
             Event::KeyDown(KeyEvent { key_code: KeyCode::Space, is_repeat, .. }) if self.ai_page && !cx.text_input_has_focus() => {
                 if !is_repeat && self.ai.ears.mic != Mic::Held {
@@ -1166,6 +1234,9 @@ impl AppMain for App {
         }
         if let Some(frame) = self.frame.is_event(event) {
             self.next_frame(cx, frame.time);
+        }
+        if let Some(panel) = &self.panel {
+            panel.show.borrow_mut().handle_event(cx, event);
         }
         self.match_event(cx, event);
         self.ui.handle_event(cx, event, &mut Scope::empty());

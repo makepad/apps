@@ -26,6 +26,8 @@ pub struct Ends {
     pub commands: Consumer<UiCmd>,
     pub snapshots: Writer<DuckSnapshot>,
     pub feed: Producer<Feed>,
+    /// For the robot's loudspeaker, at 24 kHz.
+    pub sound: Consumer<i16>,
     pub control: Arc<Control>,
 }
 
@@ -37,6 +39,12 @@ impl Ends {
     /// Throws away the commands given so far.
     pub fn forget_commands(&mut self) {
         while self.commands.pop().is_some() {}
+        self.forget_sound();
+    }
+
+    /// Throws away what has not sounded yet.
+    pub fn forget_sound(&mut self) {
+        while self.sound.pop().is_some() {}
     }
 
     /// Whether an emergency stop was asked for. What was asked before it no longer counts: an old
@@ -58,6 +66,7 @@ pub struct Worker {
     waiting: Vec<UiCmd>,
     snapshots: Reader<DuckSnapshot>,
     feed: Consumer<Feed>,
+    sound: Producer<i16>,
     control: Arc<Control>,
 }
 
@@ -66,9 +75,11 @@ pub fn channels(source: DuckSource) -> (Worker, Ends) {
     let (writer, snapshots) = triple_buffer(DuckSnapshot::new(source));
     // A few pictures and sounds; what does not fit is dropped, as newer ones follow.
     let (feed, fed) = ring(16);
+    // Half a second at 24 kHz: whoever plays keeps less than that waiting.
+    let (sound, heard) = ring(12_000);
     let control = Arc::new(Control::default());
-    let ends = Ends { commands: taken, snapshots: writer, feed, control: control.clone() };
-    (Worker { commands, waiting: Vec::new(), snapshots, feed: fed, control }, ends)
+    let ends = Ends { commands: taken, snapshots: writer, feed, sound: heard, control: control.clone() };
+    (Worker { commands, waiting: Vec::new(), snapshots, feed: fed, sound, control }, ends)
 }
 
 impl Worker {
@@ -131,6 +142,11 @@ impl Worker {
 
     pub fn take_feed(&mut self) -> Option<Feed> {
         self.feed.pop()
+    }
+
+    /// Hands over sound for the robot's loudspeaker. Returns how much there was room for.
+    pub fn play(&mut self, pcm: &[i16]) -> usize {
+        self.sound.push_slice(pcm)
     }
 
     /// Tells the thread to end. A link first stops its robot; see [`Self::has_ended`].

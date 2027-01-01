@@ -1,0 +1,8 @@
+use mod.score.*
+let clock = Clock{bpm: 120 sig: [4 4] seed: 1}
+let kit = Drums{kit: @chip}
+let lead = Synth{preset: @square_lead}
+let beat = Loop{play: kit hits: "x...x...x...x.x." amp: 0.8}
+let tune = Loop{play: lead beats: 4 amp: 0.4 code: fn(i) { for n in [@c5 @e5 @g5 @c6] { play(n, {dur: 0.8}) sleep(1) } }}
+let main = Section{bars: 2 loops: [beat tune] next: @stop}
+Score{label: "Hello" clock kit lead beat tune main arrange: [main]}

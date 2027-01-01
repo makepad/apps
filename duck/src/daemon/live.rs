@@ -41,6 +41,10 @@ const RETRY_FIRST: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 
 const RETRY_MOST: Duration = Duration::from_secs(4);
 /// The last word to a robot gets this long to leave.
 const FAREWELL: Duration = Duration::from_millis(300);
+/// The most sound in one message, samples at 24 kHz, and how many bytes may wait before it: a command
+/// never stands behind more.
+const SOUND: usize = 1200;
+const SOUND_BEHIND: usize = 8 * 1024;
 
 /// The frame of a command for the wire; `None` for what only the simulator does.
 fn message(command: UiCmd) -> Option<Message> {
@@ -248,11 +252,13 @@ struct Link {
     /// For each lamp command that the robot may still refuse, oldest first: the colour before it, and
     /// when it was asked for. A refusal does not say which one it means, so it counts for the newest.
     lamps: Vec<([u8; 3], Instant)>,
+    /// Room for one message of sound, used again and again.
+    pcm: Vec<i16>,
 }
 
 impl Link {
     fn new(ends: Ends, video: SyncSender<Arrived>) -> Self {
-        Self { ends, twin: Twin::new(), snapshot: DuckSnapshot::new(DuckSource::LiveLink), video, owes_gone: false, streams: false, began: Instant::now(), stop: Stop::None, inits: 0, state_at: None, lamps: Vec::new() }
+        Self { ends, twin: Twin::new(), snapshot: DuckSnapshot::new(DuckSource::LiveLink), video, owes_gone: false, streams: false, began: Instant::now(), stop: Stop::None, inits: 0, state_at: None, lamps: Vec::new(), pcm: Vec::new() }
     }
 
     fn publish(&mut self) {
@@ -417,6 +423,20 @@ impl Link {
         if self.snapshot.connected && going.out.is_empty() && !rests && going.due < if self.streams { 2 } else { 1 } {
             (going.asked, going.due) = (Some(Instant::now()), going.due + 1);
             going.out.push(&if self.streams { Message::RequestVideo } else { Message::RequestCamera });
+        }
+        if !same || self.stop != Stop::None {
+            self.ends.forget_sound();
+        } else if going.out.bytes.len() < SOUND_BEHIND {
+            self.pcm.resize(SOUND, 0);
+            let count = self.ends.sound.pop_slice(&mut self.pcm);
+            self.pcm.truncate(count);
+            if count > 0 {
+                let message = Message::Speaker24k(std::mem::take(&mut self.pcm));
+                going.out.push(&message);
+                if let Message::Speaker24k(pcm) = message {
+                    self.pcm = pcm;
+                }
+            }
         }
         // What has left whole can be answered, also while a frame behind it waits.
         let (mut told, mut inits) = (false, 0);
@@ -731,6 +751,35 @@ mod tests {
             assert!(since.elapsed() < Duration::from_secs(5), "{:?}", snapshot.notice);
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn a_tune_reaches_the_robot_in_order_and_a_stop_ends_it() {
+        let (listener, mut worker, thread) = start();
+        let mut robot = Robot::meet(&listener);
+        converse(&mut robot, standing(), |_| worker.latest().connected.then_some(()));
+        let tune: Vec<i16> = (0..5000).collect();
+        assert_eq!(worker.play(&tune), tune.len());
+        let mut heard: Vec<i16> = Vec::new();
+        converse(&mut robot, standing(), |message| {
+            if let Message::Speaker24k(pcm) = message {
+                assert!(!pcm.is_empty() && pcm.len() <= SOUND);
+                heard.extend(pcm);
+            }
+            (heard.len() >= tune.len()).then_some(())
+        });
+        assert_eq!(heard, tune);
+        // What plays when it is stopped does not go on after it.
+        worker.emergency_stop();
+        worker.play(&tune);
+        converse(&mut robot, stopped(), |message| {
+            assert!(!matches!(message, Message::Speaker24k(_)));
+            (worker.latest().operator_stop == OperatorStop::Holds).then_some(())
+        });
+        robot.say(Message::Refused(kind::SPEAKER));
+        wait_for(&mut worker, |s| s.notice == Notice::Refused(kind::SPEAKER));
+        drop(worker);
+        thread.join().unwrap();
     }
 
     #[test]

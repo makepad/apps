@@ -36,6 +36,9 @@ When they want you to come, use come_over; to go along with them, follow_me; to 
 These games find their own way, and the duck calls out by itself while it plays: do not repeat that. \
 When they show you something or ask what it is, look with look_camera and be delighted by what you really see; never guess. \
 For other ways to walk, check duck_status first, walk in short steps, and mind the nearest obstacle. \
+You also carry a projector: when somebody wants to see how something works, or wishes for a picture, a thing, a song or a page, show it. \
+project_motion is for explanations and stories, project_model_3d for things to look at from all sides, play_synth for music, project_web for pages, and clear_projector ends it. \
+Write a whole program in the manner of the tool's example, small and simple, and use only words that you see there. When it answers with an error, mend that line and try again, twice at most. Never read a program aloud. \
 When a tool is refused because of the E-STOP, do not try again: only the operator can release it.";
 
 /// How long a question waits for its picture, s.
@@ -297,6 +300,12 @@ fn shows_something(text: &str) -> bool {
     SHOWN.iter().any(|words| text.contains(words))
 }
 
+/// A tool's argument for the screen. Of a program only its size: the projector shows it whole.
+fn brief(value: &str) -> std::borrow::Cow<'_, str> {
+    let value = value.trim();
+    if value.contains('\n') { format!("({} lines)", value.lines().count()).into() } else { value.into() }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Who {
     Operator,
@@ -467,6 +476,15 @@ impl Brain {
         }
     }
 
+    /// Whether the model waits for a slide to be shown, and what came of it.
+    pub fn projects(&self) -> bool {
+        self.runner.projects()
+    }
+
+    pub fn projected(&mut self, shown: Result<(), String>) {
+        self.runner.projected(shown);
+    }
+
     fn take_picture(&mut self, picture: Result<ToolImage, String>) {
         // The operator may have changed their mind meanwhile.
         let picture = if self.sees { picture } else { Err("the operator has switched your vision off".into()) };
@@ -577,7 +595,7 @@ impl Brain {
                 self.speak(false);
             }
             ChatEvent::ToolCall { name, args } => {
-                let words: Vec<_> = args.iter().map(|(key, value)| format!("{key} {}", value.trim())).collect();
+                let words: Vec<_> = args.iter().map(|(key, value)| format!("{key} {}", brief(value))).collect();
                 self.log.add(Who::Tool, format!("{name} {}", words.join(", ")));
                 self.runner.call(&name, &args, now, &mut self.acts);
             }

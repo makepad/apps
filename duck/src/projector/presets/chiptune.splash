@@ -1,0 +1,45 @@
+use mod.score.*
+// Four cheerful bars for a small robot.
+let clock = Clock{bpm: 140 sig: [4 4] seed: 5}
+
+let kit = Drums{kit: @chip}
+let lead = Synth{preset: @square_lead cutoff: 6000}
+let arp = Synth{preset: @chip}
+let bass = Synth{osc: @tri attack: 0.002 decay: 0.1 sustain: 0.8 release: 0.05 gain: 1.2}
+
+let kick = Loop{play: kit hits: "x.....x.x......." amp: 0.8}
+let snare = Loop{play: kit hits: "....x.......x..x" note: @snare amp: 0.6}
+
+let tune = Loop{play: lead beats: 16 amp: 0.45
+    code: fn(i) {
+        for n in [@c5 @e5 @g5 @c6 @a5 @g5 @e5 @g5 @f5 @a5 @c6 @a5 @g5 @b5 @d6 @c6] {
+            play(n, {dur: 0.8})
+            sleep(1)
+        }
+    }
+}
+
+let arps = Loop{play: arp beats: 16 amp: 0.3
+    code: fn(i) {
+        for chord in [[@c4 @e4 @g4] [@a3 @c4 @e4] [@f3 @a3 @c4] [@g3 @b3 @d4]] {
+            for s in 0..16 {
+                play(at(chord, s), {dur: 0.2})
+                sleep(0.25)
+            }
+        }
+    }
+}
+
+let bassline = Loop{play: bass beats: 16 amp: 0.35
+    code: fn(i) {
+        for root in [@c2 @a1 @f1 @g1] {
+            for s in 0..8 {
+                play(note(root) + 12 * (s % 2), {dur: 0.4})
+                sleep(0.5)
+            }
+        }
+    }
+}
+
+let all = Section{bars: 4 loops: [kick snare tune arps bassline] next: @stop}
+Score{label: "Robot Parade" clock kit lead arp bass kick snare tune arps bassline all arrange: [all] master: 1.6 ceiling: -1}

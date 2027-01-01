@@ -507,8 +507,8 @@ impl CompanionEngine {
         }
         self.calm_s += seconds;
         let rests = self.calm_s > LINGERS_S && !self.never_rests;
-        // Nothing happened for long, or the light is out.
-        let is_drowsy = self.calm_s > if i.dark { DOZES_DARK_S } else { DOZES_S };
+        // Nothing happened for long, or the light is out. In active idle modes it stays lively while the room is lit.
+        let is_drowsy = self.calm_s > if i.dark { DOZES_DARK_S } else { DOZES_S } && (i.dark || !self.never_rests);
 
         // Where to look, how it feels, and what a game wants.
         let sight = self.worth_a_look(i, attends, seconds);

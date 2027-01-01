@@ -58,7 +58,7 @@ impl Default for Costmap {
 }
 
 impl Costmap {
-    fn cell(&self, at: [f32; 2]) -> Option<usize> {
+    pub fn cell(&self, at: [f32; 2]) -> Option<usize> {
         let origin = self.origin?;
         let [x, y] = [0, 1].map(|i| ((at[i] - f32::from(origin[i]) * CHUNK_M) / CELL_M).floor());
         let inside = |v: f32| (0. ..ACROSS as f32).contains(&v);
@@ -78,6 +78,24 @@ impl Costmap {
 
     pub fn grounds(&self) -> &[Ground] {
         &self.ground
+    }
+
+    /// [`Self::room`] and [`Self::cliff_room`] of every cell.
+    pub fn rooms(&self) -> &[f32] {
+        &self.room
+    }
+
+    pub fn cliff_rooms(&self) -> &[f32] {
+        &self.cliff_room
+    }
+
+    /// One that is drawn by hand, with the duck in its middle.
+    #[cfg(test)]
+    pub(crate) fn drawn(ground: impl Fn([f32; 2]) -> Ground) -> Self {
+        let mut map = Self { origin: Some([-(CHUNKS as i16) / 2; 2]), ..Self::default() };
+        (0..ACROSS * ACROSS).for_each(|cell| map.ground[cell] = ground(map.place(cell)));
+        map.measure_room();
+        map
     }
 
     /// How much room there is to the nearest hazard, m; below zero the duck should not be there.

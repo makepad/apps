@@ -21,6 +21,8 @@ use std::path::Path;
 pub const STOPPED: &str = "refused: operator E-STOP is active";
 pub const EMERGENCY_STOP: &str = "emergency_stop";
 pub const DOCKED: &str = "refused: the duck sits on its charger or on a desk, where only its head may move; the operator can switch the desk mode off";
+/// What walks the duck about: an agent and the large model need the operator's "Click to Go" for it.
+pub const WALKS: [&str; 10] = ["walk", "come_over", "follow_me", "kick_ball", "go_to_place", "go_to_point", "explore_frontier", "walk_to_object", "find_object", "scan_surroundings"];
 const NO_PEOPLE: &str = "nothing tells the duck where people are yet; look with look_camera and walk in short steps";
 const NO_BALL: &str = "nothing tells the duck where the ball is yet; look with look_camera and walk in short steps";
 const TOOK_OVER: &str = "the operator took over";
@@ -413,6 +415,28 @@ fn refusal(call: &ToolCall, now: &Now) -> Option<String> {
     Some(why.into())
 }
 
+/// Why a call would be refused if it came now; `None` also for a tool that is not of this module.
+pub fn objects(name: &str, args: &[(String, String)], now: &Now, trackers: &Trackers) -> Option<String> {
+    if !TOOLS.iter().any(|(tool, ..)| *tool == name) {
+        return None;
+    }
+    match ToolCall::read(name, args) {
+        Ok(call) => refusal(&call, now).or_else(|| trackers.misses(&call).map(Into::into)),
+        Err(why) => Some(why),
+    }
+}
+
+impl Trackers {
+    /// What nothing tells the duck, if the call needs it.
+    fn misses(&self, call: &ToolCall) -> Option<&'static str> {
+        match call {
+            ToolCall::Play(Play::ComeOver | Play::FollowMe) if !self.person => Some(NO_PEOPLE),
+            ToolCall::Play(Play::KickBall) if !self.ball => Some(NO_BALL),
+            _ => None,
+        }
+    }
+}
+
 /// What the duck objected to, if it did. The beak is no tool's: only the speech moves it. And a duck
 /// without policies still walks.
 fn objection(notice: Notice) -> Option<String> {
@@ -473,6 +497,8 @@ impl Runner {
             }
             Ok(ToolCall::Stop) => {
                 self.stop_walks("cut short by stop", now.at);
+                // To nod is to turn the head several times.
+                self.queue_out(|call| matches!(call, ToolCall::Head(_)), "cut short by stop");
                 self.asked = Some(None);
                 acts.push(stand_still());
                 self.replies[number] = Some(done(name, vec![]));
@@ -498,6 +524,23 @@ impl Runner {
     pub fn answer(&mut self, number: usize, reply: Reply) {
         if let Some(place) = self.replies.get_mut(number) {
             *place = Some(reply);
+        }
+    }
+
+    /// The number of the newest answer.
+    pub fn newest(&self) -> Option<usize> {
+        self.replies.len().checked_sub(1)
+    }
+
+    /// The answer with that number, if it is there.
+    pub fn take_reply(&mut self, number: usize) -> Option<Reply> {
+        self.replies.get_mut(number)?.take()
+    }
+
+    /// Forgets the answers that nobody waits for, unless something still goes on.
+    pub fn rest(&mut self) {
+        if self.queue.is_empty() && self.running.is_none() {
+            self.replies.clear();
         }
     }
 
@@ -611,11 +654,7 @@ impl Runner {
             }
             let Some((number, call, session)) = self.queue.pop_front() else { return };
             let name = call.name();
-            let unseen = match call {
-                ToolCall::Play(Play::ComeOver | Play::FollowMe) if !self.trackers.person => Some(NO_PEOPLE.into()),
-                ToolCall::Play(Play::KickBall) if !self.trackers.ball => Some(NO_BALL.into()),
-                _ => None,
-            };
+            let unseen = self.trackers.misses(&call).map(Into::into);
             let away = (call.moves() && session != now.duck.session).then(|| AWAY.into());
             match refusal(&call, now).or(away).or(unseen) {
                 Some(why) => self.replies[number] = Some(failed(name, why)),

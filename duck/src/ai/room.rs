@@ -175,7 +175,7 @@ impl Places {
 }
 
 /// A place's name as it is kept: "The Toy-Box!" is "toy box".
-fn named(name: &str) -> Option<String> {
+pub fn named(name: &str) -> Option<String> {
     let words: Vec<_> = name.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).map(str::to_lowercase).collect();
     let from = words.iter().take_while(|word| matches!(word.as_str(), "the" | "a" | "an" | "my" | "our")).count();
     let name: String = words[from..].join(" ").chars().take(40).collect();
@@ -184,13 +184,36 @@ fn named(name: &str) -> Option<String> {
 
 const SAVE_PLACE: &str = "save_place";
 const GO_TO_PLACE: &str = "go_to_place";
+const GO_TO_POINT: &str = "go_to_point";
+const EXPLORE: &str = "explore_frontier";
+/// These plan over the whole room, which the small quick model is not asked to do.
+pub const FOR_PLANNERS: [&str; 2] = [GO_TO_POINT, EXPLORE];
+/// How far one exploring walk goes where nobody says otherwise, m.
+const EXPLORE_M: f32 = 3.;
 
 pub fn specs() -> Vec<ToolSpec> {
     let name = |what: &str| format!(r#"{{"type":"object","properties":{{"name":{{"type":"string","description":"{what}"}}}},"required":["name"],"additionalProperties":false}}"#);
     let mut specs = world_tools::specs();
     specs.push(ToolSpec::new(GO_TO_PLACE, "Walks to a place that has been given a name before, such as the desk. world_summary tells the names.", name("the place's name")));
     specs.push(ToolSpec::new(SAVE_PLACE, "Gives the place where the duck stands now a name, to walk back to later.", name("one to three plain words, such as toy box")));
+    specs.push(ToolSpec::new(GO_TO_POINT, "Walks to a point of the map, around what is in the way and never over an edge; answers when it is there. Take the point from what is around you.",
+        r#"{"type":"object","properties":{"x":{"type":"number","description":"m, in the map's frame"},"y":{"type":"number","description":"m"}},"required":["x","y"],"additionalProperties":false}"#));
+    specs.push(ToolSpec::new(EXPLORE, "Walks to the safe place at the edge of the known floor where there is the most to discover. Call it again and again to explore a room, with scan_surroundings in between.",
+        r#"{"type":"object","properties":{"max_dist_m":{"type":"number","description":"the longest way there, m; 3 if left out"}},"additionalProperties":false}"#));
     specs
+}
+
+/// Finite numbers by these names, each at most once and nothing else.
+fn numbers<const N: usize>(args: &[(String, String)], names: [&str; N]) -> Result<[Option<f32>; N], String> {
+    let mut out = [None; N];
+    for (key, value) in args {
+        let at = names.iter().position(|name| name == key).ok_or_else(|| format!("there is no {key}"))?;
+        let number = value.trim().parse::<f32>().ok().filter(|v| v.is_finite()).ok_or_else(|| format!("{key} must be a number, not {value:?}"))?;
+        if out[at].replace(number).is_some() {
+            return Err(format!("{key} is given twice"));
+        }
+    }
+    Ok(out)
 }
 
 /// Who waits to hear how a walk ended.
@@ -318,7 +341,8 @@ impl Room {
         (self.now.source, self.now.session) == (duck.source, duck.session)
     }
 
-    fn is_of(&self, duck: &DuckSnapshot, at: f64) -> bool {
+    /// Whether it tells of this duck, and of now.
+    pub fn is_of(&self, duck: &DuckSnapshot, at: f64) -> bool {
         is_of(&self.now, duck, at)
     }
 
@@ -341,7 +365,7 @@ impl Room {
     }
 
     pub fn is_tool(name: &str) -> bool {
-        name == SAVE_PLACE || name == GO_TO_PLACE || world_tools::specs().iter().any(|spec| spec.name == name)
+        name == SAVE_PLACE || name == GO_TO_PLACE || FOR_PLANNERS.contains(&name) || world_tools::specs().iter().any(|spec| spec.name == name)
     }
 
     /// Takes a call of the model whose answer has that number. The answer, if it is there at once.
@@ -366,6 +390,16 @@ impl Room {
                 },
                 Err(why) => failed(GO_TO_PLACE, why),
             }),
+            GO_TO_POINT | EXPLORE => {
+                let to = if name == EXPLORE { self.frontier(args) } else { numbers(args, ["x", "y"]).and_then(|at| if let [Some(x), Some(y)] = at { Ok([x, y]) } else { Err("x and y are needed".into()) }) };
+                match to.and_then(|at| self.set_out(at, now, acts)) {
+                    Ok(()) => {
+                        self.set_asker(Some(Asker::Model(number)));
+                        return None;
+                    }
+                    Err(why) => Some(failed(name, why)),
+                }
+            }
             _ => self.tools.call(name, args, now, &self.now, &mut self.orders, acts),
         };
         if reply.is_none() {
@@ -374,6 +408,18 @@ impl Room {
         }
         self.flush();
         reply
+    }
+
+    /// Where there is the most to discover, no farther than it was told.
+    fn frontier(&self, args: &[(String, String)]) -> Result<[f32; 2], String> {
+        let [most] = numbers(args, ["max_dist_m"])?;
+        let best = self.now.frontiers.best(most.unwrap_or(EXPLORE_M));
+        best.map(|target| [target.x, target.y]).ok_or_else(|| "no safe place at the edge of the known floor is within reach; scan_surroundings may find one".into())
+    }
+
+    /// The newest of the map.
+    pub fn world(&self) -> &WorldSnapshot {
+        &self.now
     }
 
     /// Names the place where the duck stands.

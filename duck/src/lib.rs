@@ -16,6 +16,7 @@ mod companion;
 mod daemon;
 mod duck_model;
 mod duck_stage;
+mod embodied;
 mod gauges;
 mod home;
 mod link;
@@ -38,6 +39,8 @@ use ai::room::{Places, Room};
 use ai::voice::{Mic, ROBOT_QUACKS};
 use ai::Brain;
 use companion::host::Idle;
+use embodied::remote::Remote;
+use embodied::MindMode;
 use home::{Action, ElvisOrder, Home, HomeEvent, HomeOrder};
 use panel::{DuckHome, DuckHomeAction};
 use people::People;
@@ -55,6 +58,7 @@ use types::Feed;
 
 // What the functions of [`world`] and [`stream`] take and give, and what that is made of.
 pub use ai::tools::{Act, Now, Reply};
+pub use embodied::frontiers::{FrontierTarget, Frontiers};
 pub use audio::Call;
 pub use link::{CameraFrame, CameraPose, FrameStamp, PolicySlotInfo, PoseSample, ShortStr, SkillRequest, Telemetry, TofFrame, VideoFrame, TOF_ZONES};
 pub use scene::Picture;
@@ -106,6 +110,13 @@ const SIM_COMMANDS: [(&[LiveId], UiCmd); 4] =
 const POWER: [(&[LiveId], UiCmd); 3] = [(ids!(init), UiCmd::Init), (ids!(enable), UiCmd::Enable), (ids!(relax), UiCmd::Relax)];
 const LAMP: [[u8; 3]; 4] = [[0; 3], [255, 255, 255], [255, 150, 20], [40, 90, 255]];
 pub const LAMP_NAMES: [&str; 4] = ["Off", "White", "Amber", "Blue"];
+/// The lamp shines so while an agent from outside is the duck's mind: none of the operator's colours, and not so bright
+/// that it would colour what the duck sees.
+const MIND_LAMP: [u8; 3] = [110, 0, 74];
+/// Why a walk ends where the desk mode begins.
+const ONLY_HEAD: &str = "only its head may move now";
+/// How soon it is lit again where something else has changed it, s.
+const MIND_LAMP_EVERY: f64 = 1.;
 /// Without sound from the robot's microphone for this long, it is not open, s.
 const ROBOT_QUIET: f64 = 0.5;
 const SPEEDS: [SimSpeed; 3] = [SimSpeed::Paused, SimSpeed::Quarter, SimSpeed::Full];
@@ -487,6 +498,12 @@ pub struct App {
     #[rust] beak: BeakSync,
     /// Whose picture the GPU was asked for, if it is the model's.
     #[rust] ai_capture: Option<u64>,
+    /// The way in for an agent, closed until the operator opens it.
+    #[rust] remote: Option<Remote>,
+    /// The picture that the GPU was asked for is the agent's as well.
+    #[rust] mind_capture: bool,
+    /// The lamp as the operator wants it, while it shines for an agent, and when it is lit again at the soonest.
+    #[rust] own_lamp: Option<([u8; 3], f64)>,
     /// Frames for which the conversation is still scrolled to its end.
     #[rust] ai_scrolls: u8,
     #[rust(2usize)] speed: usize,
@@ -529,6 +546,8 @@ impl App {
             Err(e) => self.own_notice = format!("The simulator cannot start: {e}"),
         }
         self.wake_ai(cx);
+        self.ai.mind.borrow_mut().clean_up();
+        self.remote = Some(Remote::open(cx, self.ai.mind.clone(), self.clock));
         if let Some(host) = data_dir().and_then(|dir| std::fs::read_to_string(dir.join(LAST_HOST)).ok()) {
             self.ui.widget(cx, ids!(host)).set_text(cx, host.trim());
         }
@@ -610,6 +629,89 @@ impl App {
         if self.ai.change_duck(self.voice.as_mut()) {
             self.send(UiCmd::Drive(Stick::now([0.; 3], 0)));
         }
+        // While it still is this one's.
+        self.light_mind();
+    }
+
+    /// The operator chooses who thinks for the duck.
+    fn choose_mind(&mut self, mode: MindMode) {
+        self.own_notice.clear();
+        self.ai.choose_mind(mode, self.clock.elapsed().as_secs_f64(), self.voice.as_mut());
+        self.light_mind();
+    }
+
+    /// Lights the lamp while an agent is the duck's mind, so that everybody near it sees that, and puts it back after.
+    fn light_mind(&mut self) {
+        let (is_agent, at) = (self.ai.mind.borrow().is_agent(), self.clock.elapsed().as_secs_f64());
+        let (lamp, notice) = (self.shown.flashlight_rgb, self.shown.notice);
+        match &mut self.own_lamp {
+            None if is_agent => {
+                // A dance may have lit it in its own colours.
+                self.own_lamp = Some((self.ai.companion.give_lamp().unwrap_or(lamp), at + MIND_LAMP_EVERY));
+                self.pass(UiCmd::Flashlight(MIND_LAMP));
+            }
+            Some((own, _)) if !is_agent => {
+                let own = *own;
+                self.own_lamp = None;
+                self.pass(UiCmd::Flashlight(own));
+            }
+            // It may have none.
+            Some((_, due)) if lamp != MIND_LAMP && at >= *due && notice != Notice::Refused(kind::FLASHLIGHT) => {
+                *due = at + MIND_LAMP_EVERY;
+                self.pass(UiCmd::Flashlight(MIND_LAMP));
+            }
+            _ => {}
+        }
+    }
+
+    /// Lights the lamp as the operator wants it, or keeps that until no agent is there.
+    fn set_lamp(&mut self, rgb: [u8; 3]) {
+        match &mut self.own_lamp {
+            Some((own, _)) => {
+                *own = rgb;
+                self.own_notice = "The lamp shows that an agent is Elvis's mind. Yours comes back after it.".into();
+            }
+            None => self.send(UiCmd::Flashlight(rgb)),
+        }
+    }
+
+    /// Takes the picture that an agent waits for. `is_new`: the robot has just sent one; an older one would not do.
+    fn capture_for_mind(&mut self, cx: &mut Cx, is_new: bool) {
+        if !self.ai.mind.borrow().wants_picture() || self.source == DuckSource::LiveLink && !is_new {
+            return;
+        }
+        // One that is under way was asked for before: this one comes after it.
+        let taken = self.scene(cx, |cx, scene| (!scene.is_capturing()).then(|| scene.capture_eye(cx))).flatten();
+        match taken {
+            None => {}
+            Some(Ok(picture)) => {
+                self.ai.mind.borrow_mut().picture_is_coming();
+                match picture {
+                    Some(picture) => self.show_mind(cx, picture),
+                    None => self.mind_capture = true,
+                }
+            }
+            Some(Err(_)) => self.ai.mind.borrow_mut().lose_picture("the camera has no picture yet"),
+        }
+    }
+
+    /// Answers the agent's requests that have waited long enough.
+    fn answer_mind(&mut self) {
+        self.ai.mind.borrow_mut().answer_waiting(self.clock.elapsed().as_secs_f64());
+        if let Some(remote) = &mut self.remote {
+            remote.answer();
+        }
+    }
+
+    /// Writes a picture down for the agent, away from the screen's thread.
+    fn show_mind(&mut self, cx: &mut Cx, picture: Picture) {
+        let mut mind = self.ai.mind.borrow_mut();
+        let Some((slot, wide)) = mind.place_picture() else { return };
+        let seq = slot.seq;
+        match cx.task_pool().submit(Class::Interactive, move || slot.write(picture, wide)) {
+            Ok(task) => mind.picture_is_written(seq, task),
+            Err(e) => mind.lose_picture(&format!("{e:?}")),
+        }
     }
 
     /// Drops what still waits to move the duck shown, before it is another one or was away.
@@ -627,7 +729,7 @@ impl App {
         let shown = self.ducks.of(self.source).copied();
         if self.may.follow(self.ducks.session()) && self.source == DuckSource::LiveLink {
             self.ai.companion.idle = self.may.idle[self.source as usize];
-            self.ai.stop_walking();
+            self.ai.stop_walking(ONLY_HEAD);
         }
         match shown.filter(|snapshot| snapshot.step > 0) {
             // Without a link, or before its thread has published, a standing duck is shown, not what the
@@ -680,6 +782,7 @@ impl App {
     fn run_ai(&mut self, cx: &mut Cx) {
         let stopped = self.is_stopped();
         let Some(mut voice) = self.voice.take() else { return };
+        self.ai.may_walk = self.may.goes[self.source as usize];
         self.ai.mouth.robot_speaks = self.ducks.robot_speaks(self.source);
         self.ai.mouth.robot_sounds = self.link.as_ref().is_some_and(Worker::is_speaking);
         voice.speak_elsewhere(self.ai.mouth.robot_speaks);
@@ -768,7 +871,7 @@ impl App {
         self.may.idle[self.source as usize] = idle;
         self.ai.companion.idle = idle;
         if self.ai.companion.is_docked() {
-            self.ai.stop_walking();
+            self.ai.stop_walking(ONLY_HEAD);
             self.pass(UiCmd::Drive(Stick::now([0.; 3], 0)));
         }
     }
@@ -799,7 +902,7 @@ impl App {
     fn obey_home(&mut self, order: ElvisOrder) {
         let mut feel = |emotion| if self.source == DuckSource::Sim { self.pass(UiCmd::Express(emotion)) };
         match order {
-            ElvisOrder::Lamp(rgb) => self.send(UiCmd::Flashlight(rgb)),
+            ElvisOrder::Lamp(rgb) => self.set_lamp(rgb),
             ElvisOrder::Dance => self.ai.begin_dance(),
             ElvisOrder::Sleep => feel(Emotion::Sleepy),
             ElvisOrder::Wake => feel(Emotion::Happy),
@@ -876,7 +979,7 @@ impl App {
         match command.unscoped() {
             UiCmd::Head(head) => head.into_iter().enumerate().for_each(|(i, rad)| set(i, rad.to_degrees())),
             UiCmd::BodyPose([height, roll, pitch]) => [height * 1e3, roll.to_degrees(), pitch.to_degrees()].into_iter().enumerate().for_each(|(i, value)| set(4 + i, value)),
-            UiCmd::Flashlight(rgb) => self.ui.segmented_control(cx, ids!(lamp)).set_selected(cx, lamp_index(rgb)),
+            UiCmd::Flashlight(rgb) if self.own_lamp.is_none() => self.ui.segmented_control(cx, ids!(lamp)).set_selected(cx, lamp_index(rgb)),
             _ => {}
         }
     }
@@ -894,6 +997,21 @@ impl App {
         if let Some(worker) = self.worker() {
             worker.send(UiCmd::Scoped(session, Motion::Beak(asked.max(level))));
         }
+    }
+
+    /// Who thinks for the duck, and that an agent does: nobody in front of the screen should have to look for it.
+    fn show_mind_mode(&mut self, cx: &mut Cx) {
+        let (mode, left) = { let mind = self.ai.mind.borrow(); (mind.mode(), mind.lease_left(self.clock.elapsed().as_secs_f64())) };
+        for id in [ids!(mind) as &[LiveId], ids!(ai_mind)] {
+            self.ui.segmented_control(cx, id).set_selected(cx, mode as usize);
+        }
+        self.ui.view(cx, ids!(agent_banner)).set_visible(cx, left.is_some());
+        let Some(left) = left else { return };
+        let mut words = std::mem::take(&mut self.words);
+        words.clear();
+        let _ = write!(words, "Embodied Agent is live: an agent from outside {} what is said to Elvis, and moves him. {left:.0} s left unless it asks again.", if self.ai.sees { "gets Elvis's pictures and" } else { "gets" });
+        self.ui.label(cx, ids!(agent_note)).set_text(cx, &words);
+        self.words = words;
     }
 
     fn show_ai_page(&mut self, cx: &mut Cx) {
@@ -1113,6 +1231,7 @@ impl App {
             Look::Goes => self.ai.sight = None,
             _ => {}
         }
+        let is_new = matches!(look, Look::New(_));
         self.scene(cx, |cx, scene| match look {
             Look::New(picture) => scene.show_picture(cx, &picture, now),
             Look::Goes => scene.forget_picture(cx),
@@ -1125,6 +1244,9 @@ impl App {
         self.drive(now);
         self.run_home();
         self.run_ai(cx);
+        self.light_mind();
+        self.capture_for_mind(cx, is_new);
+        self.answer_mind();
         self.move_robots_beak(cx, now);
         for worker in [&mut self.sim, &mut self.link].into_iter().flatten() {
             worker.flush();
@@ -1296,6 +1418,7 @@ impl App {
         self.ui.button(cx, ids!(picture)).set_enabled(cx, self.saving.is_none());
         let idle = Idle::ALL.iter().position(|idle| *idle == self.may.idle[self.source as usize]).unwrap_or(0);
         self.ui.segmented_control(cx, ids!(idle)).set_selected(cx, idle);
+        self.show_mind_mode(cx);
         self.show_ai_page(cx);
         if let Some(panel) = &mut self.panel {
             panel.show(cx, &self.ui, word);
@@ -1383,9 +1506,18 @@ impl MatchEvent for App {
         } else if clicked(cx, ids!(map)) {
             self.maps = !self.maps;
         } else if clicked(cx, ids!(click_go)) {
-            self.may.goes[self.source as usize] ^= true;
+            let goes = &mut self.may.goes[self.source as usize];
+            *goes ^= true;
+            if self.ai.let_walk(*goes) {
+                self.pass(UiCmd::Drive(Stick::now([0.; 3], 0)));
+            }
         } else if let Some(i) = tab(cx, ids!(idle)) {
             self.set_idle(Idle::ALL[i.min(2)]);
+        } else if let Some(i) = tab(cx, ids!(mind)).or_else(|| tab(cx, ids!(ai_mind))) {
+            self.choose_mind(MindMode::ALL[i.min(2)]);
+        } else if clicked(cx, ids!(agent_end)) {
+            let local = self.ai.mind.borrow().local();
+            self.choose_mind(local);
         } else if let Some(i) = tab(cx, ids!(ai_big)) {
             self.ai.asks = Asks::ALL[i.min(2)];
         } else if let Some(i) = tab(cx, ids!(ai_provider)) {
@@ -1428,7 +1560,7 @@ impl MatchEvent for App {
                 self.page = Page::ALL[i.min(2)];
             }
         } else if let Some(i) = tab(cx, ids!(lamp)) {
-            self.send(UiCmd::Flashlight(LAMP[i.min(3)]));
+            self.set_lamp(LAMP[i.min(3)]);
         } else if let Some(rate) = self.ui.slider(cx, ids!(drop_rate)).slided(actions) {
             self.send(UiCmd::DropPerMille(rate.clamp(0., 50.) as u16));
         } else if let Some(i) = POSE.iter().position(|id| self.ui.slider(cx, id).slided(actions).is_some()) {
@@ -1495,23 +1627,32 @@ impl AppMain for App {
                     cx.quit();
                 }
                 if let Some(Some(done)) = self.scene(cx, |cx, scene| scene.take_capture(cx)) {
-                    let saves = std::mem::take(&mut self.saves_picture);
+                    let (saves, shows_mind) = (std::mem::take(&mut self.saves_picture), std::mem::take(&mut self.mind_capture));
                     let (taken, wanted) = (self.ai_capture.take(), self.ai.wants_picture());
                     let ours = wanted.filter(|_| taken == wanted);
                     match done {
-                        // One picture serves both who asked for it.
-                        Ok(picture) => match (ours, saves) {
-                            (Some(id), true) => {
-                                self.show_ai(cx, id, Picture { rgba: picture.rgba.clone(), ..picture });
-                                self.save(cx, picture);
+                        // One picture serves all who asked for it.
+                        Ok(picture) => {
+                            let copy = || Picture { rgba: picture.rgba.clone(), ..picture };
+                            if shows_mind {
+                                self.show_mind(cx, copy());
                             }
-                            (Some(id), false) => self.show_ai(cx, id, picture),
-                            (None, true) => self.save(cx, picture),
-                            (None, false) => {}
-                        },
+                            match (ours, saves) {
+                                (Some(id), true) => {
+                                    self.show_ai(cx, id, copy());
+                                    self.save(cx, picture);
+                                }
+                                (Some(id), false) => self.show_ai(cx, id, picture),
+                                (None, true) => self.save(cx, picture),
+                                (None, false) => {}
+                            }
+                        }
                         Err(e) => {
                             if saves {
                                 self.own_notice = format!("The picture was not saved: {e:?}");
+                            }
+                            if shows_mind {
+                                self.ai.mind.borrow_mut().lose_picture("the camera's picture was lost");
                             }
                             if let Some(id) = ours {
                                 self.ai.see(id, Err(format!("the camera's picture was lost: {e:?}")));
@@ -1595,6 +1736,9 @@ impl AppMain for App {
         }
         if let Some(frame) = self.frame.is_event(event) {
             self.next_frame(cx, frame.time);
+        }
+        if let Some(remote) = &mut self.remote {
+            remote.handle_event(cx, event);
         }
         if let Some(panel) = &self.panel {
             panel.show.borrow_mut().handle_event(cx, event);

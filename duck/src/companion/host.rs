@@ -130,6 +130,8 @@ pub struct Companion {
     pub idle: Idle,
     /// The robot is plugged in.
     pub charges: bool,
+    /// The lamp shows something else, and no dance lights it.
+    pub lamp_is_taken: bool,
     /// What its eye sees is dark.
     pub dark: bool,
     /// Where somebody was heard or seen last, and that same not yet turned into a place: to the left and up
@@ -267,8 +269,13 @@ impl Companion {
         self.engine.sleep();
         // The lamp and the beak are put right when there is a duck to tell.
         let sent = Sent { beak: self.sent.beak, lamp_was: self.sent.lamp_was, ..Sent::default() };
-        *self = Self { engine: self.engine, trackers: self.trackers, ended: self.ended, refused: self.refused, leaves_it: self.leaves_it, has_tof: self.has_tof, idle: self.idle, charges: self.charges, dark: self.dark, holds_until: self.holds_until, sent, ..Self::default() };
+        *self = Self { engine: self.engine, trackers: self.trackers, ended: self.ended, refused: self.refused, leaves_it: self.leaves_it, has_tof: self.has_tof, idle: self.idle, charges: self.charges, lamp_is_taken: self.lamp_is_taken, dark: self.dark, holds_until: self.holds_until, sent, ..Self::default() };
         walked
+    }
+
+    /// Somebody else lights the lamp from now on: how it was before the dance, if that had changed it.
+    pub fn give_lamp(&mut self) -> Option<[u8; 3]> {
+        self.sent.lamp_was.take()
     }
 
     /// Another duck from now on, see [`Self::sleep`].
@@ -438,7 +445,7 @@ impl Companion {
             *drive_due = 0.;
             acts.push(Act::Send(UiCmd::Drive(Stick::now([0.; 3], session))));
         }
-        if let Some(lamp) = out.lamp.filter(|_| !no_lamp) {
+        if let Some(lamp) = out.lamp.filter(|_| !no_lamp && !self.lamp_is_taken) {
             lamp_was.get_or_insert(duck.flashlight_rgb);
             if now.at >= *lamp_due {
                 *lamp_due = now.at + LAMP_EVERY;

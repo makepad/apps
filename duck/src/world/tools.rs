@@ -125,7 +125,7 @@ pub fn context(world: &WorldSnapshot) -> Value {
 }
 
 /// Why the duck must not walk by itself now.
-fn refusal(now: &Now) -> Option<&'static str> {
+pub fn refusal(now: &Now) -> Option<&'static str> {
     let duck = now.duck;
     Some(match () {
         _ if now.stopped || duck.operator_stop != OperatorStop::None => STOPPED,

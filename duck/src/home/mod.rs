@@ -9,7 +9,7 @@ mod dmx;
 mod elvis;
 mod hue;
 pub(crate) mod store;
-mod words;
+pub(crate) mod words;
 
 use crate::ai::tools::Reply;
 use makepad_ai_hub::local_llm::ToolSpec;

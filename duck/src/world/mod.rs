@@ -19,6 +19,7 @@ pub mod voxel_map;
 
 use crate::daemon::tof::{direction, place, sensor_m, turn, HEAD_LINK};
 use crate::daemon::world::SimWorld;
+use crate::embodied::frontiers::{FrontierFinder, Frontiers};
 use crate::link::{CameraPose, TOF_ZONES};
 use crate::stream::video_router::{stock_camera, STOCK_EYE_M};
 use crate::types::{tof_is_usable, DuckSnapshot, DuckSource, TOF_NO_TARGET};
@@ -629,6 +630,8 @@ pub struct WorldSnapshot {
     pub session: u32,
     /// How many [`Order::StartOver`]s it knows of. With fewer than [`World::robot`] it tells of a map that is over.
     pub reset_gen: u32,
+    /// Where there is more to see, and how much was seen.
+    pub frontiers: Frontiers,
 }
 const _: () = assert!(size_of::<WorldSnapshot>() <= 8192 && !std::mem::needs_drop::<WorldSnapshot>());
 
@@ -648,9 +651,13 @@ impl Default for WorldSnapshot {
             source: DuckSource::Sim,
             session: 0,
             reset_gen: 0,
+            frontiers: Frontiers::default(),
         }
     }
 }
+
+/// How often it is looked for where there is more to see, s.
+const EXPLORES_EVERY: f64 = 0.5;
 
 /// What the screen asks of the world's thread.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -680,11 +687,15 @@ pub struct WorldEngine {
     session: Option<(DuckSource, u32)>,
     /// The time of the newest word that counted, and when it came.
     heard: (f64, Instant),
+    finder: FrontierFinder,
+    frontiers: Frontiers,
+    /// When they are looked for again, and the map's revision that they were last read from.
+    explored: (f64, Option<u32>),
 }
 
 impl WorldEngine {
     pub fn new(config: WorldConfig) -> Self {
-        Self { map: DuckWorldMap::new(config), navigator: Navigator::default(), perception: Perception::default(), errand: 0, robot: 0, session: None, heard: (0., Instant::now()) }
+        Self { map: DuckWorldMap::new(config), navigator: Navigator::default(), perception: Perception::default(), errand: 0, robot: 0, session: None, heard: (0., Instant::now()), finder: FrontierFinder::default(), frontiers: Frontiers::default(), explored: (0., None) }
     }
 
     /// The duck's own clock, which goes on between two of its words.
@@ -719,6 +730,7 @@ impl WorldEngine {
         self.navigator.halt();
         self.perception.start_over();
         self.session = None;
+        (self.frontiers, self.explored) = (Frontiers::default(), (0., None));
     }
 
     /// A picture of another robot or session than the duck's shows another room.
@@ -752,7 +764,17 @@ impl WorldEngine {
         // The segmenter knows things by their names, not by our numbers.
         let query = self.navigator.query().and_then(|label| self.map.entities.name_of(label));
         self.perception.plan(now, &self.map, query, jobs);
+        self.explore(now);
         self.navigator.step(&self.map, now)
+    }
+
+    /// Looks where there is more to see, if the map has changed since the last time.
+    fn explore(&mut self, now: f64) {
+        let revision = Some(self.map.costmap.revision);
+        if self.session.is_some() && now >= self.explored.0 && self.explored.1 != revision {
+            self.explored = (now + EXPLORES_EVERY, revision);
+            self.frontiers = self.finder.find(&self.map.costmap, &self.map.stance);
+        }
     }
 
     pub fn snapshot(&self) -> WorldSnapshot {
@@ -777,6 +799,7 @@ impl WorldEngine {
             source: self.session.unwrap_or_default().0,
             session: self.session.unwrap_or_default().1,
             reset_gen: self.robot,
+            frontiers: self.frontiers,
         }
     }
 }

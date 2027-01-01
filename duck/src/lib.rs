@@ -851,8 +851,9 @@ impl App {
     fn speak_on_robot(&mut self) {
         self.ai.cover_own_voice(self.link.as_ref().is_some_and(Worker::is_speaking), self.voice.as_ref());
         let mouth = &mut self.ai.mouth;
-        let (hushes, pcm) = (std::mem::take(&mut mouth.hushes_robot), std::mem::take(&mut mouth.for_robot));
+        // Without a link it waits, as the mouth counts it, until the mouth is told of another loudspeaker.
         let (Some(link), Some(robot)) = (&mut self.link, &self.ducks.robot) else { return };
+        let (hushes, pcm) = (std::mem::take(&mut mouth.hushes_robot), std::mem::take(&mut mouth.for_robot));
         if hushes {
             link.hush_speaker();
         }
@@ -1092,7 +1093,7 @@ impl App {
     fn choose_voice(&mut self, cx: &mut Cx, i: usize) {
         let Some(id) = self.ai.mouth.choice.ids.get(i).cloned() else { return };
         self.ai.choose_voice(&id, self.voice.as_mut());
-        self.unkept_voice = Some(id);
+        self.unkept_voice = Some(self.ai.mouth.choice.kept().into());
         self.keep_voice(cx);
     }
 

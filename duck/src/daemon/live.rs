@@ -12,10 +12,14 @@
 //! A datagram may get lost. So over UDP a stop is told again until the robot says that it stopped, the
 //! last word is said more than once, and an empty datagram tells a silent operator's robot that the link
 //! is there: without one it gives up its torque after 220 ms.
+//!
+//! MakepadOS may stream H.264. It is asked for that first, where this machine decodes it, and for single pictures if
+//! it refuses or does not answer. A picture builds on the one before it, so after a lost one all are left out until the
+//! next key frame.
 use super::tof::HEAD_LINK;
 use super::Ends;
-use crate::link::{hear, kind, CameraPose, FrameReader, Heard, LinkError, Message, Outbox, RobotState, WireMode, HEADER, MAX_PAYLOAD, VERSION};
-use crate::stream::video_router::{stamp_from, stock_camera, Arrived};
+use crate::link::{hear, kind, CameraFrame, CameraPose, FrameReader, FrameStamp, H264Frame, Heard, LinkError, Message, Outbox, RobotState, WireMode, HEADER, MAX_PAYLOAD, VERSION};
+use crate::stream::video_router::{stamp_from, stock_camera, Arrived, FrameRouter};
 use crate::types::{DuckSnapshot, DuckSource, FallRecoveryBadge, Feed, Notice, OperatorStop, Stick, UiCmd, DEADMAN_MS};
 use fab_microduck::alpha;
 use fab_microduck::behavior::{DuckMode, StopCause};
@@ -23,11 +27,15 @@ use fab_microduck::dynamixel::{xl330, ServoHealth};
 use fab_microduck::imu::{normalized, tilt};
 use fab_microduck::sim::{Physics, Simulator};
 use fab_microduck::JOINTS;
+use makepad_video::nv12::nv12_to_rgb8;
+use makepad_video::{DecodedFrame, StreamVideoCodec, VideoStreamDecoder};
+use makepad_widgets::log;
 use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
-use std::sync::atomic::Ordering;
-use std::sync::mpsc::{channel, Receiver, Sender, SyncSender, TryRecvError, TrySendError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, TrySendError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -45,6 +53,18 @@ const STICK: Duration = Duration::from_millis(DEADMAN_MS * 3 / 5);
 const PICTURE: Duration = Duration::from_secs(1);
 /// How long it is asked for none after it refused one: a camera that is off is not asked without a pause.
 const REFUSED: Duration = Duration::from_millis(100);
+/// How often H.264 is asked for while it comes; the robot goes on for 2 s. And while it does not.
+const FILM_AGAIN: Duration = Duration::from_millis(500);
+const FILM_RETRY: Duration = Duration::from_secs(5);
+/// A robot that streams H.264 has begun by now. Until then it is asked for no single pictures.
+const FILM_BEGINS: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 2000 });
+/// How long a decoder that works on its own threads is asked for the last picture, and how often.
+const DECODED_WITHIN: Duration = Duration::from_millis(500);
+const DECODED_POLL: Duration = Duration::from_millis(5);
+/// Key frames without any picture after which this machine is taken not to decode the stream.
+const BLIND_KEYS: u32 = 4;
+/// A small file can claim a huge picture. This is a 4K one.
+const MOST_PIXELS: u64 = 3840 * 2160;
 /// Samples of a frame of speech, 20 ms: a stop never has a longer one before it.
 const SPOKEN: usize = 480;
 const SPOKEN_TIME: Duration = Duration::from_millis(20);
@@ -213,6 +233,10 @@ struct Reassembler {
     current: Option<(u32, usize)>,
     /// The newest message that began, complete or not.
     newest: Option<u32>,
+    /// The last complete one.
+    done: Option<u32>,
+    /// One is missing between two that were complete. Whoever looks at it clears it.
+    has_gap: bool,
 }
 
 impl Reassembler {
@@ -242,6 +266,7 @@ impl Reassembler {
             return None;
         }
         self.current = None;
+        self.has_gap |= self.done.replace(id).is_some_and(|done| id != done.wrapping_add(1));
         Some(&self.bytes)
     }
 }
@@ -318,7 +343,8 @@ impl UdpTransport {
 impl Write for UdpTransport {
     /// `frames` begins with a whole one. One that fits in no datagram counts as written, but is left out.
     fn write(&mut self, frames: &[u8]) -> std::io::Result<usize> {
-        let mut end = 0;
+        let (mut end, sent_at) = (0, self.sent_at);
+        let mut is_later = false;
         while let Some(len) = frame_len(&frames[end..]) {
             if end == 0 && len > UDP_DATAGRAM_MAX {
                 return Ok(len);
@@ -331,10 +357,16 @@ impl Write for UdpTransport {
             // MakepadOS knows no later kinds, and drops what follows one in its datagram: that may be the word
             // to stand still.
             if of > kind::REQUEST_CAMERA {
+                is_later = end == len;
                 break;
             }
         }
-        self.send(&frames[..end])
+        let sent = self.send(&frames[..end])?;
+        if is_later {
+            // Nor does it take such a one alone for a sign of life.
+            self.sent_at = sent_at;
+        }
+        Ok(sent)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -659,6 +691,197 @@ impl Going {
     }
 }
 
+/// What the link hands to the thread that decodes.
+pub enum Seen {
+    Still(Arrived),
+    /// An H.264 picture, and the [`DuckSnapshot::session`] it came in. `follows`: the one that it builds on was
+    /// handed over right before it.
+    Film { frame: H264Frame, stamp: FrameStamp, session: u32, follows: bool },
+}
+
+/// The H.264 stream on one connection, as the link sees it.
+#[derive(Default)]
+struct Film {
+    /// The robot may know it: it is there over UDP, and has not refused.
+    may_ask: bool,
+    /// When it was first asked for, and last.
+    began: Option<Instant>,
+    asked: Option<Instant>,
+    /// When a picture last came.
+    came: Option<Instant>,
+    /// The last picture that came was handed over, and none was lost since.
+    is_whole: bool,
+    /// Pictures since then, and a second's count of them.
+    counted: Option<(Instant, u32)>,
+    fps: f32,
+}
+
+impl Film {
+    fn runs(&self) -> bool {
+        self.came.is_some_and(|at| at.elapsed() < PICTURE)
+    }
+
+    /// It comes, or may still begin to.
+    fn is_due(&self) -> bool {
+        self.runs() || self.began.is_none_or(|at| at.elapsed() < FILM_BEGINS)
+    }
+
+    fn take_in(&mut self) {
+        let now = Instant::now();
+        let fresh = self.runs();
+        self.came = Some(now);
+        let (since, count) = self.counted.filter(|_| fresh).unwrap_or((now, 0));
+        let time = now - since;
+        self.counted = Some(if time >= Duration::from_secs(1) {
+            self.fps = count as f32 / time.as_secs_f32();
+            (now, 1)
+        } else {
+            (since, count + 1)
+        });
+    }
+}
+
+/// Decodes H.264 into one picture that is used again and again.
+#[derive(Default)]
+struct FilmDecoder {
+    decoder: Option<VideoStreamDecoder>,
+    /// It had a key frame and everything since.
+    runs: bool,
+    /// What came out of the decoder; empty between calls.
+    decoded: Vec<DecodedFrame>,
+    /// Pictures in the decoder, by their time there, oldest first.
+    inside: VecDeque<(i64, FrameStamp)>,
+    pushed_at: Option<Instant>,
+    picture: CameraFrame,
+    /// Key frames since the last picture came out.
+    blind_keys: u32,
+}
+
+impl FilmDecoder {
+    /// Far more than any decoder keeps. Only stamps of pictures that never come out are dropped.
+    const INSIDE: usize = 32;
+
+    fn push(&mut self, frame: &H264Frame, stamp: FrameStamp, follows: bool, router: &mut FrameRouter) -> Result<(), String> {
+        let is_key = frame.flags & 1 != 0;
+        self.runs = is_key || self.runs && follows;
+        if !self.runs {
+            return Ok(());
+        }
+        self.blind_keys += u32::from(is_key);
+        let decoder = match &mut self.decoder {
+            Some(decoder) => decoder,
+            none => none.insert(VideoStreamDecoder::new_low_latency(StreamVideoCodec::H264).map_err(|e| format!("{e:?}"))?),
+        };
+        // In 100 ns.
+        let time = i64::from(frame.pts_ms) * 10_000;
+        if self.inside.len() == Self::INSIDE {
+            self.inside.pop_front();
+        }
+        self.inside.push_back((time, stamp));
+        self.pushed_at = Some(Instant::now());
+        let pushed = decoder.push_packet_into(&frame.annex_b, time, &mut self.decoded);
+        self.finish(pushed.map_err(|e| format!("{e:?}")), router)
+    }
+
+    /// Whether a picture may still come out by itself.
+    fn is_busy(&self) -> bool {
+        !self.inside.is_empty() && self.pushed_at.is_some_and(|at| at.elapsed() < DECODED_WITHIN)
+    }
+
+    fn poll(&mut self, router: &mut FrameRouter) -> Result<(), String> {
+        let Some(decoder) = &mut self.decoder else { return Ok(()) };
+        let ready = decoder.ready_into(&mut self.decoded);
+        self.finish(ready.map_err(|e| format!("{e:?}")), router)
+    }
+
+    /// Shows what came out. After an error it begins anew with the next key frame.
+    fn finish(&mut self, mut result: Result<(), String>, router: &mut FrameRouter) -> Result<(), String> {
+        let Some(decoder) = &mut self.decoder else { return result };
+        for frame in self.decoded.drain(..) {
+            let mut stamp = None;
+            while let Some((_, its)) = self.inside.pop_front_if(|(time, _)| *time <= frame.pts_100ns) {
+                stamp = Some(its);
+            }
+            let shown = show(&frame, stamp.unwrap_or_default(), &mut self.picture, router);
+            decoder.recycle(frame.nv12);
+            match shown {
+                Ok(()) => self.blind_keys = 0,
+                Err(why) => result = Err(why),
+            }
+        }
+        self.runs &= !decoder.take_restart();
+        if result.is_err() {
+            (self.decoder, self.runs) = (None, false);
+            self.inside.clear();
+        }
+        result
+    }
+}
+
+fn show(frame: &DecodedFrame, stamp: FrameStamp, picture: &mut CameraFrame, router: &mut FrameRouter) -> Result<(), String> {
+    let (Ok(width), Ok(height)) = (u16::try_from(frame.width), u16::try_from(frame.height)) else { return Err("too large".into()) };
+    if u64::from(width) * u64::from(height) > MOST_PIXELS {
+        return Err("too large".into());
+    }
+    if !nv12_to_rgb8(&frame.nv12, frame.width, frame.height, frame.color, &mut picture.rgb) {
+        return Err(format!("{width}x{height} in {} bytes", frame.nv12.len()));
+    }
+    (picture.width, picture.height) = (width, height);
+    router.publish_raw(picture, stamp).map_err(|e| format!("{e:?}"))
+}
+
+/// Decodes until the link is gone. Of single pictures that came while it was busy only the last counts; of H.264 each
+/// is decoded, as the next builds on it. `films`: whether this machine decodes H.264, as far as it has shown.
+pub fn watch(mut router: FrameRouter, arrivals: Receiver<Seen>, films: &AtomicBool) {
+    films.store(VideoStreamDecoder::decodes(StreamVideoCodec::H264), Ordering::Release);
+    let (mut film, mut fails) = (FilmDecoder::default(), false);
+    loop {
+        let wait = if film.is_busy() { DECODED_POLL } else { Duration::MAX };
+        let first = match arrivals.recv_timeout(wait) {
+            Ok(first) => Some(first),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+        let (mut still, mut result) = (None, Ok(()));
+        if first.is_none() {
+            result = film.poll(&mut router);
+        }
+        for seen in first.into_iter().chain(arrivals.try_iter()) {
+            match seen {
+                Seen::Still(Arrived::Gone) => {
+                    router.forget();
+                    (film, still) = (FilmDecoder::default(), None);
+                }
+                Seen::Still(picture) => still = Some(picture),
+                Seen::Film { frame, stamp, session, follows } => {
+                    router.session = session;
+                    result = result.and(film.push(&frame, stamp, follows, &mut router));
+                }
+            }
+        }
+        let shown = match still {
+            Some(Arrived::Video(video, session)) => {
+                router.session = session;
+                router.publish_video(video)
+            }
+            Some(Arrived::Raw(frame, stamp, session)) => {
+                router.session = session;
+                router.publish_raw(&frame, stamp)
+            }
+            Some(Arrived::Gone) | None => Ok(()),
+        };
+        if film.blind_keys >= BLIND_KEYS && films.swap(false, Ordering::AcqRel) {
+            log!("duck: this machine does not decode the robot's H.264, so it is asked for single pictures");
+        }
+        let result = result.and(shown.map_err(|e| format!("{e:?}")));
+        // Once, not 30 times a second.
+        if let (Err(why), false) = (&result, fails) {
+            log!("duck: a picture is left out: {why}");
+        }
+        fails = result.is_err();
+    }
+}
+
 /// How far the operator's stop is with the robot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stop {
@@ -676,8 +899,10 @@ struct Link {
     ends: Ends,
     twin: Twin,
     snapshot: DuckSnapshot,
-    /// Where pictures go to be decoded.
-    video: SyncSender<Arrived>,
+    /// Where pictures go to be decoded, and whether H.264 is decoded there.
+    video: SyncSender<Seen>,
+    films: Arc<AtomicBool>,
+    film: Film,
     /// There was no room yet to say there that the duck is gone.
     owes_gone: bool,
     /// The robot streams video.
@@ -747,8 +972,8 @@ impl Lifts {
 }
 
 impl Link {
-    fn new(ends: Ends, video: SyncSender<Arrived>) -> Self {
-        Self { ends, twin: Twin::new(), snapshot: DuckSnapshot::new(DuckSource::LiveLink), video, owes_gone: false, streams: false, began: Instant::now(), stop: Stop::None, inits: 0, state_at: None, lamps: Vec::new(), is_mute: false, is_deaf: false, lifts: Lifts::default() }
+    fn new(ends: Ends, video: SyncSender<Seen>, films: Arc<AtomicBool>) -> Self {
+        Self { ends, twin: Twin::new(), snapshot: DuckSnapshot::new(DuckSource::LiveLink), video, films, film: Film::default(), owes_gone: false, streams: false, began: Instant::now(), stop: Stop::None, inits: 0, state_at: None, lamps: Vec::new(), is_mute: false, is_deaf: false, lifts: Lifts::default() }
     }
 
     fn publish(&mut self) {
@@ -770,15 +995,14 @@ impl Link {
 
     /// Says that the duck is gone, if that is still to be said. Returns whether pictures may follow.
     fn tell_gone(&mut self) -> bool {
-        self.owes_gone = self.owes_gone && matches!(self.video.try_send(Arrived::Gone), Err(TrySendError::Full(_)));
+        self.owes_gone = self.owes_gone && matches!(self.video.try_send(Seen::Still(Arrived::Gone)), Err(TrySendError::Full(_)));
         !self.owes_gone
     }
 
-    /// If the last ones are still being decoded this one is left out; the next is newer anyway.
-    fn show(&mut self, picture: Arrived) {
-        if self.tell_gone() {
-            let _ = self.video.try_send(picture);
-        }
+    /// If the last ones are still being decoded this one is left out; the next is newer anyway. Returns whether it
+    /// was handed over.
+    fn show(&mut self, picture: Seen) -> bool {
+        self.tell_gone() && self.video.try_send(picture).is_ok()
     }
 
     fn hear(&mut self, pcm: Vec<i16>, channels: u8) {
@@ -997,7 +1221,15 @@ impl Link {
         }
         // Of a video the next picture is on its way while one arrives.
         let rests = going.refused.is_some_and(|at| at.elapsed() < REFUSED);
-        if self.snapshot.connected && going.out.is_empty() && !rests && going.due < if self.streams { 2 } else { 1 } {
+        let has_film = self.film.may_ask && !self.snapshot.is_bridge && self.films.load(Ordering::Acquire);
+        let film_due = has_film && self.film.is_due();
+        if self.snapshot.connected && going.out.is_empty() && has_film && self.film.asked.is_none_or(|at| at.elapsed() >= if film_due { FILM_AGAIN } else { FILM_RETRY }) {
+            let now = Instant::now();
+            self.film.asked = Some(now);
+            self.film.began.get_or_insert(now);
+            going.out.push(&Message::RequestH264);
+        }
+        if self.snapshot.connected && going.out.is_empty() && !film_due && !rests && going.due < if self.streams { 2 } else { 1 } {
             (going.asked, going.due) = (Some(Instant::now()), going.due + 1);
             going.out.push(&if self.streams { Message::RequestVideo } else { Message::RequestCamera });
         }
@@ -1039,6 +1271,7 @@ impl Link {
         self.lamps.clear();
         self.lifts.0.clear();
         (self.is_mute, self.is_deaf) = (false, false);
+        self.film = Film { may_ask: matches!(stream, Transport::Udp(_)), ..Film::default() };
         while self.ends.speech.pop().is_some() {}
         let mut reader = FrameReader::default();
         let mut input = vec![0; 64 * 1024];
@@ -1063,6 +1296,9 @@ impl Link {
                 Ok(Heard::End) | Err(_) => break Notice::LinkLost,
                 Ok(heard) => heard == Heard::Bytes,
             };
+            if let Transport::Udp(link) = &mut stream {
+                self.film.is_whole &= !std::mem::take(&mut link.parts.has_gap);
+            }
             match self.take_messages(&mut reader) {
                 Ok(answers) => {
                     going.due = going.due.saturating_sub(answers.pictures).saturating_sub(answers.refused);
@@ -1177,6 +1413,10 @@ impl Link {
                         self.snapshot.notice = Notice::None;
                     }
                     take_state(&state, self.began.elapsed().as_micros() as u64, &mut self.twin, &mut self.snapshot);
+                    // MakepadOS does not count them.
+                    if state.telemetry.camera_fps == 0. && self.film.runs() {
+                        self.snapshot.telemetry.camera_fps = self.film.fps;
+                    }
                     self.lifts.push(stock_camera(&self.snapshot.link_poses[HEAD_LINK]), self.snapshot.link_poses[0].pos[2] as f32 - state.position_m[2]);
                     (self.snapshot.has_speaker, self.snapshot.has_mic) = (state.has_speaker && !self.is_mute, state.offers_mic && !self.is_deaf);
                     self.snapshot.is_bridge = state.is_bridge;
@@ -1198,12 +1438,17 @@ impl Link {
                     if let Some(pose) = &mut frame.stamp.pose {
                         pose.camera.position_m[2] += self.lifts.of(&pose.camera).unwrap_or(0.);
                     }
-                    self.show(Arrived::Video(frame, self.snapshot.session));
+                    self.show(Seen::Still(Arrived::Video(frame, self.snapshot.session)));
                 }
                 Message::Camera(frame) => {
                     answers.pictures = answers.pictures.saturating_add(1);
                     let stamp = stamp_from(&self.snapshot, self.began.elapsed().as_millis() as u64);
-                    self.show(Arrived::Raw(frame, stamp, self.snapshot.session));
+                    self.show(Seen::Still(Arrived::Raw(frame, stamp, self.snapshot.session)));
+                }
+                Message::H264(frame) => {
+                    self.film.take_in();
+                    let (stamp, follows) = (stamp_from(&self.snapshot, u64::from(frame.pts_ms)), self.film.is_whole);
+                    self.film.is_whole = self.show(Seen::Film { frame, stamp, session: self.snapshot.session, follows });
                 }
                 Message::Mic16k(pcm) => self.hear(pcm, 1),
                 // Some is still on its way when it is closed.
@@ -1211,8 +1456,13 @@ impl Link {
                 // Nobody asked for that by hand. The sound then goes another way.
                 Message::Refused(kind::SPEAKER) => (self.is_mute, self.snapshot.has_speaker) = (true, false),
                 Message::Refused(kind::LISTEN) => (self.is_deaf, self.snapshot.has_mic, self.snapshot.mic_channels) = (true, false, 0),
-                // Nor for these: a robot without a camera is well, and what it does object to must stay readable.
+                // Nor for these: a robot without a camera or encoder is well, and what it does object to must stay readable.
                 Message::Refused(kind::REQUEST_CAMERA | kind::REQUEST_VIDEO) => answers.refused = answers.refused.saturating_add(1),
+                // It is asked for single pictures instead.
+                Message::Refused(kind::REQUEST_H264) => {
+                    self.film.may_ask = false;
+                    answers.refused = answers.refused.saturating_add(1);
+                }
                 Message::Refused(refused) => {
                     self.snapshot.notice = Notice::Refused(refused);
                     if let Some((before, _)) = self.lamps.pop_if(|_| refused == kind::FLASHLIGHT) {
@@ -1237,9 +1487,9 @@ impl Link {
     }
 }
 
-/// `host`: what [`RobotAddress::parse`] takes.
-pub fn run(host: String, ends: Ends, video: SyncSender<Arrived>) {
-    let mut link = Link::new(ends, video);
+/// `host`: what [`RobotAddress::parse`] takes. `video` and `films`: see [`watch`].
+pub fn run(host: String, ends: Ends, video: SyncSender<Seen>, films: Arc<AtomicBool>) {
+    let mut link = Link::new(ends, video, films);
     // Standing, until the robot tells how it is.
     link.twin.place(&mut link.snapshot);
     let mut wait = RETRY_FIRST;
@@ -1286,7 +1536,7 @@ mod tests {
     use super::*;
     use crate::daemon::tof::place;
     use crate::daemon::{channels, Worker};
-    use crate::link::{CameraFrame, FrameStamp, PoseSample, SkillRequest, TofFrame, VideoFrame, SERVOS, TOF_ZONES};
+    use crate::link::{PoseSample, SkillRequest, TofFrame, VideoFrame, SERVOS, TOF_ZONES};
     use crate::types::{Motion, TOF_NO_TARGET, TOF_VALID};
     use fab_microduck::sim::LinkPose;
     use std::net::TcpListener;
@@ -1368,7 +1618,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let host = listener.local_addr().unwrap().to_string();
         let (worker, ends) = channels(DuckSource::LiveLink);
-        (listener, worker, std::thread::spawn(move || run(host, ends, sync_channel(2).0)))
+        (listener, worker, std::thread::spawn(move || run(host, ends, sync_channel(2).0, Arc::default())))
     }
 
     fn drive(message: &Message) -> Option<[f32; 3]> {
@@ -1396,7 +1646,7 @@ mod tests {
         worker.send(UiCmd::Enable);
         worker.emergency_stop();
         let (video, arrivals) = sync_channel(2);
-        let thread = std::thread::spawn(move || run(host, ends, video));
+        let thread = std::thread::spawn(move || run(host, ends, video, Arc::default()));
         let mut robot = Robot::meet(&listener);
         let first = robot.hear(|message| Some(message.clone()));
         assert_eq!(first, Message::EStop);
@@ -1437,7 +1687,7 @@ mod tests {
         }
         robot.say(Message::Camera(CameraFrame { width: 1, height: 1, rgb: vec![1, 2, 3] }));
         robot.hear(|message| (*message == Message::RequestCamera).then_some(()));
-        let picture = std::iter::from_fn(|| arrivals.recv_timeout(Duration::from_secs(5)).ok()).find_map(|arrived| if let Arrived::Raw(frame, stamp, _) = arrived { Some((frame, stamp)) } else { None });
+        let picture = std::iter::from_fn(|| arrivals.recv_timeout(Duration::from_secs(5)).ok()).find_map(|arrived| if let Seen::Still(Arrived::Raw(frame, stamp, _)) = arrived { Some((frame, stamp)) } else { None });
         let (frame, stamp) = picture.unwrap();
         assert!(frame.rgb == [1, 2, 3] && stamp.pose.is_some());
 
@@ -1453,7 +1703,7 @@ mod tests {
         let stamp = FrameStamp { timestamp_ms: 77, ..Default::default() };
         robot.say(Message::Video(VideoFrame { width: 1, height: 1, stamp, jpeg: vec![0xff, 0xd8, 0xff, 0xd9] }));
         let arrived = arrivals.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(matches!(arrived, Arrived::Video(frame, 1) if frame.stamp == stamp));
+        assert!(matches!(arrived, Seen::Still(Arrived::Video(frame, 1)) if frame.stamp == stamp));
         converse(&mut robot, state, |message| (*message == Message::RequestVideo).then_some(()));
         // Refused ones are asked for again long before one that got no answer, but not at once.
         // First everything it has asked for so far is read, and it is quiet, as two are due.
@@ -1516,7 +1766,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let host = listener.local_addr().unwrap().to_string();
         let (mut worker, ends) = channels(DuckSource::LiveLink);
-        let thread = std::thread::spawn(move || run(host, ends, sync_channel(2).0));
+        let thread = std::thread::spawn(move || run(host, ends, sync_channel(2).0, Arc::default()));
         let mut stranger = Robot::meet(&listener);
         stranger.stream.write_all(b"SSH-2.0").unwrap();
         wait_for(&mut worker, |s| s.notice == Notice::WrongProtocol && !s.connected);
@@ -1692,7 +1942,7 @@ mod tests {
 
         // There is none: an address without a port reaches nobody.
         let (mut worker, ends) = channels(DuckSource::LiveLink);
-        let thread = std::thread::spawn(move || run("nobody".into(), ends, sync_channel(2).0));
+        let thread = std::thread::spawn(move || run("nobody".into(), ends, sync_channel(2).0, Arc::default()));
         worker.emergency_stop();
         wait_for(&mut worker, |s| s.operator_stop == OperatorStop::Unsent && s.notice == Notice::CannotReach);
         drop(worker);
@@ -1752,7 +2002,7 @@ mod tests {
     /// A link to a robot that stands, without its thread.
     fn linked(room: usize) -> (Worker, Link, Going, Narrow) {
         let (worker, ends) = channels(DuckSource::LiveLink);
-        let mut link = Link::new(ends, sync_channel(2).0);
+        let mut link = Link::new(ends, sync_channel(2).0, Arc::default());
         tell(&mut link, Message::State(standing()));
         let going = Going { session: link.snapshot.session, asked: Some(Instant::now()), due: 1, ..Default::default() };
         (worker, link, going, Narrow { room, got: Vec::new() })
@@ -2022,7 +2272,7 @@ mod tests {
         for (z, quat_wxyz) in [(0.0587, [1., 0., 0., 0.]), (-0.4, [0.9238795, 0., 0., 0.3826834]), (0.9, [0.9689124, 0.1, 0.2, 0.1]), (0.05, [0.28757340, 0.80517578, 0.175537109, -0.488037109])] {
             let (_worker, ends) = channels(DuckSource::LiveLink);
             let (video, arrivals) = sync_channel(2);
-            let mut link = Link::new(ends, video);
+            let mut link = Link::new(ends, video, Arc::default());
             let state = RobotState { joints_rad, quat_wxyz, position_m: [1.5, -2., z], ..standing() };
             tell(&mut link, Message::State(state));
             // The robot places its camera where that is in its torso, as it told for these joints, and its torso by
@@ -2033,7 +2283,7 @@ mod tests {
             told.camera.position_m = place(&torso, [-0.052652, -0.035252, 0.099735]).map(|v| v as f32);
             let stamp = FrameStamp { timestamp_ms: 1, pose: Some(told), tof: None };
             tell(&mut link, Message::Video(VideoFrame { width: 1, height: 1, stamp, jpeg: vec![0xff, 0xd8, 0xff, 0xd9] }));
-            let Ok(Arrived::Video(frame, _)) = arrivals.try_recv() else { panic!("no picture") };
+            let Ok(Seen::Still(Arrived::Video(frame, _))) = arrivals.try_recv() else { panic!("no picture") };
             let got = frame.stamp.pose.unwrap();
             let seen = |pose: &PoseSample| crate::world::Pose::of_camera(&pose.camera).unwrap();
             let sensed = crate::world::Sensed::of(&link.snapshot, 0, 0.).odom_from_cam;
@@ -2052,7 +2302,7 @@ mod tests {
     fn a_picture_is_lifted_by_what_odometry_was_off_when_it_was_taken() {
         let (_worker, ends) = channels(DuckSource::LiveLink);
         let (video, arrivals) = sync_channel(2);
-        let mut link = Link::new(ends, video);
+        let mut link = Link::new(ends, video, Arc::default());
         let mut joints_rad = standing().joints_rad;
         // Where odometry has the camera, as the robot stamps it, and where it is over the floor.
         let state = |link: &mut Link, z: f32, joints_rad| {
@@ -2065,7 +2315,7 @@ mod tests {
         let lifted = |link: &mut Link, pose: PoseSample| {
             let stamp = FrameStamp { timestamp_ms: 1, pose: Some(pose), tof: None };
             tell(link, Message::Video(VideoFrame { width: 1, height: 1, stamp, jpeg: vec![0xff, 0xd8, 0xff, 0xd9] }));
-            let Ok(Arrived::Video(frame, _)) = arrivals.try_recv() else { panic!("no picture") };
+            let Ok(Seen::Still(Arrived::Video(frame, _))) = arrivals.try_recv() else { panic!("no picture") };
             frame.stamp.pose.unwrap().camera.position_m
         };
         let near = |a: [f32; 3], b: [f32; 3]| (0..3).all(|i| (a[i] - b[i]).abs() < 1e-4);
@@ -2093,18 +2343,18 @@ mod tests {
     fn no_picture_overtakes_the_word_that_the_duck_is_gone() {
         let (_worker, ends) = channels(DuckSource::LiveLink);
         let (video, arrivals) = sync_channel(1);
-        let mut link = Link::new(ends, video);
+        let mut link = Link::new(ends, video, Arc::default());
         let picture = |shade| Message::Camera(CameraFrame { width: 1, height: 1, rgb: vec![shade; 3] });
         tell(&mut link, picture(1));
         // The decoder is behind, so there is no room for it.
         link.tell(Notice::LinkLost);
         tell(&mut link, picture(2));
-        assert!(matches!(arrivals.try_recv(), Ok(Arrived::Raw(frame, ..)) if frame.rgb == [1; 3]));
+        assert!(matches!(arrivals.try_recv(), Ok(Seen::Still(Arrived::Raw(frame, ..))) if frame.rgb == [1; 3]));
         assert!(link.tell_gone());
-        assert!(matches!(arrivals.try_recv(), Ok(Arrived::Gone)));
+        assert!(matches!(arrivals.try_recv(), Ok(Seen::Still(Arrived::Gone))));
         assert!(link.tell_gone() && arrivals.try_recv().is_err(), "once");
         tell(&mut link, picture(3));
-        assert!(matches!(arrivals.try_recv(), Ok(Arrived::Raw(frame, ..)) if frame.rgb == [3; 3]));
+        assert!(matches!(arrivals.try_recv(), Ok(Seen::Still(Arrived::Raw(frame, ..))) if frame.rgb == [3; 3]));
     }
 
     #[test]
@@ -2306,7 +2556,7 @@ mod tests {
     fn what_was_near_before_the_robot_was_away_is_on_no_later_picture() {
         let (_worker, ends) = channels(DuckSource::LiveLink);
         let (video, arrivals) = sync_channel(1);
-        let mut link = Link::new(ends, video);
+        let mut link = Link::new(ends, video, Arc::default());
         let near = TofFrame { dist_mm: [300; TOF_ZONES], status: [TOF_VALID; TOF_ZONES] };
         // The session and the depths of the next picture, small or raw.
         let look = |link: &mut Link, small: bool| {
@@ -2315,9 +2565,9 @@ mod tests {
                 false => Message::Camera(CameraFrame { width: 1, height: 1, rgb: vec![1; 3] }),
             });
             std::iter::from_fn(|| arrivals.try_recv().ok()).find_map(|arrived| match arrived {
-                Arrived::Video(frame, session) => Some((session, frame.stamp.tof)),
-                Arrived::Raw(_, stamp, session) => Some((session, stamp.tof)),
-                Arrived::Gone => None,
+                Seen::Still(Arrived::Video(frame, session)) => Some((session, frame.stamp.tof)),
+                Seen::Still(Arrived::Raw(_, stamp, session)) => Some((session, stamp.tof)),
+                _ => None,
             }).unwrap()
         };
         for small in [true, false] {
@@ -2333,7 +2583,7 @@ mod tests {
             assert_eq!(look(&mut link, small), (session + 1, None));
             tell(&mut link, Message::Tof(near));
             link.tell(Notice::LinkLost);
-            assert!(matches!(arrivals.try_recv(), Ok(Arrived::Gone)));
+            assert!(matches!(arrivals.try_recv(), Ok(Seen::Still(Arrived::Gone))));
             assert_eq!(link.snapshot.tof_status, [TOF_NO_TARGET; TOF_ZONES]);
             // Told on the new link before its first state, so nobody knows from when it is.
             tell(&mut link, Message::Tof(near));
@@ -2690,13 +2940,18 @@ mod tests {
 
     impl UdpRobot {
         /// Binds it, and starts a link to it that is told no scheme. It is there once the link asks for it.
-        fn start(pictures: usize) -> (Self, Worker, Receiver<Arrived>, std::thread::JoinHandle<()>) {
+        fn start(pictures: usize) -> (Self, Worker, Receiver<Seen>, std::thread::JoinHandle<()>) {
+            Self::start_with(pictures, false)
+        }
+
+        /// `films`: this machine is taken to decode H.264.
+        fn start_with(pictures: usize, films: bool) -> (Self, Worker, Receiver<Seen>, std::thread::JoinHandle<()>) {
             let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
             socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let host = socket.local_addr().unwrap().to_string();
             let (worker, ends) = channels(DuckSource::LiveLink);
             let (video, arrivals) = sync_channel(pictures);
-            let thread = std::thread::spawn(move || run(host, ends, video));
+            let thread = std::thread::spawn(move || run(host, ends, video, Arc::new(films.into())));
             let (len, operator) = socket.recv_from(&mut [0; 8]).unwrap();
             assert_eq!(len, 0, "it is asked with nothing that it could obey");
             socket.connect(operator).unwrap();
@@ -2828,9 +3083,9 @@ mod tests {
         // A frame that is cut by the end of its datagram takes nothing with it.
         let torn = frame(&Message::State(standing()))[..100].to_vec();
         cut.iter().chain([&torn]).chain(&whole).chain(&video).for_each(|datagram| _ = robot.socket.send(datagram).unwrap());
-        let mut pictures = std::iter::from_fn(|| arrivals.recv_timeout(Duration::from_secs(5)).ok()).filter(|arrived| !matches!(arrived, Arrived::Gone));
-        assert!(matches!(pictures.next(), Some(Arrived::Raw(frame, ..)) if frame.rgb == [3; 4800]));
-        assert!(matches!(pictures.next(), Some(Arrived::Video(frame, _)) if frame.jpeg == jpeg));
+        let mut pictures = std::iter::from_fn(|| arrivals.recv_timeout(Duration::from_secs(5)).ok()).filter(|arrived| !matches!(arrived, Seen::Still(Arrived::Gone)));
+        assert!(matches!(pictures.next(), Some(Seen::Still(Arrived::Raw(frame, ..))) if frame.rgb == [3; 4800]));
+        assert!(matches!(pictures.next(), Some(Seen::Still(Arrived::Video(frame, _))) if frame.jpeg == jpeg));
         assert!(worker.latest().connected);
         // Another protocol ends the link.
         robot.socket.send(b"HTTP/1.1 400 Bad Request").unwrap();
@@ -2871,5 +3126,195 @@ mod tests {
             assert!(matches!(reader.next(), Ok(Some(Message::Camera(_)))) && matches!(reader.next(), Ok(None)));
             assert!(round == 0 || (allocated, heard) == (0, 0), "{allocated} {heard}");
         }
+    }
+    #[test]
+    fn what_makepad_os_may_not_know_takes_no_stop_with_it_and_is_no_sign_of_life() {
+        let robot = UdpSocket::bind("127.0.0.1:0").unwrap();
+        robot.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let socket = open_udp(&robot.local_addr().unwrap()).unwrap();
+        robot.connect(socket.local_addr().unwrap()).unwrap();
+        let long_ago = Instant::now() - KEEP_ALIVE;
+        let mut link = UdpTransport::new(socket, Vec::new(), long_ago);
+        let (mut out, mut input) = (Outbox::default(), [0; 2048]);
+        let (ask, stop, still) = (Message::RequestH264, Message::EStop, Message::Drive([0.; 3]));
+        out.push(&ask);
+        out.flush(&mut link, |_| {}).unwrap();
+        assert_eq!(link.sent_at, long_ago);
+        [&ask, &stop, &still, &ask, &still].into_iter().for_each(|message| out.push(message));
+        out.flush(&mut link, |_| {}).unwrap();
+        assert!(link.sent_at > long_ago);
+        for datagram in [frame(&ask), frame(&ask), [frame(&stop), frame(&still), frame(&ask)].concat(), frame(&still)] {
+            let len = robot.recv(&mut input).unwrap();
+            assert_eq!(input[..len], datagram);
+        }
+    }
+
+    #[test]
+    fn a_robot_without_h264_is_asked_for_single_pictures() {
+        // One refuses, and an older one does not answer. Neither is anything to tell the operator.
+        for refuses in [true, false] {
+            let (mut robot, mut worker, arrivals, thread) = UdpRobot::start_with(8, true);
+            robot.say(Message::State(standing()));
+            wait_for(&mut worker, |s| s.connected);
+            let heard = robot.converse(standing(), FILM_BEGINS / 4);
+            assert!(heard == [Message::RequestH264], "{heard:?}");
+            let since = Instant::now();
+            if refuses {
+                robot.say(Message::Refused(kind::REQUEST_H264));
+            }
+            robot.wait_for(standing(), &Message::RequestCamera);
+            assert_eq!(since.elapsed() < FILM_BEGINS / 2, refuses);
+            robot.say(Message::Camera(CameraFrame { width: 1, height: 1, rgb: vec![1, 2, 3] }));
+            let picture = std::iter::from_fn(|| arrivals.recv_timeout(Duration::from_secs(5)).ok()).find(|seen| !matches!(seen, Seen::Still(Arrived::Gone)));
+            assert!(matches!(picture, Some(Seen::Still(Arrived::Raw(frame, ..))) if frame.rgb == [1, 2, 3]));
+            assert!(!robot.converse(standing(), FILM_BEGINS).contains(&Message::RequestH264));
+            assert_eq!(worker.latest().notice, Notice::None);
+            drop(worker);
+            thread.join().unwrap();
+        }
+    }
+
+    /// A bit at a time, as H.264 has it.
+    #[derive(Default)]
+    struct Bits {
+        bytes: Vec<u8>,
+        free: u32,
+    }
+
+    impl Bits {
+        fn put(&mut self, value: u32, count: u32) -> &mut Self {
+            for i in (0..count).rev() {
+                if self.free == 0 {
+                    self.bytes.push(0);
+                    self.free = 8;
+                }
+                self.free -= 1;
+                *self.bytes.last_mut().unwrap() |= ((value >> i & 1) as u8) << self.free;
+            }
+            self
+        }
+
+        /// Exp-Golomb.
+        fn ue(&mut self, value: u32) -> &mut Self {
+            self.put(value + 1, (value + 1).ilog2() * 2 + 1)
+        }
+
+        /// The unit with its start code. Nothing in these tests needs bytes put between zeros.
+        fn unit(&mut self, header: u8) -> Vec<u8> {
+            self.put(1, 1);
+            assert!(!self.bytes.windows(3).any(|bytes| bytes[..2] == [0, 0] && bytes[2] < 4));
+            [&[0, 0, 0, 1, header][..], &self.bytes].concat()
+        }
+    }
+
+    /// A key frame of 64x64 pixels that are not compressed: grey, the left half of luma `left`, the right of `right`.
+    fn key_frame(left: u8, right: u8) -> Vec<u8> {
+        let (mut sps, mut pps, mut slice) = (Bits::default(), Bits::default(), Bits::default());
+        // Constrained baseline, level 3, pictures in order, one to build on, 4x4 macroblocks.
+        sps.put(66, 8).put(0xc0, 8).put(30, 8).ue(0).ue(0).ue(2).ue(1).put(0, 1).ue(3).ue(3).put(0b1100, 4);
+        pps.ue(0).ue(0).put(0, 2).ue(0).ue(0).ue(0).put(0, 3).ue(0).ue(0).ue(0).put(0, 3);
+        slice.ue(0).ue(7).ue(0).put(0, 4).ue(0).put(0, 2).ue(0);
+        for block in 0..16 {
+            // I_PCM, from a whole byte on.
+            slice.ue(25).free = 0;
+            slice.bytes.extend([if block % 4 < 2 { left } else { right }; 256]);
+            slice.bytes.extend([128; 128]);
+        }
+        [sps.unit(0x67), pps.unit(0x68), slice.unit(0x65)].concat()
+    }
+
+    /// The same picture as before, the `number`th after a key frame.
+    fn same_again(number: u32) -> Vec<u8> {
+        Bits::default().ue(0).ue(5).ue(0).put(number, 4).put(0, 3).ue(0).ue(16).unit(0x41)
+    }
+
+    #[test]
+    fn h264_over_udp_is_decoded_from_a_key_frame_on_and_after_a_lost_picture_from_the_next() {
+        let (mut robot, mut worker, arrivals, thread) = UdpRobot::start_with(8, true);
+        robot.say(Message::State(standing()));
+        wait_for(&mut worker, |s| s.connected);
+        robot.wait_for(standing(), &Message::RequestH264);
+        let shot = |pts_ms, flags, annex_b| Message::H264(H264Frame { width: 64, height: 64, flags, pts_ms, annex_b });
+        // It joins in the middle. Of the picture 50 one part gets lost, and 60 builds on it.
+        let film = [
+            shot(10, 0, same_again(3)), shot(20, 1, key_frame(200, 60)), shot(30, 0, same_again(1)),
+            shot(50, 1, key_frame(90, 90)), shot(60, 0, same_again(1)), shot(70, 1, key_frame(60, 200)),
+        ];
+        let (mut seen, mut count) = (Vec::new(), 0);
+        for (message, id) in film.iter().zip(u32::MAX - 1..=u32::MAX).chain(film[2..].iter().zip(0..)) {
+            let mut parts = parts(id, message);
+            if id == 1 {
+                assert_eq!(parts.len(), 5);
+                parts.remove(2);
+            }
+            parts.iter().for_each(|part| _ = robot.socket.send(part).unwrap());
+            count += usize::from(id != 1);
+            while seen.len() < count {
+                let arrived = arrivals.recv_timeout(Duration::from_secs(5)).unwrap();
+                if let Seen::Film { frame, stamp, follows, .. } = &arrived {
+                    assert!(film.contains(&Message::H264(frame.clone())) && stamp.timestamp_ms == u64::from(frame.pts_ms));
+                    seen.push((follows.then_some(frame.pts_ms), arrived));
+                }
+            }
+        }
+        // The key frame after the one that came first builds on nothing, but nothing was lost between them.
+        assert_eq!(seen.iter().map(|(follows, _)| *follows).collect::<Vec<_>>(), [None, Some(20), Some(30), None, Some(70)]);
+        // While it comes it is asked for again, and nothing else is.
+        let heard = robot.converse(standing(), Duration::from_millis(20));
+        assert!(heard.iter().all(|message| *message == Message::RequestH264), "{heard:?}");
+        drop(worker);
+        thread.join().unwrap();
+
+        if !VideoStreamDecoder::decodes(StreamVideoCodec::H264) {
+            eprintln!("no H.264 decoder here");
+            return;
+        }
+        let (send, arrivals) = sync_channel(8);
+        let router = FrameRouter::default();
+        let mut screen = router.subscribe();
+        let films = Arc::new(AtomicBool::new(false));
+        let decodes = films.clone();
+        let thread = std::thread::spawn(move || watch(router, arrivals, &decodes));
+        let mut shown = Vec::new();
+        for (_, arrived) in seen {
+            let Seen::Film { frame: H264Frame { pts_ms, .. }, .. } = &arrived else { unreachable!() };
+            let waits_for = (![10, 60].contains(pts_ms)).then_some(u64::from(*pts_ms));
+            send.send(arrived).unwrap();
+            let since = Instant::now();
+            while waits_for.is_some() && shown.last().map(|(ms, _)| *ms) != waits_for {
+                assert!(since.elapsed() < Duration::from_secs(5), "no picture {waits_for:?} after {shown:?}");
+                if let Some(picture) = screen.take() {
+                    assert_eq!((picture.width, picture.height, picture.rgb.len()), (64, 64, 64 * 64 * 3));
+                    shown.push((picture.stamp.timestamp_ms, [8, 56].map(|x| picture.rgb[(32 * 64 + x) * 3..][..3].to_vec())));
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        // Luma 200 and 60 within 16 to 235.
+        let (light, dark) = (214u8, 51u8);
+        let want = [(20, [light, dark]), (30, [light, dark]), (70, [dark, light])];
+        assert_eq!(shown.len(), want.len(), "{shown:?}");
+        for ((ms, sides), (wanted_ms, wanted)) in shown.iter().zip(want) {
+            assert!(*ms == wanted_ms && sides.iter().zip(wanted).all(|(rgb, wanted)| rgb.iter().all(|v| v.abs_diff(wanted) <= 3)), "{shown:?}");
+        }
+        assert!(films.load(Ordering::Acquire));
+        // With the robot gone so is its last picture. Single ones go the same way as ever.
+        send.send(Seen::Still(Arrived::Gone)).unwrap();
+        send.send(Seen::Still(Arrived::Raw(CameraFrame { width: 1, height: 1, rgb: vec![1, 2, 3] }, FrameStamp::default(), 2))).unwrap();
+        let since = Instant::now();
+        let picture = loop {
+            if let Some(picture) = screen.take() { break picture; }
+            assert!(since.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!((&picture.rgb[..], picture.session), (&[1, 2, 3][..], 2));
+        // What is no H.264 at all shows soon that single pictures are needed.
+        for i in 0..BLIND_KEYS {
+            let frame = H264Frame { width: 64, height: 64, flags: 1, pts_ms: i, annex_b: vec![9; 40] };
+            send.send(Seen::Film { frame, stamp: FrameStamp::default(), session: 2, follows: false }).unwrap();
+        }
+        drop(send);
+        thread.join().unwrap();
+        assert!(!films.load(Ordering::Acquire) && screen.take().is_none());
     }
 }

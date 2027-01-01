@@ -116,6 +116,11 @@ script_mod! {
                                 colors := Tabs{options: ["Cream" "Yellow" "Graphite" "Lavender" "Sky"]}
                                 map := Action{text: "SLAM Overlay"}
                                 click_go := Action{text: "Click to Go"}
+                                animate := Action{
+                                    text: "Animate"
+                                    draw_bg +: {color: #x4d3f1f color_hover: #x655228 color_down: #x3a2f16 color_active: #xd9952b}
+                                    draw_text +: {color: #xfff3d6 color_hover: #xffffff color_active: #x1b2529 text_style: theme.font_bold{font_size: 11}}
+                                }
                             }
                             middle_parts := View{
                                 width: Fill height: Fill flow: Right

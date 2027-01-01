@@ -616,6 +616,7 @@ impl App {
         match press {
             Press::EStop => self.emergency_stop(),
             Press::Stand => self.get_up(cx, Goal::Stand),
+            Press::Halt if self.ai.companion.is_animated() => self.toggle_animate(),
             Press::Halt if self.hands.drives || duck.mode == DuckMode::Walk => {
                 self.ai.stop_walking("the operator stopped it");
                 self.send(UiCmd::Drive(Stick::now([0.; 3], duck.session)));

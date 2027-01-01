@@ -750,14 +750,53 @@ fn it_dances_on_the_beat_and_gives_the_lamp_back() {
     }
     assert!(min_h < -0.020 && max_roll > 0.10 && max_pitch > 0.07, "{min_h} {max_roll} {max_pitch}");
 
-    // A transient refusal while limp before standing never locks out Dance once standing.
-    let mut room = Room::new();
-    (room.duck.source, room.duck.mode, room.duck.notice) = (DuckSource::LiveLink, DuckMode::Limp, Notice::Refused(kind::HEAD));
-    room.frame();
-    (room.duck.mode, room.duck.notice) = (DuckMode::Stand, Notice::None);
-    room.companion.begin(Play::Dance);
-    (0..120).for_each(|_| room.frame());
-    assert_eq!((room.companion.engine.playing(), room.companion.ended), (Some(Play::Dance), None));
+    // A transient refusal while limp, holding, or standing up — even if still visible on the first standing frame —
+    // never blacklists Head or BodyPose once standing.
+    for (mode, fallen, policy_mode) in [
+        (DuckMode::Limp, false, "limp"),
+        (DuckMode::Idle, true, "held"),
+        (DuckMode::Stand, false, "stand_up"),
+    ] {
+        let mut room = Room::new();
+        room.companion.idle = Idle::Full;
+        (room.duck.source, room.duck.mode, room.duck.fallen, room.duck.notice) = (DuckSource::LiveLink, mode, fallen, Notice::Refused(kind::HEAD));
+        room.duck.telemetry.policy_mode = crate::link::ShortStr::of(policy_mode);
+        room.frame();
+        // Sticky notice still present on the first frame after standing up.
+        (room.duck.mode, room.duck.fallen) = (DuckMode::Stand, false);
+        room.duck.telemetry.policy_mode = crate::link::ShortStr::of("walk");
+        room.frame();
+        room.duck.notice = Notice::None;
+        room.companion.begin(Play::Dance);
+        let mut sent_head = false;
+        let mut sent_body = false;
+        for _ in 0..120 {
+            room.frame();
+            sent_head |= room.acts.iter().any(|act| matches!(act, Act::Send(UiCmd::Scoped(_, Motion::Head(_)))));
+            sent_body |= room.acts.iter().any(|act| matches!(act, Act::Send(UiCmd::Scoped(_, Motion::BodyPose(_)))));
+        }
+        assert_eq!((room.companion.engine.playing(), room.companion.ended, sent_head, sent_body), (Some(Play::Dance), None, true, true), "{mode:?} {policy_mode}");
+    }
+
+    // Active idle stays awake and keeps glancing in a lit room past DOZES_S, while still dozing in the dark.
+    let mut lit = awake();
+    lit.never_rests = true;
+    let mut yaw_after_doze = 0f32;
+    for step in 0..15_000 {
+        let out = lit.step(STEP_S, &inputs());
+        if step > 12_500 {
+            yaw_after_doze = yaw_after_doze.max(out.head[2].abs());
+        }
+    }
+    assert!(yaw_after_doze > 0.15, "idle glances should keep going in a lit room: {yaw_after_doze}");
+    let mut dark = awake();
+    dark.never_rests = true;
+    let dark_in = CompanionInputs { dark: true, ..inputs() };
+    let mut dark_out = CompanionOutput::STILL;
+    for _ in 0..2_000 {
+        dark_out = dark.step(STEP_S, &dark_in);
+    }
+    assert!(dark_out.feelings[Emotion::Sleepy as usize] > 0.5, "should still doze in the dark: {:?}", dark_out.feelings);
 }
 
 #[test]

@@ -184,6 +184,13 @@ pub struct Companion {
     has_tof: Option<u32>,
     /// What this robot said that it cannot do, in that session.
     refused: (u32, [bool; 4]),
+    /// A notice already showing while the duck could not pose: not a refusal of a standing pose.
+    pose_notice: Notice,
+}
+
+/// Whether the duck is balancing upright and not in a stand-up transition, so it accepts head/body/beak poses.
+fn may_pose(duck: &DuckSnapshot) -> bool {
+    duck.mode.is_balancing() && !duck.fallen && duck.telemetry.policy_mode.as_str() != "stand_up"
 }
 
 /// The kinds of command whose refusal ends their use.
@@ -414,6 +421,7 @@ impl Companion {
             if self.engine.is_awake() || self.engine.playing().is_some() || self.is_animated() {
                 self.sleep();
             }
+            self.pose_notice = duck.notice;
             return false;
         }
         if now.paused {
@@ -425,11 +433,17 @@ impl Companion {
         }
         if duck.session != self.refused.0 {
             self.refused = (duck.session, [false; 4]);
+            self.pose_notice = Notice::None;
         }
-        if duck.mode.has_torque() {
-            if let Notice::Refused(of) = duck.notice {
-                (0..KINDS.len()).filter(|i| KINDS[*i] == of).for_each(|i| self.refused.1[i] = true);
+        if may_pose(duck) {
+            if duck.notice != self.pose_notice {
+                self.pose_notice = Notice::None;
+                if let Notice::Refused(of) = duck.notice {
+                    (0..KINDS.len()).filter(|i| KINDS[*i] == of).for_each(|i| self.refused.1[i] = true);
+                }
             }
+        } else {
+            self.pose_notice = duck.notice;
         }
         self.heed_refusals(now);
         if let Some(why) = self.hindrance(now) {
@@ -538,7 +552,7 @@ impl Companion {
         // It would refuse them, and say so on the screen.
         let (no_body, no_beak) = (no_body || duck.is_bridge, no_beak || duck.is_bridge);
         let differs = |a: &[f32], b: Option<&[f32]>, least: f32| b.is_none_or(|b| a.iter().zip(b).any(|(a, b)| (a - b).abs() > least));
-        if duck.mode.has_torque() && !around.settles {
+        if may_pose(duck) && !around.settles {
             if !no_head && differs(&out.head, head.as_ref().map(|v| &v[..]), HEAD_LEAST) {
                 *head = Some(out.head);
                 send(Motion::Head(out.head));

@@ -10,9 +10,9 @@ default-run = "makepad-app-duck"
 makepad-widgets = { path = "../../../widgets", default-features = false, features = ["media", "browser"] }
 makepad-lock-free = { path = "../../../libs/lock_free" }
 fab-microduck = { path = "../fab/microduck" }
-# Client side only: the chat, speech and vision models run on a hub. But for `stt`: the small model that
-# hears the duck's name runs here, where nothing is quicker.
-makepad-ai-hub = { path = "../../../libs/ai/hub", default-features = false, features = ["speech", "stt"] }
+# Client side only: the chat and vision models run on a hub. But for `stt`, the small model that hears the
+# duck's name, and `tts`, its voice: they run here, where nothing is quicker and no name leaves the machine.
+makepad-ai-hub = { path = "../../../libs/ai/hub", default-features = false, features = ["speech", "stt", "tts"] }
 # An agent may be let in to think for the duck: its requests come as tools of a service.
 makepad-ai-services = { path = "../../../libs/ai/services" }
 # Who is who: faces and voices are only ever compared in this process.

@@ -2,11 +2,11 @@
 //!
 //! It runs on the robot and asks the robot's own `robotctl` for everything, which talks to the
 //! daemons' sockets: the robot's fall guard, limits and policies stay in charge. What `robotctl` has
-//! no command for (driving, the joints of the head, the body's pose, the beak) is answered with
-//! `Refused`, and nothing is guessed at a walking robot. So a head that follows whoever talks needs MakepadOS on
-//! the robot, which takes `Head` itself. `robotctl robot look` points the camera at a place before the torso: a
-//! whole command for each look, and no pose of the head, so it does not stand in for that. The depth sensor's stream has no documented
-//! form either and is not sent.
+//! no command for (driving, the body's pose, the beak) is answered with `Refused`, and nothing is guessed at a
+//! walking robot. It tells so beforehand, by [`RobotState::is_bridge`]. The head goes by `robotctl robot look`,
+//! which points the camera at a place before the torso: the way that a `Head` looks is kept, its roll is not. That is
+//! a whole command for each look, so only the newest is sent, one after the other. The depth sensor's stream has no
+//! documented form either and is not sent.
 //!
 //! The camera is only had as single raw pictures of 1.8 MB. On the robot they are made into small JPEG
 //! pictures, each with the head's pose at its moment, for a driver that asks for video. One from
@@ -55,6 +55,9 @@ const STOP_TAKES: Duration = Duration::from_secs(2);
 const STOP_AGAIN: Duration = Duration::from_millis(200);
 /// Tries of a stop whose driver has left.
 const LAST_TRIES: u32 = 3;
+/// Looks begin no sooner after each other, and after so many that failed in a row the driver is told.
+const LOOK_EVERY: Duration = Duration::from_millis(100);
+const LOOK_TRIES: u32 = 3;
 /// What only asks the robot something takes no longer, nor do the lamp and the voice.
 const ANSWER_TAKES: Duration = Duration::from_secs(5);
 /// A driver that takes nothing for this long is gone.
@@ -104,14 +107,17 @@ impl Options {
 
     /// It hands over 20 ms at a time.
     fn arecord(&self, channels: u8) -> Command {
-        sound_command(&self.arecord, if channels == 2 { "2" } else { "1" }, "--period-time=20000")
+        let mut command = sound_command(&self.arecord, if channels == 2 { "2" } else { "1" }, "--period-time=20000");
+        // That there is no second microphone is nothing to tell.
+        command.stderr(Stdio::null());
+        command
     }
 }
 
-/// Raw samples at 16 kHz on the program's pipe.
+/// Raw samples at 16 kHz, mono or in pairs, on the program's pipe.
 fn sound_command(program: &[String], channels: &str, timing: &str) -> Command {
     let mut command = Command::new(&program[0]);
-    command.args(&program[1..]).args(["-q", "-r", "16000", "-f", "S16_LE", "-c", channels, "-t", "raw", timing]).stderr(Stdio::null());
+    command.args(&program[1..]).args(["-q", "-r", "16000", "-f", "S16_LE", "-c", channels, "-t", "raw", timing]);
     command
 }
 
@@ -442,6 +448,7 @@ fn read_state(line: &str, Slow { health, policies }: &Slow) -> Option<RobotState
         loop_hz: number(field(timing, "hz"))?,
         missed_ticks: field(timing, "missed")?.parse().ok()?,
         streams_video: true,
+        is_bridge: true,
         // Whoever sends it knows what else the machine has.
         offers_mic: false,
         has_speaker: false,
@@ -828,6 +835,13 @@ fn lamp(rgb: [u8; 3]) -> Option<(&'static str, f32)> {
     Some((color, f32::from(most) / 255.))
 }
 
+/// A place 1 m away that a head in this pose looks at, forward, left and up. The stock robot's neck servo turns
+/// the other way round than its head's, and the head yaws on top of both.
+fn gaze([neck, pitch, yaw, _]: [f32; 4]) -> [f32; 3] {
+    let ((down, ahead), (left, along)) = ((pitch - neck).sin_cos(), yaw.sin_cos());
+    [ahead * along, left, -down * along]
+}
+
 /// The words for `robotctl`, or `None` where it has none for this.
 fn words(message: &Message) -> Option<Vec<String>> {
     let plain = |words: &[&str]| Some(words.iter().map(|word| word.to_string()).collect());
@@ -835,7 +849,12 @@ fn words(message: &Message) -> Option<Vec<String>> {
         Message::Init => plain(&["robot", "init"]),
         // The robot's own policy is what gets it up.
         Message::Enable | Message::Skill(SkillRequest::StandUp) => plain(&["robot", "enable"]),
-        Message::Relax | Message::EStop => plain(&["robot", "relax"]),
+        // Nobody is there to answer whether it may fall.
+        Message::Relax | Message::EStop => plain(&["robot", "relax", "--yes"]),
+        Message::Head(head) => {
+            let [x, y, z] = gaze(*head).map(|v| format!("{v:.3}"));
+            plain(&["robot", "look", &x, &y, &z])
+        }
         Message::Skill(SkillRequest::SitToggle) => plain(&["robot", "do", "sit_toggle"]),
         Message::Skill(SkillRequest::GroundPick) => plain(&["robot", "do", "ground_pick"]),
         Message::Skill(SkillRequest::KickLeft) => plain(&["robot", "do", "kick_left"]),
@@ -886,11 +905,16 @@ struct Commands {
     waiting: VecDeque<Message>,
     /// The lamp and the voice.
     others: Vec<Job>,
+    /// The look that runs, the newest one after it, when that may begin, and how many failed in a row.
+    look: Option<Job>,
+    next_look: Option<Message>,
+    look_due: Instant,
+    looks_failed: u32,
 }
 
 impl Commands {
     fn new(options: Options) -> Self {
-        Self { options, estopped: false, owes_stop: None, relaxed: Instant::now(), actuator: None, waiting: VecDeque::new(), others: Vec::new() }
+        Self { options, estopped: false, owes_stop: None, relaxed: Instant::now(), actuator: None, waiting: VecDeque::new(), others: Vec::new(), look: None, next_look: None, look_due: Instant::now(), looks_failed: 0 }
     }
 
     fn start(&self, message: Message) -> Result<Job, Message> {
@@ -913,6 +937,7 @@ impl Commands {
     /// Ends what moves the robot or is about to, so that it cannot come after what follows. A stop
     /// that runs goes on.
     fn give_way(&mut self, out: &mut Outbox) {
+        (self.look, self.next_look) = (None, None);
         for message in self.waiting.drain(..) {
             out.push(&Message::Refused(message.kind()));
         }
@@ -929,6 +954,13 @@ impl Commands {
             // Nothing drives, so it already stands still.
             Message::Drive([0., 0., 0.]) => return,
             Message::Enable | Message::Skill(_) | Message::Drive(_) if self.estopped => return out.push(&refused),
+            // A head that is moved sends many: the newest counts. The driver knows of its stop.
+            Message::Head(_) => {
+                if !self.estopped {
+                    self.next_look = Some(message);
+                }
+                return;
+            }
             // Torque off waits for nothing either.
             Message::Relax if !self.estopped => self.give_way(out),
             _ => {}
@@ -957,6 +989,7 @@ impl Commands {
             }
             result.is_none()
         });
+        self.follow_look(out);
         if let Some(job) = &mut self.actuator {
             let is_stop = job.message == Message::EStop;
             let result = job.result().or_else(|| (is_stop && job.since.elapsed() > STOP_TAKES).then_some(false));
@@ -977,9 +1010,11 @@ impl Commands {
             Some(_) => Message::EStop,
             None => match self.waiting.pop_front() {
                 Some(message) => message,
-                None => return,
+                None => return self.begin_look(out),
             },
         };
+        // One that ended after this would turn the head again.
+        self.look = None;
         match self.start(next) {
             Ok(job) => self.actuator = Some(job),
             Err(message) => {
@@ -988,6 +1023,33 @@ impl Commands {
                     self.owes_stop = Some(Instant::now() + STOP_AGAIN);
                 }
             }
+        }
+    }
+
+    fn follow_look(&mut self, out: &mut Outbox) {
+        let Some(job) = &mut self.look else { return };
+        let Some(done) = job.result().or_else(|| (job.since.elapsed() > ANSWER_TAKES).then_some(false)) else { return };
+        self.look = None;
+        self.judge_look(done, out);
+    }
+
+    /// One look may fail for what passes; a robot that cannot do it is told of once.
+    fn judge_look(&mut self, done: bool, out: &mut Outbox) {
+        self.looks_failed = if done { 0 } else { self.looks_failed.saturating_add(1) };
+        if self.looks_failed == LOOK_TRIES {
+            out.push(&Message::Refused(kind::HEAD));
+        }
+    }
+
+    fn begin_look(&mut self, out: &mut Outbox) {
+        if self.look.is_some() || Instant::now() < self.look_due {
+            return;
+        }
+        let Some(message) = self.next_look.take() else { return };
+        self.look_due = Instant::now() + LOOK_EVERY;
+        match self.start(message) {
+            Ok(job) => self.look = Some(job),
+            Err(_) => self.judge_look(false, out),
         }
     }
 
@@ -1012,6 +1074,7 @@ impl Commands {
     fn leave(&mut self) {
         let mut out = Outbox::default();
         self.others.clear();
+        (self.look, self.next_look, self.looks_failed) = (None, None, 0);
         self.waiting.retain(|message| *message == Message::Relax);
         self.actuator.take_if(|job| !matches!(job.message, Message::EStop | Message::Relax));
         let until = Instant::now() + (STOP_TAKES + STOP_AGAIN) * LAST_TRIES;
@@ -1933,11 +1996,13 @@ camera    29.9 fps, 1280x720 UYVY, 11 dropped — no viewer
 
     #[test]
     fn only_what_robotctl_can_do_is_passed_on() {
-        assert_eq!(words(&Message::EStop).unwrap(), ["robot", "relax"]);
+        for off in [Message::Relax, Message::EStop] {
+            assert_eq!(words(&off).unwrap(), ["robot", "relax", "--yes"], "it asks nobody");
+        }
         assert_eq!(words(&Message::Skill(SkillRequest::KickLeft)).unwrap(), ["robot", "do", "kick_left"]);
         assert_eq!(words(&Message::Flashlight([0, 128, 128])).unwrap(), ["flashlight", "on", "--color", "cyan", "--brightness", "0.50"]);
         assert_eq!(words(&Message::Flashlight([0; 3])).unwrap(), ["flashlight", "off"]);
-        for refused in [Message::Drive([0.1, 0., 0.]), Message::Head([0.; 4]), Message::Beak(1.), Message::BodyPose([0.; 3]), Message::Speaker24k(vec![])] {
+        for refused in [Message::Drive([0.1, 0., 0.]), Message::Beak(1.), Message::BodyPose([0.; 3]), Message::Speaker24k(vec![])] {
             assert_eq!(words(&refused), None);
         }
         let given = options(["--listen", "[::1]:9", "--media-socket", "/m"].map(String::from).into_iter()).unwrap();
@@ -1945,6 +2010,50 @@ camera    29.9 fps, 1280x720 UYVY, 11 dropped — no viewer
         assert!(options(["--listen"].map(String::from).into_iter()).is_none());
         let sound = options(["--speaker", "plughw:0", "--microphone", "plughw:1"].map(String::from).into_iter()).unwrap();
         assert_eq!((sound.aplay, sound.arecord), (["aplay", "-D", "plughw:0"].map(String::from).into(), ["arecord", "-D", "plughw:1"].map(String::from).into()));
+    }
+
+    #[test]
+    fn a_pose_of_the_head_is_a_look_at_a_place_before_it() {
+        let look = |head| words(&Message::Head(head)).unwrap();
+        assert_eq!(look([0., 0., 0., 0.3]), ["robot", "look", "1.000", "0.000", "-0.000"]);
+        // Down by either servo, which turn against each other, and to the left.
+        assert_eq!(look([0., 0.5, 0., 0.]), ["robot", "look", "0.878", "0.000", "-0.479"]);
+        assert_eq!(look([-0.25, 0.25, 0., 0.]), look([0., 0.5, 0., 0.]));
+        assert_eq!(look([0., 0., 0.5, 0.]), ["robot", "look", "0.878", "0.479", "-0.000"]);
+        let [x, y, z] = gaze([0.2, -0.3, -0.7, 0.]);
+        assert!((x * x + y * y + z * z - 1.).abs() < 1e-5 && y < 0. && z > 0.);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_head_that_is_moved_fast_goes_where_it_was_sent_last_and_nowhere_after_a_stop() {
+        let (stand, mut commands) = Stand::new("look");
+        let write = |name: &str| std::fs::write(stand.folder.0.join(name), "").unwrap();
+        stand.serve(&mut commands, |driver| {
+            driver.hear_mode(WireMode::Stand);
+            (0..=100).for_each(|i| driver.say(Message::Head([0., 0., i as f32 / 100., 0.])));
+            stand.wait_asked("look 0.540 0.841 -0.000 ");
+            assert!(stand.asked().matches("look").count() < 10, "{}", stand.asked());
+            // A robot that cannot do it is told of once, however often it is asked.
+            write("blind");
+            let mut refused = 0;
+            for _ in 0..LOOK_TRIES + 2 {
+                let before = stand.asked().len();
+                driver.say(Message::Head([0.; 4]));
+                driver.hear(|message| {
+                    refused += u32::from(*message == Message::Refused(kind::HEAD));
+                    stand.asked().len() > before
+                });
+            }
+            driver.say(Message::EStop);
+            driver.say(Message::Head([0., 0., 0.2, 0.]));
+            driver.hear(|message| {
+                refused += u32::from(*message == Message::Refused(kind::HEAD));
+                matches!(message, Message::State(state) if state.mode == WireMode::EmergencyStop)
+            });
+            assert_eq!(refused, 1);
+        });
+        assert!(stand.asked().ends_with("relax "), "{}", stand.asked());
     }
 
     /// A `robotctl` that writes down its number and what it was asked, and a bridge that uses it.
@@ -1975,6 +2084,7 @@ done;;
 "robot enable") echo enable >> asked; exec sleep 20;;
 "robot relax") echo relax >> asked; if rm once 2>/dev/null; then exit 1; fi; if rm deaf 2>/dev/null; then exit 0; fi; : > limp;;
 "robot init") echo init >> asked; if [ -e broken ]; then exit 1; fi; rm -f limp;;
+"robot look") echo "look $3 $4 $5" >> asked; if [ -e blind ]; then exit 1; fi;;
 "frame --output") printf 'xxxx' > "$3"; echo 2x1 >&2;;
 quack*) exec sleep 20;;
 esac
@@ -2097,7 +2207,7 @@ esac
             }
         };
         stand.serve(&mut commands, |driver| {
-            driver.hear(|message| matches!(message, Message::State(state) if state.has_speaker && state.offers_mic));
+            driver.hear(|message| matches!(message, Message::State(state) if state.has_speaker && state.offers_mic && state.is_bridge));
             // Two sentences, with a pause that is longer than the program's buffer.
             for sentence in 1..=2 {
                 (0..10).for_each(|_| driver.say(Message::Speaker24k(vec![1000; 480])));

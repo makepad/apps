@@ -209,6 +209,8 @@ pub struct DuckSnapshot {
     /// once it has refused it.
     pub has_speaker: bool,
     pub has_mic: bool,
+    /// A robot on its stock system: it is not driven from here, and takes no pose of its body and its beak.
+    pub is_bridge: bool,
     /// How many channels its microphone sends now, 0 while it is closed.
     pub mic_channels: u8,
 }
@@ -262,6 +264,7 @@ impl DuckSnapshot {
             connected: false,
             session: 0,
             has_speaker: false,
+            is_bridge: false,
             has_mic: false,
             mic_channels: 0,
         }

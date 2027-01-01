@@ -167,6 +167,9 @@ pub struct RobotState {
     /// The duck answers [`Message::Listen`], and plays [`Message::Speaker24k`]. Left unsaid like the video.
     pub offers_mic: bool,
     pub has_speaker: bool,
+    /// A bridge beside the stock system answers, which takes no [`Message::Drive`], [`Message::BodyPose`] or
+    /// [`Message::Beak`]. Left unsaid by whoever takes them.
+    pub is_bridge: bool,
     pub telemetry: Telemetry,
 }
 
@@ -385,7 +388,7 @@ impl Message {
         out.extend_from_slice(&[b'D', b'K', VERSION, self.kind(), 0, 0, 0, 0]);
         match self {
             Self::State(s) => {
-                out.extend_from_slice(&[s.mode as u8, u8::from(s.fallen) | u8::from(s.limp) << 1 | u8::from(s.picked_up) << 2 | u8::from(s.streams_video) << 3 | u8::from(s.offers_mic) << 4 | u8::from(s.has_speaker) << 5]);
+                out.extend_from_slice(&[s.mode as u8, u8::from(s.fallen) | u8::from(s.limp) << 1 | u8::from(s.picked_up) << 2 | u8::from(s.streams_video) << 3 | u8::from(s.offers_mic) << 4 | u8::from(s.has_speaker) << 5 | u8::from(s.is_bridge) << 6]);
                 for values in [&s.quat_wxyz[..], &s.gyro_rad_s, &s.position_m, &s.joints_rad, &s.goals_rad, &s.velocities_rad_s, &s.currents_ma, &s.temps_c, &[s.battery_v, s.cpu_temp_c, s.loop_hz]] {
                     put_floats(out, values);
                 }
@@ -583,7 +586,7 @@ impl Payload<'_> {
         let missed_ticks = self.u32()?;
         Some(RobotState {
             mode, fallen: flags & 1 != 0, limp: flags & 2 != 0, picked_up: flags & 4 != 0, streams_video: flags & 8 != 0,
-            offers_mic: flags & 16 != 0, has_speaker: flags & 32 != 0,
+            offers_mic: flags & 16 != 0, has_speaker: flags & 32 != 0, is_bridge: flags & 64 != 0,
             quat_wxyz, gyro_rad_s, position_m, joints_rad, goals_rad, velocities_rad_s, currents_ma, temps_c,
             battery_v, cpu_temp_c, loop_hz, missed_ticks, telemetry: self.telemetry()?,
         })
@@ -794,14 +797,14 @@ mod tests {
     #[test]
     fn a_state_from_before_there_was_video_or_sound_offers_none() {
         let mut wire = Vec::new();
-        Message::State(RobotState { picked_up: true, streams_video: true, offers_mic: true, has_speaker: true, ..Default::default() }).encode_into(&mut wire);
-        assert_eq!(wire[HEADER + 1], 0b111100, "more bits where an older reader looks at three");
+        Message::State(RobotState { picked_up: true, streams_video: true, offers_mic: true, has_speaker: true, is_bridge: true, ..Default::default() }).encode_into(&mut wire);
+        assert_eq!(wire[HEADER + 1], 0b1111100, "more bits where an older reader looks at three");
         wire[HEADER + 1] = 0b100;
         assert_eq!(read(&wire), Ok(Some(Message::State(RobotState { picked_up: true, ..Default::default() }))));
     }
 
     fn every_message() -> Vec<Message> {
-        let mut state = RobotState { mode: WireMode::Walk, limp: true, quat_wxyz: [1., 0., 0., 0.], battery_v: 7.1, missed_ticks: 9, streams_video: true, offers_mic: true, ..Default::default() };
+        let mut state = RobotState { mode: WireMode::Walk, limp: true, quat_wxyz: [1., 0., 0., 0.], battery_v: 7.1, missed_ticks: 9, streams_video: true, offers_mic: true, is_bridge: true, ..Default::default() };
         state.joints_rad = std::array::from_fn(|i| i as f32 * 0.1);
         state.temps_c[14] = 32.;
         (state.velocities_rad_s[3], state.currents_ma[9]) = (-1.5, 240.);

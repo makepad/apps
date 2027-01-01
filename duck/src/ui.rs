@@ -11,6 +11,7 @@ script_mod! {
     let Rule = RectView{width: Fill height: 1 draw_bg.color: #x364047}
     let Info = Label{width: Fill height: Fit padding: 0. margin: 0. draw_text +: {color: #xc5d1d4 text_style: theme.font_regular{font_size: 11}}}
     let Caption = Label{height: Fit padding: 0. margin: 0. draw_text +: {color: #x95bcb9 text_style: theme.font_bold{font_size: 10}}}
+    let Note = Info{draw_text +: {color: #x8fa3a8 text_style.font_size: 9}}
     let Action = ButtonFlat{
         width: Fit height: 32 margin: 0. padding: Inset{left: 11 right: 11}
         draw_bg +: {color_active: #x1d7c74}
@@ -193,6 +194,12 @@ script_mod! {
                                     ai_speaks := CheckBoxFlat{text: "Speak" active: true}
                                 }
                                 Row{
+                                    Caption{text: "Voice"}
+                                    ai_voice := DropDown{width: 170 labels: ["Fable (en-GB)"]}
+                                    ai_voice_test := Action{height: 28 text: "Test"}
+                                    ai_voice_from := Note{max_lines: 1 text_overflow: Ellipsis}
+                                }
+                                Row{
                                     Caption{text: "Mind"}
                                     ai_mind := Tabs{options: ["Local AI Hub" "Local 26B Deep" "Embodied Agent"]}
                                 }
@@ -258,6 +265,7 @@ script_mod! {
                                     bank := Pose{text: "Body roll °" min: -5 max: 5}
                                     bow := Pose{text: "Body pitch °" min: -7 max: 7}
                                     beak := Pose{text: "Beak open %" min: 0 max: 100 step: 1 precision: 0}
+                                    pose_note := Note{visible: false text: "Body pose and beak: Sim / MakepadOS only"}
                                     drop_rate := Pose{text: "Lost packets on the servo bus ‰" min: 0 max: 50 step: 1 precision: 0}
                                 }
                             }
@@ -271,6 +279,7 @@ script_mod! {
                             width: Fit height: Fit flow: Down spacing: 6
                             Row{width: Fit key_q := Key{text: "Q ↺"} key_w := Key{text: "W ↑"} key_e := Key{text: "E ↻"}}
                             Row{width: Fit key_a := Key{text: "A ←"} key_s := Key{text: "S ↓"} key_d := Key{text: "D →"}}
+                            drive_note := Note{visible: false width: Fit text: "Sim / MakepadOS only"}
                         }
                         View{
                             width: Fill height: Fit flow: Down spacing: 6

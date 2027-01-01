@@ -409,6 +409,8 @@ impl Companion {
         let Sent { head, body, beak, drive, walk, kick, drive_due, lamp_due, lamp_was } = &mut self.sent;
         let asked = Asked { at: now.at, stale: duck.notice };
         let [no_head, no_body, no_beak, no_lamp] = self.refused.1;
+        // It would refuse them, and say so on the screen.
+        let (no_body, no_beak) = (no_body || duck.is_bridge, no_beak || duck.is_bridge);
         let differs = |a: &[f32], b: Option<&[f32]>, least: f32| b.is_none_or(|b| a.iter().zip(b).any(|(a, b)| (a - b).abs() > least));
         if duck.mode.has_torque() && !around.settles {
             if !no_head && differs(&out.head, head.as_ref().map(|v| &v[..]), HEAD_LEAST) {
@@ -672,6 +674,28 @@ mod tests {
         // However long they talk, each second at most two or three turns.
         let turns = (0..1000).filter(|i| hear(10. + f64::from(*i) * 0.03, if i % 2 == 0 { 0.5 } else { -0.5 }, false, 0.).is_some()).count();
         assert!((60..=76).contains(&turns), "{turns} in 30 s");
+    }
+
+    #[test]
+    fn a_bridge_is_asked_for_nothing_that_it_would_refuse() {
+        for is_bridge in [false, true] {
+            let mut companion = Companion { idle: Idle::Full, ..Companion::default() };
+            let mut duck = DuckSnapshot::new(DuckSource::LiveLink);
+            (duck.connected, duck.mode, duck.is_bridge) = (true, DuckMode::Stand, is_bridge);
+            companion.begin(Play::Dance);
+            let (mut acts, mut asked) = (Vec::new(), [false; 2]);
+            for frame in 0..600 {
+                let now = Now { at: f64::from(frame) / 60., duck: &duck, stopped: false, paused: false, hands: false, sees: true, mute: None, docked: false };
+                companion.check(&now, &mut acts);
+                companion.tick(&now, &Around::default(), &mut acts);
+            }
+            for act in acts {
+                let Act::Send(UiCmd::Scoped(_, motion)) = act else { continue };
+                asked[0] |= matches!(motion, Motion::Head(_));
+                asked[1] |= matches!(motion, Motion::BodyPose(_) | Motion::Beak(_));
+            }
+            assert_eq!(asked, [true, !is_bridge]);
+        }
     }
 
     /// Somebody in view says nothing. Another one begins to talk while the neck turns, and is heard once more when it

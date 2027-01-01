@@ -4,14 +4,18 @@
 //! threads of their own; the screen hands over and collects, and never waits.
 use super::wake::names_duck;
 use crate::audio::{rms, Meter, Resampler, Voice, SPEECH_RATE};
-use crate::stream::audio_duplex::from_robot;
+use crate::home::store;
+use crate::stream::audio_duplex::{from_robot, BeakEnvelope};
 use makepad_ai_speech::doa::{estimate_azimuth_rad, DOA_MAX_FRAME};
-use makepad_ai_hub::speech::{PcmSpscRing, RtMonoDecimator, SpeechAudio, SpeechReach, SttConfig, SttEngine, SttEvent, SttSession, TtsConfig, TtsEvent, TtsSession, WakeHook, STT_SAMPLE_RATE};
+use makepad_ai_hub::hub_order::{is_loopback, pinned_bases};
+use makepad_ai_hub::speech::weights::{kokoro_voice_catalogue, KOKORO_VOICE_NAMES};
+use makepad_ai_hub::speech::{PcmSpscRing, RtMonoDecimator, SayOptions, SpeechAudio, SpeechReach, SttConfig, SttEngine, SttEvent, SttSession, TtsConfig, TtsEngineInfo, TtsEvent, TtsSession, WakeHook, STT_SAMPLE_RATE};
 use makepad_widgets::makepad_platform::audio::{AudioDeviceId, AudioInputOptions};
 use makepad_widgets::makepad_platform::permission::{Permission, PermissionResult, PermissionStatus};
 use makepad_widgets::*;
 use std::borrow::Cow;
 use std::collections::VecDeque;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -50,10 +54,86 @@ impl QuickReply {
     }
 }
 
-/// What the duck says has people's names in it, so an engine in this process or the system's says it. A reach of
-/// this machine would also ask the hubs that are pinned, wherever those are.
-fn speaks_here() -> TtsConfig {
-    TtsConfig { reach: SpeechReach::Local, ..TtsConfig::default() }
+/// What the duck says has people's names in it, so only this machine says it: the engine in this process, another
+/// one here that has it loaded already, or the system's. A reach of this machine also asks the hubs that are
+/// pinned, so where one of those is another machine's this process does without.
+fn speaks_here(voice: &str) -> TtsConfig {
+    let is_home = pinned_bases().iter().all(|base| is_loopback(base));
+    TtsConfig { reach: if is_home { SpeechReach::Machine } else { SpeechReach::Local }, voice: Some(voice.into()), ..TtsConfig::default() }
+}
+
+/// The voice that the duck has until somebody chooses another, and what it says to let one be heard.
+const FIRST_VOICE: &str = "bm_fable";
+pub const SAMPLE: &str = "Hi! I'm Elvis!";
+/// The file with the chosen voice, in the duck's folder.
+const VOICE_FILE: &str = "voice.txt";
+
+/// The voice that was chosen last, and those there are.
+pub struct Choice {
+    /// What the engine calls it.
+    pub id: String,
+    /// The engine, once there is one.
+    pub engine: Option<String>,
+    /// The ids, and what people call them, in the same order.
+    pub ids: Vec<String>,
+    pub names: Vec<String>,
+}
+
+impl Default for Choice {
+    fn default() -> Self {
+        let mut choice = Self { id: FIRST_VOICE.into(), engine: None, ids: Vec::new(), names: Vec::new() };
+        choice.offer(&kokoro_voice_catalogue());
+        choice
+    }
+}
+
+impl Choice {
+    fn offer(&mut self, voices: &[makepad_ai_hub::speech::Voice]) {
+        self.ids = voices.iter().map(|voice| voice.id.clone()).collect();
+        self.names = voices.iter().map(|voice| format!("{} ({})", voice.name, voice.language)).collect();
+        if !self.ids.contains(&self.id) {
+            // This engine does not have it, and speaks as it likes.
+            self.ids.insert(0, self.id.clone());
+            self.names.insert(0, "Standard".into());
+        }
+    }
+
+    /// `here`: the Kokoro voices that this machine has. The engine does not start with one that is missing, so
+    /// another one that speaks English takes its place. Without any of them the system speaks.
+    pub fn settle(&mut self, here: &[makepad_ai_hub::speech::Voice]) {
+        let Some(other) = here.iter().find(|voice| voice.language.starts_with("en")) else { return };
+        if KOKORO_VOICE_NAMES.contains(&self.id.as_str()) && here.iter().all(|voice| voice.id != self.id) {
+            self.id = other.id.clone();
+        }
+        self.offer(here);
+    }
+
+    fn meet(&mut self, engine: TtsEngineInfo) {
+        self.engine = Some(match engine.pipe.0.as_str() {
+            "tts.kokoro" => "Kokoro".into(),
+            _ if engine.engine.starts_with("apple") => "Apple".into(),
+            _ => engine.engine,
+        });
+        self.offer(&engine.voices);
+    }
+
+    pub fn index(&self) -> usize {
+        self.ids.iter().position(|id| *id == self.id).unwrap_or(0)
+    }
+
+    /// Takes the voice that was kept in that folder, if one was. Its name becomes that of a file.
+    pub fn load(&mut self, dir: &Path) {
+        let Ok(kept) = std::fs::read_to_string(dir.join(VOICE_FILE)) else { return };
+        let kept = kept.trim();
+        if !kept.is_empty() && kept.len() <= 128 && kept.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')) {
+            self.id = kept.into();
+            self.offer(&kokoro_voice_catalogue());
+        }
+    }
+
+    pub fn save(&self, dir: &Path) -> Result<(), String> {
+        store::save(dir, VOICE_FILE, &self.id)
+    }
 }
 
 /// The sounds of the [`QuickReply`]s. They are made by a session of their own, whose sound goes nowhere
@@ -73,12 +153,12 @@ impl Primed {
         self.ready.iter().any(|(of, _)| of == reply) || self.coming.iter().any(|(_, of)| of == reply)
     }
 
-    fn make(&mut self, reply: QuickReply, wake: &WakeHook) {
+    fn make(&mut self, reply: QuickReply, voice: &str, wake: &WakeHook) {
         if self.failed || self.has(&reply) {
             return;
         }
-        let session = self.session.get_or_insert_with(|| TtsSession::start(TtsConfig { wake: Some(wake.clone()), ..speaks_here() }));
-        self.coming.push((session.say(reply.text()), reply));
+        let session = self.session.get_or_insert_with(|| TtsSession::start(TtsConfig { wake: Some(wake.clone()), ..speaks_here(voice) }));
+        self.coming.push((session.say_with(reply.text(), SayOptions::voice(voice)), reply));
     }
 
     fn hear_engine(&mut self, event: TtsEvent) {
@@ -98,15 +178,75 @@ impl Primed {
         }
     }
 
-    fn tick(&mut self) {
+    /// Forgets all of them: they are in the voice from before. What is still made of them is not waited for.
+    fn clear(&mut self) {
+        if let Some(session) = &self.session {
+            session.cancel();
+        }
+        self.ready.clear();
+        self.coming.clear();
+    }
+
+    /// Returns the engine, if it has just told what it is.
+    fn tick(&mut self) -> Option<TtsEngineInfo> {
+        let mut engine = None;
         for event in self.session.as_ref().map(TtsSession::poll).unwrap_or_default() {
-            self.hear_engine(event);
+            match event {
+                TtsEvent::Ready(info) => engine = Some(info),
+                event => self.hear_engine(event),
+            }
         }
         if self.coming.is_empty() || self.failed {
             // Its thread ends; the next name begins another.
             self.session = None;
             self.coming.clear();
         }
+        engine
+    }
+}
+
+/// What the robot says with its own loudspeaker, as it would sound here: no sound of it is played on this
+/// computer, but the beak moves with it and the ears must know of it.
+#[derive(Default)]
+struct Afar {
+    /// How loud each [`Self::BLOCK`] samples of it are, RMS. The first sounds until `until`.
+    blocks: VecDeque<f32>,
+    until: Option<Instant>,
+    beak: BeakEnvelope,
+    open: f32,
+    /// When the robot last said something.
+    spoke: Option<Instant>,
+}
+
+impl Afar {
+    const BLOCK: usize = SPEECH_RATE as usize / 50;
+    const TAKES: Duration = Duration::from_millis(20);
+
+    fn push(&mut self, pcm: &[f32]) {
+        self.blocks.extend(pcm.chunks(Self::BLOCK).map(|block| rms(block.iter().copied())));
+    }
+
+    fn clear(&mut self) {
+        self.blocks.clear();
+        (self.until, self.open) = (None, 0.);
+    }
+
+    fn tick(&mut self, now: Instant) {
+        let Some(first) = self.blocks.front() else { return };
+        if self.until.is_none() {
+            self.until = Some(now + Self::TAKES);
+            self.open = self.beak.step(*first, Self::TAKES.as_secs_f32());
+        }
+        while let Some(until) = self.until.filter(|until| *until <= now) {
+            self.blocks.pop_front();
+            let Some(next) = self.blocks.front() else { return self.clear() };
+            self.until = Some(until + Self::TAKES);
+            self.open = self.beak.step(*next, Self::TAKES.as_secs_f32());
+        }
+    }
+
+    fn left(&self) -> Duration {
+        Self::TAKES * self.blocks.len() as u32
     }
 }
 
@@ -133,14 +273,16 @@ pub struct Mouth {
     /// Why there is no speech.
     pub failed: Option<String>,
     primed: Primed,
-    /// The robot has a loudspeaker: what is played is put down in `for_robot` too, until the app takes it. It
-    /// does not wait for this computer's loudspeaker, which may be slower or gone.
+    pub choice: Choice,
+    /// The robot has a loudspeaker, and it alone plays what is said: that is put down in `for_robot` until the
+    /// app takes it.
     pub robot_speaks: bool,
     pub for_robot: Vec<i16>,
     /// The robot is to fall silent, before it is given what is in `for_robot`.
     pub hushes_robot: bool,
     /// The robot still says something, whatever is heard here.
     pub robot_sounds: bool,
+    afar: Afar,
     /// Something was lined up to be heard since [`Self::take_began`] was last asked.
     began: bool,
 }
@@ -184,16 +326,29 @@ impl Mouth {
         self.hush(voice);
         if self.failed.is_some() {
             // A new session numbers its texts from the start.
-            *self = Self { robot_speaks: self.robot_speaks, hushes_robot: self.hushes_robot, robot_sounds: self.robot_sounds, ..Self::default() };
+            *self = Self { robot_speaks: self.robot_speaks, hushes_robot: self.hushes_robot, robot_sounds: self.robot_sounds, choice: std::mem::take(&mut self.choice), ..Self::default() };
         }
+    }
+
+    /// Falls silent, and speaks with that voice from now on. The quick replies must be [primed](Self::prime) again.
+    pub fn choose(&mut self, id: &str, voice: Option<&mut Voice>) {
+        self.restart(voice);
+        self.choice.id = id.into();
+        self.primed.clear();
+    }
+
+    /// Lets the chosen voice be heard, over whatever was being said.
+    pub fn sample(&mut self, voice: Option<&mut Voice>, wake: &WakeHook) {
+        self.restart(voice);
+        self.say(SAMPLE, wake);
     }
 
     pub fn say(&mut self, text: &str, wake: &WakeHook) {
         if text.trim().is_empty() || self.failed.is_some() {
             return;
         }
-        let session = self.session.get_or_insert_with(|| TtsSession::start(TtsConfig { stream: true, wake: Some(wake.clone()), ..speaks_here() }));
-        self.said = session.say(text);
+        let session = self.session.get_or_insert_with(|| TtsSession::start(TtsConfig { stream: true, wake: Some(wake.clone()), ..speaks_here(&self.choice.id) }));
+        self.said = session.say_with(text, SayOptions::voice(&self.choice.id));
     }
 
     /// Forgets the sound of that name.
@@ -208,18 +363,45 @@ impl Mouth {
         std::mem::take(&mut self.began)
     }
 
-    /// Lines up a sound for both loudspeakers.
+    /// Lines up a sound for the one loudspeaker that it is for.
     fn play(&mut self, pcm: Vec<f32>) {
         self.began = true;
         if self.robot_speaks {
             self.for_robot.extend(pcm.iter().map(|v| (v.clamp(-1., 1.) * 32767.) as i16));
+            self.afar.push(&pcm);
+        } else {
+            self.waiting.push_back(pcm);
         }
-        self.waiting.push_back(pcm);
+    }
+
+    /// The duck has something to say or says it, here or with the robot's loudspeaker.
+    pub fn is_speaking(&self, voice: &Voice) -> bool {
+        self.speaks_afar() || voice.is_speaking()
+    }
+
+    fn speaks_afar(&self) -> bool {
+        self.robot_sounds || !self.afar.blocks.is_empty()
+    }
+
+    /// Whether what the robot heard at that moment may be what it says itself. Played here it would be speech from
+    /// this computer after all.
+    pub fn echoes_afar(&self, at: Instant) -> bool {
+        self.speaks_afar() || self.afar.spoke.is_some_and(|spoke| at < spoke + ROBOT_LATE)
+    }
+
+    /// How far what it says opens the beak now, 0 to 1.
+    pub fn beak(&self, voice: &Voice) -> f32 {
+        self.afar.open.max(f32::from_bits(voice.level.load(Ordering::Relaxed)))
+    }
+
+    /// How loud what it says is now, RMS.
+    pub fn loudness(&self, voice: &Voice) -> f32 {
+        self.afar.blocks.front().copied().unwrap_or(0.).max(voice.meter.rms())
     }
 
     /// Has the quick replies made, also those to the people it knows. None of it is heard.
     pub fn prime(&mut self, names: impl IntoIterator<Item = String>, wake: &WakeHook) {
-        QuickReply::COMMON.into_iter().chain(names.into_iter().map(QuickReply::YesTo)).for_each(|reply| self.primed.make(reply, wake));
+        QuickReply::COMMON.into_iter().chain(names.into_iter().map(QuickReply::YesTo)).for_each(|reply| self.primed.make(reply, &self.choice.id, wake));
     }
 
     /// Says it at once, over whatever was being said. If its sound is not made yet it is said like any text.
@@ -248,6 +430,7 @@ impl Mouth {
         self.hushed = self.said;
         self.waiting.clear();
         self.for_robot.clear();
+        self.afar.clear();
         self.hushes_robot = self.robot_speaks;
         self.handed = 0;
         if let Some(voice) = voice {
@@ -262,6 +445,7 @@ impl Mouth {
                 audio
             }
             TtsEvent::Audio { utterance, audio, .. } if utterance > self.hushed && utterance != self.in_parts => audio,
+            TtsEvent::Ready(engine) => return self.choice.meet(engine),
             TtsEvent::Failed(why) => {
                 log!("duck: no speech: {why}");
                 self.failed = Some(why);
@@ -276,13 +460,15 @@ impl Mouth {
         }
     }
 
-    /// How long what is lined up still sounds here. What waits for a loudspeaker that is gone does not.
+    /// How long what is lined up still sounds, here or with the robot's loudspeaker. What waits for a
+    /// loudspeaker that is gone does not.
     pub fn left(&self, voice: &Voice) -> Duration {
+        let afar = self.afar.left();
         if !voice.is_speaking() {
-            return Duration::ZERO;
+            return afar;
         }
         let waiting = self.waiting.iter().map(Vec::len).sum::<usize>() - self.handed;
-        Duration::from_secs_f64((waiting as u64 + voice.unplayed()) as f64 / f64::from(SPEECH_RATE))
+        afar.max(Duration::from_secs_f64((waiting as u64 + voice.unplayed()) as f64 / f64::from(SPEECH_RATE)))
     }
 
     /// Passes on what came from the engine, as far as there is room.
@@ -291,7 +477,18 @@ impl Mouth {
         for event in self.session.as_ref().map(TtsSession::poll).unwrap_or_default() {
             self.hear_engine(event);
         }
-        self.primed.tick();
+        if let Some(engine) = self.primed.tick() {
+            self.choice.meet(engine);
+        }
+        if !self.robot_speaks {
+            // It went away, or its loudspeaker failed.
+            self.afar.clear();
+        }
+        let now = Instant::now();
+        self.afar.tick(now);
+        if self.speaks_afar() {
+            self.afar.spoke = Some(now);
+        }
         self.hand_over(voice);
     }
 
@@ -1058,13 +1255,97 @@ mod tests {
         mouth.waiting.push_back(vec![0.1; 90_000]);
         for reply in [QuickReply::Yes, QuickReply::YesTo("Alice".into())] {
             assert!(mouth.say_quick(&reply, Some(&mut voice), &wake));
-            assert!(voice.is_speaking() && mouth.waiting.is_empty() && mouth.session.is_none(), "no engine is asked");
-            assert_eq!(mouth.for_robot.len(), 2_400, "the robot says it too, and nothing older");
+            assert!(mouth.is_speaking(&voice) && mouth.waiting.is_empty() && mouth.session.is_none(), "no engine is asked");
+            assert_eq!(mouth.for_robot.len(), 2_400, "nothing older");
         }
         // One that is not made yet is said like any text. Without an engine nothing is, and nothing waits.
         mouth.failed = Some("none".into());
         assert!(!mouth.say_quick(&QuickReply::Coming, Some(&mut voice), &wake));
         assert!(mouth.waiting.is_empty());
+    }
+
+    #[test]
+    fn one_loudspeaker_alone_says_it_and_the_beak_and_the_ears_follow_either() {
+        let (mut voice, _synth) = Voice::new();
+        let mut mouth = Mouth::default();
+        mouth.play(vec![0.4; 2_400]);
+        assert_eq!((mouth.waiting.len(), mouth.for_robot.len(), mouth.afar.blocks.len()), (1, 0, 0));
+        mouth.hush(None);
+        mouth.robot_speaks = true;
+        mouth.play(vec![0.4; 2_400]);
+        assert_eq!((mouth.waiting.len(), mouth.for_robot.len()), (0, 2_400));
+        let now = Instant::now();
+        assert_eq!(measured(|| mouth.afar.tick(now)), 0);
+        mouth.hand_over(&mut voice);
+        assert!(!voice.is_speaking() && mouth.is_speaking(&voice) && mouth.beak(&voice) > 0.3 && mouth.loudness(&voice) > 0.3);
+        assert_eq!(mouth.left(&voice), Duration::from_millis(100));
+        mouth.afar.tick(now + Duration::from_millis(50));
+        assert_eq!(mouth.left(&voice), Duration::from_millis(60));
+        mouth.afar.tick(now + Duration::from_millis(100));
+        assert!(!mouth.is_speaking(&voice) && mouth.beak(&voice) == 0. && mouth.left(&voice).is_zero());
+        // What it still has in its own buffers counts, and a hush or a robot that is gone ends all of it.
+        mouth.robot_sounds = true;
+        assert!(mouth.is_speaking(&voice));
+        mouth.robot_sounds = false;
+        mouth.play(vec![0.4; 2_400]);
+        mouth.hush(Some(&mut voice));
+        assert!(!mouth.is_speaking(&voice) && mouth.for_robot.is_empty());
+        mouth.play(vec![0.4; 2_400]);
+        mouth.tick(&mut voice);
+        mouth.robot_speaks = false;
+        mouth.tick(&mut voice);
+        assert!(!mouth.is_speaking(&voice));
+        assert!(mouth.echoes_afar(Instant::now()) && !mouth.echoes_afar(Instant::now() + ROBOT_LATE));
+    }
+
+    #[test]
+    fn a_chosen_voice_is_kept_and_everything_is_said_with_it() {
+        let dir = std::env::temp_dir().join(format!("duck-voice-{}", std::process::id()));
+        let mut mouth = Mouth::default();
+        mouth.choice.load(&dir);
+        assert_eq!((mouth.choice.id.as_str(), mouth.choice.names[mouth.choice.index()].as_str()), (FIRST_VOICE, "Fable (en-GB)"));
+        mouth.primed.ready = vec![made(QuickReply::Yes)];
+        mouth.primed.coming = vec![(7, QuickReply::Stop)];
+        mouth.choose("af_bella", None);
+        assert!(!mouth.primed.has(&QuickReply::Yes) && !mouth.primed.has(&QuickReply::Stop), "they are made anew");
+        mouth.primed.hear_engine(TtsEvent::Audio { utterance: 7, audio: sound(100, SPEECH_RATE), timings: None, secs: 0. });
+        assert!(mouth.primed.ready.is_empty(), "one in the voice from before comes too late");
+        let config = speaks_here(&mouth.choice.id);
+        assert!(config.voice.as_deref() == Some("af_bella") && config.reach < SpeechReach::Lan);
+        mouth.choice.save(&dir).unwrap();
+        let mut kept = Choice::default();
+        kept.load(&dir);
+        assert_eq!(kept.id, "af_bella");
+        // An engine that failed is looked for again, for the same voice.
+        mouth.hear_engine(TtsEvent::Failed("none".into()));
+        mouth.restart(None);
+        assert_eq!(mouth.choice.id, "af_bella");
+        // What is no voice's name is no file's either.
+        std::fs::write(dir.join(VOICE_FILE), "../../secret").unwrap();
+        kept.load(&dir);
+        assert_eq!(kept.id, "af_bella");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_voice_that_is_not_installed_gives_way_to_one_that_is() {
+        let here = ["zf_xiaobei", "af_heart", "bf_lily"].map(makepad_ai_hub::speech::weights::kokoro_voice);
+        for (id, here, is) in [(FIRST_VOICE, &here[..], "af_heart"), ("bf_lily", &here[..], "bf_lily"), ("com.system.voice", &here[..], "com.system.voice"), (FIRST_VOICE, &here[..0], FIRST_VOICE)] {
+            let mut choice = Choice { id: id.into(), ..Choice::default() };
+            choice.settle(here);
+            assert_eq!((choice.id.as_str(), choice.ids[choice.index()].as_str()), (is, is));
+        }
+    }
+
+    #[test]
+    fn the_engine_tells_its_name_and_its_voices() {
+        let mut mouth = Mouth::default();
+        let voices = |ids: &[&str]| ids.iter().map(|id| makepad_ai_hub::speech::weights::kokoro_voice(id)).collect();
+        let info = |pipe: &str, engine: &str, ids: &[&str]| TtsEvent::Ready(TtsEngineInfo { pipe: makepad_ai_hub::pipe::PipeId::new(pipe), engine: engine.into(), remote: None, sample_rate: 0, voices: voices(ids) });
+        mouth.hear_engine(info("tts.kokoro", "kokoro (x)", &["af_bella", FIRST_VOICE]));
+        assert_eq!((mouth.choice.engine.as_deref(), mouth.choice.index(), mouth.choice.ids.len()), (Some("Kokoro"), 1, 2));
+        mouth.hear_engine(info("tts.system", "apple-avspeech", &["other"]));
+        assert_eq!((mouth.choice.engine.as_deref(), mouth.choice.index(), mouth.choice.names[0].as_str()), (Some("Apple"), 0, "Standard"));
     }
 
     #[test]

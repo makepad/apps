@@ -73,5 +73,6 @@ mod tests {
         assert!(evaluate("bad.splash", "let game = mod.game\nlet m = game.model_new(\"x\")\nm.nope(\n").is_err());
         let errors = evaluate("array.splash", "let game = mod.game\nlet m = game.model_new(\"x\")\nlet b = m.box({size: [1 1 1]})\nm.build()\n").err().expect("an array is not a vec3");
         assert!(errors.iter().any(|e| e.contains("is not a position")), "an array names the vec3 mistake, not a NaN: {errors:?}");
+        assert!(errors.iter().any(|e| e.starts_with("array.splash:3:")), "a builder call's error names its line: {errors:?}");
     }
 }

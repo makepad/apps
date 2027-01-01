@@ -1,4 +1,4 @@
-//! `DuckLinkV2`: length-framed messages between a duck and whoever drives it, over TCP.
+//! `DuckLinkV2`: length-framed messages between a duck and whoever drives it, over TCP or UDP.
 //!
 //! A frame is `D K`, the version, the message's kind, the payload's length (u32) and the payload,
 //! everything little endian. Joints come in the order of `fab_microduck::cad::Joint::ALL`, the beak

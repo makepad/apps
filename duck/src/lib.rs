@@ -30,6 +30,7 @@ pub mod stream;
 #[cfg(test)]
 #[path = "../../../../platform/src/test_alloc.rs"]
 mod test_alloc;
+mod training;
 mod types;
 mod ui;
 pub mod world;
@@ -54,6 +55,7 @@ use projector::panel::Panel;
 use projector::Hold;
 use stream::video_router::{self, FrameRouter, FrameSubscription, StampedFrame};
 use scene::{DuckScene, DuckSceneAction, MapNotes, View3d};
+use training::panel::Studio;
 use types::Feed;
 
 // What the functions of [`world`] and [`stream`] take and give, and what that is made of.
@@ -530,6 +532,8 @@ pub struct App {
     /// What the screen itself has to say, before the duck's own notice.
     #[rust] own_notice: String,
     #[rust] words: String,
+    /// Behaviors that are written as scripts and learned.
+    #[rust] studio: Option<Studio>,
 }
 
 impl App {
@@ -552,6 +556,10 @@ impl App {
         match sim {
             Ok(sim) => self.sim = Some(sim),
             Err(e) => self.own_notice = format!("The simulator cannot start: {e}"),
+        }
+        match Studio::start(&cx.thread_spawner()) {
+            Ok(studio) => self.studio = Some(studio),
+            Err(e) => error!("the trainer cannot start: {e}"),
         }
         self.wake_ai(cx);
         self.ai.mouth.choice.load(&memory_dir());
@@ -621,6 +629,7 @@ impl App {
             worker.emergency_stop();
         }
         self.ducks.stop_asked = [true; 2];
+        self.studio.iter_mut().for_each(Studio::stop);
         self.ai.on_estop(self.voice.as_mut());
         self.panel.iter_mut().for_each(Panel::silence);
         self.beak.due = None;
@@ -767,6 +776,9 @@ impl App {
     fn ask_ai(&mut self, cx: &mut Cx, look: bool) {
         let input = self.ui.text_input(cx, ids!(ai_text));
         let text = input.text();
+        if self.studio.as_mut().is_some_and(|studio| studio.obey(&text)) {
+            return input.set_text(cx, "");
+        }
         if self.ai.ask_at(self.clock.elapsed().as_secs_f64(), &text, look, self.voice.as_mut()) {
             self.send(UiCmd::Drive(Stick::now([0.; 3], 0)));
         }
@@ -1339,7 +1351,8 @@ impl App {
         }
         self.keep_voice(cx);
         self.advance_projector(cx, now);
-        let shown = self.shown;
+        let replayed = self.advance_training(cx, now);
+        let shown = replayed.unwrap_or(self.shown);
         self.scene(cx, |cx, scene| scene.advance(cx, &shown, now));
         self.show_map(cx);
         if now >= self.numbers_due {
@@ -1354,6 +1367,34 @@ impl App {
                 Err(e) => format!("The picture was not saved: {e:?}"),
             };
         }
+    }
+
+    /// The scene shows a behavior that is being trained. Nobody drives a duck that cannot be seen.
+    fn is_duck_hidden(&self) -> bool {
+        self.studio.as_ref().is_some_and(Studio::hides_duck)
+    }
+
+    /// Lets the duck go on performing a behavior, and returns what the scene shows instead of him while
+    /// one is being trained.
+    fn advance_training(&mut self, cx: &mut Cx, now: f64) -> Option<DuckSnapshot> {
+        let mut studio = self.studio.take()?;
+        let (stopped, docked, agent) = (self.is_stopped(), self.ai.companion.is_docked(), self.ai.mind.borrow().is_agent());
+        if let Some(poses) = studio.advance(now, &self.shown, stopped, docked, agent || self.hands.held() != 0) {
+            // His own life waits meanwhile.
+            self.ai.companion.hold_idle(self.clock.elapsed().as_secs_f64());
+            for pose in poses {
+                self.pass(pose);
+                self.show_pose(cx, pose);
+            }
+        }
+        let replayed = if studio.is_open { studio.training.replay(now, &self.shown) } else { None };
+        if studio.is_open {
+            studio.show_frame(cx, &self.ui);
+        } else if !studio.training.said.is_empty() {
+            self.own_notice = std::mem::take(&mut studio.training.said);
+        }
+        self.studio = Some(studio);
+        replayed
     }
 
     /// The projector goes on by a frame, with its beam in the scene, and the model hears of its slide.
@@ -1435,6 +1476,7 @@ impl App {
         }
         if words.is_empty() {
             words.push_str(match (sim, self.link.is_some()) {
+                _ if self.is_duck_hidden() => "Drag to orbit, scroll to zoom",
                 (true, _) | (_, true) if self.may.goes[self.source as usize] => "Click the floor to walk there  ·  WASD, QE drive  ·  Drag to orbit",
                 _ if shown.is_bridge => "Drag to orbit, scroll to zoom, shift-drag to pan",
                 (true, _) | (_, true) => "WASD, QE drive  ·  Drag to orbit, scroll to zoom, shift-drag to pan",
@@ -1508,6 +1550,9 @@ impl App {
         if let Some(panel) = &mut self.panel {
             panel.show(cx, &self.ui, word);
         }
+        if let Some(studio) = self.studio.as_mut().filter(|studio| studio.is_open) {
+            studio.show(cx, &self.ui, &self.shown);
+        }
         if let Some(mut gauges) = self.ui.widget(cx, ids!(gauges)).borrow_mut::<DuckGauges>() {
             // The status fills the page's height, whatever that is, so that all of it is seen at once.
             let room = self.ui.view(cx, ids!(inspector)).area().rect(cx).size.y;
@@ -1537,6 +1582,14 @@ impl MatchEvent for App {
         }
         if let Some(panel) = &mut self.panel {
             panel.handle_actions(cx, &self.ui, actions);
+        }
+        if let Some(studio) = &mut self.studio {
+            if let Some(i) = tab(cx, ids!(mode)) {
+                // What was held is let go of: the duck goes out of sight.
+                (self.hands.keys, self.hands.pads) = (0, 0);
+                studio.open(cx, &self.ui, i == 1);
+            }
+            studio.handle_actions(cx, &self.ui, actions);
         }
         let talk = self.ui.button(cx, ids!(ai_talk));
         if talk.pressed(actions) {
@@ -1668,7 +1721,7 @@ impl MatchEvent for App {
         let of = |cx: &mut Cx, id: &[LiveId]| actions.find_widget_action(self.ui.widget(cx, id).widget_uid());
         let (floor, cable, home) = (of(cx, ids!(scene)).map(|action| action.cast()), of(cx, ids!(gauges)).map(|action| action.cast()), of(cx, ids!(home)).map(|action| action.cast()));
         if let Some(DuckSceneAction::Floor(at)) = floor {
-            if self.may.goes[self.source as usize] {
+            if self.may.goes[self.source as usize] && !self.is_duck_hidden() {
                 self.go_to(at);
             }
         }
@@ -1692,6 +1745,7 @@ impl AppMain for App {
         scene::script_mod(vm);
         gauges::script_mod(vm);
         panel::script_mod(vm);
+        training::panel::script_mod(vm);
         ui::script_mod(vm)
     }
 
@@ -1706,6 +1760,11 @@ impl AppMain for App {
                 self.ui.segmented_control(cx, ids!(pages)).set_selected(cx, if self.ai_page { Page::ALL.len() } else if self.home_page { Page::ALL.len() + 1 } else { self.page as usize });
                 self.ui.segmented_control(cx, ids!(source)).set_selected(cx, self.source as usize);
                 self.ui.segmented_control(cx, ids!(speed)).set_selected(cx, self.speed);
+                if let Some(studio) = &mut self.studio {
+                    let is_open = studio.is_open;
+                    self.ui.segmented_control(cx, ids!(mode)).set_selected(cx, is_open as usize);
+                    studio.open(cx, &self.ui, is_open);
+                }
             }
             Event::AudioDevices(devices) => {
                 cx.use_audio_outputs(&devices.default_output());
@@ -1799,7 +1858,7 @@ impl AppMain for App {
                 return;
             }
             // A key that only repeats was pressed before, perhaps before a stop or for another duck.
-            Event::KeyDown(key) if !key.is_repeat && !cx.text_input_has_focus() && !(key.modifiers.control || key.modifiers.logo || key.modifiers.alt) => {
+            Event::KeyDown(key) if !key.is_repeat && !cx.text_input_has_focus() && !self.is_duck_hidden() && !(key.modifiers.control || key.modifiers.logo || key.modifiers.alt) => {
                 if let Some(i) = DRIVE.iter().position(|(_, code, _)| *code == key.key_code && !self.shown.is_bridge) {
                     self.hands.due = 0.;
                     self.hands.keys |= 1 << i;

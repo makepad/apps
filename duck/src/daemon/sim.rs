@@ -211,7 +211,7 @@ impl SimTransport {
             UiCmd::Skill(skill) => self.snapshot.notice = self.duck.skill(skill),
             UiCmd::Flashlight(rgb) => self.snapshot.flashlight_rgb = rgb,
             // The simulated duck has no eyes of its own.
-            UiCmd::Quack | UiCmd::WakeScan => {}
+            UiCmd::Quack | UiCmd::Hush | UiCmd::WakeScan => {}
             UiCmd::Express(emotion) => self.blender.express(emotion),
             UiCmd::WalkTo(at) => {
                 self.halt();

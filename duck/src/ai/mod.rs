@@ -8,6 +8,7 @@
 //! is asked for that.
 pub mod director;
 pub mod frontier;
+pub mod omni;
 pub mod room;
 pub mod talk;
 pub mod tools;
@@ -121,11 +122,13 @@ impl Chat for HubChatSession {
 /// offers none of them, its own choice is as good.
 const RATHER: [&str; 4] = ["gemma-4-e4b-vision", "gemma-4-26b-a4b-vision", "gemma-4-e4b", "gemma-4-26b-a4b"];
 /// The same for what needs a plan: the large one, and before all one that sees.
-const RATHER_LARGE: [&str; 4] = ["gemma-4-26b-a4b-vision", "gemma-4-26b-a4b", "gemma-4-e4b-vision", "gemma-4-e4b"];
+const RATHER_LARGE: [&str; 4] = ["qwen3.8-27b-vision", "qwen3.8-27b", "gemma-4-26b-a4b-vision", "gemma-4-26b-a4b"];
 
 /// The best of these models that is on offer.
 fn best_of<'a>(rather: [&'static str; 4], offers: impl IntoIterator<Item = &'a str>) -> Option<&'static str> {
-    offers.into_iter().filter_map(|offer| rather.iter().position(|model| *model == offer)).min().map(|at| rather[at])
+    // Keep an installed quick model as the fallback when the large models are absent.
+    let ranked = rather.into_iter().chain(RATHER);
+    offers.into_iter().filter_map(|offer| ranked.clone().enumerate().find(|(_, model)| *model == offer)).min_by_key(|(rank, _)| *rank).map(|(_, model)| model)
 }
 
 /// Whether the large model is to do this: a walk with several steps, a search, a close look, or something to show.
@@ -247,6 +250,8 @@ enum Part {
     Talks,
     /// The same with the large one.
     Plans,
+    /// A fresh local planner for one explicit voice tool call.
+    OmniPlans,
     /// Ideas for a duck that is let loose, from the large model or the quick one.
     Directs { large: bool },
 }
@@ -254,7 +259,7 @@ enum Part {
 impl Part {
     fn rather(self) -> [&'static str; 4] {
         match self {
-            Self::Plans | Self::Directs { large: true } => RATHER_LARGE,
+            Self::Plans | Self::OmniPlans | Self::Directs { large: true } => RATHER_LARGE,
             Self::Talks | Self::Directs { large: false } => RATHER,
         }
     }
@@ -263,6 +268,7 @@ impl Part {
         match self {
             Self::Talks => PROMPT.into(),
             Self::Plans => [PROMPT, PLANS].concat(),
+            Self::OmniPlans => "Help Elvis answer this one question. Use the supplied tools when needed. Report what actually happened and give a short, child-friendly final answer for Elvis to speak.".into(),
             Self::Directs { .. } => director::PROMPT.into(),
         }
     }
@@ -271,6 +277,7 @@ impl Part {
         match self {
             Self::Talks => tools_for(false),
             Self::Plans => tools_for(true),
+            Self::OmniPlans => all_tools().into_iter().filter(|spec| omni::deep_tool(&spec.name)).collect(),
             Self::Directs { .. } => Vec::new(),
         }
     }
@@ -428,6 +435,9 @@ struct Parked {
 pub struct Brain {
     /// Who thinks for the duck. While it is an agent, no model here is asked anything.
     pub mind: SharedMind,
+    omni: omni::OmniBridge,
+    /// The result slot in the shared runner and the voice or planner call that owns it.
+    omni_tools: Vec<(usize, omni::ToolOwner)>,
     /// The operator lets a mind walk the duck about by itself.
     pub may_walk: bool,
     /// The conversation is the large model's now; the other one's is kept meanwhile.
@@ -495,6 +505,8 @@ impl Default for Brain {
     fn default() -> Self {
         Self {
             mind: SharedMind::default(),
+            omni: omni::OmniBridge::default(),
+            omni_tools: Vec::new(),
             may_walk: false,
             plans: false,
             parked: Parked::default(),
@@ -540,6 +552,22 @@ impl Default for Brain {
 }
 
 impl Brain {
+    fn omni_active(&self) -> bool {
+        self.mind.borrow().mode() == MindMode::OmniDuplex && self.omni.attached()
+    }
+
+    pub(super) fn attach_omni(&mut self, transport: Option<Box<dyn omni::OmniTransport>>, voice: Option<&mut Voice>) {
+        let mode = if transport.is_some() { MindMode::OmniDuplex } else { MindMode::LocalFast };
+        let was = self.mind.borrow().mode();
+        if was == MindMode::OmniDuplex || transport.is_some() && was == MindMode::LocalFast {
+            let walked = self.cancel(voice);
+            self.stand_after(walked);
+            self.mind.borrow_mut().choose(mode, self.talk.at);
+        }
+        self.omni.attach(transport);
+        self.ears.set_omni_active(self.omni_active());
+    }
+
     /// The operator lets the model see, or not any more: then also what was already taken for it is dropped.
     pub fn let_see(&mut self, sees: bool) {
         self.sees = sees;
@@ -547,6 +575,7 @@ impl Brain {
         if sees {
             return;
         }
+        self.omni.forget_pictures();
         self.chat.iter().chain(&self.parked.chat).chain(&self.director.chat).for_each(|chat| chat.forget_pictures());
         if let Turn::Waits { image, .. } = &mut self.turn {
             *image = None;
@@ -631,16 +660,30 @@ impl Brain {
 
     /// The operator chooses who thinks for the duck. What one mind had begun the other does not go on with.
     pub fn choose_mind(&mut self, mode: MindMode, at: f64, voice: Option<&mut Voice>) {
+        let mode = if mode == MindMode::OmniDuplex && !self.omni.attached() {
+            self.notice = Some("Omni Voice is unavailable. Elvis is using local voice.");
+            MindMode::LocalFast
+        } else {
+            mode
+        };
         let was = self.mind.borrow().mode();
         if was == mode && mode != MindMode::EmbodiedAgent {
             return;
         }
-        if was == MindMode::EmbodiedAgent || mode == MindMode::EmbodiedAgent {
+        if matches!(was, MindMode::OmniDuplex | MindMode::EmbodiedAgent) || matches!(mode, MindMode::OmniDuplex | MindMode::EmbodiedAgent) {
             let walked = self.cancel(voice);
             self.stand_after(walked);
-            self.log.add(Who::Note, if mode == MindMode::EmbodiedAgent { "An agent from outside may think for Elvis now. It gets his pictures and what is said to him." } else { "Elvis thinks for himself again." });
+            self.log.add(Who::Note, match mode {
+                MindMode::EmbodiedAgent => "An agent from outside may think for Elvis now. It gets his pictures and what is said to him.",
+                MindMode::OmniDuplex => "Elvis is using Omni Voice.",
+                _ => "Elvis is using the local chat and speech models.",
+            });
+        }
+        if mode == MindMode::OmniDuplex {
+            self.omni.reset();
         }
         self.mind.borrow_mut().choose(mode, at);
+        self.ears.set_omni_active(self.omni_active());
     }
 
     /// An agent's time is over, for that reason: the local mind is back.
@@ -680,7 +723,7 @@ impl Brain {
         if self.mind.borrow().is_over(now.at) {
             self.dismiss_agent("The agent has asked for nothing for a minute.", Some(voice));
         }
-        if self.mind.borrow().mode() == MindMode::LocalFast {
+        if matches!(self.mind.borrow().mode(), MindMode::LocalFast | MindMode::OmniDuplex) {
             return;
         }
         let mute = if self.speaks { self.mouth.failed.clone() } else { Some("the operator has muted you".into()) };
@@ -771,7 +814,7 @@ impl Brain {
 
     /// The number of the picture that the model waits for and that has not come yet.
     pub fn wants_picture(&self) -> Option<u64> {
-        self.capture.filter(|_| self.encoding.is_none() && (matches!(self.turn, Turn::Sees { .. }) || self.runner.looks() || self.director.sees()))
+        self.capture.filter(|_| self.encoding.is_none() && (matches!(self.turn, Turn::Sees { .. }) || self.runner.looks() || self.omni.wants_picture() || self.director.sees()))
     }
 
     /// The wanted picture is being made ready to send.
@@ -801,6 +844,8 @@ impl Brain {
         if matches!(self.turn, Turn::Sees { .. }) {
             let image = picture.map_err(|why| self.log.add(Who::Note, format!("Without a picture: {why}"))).ok();
             self.pose_question(image);
+        } else if self.omni.wants_picture() {
+            self.omni.picture(picture);
         } else if self.runner.looks() {
             let seen = picture.and_then(|image| self.chat.as_ref().ok_or("the conversation is over")?.attach(image));
             self.runner.looked(seen);
@@ -841,6 +886,11 @@ impl Brain {
 
     /// Ends the turn. One that the model handed on goes on behind it, as an emergency stop may still be in it.
     fn end_turn(&mut self, voice: Option<&mut Voice>) -> bool {
+        if self.omni_active() {
+            self.omni.reset();
+            self.ears.forget();
+            self.omni_tools.clear();
+        }
         let asked = if matches!(self.turn, Turn::Ponders { .. }) { &self.big } else { &self.chat };
         if let Some(chat) = asked.as_ref().filter(|_| !self.turn.is_none()) {
             if matches!(self.turn, Turn::Ponders { .. }) || !self.trails {
@@ -954,6 +1004,7 @@ impl Brain {
         self.cancel(None);
         // Its pictures go as well.
         self.mind.borrow_mut().choose(MindMode::LocalFast, self.talk.at);
+        self.omni.attach(None);
         self.parked = Parked::default();
         self.director.end();
         (self.chat, self.big, self.mouth, self.ears) = (None, None, Mouth::default(), Ears::default());
@@ -963,7 +1014,7 @@ impl Brain {
 
     /// Whether there is something to interrupt: a turn, or a game that goes on without one.
     pub fn is_busy(&self) -> bool {
-        !self.turn.is_none() || self.companion.engine.playing().is_some() || self.room.as_ref().is_some_and(Room::is_busy) || self.mind.borrow().is_acting()
+        self.omni.deep_active() || !self.turn.is_none() || self.companion.engine.playing().is_some() || self.room.as_ref().is_some_and(Room::is_busy) || self.mind.borrow().is_acting()
     }
 
     /// Speaks whole sentences as they come; `all` also what has no end yet. The first words of an answer do not
@@ -1076,6 +1127,56 @@ impl Brain {
         self.runner.call(name, args, now, &mut self.acts);
     }
 
+    fn run_omni_tool(&mut self, owner: omni::ToolOwner, name: &str, args: &[(String, String)], now: &Now) {
+        let direct = matches!(owner, omni::ToolOwner::Voice(_));
+        if !direct && !self.turn.is_none() {
+            return self.omni.tool_finished(&owner, tools::failed(name, "the typed conversation is using the planner"));
+        }
+        // Both models use the same permission checks and hands. A voice command can run beside a projection.
+        if direct {
+            std::mem::swap(&mut self.runner, &mut self.side);
+        }
+        self.carry_out(name, args, now);
+        let number = self.runner.newest();
+        if direct {
+            std::mem::swap(&mut self.runner, &mut self.side);
+        }
+        if let Some(number) = number {
+            self.omni_tools.push((number, owner));
+        }
+    }
+
+    fn finish_omni_tools(&mut self) {
+        if self.omni_tools.is_empty() {
+            return;
+        }
+        self.omni_tools.retain(|(number, owner)| {
+            let runner = match owner {
+                omni::ToolOwner::Voice(_) => &mut self.side,
+                omni::ToolOwner::Deep { .. } => &mut self.runner,
+            };
+            let Some(reply) = runner.take_reply(*number) else { return true };
+            self.omni.tool_finished(owner, reply);
+            false
+        });
+        if !self.omni_tools.iter().any(|(_, owner)| matches!(owner, omni::ToolOwner::Voice(_))) {
+            self.side.rest();
+        }
+        if self.turn.is_none() && !self.omni_tools.iter().any(|(_, owner)| matches!(owner, omni::ToolOwner::Deep { .. })) {
+            self.runner.rest();
+        }
+    }
+
+    fn cancel_omni_deep_tools(&mut self) {
+        let before = self.omni_tools.len();
+        self.omni_tools.retain(|(_, owner)| matches!(owner, omni::ToolOwner::Voice(_)));
+        if self.omni_tools.len() != before {
+            let walked = self.room.as_ref().is_some_and(Room::is_for_model) && self.halt_room("");
+            let walked = self.runner.clear() | walked;
+            self.stand_after(walked);
+        }
+    }
+
     fn fail(&mut self, why: String) {
         if self.runner.clear() {
             // The stick is let go by the duck's own deadman, but this is sooner.
@@ -1102,6 +1203,10 @@ impl Brain {
         self.talk.drop_late_stranger();
         self.look_at_room(now);
         self.heed_mind(now, voice);
+        let duplex = self.omni_active();
+        if duplex && self.tick_omni(now, voice) {
+            return;
+        }
         let events = self.chat.as_ref().map(|chat| chat.poll()).unwrap_or_default();
         // A stop among the calls comes before all of them, wherever it is, and nothing after it.
         if events.iter().any(|event| matches!(event, ChatEvent::ToolCall { name, .. } if name == tools::EMERGENCY_STOP)) {
@@ -1132,9 +1237,11 @@ impl Brain {
         }
         // While it says that it comes, it can already be told not to.
         let may_interrupt = self.companion.engine.playing().is_some() || self.runner.walks() || self.room.as_ref().is_some_and(Room::is_busy);
-        for Utterance { text, clip } in self.ears.tick(self.mouth.is_speaking(voice), may_interrupt) {
-            let must_stand = self.hear(&text, clip, voice);
-            self.stand_after(must_stand);
+        if !duplex {
+            for Utterance { text, clip } in self.ears.tick(self.mouth.is_speaking(voice), may_interrupt) {
+                let must_stand = self.hear(&text, clip, voice);
+                self.stand_after(must_stand);
+            }
         }
         self.talk_on(now, voice);
         // Whether a game goes on is seen before the model hears of it.
@@ -1149,7 +1256,13 @@ impl Brain {
         self.runner.ended = self.companion.ended;
         let docked = self.companion.is_docked();
         self.runner.tick(&Now { mute, docked, ..*now }, &mut self.acts);
+        if duplex {
+            (self.side.trackers, self.side.playing, self.side.ended) = (self.runner.trackers, self.runner.playing, self.runner.ended);
+        }
         self.side.tick(&Now { mute, docked, ..*now }, &mut self.acts);
+        if duplex && self.side.asked.is_some() {
+            self.runner.asked = self.side.asked.take();
+        }
         self.acts[before..].iter().for_each(|act| self.companion.heed(act, now.duck.is_stock_body));
         match self.runner.asked.take() {
             Some(Some(play)) => {
@@ -1166,6 +1279,7 @@ impl Brain {
             self.runner.answer(number, tools::failed("walk", "it was sent elsewhere"));
         }
         self.settle_orders(now.at);
+        self.finish_omni_tools();
         if matches!(self.turn, Turn::Acts) {
             if let (Some(replies), Some(chat)) = (self.runner.take_replies(), &self.chat) {
                 for (reply, is_error) in &replies {
@@ -1217,7 +1331,7 @@ impl Brain {
         }
         // It has just said so in other words.
         let is_said = matches!(cue, Cue::Coming | Cue::Follows | Cue::SeesBall | Cue::Dances) && now.at < self.talk.said_play_until;
-        if self.speaks && !words.is_empty() && !is_said {
+        if self.speaks && !words.is_empty() && !is_said && !self.omni_active() {
             self.acts.push(Act::Say(words.into()));
         }
     }
@@ -1232,7 +1346,7 @@ impl Brain {
             return self.director.end();
         }
         let is_needed = !self.turn.is_none() || self.ears.hears() || self.ears.awaits() || self.companion.engine.playing().is_some();
-        if is_needed || now.stopped || now.paused || now.hands || self.mind.borrow().is_agent() {
+        if is_needed || now.stopped || now.paused || now.hands || self.mind.borrow().is_agent() || self.omni_active() {
             // A picture that is under way by now may be the operator's.
             return self.director.rest(now.at);
         }
@@ -1279,6 +1393,9 @@ impl Brain {
         if let Some(left) = self.mind.borrow().lease_left(self.talk.at) {
             return out.push_str(&format!("An agent from outside, for another {left:.0} s"));
         }
+        if self.omni_active() && self.turn.is_none() {
+            return out.push_str("Local Omni Voice");
+        }
         let route = self.chat.as_ref().and_then(|chat| chat.route());
         match (&self.turn, &self.chat, route) {
             (_, None, _) => out.push_str("Not used yet"),
@@ -1292,6 +1409,8 @@ impl Brain {
     /// What the microphone and the turn are doing, in one line.
     pub fn doing(&self) -> &str {
         match (&self.turn, self.ears.mic) {
+            _ if self.omni.deep_active() => "Asking the deep brain…",
+            (Turn::None, Mic::Open) if self.omni_active() => "Listening",
             _ if !self.ears.partial.is_empty() => &self.ears.partial,
             _ if self.ears.awaits() => "Understanding…",
             _ if self.ears.lacks_sound() => "Elvis's microphone sends no sound",
@@ -1972,6 +2091,8 @@ mod tests {
         let choice = |found: &[&str]| best_of(RATHER, found.iter().copied());
         assert_eq!(choice(&["qwen3.5-9b", "claude-cli"]), None, "the hub's own choice");
         assert_eq!(choice(&[]), None);
+        assert_eq!(best_of(Part::OmniPlans.rather(), ["gemma-4-26b-a4b-vision", "qwen3.8-27b"]), Some("qwen3.8-27b"));
+        assert_eq!(best_of(Part::OmniPlans.rather(), ["qwen3.8-27b", "qwen3.8-27b-vision"]), Some("qwen3.8-27b-vision"));
         assert_eq!(choice(&["qwen3.5-9b", "gemma-4-26b-a4b"]), Some("gemma-4-26b-a4b"));
         assert_eq!(choice(&["gemma-4-26b-a4b-vision", "gemma-4-e4b-vision"]), Some("gemma-4-e4b-vision"));
         assert_eq!(choice(&["gemma-4-26b-a4b", "qwen3.5-9b", "gemma-4-e4b"]), Some("gemma-4-e4b"));

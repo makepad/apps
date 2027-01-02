@@ -5,7 +5,7 @@
 use super::wake::names_duck;
 use crate::audio::{rms, Meter, Resampler, Voice, SPEECH_RATE};
 use crate::home::store;
-use crate::stream::audio_duplex::{from_robot, BeakEnvelope, DcBlock, RobotLevel, BLOCK};
+use crate::stream::audio_duplex::{from_robot, BeakEnvelope, DcBlock, NlmsAec, RobotLevel, BLOCK};
 use makepad_ai_speech::doa::{estimate_azimuth_rad, DOA_MAX_FRAME};
 use makepad_ai_hub::speech::weights::{is_kokoro_voice_id, kokoro_voice, kokoro_voice_catalogue};
 use makepad_ai_hub::speech::{PcmSpscRing, RtMonoDecimator, SayOptions, SpeechAudio, SpeechReach, SttConfig, SttEngine, SttEvent, SttSession, TtsConfig, TtsEngineInfo, TtsEvent, TtsSession, WakeHook, STT_SAMPLE_RATE};
@@ -314,9 +314,11 @@ impl Primed {
 #[derive(Default)]
 struct Afar {
     /// The same of what the link has not taken yet: nothing of it sounds.
-    waits: Vec<f32>,
+    waits: Vec<(f32, u16)>,
     /// How loud each [`Self::BLOCK`] samples of it are, RMS. The first sounds until `until`.
-    blocks: VecDeque<f32>,
+    blocks: VecDeque<(f32, u16)>,
+    queued_samples: usize,
+    waiting_samples: usize,
     until: Option<Instant>,
     beak: BeakEnvelope,
     open: f32,
@@ -330,50 +332,57 @@ impl Afar {
     const TAKES: Duration = Duration::from_millis(20);
 
     fn line_up(&mut self, pcm: &[f32]) {
-        self.waits.extend(pcm.chunks(Self::BLOCK).map(|block| rms(block.iter().copied())));
+        self.waiting_samples += pcm.len();
+        self.waits.extend(pcm.chunks(Self::BLOCK).map(|block| (rms(block.iter().copied().map(sound_sample)), block.len() as u16)));
     }
 
     /// The link took all that was lined up: it sounds from now on, after what sounds already.
-    fn begin(&mut self, now: Instant) {
+    fn begin(&mut self, now: Instant) -> Instant {
         // What was over while the screen stood still takes no time from this.
         self.tick(now);
+        let starts = self.spoke.back().map_or(now, |&(_, until)| until.max(now));
         if self.blocks.is_empty() && !self.waits.is_empty() {
             while self.spoke.front().is_some_and(|(_, until)| now.saturating_duration_since(*until) > ROBOT_FORGETS) {
                 self.spoke.pop_front();
             }
             self.spoke.push_back((now, now));
         }
+        self.queued_samples += std::mem::take(&mut self.waiting_samples);
         self.blocks.extend(self.waits.drain(..));
         self.tick(now);
+        starts
     }
 
     fn clear(&mut self, now: Instant) {
         self.waits.clear();
         self.blocks.clear();
-        (self.until, self.open) = (None, 0.);
+        (self.until, self.open, self.queued_samples, self.waiting_samples) = (None, 0., 0, 0);
         if let Some((_, until)) = self.spoke.back_mut() {
             *until = (*until).min(now);
         }
     }
 
     fn tick(&mut self, now: Instant) {
-        let Some(first) = self.blocks.front() else { return };
+        let Some(&(first, samples)) = self.blocks.front() else { return };
+        let duration = |samples: usize| Duration::from_secs_f64(samples as f64 / f64::from(SPEECH_RATE));
         if self.until.is_none() {
-            self.until = Some(now + Self::TAKES);
-            self.open = self.beak.step(*first, Self::TAKES.as_secs_f32());
+            let time = duration(usize::from(samples));
+            self.until = Some(now + time);
+            self.open = self.beak.step(first, time.as_secs_f32());
         }
         // Known beforehand: the screen may stand still until long after.
         if let (Some(until), Some((_, over))) = (self.until, self.spoke.back_mut()) {
-            *over = until + Self::TAKES * (self.blocks.len() as u32 - 1);
+            *over = until + duration(self.queued_samples - usize::from(samples));
         }
         while let Some(until) = self.until.filter(|until| *until <= now) {
-            self.blocks.pop_front();
-            let Some(next) = self.blocks.front() else {
+            self.queued_samples -= usize::from(self.blocks.pop_front().unwrap().1);
+            let Some(&(next, samples)) = self.blocks.front() else {
                 (self.until, self.open) = (None, 0.);
                 return;
             };
-            self.until = Some(until + Self::TAKES);
-            self.open = self.beak.step(*next, Self::TAKES.as_secs_f32());
+            let time = duration(usize::from(samples));
+            self.until = Some(until + time);
+            self.open = self.beak.step(next, time.as_secs_f32());
         }
     }
 
@@ -386,11 +395,104 @@ impl Afar {
     }
 
     fn left(&self) -> Duration {
-        Self::TAKES * (self.blocks.len() + self.waits.len()) as u32
+        Duration::from_secs_f64((self.queued_samples + self.waiting_samples) as f64 / f64::from(SPEECH_RATE))
     }
 
     fn is_empty(&self) -> bool {
         self.blocks.is_empty() && self.waits.is_empty()
+    }
+}
+
+/// Sample positions in the robot speaker timeline. A rejected send has no playout time.
+struct Playout {
+    at: Instant,
+    first: u64,
+    end: u64,
+}
+
+impl Playout {
+    fn until(&self) -> Instant {
+        self.at + Duration::from_secs_f64((self.end - self.first) as f64 / f64::from(SPEECH_RATE))
+    }
+}
+
+/// Keep the same quantized samples sent to the link. Clock them into the short NLMS history
+/// as the microphones hear them, even when the decoder produces a whole sentence at once.
+#[derive(Default)]
+struct FarEnd {
+    pcm: Vec<i16>,
+    written: u64,
+    sent: u64,
+    playout: VecDeque<Playout>,
+    next_mic: Option<Instant>,
+}
+
+impl FarEnd {
+    // Matches the Omni session's playout window. If output runs further ahead, the uncovered
+    // part still plays and the microphone uses its ordinary own-voice gate for that interval.
+    const SAMPLES: usize = 131_072;
+
+    fn stage(&mut self, pcm: &[i16]) {
+        self.pcm.resize(Self::SAMPLES, 0);
+        let end = self.written + pcm.len() as u64;
+        let keep = pcm.len().min(Self::SAMPLES);
+        let start = (end - keep as u64) as usize & (Self::SAMPLES - 1);
+        let part = keep.min(Self::SAMPLES - start);
+        let tail = &pcm[pcm.len() - keep..];
+        self.pcm[start..start + part].copy_from_slice(&tail[..part]);
+        self.pcm[..keep - part].copy_from_slice(&tail[part..]);
+        self.written = end;
+    }
+
+    fn begin(&mut self, now: Instant) {
+        if self.sent == self.written {
+            return;
+        }
+        while self.playout.front().is_some_and(|p| now.saturating_duration_since(p.until()) > ROBOT_LATE) {
+            self.playout.pop_front();
+        }
+        match self.playout.back_mut().filter(|p| p.until() >= now) {
+            Some(p) => p.end = self.written,
+            None => self.playout.push_back(Playout { at: now, first: self.sent, end: self.written }),
+        }
+        self.sent = self.written;
+    }
+
+    fn clear(&mut self) {
+        self.pcm.clear();
+        self.playout.clear();
+        (self.next_mic, self.written, self.sent) = (None, 0, 0);
+    }
+
+    /// The reference during this microphone block, from the sample clock between packets.
+    /// Returns whether played speech (including its acoustic tail) is covered by the tap.
+    fn read(&mut self, mic_end: Instant, out: &mut [f32; Afar::BLOCK]) -> bool {
+        out.fill(0.);
+        let mic_end = self.next_mic.filter(|p| mic_end.saturating_duration_since(*p).max(p.saturating_duration_since(mic_end)) <= Afar::TAKES * 2).unwrap_or(mic_end);
+        self.next_mic = Some(mic_end + Afar::TAKES);
+        let block_at = mic_end - Afar::TAKES;
+        while self.playout.front().is_some_and(|p| p.until() + ROBOT_LATE <= block_at) {
+            self.playout.pop_front();
+        }
+        let oldest = self.written.saturating_sub(self.pcm.len() as u64);
+        let samples = |dt: Duration| (dt.as_secs_f64() * f64::from(SPEECH_RATE)).round() as u64;
+        let mut covered = false;
+        for p in &self.playout {
+            if p.at >= mic_end {
+                break;
+            }
+            let start = p.first + samples(block_at.saturating_duration_since(p.at));
+            if start < oldest || p.end <= oldest {
+                return false;
+            }
+            covered = true;
+            let skip = samples(p.at.saturating_duration_since(block_at)) as usize;
+            let len = (p.end.saturating_sub(start) as usize).min(out.len().saturating_sub(skip));
+            for (i, dst) in out[skip.min(Afar::BLOCK)..].iter_mut().take(len).enumerate() {
+                *dst = f32::from(self.pcm[(start as usize + i) & (Self::SAMPLES - 1)]) / 32768.;
+            }
+        }
+        covered
     }
 }
 
@@ -424,6 +526,7 @@ pub struct Mouth {
     /// Sound that waits for room, and how far the first of it is handed over.
     waiting: VecDeque<Vec<f32>>,
     handed: usize,
+    raw_buffer: Vec<f32>,
     /// Why there is no speech.
     pub failed: Option<String>,
     primed: Primed,
@@ -437,6 +540,7 @@ pub struct Mouth {
     /// The robot still says something, whatever is heard here.
     pub robot_sounds: bool,
     afar: Afar,
+    far_end: FarEnd,
     /// Something was lined up to be heard since [`Self::take_began`] was last asked.
     began: bool,
 }
@@ -504,12 +608,15 @@ impl Mouth {
         } else {
             self.for_robot.clear();
             self.afar.clear(Instant::now());
+            self.far_end.clear();
         }
     }
 
     /// The link took what was in `for_robot`.
     pub fn robot_took(&mut self) {
-        self.afar.begin(Instant::now());
+        let now = Instant::now();
+        let starts = self.afar.begin(now);
+        self.far_end.begin(starts);
     }
 
     /// Lets the chosen voice be heard, over whatever was being said.
@@ -568,10 +675,49 @@ impl Mouth {
     fn play(&mut self, pcm: Vec<f32>) {
         self.began = true;
         if self.robot_speaks {
+            let first = self.for_robot.len();
             self.for_robot.extend(pcm.iter().map(|v| (v.clamp(-1., 1.) * 32767.) as i16));
             self.afar.line_up(&pcm);
+            if !self.far_end.pcm.is_empty() {
+                self.far_end.stage(&self.for_robot[first..]);
+            }
         } else {
             self.waiting.push_back(pcm);
+        }
+    }
+
+    const PLAYOUT: usize = SPEECH_RATE as usize / 5;
+
+    /// Keep a fifth of a second ahead at the physical sink. The transport retains excess
+    /// output and can deliver an interruption even when this credit is exhausted.
+    pub(super) fn omni_playout_room(&self, voice: &Voice) -> usize {
+        let queued = if self.robot_speaks {
+            self.for_robot.len() + self.afar.queued_samples
+        } else {
+            let waits = self.waiting.iter().map(Vec::len).sum::<usize>() - self.handed;
+            waits.saturating_add(voice.unplayed() as usize)
+        };
+        Self::PLAYOUT.saturating_sub(queued)
+    }
+
+    /// Streams model output in the speaker's native mono format. Local playback uses Voice's
+    /// existing ring and beak meter. The robot's reference starts when its link accepts the PCM.
+    pub fn push_raw_pcm_24k(&mut self, pcm: &[f32]) {
+        if pcm.is_empty() {
+            return;
+        }
+        self.began = true;
+        if self.robot_speaks {
+            let first = if self.far_end.pcm.is_empty() { 0 } else { self.for_robot.len() };
+            self.for_robot.extend(pcm.iter().map(|&v| (sound_sample(v) * 32767.) as i16));
+            self.afar.line_up(pcm);
+            self.far_end.stage(&self.for_robot[first..]);
+        } else {
+            if self.waiting.back().is_none_or(|last| last.len() >= Self::PLAYOUT) {
+                self.waiting.push_back(Vec::new());
+                std::mem::swap(self.waiting.back_mut().unwrap(), &mut self.raw_buffer);
+            }
+            self.waiting.back_mut().unwrap().extend(pcm.iter().copied().map(sound_sample));
         }
     }
 
@@ -599,7 +745,7 @@ impl Mouth {
 
     /// How loud what it says is now, RMS.
     pub fn loudness(&self, voice: &Voice) -> f32 {
-        self.afar.blocks.front().copied().unwrap_or(0.).max(voice.meter.rms())
+        self.afar.blocks.front().map_or(0., |&(level, _)| level).max(voice.meter.rms())
     }
 
     /// Has the quick replies made, also those to the people it knows. None of it is heard.
@@ -635,6 +781,7 @@ impl Mouth {
         self.awaited.clear();
         self.for_robot.clear();
         self.afar.clear(Instant::now());
+        self.far_end.clear();
         self.hushes_robot = self.robot_speaks;
         self.handed = 0;
         if let Some(voice) = voice {
@@ -704,7 +851,11 @@ impl Mouth {
             if self.handed < pcm.len() {
                 break;
             }
-            self.waiting.pop_front();
+            let mut done = self.waiting.pop_front().unwrap();
+            if done.capacity() <= Self::PLAYOUT.next_power_of_two() && done.capacity() > self.raw_buffer.capacity() {
+                done.clear();
+                self.raw_buffer = done;
+            }
             self.handed = 0;
         }
     }
@@ -908,12 +1059,52 @@ impl RobotEar {
     }
 }
 
+/// A partial robot PCM block and its clean 16 kHz output until the next screen tick.
+struct OmniMic {
+    aec: NlmsAec,
+    block: [f32; BLOCK],
+    side: [f32; BLOCK],
+    voice_active: bool,
+    fill: usize,
+    clean: VecDeque<f32>,
+    overrun: bool,
+}
+
+impl OmniMic {
+    /// Four seconds, the same capture window as the hardware microphone.
+    const SAMPLES: usize = 65_536;
+
+    fn new() -> Self {
+        Self { aec: NlmsAec::default(), block: [0.; BLOCK], side: [0.; BLOCK], voice_active: false, fill: 0, clean: VecDeque::with_capacity(Self::SAMPLES), overrun: false }
+    }
+
+    fn reset(&mut self) {
+        self.aec = NlmsAec::default();
+        self.voice_active = false;
+        self.fill = 0;
+        self.clean.clear();
+        self.overrun = false;
+    }
+
+    fn keep_block(&mut self) {
+        if self.clean.len() + BLOCK > Self::SAMPLES {
+            if !self.overrun {
+                log!("duck: microphone backlog exceeded its capture window");
+                self.overrun = true;
+            }
+            self.clean.drain(..BLOCK);
+        }
+        self.clean.extend(self.block.iter().copied());
+    }
+}
+
 /// Words the duck will hear, so that Whisper writes them so.
 const HINT: &str = "Elvis, hey Elvis, yes, my name is, I'm, come here, come over, follow me, kick the ball, dance, stop.";
 
 /// Listens to the operator. The engine is looked for at the first use.
 #[derive(Default)]
 pub struct Ears {
+    omni: Option<Box<OmniMic>>,
     session: Option<SttSession>,
     pub mic: Mic,
     /// A robot is linked: its microphones are the only ones, and the computer's is never opened. See
@@ -956,6 +1147,48 @@ pub struct Ears {
 }
 
 impl Ears {
+    pub(super) fn capture_generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Hand capture to exactly one recognizer. An in-progress turn belongs to its old session.
+    pub fn set_omni_active(&mut self, active: bool) {
+        if self.omni.is_some() == active {
+            return;
+        }
+        self.drain();
+        self.forget();
+        self.gate = Gate::default();
+        self.robot.cut();
+        self.begun = self.generation;
+        self.omni = active.then(|| Box::new(OmniMic::new()));
+        if active {
+            self.session = None;
+            self.trouble = None;
+        } else if self.wake.is_some() && (self.mic != Mic::Off || self.through_robot) {
+            self.look_for_engine();
+        }
+    }
+
+    /// Drain continuous mono audio once per tick. The computer's capture ring already contains
+    /// hardware echo-cancelled 16 kHz samples. Robot blocks are cancelled as they arrive.
+    pub fn tap_omni_pcm(&mut self, out: &mut Vec<f32>) {
+        out.clear();
+        let Some(omni) = &mut self.omni else { return };
+        if self.mic == Mic::Off {
+            return;
+        }
+        if self.through_robot {
+            out.extend(omni.clean.drain(..));
+            omni.overrun = false;
+        } else if let Some(ring) = &self.ring {
+            let count = ring.available();
+            out.resize(count, 0.);
+            let took = ring.pop_slice(out);
+            out.truncate(took);
+        }
+    }
+
     /// Listens through the robot's microphones alone from now on, or through the computer's. What was heard by the
     /// others is forgotten. The engine is looked for right away, so that the first word does not wait for it.
     pub fn listen_through(&mut self, cx: &mut Cx, robot: bool, wake: &WakeHook) {
@@ -997,6 +1230,9 @@ impl Ears {
         if mic == Mic::Held {
             self.undeafen_robot(ROBOT_RINGS);
         }
+        if self.omni.is_some() {
+            return;
+        }
         if !self.robot_feeds() {
             return self.robot.cut();
         }
@@ -1031,7 +1267,7 @@ impl Ears {
     /// where it is not there Whisper takes its place. Either
     /// runs on this computer: what an open microphone hears is nobody else's.
     fn look_for_engine(&mut self) {
-        if self.session.is_some() {
+        if self.omni.is_some() || self.session.is_some() {
             return;
         }
         let common = SttConfig { timestamps: false, single_segment: true, partial_results: true, on_device_only: true, reach: SpeechReach::Machine, wake: self.wake.clone(), ..SttConfig::default() };
@@ -1045,7 +1281,7 @@ impl Ears {
     fn arm(&mut self, cx: &mut Cx) {
         if let (true, Some(device)) = (self.ring.is_some(), self.device) {
             // An open microphone would hear the duck itself.
-            cx.use_audio_inputs_with_options(&[device], AudioInputOptions { echo_cancellation: self.mic == Mic::Open });
+            cx.use_audio_inputs_with_options(&[device], AudioInputOptions { echo_cancellation: self.mic == Mic::Open || self.omni.is_some() });
         }
     }
 
@@ -1077,6 +1313,10 @@ impl Ears {
 
     /// Nobody is listened to any more. The robot's microphones stay warm.
     fn rest(&mut self) {
+        if let Some(omni) = &mut self.omni {
+            omni.reset();
+            self.generation = self.generation.wrapping_add(1);
+        }
         (self.mic, self.gate, self.robot.gate, self.direction, self.over_speech) = (Mic::Off, Gate::default(), Gate::default(), None, false);
     }
 
@@ -1098,12 +1338,15 @@ impl Ears {
     /// Throws away what was heard and not yet understood, and the rest of the utterance under way. The
     /// microphone stays as it is.
     pub fn forget(&mut self) {
+        if let Some(omni) = &mut self.omni {
+            omni.reset();
+        }
         // The gate must know whether someone is speaking just now.
         self.listen();
         if let Some(session) = &self.session {
             session.cancel();
         }
-        self.generation += 1;
+        self.generation = self.generation.wrapping_add(1);
         (self.fed, self.early) = (0, 0);
         self.gate.before.clear();
         self.robot.gate.before.clear();
@@ -1146,6 +1389,9 @@ impl Ears {
 
     /// Passes on what the microphone heard since the last time.
     fn listen(&mut self) {
+        if self.omni.is_some() {
+            return;
+        }
         if self.through_robot {
             if self.robot.fed.is_some() && !self.robot_feeds() {
                 self.robot.fed = None;
@@ -1198,6 +1444,77 @@ impl Ears {
         self.recording.extend_from_slice(&heard[..heard.len().min(room)]);
         if let Some(session) = &self.session {
             session.feed(heard);
+        }
+    }
+
+    /// Capture against the speaker samples the link actually accepted. The filter keeps
+    /// learning during gated playback so the microphones can reopen as soon as it converges.
+    pub fn feed_robot_pcm_with_mouth(&mut self, pcm: &[i16], channels: u8, at: Instant, mouth: &mut Mouth) {
+        let Some(omni) = &mut self.omni else { return self.feed_robot_pcm(pcm, channels, at) };
+        if !self.through_robot || !(channels == 1 || channels == 2) {
+            return;
+        }
+        if self.robot.fed.is_some_and(|last| at.saturating_duration_since(last) > ROBOT_GONE) {
+            omni.reset();
+            self.robot.dc = [DcBlock::default(); 2];
+            (self.robot.blocks, self.robot.is_placed, self.direction) = (0, false, None);
+            self.generation = self.generation.wrapping_add(1);
+        }
+        self.robot.fed = Some(at);
+        if self.mic == Mic::Off {
+            return;
+        }
+        let frames = pcm.chunks_exact(usize::from(channels));
+        let count = frames.len();
+        for (i, frame) in frames.enumerate() {
+            let left = self.robot.dc[0].step(f32::from(frame[0]) / 32768.);
+            omni.block[omni.fill] = if channels == 2 {
+                let right = self.robot.dc[1].step(f32::from(frame[1]) / 32768.);
+                omni.side[omni.fill] = (left - right) * 0.5;
+                (left + right) * 0.5
+            } else {
+                left
+            };
+            omni.fill += 1;
+            if omni.fill < BLOCK {
+                continue;
+            }
+            omni.fill = 0;
+            let block_end = at - Duration::from_secs_f64((count - i - 1) as f64 / f64::from(STT_SAMPLE_RATE));
+            let mut reference = [0.; Afar::BLOCK];
+            let tracked = mouth.far_end.read(block_end, &mut reference);
+            omni.aec.push_reference_24k(&reference);
+            omni.aec.process_block(&mut omni.block);
+            while self.robot_deaf.front().is_some_and(|(_, until)| *until <= block_end) {
+                self.robot_deaf.pop_front();
+            }
+            let own_voice = self.robot_deaf.front().is_some_and(|(from, _)| *from <= block_end);
+            if own_voice && (!tracked || omni.aec.fallback()) {
+                omni.block.fill(0.);
+                omni.voice_active = false;
+            } else {
+                let level = rms(omni.block.iter().copied());
+                omni.voice_active = level >= self.robot.level.bars()[usize::from(omni.voice_active)];
+                if omni.voice_active && channels == 2 && self.robot.blocks % DIRECTION_EVERY == 0 {
+                    // The internal speaker is centered. Retain the stereo difference while
+                    // removing its common echo before placing a person who talks over it.
+                    let left: [f32; BLOCK] = std::array::from_fn(|i| omni.block[i] + omni.side[i]);
+                    let right: [f32; BLOCK] = std::array::from_fn(|i| omni.block[i] - omni.side[i]);
+                    if let Some(from) = estimate_azimuth_rad(&left, &right, STT_SAMPLE_RATE, ROBOT_MICS_M).filter(|from| from.confidence >= SURE) {
+                        let is_onset = !self.robot.is_placed || self.direction.is_some_and(|d| d.is_onset);
+                        self.robot.is_placed = true;
+                        self.direction = Some(Direction { left: -from.azimuth_rad, is_onset });
+                    }
+                }
+                self.robot.level.step(&mut omni.block);
+            }
+            if omni.voice_active {
+                self.robot.blocks = self.robot.blocks.wrapping_add(1);
+            } else {
+                (self.robot.blocks, self.robot.is_placed) = (0, false);
+            }
+            self.robot.meter.hear(rms(omni.block.iter().copied()), Afar::TAKES.as_secs_f32());
+            omni.keep_block();
         }
     }
 
@@ -1324,6 +1641,10 @@ impl Ears {
 
     /// The robot is gone, or another one.
     pub fn leave_robot(&mut self) {
+        if let Some(omni) = &mut self.omni {
+            omni.reset();
+            self.generation = self.generation.wrapping_add(1);
+        }
         self.cut_robot();
         self.robot = RobotEar::default();
     }
@@ -1411,7 +1732,7 @@ impl Ears {
 
     /// Whether someone is talking to it just now: known within a block of sound, long before the words.
     pub fn hears(&self) -> bool {
-        self.mic == Mic::Held || self.gate.talks && !self.over_speech || self.robot.gate.talks
+        self.mic == Mic::Held || self.gate.talks && !self.over_speech || self.robot.gate.talks || self.omni.as_ref().is_some_and(|omni| omni.voice_active)
     }
 
     /// Whether a text is on its way that may be for the duck.
@@ -1422,6 +1743,11 @@ impl Ears {
 
 #[cfg(test)]
 impl Ears {
+    pub(super) fn listen_to_robot_for_test(&mut self) {
+        self.through_robot = true;
+        self.mic = Mic::Open;
+    }
+
     /// As if that utterance had been heard and its text were on its way.
     pub fn await_text(&mut self, utterance: u64) {
         self.awaited.push(utterance);
@@ -1435,6 +1761,83 @@ mod tests {
 
     fn sound(count: usize, sample_rate: u32) -> SpeechAudio {
         SpeechAudio { samples: vec![0.5; count], sample_rate }
+    }
+
+    #[test]
+    fn raw_audio_credits_the_sink_and_clocks_only_accepted_robot_samples() {
+        let (mut mouth, (mut voice, _)) = (Mouth::default(), Voice::new());
+        let credit = mouth.omni_playout_room(&voice);
+        let chunk = [0.5; Afar::BLOCK + 83];
+        mouth.push_raw_pcm_24k(&chunk);
+        assert_eq!(mouth.omni_playout_room(&voice), credit - chunk.len());
+        mouth.tick(&mut voice);
+        assert_eq!(voice.unplayed(), chunk.len() as u64);
+        assert_eq!(mouth.omni_playout_room(&voice), credit - chunk.len());
+
+        mouth.speak_through(true, &mut voice);
+        mouth.push_raw_pcm_24k(&chunk);
+        mouth.push_raw_pcm_24k(&[-0.25; Afar::BLOCK - 83]);
+        assert_eq!(mouth.for_robot.len(), Afar::BLOCK * 2);
+        let now = Instant::now();
+        let mut reference = [0.; Afar::BLOCK];
+        assert!(!mouth.far_end.read(now, &mut reference));
+        assert_eq!(reference, [0.; Afar::BLOCK]);
+        mouth.for_robot.clear();
+        mouth.far_end.begin(now);
+        mouth.afar.begin(now);
+        assert_eq!(mouth.omni_playout_room(&voice), credit - 2 * Afar::BLOCK);
+        assert_eq!(mouth.afar.left(), 2 * Afar::TAKES);
+        assert!(mouth.far_end.read(now + Afar::TAKES, &mut reference));
+        assert_eq!(reference, [16383. / 32768.; Afar::BLOCK]);
+        assert!(mouth.far_end.read(now + 2 * Afar::TAKES, &mut reference));
+        assert_eq!(&reference[..83], &[16383. / 32768.; 83]);
+        assert_eq!(&reference[83..], &[-8191. / 32768.; Afar::BLOCK - 83]);
+
+        mouth.hush(Some(&mut voice));
+        assert!(!mouth.far_end.read(now + 3 * Afar::TAKES, &mut reference));
+        assert_eq!(mouth.omni_playout_room(&voice), credit);
+    }
+
+    #[test]
+    fn omni_capture_preserves_timing_through_deafening_and_releases_the_legacy_mic() {
+        let (mut ears, mut mouth) = (Ears::default(), Mouth::default());
+        ears.listen_to_robot_for_test();
+        ears.set_omni_active(true);
+        ears.deafen_robot(ROBOT_LATE);
+        let mut out = Vec::with_capacity(BLOCK);
+        let tone: [i16; BLOCK] = std::array::from_fn(|i| if i % 23 < 12 { 1650 } else { -1530 });
+        let at = Instant::now();
+        assert_eq!(measured(|| {
+            ears.feed_robot_pcm_with_mouth(&tone[..129], 1, at, &mut mouth);
+            ears.feed_robot_pcm_with_mouth(&tone[129..], 1, at, &mut mouth);
+            ears.tap_omni_pcm(&mut out);
+        }), 0);
+        assert_eq!(out, [0.; BLOCK]);
+        ears.feed_robot_pcm_with_mouth(&tone, 1, at + ROBOT_LATE, &mut mouth);
+        ears.tap_omni_pcm(&mut out);
+        assert!(rms(out.iter().copied()) > 0.01);
+        ears.tap_omni_pcm(&mut out);
+        assert!(out.is_empty() && ears.fed == 0 && ears.session.is_none());
+        ears.set_omni_active(false);
+        ears.mic = Mic::Held;
+        ears.feed_robot_pcm_with_mouth(&tone, 1, at + ROBOT_LATE, &mut mouth);
+        assert_eq!(ears.fed, BLOCK);
+    }
+
+    #[test]
+    fn computer_capture_uses_the_existing_hardware_aec_ring() {
+        let ring = Arc::new(MicRing::new());
+        let mut ears = Ears { mic: Mic::Open, ring: Some(ring.clone()), ..Ears::default() };
+        let mut out = vec![1.; BLOCK];
+        ring.push(0.75);
+        ears.set_omni_active(true);
+        for value in [0.25, 0., -0.75] {
+            ring.push(value);
+        }
+        assert_eq!(measured(|| ears.tap_omni_pcm(&mut out)), 0);
+        assert_eq!(out, [0.25, 0., -0.75]);
+        ears.tap_omni_pcm(&mut out);
+        assert!(out.is_empty() && ears.session.is_none());
     }
 
     #[test]

@@ -335,6 +335,8 @@ pub enum UiCmd {
     Flashlight([u8; 3]),
     /// The robot's own voice; the simulator's is played here.
     Quack,
+    /// Discard audio already queued for playback.
+    Hush,
     /// Somebody called the robot by its name: its own eyes look for whoever that was.
     WakeScan,
     /// A movement for the duck in that [`DuckSnapshot::session`] alone: it is dropped if that one was

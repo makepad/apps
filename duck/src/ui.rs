@@ -250,7 +250,7 @@ script_mod! {
                                 }
                                 Row{
                                     Caption{text: "Mind"}
-                                    ai_mind := Tabs{options: ["Local AI Hub" "Local 26B Deep" "Embodied Agent"]}
+                                    ai_mind := Tabs{segment_padding: 4 options: ["Local AI Hub" "Local Deep" "Embodied Agent" "Omni Voice"]}
                                 }
                                 Row{
                                     Caption{text: "Frontier Brain"}

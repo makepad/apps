@@ -65,6 +65,7 @@ use training::panel::Studio;
 use types::Feed;
 
 // What the functions of [`world`] and [`stream`] take and give, and what that is made of.
+pub use ai::omni;
 pub use ai::tools::{Act, Now, Reply};
 pub use embodied::frontiers::{FrontierTarget, Frontiers};
 pub use audio::Call;
@@ -574,6 +575,11 @@ pub struct App {
 }
 
 impl App {
+    /// Installs a ready full-duplex session, or resumes the local voice pipeline.
+    pub fn attach_omni(&mut self, transport: Option<Box<dyn omni::OmniTransport>>) {
+        self.ai.attach_omni(transport, self.voice.as_mut());
+    }
+
     fn start(&mut self, cx: &mut Cx) {
         let (voice, mut synth) = Voice::new();
         let level = voice.level.clone();
@@ -651,6 +657,11 @@ impl App {
 
     /// What the duck does by itself is sent without a word on the screen.
     fn pass(&mut self, command: UiCmd) {
+        if command == UiCmd::Hush {
+            // Coalesce barge-in and local playback cancellation before the next speaker handoff.
+            self.ai.mouth.hushes_robot |= self.ai.mouth.robot_speaks;
+            return;
+        }
         if self.ai.companion.is_docked() && leaves_desk(command) {
             return;
         }
@@ -1570,7 +1581,7 @@ impl App {
             match (feed, robot) {
                 (Feed::Mic { pcm, channels, at }, Some(session)) => {
                     if self.source == DuckSource::LiveLink {
-                        self.ai.ears.feed_robot_pcm(&pcm, channels, at);
+                        self.ai.ears.feed_robot_pcm_with_mouth(&pcm, channels, at, &mut self.ai.mouth);
                     }
                     let pcm = types::mono(pcm, channels);
                     self.robot_mic.hear(&pcm, session, self.clock.elapsed().as_secs_f64());
@@ -1918,7 +1929,9 @@ impl MatchEvent for App {
         } else if clicked(cx, ids!(animate)) {
             self.toggle_animate();
         } else if let Some(i) = tab(cx, ids!(ai_mind)) {
-            self.choose_mind(MindMode::ALL[i.min(2)]);
+            if let Some(&mode) = MindMode::ALL.get(i) {
+                self.choose_mind(mode);
+            }
         } else if clicked(cx, ids!(agent_end)) {
             let local = self.ai.mind.borrow().local();
             self.choose_mind(local);

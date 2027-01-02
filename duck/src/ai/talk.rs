@@ -573,7 +573,7 @@ impl Brain {
 
     /// Has the quick replies made, once somebody may need them.
     pub fn prime(&mut self) {
-        if self.speaks && self.ears.mic != Mic::Off {
+        if self.speaks && self.ears.mic != Mic::Off && !self.omni_active() {
             let names: Vec<_> = self.people.iter().flat_map(|people| people.known()).map(|known| known.name.clone()).collect();
             self.mouth.prime(names, &self.wake);
         }

@@ -553,6 +553,8 @@ pub struct App {
     #[rust(true)] balance: bool,
     #[rust] rays: bool,
     #[rust] listens: bool,
+    /// Only close the mic on leaving Omni if selecting that mode opened it.
+    #[rust] omni_mic: bool,
     /// The map of the room is drawn.
     #[rust(true)] maps: bool,
     #[rust] may: Freedom,
@@ -801,9 +803,25 @@ impl App {
     }
 
     /// The operator chooses who thinks for the duck.
-    fn choose_mind(&mut self, mode: MindMode) {
+    fn choose_mind(&mut self, cx: &mut Cx, mode: MindMode) {
         self.own_notice.clear();
+        if mode == MindMode::OmniDuplex && !self.ai.omni_attached() {
+            match omni::HubOmniTransport::new(self.ai.wake.clone()) {
+                Ok(transport) => self.attach_omni(Some(Box::new(transport))),
+                Err(why) => {
+                    self.own_notice = format!("Omni Voice could not start: {why}");
+                    return;
+                }
+            }
+        }
+        if mode != MindMode::OmniDuplex && self.omni_mic {
+            self.listen(cx, Mic::Off);
+        }
         self.ai.choose_mind(mode, self.clock.elapsed().as_secs_f64(), self.voice.as_mut());
+        if mode == MindMode::OmniDuplex && self.ai.ears.mic == Mic::Off {
+            self.listen(cx, Mic::Open);
+            self.omni_mic = true;
+        }
         self.light_mind();
     }
 
@@ -935,6 +953,7 @@ impl App {
 
     /// Opens the microphone, or closes it. Whoever talks is not talked over.
     fn listen(&mut self, cx: &mut Cx, mic: Mic) {
+        self.omni_mic = false;
         // What came since the last frame was heard before the key was pressed, or let go.
         self.hear_robot();
         if mic == Mic::Off {
@@ -943,6 +962,8 @@ impl App {
         self.ai.mouth.hush(self.voice.as_mut());
         let wake = self.ai.wake.clone();
         self.ai.ears.open(cx, mic, &wake);
+        // Continuous voice bypasses the legacy utterance and identity pipeline.
+        if self.ai.omni_active() { return }
         // Whoever talks next is to be known, and answered, at once.
         if let Some(people) = &mut self.ai.people {
             people.prepare();
@@ -965,8 +986,11 @@ impl App {
         }
         self.ai.tick(&now, &mut voice);
         self.voice = Some(voice);
+        if self.omni_mic && !self.ai.omni_attached() {
+            self.listen(cx, Mic::Off);
+        }
         if let Some(why) = self.ai.notice.take() {
-            self.own_notice = why.into();
+            self.own_notice = why;
         }
         let idles = self.ai.companion.idles();
         let mut acts = std::mem::take(&mut self.ai.acts);
@@ -1930,11 +1954,11 @@ impl MatchEvent for App {
             self.toggle_animate();
         } else if let Some(i) = tab(cx, ids!(ai_mind)) {
             if let Some(&mode) = MindMode::ALL.get(i) {
-                self.choose_mind(mode);
+                self.choose_mind(cx, mode);
             }
         } else if clicked(cx, ids!(agent_end)) {
             let local = self.ai.mind.borrow().local();
-            self.choose_mind(local);
+            self.choose_mind(cx, local);
         } else if let Some(i) = tab(cx, ids!(ai_big)) {
             self.ai.asks = Asks::ALL[i.min(2)];
         } else if let Some(i) = tab(cx, ids!(ai_provider)) {

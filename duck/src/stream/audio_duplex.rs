@@ -266,6 +266,169 @@ impl RobotLevel {
 /// of speech recognition.
 pub const BLOCK: usize = 320;
 
+const AEC_TAPS: usize = 128;
+const AEC_RING: usize = 2048;
+
+/// Robot microphone echo canceller. Both sides advance on the playout clock: submit 20 ms of
+/// speaker reference (including gaps) before processing the corresponding microphone block.
+pub struct NlmsAec {
+    far: [f32; AEC_RING],
+    write: usize,
+    quiet_samples: usize,
+    weights: [f32; AEC_TAPS],
+    lag: usize,
+    next_search: u8,
+    /// Smoothed residual-to-microphone energy during far-end single talk (inverse linear ERLE).
+    residual_ratio: f32,
+    /// Causal two-phase low-pass filter for 24 kHz to 16 kHz. Phase and input history survive chunks.
+    lowpass: [[f32; 16]; 2],
+    history: [f32; 16],
+    input_at: usize,
+    phase: u8,
+}
+
+const _: () = assert!(!std::mem::needs_drop::<NlmsAec>() && std::mem::size_of::<NlmsAec>() < 10 * 1024);
+
+impl Default for NlmsAec {
+    fn default() -> Self {
+        // Blackman-windowed sinc at 7.2 kHz on the 24 kHz input. The second output of each
+        // triplet falls half an input sample earlier relative to the newest sample.
+        let mut lowpass = [[0.; 16]; 2];
+        for (phase, taps) in lowpass.iter_mut().enumerate() {
+            for (i, tap) in taps.iter_mut().enumerate() {
+                let t = i as f32 - 7. - 0.5 * phase as f32;
+                let x = std::f32::consts::PI * 0.6 * t;
+                let angle = std::f32::consts::PI * t / 8.;
+                let window = 0.42 + 0.5 * angle.cos() + 0.08 * (2. * angle).cos();
+                *tap = if x == 0. { window } else { window * x.sin() / x };
+            }
+            let sum = taps.iter().sum::<f32>();
+            taps.iter_mut().for_each(|tap| *tap /= sum);
+        }
+        Self {
+            far: [0.; AEC_RING], write: 0, quiet_samples: AEC_RING,
+            weights: [0.; AEC_TAPS], lag: 0, next_search: 0, residual_ratio: 1.,
+            lowpass, history: [0.; 16], input_at: 0, phase: 0,
+        }
+    }
+}
+
+impl NlmsAec {
+    pub fn push_reference_24k(&mut self, pcm: &[f32]) {
+        for &sample in pcm {
+            self.history[self.input_at] = if sample.is_finite() { sample.clamp(-1., 1.) } else { 0. };
+            if self.phase != 1 {
+                let taps = &self.lowpass[usize::from(self.phase == 2)];
+                let mut value = 0.;
+                for (i, tap) in taps.iter().enumerate() {
+                    value += tap * self.history[self.input_at.wrapping_sub(i) & 15];
+                }
+                self.far[self.write] = value;
+                self.write = (self.write + 1) & (AEC_RING - 1);
+                self.quiet_samples = if value == 0. { self.quiet_samples.saturating_add(1) } else { 0 };
+            }
+            self.phase = (self.phase + 1) % 3;
+            self.input_at = (self.input_at + 1) & 15;
+        }
+    }
+
+    /// During robot playback, use the existing deafen gate until ERLE reaches 6 dB.
+    pub fn fallback(&self) -> bool {
+        self.residual_ratio > 0.25118864 // 10^(-6/10)
+    }
+
+    /// Locate the strongest correlated arrival, leaving some filter taps on either side for
+    /// reflections. Subsample the observations, but search every possible sample of link delay.
+    fn estimate_lag(&mut self, mic: &[f32; BLOCK]) {
+        let mic_energy: f32 = mic.iter().step_by(4).map(|v| v * v).sum();
+        if mic_energy < 1e-8 {
+            return;
+        }
+        let mut peak = 0;
+        let mut best = 0.3 * mic_energy;
+        for lag in 0..=AEC_RING - BLOCK {
+            let start = self.write + AEC_RING - BLOCK - lag;
+            let (mut cross, mut power) = (0., 0.);
+            for i in (0..BLOCK).step_by(4) {
+                let x = self.far[(start + i) & (AEC_RING - 1)];
+                cross += mic[i] * x;
+                power += x * x;
+            }
+            if power > 1e-8 && cross * cross > best * power {
+                best = cross * cross / power;
+                peak = lag;
+            }
+        }
+        if best > 0.3 * mic_energy && !(self.lag..self.lag + AEC_TAPS).contains(&peak) {
+            self.lag = peak.saturating_sub(24).min(AEC_RING - BLOCK - AEC_TAPS + 1);
+            self.weights.fill(0.);
+            self.residual_ratio = 1.;
+        }
+    }
+
+    pub fn process_block(&mut self, mic: &mut [f32; BLOCK]) {
+        if self.quiet_samples >= AEC_RING {
+            return;
+        }
+        if self.fallback() && self.next_search == 0 {
+            self.estimate_lag(mic);
+            self.next_search = 5;
+        }
+        self.next_search = self.next_search.saturating_sub(1);
+
+        // A contiguous view of the current block and its 127 preceding samples puts every dot
+        // product on two ordinary slices, including when the delay ring wraps.
+        let mut reference = [0.; BLOCK + AEC_TAPS - 1];
+        let start = (self.write + AEC_RING - reference.len() - self.lag) & (AEC_RING - 1);
+        let first = reference.len().min(AEC_RING - start);
+        reference[..first].copy_from_slice(&self.far[start..start + first]);
+        let rest = reference.len() - first;
+        reference[first..].copy_from_slice(&self.far[..rest]);
+        if reference.iter().all(|v| *v == 0.) {
+            return;
+        }
+        let mut residual = [0.; BLOCK];
+        let (mut mic_energy, mut echo_energy, mut error_energy, mut cross) = (0., 0., 0., 0.);
+        for (i, (&sample, out)) in mic.iter().zip(&mut residual).enumerate() {
+            let estimate: f32 = self.weights.iter().zip(&reference[i..]).map(|(w, x)| w * x).sum();
+            *out = sample - estimate;
+            mic_energy += sample * sample;
+            echo_energy += estimate * estimate;
+            error_energy += *out * *out;
+            cross += estimate * *out;
+        }
+
+        // A second voice raises residual power without correlating with the predicted echo.
+        // Freeze both the filter and the single-talk ERLE measurement throughout double-talk.
+        if !self.fallback() && echo_energy > 1e-8
+            && error_energy > (2. * self.residual_ratio).max(0.025) * mic_energy
+            && cross * cross < 0.20 * echo_energy * error_energy
+        {
+            mic.copy_from_slice(&residual);
+            return;
+        }
+
+        let mut norm: f32 = reference[..AEC_TAPS - 1].iter().map(|x| x * x).sum();
+        error_energy = 0.;
+        for (i, sample) in mic.iter_mut().enumerate() {
+            let taps = &reference[i..i + AEC_TAPS];
+            norm += taps[AEC_TAPS - 1] * taps[AEC_TAPS - 1];
+            let estimate: f32 = self.weights.iter().zip(taps).map(|(w, x)| w * x).sum();
+            *sample -= estimate;
+            let step = 0.5 * *sample / (norm.max(0.) + 1e-4);
+            for (w, &x) in self.weights.iter_mut().zip(taps) {
+                *w += step * x;
+            }
+            error_energy += *sample * *sample;
+            norm -= taps[0] * taps[0];
+        }
+        if mic_energy + echo_energy > 1e-8 {
+            let ratio = (error_energy / mic_energy.max(1e-10)).min(4.);
+            self.residual_ratio += 0.25 * (ratio - self.residual_ratio);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Heard {
     Quiet,
@@ -345,6 +508,88 @@ mod tests {
     use crate::test_alloc::measured;
 
     const DT: f32 = 0.02;
+
+    #[test]
+    fn echo_reference_keeps_rate_phase_and_rejects_aliases() {
+        let signal = |hz: f32, i: usize| (std::f32::consts::TAU * hz * i as f32 / 24_000.).sin();
+        for (hz, expected_rms) in [(1_000., 0.65..0.75), (11_000., 0.0..0.03)] {
+            let pcm: Vec<_> = (0..1_440).map(|i| signal(hz, i)).collect();
+            let (mut whole, mut pieces) = (NlmsAec::default(), NlmsAec::default());
+            whole.push_reference_24k(&pcm);
+            for part in pcm.chunks(17) {
+                pieces.push_reference_24k(part);
+            }
+            assert_eq!(pieces.write, 960);
+            assert_eq!(pieces.far, whole.far);
+            let rms = (whole.far[160..960].iter().map(|x| x * x).sum::<f32>() / 800.).sqrt();
+            assert!(expected_rms.contains(&rms), "{hz} Hz reference RMS {rms}");
+        }
+    }
+
+    #[test]
+    fn nlms_removes_a_delayed_reflected_voice_and_preserves_a_second_talker() {
+        // A voiced source with a moving pitch, syllabic envelope and unvoiced excitation.
+        let (mut rng, mut excitation, mut phase) = (1, 0., 0.);
+        let far: Vec<_> = (0..42 * 480).map(|i| {
+            let t = i as f32 / 24_000.;
+            phase += std::f32::consts::TAU * (175. + 52. * (19. * t).sin()) / 24_000.;
+            excitation = 0.7 * excitation + f32::from(noise(&mut rng, 7_000, 0)) / 32768.;
+            let envelope = 0.65 + 0.35 * (29. * t).cos();
+            envelope * (0.15 * phase.sin() + 0.08 * (4. * phase).sin() + excitation)
+        }).collect();
+        // Sample an independent acoustic path at the microphone clock. The 39 ms link delay
+        // alone is much longer than the 8 ms adaptive filter. The two later taps model reflections.
+        let acoustic = |n: usize, delay: usize| {
+            let Some(at) = n.checked_sub(delay) else { return 0.; };
+            let pos = at * 3 / 2;
+            if at % 2 == 0 { far[pos] } else { (far[pos] + far[pos + 1]) * 0.5 }
+        };
+        let mut aec = NlmsAec::default();
+        assert!(aec.fallback());
+        let (mut echo_power, mut echo_left, mut near_power, mut near_error) = (0., 0., 0., 0.);
+        let allocations = measured(|| {
+            for (block, speaker) in far.chunks_exact(480).enumerate() {
+                let mut near = [0.; BLOCK];
+                let mut mic = [0.; BLOCK];
+                for i in 0..BLOCK {
+                    let n = block * BLOCK + i;
+                    let echo = 0.7 * acoustic(n, 621) - 0.21 * acoustic(n, 634) + 0.13 * acoustic(n, 668);
+                    if (20..28).contains(&block) {
+                        echo_power += echo * echo;
+                    }
+                    if block >= 28 {
+                        let t = n as f32 / 16_000.;
+                        let angle = std::f32::consts::TAU * (239. * t + 23. * t * t);
+                        near[i] = 0.29 * angle.sin() + 0.12 * (3. * angle).sin();
+                    }
+                    mic[i] = echo + near[i];
+                }
+                aec.push_reference_24k(speaker);
+                aec.process_block(&mut mic);
+                if (20..28).contains(&block) {
+                    echo_left += mic.iter().map(|x| x * x).sum::<f32>();
+                } else if block >= 28 {
+                    assert!(!aec.fallback(), "do not deafen the second talker in block {block}");
+                    for (&heard, intended) in mic.iter().zip(near) {
+                        near_power += intended * intended;
+                        near_error += (intended - heard).powi(2);
+                    }
+                }
+            }
+        });
+        assert_eq!(allocations, 0);
+        let erle = 10. * (echo_power / echo_left).log10();
+        let near_snr = 10. * (near_power / near_error).log10();
+        eprintln!("synthetic echo: ERLE {erle:.1} dB, overlapping near-end SNR {near_snr:.1} dB");
+        assert!(erle >= 12., "far-only ERLE {erle:.1} dB");
+        assert!(near_snr >= 12., "overlapping near-end SNR {near_snr:.1} dB");
+        // A lost microphone return while the reference still plays invalidates the old estimate.
+        for speaker in far.chunks_exact(480).take(4) {
+            aec.push_reference_24k(speaker);
+            aec.process_block(&mut [0.; BLOCK]);
+        }
+        assert!(aec.fallback());
+    }
 
     #[test]
     fn the_beak_follows_every_syllable_of_a_loud_and_a_quiet_voice() {

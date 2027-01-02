@@ -104,6 +104,7 @@ fn message(command: UiCmd) -> Option<Message> {
         UiCmd::Skill(skill) => Message::Skill(skill),
         UiCmd::Flashlight(rgb) => Message::Flashlight(rgb),
         UiCmd::Quack => Message::Quack,
+        UiCmd::Hush => Message::HushSpeaker,
         UiCmd::WakeScan => Message::WakeScan,
         UiCmd::Scoped(..) | UiCmd::Express(_) | UiCmd::WalkTo(_) | UiCmd::Shove | UiCmd::DropFront | UiCmd::DropBack | UiCmd::Reset | UiCmd::LoadModels | UiCmd::Speed(_) | UiCmd::DropPerMille(_) | UiCmd::ToggleServo(_) => return None,
     })

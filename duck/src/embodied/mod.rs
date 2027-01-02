@@ -39,16 +39,19 @@ pub enum MindMode {
     LocalDeep26B,
     /// An agent from outside. It gets pictures.
     EmbodiedAgent,
+    /// The local hub listens and speaks concurrently.
+    OmniDuplex,
 }
 
 impl MindMode {
-    pub const ALL: [Self; 3] = [Self::LocalFast, Self::LocalDeep26B, Self::EmbodiedAgent];
+    pub const ALL: [Self; 4] = [Self::LocalFast, Self::LocalDeep26B, Self::EmbodiedAgent, Self::OmniDuplex];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::LocalFast => "LocalFast",
             Self::LocalDeep26B => "LocalDeep26B",
             Self::EmbodiedAgent => "EmbodiedAgent",
+            Self::OmniDuplex => "OmniDuplex",
         }
     }
 }

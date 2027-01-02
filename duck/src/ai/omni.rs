@@ -1,0 +1,591 @@
+//! Elvis's end of a full-duplex voice session. Only an explicit tool call can open a planner chat.
+
+use super::{all_tools, start_chat, Act, Brain, Chat, ChatEvent, Now, Part, Reply, ToolImage, ToolSpec, UiCmd, Voice, WakeHook, Who, PICTURE};
+use std::sync::Arc;
+
+pub const SYSTEM_PROMPT: &str = "You are Elvis, a curious little robot duck talking with children. \
+Listen silently when people talk to one another. When addressed, answer warmly in a few simple words. \
+Use your tools for the actions you are asked to take. For a difficult question or a projector or room plan, \
+acknowledge it briefly and call ask_deep_brain with just the question. Keep listening while it works. \
+If interrupted, yield the floor. If the person changes their mind, cancel the pending question.";
+
+/// A closed tool call and decoded arguments, in worker delivery order. The worker assigns call IDs.
+/// Utterance IDs increase within a session so a delayed packet can be discarded after barge-in.
+pub enum OmniEvent {
+    SilentUnitDropped,
+    SilentWindowEvicted,
+    AudioChunk24k { utterance_id: u64, pcm: Arc<[f32]> },
+    ToolCall { call_id: String, name: String, args: Vec<(String, String)> },
+    BargeIn { utterance_id: u64 },
+    Failed(String),
+}
+
+/// Nonblocking UI side of the session. Tool results are accepted into the session's input-event queue.
+pub trait OmniTransport {
+    /// Returns how much of this 16 kHz mono slice the worker accepted.
+    fn push_mic_pcm(&mut self, samples: &[f32]) -> usize;
+    /// Sample credit for the next poll. Leave excess PCM in the worker's bounded output ring.
+    /// Always deliver control events, including barge-in, even when no samples fit.
+    fn set_playout_room(&mut self, samples: usize);
+    fn poll(&mut self, events: &mut Vec<OmniEvent>);
+    fn push_tool_result(&mut self, call_id: &str, answer: &str);
+    /// Advance the generation and discard pending capture, output, tool results and old worker events.
+    fn reset(&mut self);
+}
+
+fn direct_tool(name: &str) -> bool {
+    matches!(name, "come_over" | "follow_me" | "kick_ball" | "dance_party" | "stop_playing" | "look_head" |
+        "set_emotion" | "set_lamp" | "sound_call" | "home_control" | "home_scene" | "emergency_stop")
+}
+
+pub(super) fn deep_tool(name: &str) -> bool {
+    matches!(name, "project_motion" | "project_model_3d" | "play_synth" | "project_web" | "clear_projector" |
+        "duck_status" | "scan_surroundings" | "find_object" | "walk_to_object" | "world_summary" | "save_place" |
+        "go_to_place" | "go_to_point" | "explore_frontier" | "emergency_stop")
+}
+
+/// Schemas for the Omni worker's non-spoken slot.
+pub fn tools() -> Vec<ToolSpec> {
+    let mut tools = all_tools();
+    tools.retain(|tool| direct_tool(&tool.name));
+    tools.push(ToolSpec::new("ask_deep_brain", "Ask a single clean question for careful reasoning, a close look, a room plan or a projector show.",
+        r#"{"type":"object","properties":{"query":{"type":"string"},"needs_vision":{"type":"boolean"},"needs_room_map":{"type":"boolean"}},"required":["query"],"additionalProperties":false}"#));
+    tools.push(ToolSpec::new("cancel_deep_brain", "Cancel the outstanding deep question when the person changes their mind.",
+        r#"{"type":"object","properties":{},"additionalProperties":false}"#));
+    tools
+}
+
+/// A runner completion belongs to the voice call or to one ordered tool batch of a particular deep turn.
+pub(super) enum ToolOwner {
+    Voice(String),
+    Deep { generation: u64, index: usize },
+}
+
+struct DeepTurn {
+    call_id: String,
+    chat: Box<dyn Chat>,
+    awaiting_picture: Option<(String, f64)>,
+    answer: String,
+    replies: Vec<Option<Reply>>,
+    tools_done: bool,
+    awaiting_replies: usize,
+}
+
+impl DeepTurn {
+    fn send_replies(&mut self) {
+        if self.tools_done && self.awaiting_replies == 0 {
+            self.tools_done = false;
+            self.chat.answer(self.replies.drain(..).flatten().collect());
+        }
+    }
+}
+
+pub struct OmniBridge {
+    transport: Option<Box<dyn OmniTransport>>,
+    events: Vec<OmniEvent>,
+    mic: Vec<f32>,
+    mic_sent: usize,
+    mic_generation: u64,
+    hushed_through: Option<u64>,
+    generation: u64,
+    deep: Option<DeepTurn>,
+    start_deep: Box<dyn Fn(&WakeHook) -> Box<dyn Chat>>,
+}
+
+impl Default for OmniBridge {
+    fn default() -> Self {
+        Self {
+            transport: None, events: Vec::new(), mic: Vec::new(), mic_sent: 0, mic_generation: 0,
+            hushed_through: None, generation: 0, deep: None,
+            start_deep: Box::new(|wake| start_chat(wake, false, Part::OmniPlans)),
+        }
+    }
+}
+
+impl OmniBridge {
+    pub(super) fn attach(&mut self, transport: Option<Box<dyn OmniTransport>>) {
+        self.reset();
+        self.transport = transport;
+    }
+
+    pub fn attached(&self) -> bool {
+        self.transport.is_some()
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.cancel_deep();
+        if let Some(transport) = &mut self.transport {
+            transport.reset();
+        }
+        self.mic.clear();
+        self.mic_sent = 0;
+        self.events.clear();
+        self.hushed_through = None;
+    }
+
+    fn result(&mut self, call_id: &str, answer: &str) {
+        if let Some(transport) = &mut self.transport {
+            transport.push_tool_result(call_id, answer);
+        }
+    }
+
+    pub(super) fn deep_active(&self) -> bool {
+        self.deep.is_some()
+    }
+
+    pub(super) fn cancel_deep(&mut self) {
+        if let Some(deep) = self.deep.take() {
+            deep.chat.stop();
+        }
+    }
+
+    pub(super) fn wants_picture(&self) -> bool {
+        self.deep.as_ref().is_some_and(|deep| deep.awaiting_picture.is_some())
+    }
+
+    pub(super) fn forget_pictures(&mut self) {
+        if let Some(deep) = &mut self.deep {
+            deep.chat.forget_pictures();
+        }
+        if self.wants_picture() {
+            self.picture(Err(super::BLIND.into()));
+        }
+    }
+
+    pub(super) fn picture(&mut self, image: Result<ToolImage, String>) {
+        let Some(deep) = &mut self.deep else { return };
+        let Some((mut query, _)) = deep.awaiting_picture.take() else { return };
+        if let Err(why) = image.and_then(|image| deep.chat.attach(image)) {
+            query.push_str("\n\n[No current camera image: ");
+            query.push_str(&why);
+            query.push(']');
+        }
+        deep.chat.ask(query);
+    }
+
+    pub(super) fn tool_finished(&mut self, owner: &ToolOwner, reply: Reply) {
+        match owner {
+            ToolOwner::Voice(id) => self.result(id, &reply.0),
+            ToolOwner::Deep { generation, index } if *generation == self.generation => {
+                if let Some(deep) = &mut self.deep {
+                    if let Some(slot) = deep.replies.get_mut(*index).filter(|slot| slot.is_none()) {
+                        *slot = Some(reply);
+                        deep.awaiting_replies -= 1;
+                        deep.send_replies();
+                    }
+                }
+            }
+            ToolOwner::Deep { .. } => {}
+        }
+    }
+}
+
+impl Brain {
+    fn stop_omni_question(&mut self, reason: Option<&str>) {
+        if let (Some(reason), Some(deep)) = (reason, &self.omni.deep) {
+            let call_id = deep.call_id.clone();
+            self.omni.result(&call_id, reason);
+        }
+        if self.omni.wants_picture() {
+            self.capture = None;
+            self.encoding = None;
+            self.acts.retain(|act| !matches!(act, Act::Look));
+        }
+        self.omni.cancel_deep();
+        self.cancel_omni_deep_tools();
+    }
+
+    fn ask_omni_question(&mut self, call_id: String, args: &[(String, String)], now: &Now) {
+        let mut query = None;
+        let mut vision = None;
+        let mut map = None;
+        for (name, value) in args {
+            let valid = match name.as_str() {
+                "query" if query.is_none() && !value.trim().is_empty() => { query = Some(value.trim()); true }
+                "needs_vision" if vision.is_none() => { vision = value.parse::<bool>().ok(); vision.is_some() }
+                "needs_room_map" if map.is_none() => { map = value.parse::<bool>().ok(); map.is_some() }
+                _ => false,
+            };
+            if !valid {
+                return self.omni.result(&call_id, "Invalid ask_deep_brain arguments.");
+            }
+        }
+        let Some(query) = query else { return self.omni.result(&call_id, "A question is required.") };
+        if !self.turn.is_none() {
+            return self.omni.result(&call_id, "The planner is busy with the operator's question.");
+        }
+        if self.omni.deep_active() {
+            self.stop_omni_question(Some("Replaced by a new question."));
+        }
+        let mut query = query.to_string();
+        if map == Some(true) {
+            let map = self.room.as_ref().and_then(|room| room.summary(now.duck, now.at));
+            query.push_str("\n\n[Room map: ");
+            query.push_str(map.as_deref().unwrap_or("unavailable"));
+            query.push(']');
+        }
+        let chat = (self.omni.start_deep)(&self.wake);
+        let awaiting_picture = if vision == Some(true) && self.sees {
+            self.acts.push(Act::Look);
+            Some((query, now.at + PICTURE))
+        } else {
+            if vision == Some(true) {
+                query.push_str("\n\n[Camera disabled.]");
+            }
+            chat.ask(query);
+            None
+        };
+        self.omni.generation = self.omni.generation.wrapping_add(1);
+        self.omni.deep = Some(DeepTurn { call_id, chat, awaiting_picture, answer: String::new(), replies: Vec::new(), tools_done: false, awaiting_replies: 0 });
+    }
+
+    /// Returns true if an emergency stop superseded the rest of this frame.
+    pub(super) fn tick_omni(&mut self, now: &Now, voice: &mut Voice) -> bool {
+        let bridge = &mut self.omni;
+        let Some(transport) = &mut bridge.transport else { return false };
+        let generation = self.ears.capture_generation();
+        if generation != bridge.mic_generation {
+            bridge.mic_generation = generation;
+            bridge.mic.clear();
+            bridge.mic_sent = 0;
+        }
+        if bridge.mic_sent == bridge.mic.len() {
+            self.ears.tap_omni_pcm(&mut bridge.mic);
+            bridge.mic_sent = 0;
+        }
+        let pending = &bridge.mic[bridge.mic_sent..];
+        if !pending.is_empty() {
+            bridge.mic_sent += transport.push_mic_pcm(pending).min(pending.len());
+        }
+        transport.set_playout_room(self.mouth.omni_playout_room(voice));
+        transport.poll(&mut bridge.events);
+        let generation = bridge.generation;
+        let deep_events = bridge.deep.as_ref().map(|deep| deep.chat.poll()).unwrap_or_default();
+        if bridge.events.iter().any(|e| matches!(e, OmniEvent::ToolCall { name, .. } if name == super::tools::EMERGENCY_STOP))
+            || deep_events.iter().any(|e| matches!(e, ChatEvent::ToolCall { name, .. } if name == super::tools::EMERGENCY_STOP))
+        {
+            self.omni.reset();
+            self.acts.clear();
+            self.acts.push(Act::EmergencyStop);
+            return true;
+        }
+
+        // Pop in delivery order and keep the allocation on the bridge between frames.
+        self.omni.events.reverse();
+        while let Some(event) = self.omni.events.pop() {
+            match event {
+                OmniEvent::SilentUnitDropped | OmniEvent::SilentWindowEvicted => {}
+                OmniEvent::AudioChunk24k { utterance_id, pcm } => {
+                    if self.speaks && self.omni.hushed_through.is_none_or(|id| utterance_id > id) {
+                        self.mouth.push_raw_pcm_24k(&pcm);
+                    }
+                }
+                OmniEvent::BargeIn { utterance_id } => {
+                    if self.omni.hushed_through.is_some_and(|id| id >= utterance_id) {
+                        continue;
+                    }
+                    self.omni.hushed_through = Some(utterance_id);
+                    self.stop_omni_question(None);
+                    self.mouth.hush(Some(voice));
+                    self.acts.push(Act::Send(UiCmd::Hush));
+                }
+                OmniEvent::ToolCall { call_id, name, args } => match name.as_str() {
+                    "ask_deep_brain" => self.ask_omni_question(call_id, &args, now),
+                    "cancel_deep_brain" if args.is_empty() => {
+                        self.stop_omni_question(Some("Cancelled."));
+                        self.omni.result(&call_id, "Cancelled.");
+                    }
+                    tool if direct_tool(tool) => self.run_omni_tool(ToolOwner::Voice(call_id), tool, &args, now),
+                    _ => self.omni.result(&call_id, "Unknown voice tool."),
+                },
+                OmniEvent::Failed(why) => {
+                    self.log.add(Who::Note, why);
+                    self.attach_omni(None, Some(voice));
+                    return false;
+                }
+            }
+        }
+
+        if self.omni.deep.as_ref().and_then(|deep| deep.awaiting_picture.as_ref()).is_some_and(|(_, until)| now.at >= *until) {
+            self.capture = None;
+            self.encoding = None;
+            self.omni.picture(Err("the camera gave none".into()));
+        }
+        if generation == self.omni.generation {
+            for event in deep_events {
+                let Some(deep) = &mut self.omni.deep else { break };
+                let answer = match event {
+                    ChatEvent::Delta(text) => { deep.answer.push_str(&text); continue }
+                    ChatEvent::ToolCall { name, args } => {
+                        let owner = ToolOwner::Deep { generation, index: deep.replies.len() };
+                        deep.replies.push(None);
+                        deep.awaiting_replies += 1;
+                        if deep_tool(&name) {
+                            self.run_omni_tool(owner, &name, &args, now);
+                        } else {
+                            self.omni.tool_finished(&owner, super::tools::failed(&name, "this tool is unavailable to the planner"));
+                        }
+                        continue;
+                    }
+                    ChatEvent::TurnDone { tool_calls: 0, .. } if deep.answer.trim().is_empty() => "The planner returned no answer.".into(),
+                    ChatEvent::TurnDone { tool_calls: 0, .. } => std::mem::take(&mut deep.answer),
+                    ChatEvent::TurnDone { tool_calls, .. } if tool_calls == deep.replies.len() => {
+                        deep.answer.clear();
+                        deep.tools_done = true;
+                        deep.send_replies();
+                        continue;
+                    }
+                    ChatEvent::TurnDone { .. } => "The planner returned an incomplete tool batch.".into(),
+                    ChatEvent::Failed(why) => format!("The planner could not answer: {why}"),
+                    ChatEvent::ContextFull => "The planner ran out of context.".into(),
+                    ChatEvent::Loading { .. } | ChatEvent::Ready { .. } | ChatEvent::Working(_) => continue,
+                };
+                if let Some(finished) = self.omni.deep.take() {
+                    self.omni.result(&finished.call_id, &answer);
+                }
+            }
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::tests::{brain, call, done, now, Script, Told};
+    use crate::ai::room::{Places, Room};
+    use crate::audio::SPEECH_RATE;
+    use crate::companion::play_modes::Play;
+    use crate::test_alloc::measured;
+    use crate::types::{DuckSnapshot, DuckSource};
+    use crate::world::{World, WorldSnapshot};
+    use std::{cell::{Cell, RefCell}, rc::Rc, time::Instant};
+
+    #[derive(Default)]
+    struct Worker {
+        events: Vec<OmniEvent>,
+        results: Vec<(String, String)>,
+        mic: Vec<f32>,
+        accepts: Option<usize>,
+        credit: usize,
+    }
+
+    #[derive(Clone, Default)]
+    struct Mock(Rc<RefCell<Worker>>);
+
+    impl Mock {
+        fn emit(&self, event: OmniEvent) {
+            self.0.borrow_mut().events.push(event);
+        }
+
+        fn call(&self, id: &str, name: &str, args: &[(&str, &str)]) {
+            self.emit(OmniEvent::ToolCall {
+                call_id: id.into(), name: name.into(),
+                args: args.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect(),
+            });
+        }
+
+        fn say(&self, id: u64, pcm: &[f32]) {
+            self.emit(OmniEvent::AudioChunk24k { utterance_id: id, pcm: Arc::from(pcm) });
+        }
+    }
+
+    impl OmniTransport for Mock {
+        fn push_mic_pcm(&mut self, pcm: &[f32]) -> usize {
+            let mut worker = self.0.borrow_mut();
+            let count = pcm.len().min(worker.accepts.unwrap_or(pcm.len()));
+            worker.mic.extend_from_slice(&pcm[..count]);
+            count
+        }
+
+        fn set_playout_room(&mut self, samples: usize) {
+            self.0.borrow_mut().credit = samples;
+        }
+
+        fn poll(&mut self, out: &mut Vec<OmniEvent>) {
+            let mut worker = self.0.borrow_mut();
+            let queued: usize = worker.events.iter().filter_map(|e| match e {
+                OmniEvent::AudioChunk24k { pcm, .. } => Some(pcm.len()),
+                _ => None,
+            }).sum();
+            assert!(queued <= worker.credit);
+            out.append(&mut worker.events);
+        }
+
+        fn push_tool_result(&mut self, id: &str, answer: &str) {
+            self.0.borrow_mut().results.push((id.into(), answer.into()));
+        }
+
+        fn reset(&mut self) {
+            self.0.borrow_mut().events.clear();
+        }
+    }
+
+    struct Elvis {
+        brain: Brain,
+        duck: DuckSnapshot,
+        voice: Voice,
+        quick: Script,
+        deep: Script,
+        starts: Rc<Cell<usize>>,
+        worker: Mock,
+    }
+
+    impl Elvis {
+        fn new() -> Self {
+            let (mut brain, quick, duck, mut voice) = brain();
+            let (deep, starts) = (Script::default(), Rc::new(Cell::new(0)));
+            let (script, count) = (deep.clone(), starts.clone());
+            brain.omni.start_deep = Box::new(move |_| {
+                count.set(count.get() + 1);
+                Box::new(script.clone())
+            });
+            let worker = Mock::default();
+            brain.attach_omni(Some(Box::new(worker.clone())), Some(&mut voice));
+            brain.speaks = true;
+            brain.mouth.speak_through(true, &mut voice);
+            assert!(brain.omni_active());
+            Self { brain, duck, voice, quick, deep, starts, worker }
+        }
+
+        fn tick(&mut self, at: f64) {
+            self.brain.tick(&now(at, &self.duck), &mut self.voice);
+        }
+
+        fn no_chat(&self) {
+            assert_eq!(self.starts.get(), 0);
+            assert!(self.deep.told().is_empty() && self.quick.told().is_empty());
+        }
+    }
+
+    #[test]
+    fn ten_minutes_of_listen_units_never_open_a_chat() {
+        let mut elvis = Elvis::new();
+        // One non-spoken listen unit per second, as emitted by the worker for unaddressed voices.
+        for second in 0..600 {
+            elvis.worker.emit(OmniEvent::SilentUnitDropped);
+            elvis.tick(f64::from(second));
+            elvis.brain.acts.clear();
+        }
+        elvis.no_chat();
+        assert!(elvis.worker.0.borrow().results.is_empty() && elvis.brain.mouth.for_robot.is_empty());
+        elvis.tick(600.);
+        assert_eq!(measured(|| elvis.tick(600.01)), 0);
+    }
+
+    #[test]
+    fn simple_voice_turn_streams_native_samples_and_retries_mic_backpressure() {
+        let mut elvis = Elvis::new();
+        elvis.brain.ears.listen_to_robot_for_test();
+        elvis.worker.0.borrow_mut().accepts = Some(160);
+        let mic = std::array::from_fn::<_, 320, _>(|i| (i as i16 % 31 - 15) * 950);
+        elvis.brain.ears.feed_robot_pcm_with_mouth(&mic, 1, Instant::now(), &mut elvis.brain.mouth);
+        elvis.tick(0.);
+        assert_eq!(elvis.worker.0.borrow().mic.len(), 160);
+        let answer = [0.5, 0.25, 0., -0.5, 0.75];
+        elvis.worker.say(1, &answer);
+        elvis.tick(0.02);
+        assert_eq!(elvis.worker.0.borrow().mic.len(), 320);
+        assert!(elvis.worker.0.borrow().mic.iter().any(|sample| sample.abs() > 0.001));
+        assert_eq!(SPEECH_RATE, 24_000);
+        assert_eq!(elvis.brain.mouth.for_robot, answer.map(|v| (v * 32767.) as i16));
+        elvis.worker.0.borrow_mut().accepts = Some(0);
+        elvis.brain.ears.feed_robot_pcm_with_mouth(&mic, 1, Instant::now(), &mut elvis.brain.mouth);
+        elvis.tick(0.04);
+        elvis.brain.ears.forget();
+        elvis.worker.0.borrow_mut().accepts = None;
+        elvis.tick(0.06);
+        assert_eq!(elvis.worker.0.borrow().mic.len(), 320, "discarded capture stays discarded");
+        elvis.no_chat();
+    }
+
+    #[test]
+    fn a_voice_tool_starts_the_game_in_the_same_tick() {
+        let mut elvis = Elvis::new();
+        elvis.brain.may_walk = true;
+        elvis.worker.call("dance", "dance_party", &[]);
+        elvis.tick(1.);
+        assert_eq!(elvis.brain.companion.engine.playing(), Some(Play::Dance));
+        elvis.worker.call("stop", "stop_playing", &[]);
+        elvis.tick(1.02);
+        assert_eq!(elvis.brain.companion.engine.playing(), None);
+        assert!(elvis.worker.0.borrow().results.iter().any(|(id, reply)| id == "stop" && reply.contains(r#""ok":true"#)));
+        elvis.no_chat();
+    }
+
+    #[test]
+    fn only_a_requested_question_and_attachments_reach_the_planner() {
+        let mut elvis = Elvis::new();
+        let (world, mut updates, _orders) = World::detached();
+        updates.publish(WorldSnapshot { at: 1., source: DuckSource::Sim, ..WorldSnapshot::default() });
+        elvis.brain.room = Some(Room::new(world, Places::default()));
+        elvis.brain.log.add(Who::Operator, "Some unrelated room chatter.");
+        let query = "Why are shadows longer at sunset?";
+        elvis.worker.call("sky", "ask_deep_brain", &[("query", query), ("needs_vision", "true"), ("needs_room_map", "true")]);
+        elvis.worker.say(1, &[0.25; 240]);
+        elvis.tick(1.);
+        assert_eq!(elvis.brain.mouth.for_robot.len(), 240);
+        assert_eq!(elvis.starts.get(), 1);
+        assert!(elvis.deep.told().is_empty() && elvis.brain.acts.contains(&Act::Look));
+        let capture = elvis.brain.begin_capture();
+        elvis.brain.see(capture, Ok(ToolImage { label: "camera".into(), png: Arc::from([1u8]) }));
+        let map = elvis.brain.room.as_ref().unwrap().summary(&elvis.duck, 1.).unwrap();
+        assert_eq!(elvis.deep.told(), [Told::Picture, Told::Ask(format!("{query}\n\n[Room map: {map}]"))]);
+        // A planner can operate the existing projector. Only its final answer is spoken by Omni.
+        let model = [("title", "Sun and shadow"), ("dialect", "sandbox"), ("splash_code", crate::projector::presets::HINT_SANDBOX)];
+        elvis.deep.says([ChatEvent::Delta("Looking.".into()), call("project_model_3d", &model), done(1)]);
+        elvis.tick(1.02);
+        assert!(elvis.brain.acts.iter().any(|act| matches!(act, Act::Project(crate::projector::ProjectorContent::Model3d { .. }))));
+        assert!(elvis.deep.told().is_empty() && elvis.brain.projects());
+        elvis.brain.projected(Ok(()));
+        elvis.tick(1.03);
+        assert_eq!(elvis.deep.told(), [Told::Answer(vec![false])]);
+        elvis.deep.says([ChatEvent::Delta("The Sun is low.".into()), done(0)]);
+        elvis.tick(1.04);
+        assert_eq!(elvis.worker.0.borrow().results, [("sky".into(), "The Sun is low.".into())]);
+        assert!(elvis.quick.told().is_empty());
+    }
+
+    #[test]
+    fn barge_in_hushes_both_speakers_and_stops_the_deep_turn_in_one_frame() {
+        let mut elvis = Elvis::new();
+        elvis.worker.call("one", "ask_deep_brain", &[("query", "How old is the Moon?")]);
+        elvis.worker.say(7, &[0.25; 960]);
+        elvis.tick(1.);
+        assert_eq!(elvis.deep.told(), [Told::Ask("How old is the Moon?".into())]);
+        assert_eq!(elvis.brain.mouth.for_robot.len(), 960);
+        elvis.brain.mouth.speak_through(false, &mut elvis.voice);
+        elvis.worker.say(7, &[0.25; 480]);
+        elvis.tick(1.02);
+        assert_eq!(elvis.voice.unplayed(), 480);
+        elvis.deep.says([ChatEvent::Delta("Too late.".into()), done(0)]);
+        elvis.worker.emit(OmniEvent::BargeIn { utterance_id: 7 });
+        elvis.worker.say(7, &[0.4; 80]);
+        elvis.tick(1.04);
+        assert_eq!(elvis.deep.told(), [Told::Stop]);
+        assert!(elvis.brain.acts.contains(&Act::Send(UiCmd::Hush)));
+        assert!(elvis.brain.mouth.for_robot.is_empty() && elvis.voice.unplayed() == 0);
+        assert!(elvis.worker.0.borrow().results.is_empty());
+        elvis.worker.say(8, &[0.4; 80]);
+        elvis.tick(1.06);
+        assert_eq!(elvis.voice.unplayed(), 80);
+    }
+
+    #[test]
+    fn cancellation_closes_both_call_ids_and_disconnect_restores_local_voice() {
+        let mut elvis = Elvis::new();
+        elvis.worker.call("a", "ask_deep_brain", &[("query", "When did dinosaurs live?")]);
+        elvis.tick(1.);
+        assert_eq!(elvis.deep.told(), [Told::Ask("When did dinosaurs live?".into())]);
+        elvis.worker.call("b", "cancel_deep_brain", &[]);
+        elvis.tick(1.02);
+        assert_eq!(elvis.deep.told(), [Told::Stop]);
+        assert_eq!(elvis.worker.0.borrow().results, [("a".into(), "Cancelled.".into()), ("b".into(), "Cancelled.".into())]);
+        elvis.worker.emit(OmniEvent::Failed("Voice session closed.".into()));
+        elvis.tick(1.04);
+        assert!(!elvis.brain.omni_active());
+        assert_eq!(elvis.brain.mind.borrow().mode(), super::super::MindMode::LocalFast);
+        elvis.brain.ask_at(1.06, "What color is the moon?", false, Some(&mut elvis.voice));
+        assert!(elvis.quick.told().iter().any(|told| matches!(told, Told::Ask(q) if q.contains("moon"))));
+    }
+}

@@ -15,6 +15,7 @@
 //! Mesh behind for the next run on that box.
 
 use crate::api::{Lighting, MechContact, Modelling, Overlays, PartLook, Shading, SlicedDetail, TracedDetail};
+use crate::ui::ai_panel::AiCard;
 use fab_sdf_tiles::trace::DragDetail;
 use makepad_math::makepad_micro_serde::{DeJson, SerJson};
 use std::path::PathBuf;
@@ -84,9 +85,11 @@ pub struct ViewPrefs {
     pub modelling: Modelling,
     pub invert_wheel: bool,
     pub part_side_w: Option<f64>,
+    pub ai_card: AiCard,
     pub arm: bool,
     pub scan: bool,
     pub workspaces: crate::workspaces::Workspaces,
+    pub slicer_presets: Vec<crate::print::presets::SlicerPreset>,
     pub scan_colour: bool,
     pub scan_cameras: bool,
     pub ortho: bool,
@@ -115,21 +118,25 @@ impl ViewPrefs {
             nav: v("nav").and_then(crate::api::NavScheme::from_key).unwrap_or_default(),
             invert_wheel: v("invert_wheel") == Some("1"),
             part_side_w: v("part_side_w").and_then(parse_part_side_w),
+            ai_card: v("ai_card").map(parse_ai_card).unwrap_or_default(),
             arm: v("arm") == Some("1"),
             scan: v("scan") == Some("1"),
             workspaces,
+            slicer_presets: Vec::new(),
             scan_colour: v("scan_colour") != Some("0"),
             scan_cameras: v("scan_cameras") != Some("0"),
             ortho: v("ortho") == Some("1"),
         }
     }
 
-    /// Reads `view.prefs` (at most once) and `view.workspaces.ron` (at most once).
+    /// Reads `view.prefs` (at most once), `view.workspaces.ron`, and `view.slicer_presets.json`.
     pub fn load() -> Self {
         let text = read_prefs().unwrap_or_default();
         let code = parse_code(&text);
         let workspaces = crate::workspaces::Workspaces::load_with_code(code);
-        Self::from_text(&text, workspaces)
+        let mut prefs = Self::from_text(&text, workspaces);
+        prefs.slicer_presets = crate::print::presets::load_presets();
+        prefs
     }
 }
 
@@ -187,18 +194,6 @@ pub fn save_code(shown: bool, width: Option<f64>) {
     }
 }
 
-/// The AI dock panel's remembered width when split on the right.
-pub fn load_ai_width() -> Option<f64> {
-    load("ai_width").and_then(|w| w.trim().parse::<f64>().ok()).filter(|w| w.is_finite() && *w >= 220.0)
-}
-
-/// Remember the AI dock panel's width when closed from a right horizontal split.
-pub fn save_ai_width(width: f64) {
-    if width.is_finite() && width >= 220.0 {
-        save("ai_width", &format!("{width:.0}"));
-    }
-}
-
 /// Normal shows the printed surface (the layer lines).
 pub fn load_surface() -> bool {
     load("surface").as_deref() == Some("1")
@@ -233,6 +228,22 @@ fn parse_part_side_w(value: &str) -> Option<f64> {
 
 pub fn save_part_side_w(width: f64) {
     save("part_side_w", &format!("{width:.0}"));
+}
+
+/// The AI chat's size and place as the person dragged it: width, height, and how far right and
+/// down of the 3D view's bottom centre; a `-` for what they left alone.
+fn parse_ai_card(value: &str) -> AiCard {
+    let mut at = value.split_whitespace().map(|n| n.parse::<f64>().ok().filter(|n| n.is_finite()));
+    let mut next = || at.next().flatten();
+    let (width, height) = (next(), next());
+    // (no shift at all: a chat never moved, as it was once written)
+    let shift = next().zip(next()).filter(|at| *at != (0.0, 0.0)).map(|(x, y)| makepad_math::dvec2(x, y));
+    AiCard { width, height, shift }
+}
+
+pub fn save_ai_card(card: AiCard) {
+    let own = |n: Option<f64>| n.map_or("-".to_string(), |n| format!("{n:.0}"));
+    save("ai_card", &format!("{} {} {} {}", own(card.width), own(card.height), own(card.shift.map(|s| s.x)), own(card.shift.map(|s| s.y))));
 }
 
 /// The wheel zooms the other way (Settings › Invert zoom wheel).
@@ -318,6 +329,19 @@ pub fn workspaces_path() -> Option<PathBuf> {
         return None;
     }
     path().map(|p| p.with_extension("workspaces.ron"))
+}
+
+/// Where user-saved slicer presets live beside `view.prefs` (`~/.makepad/fab/view.slicer_presets.json`).
+pub fn slicer_presets_path() -> Option<PathBuf> {
+    if cfg!(target_arch = "wasm32") {
+        return None;
+    }
+    path().map(|p| p.with_extension("slicer_presets.json"))
+}
+
+#[cfg(test)]
+pub(crate) fn test_fresh_prefs() -> tests::FreshPrefs {
+    tests::FreshPrefs::new()
 }
 
 /// The Scan view draws the scan in the cameras' colours; it starts on.
@@ -443,10 +467,10 @@ mod tests {
     }
 
     /// A file no run has used, this thread's until the guard drops (which removes it).
-    struct FreshPrefs(PathBuf);
+    pub(crate) struct FreshPrefs(PathBuf);
 
     impl FreshPrefs {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
             let p = std::env::temp_dir().join(format!("fab-view-prefs-{}-{nanos}", std::process::id()));
             assert!(!p.exists(), "a fresh prefs file: {} is new", p.display());
@@ -460,6 +484,7 @@ mod tests {
             PREFS.with(|cell| *cell.borrow_mut() = None);
             let _ = std::fs::remove_file(&self.0);
             let _ = std::fs::remove_file(self.0.with_extension("workspaces.ron"));
+            let _ = std::fs::remove_file(self.0.with_extension("slicer_presets.json"));
         }
     }
 
@@ -493,6 +518,8 @@ mod tests {
         save_nav(NavScheme::Blender);
         save_invert_wheel(true);
         save_part_side_w(420.0);
+        let ai_card = AiCard { width: Some(520.0), height: None, shift: Some(makepad_math::dvec2(-40.0, -120.0)) };
+        save_ai_card(ai_card);
         save_code(false, Some(520.0));
         save_look(PartLook::Mesh);
         save_ortho(true);
@@ -524,6 +551,7 @@ mod tests {
         assert_eq!(state.ui.modelling, Modelling::Exact, "startup restores the saved Exact preference");
         assert!(state.ui.invert_wheel);
         assert_eq!(state.ui.part_side_w, 420.0);
+        assert_eq!(state.ui.ai_card, ai_card);
         assert!(!state.ui.code_shown(), "Design restores without Code split");
         assert_eq!(load_code(), (false, Some(520.0)), "saved code toggle width still loads");
         assert_eq!(state.view.look, PartLook::Mesh);

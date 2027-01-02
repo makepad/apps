@@ -174,6 +174,11 @@ fn a_mark_on_nothing_says_so_and_sent_marks_stay_readable() {
     let r = s.annotations_tool(&args(r#"{"line":2}"#)).text;
     assert!(r.contains("camera:"), "{r}");
     let unsent = s.annotate_add(cam, vec![[7.0, 7.0]], 6.0).unwrap();
+    let next = s.annotate_add(front(&s), vec![[9.0, 9.0]], 6.0).unwrap();
+    let (first, second) = (s.marks.marks[unsent].number, s.marks.marks[next].number);
+    s.annotate_remove(first);
+    assert_eq!(s.marks.marks.iter().filter(|m| m.active).map(|m| m.number).collect::<Vec<_>>(), [second], "one taken off leaves the other its number");
+    assert_eq!(s.marks.marks.len(), 2, "the one sent before stays readable");
     s.annotate_clear();
     assert!(s.marks.marks.iter().all(|m| !m.active) && unsent > 0);
     assert_eq!(s.marks.marks.len(), 1, "an unsent mark is gone when cleared");

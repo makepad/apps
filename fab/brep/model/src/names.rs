@@ -1207,21 +1207,39 @@ pub fn carry(k: &Kernel, out: &mut Body, inputs: &mut [Body], in_names: &[Vec<Na
                     names[i].insert(FaceName { origin: step.key, role: Role::Blend(Box::new(a.clone()), Box::new(b.clone())) });
                 }
             }
+            // Carry common boolean-operand membership onto same-operand blends so downstream
+            // `{seam: true}` selectors still include seam edges bordering this blend face.
+            for n in edges[*e].sides[0].iter().filter(|n| matches!(n.role, Role::Operand(_))) {
+                if edges[*e].sides[1].contains(n) {
+                    names[i].insert(n.clone());
+                }
+            }
         }
         along_of[i] = fits;
     }
     // A corner patch: the input faces of the edges whose blends meet at it.
     for i in corner {
         let mut round: BTreeSet<FaceName> = BTreeSet::new();
+        let mut common_ops: Option<BTreeSet<FaceName>> = None;
         for j in &adj[i] {
             for e in &along_of[*j] {
                 for side in &edges[*e].sides {
                     round.extend(side.iter().filter(|n| !matches!(n.role, Role::Operand(_))).cloned());
                 }
             }
+            if !along_of[*j].is_empty() {
+                let ops: BTreeSet<FaceName> = names[*j].iter().filter(|n| matches!(n.role, Role::Operand(_))).cloned().collect();
+                common_ops = Some(match common_ops {
+                    None => ops,
+                    Some(prev) => prev.intersection(&ops).cloned().collect(),
+                });
+            }
         }
         if !round.is_empty() {
             names[i].insert(FaceName { origin: step.key, role: Role::Corner(round.into_iter().collect()) });
+        }
+        if let Some(ops) = common_ops {
+            names[i].extend(ops);
         }
     }
     Ok(names)

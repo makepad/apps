@@ -44,11 +44,21 @@ pub enum Origin {
 const TRANSPORT_START_H: f64 = 77.0;
 /// The Program's width beside the plate in a new Design, before the person sizes it.
 pub const CODE_START_W: f64 = 440.0;
-/// The AI assistant's starting dock width when opened on the right edge of a workspace.
-pub const AI_START_W: f64 = 380.0;
-/// The Project browser's starting dock width on the right edge of the startup view (matches
-/// `AI_START_W` so replacing the Project browser with AI chat preserves exact dock geometry).
-pub const PLATES_START_W: f64 = AI_START_W;
+/// The Project browser's starting dock width on the right edge of the startup view.
+pub const PLATES_START_W: f64 = 380.0;
+
+/// Layout for a new Print project: 3D view on the left, docked Slicer + Printers tabs on the right
+/// (Printers active in front) at `PLATES_START_W`.
+pub fn print_project_tree() -> AreaTree {
+    use AreaTree as T;
+    T::split(
+        SplitterAxis::Horizontal,
+        SplitterAlign::FromB(PLATES_START_W),
+        T::area(Editor::Viewport),
+        T::stack(&[Editor::Slicer, Editor::Printer], 1),
+    )
+    .numbered()
+}
 
 impl Origin {
     /// The caption's starting order.
@@ -629,6 +639,34 @@ impl Workspaces {
         let startup_tree = Origin::Design.tree().0;
         if let Some(def) = self.get_mut(id) {
             def.tree = startup_tree;
+            def.mode = Some(PlateMode::Design);
+            def.maximized = None;
+            def.shape = def.shape.wrapping_add(1);
+        }
+        self.rev = self.rev.wrapping_add(1);
+    }
+
+    /// Prepares the layout for a new Print project: switches to the `3D modeling` (`Origin::Design`)
+    /// workspace with the 3D view on the left and a docked right-hand stack holding `Slicer` and
+    /// `Printers` (with `Printers` active), replacing the Project browser without mutating other
+    /// workspaces or writing to disk.
+    pub fn open_print_project_view(&mut self) {
+        if let Some(t) = self.temp.take() {
+            self.clear_history(t.def.id);
+            self.forget_plates_of(&t.def.tree);
+        }
+        let id = if let Some(id) = self.of_origin(Origin::Design) {
+            id
+        } else {
+            let id = self.fresh_id();
+            let def = WorkspaceDef::of(Origin::Design, id);
+            self.list.insert(0, def);
+            id
+        };
+        self.current = id;
+        let print_tree = print_project_tree();
+        if let Some(def) = self.get_mut(id) {
+            def.tree = print_tree;
             def.mode = Some(PlateMode::Design);
             def.maximized = None;
             def.shape = def.shape.wrapping_add(1);

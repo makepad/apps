@@ -1,6 +1,8 @@
 //! Open a two-colour plate without hardware, map it to two tools, slice it in Fab and print it on
 //! the virtual printer: Monitor follows the job to its end and the saved job says Finished.
 mod common;
+#[path = "common/prepare_print.rs"]
+mod prepare_print;
 #[path = "common/simulated_profiles.rs"]
 mod simulated_profiles;
 #[path = "common/workspace_row.rs"]
@@ -121,7 +123,7 @@ insert(m.box({size: [2mm 1mm 2mm] at: [0mm 5mm 0mm]}), name: "Pin", into: "block
                 r.get("name").and_then(Value::as_str) == Some(*name) && r.get("used").and_then(Value::as_bool) == Some(true)));
             (!loaded).then(|| format!("waiting for both blocks on the plate: {rows:?}"))
         });
-        app.locator(Selector::id("print")).click();
+        prepare_print::press(&app);
         app.wait_until(|| {
             let status = common::slice_state(&app);
             assert_ne!(status, "Failed", "virtual toolchanger slice");
@@ -185,7 +187,7 @@ fn prepare_two_spools(app: &TestApp) -> Locator {
         });
         (!mapped).then(|| format!("waiting for the two loaded spools: {:?}", p.get("colours")))
     });
-    app.locator(Selector::id("print")).click();
+    prepare_print::press(app);
     app.wait_until(|| {
         let status = common::slice_state(app);
         assert_ne!(status, "Failed", "the two-colour fixture must slice");
@@ -453,7 +455,7 @@ fn configured_printer_starts_disconnected_and_only_connects_on_request() {
         app.locator(Selector::id("virtual_row.speed_end")).wait_checked(true);
         app.locator(Selector::all().name("Speed 1×")).click();
 
-        app.locator(Selector::id("print")).click();
+        prepare_print::press(&app);
         app.locator(Selector::role(Role::CheckBox).name("The plate is clear: the last print is off the bed")).wait_visible().check(true);
         app.locator(Selector::role(Role::Button).name("Start print")).wait_visible().press();
         let gcode = || printer(&app).get("gcode_state").and_then(Value::as_str).unwrap_or("").to_string();

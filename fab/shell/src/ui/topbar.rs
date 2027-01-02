@@ -11,15 +11,13 @@
 //! status while quitting), a reserved slot for the second-window icon (a plate also open in
 //! another Fab window), the headset, undo / redo, the workspace menu (it names the shown
 //! workspace and lists them all, Cmd+1-9; [`crate::ui::workspace_tabs`]), the AI
-//! column and Print. (The code is an editor like any other: its area's selector, or ` to show it.)
+//! chat and the settings. (The code is an editor like any other: its area's selector, or ` to
+//! show it. Printing starts from the 3D view's Print mode: its toolbar's Prepare print.)
 //!
-//! The slice is a render mode of the plate view (`stage`), not a workspace. Print
-//! only opens the printer panel's confirm row (and shows the slice, which slices
-//! the plate); the safety-checked start stays there.
+//! The slice is a render mode of the plate view (`stage`), not a workspace.
 
 use crate::api::*;
 use crate::ui::keymap::{self, ShortcutId as Key};
-use crate::print::PrintAction;
 use crate::ui::menus::{action_for as menu_action_for, edit_menu, file_menu, help_menu, view_menu};
 use crate::ui::popover::{menu_picked, open_menu, ui_actions, FabUiAction, MenuItem, MenuPlace};
 use crate::ui::editors::Editor;
@@ -50,7 +48,7 @@ script_mod! {
         height: 26
         padding: Inset{left: 6 right: 6 top: 5 bottom: 5}
     }
-    // Between the caption's groups (history, the workspaces, the tools, Print).
+    // Between the caption's groups (history, the workspaces, the tools).
     let CapRule = mod.widgets.FabVRule{height: 16 margin: Inset{left: 6 right: 6}}
 
     // A well in the caption: the field colour, no frame, its edges on device pixels.
@@ -117,8 +115,8 @@ script_mod! {
                 }
                 // Always available: starts the XR server and pairs a device by its PIN.
                 xr_caption := mod.widgets.XrCaptionButton{app: "fab" margin: Inset{left: 0 right: 0}}
-                // history | the workspace menu (it names the shown one) and its + | the assistant |
-                // Print (the printer camera is the Printers editor's)
+                // history | the workspace menu (it names the shown one) and its + | the assistant,
+                // the settings
                 FabTip{ text: #(keymap::tooltip(Key::Undo))
                     undo := CapIcon{ a11y: {label: "Undo"} draw_icon +: { svg: crate_resource("self://resources/icons/undo.svg") } }
                 }
@@ -148,35 +146,6 @@ script_mod! {
                 // Fab's own settings (how the 3D views take the mouse, ...) in their flyout
                 FabTip{ text: "Settings: how the 3D views take the mouse"
                     settings := CapIcon{ a11y: {label: "Settings"} draw_icon +: { svg: crate_resource("self://resources/icons/cog.svg") } }
-                }
-                CapRule{}
-                FabTip{ text: "Print the sliced plate (asks first)"
-                    print := mod.widgets.FabButton{
-                        text: "Print"
-                        height: 24
-                        padding: Inset{left: 14 right: 14}
-                        draw_bg +: {
-                            color: vec4(0.0, 0.0, 0.0, 0.0)
-                            color_hover: fab.color_button_hover
-                            color_down: fab.color_button_down
-                            color_focus: vec4(0.0, 0.0, 0.0, 0.0)
-                            color_disabled: vec4(0.0, 0.0, 0.0, 0.0)
-                            border_radius: fab.radius
-                            border_size: 1.0
-                            border_color: fab.color_accent
-                            border_color_hover: fab.color_accent_hover
-                            border_color_down: fab.color_accent_hover
-                            border_color_focus: fab.color_focus_ring
-                            border_color_disabled: fab.color_group_border
-                        }
-                        draw_text +: {
-                            color: fab.color_accent
-                            color_hover: fab.color_accent_hover
-                            color_down: fab.color_accent_hover
-                            color_focus: fab.color_accent
-                            color_disabled: fab.color_disabled_ink
-                        }
-                    }
                 }
             }
         }
@@ -286,23 +255,6 @@ pub fn handle_actions(cx: &mut Cx, bar: &WidgetRef, actions: &Actions, state: &A
     }
     if bar.button(cx, ids!(right.requirements)).clicked(actions) {
         cx.action(ShowPanel(Editor::Requirements));
-    }
-    if bar.button(cx, ids!(right.print)).clicked(actions) {
-        cx.action(ShowPanel(Editor::Printer));
-        // The slice to print is the one the view shows; a plate not sliced yet slices now, and
-        // the confirm card says how far it is and what still stands in the way.
-        // printing is Print's: the 3D editor leaves Design (modelling) or Product for it
-        if state.modeling() {
-            cx.action(ShellAction::SetModeling(false));
-        }
-        if state.product_mode() {
-            cx.action(ShellAction::SetModeling(false));
-            cx.action(ShellAction::SetPlateMode(PlateMode::Design));
-        }
-        if !state.print.can_send() {
-            cx.action(ShellAction::SetRenderMode(RenderMode::Slice));
-        }
-        cx.action(PrintAction::AskPrint(true));
     }
     if bar.button(cx, ids!(right.chat)).clicked(actions) {
         cx.action(ShellAction::ToggleAi);
@@ -487,7 +439,7 @@ pub struct Caption {
     /// The shown one is Design's (its code toggle shows).
     pub design: bool,
     pub code: bool,
-    /// The AI assistant dock editor is visible in the active workspace.
+    /// The floating AI chat is unfolded.
     pub ai: bool,
     /// The plate is also open in another Fab window.
     pub also_open: bool,
@@ -615,12 +567,12 @@ mod tests {
 
         let caption = Caption::of(&state);
         assert!(!caption.ai, "fresh Design workspace starts with ai=false");
-        assert!(state.apply_core(&ShellAction::ShowAi(true)), "ShowAi(true) opens the docked AI editor");
+        assert!(state.apply_core(&ShellAction::ShowAi(true)), "ShowAi(true) unfolds the AI chat");
         let with_ai = Caption::of(&state);
-        assert_ne!(with_ai, caption, "docked AI state changes the caption");
-        assert!(with_ai.ai, "Caption::ai reflects docked AI visibility");
-        assert!(state.apply_core(&ShellAction::ToggleAi), "ToggleAi closes the docked AI editor");
-        assert!(!Caption::of(&state).ai, "Caption::ai clears when docked AI closes");
+        assert_ne!(with_ai, caption, "the AI chat changes the caption");
+        assert!(with_ai.ai, "Caption::ai follows the AI chat");
+        assert!(state.apply_core(&ShellAction::ToggleAi), "ToggleAi folds the AI chat");
+        assert!(!Caption::of(&state).ai, "Caption::ai clears when the AI chat folds");
 
         state.plates.plates.push(PlateCard {
             id: "plate".into(),

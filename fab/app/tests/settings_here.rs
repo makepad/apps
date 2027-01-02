@@ -414,7 +414,7 @@ fn the_overrides_rows_name_each_override_and_a_drawn_volume_edits_and_deletes_on
     for inherited in ["Infill Pattern", "Walls Wall loops"] {
         assert!(!removable(&app, inherited), "{inherited} is the block's, not the box's");
     }
-    assert!(shown(&app, Role::ComboBox).iter().any(|w| w.node.name == "Infill Pattern"), "the box's pattern row shows");
+    assert!(shown(&app, Role::RadioGroup).iter().any(|w| w.node.name == "Infill Pattern"), "the box's pattern browser shows");
     assert!(!shown(&app, Role::CheckBox).iter().any(|w| w.node.name == "Support and brim Supports"), "a box sets no supports");
 
     // The box picked, then the block's supports row clicked: that row alone is lit (the Parts

@@ -504,7 +504,7 @@ pub fn manifest() -> ServiceManifest {
             schema(r#""object":{"type":"string","description":"The imported mesh part, instance/object."},"nozzle_mm":{"type":"number"},"min_feature_mm":{"type":"number"},"cell_mm":{"type":"number"},"max_triangles":{"type":"integer"},"orient":{"type":"boolean"},"height_mm":{"type":"number","description":"Optional repaired height in mm; omitted preserves scale."},"flat_base":{"type":"boolean"}"#, &["object"]),
             Risk::Act,
         ))
-        .with_tool(ToolDef::new("new", "Start a new, empty plate (the open one keeps its edits and stays on the plate list).", schema(r#""name":{"type":"string"}"#, &[]), Risk::Request))
+        .with_tool(ToolDef::new("new", "Start a new, empty plate (the open one keeps its edits and stays on the plate list unless discard is true).", schema(r#""name":{"type":"string"},"discard":{"type":"boolean"}"#, &[]), Risk::Request))
         .with_tool(ToolDef::new(
             "plates",
             "The plate list: every plate (id, name, file, last edited, modified: its edits are not in its file yet) and the demos (key, title). `open` puts a plate on the bed as it was left (the plate on the bed keeps its edits), or a demo as it ships (`demo`: its key; its first edit makes a plate), `duplicate` copies one, `rename` names one, `remove` takes one off the list (its files stay). Guide section: plates.",
@@ -3136,6 +3136,16 @@ impl Session {
         }
     }
 
+    /// Whether the document on the bed has unsaved user edits that warrant prompting to save
+    /// before starting a new project: an unedited built-in demo is clean; an edited demo, an
+    /// edited saved plate, or any non-empty unsaved plate has unsaved changes.
+    pub fn has_unsaved_changes(&self) -> bool {
+        match &self.demo {
+            Some((_, head)) => head.content != self.model.content(),
+            None => self.modified(),
+        }
+    }
+
     /// The demo on the bed as it ships, by key.
     pub fn demo_key(&self) -> Option<&str> {
         self.demo.as_ref().map(|(k, _)| k.as_str())
@@ -3513,6 +3523,64 @@ impl Session {
     /// A new, empty plate on the bed, on the list now.
     pub fn new_plate(&mut self, name: &str) -> Result<Arc<Evaluated>, String> {
         self.replace_model(FabModel::new(name), None)
+    }
+
+    /// Discard unsaved edits on the active document and start a fresh empty plate.
+    /// - An unsaved plate (`path == None`) is removed from the store so it does not linger.
+    /// - A previously saved plate (`path == Some(_)`) has its dirty working copy cleared and its
+    ///   record marked clean so reopening it loads the last saved file.
+    /// - A demo is discarded without forking a plate.
+    pub fn discard_and_new(&mut self, explicit_name: Option<&str>) -> Result<Arc<Evaluated>, String> {
+        let old_plate = self.plate.take();
+        let old_demo = self.demo.take();
+        let old_path = self.path.take();
+        self.saved = None;
+        self.autosaved = autosave::Snapshot::default();
+        self.thumb = None;
+        self.thumb_autosaved = false;
+        self.model = FabModel::new("");
+
+        self.kept.retain(|d| {
+            let same_plate = old_plate.is_some() && d.plate == old_plate;
+            let same_demo = old_demo.as_ref().is_some_and(|(k, _)| {
+                d.demo.as_ref().is_some_and(|(dk, _)| dk == k)
+            });
+            !(same_plate || same_demo)
+        });
+
+        let name = explicit_name.map(str::to_string).unwrap_or_else(|| {
+            let taken: Vec<String> = self
+                .plates()
+                .into_iter()
+                .filter(|p| !(old_path.is_none() && old_plate.as_deref() == Some(p.id.as_str())))
+                .map(|p| p.name)
+                .collect();
+            (1..)
+                .map(|n| if n == 1 { "Untitled".to_string() } else { format!("Untitled {n}") })
+                .find(|n| !taken.contains(n))
+                .expect("a free name")
+        });
+        // Create the new plate before removing the discarded folder so `PlateStore::create_dir`
+        // never reuses the discarded plate's id within the same second.
+        let ev = self.replace_model(FabModel::new(&name), None)?;
+
+        if let (Some(store), Some(id)) = (&self.store, &old_plate) {
+            if old_path.is_none() {
+                let _ = std::fs::remove_dir_all(store.dir(id));
+            } else {
+                let dir = store.dir(id);
+                autosave::clear_working_copy(&dir);
+                let picture = store.picture(id);
+                let _ = std::fs::remove_file(&picture);
+                let _ = std::fs::remove_file(plates::painted_content(&picture));
+                if let Some(mut record) = store.read(id) {
+                    record.modified = false;
+                    let _ = store.write(&record);
+                }
+            }
+            self.plates_rev += 1;
+        }
+        Ok(ev)
     }
 
     /// Save the plate: its file (`to`, else where it was opened or last saved, else a folder of
@@ -5051,11 +5119,18 @@ impl Session {
                 self.import_file(Path::new(path), args.get("new_plate").and_then(Value::as_bool).unwrap_or(false))
             }
             "new" => {
-                let name = str_arg(args, "name").map_or_else(|| self.fresh_name("Untitled"), str::to_string);
-                match self.replace_model(FabModel::new(&name), None) {
+                let discard = args.get("discard").and_then(Value::as_bool).unwrap_or(false);
+                let explicit = str_arg(args, "name").map(str::to_string);
+                let result = if discard {
+                    self.discard_and_new(explicit.as_deref())
+                } else {
+                    let name = explicit.unwrap_or_else(|| self.fresh_name("Untitled"));
+                    self.replace_model(FabModel::new(&name), None)
+                };
+                match result {
                     Ok(_) => {
                         let update = self.compiled.clone().zip(self.last.clone());
-                        Reply { images: Vec::new(), ok: true, text: out::text(&obj(vec![("name", s(&name)), ("head", s(self.model.head().text()))])), update, render: None }
+                        Reply { images: Vec::new(), ok: true, text: out::text(&obj(vec![("name", s(&self.model.name)), ("head", s(self.model.head().text()))])), update, render: None }
                     }
                     Err(e) => Reply::err(e),
                 }

@@ -426,6 +426,8 @@ pub struct Status {
     pub bed: Option<(String, bool)>,
     /// Where the bed document is saved (None: not yet).
     pub path: Option<std::path::PathBuf>,
+    /// Whether the bed document has unsaved edits (excludes unedited built-in demos).
+    pub modified: bool,
     /// Moves when a document goes on the bed ([`fab_ai::Session::switched`]).
     pub switched: u64,
     /// The view from the plate's folder, carried only by the status that puts it on the bed.
@@ -722,6 +724,7 @@ fn status_after_job(previous_switch: u64, s: &mut Session) -> Status {
         no_trees: count(&|p| fab_model::program::marked_areas(p, "no_trees")),
         bed: s.bed(),
         path: s.path.clone(),
+        modified: s.has_unsaved_changes(),
         switched: s.switched,
         saved_view: match (&s.store, &s.plate) {
             (Some(store), Some(id)) if s.switched != previous_switch => {

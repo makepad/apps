@@ -2913,6 +2913,13 @@ fn publish_tiles(l: &mut LiveState) {
     let mut part_layers = vec![[f32::INFINITY; 2]; l.placement.len()];
     let plate_zs = plate_zs(l);
     let plate_layer = |z: f32| plate_zs.partition_point(|&q| q < (z * 1000.0).round() as i64) as u32;
+    // Seed the full plate layer stack while tiles stream in (e.g. after a settings change clears
+    // old plans) so the slice pad keeps its layer count and height without jumping mid-stream.
+    if !l.complete {
+        for (i, &um) in plate_zs.iter().enumerate() {
+            layers.insert(i as u32, PreviewLayer { layer: i as u32, z: um as f32 * 1e-3, t_start: 0.0, t_end: 0.0, starts: [0; 3] });
+        }
+    }
     // Every part has a block for each block of the plate's tallest part: a part whose layer
     // count changes moves no other part's blocks (each block keeps its draw and GPU buffer).
     let blocks = l.placement.iter().enumerate()
@@ -2929,7 +2936,7 @@ fn publish_tiles(l: &mut LiveState) {
         let mut reach = [f32::INFINITY, f32::NEG_INFINITY];
         for tile in slot.rebuild_tiles(&machine, part, &plate_layer, blocks, &mut built) {
             reach = [reach[0].min(tile.global as f32), reach[1].max(tile.global as f32)];
-            layers.entry(tile.global).or_insert(PreviewLayer { layer: tile.global, z: tile.z, t_start: 0.0, t_end: 0.0, starts: [0; 3] });
+            layers.insert(tile.global, PreviewLayer { layer: tile.global, z: tile.z, t_start: 0.0, t_end: 0.0, starts: [0; 3] });
             let at = (part, tile.layer);
             shown.insert(at, tile.hash);
             if l.shown.get(&at) != Some(&tile.hash) {

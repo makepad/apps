@@ -139,6 +139,11 @@ impl App {
                 let call = host.call_as_person("annotate", args);
                 self.mark_calls.push((call, *id));
             }
+            MarkAction::Remove(number) => {
+                if let Some(host) = &mut self.host {
+                    host.call_as_person("annotate", json::obj(vec![("action", json::s("remove")), ("number", Value::Int(*number as i64))]));
+                }
+            }
             MarkAction::Pop => self.pop_mark(cx),
             MarkAction::Clear => self.forget_marks(true),
             MarkAction::Leave => {

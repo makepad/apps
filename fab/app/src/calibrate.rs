@@ -1,5 +1,5 @@
 //! The Calibrate panel's steps, test parts and stored results.
-//! A made coupon becomes a project on the model worker, then prints through the Print button.
+//! A made coupon becomes a project on the model worker, then prints through Prepare print.
 
 use crate::print::{CalWriteOutcome, CalibrationOwner, EffectiveCalibration, Printing};
 use fab::print::PrintState;

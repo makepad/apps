@@ -8,17 +8,21 @@
 
 use crate::api::{AppState, NoticeView, PartAction, PlatePart, ShellAction};
 use crate::params::{ParamAction, ParamValue, ParamView};
-use crate::print::PrintState;
+use crate::print::presets::{self, BUILTIN_PRESETS};
+use crate::print::{PrintAction, PrintState};
+use crate::ui::infill_browser::{any_pattern_matches, pattern_meta, FabInfillBrowser};
 use crate::ui::parts::{active_part, selected_parts};
-use crate::ui::popover::{dropdown_clicked, menu_picked, open_after, open_menu, ui_actions, MenuItem, MenuPlace};
-use fab_plate::{checked_value, print_setting, setting_number, setting_on, PrintSetting, SettingGroup, SettingKind, SettingScope, PRINT_SETTINGS};
+use crate::ui::popover::{dropdown_clicked, menu_picked, open_after, open_menu, ui_actions, MenuIcon, MenuItem, MenuPlace};
+use fab_plate::{checked_value, print_setting, setting_number, setting_on, PrintSetting, SettingGroup, SettingKind, SettingScope, PRINT_SETTINGS, SPARSE_PATTERN};
+use makepad_widgets_core::text_input::TextInputAction;
 use makepad_widgets_core::widget_tree::CxWidgetExt;
 use makepad_widgets_core::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
 
 const COPY_MENU: LiveId = id!(fab_slicer_copy);
 const COPY_TO_OTHERS: LiveId = LiveId(u64::MAX);
+const PRESET_MENU: LiveId = id!(fab_slicer_preset);
 
 /// Choices up to this many sit as tabs in the row; more open a menu.
 const TAB_CHOICES: usize = 4;
@@ -100,6 +104,18 @@ script_mod! {
                 trail +: {width: theme.prop_trail_width FabTip{text: "Remove the override: back to what it inherits" reset := Reset{}}}
             }
         }
+        // Visual tile browser for `sparse_infill_pattern` (`Slicer -> Infill -> Pattern`).
+        PatternBrowser := Setting{
+            spacing: 4
+            row := PropRow{
+                value := mod.widgets.FabTip{width: Fill text: ""
+                    align: Align{x: 0.0 y: 0.5}
+                    current := mod.widgets.FabPropValue{width: Fill text: "" max_lines: 1 text_overflow: TextOverflow.Ellipsis}
+                }
+                trail +: {width: theme.prop_trail_width FabTip{text: "Remove the override: back to what it inherits" reset := Reset{}}}
+            }
+            browser := mod.widgets.FabInfillBrowser{}
+        }
     }
 
     mod.widgets.FabSlicerPanelBase = #(FabSlicerPanel::register_widget(vm))
@@ -152,6 +168,110 @@ script_mod! {
             }
             // the search last, as in every toolbar
             search := mod.widgets.FabSearch{width: Fill{min: 80}}
+        }
+        // Preset selector, quick save, and cross-object / cross-project copy & paste bar
+        presets := View{
+            width: Fill height: Fit flow: Down spacing: 4
+            padding: Inset{left: theme.prop_pad * 2.0 right: theme.prop_pad * 2.0 top: 6 bottom: 4}
+            row := View{
+                width: Fill height: Fit flow: Right spacing: 4 align: Align{y: 0.5}
+                pick_tip := FabTip{
+                    width: Fill text: "Apply, save, or manage slicer presets"
+                    pick := mod.widgets.FabDropdownButton{
+                        width: Fill height: theme.prop_row_height
+                        padding: Inset{left: 8 right: 6 top: 0 bottom: 0}
+                        a11y: {label: "Slicer preset"} tag: @fab_slicer_preset owner: @fab_slicer_preset
+                        draw_bg +: {
+                            pixel: fn() {
+                                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, fab.radius)
+                                let base = fab.color_field
+                                    .mix(fab.color_field_hover, max(self.hover, self.open))
+                                    .mix(fab.color_choice_on, self.down)
+                                sdf.fill_keep(base)
+                                sdf.stroke(vec4(fab.color_border.xyz, 0.35 + 0.35 * max(self.hover, self.open)), 0.75)
+                                return sdf.result
+                            }
+                        }
+                        label +: {
+                            width: Fill text: "Profile defaults" max_lines: 1 text_overflow: TextOverflow.Ellipsis
+                        }
+                    }
+                }
+                save_tip := FabTip{
+                    text: "Save current slicer settings as a reusable preset"
+                    save := mod.widgets.FabButton{
+                        width: 24 height: theme.prop_row_height padding: Inset{}
+                        a11y: {label: "Save slicer preset"}
+                        icon_walk: Walk{width: 12 height: 12}
+                        draw_icon +: {svg: crate_resource("self://resources/icons/plus.svg") color: fab.color_text}
+                        draw_bg +: {
+                            color: fab.color_field
+                            color_hover: fab.color_field_hover
+                            color_down: fab.color_choice_on
+                            color_focus: fab.color_field_hover
+                        }
+                    }
+                }
+                copy_tip := FabTip{
+                    text: "Copy slicer settings (apply to other objects or across projects)"
+                    copy_cfg := mod.widgets.FabButton{
+                        text: "Copy" a11y: {label: "Copy slicer settings"}
+                        width: Fit height: theme.prop_row_height padding: Inset{left: 7 right: 7}
+                        draw_text +: {text_style: theme.font_regular{font_size: fab.font_size_small}}
+                        draw_bg +: {
+                            color: fab.color_field
+                            color_hover: fab.color_field_hover
+                            color_down: fab.color_choice_on
+                            color_focus: fab.color_field_hover
+                        }
+                    }
+                }
+                paste_tip := FabTip{
+                    text: "Copy slicer settings first to paste them here"
+                    paste_cfg := mod.widgets.FabButton{
+                        text: "Paste" a11y: {label: "Paste slicer settings"}
+                        width: Fit height: theme.prop_row_height padding: Inset{left: 7 right: 7}
+                        draw_text +: {
+                            color_disabled: fab.color_disabled_ink
+                            text_style: theme.font_regular{font_size: fab.font_size_small}
+                        }
+                        draw_bg +: {
+                            color: fab.color_field
+                            color_hover: fab.color_field_hover
+                            color_down: fab.color_choice_on
+                            color_focus: fab.color_field_hover
+                            color_disabled: fab.color_editor_alt
+                        }
+                    }
+                }
+            }
+            save_row := View{
+                visible: false
+                width: Fill height: Fit flow: Right spacing: 4 align: Align{y: 0.5}
+                name_input := PropTextInput{
+                    width: Fill height: theme.prop_row_height
+                    empty_text: "Preset name…"
+                    a11y: {label: "Preset name"}
+                }
+                confirm := mod.widgets.FabButtonAccent{
+                    text: "Save" a11y: {label: "Confirm save preset"}
+                    width: Fit height: theme.prop_row_height padding: Inset{left: 8 right: 8}
+                    draw_text +: {text_style: theme.font_regular{font_size: fab.font_size_small}}
+                }
+                cancel := mod.widgets.FabButton{
+                    width: 22 height: theme.prop_row_height padding: Inset{}
+                    a11y: {label: "Cancel save preset"}
+                    icon_walk: Walk{width: 10 height: 10}
+                    draw_icon +: {svg: crate_resource("self://resources/icons/close.svg") color: fab.color_text_dim}
+                    draw_bg +: {
+                        color: fab.color_field
+                        color_hover: fab.color_field_hover
+                        color_down: fab.color_choice_on
+                        color_focus: fab.color_field_hover
+                    }
+                }
+            }
         }
         head := View{
             width: Fill height: Fit flow: Down spacing: 4
@@ -276,6 +396,345 @@ impl CopySettingsMenu {
     }
 }
 
+/// Which preset (if any) matches the settings on the currently edited scope.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ActivePreset {
+    Defaults,
+    User(String),
+    Builtin(usize),
+    Custom,
+}
+
+impl ActivePreset {
+    fn label(&self) -> String {
+        match self {
+            ActivePreset::Defaults => "Profile defaults".into(),
+            ActivePreset::User(name) => name.clone(),
+            ActivePreset::Builtin(i) => BUILTIN_PRESETS[*i].name.into(),
+            ActivePreset::Custom => "Custom".into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PresetEditMode {
+    SaveNew,
+    Rename(String),
+}
+
+#[derive(Clone, Debug)]
+enum PresetMenuAction {
+    InheritGlobal,
+    ApplyDefaults,
+    ApplyBuiltin(usize),
+    ApplyUser(String),
+    SaveNew,
+    UpdateUser(String),
+    RenameUser(String),
+    DeleteUser(String),
+}
+
+struct PresetMenu {
+    actions: Vec<PresetMenuAction>,
+}
+
+impl PresetMenu {
+    fn build(state: &AppState, edit: &Editing, active: &ActivePreset) -> (Self, Vec<MenuItem>) {
+        let mut actions = Vec::new();
+        let mut push = |action: PresetMenuAction| {
+            let id = LiveId(actions.len() as u64 + 1);
+            actions.push(action);
+            id
+        };
+        let mut items = Vec::new();
+
+        if !state.print.slicer_presets.is_empty() {
+            items.push(MenuItem::heading("Saved presets"));
+            for p in &state.print.slicer_presets {
+                let id = push(PresetMenuAction::ApplyUser(p.name.clone()));
+                let mut item = MenuItem::new(id, &p.name);
+                let n = p.settings.len();
+                item.note = if n == 0 { "defaults".into() } else { plural(n, "setting") };
+                if matches!(active, ActivePreset::User(cur) if cur.eq_ignore_ascii_case(&p.name)) {
+                    item.icon = MenuIcon::Check;
+                    item.current = true;
+                }
+                items.push(item);
+            }
+            items.push(MenuItem::sep());
+        }
+
+        items.push(MenuItem::heading("Built-in presets"));
+        let has_global_overrides = matches!(edit, Editing::Parts(_)) && !state.plate.settings.is_empty();
+        if has_global_overrides {
+            let id = push(PresetMenuAction::InheritGlobal);
+            let mut item = MenuItem::new(id, "Inherit global");
+            item.note = "clear overrides".into();
+            items.push(item);
+        }
+        {
+            let id = push(PresetMenuAction::ApplyDefaults);
+            let mut item = MenuItem::new(id, "Profile defaults");
+            item.note = if has_global_overrides { "base profile".into() } else { "reset overrides".into() };
+            if matches!(active, ActivePreset::Defaults) {
+                item.icon = MenuIcon::Check;
+                item.current = true;
+            }
+            items.push(item);
+        }
+        for (i, b) in BUILTIN_PRESETS.iter().enumerate() {
+            let id = push(PresetMenuAction::ApplyBuiltin(i));
+            let mut item = MenuItem::new(id, b.name);
+            item.note = b.note.into();
+            if matches!(active, ActivePreset::Builtin(cur) if *cur == i) {
+                item.icon = MenuIcon::Check;
+                item.current = true;
+            }
+            items.push(item);
+        }
+
+        items.push(MenuItem::sep());
+        let save_id = push(PresetMenuAction::SaveNew);
+        items.push(MenuItem::new(save_id, "Save current as preset…"));
+
+        if let ActivePreset::User(cur) = active {
+            let ren_id = push(PresetMenuAction::RenameUser(cur.clone()));
+            items.push(MenuItem::new(ren_id, &format!("Rename \"{cur}\"…")));
+            let del_id = push(PresetMenuAction::DeleteUser(cur.clone()));
+            items.push(MenuItem::new(del_id, &format!("Delete \"{cur}\"")));
+        }
+
+        if !state.print.slicer_presets.is_empty() {
+            let mut update_rows = Vec::new();
+            let mut rename_rows = Vec::new();
+            let mut delete_rows = Vec::new();
+            for p in &state.print.slicer_presets {
+                let uid = push(PresetMenuAction::UpdateUser(p.name.clone()));
+                update_rows.push(MenuItem::new(uid, &p.name));
+                let rid = push(PresetMenuAction::RenameUser(p.name.clone()));
+                rename_rows.push(MenuItem::new(rid, &p.name));
+                let did = push(PresetMenuAction::DeleteUser(p.name.clone()));
+                delete_rows.push(MenuItem::new(did, &p.name));
+            }
+            let mut upd = MenuItem::new(id!(fab_slicer_preset_update), "Update preset");
+            upd.submenu = update_rows;
+            items.push(upd);
+            let mut ren = MenuItem::new(id!(fab_slicer_preset_rename), "Rename preset");
+            ren.submenu = rename_rows;
+            items.push(ren);
+            let mut del = MenuItem::new(id!(fab_slicer_preset_delete), "Delete preset");
+            del.submenu = delete_rows;
+            items.push(del);
+        }
+
+        (Self { actions }, items)
+    }
+
+    fn get(&self, row: LiveId) -> Option<&PresetMenuAction> {
+        let idx = usize::try_from(row.0.checked_sub(1)?).ok()?;
+        self.actions.get(idx)
+    }
+}
+
+/// The active profile's base value for `s` (before project or part overrides).
+fn base_value<'a>(state: &'a AppState, s: &'a PrintSetting) -> &'a str {
+    state
+        .print
+        .base_values
+        .get(s.key)
+        .map(String::as_str)
+        .filter(|v| !v.is_empty() && *v != "nil")
+        .unwrap_or(s.default)
+}
+
+/// Box parameter value for `s`, if `edit` is `Editing::Box`.
+fn box_param<'a>(state: &'a AppState, edit: &Editing, s: &PrintSetting) -> Option<&'a ParamView> {
+    let Editing::Box { object, part } = edit else { return None };
+    state
+        .params
+        .part(*part)?
+        .params
+        .iter()
+        .find(|p| p.setting == Some(s.key) && p.objects.iter().any(|o| o == object))
+}
+
+/// Whether `preset_settings` matches the effective slicer configuration of `edit`.
+fn matches_preset_settings(state: &AppState, edit: &Editing, preset_settings: &[(&str, &str)]) -> bool {
+    let in_parts = matches!(edit, Editing::Parts(_));
+    let in_box = matches!(edit, Editing::Box { .. });
+    for s in PRINT_SETTINGS {
+        if in_parts && matches!(s.scope, SettingScope::Plate(_)) {
+            continue;
+        }
+        if in_box && !fab_plate::REGION_SETTINGS.contains(&s.key) {
+            continue;
+        }
+        let actual: String = match edit {
+            Editing::Global => global_value(state, s).to_string(),
+            Editing::Parts(parts) => {
+                let Some(first) = parts.first().and_then(|i| state.plate.parts.get(*i)) else {
+                    return false;
+                };
+                let v = part_value(state, first, s);
+                if parts.iter().skip(1).filter_map(|i| state.plate.parts.get(*i)).any(|p| !same_value(&state.print, s, part_value(state, p, s), v)) {
+                    return false;
+                }
+                v.to_string()
+            }
+            Editing::Box { part, .. } => {
+                if let Some(p) = box_param(state, edit, s).filter(|p| written(p)) {
+                    setting_text(s, p, &state.params.shown_value(p)).unwrap_or_default()
+                } else if let Some(pp) = state.plate.parts.get(*part) {
+                    part_value(state, pp, s).to_string()
+                } else {
+                    global_value(state, s).to_string()
+                }
+            }
+        };
+        let expected = preset_settings
+            .iter()
+            .find(|(k, _)| *k == s.key)
+            .map(|(_, v)| *v)
+            .unwrap_or_else(|| base_value(state, s));
+        if !same_value(&state.print, s, &actual, expected) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Detect which saved/built-in preset matches `edit`, if any.
+fn active_preset(state: &AppState, edit: &Editing) -> ActivePreset {
+    for p in &state.print.slicer_presets {
+        let pairs: Vec<(&str, &str)> = p.settings.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        if matches_preset_settings(state, edit, &pairs) {
+            return ActivePreset::User(p.name.clone());
+        }
+    }
+    for (i, b) in BUILTIN_PRESETS.iter().enumerate() {
+        if matches_preset_settings(state, edit, b.settings) {
+            return ActivePreset::Builtin(i);
+        }
+    }
+    if matches_preset_settings(state, edit, &[]) {
+        return ActivePreset::Defaults;
+    }
+    ActivePreset::Custom
+}
+
+/// Capture the current target's effective slicer overrides as `(source_label, settings)`.
+///
+/// For an object, merges plate-level overrides with the object's own overrides (object wins), so:
+/// - pasting onto another object on the same plate transfers the exact effective print settings
+///   (and `PlaceArg::Settings` drops anything already inherited from global);
+/// - pasting onto another project or saving as a preset preserves the full configuration.
+fn capture_settings(state: &AppState, edit: &Editing) -> (String, Vec<(String, String)>) {
+    match edit {
+        Editing::Global => ("All objects".to_string(), presets::normalize_settings(&state.plate.settings)),
+        Editing::Parts(parts) => {
+            let Some(part) = parts.first().and_then(|i| state.plate.parts.get(*i)) else {
+                return ("Selected objects".to_string(), Vec::new());
+            };
+            let mut merged: BTreeMap<String, String> = BTreeMap::new();
+            for (k, v) in &state.plate.settings {
+                merged.insert(k.clone(), v.clone());
+            }
+            for (k, v) in fab_plate::own_settings(&part.print) {
+                merged.insert(k.clone(), v.clone());
+            }
+            let list: Vec<(String, String)> = merged.into_iter().collect();
+            (part.name.clone(), presets::normalize_settings(&list))
+        }
+        Editing::Box { object, part } => {
+            let solid = object.split_once('/').map_or(object.as_str(), |(_, s)| s);
+            let name = crate::ui::overrides::box_name(solid);
+            let mut list = Vec::new();
+            for s in PRINT_SETTINGS.iter().filter(|s| fab_plate::REGION_SETTINGS.contains(&s.key)) {
+                let val = if let Some(p) = box_param(state, edit, s).filter(|p| written(p)) {
+                    setting_text(s, p, &state.params.shown_value(p))
+                } else {
+                    state.plate.parts.get(*part).map(|pp| part_value(state, pp, s).to_string())
+                };
+                if let Some(v) = val {
+                    if !same_value(&state.print, s, &v, base_value(state, s)) {
+                        list.push((s.key.to_string(), v));
+                    }
+                }
+            }
+            (name, presets::normalize_settings(&list))
+        }
+    }
+}
+
+/// Apply `settings` atomically onto the currently edited target (`Global`, `Parts`, or `Box`).
+fn apply_settings_to_target(cx: &mut Cx, state: &AppState, edit: &Editing, settings: &[(String, String)]) {
+    let normalized = presets::normalize_settings(settings);
+    match edit {
+        Editing::Global => {
+            let filtered: Vec<(String, String)> = normalized
+                .into_iter()
+                .filter(|(k, v)| {
+                    print_setting(k).is_some_and(|s| !same_value(&state.print, s, v, base_value(state, s)))
+                })
+                .collect();
+            if filtered.is_empty() {
+                cx.action(PartAction::ClearPlateSettings);
+            } else {
+                cx.action(PartAction::ApplyPlateSettings { settings: filtered });
+            }
+        }
+        Editing::Parts(parts) => {
+            let objects: Vec<String> = parts
+                .iter()
+                .filter_map(|i| state.plate.parts.get(*i))
+                .map(|p| p.object.clone())
+                .collect();
+            if objects.is_empty() {
+                return;
+            }
+            // Compute the minimal per-object override set so every non-plate-only setting
+            // evaluates to the target configuration (even when Global carries other overrides),
+            // while omitting anything already inherited from Global.
+            let mut overrides = Vec::new();
+            for s in PRINT_SETTINGS {
+                if matches!(s.scope, SettingScope::Plate(_)) {
+                    continue;
+                }
+                let desired = normalized
+                    .iter()
+                    .find(|(k, _)| k == s.key)
+                    .map(|(_, v)| v.as_str())
+                    .unwrap_or_else(|| base_value(state, s));
+                if !same_value(&state.print, s, desired, global_value(state, s)) {
+                    overrides.push((s.key.to_string(), desired.to_string()));
+                }
+            }
+            cx.action(PartAction::ApplyPrintSettings { objects, settings: overrides });
+        }
+        Editing::Box { part, .. } => {
+            let Some(owner) = state.params.part(*part) else { return };
+            for s in PRINT_SETTINGS.iter().filter(|s| fab_plate::REGION_SETTINGS.contains(&s.key)) {
+                let Some(p) = box_param(state, edit, s) else { continue };
+                let desired = normalized.iter().find(|(k, _)| k == s.key).map(|(_, v)| v.as_str());
+                let own = state.plate.parts.get(*part).map(|pp| part_value(state, pp, s));
+                match desired.filter(|v| own.is_none_or(|o| !same_value(&state.print, s, v, o))) {
+                    Some(v) => {
+                        if let Some(value) = param_value(s, p, v) {
+                            cx.action(ParamAction::Commit {
+                                object: owner.object.clone(),
+                                key: p.key.clone(),
+                                value,
+                            });
+                        }
+                    }
+                    None if written(p) => cx.action(PartAction::ResetAreaSetting { key: p.key.clone() }),
+                    None => {}
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,6 +775,310 @@ mod tests {
         refused(Some(&menu), &state, state.plate.parts.first(), COPY_TO_OTHERS, "There are no other objects on the plate.");
         state.plate.parts.clear();
         refused(Some(&menu), &state, None, COPY_TO_OTHERS, "That object is no longer on the plate.");
+    }
+
+    #[test]
+    fn preset_detection_and_target_application_cover_global_and_parts() {
+        let mut state = AppState::default();
+        state.plate.parts = vec![
+            PlatePart { object: "a/body".into(), name: "Bracket".into(), ..Default::default() },
+            PlatePart { object: "b/body".into(), name: "Lid".into(), ..Default::default() },
+        ];
+
+        // 1. Fresh plate matches Profile defaults on Global and on any part.
+        assert_eq!(active_preset(&state, &Editing::Global), ActivePreset::Defaults);
+        assert_eq!(active_preset(&state, &Editing::Parts(vec![0])), ActivePreset::Defaults);
+
+        // 2. Applying Built-in "Strong · Functional" to Global makes Global match it.
+        let strong_idx = BUILTIN_PRESETS.iter().position(|b| b.id == "strong").expect("strong preset");
+        let strong_pairs: Vec<(String, String)> = BUILTIN_PRESETS[strong_idx]
+            .settings
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let acts = cx.capture_actions(|cx| apply_settings_to_target(cx, &state, &Editing::Global, &strong_pairs));
+        let applied = acts
+            .iter()
+            .find_map(|a| match a.downcast_ref::<PartAction>() {
+                Some(PartAction::ApplyPlateSettings { settings }) => Some(settings.clone()),
+                _ => None,
+            })
+            .expect("ApplyPlateSettings emitted");
+        state.plate.settings = applied;
+        assert_eq!(active_preset(&state, &Editing::Global), ActivePreset::Builtin(strong_idx));
+        // Part A inherits Global -> also matches "Strong · Functional".
+        assert_eq!(active_preset(&state, &Editing::Parts(vec![0])), ActivePreset::Builtin(strong_idx));
+
+        // 3. Applying "Draft · Fast" to Part A counteracts any Global overrides (e.g. wall_loops/density)
+        //    and omits plate-only settings.
+        let draft_idx = BUILTIN_PRESETS.iter().position(|b| b.id == "draft").expect("draft preset");
+        let mut draft_with_plate_only: Vec<(String, String)> = BUILTIN_PRESETS[draft_idx]
+            .settings
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        draft_with_plate_only.push(("enable_prime_tower".into(), "1".into()));
+        let part_acts = cx.capture_actions(|cx| {
+            apply_settings_to_target(cx, &state, &Editing::Parts(vec![0]), &draft_with_plate_only);
+        });
+        let (part_objs, part_settings) = part_acts
+            .iter()
+            .find_map(|a| match a.downcast_ref::<PartAction>() {
+                Some(PartAction::ApplyPrintSettings { objects, settings }) => Some((objects.clone(), settings.clone())),
+                _ => None,
+            })
+            .expect("ApplyPrintSettings emitted");
+        assert_eq!(part_objs, vec!["a/body"]);
+        assert!(!part_settings.iter().any(|(k, _)| k == "enable_prime_tower"), "plate-only key omitted on part");
+        state.plate.parts[0].print = part_settings;
+        assert_eq!(active_preset(&state, &Editing::Parts(vec![0])), ActivePreset::Builtin(draft_idx));
+        // Multi-selecting Part A (Draft) + Part B (Strong) disagrees -> Custom.
+        assert_eq!(active_preset(&state, &Editing::Parts(vec![0, 1])), ActivePreset::Custom);
+
+        // 4. Copying from Part A captures its full effective config (merged with Global),
+        //    and pasting onto Part B gives Part B the exact same effective settings.
+        let (src, copied) = capture_settings(&state, &Editing::Parts(vec![0]));
+        assert_eq!(src, "Bracket");
+        assert!(copied.iter().any(|(k, v)| k == "layer_height" && v == "0.28"));
+        assert!(copied.iter().any(|(k, v)| k == "sparse_infill_density" && v == "10%"));
+        let paste_acts = cx.capture_actions(|cx| {
+            apply_settings_to_target(cx, &state, &Editing::Parts(vec![1]), &copied);
+        });
+        let pasted_b = paste_acts
+            .iter()
+            .find_map(|a| match a.downcast_ref::<PartAction>() {
+                Some(PartAction::ApplyPrintSettings { objects, settings }) if objects == &["b/body"] => Some(settings.clone()),
+                _ => None,
+            })
+            .expect("ApplyPrintSettings emitted for Part B");
+        state.plate.parts[1].print = pasted_b;
+        assert_eq!(active_preset(&state, &Editing::Parts(vec![0, 1])), ActivePreset::Builtin(draft_idx));
+
+        // 5. Saved user preset takes priority over built-ins when matching.
+        state.print.slicer_presets.push(presets::SlicerPreset {
+            name: "My Draft".into(),
+            settings: copied,
+        });
+        assert_eq!(active_preset(&state, &Editing::Parts(vec![0])), ActivePreset::User("My Draft".into()));
+    }
+
+    #[test]
+    fn slicer_preset_bar_supports_copy_paste_save_and_preset_menu() {
+        use crate::model::ids::ElementId;
+        use crate::ui::popover::{FabUiAction, MenuPlace};
+        use crate::ui::shell::tests::PartTest;
+        let _fresh = crate::view_prefs::test_fresh_prefs();
+
+        #[derive(Default)]
+        struct Captured {
+            parts: Vec<PartAction>,
+            prints: Vec<PrintAction>,
+            opened_menus: Vec<(LiveId, Vec<MenuItem>)>,
+        }
+        let record = |cap: &mut Captured, actions: &Actions| {
+            for a in actions {
+                if let Some(p) = a.downcast_ref::<PartAction>() {
+                    cap.parts.push(p.clone());
+                }
+                if let Some(p) = a.downcast_ref::<PrintAction>() {
+                    cap.prints.push(p.clone());
+                }
+                if let Some(FabUiAction::OpenMenu { owner, items, place: MenuPlace::Below, .. }) = a.downcast_ref::<FabUiAction>() {
+                    cap.opened_menus.push((*owner, items.clone()));
+                }
+            }
+        };
+        let click = |test: &mut PartTest, name: &str| -> Captured {
+            let node = test.named(name);
+            let pos = dvec2(
+                node.bounds.x as f64 + node.bounds.w as f64 * 0.5,
+                node.bounds.y as f64 + node.bounds.h as f64 * 0.5,
+            );
+            let mut cap = Captured::default();
+            for ev in [
+                Event::MouseDown(MouseDownEvent {
+                    abs: pos,
+                    button: MouseButton::PRIMARY,
+                    window_id: WindowId(1, 1),
+                    modifiers: KeyModifiers::default(),
+                    handled: Default::default(),
+                    time: 1.0,
+                }),
+                Event::MouseUp(MouseUpEvent {
+                    abs: pos,
+                    button: MouseButton::PRIMARY,
+                    window_id: WindowId(1, 1),
+                    modifiers: KeyModifiers::default(),
+                    time: 1.01,
+                }),
+            ] {
+                let mut pending = test.cx.capture_actions(|cx| {
+                    test.root.handle_event(cx, &ev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+                });
+                while !pending.is_empty() {
+                    record(&mut cap, &pending);
+                    let next = test.cx.capture_actions(|cx| {
+                        let aev = Event::Actions(pending);
+                        test.root.handle_event(cx, &aev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+                    });
+                    pending = next;
+                }
+            }
+            // Mirror `Cx`'s post-MouseUp finger release so subsequent clicks aren't treated as held.
+            test.cx.fingers = Default::default();
+            cap
+        };
+
+        let mut test = PartTest::new(|vm| {
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabSlicerPanel{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        let el_a = ElementId(1);
+        let el_b = ElementId(2);
+        {
+            let mut st = test.state.borrow_mut();
+            st.ui.screen = 1 << crate::ui::editors::Editor::Slicer as u64;
+            st.plate.parts = vec![
+                PlatePart {
+                    object: "a/body".into(),
+                    name: "Bracket".into(),
+                    element: Some(el_a),
+                    print: vec![("wall_loops".into(), "4".into()), ("sparse_infill_density".into(), "35%".into())],
+                    ..Default::default()
+                },
+                PlatePart {
+                    object: "b/body".into(),
+                    name: "Lid".into(),
+                    element: Some(el_b),
+                    ..Default::default()
+                },
+            ];
+            st.scene_state.selection.set.insert(el_a);
+            st.scene_state.selection.active = Some(el_a);
+        }
+        test.draw_sized(dvec2(380.0, 900.0));
+
+        // 1. Preset bar controls are laid out; Paste starts disabled before anything is copied.
+        let pick_node = test.named("Slicer preset");
+        assert!(pick_node.bounds.w > 80.0 && pick_node.bounds.h >= 18.0, "preset picker visible: {:?}", pick_node.bounds);
+        let paste_before = test.named("Paste slicer settings");
+        assert!(paste_before.states.contains(a11y_tree::States::DISABLED), "Paste starts disabled");
+
+        // 2. Clicking Copy captures Bracket's settings into PrintAction::CopySlicerSettings.
+        let copy_cap = click(&mut test, "Copy slicer settings");
+        let copy_action = copy_cap.prints.into_iter().next().expect("Copy emits PrintAction::CopySlicerSettings");
+        assert!(
+            matches!(
+                &copy_action,
+                PrintAction::CopySlicerSettings { source, settings }
+                    if source == "Bracket"
+                        && settings.contains(&("wall_loops".into(), "4".into()))
+                        && settings.contains(&("sparse_infill_density".into(), "35%".into()))
+            ),
+            "unexpected copy action: {copy_action:?}"
+        );
+        // Apply to PrintState and redraw: Paste is now enabled.
+        assert!(crate::print::apply(&mut test.state.borrow_mut().print, &copy_action));
+        test.draw_sized(dvec2(380.0, 900.0));
+        let paste_after = test.named("Paste slicer settings");
+        assert!(!paste_after.states.contains(a11y_tree::States::DISABLED), "Paste enabled after copy");
+
+        // 3. Switch selection to Lid (different object on the plate) and click Paste.
+        {
+            let mut st = test.state.borrow_mut();
+            st.scene_state.selection.set.clear();
+            st.scene_state.selection.set.insert(el_b);
+            st.scene_state.selection.active = Some(el_b);
+            st.plate.revision += 1;
+        }
+        test.draw_sized(dvec2(380.0, 900.0));
+        let paste_cap = click(&mut test, "Paste slicer settings");
+        assert!(
+            paste_cap.parts.iter().any(|a| matches!(
+                a,
+                PartAction::ApplyPrintSettings { objects, settings }
+                    if objects == &["b/body"]
+                        && settings.contains(&("wall_loops".into(), "4".into()))
+                        && settings.contains(&("sparse_infill_density".into(), "35%".into()))
+            )),
+            "Paste applies copied config onto Lid: {:?}",
+            paste_cap.parts
+        );
+
+        // 4. Simulate switching to another project (no parts selected, empty plate) and Paste globally.
+        {
+            let mut st = test.state.borrow_mut();
+            st.plate.parts.clear();
+            st.scene_state.selection.set.clear();
+            st.scene_state.selection.active = None;
+            st.plate.settings.clear();
+            st.plate.revision += 1;
+        }
+        test.draw_sized(dvec2(380.0, 900.0));
+        let global_paste_cap = click(&mut test, "Paste slicer settings");
+        assert!(
+            global_paste_cap.parts.iter().any(|a| matches!(
+                a,
+                PartAction::ApplyPlateSettings { settings }
+                    if settings.contains(&("wall_loops".into(), "4".into()))
+                        && settings.contains(&("sparse_infill_density".into(), "35%".into()))
+            )),
+            "Paste applies copied config across projects onto Global: {:?}",
+            global_paste_cap.parts
+        );
+
+        // 5. Save current settings as a named preset using the inline save row.
+        test.state.borrow_mut().plate.settings = vec![
+            ("wall_loops".into(), "4".into()),
+            ("sparse_infill_density".into(), "35%".into()),
+        ];
+        test.draw_sized(dvec2(380.0, 900.0));
+        let _ = click(&mut test, "Save slicer preset");
+        test.draw_sized(dvec2(380.0, 900.0));
+        test.root
+            .text_input(&test.cx, ids!(presets.save_row.name_input))
+            .set_text(&mut test.cx, "Bracket PETG");
+        let save_cap = click(&mut test, "Confirm save preset");
+        let save_action = save_cap.prints.into_iter().next().expect("Confirm emits PrintAction::SaveSlicerPreset");
+        assert!(
+            matches!(
+                &save_action,
+                PrintAction::SaveSlicerPreset { name, settings }
+                    if name == "Bracket PETG" && settings.len() == 2
+            ),
+            "unexpected save action: {save_action:?}"
+        );
+        assert!(crate::print::apply(&mut test.state.borrow_mut().print, &save_action));
+
+        // 6. Open preset menu and pick the saved "Bracket PETG" preset on a fresh plate.
+        test.state.borrow_mut().plate.settings.clear();
+        test.draw_sized(dvec2(380.0, 900.0));
+        let open_cap = click(&mut test, "Slicer preset");
+        let menu_items = open_cap
+            .opened_menus
+            .into_iter()
+            .find_map(|(owner, items)| (owner == PRESET_MENU).then_some(items))
+            .expect("clicking preset dropdown opens PRESET_MENU");
+        let petg_id = menu_items
+            .iter()
+            .find(|i| i.label == "Bracket PETG")
+            .expect("saved preset appears in menu")
+            .id;
+        let pick_acts = test.cx.capture_actions(|cx| {
+            let aev = Event::Actions(vec![Box::new(FabUiAction::MenuPicked { owner: PRESET_MENU, id: petg_id })]);
+            test.root.handle_event(cx, &aev, &mut Scope::with_data(&mut *test.state.borrow_mut()));
+        });
+        assert!(
+            pick_acts.iter().any(|a| matches!(
+                a.downcast_ref::<PartAction>(),
+                Some(PartAction::ApplyPlateSettings { settings })
+                    if settings.contains(&("wall_loops".into(), "4".into()))
+                        && settings.contains(&("sparse_infill_density".into(), "35%".into()))
+            )),
+            "picking saved preset emits ApplyPlateSettings: {pick_acts:?}"
+        );
     }
 }
 
@@ -411,7 +1174,12 @@ fn number_text(s: &PrintSetting, v: f64) -> Option<String> {
 /// Does the query find this setting?
 fn matches_query(s: &PrintSetting, query: &str) -> bool {
     let has = |t: &str| t.to_lowercase().contains(query);
-    has(s.label) || has(s.hint) || has(s.key) || has(s.mode) || has(s.group.title())
+    has(s.label)
+        || has(s.hint)
+        || has(s.key)
+        || has(s.mode)
+        || has(s.group.title())
+        || (s.key == SPARSE_PATTERN && any_pattern_matches(query))
 }
 
 fn plural(n: usize, what: &str) -> String {
@@ -445,12 +1213,94 @@ pub struct FabSlicerPanel {
     selection_seen: Vec<usize>,
     #[rust]
     copy_menu: Option<CopySettingsMenu>,
+    #[rust]
+    preset_menu: Option<PresetMenu>,
+    /// Inline preset name prompt (Save new / Rename existing).
+    #[rust]
+    preset_edit: Option<PresetEditMode>,
+    /// Cached clipboard tooltip to avoid re-applying script eval on every draw.
+    #[rust]
+    paste_tip_shown: String,
     /// A setting's field to scroll into view once it is drawn (an override's row picked).
     #[rust]
     reveal: Option<String>,
 }
 
 impl FabSlicerPanel {
+    fn current_edit(&self, state: &AppState) -> (Editing, bool) {
+        let boxed = crate::ui::param_panel::picked_volume(state)
+            .filter(|_| state.ui.in_mode(crate::api::PlateMode::Design))
+            .and_then(|object| Some((crate::ui::overrides::volume_part(state, &object)?, object)));
+        match boxed {
+            Some((part, object)) => (Editing::Box { object, part }, true),
+            None => (editing(state, self.show_global), false),
+        }
+    }
+
+    fn open_preset_prompt(&mut self, cx: &mut Cx, mode: PresetEditMode) {
+        let initial = match &mode {
+            PresetEditMode::SaveNew => String::new(),
+            PresetEditMode::Rename(old) => old.clone(),
+        };
+        let btn_label = match &mode {
+            PresetEditMode::SaveNew => "Save",
+            PresetEditMode::Rename(_) => "Rename",
+        };
+        self.preset_edit = Some(mode);
+        let save_row = self.view.view(cx, ids!(presets.save_row));
+        save_row.set_visible(cx, true);
+        save_row.button(cx, ids!(confirm)).set_text(cx, btn_label);
+        let input = save_row.text_input(cx, ids!(name_input));
+        input.set_text(cx, &initial);
+        input.set_key_focus(cx);
+        self.view.redraw(cx);
+    }
+
+    fn close_preset_prompt(&mut self, cx: &mut Cx) {
+        if self.preset_edit.take().is_some() {
+            let save_row = self.view.view(cx, ids!(presets.save_row));
+            save_row.set_visible(cx, false);
+            save_row.text_input(cx, ids!(name_input)).set_text(cx, "");
+            self.view.redraw(cx);
+        }
+    }
+
+    fn commit_preset_prompt(&mut self, cx: &mut Cx, state: &AppState, edit: &Editing, raw_name: &str) {
+        let name = raw_name.trim().to_string();
+        let Some(mode) = self.preset_edit.clone() else { return };
+        if name.is_empty() {
+            self.close_preset_prompt(cx);
+            return;
+        }
+        match mode {
+            PresetEditMode::SaveNew => {
+                let (_, settings) = capture_settings(state, edit);
+                cx.action(PrintAction::SaveSlicerPreset { name: name.clone(), settings });
+                cx.action(ShellAction::Notice {
+                    view: NoticeView::Plate,
+                    text: format!("Saved slicer preset \"{name}\"."),
+                });
+            }
+            PresetEditMode::Rename(from) => {
+                if !from.eq_ignore_ascii_case(&name)
+                    && state.print.slicer_presets.iter().any(|p| p.name.eq_ignore_ascii_case(&name))
+                {
+                    cx.action(ShellAction::Notice {
+                        view: NoticeView::Plate,
+                        text: format!("A preset named \"{name}\" already exists."),
+                    });
+                    return;
+                }
+                cx.action(PrintAction::RenameSlicerPreset { from, to: name.clone() });
+                cx.action(ShellAction::Notice {
+                    view: NoticeView::Plate,
+                    text: format!("Renamed slicer preset to \"{name}\"."),
+                });
+            }
+        }
+        self.close_preset_prompt(cx);
+    }
+
     fn sync_head(&mut self, cx: &mut Cx, state: &AppState) {
         let selected = selected_parts(state);
         if selected != self.selection_seen {
@@ -459,12 +1309,7 @@ impl FabSlicerPanel {
         }
         // A print settings box picked: the rows are the box's, its size and place its fields
         // under Overrides.
-        let boxed = crate::ui::param_panel::picked_volume(state).filter(|_| state.ui.in_mode(crate::api::PlateMode::Design))
-            .and_then(|object| Some((crate::ui::overrides::volume_part(state, &object)?, object)));
-        let edit = match &boxed {
-            Some((part, object)) => Editing::Box { object: object.clone(), part: *part },
-            None => editing(state, self.show_global),
-        };
+        let (edit, is_box) = self.current_edit(state);
         let (title, note) = match &edit {
             Editing::Box { object, part } => {
                 let solid = object.split_once('/').map_or(object.as_str(), |(_, s)| s);
@@ -492,7 +1337,6 @@ impl FabSlicerPanel {
         let v = &self.view;
         v.label(cx, ids!(bar.title)).set_text(cx, &title);
         v.label(cx, ids!(head.note)).set_text(cx, &note);
-        let is_box = boxed.is_some();
         let scoped = !selected.is_empty() && !is_box;
         v.widget(cx, ids!(bar.global)).set_visible(cx, scoped);
         v.widget(cx, ids!(bar.global_rule)).set_visible(cx, scoped);
@@ -510,6 +1354,30 @@ impl FabSlicerPanel {
         // Copying takes one object with something to copy, and another object to take it.
         let can_copy = matches!(&edit, Editing::Parts(p) if p.len() == 1) && state.plate.parts.len() > 1;
         v.widget(cx, ids!(bar.copy)).set_visible(cx, can_copy && !is_box);
+
+        // Sync the preset selector, save row, and Copy/Paste controls.
+        let active = active_preset(state, &edit);
+        v.label(cx, ids!(presets.row.pick_tip.pick.label)).set_text(cx, &active.label());
+        v.view(cx, ids!(presets.save_row)).set_visible(cx, self.preset_edit.is_some());
+        let has_clip = state.print.slicer_clipboard.is_some();
+        v.widget(cx, ids!(presets.row.paste_tip.paste_cfg)).set_disabled(cx, !has_clip);
+        let paste_tip = match &state.print.slicer_clipboard {
+            Some(clip) => {
+                let what = if clip.settings.is_empty() {
+                    "profile defaults".to_string()
+                } else {
+                    plural(clip.settings.len(), "setting")
+                };
+                format!("Paste {what} copied from {} onto {title}", clip.source)
+            }
+            None => "Copy slicer settings first to paste them here".to_string(),
+        };
+        if self.paste_tip_shown != paste_tip {
+            self.paste_tip_shown = paste_tip.clone();
+            let mut tip = v.widget(cx, ids!(presets.row.paste_tip));
+            script_apply_eval!(cx, tip, {text: #(paste_tip)});
+        }
+
         if let Some(mut rows) = v.widget(cx, ids!(body.rows)).borrow_mut::<FabSlicerRows>() {
             rows.filter = Filter { edit, query: self.query.clone(), advanced: self.advanced };
         }
@@ -565,7 +1433,7 @@ impl Widget for FabSlicerPanel {
             self.advanced = on;
             self.view.redraw(cx);
         }
-        let edit = editing(state, self.show_global);
+        let (edit, _) = self.current_edit(state);
         if self.view.button(cx, ids!(bar.clear)).clicked(actions) {
             match &edit {
                 Editing::Global => cx.action(PartAction::ClearPlateSettings),
@@ -574,6 +1442,133 @@ impl Widget for FabSlicerPanel {
                 Editing::Box { .. } => {}
             }
         }
+
+        // ---- Preset selector, inline Save/Rename, and Copy/Paste ----
+        if let Some(row) = menu_picked(actions, PRESET_MENU) {
+            if let Some(action) = self.preset_menu.take().and_then(|m| m.get(row).cloned()) {
+                match action {
+                    PresetMenuAction::InheritGlobal => {
+                        if let Editing::Parts(parts) = &edit {
+                            let objects: Vec<String> = parts
+                                .iter()
+                                .filter_map(|i| state.plate.parts.get(*i))
+                                .map(|p| p.object.clone())
+                                .collect();
+                            if !objects.is_empty() {
+                                cx.action(PartAction::ClearPrintSettings { objects });
+                            }
+                        }
+                    }
+                    PresetMenuAction::ApplyDefaults => {
+                        apply_settings_to_target(cx, state, &edit, &[]);
+                    }
+                    PresetMenuAction::ApplyBuiltin(i) => {
+                        if let Some(b) = BUILTIN_PRESETS.get(i) {
+                            let pairs: Vec<(String, String)> = b.settings.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect();
+                            apply_settings_to_target(cx, state, &edit, &pairs);
+                        }
+                    }
+                    PresetMenuAction::ApplyUser(name) => {
+                        if let Some(p) = state.print.slicer_presets.iter().find(|p| p.name.eq_ignore_ascii_case(&name)) {
+                            apply_settings_to_target(cx, state, &edit, &p.settings);
+                        }
+                    }
+                    PresetMenuAction::SaveNew => {
+                        self.open_preset_prompt(cx, PresetEditMode::SaveNew);
+                    }
+                    PresetMenuAction::UpdateUser(name) => {
+                        let (_, settings) = capture_settings(state, &edit);
+                        cx.action(PrintAction::SaveSlicerPreset { name: name.clone(), settings });
+                        cx.action(ShellAction::Notice {
+                            view: NoticeView::Plate,
+                            text: format!("Updated slicer preset \"{name}\"."),
+                        });
+                    }
+                    PresetMenuAction::RenameUser(name) => {
+                        self.open_preset_prompt(cx, PresetEditMode::Rename(name));
+                    }
+                    PresetMenuAction::DeleteUser(name) => {
+                        cx.action(PrintAction::DeleteSlicerPreset { name: name.clone() });
+                        cx.action(ShellAction::Notice {
+                            view: NoticeView::Plate,
+                            text: format!("Deleted slicer preset \"{name}\"."),
+                        });
+                    }
+                }
+            }
+        } else if self.preset_menu.is_some() && open_after(ui_actions(actions), PRESET_MENU) == Some(false) {
+            self.preset_menu = None;
+        }
+        if let Some(anchor) = dropdown_clicked(actions, PRESET_MENU) {
+            let active = active_preset(state, &edit);
+            let (menu, items) = PresetMenu::build(state, &edit, &active);
+            self.preset_menu = Some(menu);
+            open_menu(cx, PRESET_MENU, items, anchor, MenuPlace::Below);
+        }
+        if self.view.button(cx, ids!(presets.row.save_tip.save)).clicked(actions) {
+            if self.preset_edit.is_some() {
+                self.close_preset_prompt(cx);
+            } else {
+                self.open_preset_prompt(cx, PresetEditMode::SaveNew);
+            }
+        }
+        if self.preset_edit.is_some() {
+            let name_input = self.view.text_input(cx, ids!(presets.save_row.name_input));
+            let escaped = matches!(
+                actions.find_widget_action(name_input.widget_uid()).cast::<TextInputAction>(),
+                TextInputAction::Escaped
+            );
+            if escaped || self.view.button(cx, ids!(presets.save_row.cancel)).clicked(actions) {
+                self.close_preset_prompt(cx);
+            } else if let Some((text, _)) = name_input.returned(actions) {
+                self.commit_preset_prompt(cx, state, &edit, &text);
+            } else if self.view.button(cx, ids!(presets.save_row.confirm)).clicked(actions) {
+                let text = name_input.text();
+                self.commit_preset_prompt(cx, state, &edit, &text);
+            }
+        }
+        if self.view.button(cx, ids!(presets.row.copy_tip.copy_cfg)).clicked(actions) {
+            let (source, settings) = capture_settings(state, &edit);
+            let clip = presets::SlicerClipboard {
+                source: source.clone(),
+                settings: settings.clone(),
+            };
+            cx.copy_to_clipboard(&presets::clipboard_to_json(&clip));
+            let what = if settings.is_empty() {
+                "profile defaults".to_string()
+            } else {
+                plural(settings.len(), "setting")
+            };
+            cx.action(PrintAction::CopySlicerSettings { source: source.clone(), settings });
+            cx.action(ShellAction::Notice {
+                view: NoticeView::Plate,
+                text: format!("Copied slicer settings from {source} ({what})."),
+            });
+        }
+        if self.view.button(cx, ids!(presets.row.paste_tip.paste_cfg)).clicked(actions) {
+            if let Some(clip) = &state.print.slicer_clipboard {
+                apply_settings_to_target(cx, state, &edit, &clip.settings);
+                let target_label = match &edit {
+                    Editing::Global => "All objects".to_string(),
+                    Editing::Parts(parts) if parts.len() == 1 => state
+                        .plate
+                        .parts
+                        .get(parts[0])
+                        .map(|p| p.name.clone())
+                        .unwrap_or_else(|| "selected object".into()),
+                    Editing::Parts(parts) => format!("{} objects", parts.len()),
+                    Editing::Box { object, .. } => {
+                        let solid = object.split_once('/').map_or(object.as_str(), |(_, s)| s);
+                        crate::ui::overrides::box_name(solid)
+                    }
+                };
+                cx.action(ShellAction::Notice {
+                    view: NoticeView::Plate,
+                    text: format!("Pasted slicer settings from {} onto {target_label}.", clip.source),
+                });
+            }
+        }
+
         let source = match &edit {
             Editing::Parts(parts) if parts.len() == 1 => state.plate.parts.get(parts[0]),
             _ => None,
@@ -857,6 +1852,14 @@ impl FabSlicerRows {
                 });
                 w.value_input(cx, ids!(num)).set_read_only(cx, look.locked);
             }
+            SettingKind::Choice(table) if s.key == SPARSE_PATTERN => {
+                w.label(cx, ids!(row.label)).set_text(cx, &label);
+                let mut cur = w.widget(cx, ids!(row.value.current));
+                script_apply_eval!(cx, cur, {
+                    draw_text +: {color: if #(dim) {mod.theme.prop_ink_dim} else {mod.theme.color_text}}
+                });
+                let _ = table;
+            }
             SettingKind::Choice(table) => {
                 w.label(cx, ids!(row.label)).set_text(cx, &label);
                 let mut pick = w.widget(cx, ids!(pick));
@@ -924,11 +1927,12 @@ impl FabSlicerRows {
         let plate_only = matches!(s.scope, SettingScope::Plate(_));
         let locked = plate_only && !matches!(self.filter.edit, Editing::Global);
         let set = !locked && self.is_set(state, s);
-        let expanded = !s.common.is_empty() && self.expanded.contains_key(&index);
+        let expanded = s.key == SPARSE_PATTERN || (!s.common.is_empty() && self.expanded.contains_key(&index));
         let choices = self.choices(state, s, (!mixed).then_some(value.as_str()), expanded);
         let selected = choices.iter().position(|(v, _)| *v == value);
         // A retained unknown pattern, or one the box cannot set, has no selected menu entry.
         let mixed = mixed || (!s.common.is_empty() && selected.is_none());
+        let allowed_for_browser = if s.key == SPARSE_PATTERN { choices.clone() } else { Vec::new() };
         self.configure(cx, index, w, RowLook { set, mixed, locked, expanded, choices });
         w.widget(cx, ids!(reset)).set_visible(cx, set);
         match s.kind {
@@ -944,6 +1948,26 @@ impl FabSlicerRows {
                         n.mixed = mixed;
                         n.placeholder = if number == 0.0 && s.label.contains("(0 =") { "Auto".into() } else { String::new() };
                     }
+                }
+            }
+            SettingKind::Choice(_) if s.key == SPARSE_PATTERN => {
+                let shown_label = if mixed {
+                    "Mixed"
+                } else {
+                    pattern_meta(&value).map(|m| m.label).unwrap_or(value.as_str())
+                };
+                w.label(cx, ids!(row.value.current)).set_text(cx, shown_label);
+                if let Some(mut browser) = w.widget(cx, ids!(browser)).borrow_mut::<FabInfillBrowser>() {
+                    browser.sync_state(
+                        cx,
+                        &setting_ids()[index].name,
+                        allowed_for_browser,
+                        &value,
+                        set,
+                        mixed,
+                        locked,
+                        &self.filter.query,
+                    );
                 }
             }
             SettingKind::Choice(_) => {
@@ -1029,6 +2053,7 @@ impl FabSlicerRows {
                 let template = match s.kind {
                     SettingKind::Bool => id!(Bool),
                     SettingKind::Number { .. } => id!(Num),
+                    SettingKind::Choice(_) if s.key == SPARSE_PATTERN => id!(PatternBrowser),
                     SettingKind::Choice(c) if c.len() <= TAB_CHOICES && s.common.is_empty() => id!(Choice),
                     SettingKind::Choice(_) if !s.common.is_empty() => id!(PickNotes),
                     SettingKind::Choice(_) => id!(Pick),
@@ -1050,6 +2075,10 @@ impl FabSlicerRows {
         match s.kind {
             SettingKind::Bool => w.check_box(cx, ids!(check)).changed(actions).map(|v| if v { "1".into() } else { "0".into() }),
             SettingKind::Number { .. } => w.value_input(cx, ids!(num)).ended(actions).and_then(|v| number_text(s, v)),
+            SettingKind::Choice(_) if s.key == SPARSE_PATTERN => w
+                .widget(cx, ids!(browser))
+                .borrow::<FabInfillBrowser>()
+                .and_then(|b| b.selected_action(actions)),
             SettingKind::Choice(_) => {
                 let i = w.segmented_control(cx, ids!(seg)).selected(actions).or_else(|| w.drop_down(cx, ids!(pick)).selected(actions))?;
                 let look = self.applied.get(&setting_ids()[index].row)?;

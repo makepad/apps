@@ -9,7 +9,7 @@
 //! - `mesh`: the solids the test parts are made of.
 //!
 //! Nothing here prints or talks to a printer: a coupon becomes a plate the app slices and
-//! previews, and only the app's own Print button (with its confirm) sends it.
+//! previews, and only the app's own Prepare print (with its confirm) sends it.
 
 pub mod apply;
 pub mod coupon;

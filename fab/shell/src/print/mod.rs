@@ -22,6 +22,7 @@ pub mod job_stats;
 pub mod job_list;
 pub mod jobs;
 pub mod panel;
+pub mod presets;
 pub mod resin;
 pub mod stepper;
 pub mod timeline;
@@ -1159,6 +1160,12 @@ pub struct Playback {
     /// Lowest and highest layer shown.
     pub layer_lo: u32,
     pub layer_hi: u32,
+    /// Whether `layer_hi` tracks the top of the whole print across reslices: true while viewing
+    /// the full stack, false once an interior top layer is chosen.
+    pub follow_top: bool,
+    /// Position across the current layer's moves (`0.0..=1.0`, `1.0` = full layer): retained
+    /// across untimed live-tile previews and restored when timed previews arrive.
+    pub layer_frac: f64,
     pub color: ColorBy,
     pub travel: bool,
     /// The model's parts stay visible under the preview.
@@ -1175,7 +1182,7 @@ pub struct Playback {
 
 impl Default for Playback {
     fn default() -> Self {
-        Playback { active: false, time: 0.0, playing: false, speed: 60.0, layer_lo: 0, layer_hi: u32::MAX, color: ColorBy::Feature, travel: false, show_model: false, cut: false, supports: true, compare_planar: false }
+        Playback { active: false, time: 0.0, playing: false, speed: 60.0, layer_lo: 0, layer_hi: u32::MAX, follow_top: true, layer_frac: 1.0, color: ColorBy::Feature, travel: false, show_model: false, cut: false, supports: true, compare_planar: false }
     }
 }
 
@@ -1263,7 +1270,7 @@ pub struct PrintState {
     /// changes take less time there: kept until a better choice replaces them, the colour is
     /// saved to a tray, or the printer's heads change.
     pub head_moves: Vec<colours::Moved>,
-    /// The Print button was pressed: the confirm card shows (nothing is sent yet) until Cancel,
+    /// Prepare print was pressed: the confirm card shows (nothing is sent yet) until Cancel,
     /// Start print or Stop.
     pub confirm_print: Option<PrintConfirm>,
     /// Counts the presses of Print: each one brings the confirm card back into view.
@@ -1320,6 +1327,10 @@ pub struct PrintState {
     /// The branch picked in the Sliced view, by its part's object and its tips (it is gone once
     /// the trees are planned without it): Delete takes them out of the part's supports.
     pub picked_branch: Option<(String, Vec<[f64; 3]>)>,
+    /// User-saved slicer presets persisted across projects (`view.slicer_presets.json`).
+    pub slicer_presets: Vec<presets::SlicerPreset>,
+    /// Last copied slicer configuration (survives selection changes and project switches).
+    pub slicer_clipboard: Option<presets::SlicerClipboard>,
 }
 
 /// A slice's printability so far: `done` of `total` layers checked.
@@ -1681,18 +1692,26 @@ impl PrintState {
     }
 
     /// The layers the view looks at stay across a reslice: the top one when it looked at the
-    /// whole print, else the same layer, or the new top one if the print got lower.
+    /// whole print, else the same layer, or the new top one if the print got lower. The across-layer
+    /// scrub position stays with it.
     fn keep_layer(&mut self, preview: &PrintPreview) {
         let top = preview.max_layer();
-        let old_top = self.preview.as_ref().map(|p| p.max_layer());
+        let old = self.preview.clone();
+        let streaming = self.streaming;
         for play in self.slice_views() {
-            if old_top.is_none_or(|t| play.layer_hi >= t) {
+            capture_play(old.as_deref(), streaming, play);
+            if play.follow_top {
                 play.layer_hi = top;
-                play.time = preview.total;
+                play.layer_lo = play.layer_lo.min(play.layer_hi);
+                play.time = if play.layer_frac >= 1.0 - 1e-9 {
+                    preview.total
+                } else {
+                    layer_time(preview, top, play.layer_frac)
+                };
             } else {
                 play.layer_hi = play.layer_hi.min(top);
                 play.layer_lo = play.layer_lo.min(play.layer_hi);
-                play.time = preview.layers.iter().filter(|l| l.layer <= play.layer_hi).map(|l| l.t_end).fold(0.0, f64::max);
+                play.time = layer_time(preview, play.layer_hi, play.layer_frac);
             }
             play.playing = false;
         }
@@ -1711,12 +1730,18 @@ impl PrintState {
             Some(newest) => Some(newest),
             None => self.preview.as_ref().map(|p| StreamedIssues { report: p.printability.clone(), markers: p.markers.clone(), done: 0, total: 0 }),
         };
-        // Played while it grew, it plays on from where it is, up to its top if it went to the top
-        // grown.
-        match self.growing.take().filter(|g| self.play.playing || self.play.time < g.total) {
-            Some(grown) if self.play.layer_hi >= grown.max_layer() => self.play.layer_hi = preview.max_layer(),
-            Some(_) => {}
-            None => self.keep_layer(&preview),
+        // Played while it grew, it plays on from where it is, up to its top only when following
+        // the top of the print.
+        let grown = self.growing.take();
+        if !self.monitor_holds() && grown.as_ref().is_some_and(|g| self.play.playing || self.play.time < g.total) {
+            if self.play.follow_top {
+                self.play.layer_hi = preview.max_layer();
+            } else {
+                self.play.layer_hi = self.play.layer_hi.min(preview.max_layer());
+                self.play.layer_lo = self.play.layer_lo.min(self.play.layer_hi);
+            }
+        } else {
+            self.keep_layer(&preview);
         }
         self.preview = Some(preview);
         self.streamed = issues;
@@ -1755,15 +1780,17 @@ impl PrintState {
     pub fn stream_preview(&mut self, preview: Arc<PrintPreview>) {
         if self.report_preview().is_none() { self.results = self.results.wrapping_add(1); }
         // The slider is the person's: a live preview never pulls it down (a partial one has few
-        // layers yet). Only a slider at the top of the stack (or none yet) follows a taller part up.
-        let old_top = self.preview.as_ref().map(|p| p.max_layer());
+        // layers yet). Only a slider following the top of the stack follows a taller part up.
+        let old = self.preview.clone();
+        let streaming = self.streaming;
         // While the planner's preview grows, the view rests at its end ([`Self::grow_preview`]): a
         // tile's own total (none: tiles carry no times) would put the playhead inside it, which
         // reads as the person playing it back ([`Self::played_growing`]), and the whole preview
         // would then keep that early layer ([`Self::time_preview`]).
         let rest = self.growing.as_ref().map_or(preview.total, |g| g.total.max(preview.total));
         for play in self.slice_views() {
-            if old_top.is_none_or(|t| play.layer_hi >= t) && preview.max_layer() > play.layer_hi {
+            capture_play(old.as_deref(), streaming, play);
+            if play.follow_top && preview.max_layer() > play.layer_hi {
                 play.layer_hi = preview.max_layer();
             }
             play.time = rest;
@@ -1777,6 +1804,52 @@ impl PrintState {
         self.streaming = true;
         self.settled = false;
         self.bump();
+    }
+}
+
+/// The position across `layer` (`0.0..=1.0`) corresponding to `time`, or `None` when the layer
+/// carries no timing span (e.g. untimed live tiles).
+pub(super) fn layer_fraction(preview: &PrintPreview, layer: u32, time: f64) -> Option<f64> {
+    let (a, b) = timeline::layer_span(preview, layer);
+    (b > a + 1e-9).then(|| ((time - a) / (b - a)).clamp(0.0, 1.0))
+}
+
+/// The playback time for `layer` at `frac` (`0.0..=1.0`) across that layer's moves.
+fn layer_time(preview: &PrintPreview, layer: u32, frac: f64) -> f64 {
+    let frac = frac.clamp(0.0, 1.0);
+    if frac < 1.0 - 1e-9 {
+        if let Some(l) = preview.layers.iter().find(|l| l.layer == layer) {
+            if l.t_end > l.t_start + 1e-9 {
+                return l.t_start + (l.t_end - l.t_start) * frac;
+            }
+        }
+    }
+    preview.layers.iter().filter(|l| l.layer <= layer).map(|l| l.t_end).fold(0.0, f64::max)
+}
+
+/// Snapshot the user's vertical/horizontal intent from a complete outgoing preview before
+/// replacing it with a streamed or newly timed slice.
+fn capture_play(old: Option<&PrintPreview>, streaming: bool, play: &mut Playback) {
+    let Some(old) = old.filter(|_| !streaming) else { return };
+    let old_top = old.max_layer();
+    if play.layer_hi < old_top {
+        play.follow_top = false;
+    }
+    if old.total > 0.0 {
+        let shown = if play.time >= old.total {
+            play.layer_hi
+        } else {
+            old.layers.get(old.layer_at(play.time)).map(|l| l.layer).unwrap_or(0)
+        }
+        .min(play.layer_hi)
+        .min(old_top);
+        if play.time < old.total && shown < play.layer_hi {
+            play.layer_hi = shown;
+            play.follow_top = false;
+        }
+        if let Some(frac) = layer_fraction(old, shown, play.time) {
+            play.layer_frac = frac;
+        }
     }
 }
 
@@ -2166,6 +2239,14 @@ pub enum PrintAction {
     /// Pick a branch of the shown slice's supports (its tree's place in [`PrintState::trees`],
     /// its lowest disc), or none.
     PickBranch(Option<(usize, u32)>),
+    /// Save (or overwrite) a named reusable slicer preset and persist it across projects.
+    SaveSlicerPreset { name: String, settings: Vec<(String, String)> },
+    /// Rename an existing user-saved slicer preset and persist.
+    RenameSlicerPreset { from: String, to: String },
+    /// Delete a user-saved slicer preset and persist.
+    DeleteSlicerPreset { name: String },
+    /// Store a copied slicer configuration in the cross-object / cross-project clipboard.
+    CopySlicerSettings { source: String, settings: Vec<(String, String)> },
 }
 
 impl PrintAction {
@@ -2278,6 +2359,8 @@ fn apply_play(state: &mut PrintState, action: &PrintAction) -> bool {
             state.play.time = pv.total;
             state.play.layer_lo = 0;
             state.play.layer_hi = pv.max_layer();
+            state.play.follow_top = true;
+            state.play.layer_frac = 1.0;
             state.play.playing = false;
         }
         state.bump();
@@ -2319,11 +2402,19 @@ fn apply_play(state: &mut PrintState, action: &PrintAction) -> bool {
                     let hi_start = pv.layers.iter().find(|l| l.layer == p.layer_hi).map(|l| l.t_start).unwrap_or(pv.total);
                     if p.layer_hi < pv.max_layer() && p.time >= hi_start - 1e-6 {
                         p.layer_hi = pv.max_layer();
+                        p.follow_top = true;
                     }
                     // Playing from the end starts over.
                     if p.time >= pv.total - 1e-6 {
                         p.time = pv.layers.iter().find(|l| l.layer >= p.layer_lo).map(|l| l.t_start).unwrap_or(0.0);
                     }
+                }
+            } else if let (Some(pv), None) = (&preview, resin_layers) {
+                let top = if p.time >= pv.total { p.layer_hi } else { pv.layers.get(pv.layer_at(p.time)).map(|l| l.layer).unwrap_or(0) }
+                    .min(p.layer_hi)
+                    .min(pv.max_layer());
+                if let Some(frac) = layer_fraction(pv, top, p.time) {
+                    p.layer_frac = frac;
                 }
             }
         }
@@ -2335,24 +2426,43 @@ fn apply_play(state: &mut PrintState, action: &PrintAction) -> bool {
             // layers shown in its place).
             if let (Some(pv), None) = (&preview, resin_layers) {
                 p.layer_hi = pv.max_layer();
+                p.follow_top = true;
+                let top = if p.time >= pv.total { p.layer_hi } else { pv.layers.get(pv.layer_at(p.time)).map(|l| l.layer).unwrap_or(0) }
+                    .min(pv.max_layer());
+                if let Some(frac) = layer_fraction(pv, top, p.time) {
+                    p.layer_frac = frac;
+                }
             }
         }
         PrintAction::Scrub(t) => {
             let total = preview.as_ref().map(|p| p.grown.unwrap_or(p.total)).unwrap_or(0.0);
             p.time = t.clamp(0.0, total);
             p.playing = false;
+            if let (Some(pv), None) = (&preview, resin_layers) {
+                let top = if p.time >= pv.total { p.layer_hi } else { pv.layers.get(pv.layer_at(p.time)).map(|l| l.layer).unwrap_or(0) }
+                    .min(p.layer_hi)
+                    .min(pv.max_layer());
+                if let Some(frac) = layer_fraction(pv, top, p.time) {
+                    p.layer_frac = frac;
+                }
+            }
         }
         PrintAction::SetSpeed(s) => p.speed = s.max(0.1),
         // the layers shown: a resin printer's in place of any slice (as the slider walks them)
         PrintAction::SetTopLayer(l) => {
             if let Some(count) = resin_layers {
-                let l = (*l).min(count.saturating_sub(1));
+                let max = count.saturating_sub(1);
+                let l = (*l).min(max);
                 p.layer_hi = l;
                 p.layer_lo = p.layer_lo.min(l);
+                p.follow_top = l >= max;
             } else if let Some(pv) = &preview {
-                let l = (*l).min(whole_top.unwrap_or(0).max(pv.max_layer()));
+                let max = whole_top.unwrap_or(0).max(pv.max_layer());
+                let l = (*l).min(max);
                 p.layer_hi = l;
                 p.layer_lo = p.layer_lo.min(l);
+                p.follow_top = l >= max;
+                p.layer_frac = 1.0;
                 // A layer the growing preview has not reached shows in the whole slice, the
                 // playhead at the end; the whole preview keeps it when it comes.
                 p.time = if l > pv.max_layer() { pv.total } else { pv.layers.iter().filter(|x| x.layer <= l).map(|x| x.t_end).fold(0.0, f64::max) };
@@ -2459,6 +2569,30 @@ fn apply_play(state: &mut PrintState, action: &PrintAction) -> bool {
             if ticket.printer != state.links.picked { return true; }
         }
         PrintAction::RemoveJob(_) => {}
+        PrintAction::SaveSlicerPreset { name, settings } => {
+            if !presets::upsert(&mut state.slicer_presets, name, settings) {
+                return false;
+            }
+            presets::save_presets(&state.slicer_presets);
+        }
+        PrintAction::RenameSlicerPreset { from, to } => {
+            if !presets::rename(&mut state.slicer_presets, from, to) {
+                return false;
+            }
+            presets::save_presets(&state.slicer_presets);
+        }
+        PrintAction::DeleteSlicerPreset { name } => {
+            if !presets::delete(&mut state.slicer_presets, name) {
+                return false;
+            }
+            presets::save_presets(&state.slicer_presets);
+        }
+        PrintAction::CopySlicerSettings { source, settings } => {
+            state.slicer_clipboard = Some(presets::SlicerClipboard {
+                source: source.clone(),
+                settings: presets::normalize_settings(settings),
+            });
+        }
         _ => return false,
     }
     state.bump();
@@ -2496,8 +2630,12 @@ pub fn tick(state: &mut PrintState, dt: f64) -> bool {
         None => {}
     }
     state.play.time = t;
+    let now_layer = timeline::shown_top_layer(state, &pv);
+    if !state.play.playing {
+        state.play.layer_frac = layer_fraction(&pv, now_layer, t).unwrap_or(1.0);
+    }
     // Layer changes and stopping affect panels; in-layer motion only affects playback.
-    if state.play.playing != was_playing || timeline::shown_top_layer(state, &pv) != layer {
+    if state.play.playing != was_playing || now_layer != layer {
         state.bump();
     }
     state.play.playing

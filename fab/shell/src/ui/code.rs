@@ -126,7 +126,7 @@ script_mod! {
             color: fab.color_text
             text_style: theme.font_regular{ font_size: fab.font_size_ui }
         }
-        color_selected: fab.color_selection_bg
+        color_selected: fab.color_section
         // the name's ink under the pointer (the row's ground stays; only the name lights)
         color_hover: fab.color_text_hover
         color_error: fab.color_error

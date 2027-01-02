@@ -1,5 +1,7 @@
 //! Print commits a second-family job, sends it to an in-memory peer, and Monitor follows it.
 mod common;
+#[path = "common/prepare_print.rs"]
+mod prepare_print;
 #[path = "common/second_family_profiles.rs"]
 mod second_family_profiles;
 
@@ -107,7 +109,7 @@ fn small_plate(app: &TestApp) {
     let head = head_of(&text(&call(app, "script", &batch).expect("script")));
     let batch = format!(r#"{{"request_id":"small-place","expected":{head:?},"edits":"place(\"block\", name: \"Block\")"}}"#);
     call(app, "place", &batch).expect("place");
-    app.locator(Selector::id("print")).click();
+    prepare_print::press(app);
     wait_for_within(app, Duration::from_secs(120), || match common::slice_state(app) == "Sliced" {
         true => Ok(()),
         false => Err(format!("the small plate never sliced: {:?}", names(app))),

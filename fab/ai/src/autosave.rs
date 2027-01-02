@@ -506,6 +506,20 @@ impl Snapshot {
     }
 }
 
+/// Remove the working copy files (`scripts/` and `current.meshes/`) inside a plate directory while
+/// keeping its `plate` record and `view` file intact (used when discarding unsaved edits on a
+/// previously saved plate so reopening it loads the last saved file).
+pub fn clear_working_copy(dir: &Path) {
+    let scripts = dir.join("scripts");
+    if scripts.exists() {
+        let _ = std::fs::remove_dir_all(&scripts);
+    }
+    let meshes = project::meshes_dir(&dir.join(AUTOSAVE_FILE));
+    if meshes.exists() {
+        let _ = std::fs::remove_dir_all(&meshes);
+    }
+}
+
 fn parse_meta(meta: &str) -> Result<(String, String), String> {
     let not_meta = || format!("meta: {meta:?} is not a name and a path");
     let mut lines = meta.lines();

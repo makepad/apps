@@ -991,7 +991,37 @@ script_mod! {
         }
     }
 
-    // The 3D editor's mode button groups: main modes (Design, Print, Analysis, Product) stay
+    // The 3D view's Print mode: the button that starts printing the plate. It opens the Printers
+    // editor's confirm card, whose Start print is the one press that sends anything.
+    mod.widgets.FabPreparePrint = mod.widgets.FabButton{
+        text: "Prepare print"
+        height: 24
+        padding: Inset{left: 12 right: 12}
+        a11y: {label: "Prepare print"}
+        draw_bg +: {
+            color: vec4(0.0, 0.0, 0.0, 0.0)
+            color_hover: fab.color_button_hover
+            color_down: fab.color_button_down
+            color_focus: vec4(0.0, 0.0, 0.0, 0.0)
+            color_disabled: vec4(0.0, 0.0, 0.0, 0.0)
+            border_radius: fab.radius
+            border_size: 1.0
+            border_color: fab.color_accent
+            border_color_hover: fab.color_accent_hover
+            border_color_down: fab.color_accent_hover
+            border_color_focus: fab.color_focus_ring
+            border_color_disabled: fab.color_group_border
+        }
+        draw_text +: {
+            color: fab.color_accent
+            color_hover: fab.color_accent_hover
+            color_down: fab.color_accent_hover
+            color_focus: fab.color_accent
+            color_disabled: fab.color_disabled_ink
+        }
+    }
+
+    // The 3D editor's mode button groups: main modes (Design, Analysis, Print, Monitor, Product) stay
     // fixed in the leftmost `FabButtonGroup`, while the active mode's sub-modes sit in a
     // separate sibling `FabButtonGroup` immediately to its right. Shared between the stage
     // toolbar and Mechanics' header strip so the leftmost mode switch never jumps across modes.
@@ -1006,11 +1036,14 @@ script_mod! {
             FabTip{ text: "Design: model parts and sketches free of the printer plate"
                 m_design := mod.widgets.FabModeTab{ text: "Design" a11y: {label: "Design"} }
             }
-            FabTip{ text: "Print: arrange on the plate, slice, test prints, monitor and mechanics"
-                m_print := mod.widgets.FabModeTab{ text: "Print" a11y: {label: "Print"} }
-            }
             FabTip{ text: "Analysis: inspect printability — overhangs, thin walls, flimsy details, bed stability, narrow gaps and mesh health"
                 m_analysis := mod.widgets.FabModeTab{ text: "Analysis" a11y: {label: "Analysis"} }
+            }
+            FabTip{ text: "Print: arrange on the plate, slice, test prints and mechanics"
+                m_print := mod.widgets.FabModeTab{ text: "Print" a11y: {label: "Print"} }
+            }
+            FabTip{ text: "Monitor: the printer's own camera and job"
+                m_monitor := mod.widgets.FabModeTab{ text: "Monitor" a11y: {label: "Monitor"} }
             }
             FabTip{ text: "Product: assembled device, kit layout, build steps and product shot"
                 m_product := mod.widgets.FabModeTab{ text: "Product" a11y: {label: "Product"} }
@@ -1024,9 +1057,6 @@ script_mod! {
             }
             FabTip{ text: "Test prints: small prints that try a setting before the whole plate"
                 pm_tests := mod.widgets.FabSubSegmentTab{ text: "Test prints" a11y: {label: "Test prints"} }
-            }
-            FabTip{ text: "Monitor: the printer's own camera and job"
-                pm_monitor := mod.widgets.FabSubSegmentTab{ text: "Monitor" a11y: {label: "Monitor"} }
             }
             FabTip{ text: "Mechanics: the plate in a physics sim, to put parts on it the way they stand"
                 pm_mechanics := mod.widgets.FabSubIconTab{

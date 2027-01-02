@@ -19,6 +19,8 @@
 //!
 //! HAL offscreen (`MAKEPAD_HAL_BACKEND=offscreen`), native GPU, no window.
 
+#[path = "common/prepare_print.rs"]
+mod prepare_print;
 #[path = "common/simulated_profiles.rs"]
 mod simulated_profiles;
 
@@ -195,10 +197,9 @@ fn print_and_monitor_drive_the_resin_printer_over_its_link() {
         let head = head_of(&text(&call(&app, "script", &batch).expect("script")));
         let batch = format!(r#"{{"request_id":"print-place","expected":{head:?},"edits":"place(\"block\", name: \"Block\")"}}"#);
         call(&app, "place", &batch).expect("place");
-        let print = Selector::id("print");
 
         // no resin printer linked: the card says how to link one, and nothing offers to print
-        app.locator(print.clone()).click();
+        prepare_print::press(&app);
         wait_for_within(&app, Duration::from_secs(30), || shown(&app, "the card says no printer is linked", |n| n.starts_with("No resin printer is linked.")));
         assert!(!names(&app).iter().any(|n| n == "Start print"), "no Start print without a printer: {:?}", names(&app));
         press(&app, "Cancel");
@@ -207,7 +208,7 @@ fn print_and_monitor_drive_the_resin_printer_over_its_link() {
         let printers = dir.join(".makepad").join("fab").join("printers");
         std::fs::create_dir_all(&printers).unwrap();
         std::fs::write(printers.join("vat.resin"), format!("host = 127.0.0.1\nport = {}\n", printer.addr().port())).unwrap();
-        app.locator(print.clone()).click();
+        prepare_print::press(&app);
         let question = wait_for_within(&app, Duration::from_secs(120), || shown(&app, "the card asks to print", |n| n.starts_with("Print the ") && n.contains(" layers on vat?")));
         let layers = asked_layers(&question);
         assert!(printer.requests().is_empty(), "nothing goes to the printer before Start print: {:?}", printer.requests());
@@ -257,7 +258,7 @@ fn print_and_monitor_drive_the_resin_printer_over_its_link() {
         wait_gone(&app, "the stopped job's card", |n| n == "Stopped.");
 
         // a second print runs to its last layer
-        app.locator(print.clone()).click();
+        prepare_print::press(&app);
         wait_for_within(&app, Duration::from_secs(30), || shown(&app, "the card asks again", |n| n.starts_with("Print the ") && n.contains(" layers on vat?")));
         press(&app, "Start print");
         wait_for_within(&app, Duration::from_secs(60), || shown(&app, "printing", |n| n == "Printing on Simulated resin"));

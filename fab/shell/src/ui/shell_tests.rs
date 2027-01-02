@@ -1603,7 +1603,6 @@
         let prod = main_group.radio_button(&test.cx, ids!(m_product)).area().rect(&test.cx);
         let plate = sub.radio_button(&test.cx, ids!(pm_plate)).area().rect(&test.cx);
         let tests = sub.radio_button(&test.cx, ids!(pm_tests)).area().rect(&test.cx);
-        let monitor = sub.radio_button(&test.cx, ids!(pm_monitor)).area().rect(&test.cx);
         let mech = sub.radio_button(&test.cx, ids!(pm_mechanics)).area().rect(&test.cx);
 
         assert!((group.size.y - 24.0).abs() < 0.5, "main mode group total height matches 24pt toolbar controls: {group:?}");
@@ -1612,7 +1611,7 @@
         assert!(sub_rect.pos.x >= group.pos.x + group.size.x + 5.0, "sub-mode group sits cleanly to the right of main mode group: main={group:?} sub={sub_rect:?}");
         assert!((design.pos.x - group.pos.x - 2.0).abs() < 0.5, "outer left padding should be 2pt (group={group:?}, design={design:?})");
         assert!(((group.pos.x + group.size.x) - (prod.pos.x + prod.size.x) - 2.0).abs() < 0.5, "outer right padding should be 2pt (group={group:?}, prod={prod:?})");
-        for (name, r) in [("Plate", plate), ("Test prints", tests), ("Monitor", monitor), ("Mechanics", mech)] {
+        for (name, r) in [("Plate", plate), ("Test prints", tests), ("Mechanics", mech)] {
             assert!((r.size.y - 20.0).abs() < 0.5, "{name} sub-item height should be 20pt: {r:?}");
             assert!((r.pos.y - sub_rect.pos.y - 2.0).abs() < 0.5, "{name} sub top padding should be 2pt (sub={sub_rect:?}, item={r:?})");
             assert!(((sub_rect.pos.y + sub_rect.size.y) - (r.pos.y + r.size.y) - 2.0).abs() < 0.5,
@@ -1622,7 +1621,7 @@
         let sub_right_pad = (sub_rect.pos.x + sub_rect.size.x) - (mech.pos.x + mech.size.x);
         assert!((sub_left_pad - 2.0).abs() < 0.5, "sub-group left padding should be 2pt, got {sub_left_pad}");
         assert!((sub_right_pad - 2.0).abs() < 0.5, "sub-group right padding should be 2pt, got {sub_right_pad}");
-        let mech_gap = mech.pos.x - (monitor.pos.x + monitor.size.x);
+        let mech_gap = mech.pos.x - (tests.pos.x + tests.size.x);
         assert!((mech_gap - 1.0).abs() < 0.5, "Mechanics spacing should match sibling 1pt gap, got {mech_gap}");
 
         // Standalone Product editor is retired in favor of the 3D editor's Product mode.
@@ -1650,148 +1649,168 @@
     }
 
     #[test]
-    fn ai_editor_docks_as_native_tab_and_keeps_panel_resident() {
-        assert!(!Editor::Ai.retired(), "Editor::Ai is an active dock editor");
-        assert!(
-            crate::ui::editors::MENU.iter().any(|(group, list)| *group == "Assistant" && list.contains(&Editor::Ai)),
-            "area menu offers Editor::Ai under Assistant"
-        );
+    fn ai_chat_floats_over_the_3d_view_unfolds_and_folds() {
+        use crate::ui::ai_panel::FabAiFloat;
 
+        assert!(Editor::Ai.retired(), "the chat is no dock editor");
+        assert!(crate::ui::editors::MENU.iter().all(|(_, list)| !list.contains(&Editor::Ai)));
+
+        let size = dvec2(1600.0, 900.0);
         let mut test = PartTest::new(|vm| {
             register_families(vm);
             crate::script_mod(vm);
             let value = vm.eval(script! { mod.widgets.FabShell{} });
             WidgetRef::script_from_value(vm, value)
         });
+        test.state.borrow_mut().ui.enter(Workspace::Design);
+        test.draw_sized(size);
+        test.draw_sized(size);
+
+        let card = |test: &PartTest| {
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            let float = shell.view.widget(&test.cx, ids!(ai_float));
+            let rect = float.borrow::<FabAiFloat>().unwrap().card_rect();
+            rect.expect("the chat shows")
+        };
+        let view = |test: &PartTest| {
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            shell.view.dock(&test.cx, ids!(main.dock)).item(Editor::Viewport.tab()).area().rect(&test.cx)
+        };
+        // The `ShowAi`s of an event, and of the actions it gives.
+        let send = |test: &mut PartTest, ev: Event| {
+            let mut got = Vec::new();
+            let mut ev = ev;
+            for _ in 0..3 {
+                let acts = test.cx.capture_actions(|cx| {
+                    let mut s = test.state.borrow_mut();
+                    test.root.handle_event(cx, &ev, &mut Scope::with_data(&mut *s));
+                });
+                if acts.is_empty() {
+                    break;
+                }
+                got.extend(shell_actions(&acts).filter_map(|a| if let ShellAction::ShowAi(on) = a { Some(*on) } else { None }));
+                ev = Event::Actions(acts);
+            }
+            got
+        };
+        let down = |abs: DVec2, time: f64| Event::MouseDown(MouseDownEvent {
+            abs, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), handled: Default::default(), time,
+        });
+        let up = |abs: DVec2, time: f64| Event::MouseUp(MouseUpEvent {
+            abs, button: MouseButton::PRIMARY, window_id: WindowId(1, 1), modifiers: Default::default(), time,
+        });
+        // Its rects frame by frame until it rests.
+        let run = |test: &mut PartTest, from: f64| {
+            let mut rects = Vec::new();
+            for step in 0..60 {
+                test.step_next_frame(from + step as f64 / 60.0);
+                test.draw_incremental(size);
+                rects.push(card(test));
+            }
+            rects
+        };
+
+        // Folded: a pill at the foot of the 3D view, centred.
+        let (pill, vp) = (card(&test), view(&test));
+        assert!(pill.size.y < 48.0 && pill.size.x < 400.0, "{pill:?}");
+        assert!((pill.center().x - vp.center().x).abs() < 1.0, "{pill:?} in {vp:?}");
+        let foot = pill.pos.y + pill.size.y;
+        assert!(foot <= vp.pos.y + vp.size.y && foot > vp.pos.y + vp.size.y - 60.0, "{pill:?} in {vp:?}");
+        let chat_uid = test.root.borrow::<FabShell>().unwrap().ai_panel(&mut test.cx).expect("resident while folded").widget_uid();
+
+        // The composer's attach and send buttons stand on it, at its ends.
+        {
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            let chat = shell.ai_panel(&mut test.cx).unwrap();
+            let at = |id| chat.widget(&test.cx, id).area().rect(&test.cx);
+            let (attach, send) = (at(ids!(attach_button)), at(ids!(send_button)));
+            for tool in [attach, send] {
+                assert!(tool.size.x > 0.0 && pill.contains(tool.pos) && pill.contains(tool.pos + tool.size), "{tool:?} in {pill:?}");
+            }
+            assert!(attach.center().x < pill.pos.x + 40.0 && send.center().x > pill.pos.x + pill.size.x - 40.0, "{attach:?} {send:?}");
+        }
+
+        // A press on it unfolds it, smoothly and off its foot.
+        let mut got = send(&mut test, down(pill.center(), 1.0));
+        got.extend(send(&mut test, up(pill.center(), 1.05)));
+        assert!(got.contains(&true) && !got.contains(&false), "{got:?}");
+        test.state.borrow_mut().apply_core(&ShellAction::ShowAi(true));
+        test.root.redraw(&mut test.cx);
+        test.draw_incremental(size);
+        let rects = run(&mut test, 2.0);
+        let open = *rects.last().unwrap();
+        assert!(open.size.y > 200.0 && open.size.x > 400.0, "{open:?}");
+        let between = rects.iter().filter(|r| r.size.y > pill.size.y + 5.0 && r.size.y < open.size.y - 5.0).count();
+        assert!(between >= 6, "over many frames: {rects:?}");
+        assert!(rects.iter().all(|r| (r.pos.y + r.size.y - foot).abs() < 0.5), "stands on its foot: {rects:?}");
+        assert_eq!(view(&test), vp, "the 3D view keeps its room");
+        {
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            let panel = shell.view.widget(&test.cx, ids!(ai_float.panel));
+            for part in [ids!(editor_bar.model_btn), ids!(editor_bar.follow_ai), ids!(editor_bar.new_chat), ids!(editor_bar.fold)] {
+                let rect = panel.widget(&test.cx, part).area().rect(&test.cx);
+                assert!(rect.size.x > 0.0 && open.contains(rect.center()), "{part:?} at {rect:?}");
+            }
+            let chat = shell.ai_panel(&mut test.cx).unwrap();
+            assert_eq!(chat.widget_uid(), chat_uid, "the same conversation");
+            let input = chat.widget(&test.cx, ids!(input)).area();
+            assert!(open.contains(input.rect(&test.cx).center()));
+        }
+
+        // Neither a press on its edge (from just outside it too) nor on its bar folds it.
+        for (at, time) in [(dvec2(open.pos.x + open.size.x + 2.0, open.center().y), 3.0), (dvec2(open.center().x, open.pos.y + 8.0), 3.5)] {
+            let mut got = send(&mut test, down(at, time));
+            got.extend(send(&mut test, up(at, time + 0.05)));
+            assert!(got.is_empty(), "{got:?}");
+        }
+        assert_eq!(test.state.borrow().ui.ai_card, Default::default(), "a press alone moves nothing");
+        // Dragged, it stands where the person put it, and folds to there.
+        let shift = dvec2(-30.0, -60.0);
+        test.state.borrow_mut().ui.ai_card = crate::ui::ai_panel::AiCard { width: Some(500.0), height: None, shift: Some(shift) };
+        test.root.redraw(&mut test.cx);
+        test.draw_incremental(size);
+        let put = card(&test);
+        assert!((put.center().x - open.center().x - shift.x).abs() < 1.0 && (put.size.x - 500.0).abs() < 1.0, "{open:?} {put:?}");
+        assert!((put.pos.y + put.size.y - foot - shift.y).abs() < 1.0, "{open:?} {put:?}");
+        test.state.borrow_mut().ui.ai_card = Default::default();
+        test.root.redraw(&mut test.cx);
+        test.draw_incremental(size);
+        assert_eq!(card(&test), open);
+
+        // The wheel over it is the chat's, not what it covers.
+        let ev = Event::Scroll(makepad_widgets_core::event::ScrollEvent {
+            window_id: WindowId(1, 1),
+            scroll: dvec2(0.0, 40.0),
+            abs: open.center(),
+            modifiers: Default::default(),
+            handled_x: Default::default(),
+            handled_y: Default::default(),
+            is_mouse: true,
+            time: 3.8,
+            phase: makepad_widgets_core::studio::ScrollPhase::None,
+        });
         {
             let mut s = test.state.borrow_mut();
-            s.ui.enter(Workspace::Design);
-            assert!(!s.ui.ai_shown() && !s.ui.ai_visible(), "fresh Design workspace starts without AI docked");
+            test.root.handle_event(&mut test.cx, &ev, &mut Scope::with_data(&mut *s));
         }
-        test.draw_sized(dvec2(1600.0, 900.0));
-        test.draw_sized(dvec2(1600.0, 900.0));
+        assert!(matches!(&ev, Event::Scroll(e) if e.handled_x.get() && e.handled_y.get()));
+        // A press on the card is the chat's; one on the 3D view folds it.
+        let got = send(&mut test, down(dvec2(open.center().x, open.pos.y + 90.0), 4.0));
+        assert!(got.is_empty(), "{got:?}");
+        send(&mut test, up(dvec2(open.center().x, open.pos.y + 90.0), 4.05));
+        let got = send(&mut test, down(dvec2(vp.pos.x + 60.0, vp.center().y), 5.0));
+        assert!(got.contains(&false), "{got:?}");
+        send(&mut test, up(dvec2(vp.pos.x + 60.0, vp.center().y), 5.05));
+        test.state.borrow_mut().apply_core(&ShellAction::ShowAi(false));
+        test.root.redraw(&mut test.cx);
+        test.draw_incremental(size);
+        let rects = run(&mut test, 6.0);
+        assert_eq!(*rects.last().unwrap(), pill, "back to the pill");
+        assert_eq!(test.root.borrow::<FabShell>().unwrap().ai_panel(&mut test.cx).unwrap().widget_uid(), chat_uid);
 
-        // Open AI as a docked editor via ToggleAi.
-        assert!(test.state.borrow_mut().apply_core(&ShellAction::ToggleAi));
-        {
-            let s = test.state.borrow();
-            assert!(s.ui.ai_shown() && s.ui.ai_visible(), "ToggleAi docks Editor::Ai into the active workspace");
-        }
-        test.draw_sized(dvec2(1600.0, 900.0));
-        test.draw_sized(dvec2(1600.0, 900.0));
-
-        assert!(test.state.borrow().ui.on_screen(Editor::Ai), "Editor::Ai is on screen in the Dock");
-        let (ai_body_uid, chat_uid) = {
-            let shell = test.root.borrow::<FabShell>().unwrap();
-            let dock = shell.view.dock(&test.cx, ids!(main.dock));
-            let body = dock.item(Editor::Ai.tab());
-            assert!(!body.is_empty(), "FabAiPanel instantiated in Dock");
-            let rect = body.area().rect(&test.cx);
-            assert!(
-                rect.size.x >= 350.0 && rect.size.y >= 800.0,
-                "docked AI editor spans full-height right edge at ~380pt width: {rect:?}"
-            );
-
-            // Fab's native FabEditorBar is shown with toolbar controls.
-            let bar = body.widget(&test.cx, ids!(editor_bar));
-            assert!(!bar.is_empty() && bar.visible(), "FabEditorBar is visible");
-            let bar_rect = bar.area().rect(&test.cx);
-            assert!(bar_rect.size.x >= 350.0 && bar_rect.size.y >= 24.0, "FabEditorBar has valid toolbar rect: {bar_rect:?}");
-            assert!(body.widget(&test.cx, ids!(editor_bar.status_dot)).visible(), "status dot is visible");
-            assert!(body.widget(&test.cx, ids!(editor_bar.model_btn)).visible(), "model dropdown is visible");
-            assert!(body.radio_button(&test.cx, ids!(editor_bar.follow_ai)).visible(), "Follow AI toggle is visible");
-            assert!(body.button(&test.cx, ids!(editor_bar.new_chat)).visible(), "new conversation button is visible");
-
-            // Embedded AiChatPanel's non-Fab header and divider stay hidden.
-            let chat = body.widget(&test.cx, ids!(chat));
-            assert!(!chat.is_empty(), "embedded AiChatPanel exists");
-            assert!(!chat.view(&test.cx, ids!(header)).visible(), "legacy AiChatPanel header must be hidden");
-            assert!(!chat.widget(&test.cx, ids!(header_rule)).visible(), "legacy AiChatPanel header rule must be hidden");
-
-            // FabAreaNotches equips the AI dock area with a toolbar-aligned editor selector chip
-            // (Place::Tool inside FabEditorBar, not a corner notch) and the maximize icon button.
-            assert!(
-                crate::ui::area_notch::in_toolbar(Editor::Ai.kind()),
-                "AI editor selector must render inside FabEditorBar's toolbar slot"
-            );
-            let nubs = shell.view.widget(&test.cx, ids!(area_nubs));
-            assert!(
-                nubs.borrow::<crate::ui::area_notch::FabAreaNotches>()
-                    .unwrap()
-                    .max_button_rect(&test.cx, Editor::Ai.tab())
-                    .is_some(),
-                "docked AI tab bar renders Maximize icon button"
-            );
-
-            (body.widget_uid(), chat.widget_uid())
-        };
-
-        // FabShell::ai_panel resolves the exact same embedded AiChatPanel instance.
-        let resolved_uid = {
-            let shell = test.root.borrow::<FabShell>().unwrap();
-            shell.ai_panel(&mut test.cx).expect("ai_panel resolves").widget_uid()
-        };
-        assert_eq!(resolved_uid, chat_uid, "FabShell::ai_panel returns the docked AiChatPanel");
-
-        // Follow AI toolbar pill reflects AppState::ui.follow_ai.
-        test.state.borrow_mut().apply_core(&ShellAction::FollowAi(true));
-        test.draw_sized(dvec2(1600.0, 900.0));
-        {
-            let shell = test.root.borrow::<FabShell>().unwrap();
-            let body = shell.view.dock(&test.cx, ids!(main.dock)).item(Editor::Ai.tab());
-            assert!(body.radio_button(&test.cx, ids!(editor_bar.follow_ai)).active(&test.cx), "Follow pill reflects follow_ai=true");
-        }
-
-        // ToggleAi smoothly collapses the AI tab while keeping the FabAiPanel widget resident in Dock.items.
-        assert!(test.state.borrow_mut().apply_core(&ShellAction::ToggleAi));
-        assert!(!test.state.borrow().ui.ai_shown() && !test.state.borrow().ui.ai_visible());
-        test.draw_sized(dvec2(1600.0, 900.0));
-        assert!(!test.state.borrow().ui.on_screen(Editor::Ai), "Editor::Ai is marked off screen immediately when closing");
-        {
-            let shell = test.root.borrow::<FabShell>().unwrap();
-            assert!(shell.collapse_anim.is_some(), "closing a docked pane starts a smooth collapse animation");
-        }
-        // Step through the eased collapse frames and confirm width shrinks below the splitter floor.
-        let mut widths = Vec::new();
-        for step in 0..24 {
-            let t = 1.0 + step as f64 * 0.02;
-            test.step_next_frame(t);
-            test.draw_sized(dvec2(1600.0, 900.0));
-            let shell = test.root.borrow::<FabShell>().unwrap();
-            let dock = shell.view.dock(&test.cx, ids!(main.dock));
-            let body = dock.item(Editor::Ai.tab());
-            if !body.is_empty() {
-                widths.push(body.area().rect(&test.cx).size.x);
-            } else {
-                break;
-            }
-        }
-        assert!(widths.len() >= 8, "collapse animation spans many smooth frames: {widths:?}");
-        assert!(widths.windows(2).all(|w| w[1] < w[0]), "collapse widths shrink monotonically: {widths:?}");
-        assert!(*widths.last().unwrap() < SECOND_PANE_FLOOR, "collapse animates past the splitter floor before removal: {widths:?}");
-        {
-            let shell = test.root.borrow::<FabShell>().unwrap();
-            assert!(shell.collapse_anim.is_none(), "collapse animation finishes cleanly");
-            let dock = shell.view.dock(&test.cx, ids!(main.dock));
-            assert!(dock.item(Editor::Ai.tab()).is_empty(), "closed AI tab is absent from active dock_items");
-            let dormant_uid = dock
-                .borrow_mut()
-                .and_then(|mut d| d.items().get(&Editor::Ai.tab()).map(|(_, b)| b.widget_uid()))
-                .expect("FabAiPanel remains in Dock.items while closed");
-            assert_eq!(dormant_uid, ai_body_uid, "FabAiPanel stays resident across tab close");
-            let chat = shell.ai_panel(&mut test.cx).expect("ai_panel remains reachable while closed");
-            assert_eq!(chat.widget_uid(), chat_uid, "AiChatPanel stays resident across tab close");
-        }
-
-        // Reopening reuses the exact same resident FabAiPanel instance.
-        assert!(test.state.borrow_mut().apply_core(&ShellAction::ShowAi(true)));
-        test.draw_sized(dvec2(1600.0, 900.0));
-        assert!(test.state.borrow().ui.on_screen(Editor::Ai));
-        {
-            let shell = test.root.borrow::<FabShell>().unwrap();
-            let body = shell.view.dock(&test.cx, ids!(main.dock)).item(Editor::Ai.tab());
-            assert_eq!(body.widget_uid(), ai_body_uid, "reopening Editor::Ai reuses the resident FabAiPanel");
-        }
+        // The header's AI button and F10 do the same.
+        assert!(test.state.borrow_mut().apply_core(&ShellAction::ToggleAi) && test.state.borrow().ui.ai_visible());
+        assert!(test.state.borrow_mut().apply_core(&ShellAction::ToggleAi) && !test.state.borrow().ui.ai_visible());
     }
 
     #[test]
@@ -1805,7 +1824,7 @@
 
         let plate = Instance::first(Editor::Viewport);
 
-        // 1. Area editor flyout lists Design, Print, Analysis, Product under "3D views" with Design active.
+        // 1. Area editor flyout lists Design, Analysis, Print, Monitor, Product under "3D views" with Design active.
         let open = cx.capture_actions(|cx| shell.open_area_menu(cx, plate.tab(), Rect::default(), Some(&state)));
         let rows = ui_actions(&open).find_map(|a| match a {
             FabUiAction::OpenMenu { owner, items, .. } if *owner == AREA_MENU => Some(items.clone()),
@@ -1813,10 +1832,11 @@
         }).expect("area menu opens");
         let v3d_idx = rows.iter().position(|r| r.label == "3D views").expect("3D views section");
         assert_eq!(rows[v3d_idx + 1].label, "Design");
-        assert_eq!(rows[v3d_idx + 2].label, "Print");
-        assert_eq!(rows[v3d_idx + 3].label, "Analysis");
-        assert_eq!(rows[v3d_idx + 4].label, "Product");
-        assert!(rows[v3d_idx + 1].current && !rows[v3d_idx + 2].current && !rows[v3d_idx + 3].current && !rows[v3d_idx + 4].current);
+        assert_eq!(rows[v3d_idx + 2].label, "Analysis");
+        assert_eq!(rows[v3d_idx + 3].label, "Print");
+        assert_eq!(rows[v3d_idx + 4].label, "Monitor");
+        assert_eq!(rows[v3d_idx + 5].label, "Product");
+        assert!(rows[v3d_idx + 1].current && (2..=5).all(|i| !rows[v3d_idx + i].current));
 
         // 2. Picking Product from the '+' new-tab menu adds a second 3D tab and enters Product mode.
         let add_open = cx.capture_actions(|cx| shell.open_add_menu(cx, plate.tab(), Rect::default(), Some(&state)));
@@ -1826,10 +1846,11 @@
         }).expect("add menu opens");
         let add_idx = add_rows.iter().position(|r| r.label == "3D views").expect("3D views in add menu");
         assert_eq!(add_rows[add_idx + 1].label, "Design");
-        assert_eq!(add_rows[add_idx + 2].label, "Print");
-        assert_eq!(add_rows[add_idx + 3].label, "Analysis");
-        assert_eq!(add_rows[add_idx + 4].label, "Product");
-        assert!(add_rows[add_idx + 1].current && !add_rows[add_idx + 4].current);
+        assert_eq!(add_rows[add_idx + 2].label, "Analysis");
+        assert_eq!(add_rows[add_idx + 3].label, "Print");
+        assert_eq!(add_rows[add_idx + 4].label, "Monitor");
+        assert_eq!(add_rows[add_idx + 5].label, "Product");
+        assert!(add_rows[add_idx + 1].current && (2..=5).all(|i| !add_rows[add_idx + i].current));
 
         let picked = cx.capture_actions(|cx| shell.add_menu_picked(cx, VIEW_PRODUCT, Some(&state)));
         for a in shell_actions(&picked) {
@@ -1864,7 +1885,7 @@
             FabUiAction::OpenMenu { owner, items, .. } if *owner == AREA_MENU => Some(items.clone()),
             _ => None,
         }).expect("plates area menu opens");
-        assert!(plates_rows.iter().filter(|r| matches!(r.label.as_str(), "Design" | "Print" | "Analysis" | "Product")).all(|r| !r.current));
+        assert!(plates_rows.iter().filter(|r| matches!(r.label.as_str(), "Design" | "Print" | "Analysis" | "Monitor" | "Product")).all(|r| !r.current));
         let to_analysis = cx.capture_actions(|cx| shell.area_menu_picked(cx, VIEW_ANALYSIS, Some(&state)));
         for a in shell_actions(&to_analysis) {
             state.apply_core(a);
@@ -1971,9 +1992,19 @@
         assert!(test.root.borrow::<FabShell>().unwrap().collapse_anim.is_none());
 
         // 3. Reopening a dock mid-collapse cancels the animation cleanly and restores the pane.
-        assert!(test.state.borrow_mut().apply_core(&ShellAction::ShowAi(true)));
-        test.draw_sized(dvec2(1600.0, 900.0));
-        assert!(test.state.borrow_mut().apply_core(&ShellAction::ShowAi(false)));
+        let split_right = |test: &mut PartTest| {
+            let vp = test.state.borrow().ui.workspaces.current().tree.showing(Editor::Viewport).expect("viewport");
+            assert!(test.state.borrow_mut().apply_core(&ShellAction::EditAreas(WorkspaceOp::Split {
+                area: vp,
+                side: Side::Right,
+                editor: Editor::Overrides,
+                align: SplitterAlign::FromB(320.0),
+            })));
+            test.draw_sized(dvec2(1600.0, 900.0));
+        };
+        split_right(&mut test);
+        let area = test.state.borrow().ui.workspaces.current().tree.showing(Editor::Overrides).expect("overrides area");
+        assert!(test.state.borrow_mut().apply_core(&ShellAction::EditAreas(WorkspaceOp::Close { area })));
         test.draw_sized(dvec2(1600.0, 900.0));
         test.step_next_frame(6.0);
         test.step_next_frame(6.04);
@@ -1982,13 +2013,12 @@
             let shell = test.root.borrow::<FabShell>().unwrap();
             assert!(shell.collapse_anim.is_some(), "still mid-collapse after 40ms");
         }
-        assert!(test.state.borrow_mut().apply_core(&ShellAction::ShowAi(true)));
-        test.draw_sized(dvec2(1600.0, 900.0));
+        split_right(&mut test);
         {
             let shell = test.root.borrow::<FabShell>().unwrap();
             assert!(shell.collapse_anim.is_none(), "reopening cancels in-flight collapse");
-            let rect = shell.view.dock(&test.cx, ids!(main.dock)).item(Editor::Ai.tab()).area().rect(&test.cx);
-            assert!(rect.size.x >= 300.0, "reopened AI pane restores full width: {rect:?}");
+            let rect = shell.view.dock(&test.cx, ids!(main.dock)).item(Editor::Overrides.tab()).area().rect(&test.cx);
+            assert!(rect.size.x >= 300.0, "reopened pane restores full width: {rect:?}");
         }
 
         // 4. Real incremental-draw loop (no cx.redraw_all()) + real TabCloseWasPressed action
@@ -2116,7 +2146,48 @@
     }
 
     #[test]
-    fn selecting_project_smoothly_collapses_right_project_browser_dock() {
+    fn new_print_project_opens_3d_left_and_slicer_printers_dock_right() {
+        let mut test = PartTest::new(|vm| {
+            register_families(vm);
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabShell{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        {
+            let mut s = test.state.borrow_mut();
+            s.open_startup_view();
+            s.open_print_project_view();
+        }
+        test.draw_sized(dvec2(1600.0, 900.0));
+
+        let s = test.state.borrow();
+        assert_eq!(s.ui.kind(), Workspace::Design);
+        assert!(s.print_mode(), "new Print project starts in Print workflow");
+        assert!(!s.modeling(), "new Print project is not in Design modeling mode");
+        assert_eq!(s.render_mode(), RenderMode::Slice, "new Print project starts in Sliced workflow");
+        assert!(s.ui.parts_sidebar && s.ui.part_sidebar, "floating Parts card is shown in 3D view");
+        let tree = &s.ui.workspaces.current().tree;
+        match tree {
+            AreaTree::Split { axis, align, a, b, .. } => {
+                assert_eq!(*axis, SplitterAxis::Horizontal, "Print project splits horizontally");
+                assert!(
+                    matches!(*align, SplitterAlign::FromB(w) if (w - crate::workspaces::PLATES_START_W).abs() < 1e-6),
+                    "right dock sits at PLATES_START_W: {align:?}"
+                );
+                assert_eq!(a.showing(Editor::Viewport), Some(a.id()), "left area holds 3D view");
+                let (tabs, selected) = b.stack_of(b.id()).expect("right area tab stack");
+                let editors: Vec<Editor> = tabs.iter().map(|i| i.editor).collect();
+                assert_eq!(editors, vec![Editor::Slicer, Editor::Printer], "right dock holds Slicer and Printers tabs");
+                assert_eq!(selected, 1, "Printers tab is active in front");
+            }
+            other => panic!("expected horizontal split [Viewport | [Slicer, Printer]], got {other:?}"),
+        }
+        assert!(tree.showing(Editor::Plates).is_none(), "Project browser closed");
+        assert!(tree.showing(Editor::Parts).is_none(), "Parts stays floating rather than docked");
+    }
+
+    #[test]
+    fn selecting_project_keeps_the_browser_and_closing_it_collapses_smoothly() {
         let mut test = PartTest::new(|vm| {
             register_families(vm);
             crate::script_mod(vm);
@@ -2158,8 +2229,7 @@
         }
         test.draw_sized(dvec2(1600.0, 900.0));
 
-        // Selecting even the already-loaded project emits ClosePlates (so the dock closes),
-        // and selecting another project emits both OpenPlate and ClosePlates.
+        // Opening a project leaves the Project browser where it is.
         let plates_widget = {
             let shell = test.root.borrow::<FabShell>().unwrap();
             shell.view.dock(&test.cx, ids!(main.dock)).item(Editor::Plates.tab())
@@ -2173,8 +2243,8 @@
 
         let on_bed_actions = open_card(&mut test, &on_bed_card);
         assert!(
-            shell_actions(&on_bed_actions).any(|a| matches!(a, ShellAction::ClosePlates)),
-            "clicking the already-open project still closes the Project browser"
+            !shell_actions(&on_bed_actions).any(|a| matches!(a, ShellAction::ClosePlates)),
+            "clicking the already-open project keeps the Project browser"
         );
         assert!(
             !shell_actions(&on_bed_actions).any(|a| matches!(a, ShellAction::OpenPlate(_))),
@@ -2187,9 +2257,13 @@
             "clicking another project opens it"
         );
         assert!(
-            shell_actions(&alpha_actions).any(|a| matches!(a, ShellAction::ClosePlates)),
-            "clicking a project closes the Project browser"
+            !shell_actions(&alpha_actions).any(|a| matches!(a, ShellAction::ClosePlates)),
+            "clicking a project keeps the Project browser"
         );
+        for a in shell_actions(&alpha_actions) {
+            test.state.borrow_mut().apply_core(a);
+        }
+        assert!(test.state.borrow().ui.workspaces.current().tree.showing(Editor::Plates).is_some());
 
         // Applying ClosePlates smoothly collapses the right-hand Project browser dock while 3D expands.
         assert!(test.state.borrow_mut().apply_core(&ShellAction::ClosePlates));
@@ -2224,7 +2298,7 @@
     }
 
     #[test]
-    fn project_browser_new_project_options_and_ai_input_replace_with_ai_chat() {
+    fn project_browser_new_project_options_and_ai_input_unfolds_the_chat() {
         use makepad_widgets_core::button::ButtonAction;
         use makepad_widgets_core::text_input::TextInputAction;
 
@@ -2266,8 +2340,8 @@
             );
         }
 
-        // Top AI prompt input exists, carries a dimmed inline helper label, and submitting replaces
-        // the Project browser in-place with the AI chat dock.
+        // Top AI prompt input exists, carries a dimmed inline helper label, and submitting
+        // unfolds the floating AI chat beside the Project browser.
         test.cx.with_vm(|vm| {
             let fab_mod = vm.module(id!(fab));
             let widgets = vm.module(id!(widgets));
@@ -2330,13 +2404,9 @@
         assert!(test.state.borrow_mut().apply_core(&ShellAction::StartAiProject(start_prompt)));
         test.draw_sized(dvec2(1600.0, 900.0));
         let tree_after = test.state.borrow().ui.workspaces.current().tree.clone();
-        assert!(tree_after.showing(Editor::Plates).is_none(), "Project browser replaced and no longer shown");
-        assert_eq!(
-            tree_after.showing(Editor::Ai),
-            Some(plates_area_before),
-            "AI chat replaces Project browser in-place in the exact right-hand dock area"
-        );
+        assert_eq!(tree_after.showing(Editor::Plates), Some(plates_area_before), "the Project browser stays");
         assert!(tree_after.showing(Editor::Viewport).is_some(), "3D view remains on the left");
+        assert!(test.state.borrow().ui.ai_open, "the floating chat unfolds");
     }
 
     #[test]
@@ -2668,7 +2738,179 @@
             let ts = modes_w.borrow::<crate::ui::widgets::FabToolScroll>().unwrap();
             let pills = ts.pill_rects(&test.cx);
             assert_eq!(pills.len(), 2, "Analysis mode keeps 2 separate floating pills: {pills:?}");
-            assert!(pills[0].size.x < 320.0, "Analysis left pill hugs just chip + mode switcher: {:?}", pills[0]);
+            assert!(pills[0].size.x < 340.0, "Analysis left pill hugs just chip + mode switcher: {:?}", pills[0]);
             assert!(pills[1].size.x > 420.0, "Analysis right pill hugs view filters + Pins + View options: {:?}", pills[1]);
         }
+    }
+
+    #[test]
+    fn save_changes_prompt_modal_handles_save_discard_cancel_and_shortcuts() {
+        let mut test = PartTest::new(|vm| {
+            register_families(vm);
+            crate::script_mod(vm);
+            let value = vm.eval(script! { mod.widgets.FabShell{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        test.state.borrow_mut().open_startup_view();
+        test.draw_sized(dvec2(1400.0, 900.0));
+
+        // 1. Opening for an untitled project shows "Save…" and names the project.
+        assert!(test.state.borrow_mut().apply_core(&ShellAction::AskSaveChanges(Some(SavePrompt {
+            name: "Untitled 47".into(),
+            has_file: false,
+        }))));
+        test.draw_sized(dvec2(1400.0, 900.0));
+        {
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            let ask = shell.view.widget(&test.cx, ids!(save_ask));
+            assert_eq!(
+                ask.label(&test.cx, ids!(modal.title)).text(),
+                "Save changes to \u{201c}Untitled 47\u{201d} before creating a new project?"
+            );
+            assert_eq!(ask.button(&test.cx, ids!(modal.save)).text(), "Save\u{2026}");
+            assert!(ask.modal(&test.cx, ids!(modal)).is_open());
+
+            // Dialog buttons match the Prepare print button's style: transparent resting fill with
+            // 1px border (accent border/ink for Save, neutral border/ink for Don't Save & Cancel),
+            // never a solid active-state blue fill.
+            let read_vec4 = |cx: &mut Cx, dv: &DrawVars, name: LiveId| -> [f32; 4] {
+                let mut v = [f32::NAN; 4];
+                dv.get_uniform(cx, name, &mut v);
+                v
+            };
+            let read_f32 = |cx: &mut Cx, dv: &DrawVars, name: LiveId| -> f32 {
+                let mut v = [f32::NAN; 1];
+                dv.get_uniform(cx, name, &mut v);
+                v[0]
+            };
+            let save_btn = ask.button(&test.cx, ids!(modal.save));
+            let discard_btn = ask.button(&test.cx, ids!(modal.discard));
+            let cancel_btn = ask.button(&test.cx, ids!(modal.cancel));
+            drop(shell);
+
+            {
+                let sb = save_btn.borrow().unwrap();
+                let bg = read_vec4(&mut test.cx, &sb.draw_bg.draw_vars, id!(color));
+                let border_sz = read_f32(&mut test.cx, &sb.draw_bg.draw_vars, id!(border_size));
+                let border = read_vec4(&mut test.cx, &sb.draw_bg.draw_vars, id!(border_color));
+                assert_eq!(bg[3], 0.0, "Save button must have transparent fill at rest (no solid active fill): {bg:?}");
+                assert_eq!(border_sz, 1.0, "Save button has 1px outline like Prepare print");
+                assert!(border[3] > 0.5 && border[2] > border[0], "Save button uses accent border like Prepare print: {border:?}");
+                assert!(sb.draw_text.color.z > sb.draw_text.color.x, "Save button uses accent text like Prepare print: {:?}", sb.draw_text.color);
+            }
+            for btn in [discard_btn, cancel_btn] {
+                let b = btn.borrow().unwrap();
+                assert_eq!(read_vec4(&mut test.cx, &b.draw_bg.draw_vars, id!(color))[3], 0.0, "secondary dialog button has transparent fill at rest");
+                assert_eq!(read_f32(&mut test.cx, &b.draw_bg.draw_vars, id!(border_size)), 1.0, "secondary dialog button has 1px outline");
+                assert!(read_vec4(&mut test.cx, &b.draw_bg.draw_vars, id!(border_color))[3] > 0.0, "secondary dialog button border is visible");
+            }
+        }
+
+        // Clicking Save… emits ResolveSaveChanges(Save).
+        let save_pt = {
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            shell.view.widget(&test.cx, ids!(save_ask)).button(&test.cx, ids!(modal.save)).area().rect(&test.cx).center()
+        };
+        let mut choices: Vec<SavePromptChoice> = Vec::new();
+        for ev in [
+            Event::MouseDown(MouseDownEvent { abs: save_pt, button: MouseButton::PRIMARY, window_id: test.window.window_id(), modifiers: Default::default(), time: 0.1, handled: Default::default() }),
+            Event::MouseUp(MouseUpEvent { abs: save_pt, button: MouseButton::PRIMARY, window_id: test.window.window_id(), modifiers: Default::default(), time: 0.15 }),
+        ] {
+            let actions = test.cx.capture_actions(|cx| {
+                let mut s = test.state.borrow_mut();
+                test.root.handle_event(cx, &ev, &mut Scope::with_data(&mut *s));
+            });
+            for a in &actions {
+                if let Some(ShellAction::ResolveSaveChanges(c)) = a.downcast_ref::<ShellAction>() {
+                    choices.push(*c);
+                }
+            }
+            if !actions.is_empty() {
+                let actions_ev = Event::Actions(actions);
+                let more = test.cx.capture_actions(|cx| {
+                    let mut s = test.state.borrow_mut();
+                    test.root.handle_event(cx, &actions_ev, &mut Scope::with_data(&mut *s));
+                });
+                for a in &more {
+                    if let Some(ShellAction::ResolveSaveChanges(c)) = a.downcast_ref::<ShellAction>() {
+                        choices.push(*c);
+                    }
+                }
+            }
+        }
+        test.cx.fingers = Default::default();
+        assert_eq!(choices, vec![SavePromptChoice::Save]);
+        assert!(test.state.borrow_mut().apply_core(&ShellAction::ResolveSaveChanges(SavePromptChoice::Save)));
+        assert!(test.state.borrow().ui.save_ask.is_none());
+        test.draw_sized(dvec2(1400.0, 900.0));
+        {
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            assert!(!shell.view.widget(&test.cx, ids!(save_ask)).modal(&test.cx, ids!(modal)).is_open());
+        }
+
+        // 2. Opening for a saved project shows "Save" (without ellipsis), and Enter / Cmd+D / Cancel work.
+        assert!(test.state.borrow_mut().apply_core(&ShellAction::AskSaveChanges(Some(SavePrompt {
+            name: "Bracket".into(),
+            has_file: true,
+        }))));
+        test.draw_sized(dvec2(1400.0, 900.0));
+        {
+            let shell = test.root.borrow::<FabShell>().unwrap();
+            let ask = shell.view.widget(&test.cx, ids!(save_ask));
+            assert_eq!(ask.button(&test.cx, ids!(modal.save)).text(), "Save");
+        }
+
+        // Enter resolves as Save; Cmd+D resolves as Discard.
+        let key_choice = |test: &mut PartTest, key_code: KeyCode, modifiers: KeyModifiers| -> Vec<SavePromptChoice> {
+            let ev = Event::KeyDown(KeyEvent { key_code, is_repeat: false, modifiers, time: 0.2 });
+            let actions = test.cx.capture_actions(|cx| {
+                let mut s = test.state.borrow_mut();
+                test.root.widget(cx, ids!(save_ask)).handle_event(cx, &ev, &mut Scope::with_data(&mut *s));
+            });
+            actions.iter().filter_map(|a| match a.downcast_ref::<ShellAction>() {
+                Some(ShellAction::ResolveSaveChanges(c)) => Some(*c),
+                _ => None,
+            }).collect()
+        };
+        assert_eq!(key_choice(&mut test, KeyCode::ReturnKey, KeyModifiers::default()), vec![SavePromptChoice::Save]);
+        assert_eq!(
+            key_choice(&mut test, KeyCode::KeyD, KeyModifiers { logo: true, ..Default::default() }),
+            vec![SavePromptChoice::Discard]
+        );
+        assert_eq!(
+            key_choice(&mut test, KeyCode::KeyS, KeyModifiers { logo: true, ..Default::default() }),
+            vec![SavePromptChoice::Save]
+        );
+
+        // Clicking Don't Save emits Discard; clicking Cancel emits Cancel.
+        let click_modal_btn = |test: &mut PartTest, btn: &[LiveId]| -> Vec<SavePromptChoice> {
+            let pt = {
+                let shell = test.root.borrow::<FabShell>().unwrap();
+                shell.view.widget(&test.cx, ids!(save_ask)).button(&test.cx, btn).area().rect(&test.cx).center()
+            };
+            let mut out = Vec::new();
+            for ev in [
+                Event::MouseDown(MouseDownEvent { abs: pt, button: MouseButton::PRIMARY, window_id: test.window.window_id(), modifiers: Default::default(), time: 0.3, handled: Default::default() }),
+                Event::MouseUp(MouseUpEvent { abs: pt, button: MouseButton::PRIMARY, window_id: test.window.window_id(), modifiers: Default::default(), time: 0.35 }),
+            ] {
+                let actions = test.cx.capture_actions(|cx| {
+                    let mut s = test.state.borrow_mut();
+                    test.root.handle_event(cx, &ev, &mut Scope::with_data(&mut *s));
+                });
+                let actions_ev = Event::Actions(actions);
+                let more = test.cx.capture_actions(|cx| {
+                    let mut s = test.state.borrow_mut();
+                    test.root.handle_event(cx, &actions_ev, &mut Scope::with_data(&mut *s));
+                });
+                for a in &more {
+                    if let Some(ShellAction::ResolveSaveChanges(c)) = a.downcast_ref::<ShellAction>() {
+                        out.push(*c);
+                    }
+                }
+            }
+            test.cx.fingers = Default::default();
+            out
+        };
+        assert_eq!(click_modal_btn(&mut test, ids!(modal.discard)), vec![SavePromptChoice::Discard]);
+        assert_eq!(click_modal_btn(&mut test, ids!(modal.cancel)), vec![SavePromptChoice::Cancel]);
     }

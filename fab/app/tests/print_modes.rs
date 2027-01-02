@@ -11,7 +11,7 @@ use fab::ui::print_settings::control_name;
 use fab_plate::{print_setting, PrintSetting, SettingKind, PRINT_SETTINGS};
 use makepad_script::syntax::{self, Kind, Node};
 use makepad_strict_json::Value;
-use makepad_test::{run_with_config, KeyCode, Role, Selector, States, TestApp, TestConfig};
+use makepad_test::{run_with_config, Role, Selector, States, TestApp, TestConfig};
 use std::time::Duration;
 
 fn remote(app: &TestApp, args: &[String]) -> Result<Vec<String>, String> {
@@ -317,23 +317,16 @@ fn slicer_rows_commit_to_the_project_and_undo() {
         wait_until(&app, "the common pattern in the project", || setting(&project(&app), "Global box", pattern.key).as_deref() == Some("lightning"));
 
         let before = project(&app);
-        let combo = Selector::role(Role::ComboBox).name(control_name(pattern));
-        app.locator(combo.clone()).expand();
-        let noted = app.locator(Selector::role(Role::MenuItem).name("Lightning: least plastic, only holds up the top")).wait_visible().snapshot().bounds;
-        let field = app.locator(combo.clone()).snapshot().bounds;
-        assert!(noted.w > field.w, "the short list's notes are cut to the field: its menu is {} wide, the field {}", noted.w, field.w);
-        assert!(!app.widget_snapshot().nodes().iter().any(|n| n.visible() && n.role == Role::MenuItem && n.name == "Honeycomb"), "Honeycomb belongs under More");
-        app.locator(combo.clone()).select_option("More patterns…");
-        app.locator(Selector::role(Role::MenuItem).name("Honeycomb")).wait_visible();
-        assert_eq!(app.locator(combo.clone()).snapshot().value, "Lightning", "More keeps the current selection");
-        app.locator(combo.clone()).press_key(KeyCode::Escape);
-        assert_eq!(project(&app), before, "dismissing More keeps the project");
+        let group = Selector::role(Role::RadioGroup).name(control_name(pattern));
+        app.locator(group.clone()).wait_visible();
+        assert_eq!(app.locator(group.clone()).snapshot().value, "Lightning", "visual browser shows active pattern");
+        app.locator(Selector::role(Role::Radio).name("Infill Pattern Honeycomb")).wait_visible();
+        assert_eq!(project(&app), before, "browsing patterns keeps the project");
 
         set(&app, pattern, "honeycomb");
         wait_until(&app, "the full-list pattern in the project", || setting(&project(&app), "Global box", pattern.key).as_deref() == Some("honeycomb"));
-        wait_until(&app, "Honeycomb selected on the closed pattern dropdown", || {
-            let face = app.locator(combo.clone()).snapshot();
-            face.states.contains(States::COLLAPSED) && face.value == "Honeycomb"
+        wait_until(&app, "Honeycomb selected in the visual pattern browser", || {
+            app.locator(group.clone()).snapshot().value == "Honeycomb"
         });
 
         println!("[print-modes] multi");

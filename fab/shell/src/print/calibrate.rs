@@ -3,7 +3,7 @@
 //! each a section of its own that folds ([`FabCalibrateSteps`]). A step's section holds all of
 //! it: what it feeds, Make test part (the app slices the part and shows it in the Slice render
 //! mode), then that part's check and the answer to save, and Clear result once done. Printing
-//! the part is the Print button's and its confirm, never this. The app fills the state; the
+//! the part is Prepare print's and its confirm, never this. The app fills the state; the
 //! steps only show it and send [`CalibrateAction`]s.
 
 use makepad_widgets_core::tip::TipWidgetRefExt;

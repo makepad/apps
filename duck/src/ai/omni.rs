@@ -1,22 +1,30 @@
 //! Elvis's end of a full-duplex voice session. Only an explicit tool call can open a planner chat.
 
 use super::{all_tools, start_chat, Act, Brain, Chat, ChatEvent, Now, Part, Reply, ToolImage, ToolSpec, UiCmd, Voice, WakeHook, Who, PICTURE};
-use std::sync::Arc;
+use makepad_ai_hub::omni::{OmniEvent as HubEvent, OmniVoiceConfig, OmniVoiceSession};
+use makepad_strict_json::{parse_depth, Value, TOOL_JSON_DEPTH};
+use std::collections::VecDeque;
+use std::path::Path;
+use std::sync::{mpsc::TrySendError, Arc};
 
 pub const SYSTEM_PROMPT: &str = "You are Elvis, a curious little robot duck talking with children. \
-Listen silently when people talk to one another. When addressed, answer warmly in a few simple words. \
-Use your tools for the actions you are asked to take. For a difficult question or a projector or room plan, \
-acknowledge it briefly and call ask_deep_brain with just the question. Keep listening while it works. \
+You must hear someone call you by your name Elvis in their question before you may speak or use a tool. \
+If you did not hear your name, stay silent and listen. When addressed, give a short, warm answer in a few words. \
+Answer everyday questions and facts directly without tools. Use tools only for requested actions. \
+Call ask_deep_brain only for complex reasoning, a close look, a projector show or a room plan. \
+Briefly acknowledge that request and keep listening while it works. \
 If interrupted, yield the floor. If the person changes their mind, cancel the pending question.";
 
 /// A closed tool call and decoded arguments, in worker delivery order. The worker assigns call IDs.
 /// Utterance IDs increase within a session so a delayed packet can be discarded after barge-in.
 pub enum OmniEvent {
+    Ready,
     SilentUnitDropped,
     SilentWindowEvicted,
     AudioChunk24k { utterance_id: u64, pcm: Arc<[f32]> },
     ToolCall { call_id: String, name: String, args: Vec<(String, String)> },
     BargeIn { utterance_id: u64 },
+    Warning(String),
     Failed(String),
 }
 
@@ -53,6 +61,178 @@ pub fn tools() -> Vec<ToolSpec> {
     tools.push(ToolSpec::new("cancel_deep_brain", "Cancel the outstanding deep question when the person changes their mind.",
         r#"{"type":"object","properties":{},"additionalProperties":false}"#));
     tools
+}
+
+/// OpenAI function definitions for the non-spoken slot. Parameters are already JSON schemas.
+pub fn tools_json() -> String {
+    let mut json = String::from("[");
+    for (i, tool) in tools().into_iter().enumerate() {
+        if i != 0 { json.push(','); }
+        json.push_str(r#"{"type":"function","function":{"name":"#);
+        Value::Str(tool.name).write_into(&mut json);
+        json.push_str(r#","description":"#);
+        Value::Str(tool.description).write_into(&mut json);
+        json.push_str(r#","parameters":"#);
+        json.push_str(&tool.parameters);
+        json.push_str("}}");
+    }
+    json.push(']');
+    json
+}
+
+pub fn voice_config(weights: &Path) -> Result<OmniVoiceConfig, String> {
+    let mut config = OmniVoiceConfig::from_cache(weights, "minicpm-o-5.5-q4")?;
+    config.task = SYSTEM_PROMPT.into();
+    config.tools_json = tools_json();
+    config.early_flush = true;
+    config.barge_rms = Some(0.035);
+    config.speak_threshold = 0.93;
+    Ok(config)
+}
+
+fn arguments(json: &str) -> Result<Vec<(String, String)>, &'static str> {
+    let Value::Obj(fields) = parse_depth(json.as_bytes(), TOOL_JSON_DEPTH)? else {
+        return Err("Expected a JSON object for the voice tool arguments.");
+    };
+    Ok(fields.into_iter().map(|(key, value)| {
+        let text = match value {
+            Value::Str(text) => text,
+            other => other.to_json(),
+        };
+        (key, text)
+    }).collect())
+}
+
+const CONTROL_BATCH: usize = OmniVoiceSession::POLL_CAPACITY;
+
+struct HubOutput {
+    controls: Vec<HubEvent>,
+    pcm: Box<[f32]>,
+    room: usize,
+    pending: VecDeque<(u64, String)>,
+    failure: Option<String>,
+}
+
+impl HubOutput {
+    fn new() -> Self {
+        Self {
+            controls: Vec::with_capacity(CONTROL_BATCH),
+            pcm: vec![0.; super::Mouth::PLAYOUT].into_boxed_slice(),
+            room: 0, pending: VecDeque::with_capacity(CONTROL_BATCH), failure: None,
+        }
+    }
+
+    fn queue(&mut self, call_id: &str, answer: &str) {
+        match call_id.parse() {
+            Ok(id) if self.pending.len() < CONTROL_BATCH => self.pending.push_back((id, answer.into())),
+            Ok(_) => self.failure = Some(format!("Omni Voice stopped accepting tool replies at call {call_id}.")),
+            Err(_) => self.failure = Some(format!("Invalid Omni Voice call ID {call_id}.")),
+        }
+    }
+
+    fn flush(&mut self, mut send: impl FnMut(u64, String) -> Result<(), TrySendError<String>>) {
+        while let Some((id, text)) = self.pending.pop_front() {
+            match send(id, text) {
+                Ok(()) => {}
+                Err(TrySendError::Full(text)) => {
+                    self.pending.push_front((id, text));
+                    break;
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    self.failure = Some(format!("Omni Voice disconnected before accepting reply {id}."));
+                    break;
+                }
+            }
+        }
+    }
+
+    fn drain_controls(&mut self, out: &mut Vec<OmniEvent>) {
+        for control in self.controls.drain(..) {
+            out.push(match control {
+                HubEvent::Ready => OmniEvent::Ready,
+                HubEvent::SilentUnitDropped => OmniEvent::SilentUnitDropped,
+                HubEvent::SilentWindowEvicted => OmniEvent::SilentWindowEvicted,
+                HubEvent::SpeechStarted { .. } | HubEvent::SpeechEnded { .. } => continue,
+                HubEvent::BargeIn { utterance_id } => {
+                    // The worker has cancelled all outstanding calls from the previous generation.
+                    self.pending.clear();
+                    OmniEvent::BargeIn { utterance_id }
+                }
+                HubEvent::ToolCall { call_id, name, arguments: json } => match arguments(&json) {
+                    Ok(args) => OmniEvent::ToolCall { call_id: call_id.to_string(), name, args },
+                    Err(why) => OmniEvent::Failed(format!("Invalid arguments for {name}: {why}")),
+                },
+                HubEvent::Warning(why) => OmniEvent::Warning(why),
+                HubEvent::Error(why) => OmniEvent::Failed(why),
+            });
+        }
+        if let Some(why) = self.failure.take() {
+            out.push(OmniEvent::Failed(why));
+        }
+    }
+
+    fn drain(&mut self, out: &mut Vec<OmniEvent>, mut read: impl FnMut(&mut [f32]) -> (u64, usize)) {
+        self.drain_controls(out);
+        let mut room = self.room;
+        self.room = 0;
+        // A short final packet may have a different utterance queued behind it.
+        // Leave that packet in the ring if the event scratch has filled up.
+        while room != 0 && (out.is_empty() || out.len() < out.capacity()) {
+            let limit = room.min(self.pcm.len());
+            let (utterance_id, n) = read(&mut self.pcm[..limit]);
+            if n == 0 { break }
+            out.push(OmniEvent::AudioChunk24k { utterance_id, pcm: Arc::from(&self.pcm[..n]) });
+            room -= n;
+        }
+    }
+}
+
+/// The UI owns only the nonblocking session handle and its reusable exchange buffers.
+pub struct HubOmniTransport {
+    session: OmniVoiceSession,
+    output: HubOutput,
+}
+
+impl HubOmniTransport {
+    pub fn new(wake: WakeHook) -> Result<Self, String> {
+        let mut config = voice_config(&makepad_ai_hub::home::weights_path())?;
+        config.wake = Some(wake);
+        Ok(Self { session: OmniVoiceSession::preferred(config)?, output: HubOutput::new() })
+    }
+
+    fn flush_replies(&mut self) {
+        self.output.flush(|id, answer| self.session.push_tool_result(id, answer));
+    }
+}
+
+impl OmniTransport for HubOmniTransport {
+    fn push_mic_pcm(&mut self, samples: &[f32]) -> usize {
+        self.session.push_pcm(samples)
+    }
+
+    fn set_playout_room(&mut self, samples: usize) {
+        self.output.room = samples;
+    }
+
+    fn poll(&mut self, events: &mut Vec<OmniEvent>) {
+        self.session.poll(&mut self.output.controls);
+        self.output.drain(events, |out| self.session.pop_pcm_tagged(out));
+        self.flush_replies();
+    }
+
+    fn push_tool_result(&mut self, call_id: &str, answer: &str) {
+        self.output.queue(call_id, answer);
+        if self.output.pending.len() == 1 {
+            self.flush_replies();
+        }
+    }
+
+    fn reset(&mut self) {
+        self.output.pending.clear();
+        self.output.controls.clear();
+        self.output.room = 0;
+        self.output.failure = self.session.reset(SYSTEM_PROMPT.into(), tools_json()).err();
+    }
 }
 
 /// A runner completion belongs to the voice call or to one ordered tool batch of a particular deep turn.
@@ -105,6 +285,10 @@ impl Default for OmniBridge {
 impl OmniBridge {
     pub(super) fn attach(&mut self, transport: Option<Box<dyn OmniTransport>>) {
         self.reset();
+        if transport.is_some() {
+            self.events.reserve(CONTROL_BATCH + 1);
+            self.mic.reserve(super::voice::CAPTURE_SAMPLES);
+        }
         self.transport = transport;
     }
 
@@ -274,7 +458,7 @@ impl Brain {
         self.omni.events.reverse();
         while let Some(event) = self.omni.events.pop() {
             match event {
-                OmniEvent::SilentUnitDropped | OmniEvent::SilentWindowEvicted => {}
+                OmniEvent::Ready | OmniEvent::SilentUnitDropped | OmniEvent::SilentWindowEvicted => {}
                 OmniEvent::AudioChunk24k { utterance_id, pcm } => {
                     if self.speaks && self.omni.hushed_through.is_none_or(|id| utterance_id > id) {
                         self.mouth.push_raw_pcm_24k(&pcm);
@@ -298,7 +482,9 @@ impl Brain {
                     tool if direct_tool(tool) => self.run_omni_tool(ToolOwner::Voice(call_id), tool, &args, now),
                     _ => self.omni.result(&call_id, "Unknown voice tool."),
                 },
+                OmniEvent::Warning(why) => self.log.add(Who::Note, why),
                 OmniEvent::Failed(why) => {
+                    self.notice = Some(format!("Elvis is using local voice. {why}"));
                     self.log.add(Who::Note, why);
                     self.attach_omni(None, Some(voice));
                     return false;
@@ -360,6 +546,84 @@ mod tests {
     use crate::types::{DuckSnapshot, DuckSource};
     use crate::world::{World, WorldSnapshot};
     use std::{cell::{Cell, RefCell}, rc::Rc, time::Instant};
+
+    #[test]
+    fn hub_gets_the_full_voice_tool_set_and_typed_arguments() {
+        let config = voice_config(Path::new("weights")).unwrap();
+        assert_eq!(config.task, SYSTEM_PROMPT);
+        assert!(config.early_flush);
+        assert_eq!(config.barge_rms, Some(0.035));
+        let json = parse_depth(config.tools_json.as_bytes(), TOOL_JSON_DEPTH).unwrap();
+        let definitions = json.as_arr().unwrap();
+        let specs = tools();
+        assert_eq!(definitions.len(), specs.len());
+        for (def, spec) in definitions.iter().zip(specs) {
+            assert_eq!(def.get("type").and_then(Value::as_str), Some("function"));
+            let function = def.get("function").unwrap();
+            assert_eq!(function.get("name").and_then(Value::as_str), Some(spec.name.as_str()));
+            assert_eq!(function.get("description").and_then(Value::as_str), Some(spec.description.as_str()));
+            assert_eq!(function.get("parameters"), Some(&parse_depth(spec.parameters.as_bytes(), TOOL_JSON_DEPTH).unwrap()));
+        }
+        assert_eq!(arguments(r#"{"query":"What is \"blue\"?","needs_vision":true,"needs_room_map":false,"r":42,"yaw":-0.25}"#).unwrap(), [
+            ("query".into(), "What is \"blue\"?".into()), ("needs_vision".into(), "true".into()),
+            ("needs_room_map".into(), "false".into()), ("r".into(), "42".into()), ("yaw".into(), "-0.25".into()),
+        ]);
+        assert!(arguments("[]").is_err());
+        assert!(arguments(r#"{"r":1,"r":2}"#).is_err());
+    }
+
+    #[test]
+    fn zero_playout_room_delivers_controls_and_cancels_stale_replies() {
+        let mut output = HubOutput::new();
+        let mut events = Vec::with_capacity(CONTROL_BATCH + 1);
+        output.queue("1", "Too late.");
+        output.controls.extend([
+            HubEvent::BargeIn { utterance_id: 7 }, HubEvent::SilentUnitDropped, HubEvent::SilentWindowEvicted,
+            HubEvent::ToolCall { call_id: 2, name: "dance_party".into(), arguments: "{}".into() },
+            HubEvent::Error("Disconnected.".into()),
+        ]);
+        output.drain(&mut events, |_| panic!("no playout credit"));
+        assert!(output.pending.is_empty());
+        assert!(matches!(events.as_slice(), [
+            OmniEvent::BargeIn { utterance_id: 7 }, OmniEvent::SilentUnitDropped, OmniEvent::SilentWindowEvicted,
+            OmniEvent::ToolCall { call_id, name, args }, OmniEvent::Failed(why),
+        ] if call_id == "2" && name == "dance_party" && args.is_empty() && why == "Disconnected."));
+        events.clear();
+        output.room = 3;
+        output.drain(&mut events, |pcm| {
+            assert_eq!(pcm.len(), 3);
+            pcm.fill(0.25);
+            (8, pcm.len())
+        });
+        assert!(matches!(events.as_slice(), [OmniEvent::AudioChunk24k { utterance_id: 8, pcm }] if **pcm == [0.25; 3]));
+        events.clear();
+        assert_eq!(measured(|| {
+            output.controls.push(HubEvent::SilentUnitDropped);
+            output.drain(&mut events, |_| panic!("credit cannot carry to the next tick"));
+        }), 0);
+    }
+
+    #[test]
+    fn full_tool_mailbox_retries_owned_replies_in_order() {
+        let mut output = HubOutput::new();
+        output.queue("11", "First");
+        output.queue("12", "Second");
+        let mut sent = Vec::with_capacity(2);
+        assert_eq!(measured(|| {
+            output.flush(|id, text| {
+                assert_eq!(id, 11);
+                Err(TrySendError::Full(text))
+            });
+            output.flush(|id, text| { sent.push((id, text)); Ok(()) });
+        }), 0);
+        assert_eq!(sent, [(11, "First".into()), (12, "Second".into())]);
+        assert!(output.pending.is_empty());
+        output.queue("13", "Last");
+        output.flush(|_, text| Err(TrySendError::Disconnected(text)));
+        let mut events = Vec::new();
+        output.drain(&mut events, |_| unreachable!());
+        assert!(matches!(events.as_slice(), [OmniEvent::Failed(why)] if why.contains("13")));
+    }
 
     #[derive(Default)]
     struct Worker {
@@ -456,6 +720,28 @@ mod tests {
             assert_eq!(self.starts.get(), 0);
             assert!(self.deep.told().is_empty() && self.quick.told().is_empty());
         }
+    }
+
+    #[test]
+    fn hub_call_reaches_the_planner_and_returns_to_the_same_voice_call() {
+        let mut elvis = Elvis::new();
+        let mut output = HubOutput::new();
+        output.controls.push(HubEvent::ToolCall {
+            call_id: 42, name: "ask_deep_brain".into(),
+            arguments: r#"{"query":"How do wings work?","needs_vision":false}"#.into(),
+        });
+        output.room = 320;
+        output.drain(&mut elvis.worker.0.borrow_mut().events, |pcm| {
+            pcm.fill(0.5);
+            (1, pcm.len())
+        });
+        elvis.tick(1.);
+        assert_eq!(elvis.deep.told(), [Told::Ask("How do wings work?".into())]);
+        assert_eq!(elvis.brain.mouth.for_robot, [16383; 320]);
+        elvis.deep.says([ChatEvent::Delta("Wings push air down.".into()), done(0)]);
+        elvis.tick(1.02);
+        assert_eq!(elvis.worker.0.borrow().results, [("42".into(), "Wings push air down.".into())]);
+        assert!(elvis.quick.told().is_empty());
     }
 
     #[test]
@@ -584,6 +870,7 @@ mod tests {
         elvis.worker.emit(OmniEvent::Failed("Voice session closed.".into()));
         elvis.tick(1.04);
         assert!(!elvis.brain.omni_active());
+        assert_eq!(elvis.brain.notice.as_deref(), Some("Elvis is using local voice. Voice session closed."));
         assert_eq!(elvis.brain.mind.borrow().mode(), super::super::MindMode::LocalFast);
         elvis.brain.ask_at(1.06, "What color is the moon?", false, Some(&mut elvis.voice));
         assert!(elvis.quick.told().iter().any(|told| matches!(told, Told::Ask(q) if q.contains("moon"))));

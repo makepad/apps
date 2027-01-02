@@ -495,7 +495,7 @@ pub struct Brain {
     pub speaks: bool,
     was_stopped: bool,
     /// Something that the operator should read on the screen, until it was shown.
-    pub notice: Option<&'static str>,
+    pub notice: Option<String>,
     /// The duck that the turn is for: which one, whether a robot is there, and its session.
     duck: (DuckSource, bool, u32),
     pub wake: WakeHook,
@@ -552,8 +552,12 @@ impl Default for Brain {
 }
 
 impl Brain {
-    fn omni_active(&self) -> bool {
-        self.mind.borrow().mode() == MindMode::OmniDuplex && self.omni.attached()
+    pub(super) fn omni_attached(&self) -> bool {
+        self.omni.attached()
+    }
+
+    pub(super) fn omni_active(&self) -> bool {
+        self.mind.borrow().mode() == MindMode::OmniDuplex && self.omni_attached()
     }
 
     pub(super) fn attach_omni(&mut self, transport: Option<Box<dyn omni::OmniTransport>>, voice: Option<&mut Voice>) {
@@ -660,8 +664,8 @@ impl Brain {
 
     /// The operator chooses who thinks for the duck. What one mind had begun the other does not go on with.
     pub fn choose_mind(&mut self, mode: MindMode, at: f64, voice: Option<&mut Voice>) {
-        let mode = if mode == MindMode::OmniDuplex && !self.omni.attached() {
-            self.notice = Some("Omni Voice is unavailable. Elvis is using local voice.");
+        let mode = if mode == MindMode::OmniDuplex && !self.omni_attached() {
+            self.notice = Some("Omni Voice is unavailable. Elvis is using local voice.".into());
             MindMode::LocalFast
         } else {
             mode
@@ -1340,7 +1344,7 @@ impl Brain {
     fn direct(&mut self, now: &Now, voice: &Voice) {
         if let Some(why) = self.companion.gave_up.take() {
             self.log.add(Who::Note, why);
-            self.notice = Some(why);
+            self.notice = Some(why.into());
         }
         if !self.companion.is_animated() {
             return self.director.end();

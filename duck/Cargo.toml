@@ -12,9 +12,8 @@ makepad-widgets = { path = "../../../widgets", default-features = false, feature
 makepad-video = { package = "makepad-platform-video", path = "../../../platform/video" }
 makepad-lock-free = { path = "../../../libs/lock_free" }
 fab-microduck = { path = "../fab/microduck" }
-# Client side only: the chat and vision models run on a hub. But for `stt`, the small model that hears the
-# duck's name, and `tts`, its voice: they run here, where nothing is quicker and no name leaves the machine.
-makepad-ai-hub = { path = "../../../libs/ai/hub", default-features = false, features = ["speech", "stt", "tts"] }
+# Chat and vision run on the hub. Both local speech and full-duplex Omni Voice run in this process.
+makepad-ai-hub = { path = "../../../libs/ai/hub", default-features = false, features = ["speech", "stt", "tts", "omni-token2wav"] }
 # An agent may be let in to think for the duck: its requests come as tools of a service.
 makepad-ai-services = { path = "../../../libs/ai/services" }
 # Who is who: faces and voices are only ever compared in this process.

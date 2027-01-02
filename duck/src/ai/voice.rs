@@ -686,7 +686,7 @@ impl Mouth {
         }
     }
 
-    const PLAYOUT: usize = SPEECH_RATE as usize / 5;
+    pub(super) const PLAYOUT: usize = SPEECH_RATE as usize / 5;
 
     /// Keep a fifth of a second ahead at the physical sink. The transport retains excess
     /// output and can deliver an interruption even when this credit is exhausted.
@@ -932,7 +932,8 @@ pub enum Mic {
 }
 
 /// Four seconds: a screen that stands still for a moment loses nothing.
-type MicRing = PcmSpscRing<65536>;
+pub(super) const CAPTURE_SAMPLES: usize = 65_536;
+type MicRing = PcmSpscRing<CAPTURE_SAMPLES>;
 
 /// Which microphone heard it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1071,11 +1072,8 @@ struct OmniMic {
 }
 
 impl OmniMic {
-    /// Four seconds, the same capture window as the hardware microphone.
-    const SAMPLES: usize = 65_536;
-
     fn new() -> Self {
-        Self { aec: NlmsAec::default(), block: [0.; BLOCK], side: [0.; BLOCK], voice_active: false, fill: 0, clean: VecDeque::with_capacity(Self::SAMPLES), overrun: false }
+        Self { aec: NlmsAec::default(), block: [0.; BLOCK], side: [0.; BLOCK], voice_active: false, fill: 0, clean: VecDeque::with_capacity(CAPTURE_SAMPLES), overrun: false }
     }
 
     fn reset(&mut self) {
@@ -1087,7 +1085,7 @@ impl OmniMic {
     }
 
     fn keep_block(&mut self) {
-        if self.clean.len() + BLOCK > Self::SAMPLES {
+        if self.clean.len() + BLOCK > CAPTURE_SAMPLES {
             if !self.overrun {
                 log!("duck: microphone backlog exceeded its capture window");
                 self.overrun = true;

@@ -46,6 +46,9 @@ script_mod! {
                 a11y: {role: "toolbar" label: "Mechanics actions"}
                 // Leftmost mode switch (shared with FabStage's toolbar), followed by a vertical rule.
                 mode_group := mod.widgets.FabViewportModeGroup{}
+                FabTip{ text: "Prepare print: check the sliced plate and choose how it prints (nothing is sent until Start print)"
+                    prepare_print := mod.widgets.FabPreparePrint{ margin: Inset{left: 5} }
+                }
                 mode_rule := Rule{}
                 run_parts := Run{
                     FabTip{ text: "Drop: let the selected parts fall onto the plate (all parts when none is selected)"

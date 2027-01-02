@@ -541,6 +541,14 @@ pub fn edits(c: &Compiled, ev: &Evaluated, action: &PartAction) -> Result<Vec<Ch
             out
         }
         PartAction::SetPrintSetting { objects, key, value } => objects.iter().flat_map(|object| place(object, PlaceArg::Setting { key: key.clone(), value: value.clone() })).collect(),
+        PartAction::ApplyPrintSettings { objects, settings } => {
+            let clean: Vec<(String, String)> = settings
+                .iter()
+                .filter(|(k, _)| fab_plate::print_setting(k).is_some_and(|s| !matches!(s.scope, fab_plate::SettingScope::Plate(_))))
+                .filter_map(|(k, v)| fab_plate::checked_value(k, v).ok().map(|checked| (k.clone(), checked)))
+                .collect();
+            objects.iter().flat_map(|object| place(object, PlaceArg::Settings(clean.clone()))).collect()
+        }
         PartAction::DeleteTree { object, tips } => place(object, PlaceArg::NoTree(tips.clone())),
         PartAction::ClearPrintSettings { objects } => objects.iter().flat_map(|object| place(object, PlaceArg::Settings(Vec::new()))).collect(),
         PartAction::CopyPrintSettings { from, to } => {
@@ -552,6 +560,21 @@ pub fn edits(c: &Compiled, ev: &Evaluated, action: &PartAction) -> Result<Vec<Ch
             Some(value) => vec![Change::PlateSettings { set: vec![(key.clone(), value.clone())], reset: Vec::new() }],
             None => vec![Change::PlateSettings { set: Vec::new(), reset: vec![key.clone()] }],
         },
+        PartAction::ApplyPlateSettings { settings } => {
+            let set: Vec<(String, String)> = settings
+                .iter()
+                .filter(|(k, _)| fab_plate::print_setting(k).is_some())
+                .filter_map(|(k, v)| fab_plate::checked_value(k, v).ok().map(|checked| (k.clone(), checked)))
+                .collect();
+            let reset: Vec<String> = ev
+                .plate
+                .settings
+                .iter()
+                .map(|(k, _)| k.clone())
+                .filter(|k| !set.iter().any(|(sk, _)| sk == k))
+                .collect();
+            vec![Change::PlateSettings { set, reset }]
+        }
         PartAction::ClearPlateSettings => vec![Change::PlateSettings { set: Vec::new(), reset: ev.plate.settings.iter().map(|(k, _)| k.clone()).collect() }],
         PartAction::SetArrangeGap(gap) => vec![Change::ArrangeGap(Some(*gap))],
         // Every object back to its slot in the plate's arrangement, seated on the bed.
@@ -3556,5 +3579,81 @@ mod tests {
         assert_eq!(after.splines[0].name, "s1");
         assert_eq!(after.splines[0].points.len(), 7, "joined bridge points must be preserved, not overwritten");
         assert!(after.spline("s2").is_none(), "s2 must be removed atomically");
+    }
+
+    #[test]
+    fn apply_plate_and_print_settings_are_atomic_and_undoable() {
+        let (mut m, mut eval, c0, ev0) = model(
+            "let body = m.box({size: [20mm 12mm 20mm]})\nlet lid = m.box({size: [20mm 4mm 20mm] at: [30mm 0 0]})\nobject(body)\nobject(lid)\n",
+        );
+
+        // 1. ApplyPlateSettings sets new global settings in one undoable batch.
+        let ch1 = edits(
+            &c0,
+            &ev0,
+            &PartAction::ApplyPlateSettings {
+                settings: vec![
+                    ("layer_height".into(), "0.12".into()),
+                    ("wall_loops".into(), "4".into()),
+                    ("sparse_infill_density".into(), "35%".into()),
+                ],
+            },
+        )
+        .unwrap();
+        let (_, upd1) = m.apply(&mut eval, "preset-global", m.head(), &ch1, None).unwrap();
+        let (c1, ev1) = upd1.unwrap();
+        assert!(ev1.plate.settings.contains(&("layer_height".into(), "0.12".into())));
+        assert!(ev1.plate.settings.contains(&("wall_loops".into(), "4".into())));
+        assert!(ev1.plate.settings.contains(&("sparse_infill_density".into(), "35%".into())));
+
+        // 2. A second ApplyPlateSettings replaces previous overrides and resets stale keys atomically.
+        let ch2 = edits(
+            &c1,
+            &ev1,
+            &PartAction::ApplyPlateSettings {
+                settings: vec![
+                    ("layer_height".into(), "0.28".into()),
+                    ("sparse_infill_pattern".into(), "zig-zag".into()),
+                ],
+            },
+        )
+        .unwrap();
+        let (_, upd2) = m.apply(&mut eval, "preset-draft", m.head(), &ch2, None).unwrap();
+        let (c2, ev2) = upd2.unwrap();
+        assert!(ev2.plate.settings.contains(&("layer_height".into(), "0.28".into())));
+        assert!(ev2.plate.settings.contains(&("sparse_infill_pattern".into(), "zig-zag".into())));
+        assert!(!ev2.plate.settings.iter().any(|(k, _)| k == "wall_loops"), "stale global wall_loops reset");
+        assert!(!ev2.plate.settings.iter().any(|(k, _)| k == "sparse_infill_density"), "stale global density reset");
+
+        // 3. ApplyPrintSettings applies to multiple parts atomically and strips plate-only keys.
+        let ch3 = edits(
+            &c2,
+            &ev2,
+            &PartAction::ApplyPrintSettings {
+                objects: vec!["bracket/body".into(), "bracket/lid".into()],
+                settings: vec![
+                    ("wall_loops".into(), "5".into()),
+                    ("sparse_infill_density".into(), "60%".into()),
+                    ("enable_prime_tower".into(), "1".into()),
+                ],
+            },
+        )
+        .unwrap();
+        let (_, upd3) = m.apply(&mut eval, "paste-parts", m.head(), &ch3, None).unwrap();
+        let (_, ev3) = upd3.unwrap();
+        for obj in ["bracket/body", "bracket/lid"] {
+            let p = ev3.plate.placed_parts().find(|p| p.object == obj).expect("part exists");
+            assert!(p.print.contains(&("wall_loops".into(), "5".into())), "{obj} wall_loops: {:?}", p.print);
+            assert!(p.print.contains(&("sparse_infill_density".into(), "60%".into())), "{obj} density: {:?}", p.print);
+            assert!(!p.print.iter().any(|(k, _)| k == "enable_prime_tower"), "{obj} ignores plate-only key");
+        }
+
+        // 4. Single Undo reverts both objects' pasted settings together.
+        let (_, _, ev_undo) = m.history(&mut eval, m.head(), fab_model::HistoryAction::Undo, None).unwrap();
+        for obj in ["bracket/body", "bracket/lid"] {
+            let p = ev_undo.plate.placed_parts().find(|p| p.object == obj).expect("part exists");
+            assert!(!p.print.iter().any(|(k, _)| k == "wall_loops"), "{obj} reverted wall_loops");
+            assert!(!p.print.iter().any(|(k, _)| k == "sparse_infill_density"), "{obj} reverted density");
+        }
     }
 }

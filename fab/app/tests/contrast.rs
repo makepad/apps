@@ -309,7 +309,6 @@ fn measure(app: TestApp, sheet: &str) {
     let rail_select = app.locator(Selector::role(Role::Radio).name("Select")).wait_visible().snapshot();
     let rail_move = app.locator(Selector::role(Role::Radio).name("Move")).wait_visible().snapshot();
     let settings_btn = app.locator(Selector::role(Role::Button).name("Settings")).wait_visible().snapshot();
-    let print_btn = app.locator(Selector::role(Role::Button).name("Print")).wait_visible().snapshot();
     let shot = app.screenshot();
     let frame = Frame::decode(&shot);
     let dpi = (frame.width as f64 / window.width() as f64).round().max(1.0);
@@ -330,7 +329,6 @@ fn measure(app: TestApp, sheet: &str) {
     failed.extend(check_inset(&frame, dpi, "3D rail Select (active)", &rail_select, 5.0, 5.0, 5.0, GRAPHIC));
     failed.extend(check_inset(&frame, dpi, "3D rail Move (inactive)", &rail_move, 5.0, 5.0, 5.0, GRAPHIC));
     failed.extend(check_inset(&frame, dpi, "Topbar Settings icon button", &settings_btn, 5.0, 5.0, 4.0, GRAPHIC));
-    failed.extend(check_inset(&frame, dpi, "Topbar Print button", &print_btn, 5.0, 5.0, 4.0, WORDS));
     // Open Parts' FabSearch: measure focused placeholder, then unfocused typed text and magnifier.
     app.locator(Selector::role(Role::Button).name("Filter parts")).wait_visible().click();
     let search_sel = Selector::role(Role::TextField).name("Filter parts");

@@ -191,7 +191,7 @@ script_mod! {
                     spacing: 0
                     margin: 0
                     padding: 0
-                    // The AI assistant is a first-class dock editor (`Editor::Ai`) inside FabShell.
+                    // The AI chat floats over the 3D view inside FabShell (`FabAiFloat`).
                     shell := FabShell{}
                     // what comes and goes: notices, hints, the slice, the jobs, the plate's counts
                     status_bar := mod.widgets.FabStatusBar{}
@@ -1038,6 +1038,38 @@ pub struct App {
     /// an older answer never shows.
     #[rust]
     live_shown: u64,
+    /// Pending continuation waiting for an in-flight `save` command triggered by the
+    /// unsaved-changes confirmation modal (`HostAction::Done` with `ok == true`).
+    #[rust]
+    pending_after_save: Option<(u64, PendingAfterSave)>,
+    /// Pending continuation waiting for the Save As dialog opened from the unsaved-changes modal.
+    #[rust]
+    pending_save_as_after: Option<PendingAfterSave>,
+    /// In-flight `new` plate command started by `Cmd+N` (so choosing a workflow in the launch
+    /// view right after does not create a duplicate empty plate).
+    #[rust]
+    pending_new_job: Option<u64>,
+}
+
+/// Action deferred until an unsaved project is saved via the confirmation prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingAfterSave {
+    /// Reopen the app launch view (`Cmd+N` / `File > New…`).
+    NewPlate,
+}
+
+/// Pure unsaved-data check combining authoritative session status (falling back to the plate card
+/// before the first status arrives) with any uncommitted code-editor edits.
+fn project_has_unsaved_changes(
+    status_known: bool,
+    status_modified: bool,
+    bed_card_modified: bool,
+    has_source_text: bool,
+    has_source_commits: bool,
+    has_tab_draft: bool,
+) -> bool {
+    let plate_modified = if status_known { status_modified } else { bed_card_modified };
+    plate_modified || has_source_text || has_source_commits || has_tab_draft
 }
 
 /// `action` moves between workspaces: one shown by its kind (an app's own move, as a job coming
@@ -1120,6 +1152,7 @@ impl App {
             return true;
         }
         if let ShellAction::SaveAsDialog = action {
+            self.pending_save_as_after = None;
             self.save_as_dialog(cx);
             return true;
         }
@@ -1386,6 +1419,10 @@ impl App {
             }
             ShellAction::NewProject(kind) => {
                 self.new_project(cx, *kind);
+                changed = true;
+            }
+            ShellAction::ResolveSaveChanges(choice) => {
+                self.resolve_save_changes(cx, *choice);
                 changed = true;
             }
             ShellAction::StartAiProject(prompt) => {
@@ -2134,6 +2171,9 @@ impl App {
                 KeyCode::KeyP if m.is_primary() && m.shift => Some(ShellAction::ToggleCommandPalette),
                 KeyCode::KeyS if m.is_primary() && m.shift => Some(ShellAction::SaveAsDialog),
                 KeyCode::KeyS if m.is_primary() => {
+                    if self.state.ui.save_ask.is_some() {
+                        return false;
+                    }
                     self.model_command("save", &[], false);
                     return true;
                 }
@@ -2187,6 +2227,7 @@ impl App {
         let modal_open = self.state.ui.keymap_help_open
             || self.state.ui.about_open
             || !self.state.ui.trash_ask.is_empty()
+            || self.state.ui.save_ask.is_some()
             || self.state.ui.command_palette_open;
         if !modal_open && !cx.key_focus_takes_text() && !fab::tools::creation_text_active() && !ke.is_repeat
             && m.is_primary() && !m.shift && !m.alt
@@ -3507,14 +3548,14 @@ impl App {
     /// A model tool from Fab's own commands (menus, keys): the same tool
     /// path the chat and outside agents use. `head` adds the current head as
     /// `expected` (the UI always means "the model as shown").
-    fn model_command(&mut self, tool: &str, fields: &[(&str, Value)], head: bool) {
-        let Some(host) = &mut self.host else { return };
+    fn model_command(&mut self, tool: &str, fields: &[(&str, Value)], head: bool) -> Option<u64> {
+        let host = self.host.as_mut()?;
         let mut args: Vec<(&str, Value)> = fields.to_vec();
         if head {
-            let Some(h) = self.status.head else { return };
+            let h = self.status.head?;
             args.push(("expected", json::s(h.text())));
         }
-        host.call_as_person(tool, json::obj(args));
+        Some(host.call_as_person(tool, json::obj(args)))
     }
 
     /// A finished worker job: swap the plate in, answer the chat's call.
@@ -3616,6 +3657,8 @@ impl App {
         if let Some(at) = self.mark_calls.iter().position(|c| c.0 == done.id) {
             let (_, mark) = self.mark_calls.remove(at);
             fab::tools::annotate::resolved(mark, marks::resolved(&self.state, done.ok, &done.text));
+            // (the chat puts it in the line)
+            cx.new_next_frame();
             fab::ui::redraw(cx, &[ids!(tool_overlay)]);
         }
         // A colour picture put on the plate is framed on its face (further down), not as a plate
@@ -3634,6 +3677,7 @@ impl App {
         // Another document is on the bed: the one it replaced keeps how it was looked at, and one
         // looked at before shows so again (else it is framed).
         if done.status.switched != self.status.switched {
+            self.pending_save_as_after = None;
             self.cancel_clay_pitch(cx);
             if let Some(fetch) = &mut self.part_models {
                 fetch.close_board();
@@ -3770,6 +3814,24 @@ impl App {
                 log!("fab: paint edit refused: {}", done.text);
                 fail_line = Some(paint_edit::refusal(&done.text));
                 fab::tools::paint::cancel();
+            }
+        }
+        if self.pending_new_job == Some(done.id) {
+            self.pending_new_job = None;
+        }
+        if self.pending_after_save.is_some_and(|(id, _)| id == done.id) {
+            if let Some((_, pending)) = self.pending_after_save.take() {
+                if done.ok {
+                    match pending {
+                        PendingAfterSave::NewPlate => {
+                            self.start_new_empty_plate(cx, false);
+                            self.open_new_plate_launch(cx);
+                        }
+                    }
+                } else {
+                    log!("fab: save before new project failed: {}", done.text);
+                    fail_line = Some(format!("Save failed: {}", modeling_failure_why(&done.text)));
+                }
             }
         }
         if self.sculpt_jobs.front() == Some(&done.id) {
@@ -6247,11 +6309,11 @@ impl App {
         if self.state.ui.in_mode(PlateMode::Monitor) {
             return self.state.print.shown_choice() == &self.state.print.links.picked && self.state.print.follow.shown().is_none();
         }
-        self.state.print.play.active
+        self.state.print.play.active && !self.state.modeling()
     }
 
     fn support_list_visible(&self) -> bool {
-        self.state.ui.in_mode(PlateMode::Design) && self.state.print.play.active
+        self.state.ui.in_mode(PlateMode::Design) && !self.state.modeling() && self.state.print.play.active
     }
 
     /// The Strength editor's find: the tool the AI calls, off the model worker, which waits for the
@@ -7118,10 +7180,121 @@ impl App {
         self.after_views.retain(|id, _| pending.contains_key(id));
     }
 
-    /// File > New: reopen the app launch view (3D view on the left, Project browser docked on the
-    /// right) so the user can choose a new project type (`Design`, `Print`, `Electronics`),
-    /// prompt the AI, or open an existing project from the browser.
+    /// Whether the active project has unsaved model, electronics, or code-panel changes.
+    fn has_unsaved_changes(&self) -> bool {
+        project_has_unsaved_changes(
+            self.status.head.is_some(),
+            self.status.modified,
+            self.state.plates.bed().is_some_and(|b| b.modified),
+            self.source_text.is_some(),
+            !self.source_commits.is_empty(),
+            self.state.source.tabs.iter().any(|t| t.draft.is_some()),
+        )
+    }
+
+    /// Display name of the current project for confirmation prompts (without `*`).
+    fn current_project_name(&self) -> String {
+        let name = self.status.name.trim();
+        if !name.is_empty() {
+            return name.to_string();
+        }
+        self.state.ui.document_name.trim().to_string()
+    }
+
+    /// True when the bed already holds a clean, empty, unsaved untitled plate (not a demo or
+    /// saved file), so starting a new project can reuse it instead of minting an empty duplicate.
+    fn is_empty_untitled_plate(&self) -> bool {
+        self.status.head.is_some()
+            && self.status.path.is_none()
+            && self.status.solids == 0
+            && self.status.docs.is_empty()
+            && !self.has_unsaved_changes()
+            && self.status.bed.as_ref().is_none_or(|(_, demo)| !demo)
+    }
+
+    /// Replace the active scene with a brand-new empty plate. When `discard` is true, any
+    /// unsaved model/electronics/code edits on the outgoing scene are discarded instead of
+    /// autosaved.
+    fn start_new_empty_plate(&mut self, cx: &mut Cx, discard: bool) {
+        if discard {
+            self.source_text = None;
+            for tab in &mut self.state.source.tabs {
+                tab.draft = None;
+            }
+        } else {
+            self.send_typing();
+        }
+        self.bed_asked(cx);
+        let id = if discard {
+            self.model_command("new", &[("discard", Value::Bool(true))], false)
+        } else {
+            self.model_command("new", &[], false)
+        };
+        self.pending_new_job = id;
+    }
+
+    /// File > New (`Cmd+N`): if the active project has unsaved changes, prompt the user to save
+    /// before continuing; otherwise start a fresh empty scene and open the app launch view.
     fn new_plate(&mut self, cx: &mut Cx) {
+        if self.state.ui.save_ask.is_some() {
+            return;
+        }
+        if self.has_unsaved_changes() {
+            self.pending_save_as_after = None;
+            self.state.ui.save_ask = Some(fab::api::SavePrompt {
+                name: self.current_project_name(),
+                has_file: self.status.path.is_some(),
+            });
+            self.ui.redraw(cx);
+            cx.redraw_all();
+            return;
+        }
+        if !self.is_empty_untitled_plate() && self.pending_new_job.is_none() {
+            self.start_new_empty_plate(cx, false);
+        }
+        self.open_new_plate_launch(cx);
+    }
+
+    /// Handle the user's answer in the unsaved-changes confirmation modal (`FabSaveAsk`).
+    fn resolve_save_changes(&mut self, cx: &mut Cx, choice: fab::api::SavePromptChoice) {
+        use fab::api::SavePromptChoice;
+        match choice {
+            SavePromptChoice::Cancel => {
+                self.pending_save_as_after = None;
+                self.ui.redraw(cx);
+                cx.redraw_all();
+            }
+            SavePromptChoice::Discard => {
+                self.pending_save_as_after = None;
+                self.start_new_empty_plate(cx, true);
+                self.open_new_plate_launch(cx);
+            }
+            SavePromptChoice::Save => {
+                self.send_typing();
+                if self.status.path.is_some() {
+                    self.pending_save_as_after = None;
+                    if let Some(save_id) = self.model_command("save", &[], false) {
+                        self.pending_after_save = Some((save_id, PendingAfterSave::NewPlate));
+                        self.ui.redraw(cx);
+                        cx.redraw_all();
+                    } else {
+                        self.start_new_empty_plate(cx, false);
+                        self.open_new_plate_launch(cx);
+                    }
+                } else {
+                    self.pending_save_as_after = Some(PendingAfterSave::NewPlate);
+                    self.save_as_dialog(cx);
+                    self.ui.redraw(cx);
+                    cx.redraw_all();
+                }
+            }
+        }
+    }
+
+    /// Reopen the app launch view (3D view on the left, Project browser docked on the right)
+    /// so the user can choose a new project type (`Design`, `Print`, `Electronics`), prompt the
+    /// AI, or open an existing project from the browser.
+    fn open_new_plate_launch(&mut self, cx: &mut Cx) {
         let was_modeling = self.state.modeling();
         if self.state.print.test_mode {
             cx.action(fab::print::PrintAction::TestMode(false));
@@ -7136,21 +7309,23 @@ impl App {
     }
 
     /// Start a new empty project in the chosen workflow (`Design`, `Print`, or `Electronics`).
-    /// Dismisses any temporary layout, smoothly closes the Project browser dock (plus Slicer
-    /// and Printers tabs if open), and switches directly into the chosen mode or workspace.
+    /// - `Design`: smoothly closes the Project browser (plus Slicer/Printers) and enters Design modeling.
+    /// - `Print`: opens the Print project layout (3D view on the left with floating Parts, right dock
+    ///   holding `Slicer` and `Printers` with `Printers` active) in Print workflow.
+    /// - `Electronics`: closes the Project browser and switches to the Electronics workspace.
     fn new_project(&mut self, cx: &mut Cx, kind: fab::api::NewProjectKind) {
         use fab::api::NewProjectKind;
         use fab::ui::areas::WorkspaceOp;
         use fab::ui::editors::Editor;
-        self.bed_asked(cx);
-        self.send_typing();
-        self.model_command("new", &[], false);
-        let list = &self.state.ui.workspaces;
-        if list.temp_shown() {
-            cx.action(ShellAction::EditWorkspaces(fab::workspaces::ListOp::Dismiss));
+        if !self.is_empty_untitled_plate() && self.pending_new_job.is_none() {
+            self.start_new_empty_plate(cx, false);
         }
         match kind {
-            NewProjectKind::Design | NewProjectKind::Print => {
+            NewProjectKind::Design => {
+                let list = &self.state.ui.workspaces;
+                if list.temp_shown() {
+                    cx.action(ShellAction::EditWorkspaces(fab::workspaces::ListOp::Dismiss));
+                }
                 let base = list.after_dismiss();
                 let shown = if list.get(base).is_some_and(|d| d.shows(fab::ui::editors::Family::Plate) && d.mode.is_none()) {
                     base
@@ -7178,13 +7353,9 @@ impl App {
                 if self.state.print.test_mode {
                     cx.action(fab::print::PrintAction::TestMode(false));
                 }
-                if kind == NewProjectKind::Design {
-                    cx.action(ShellAction::SetModeling(true));
-                    if self.state.render_mode() == fab::api::RenderMode::Slice {
-                        cx.action(ShellAction::SetRenderMode(self.state.normal_mode()));
-                    }
-                } else {
-                    cx.action(ShellAction::SetModeling(false));
+                cx.action(ShellAction::SetModeling(true));
+                if self.state.render_mode() == fab::api::RenderMode::Slice {
+                    cx.action(ShellAction::SetRenderMode(self.state.normal_mode()));
                 }
                 if !to_close.is_empty() {
                     cx.action(ShellAction::LayoutGroup(true));
@@ -7194,7 +7365,21 @@ impl App {
                     cx.action(ShellAction::LayoutGroup(false));
                 }
             }
+            NewProjectKind::Print => {
+                let was_modeling = self.state.modeling();
+                if self.state.print.test_mode {
+                    cx.action(fab::print::PrintAction::TestMode(false));
+                }
+                self.state.open_print_project_view();
+                self.sync_modeling_plate_state(cx, was_modeling);
+                self.slice_view_follow(cx);
+                self.ui.redraw(cx);
+                cx.redraw_all();
+            }
             NewProjectKind::Electronics => {
+                if self.state.ui.workspaces.temp_shown() {
+                    cx.action(ShellAction::EditWorkspaces(fab::workspaces::ListOp::Dismiss));
+                }
                 cx.action(ShellAction::ClosePlates);
                 cx.action(ShellAction::SetWorkspace(Workspace::Electronics));
             }
@@ -9173,7 +9358,19 @@ impl MatchEvent for App {
                 !matches!(a, fab::print::PrintAction::StartJob { ticket, .. } if ticket.printer != self.state.print.links.picked));
             if let Some(FileDialogAction::SaveFileSelected { id, path }) = action.downcast_ref::<FileDialogAction>() {
                 if *id == id!(fab_save_as) {
-                    self.model_command("save", &[("path", json::s(path.to_string_lossy()))], false);
+                    let save_id = self.model_command("save", &[("path", json::s(path.to_string_lossy()))], false);
+                    if let Some(pending) = self.pending_save_as_after.take() {
+                        if let Some(save_id) = save_id {
+                            self.pending_after_save = Some((save_id, pending));
+                        } else {
+                            match pending {
+                                PendingAfterSave::NewPlate => {
+                                    self.start_new_empty_plate(cx, false);
+                                    self.open_new_plate_launch(cx);
+                                }
+                            }
+                        }
+                    }
                 }
                 if *id == id!(fab_export_exr) {
                     let mut p = path.clone();
@@ -9184,6 +9381,11 @@ impl MatchEvent for App {
                     let mut p = path.clone();
                     if p.extension().is_none() { p.set_extension("png"); }
                     cx.action(ShellAction::ExportRenderToPath { path: p, exr: false });
+                }
+            }
+            if let Some(FileDialogAction::SaveFileCancelled { id }) = action.downcast_ref::<FileDialogAction>() {
+                if *id == id!(fab_save_as) {
+                    self.pending_save_as_after = None;
                 }
             }
             if let Some(FileDialogAction::FileSelected { id, paths }) = action.downcast_ref::<FileDialogAction>() {
@@ -10378,6 +10580,8 @@ impl AppMain for App {
                 Some(ids!(about))
             } else if !self.state.ui.trash_ask.is_empty() {
                 Some(ids!(trash_ask))
+            } else if self.state.ui.save_ask.is_some() {
+                Some(ids!(save_ask))
             } else if self.state.ui.keymap_help_open {
                 Some(ids!(keymap_help))
             } else {
@@ -10482,7 +10686,7 @@ impl AppMain for App {
                 self.printing.sync_calibration(&mut self.state.print);
                 self.ghosts = Some(ghost::GhostWorker::start(cx, self.printing.machine().expect("Fab defaults have a valid machine").clone(), modelling_of(self.state.ui.modelling)));
                 live_slice::set_print_setup(self.printing.check_setup(&self.state.print));
-                // Detach Window's external F10 AI overlay: Fab owns the assistant inside its Dock.
+                // Detach Window's external F10 AI overlay: Fab's chat floats over its 3D view.
                 {
                     let req = cx.global::<makepad_widgets::ai_slot::AiSlotRequests>();
                     req.docked = true;
@@ -11616,6 +11820,17 @@ impl ChatHost for App {
         self.chat.refresh();
     }
 
+    fn chat_waits(&mut self, cx: &mut Cx, waits: bool) {
+        if std::mem::replace(&mut self.state.ui.ai_waiting, waits) == waits {
+            return;
+        }
+        // a question must be seen, but takes no keys from what the person is at
+        if waits && self.state.apply_core(&ShellAction::ShowAi(true)) {
+            self.ui.redraw(cx);
+        }
+        fab::ui::redraw(cx, &[ids!(ai_float)]);
+    }
+
     fn chat_call(&mut self, cx: &mut Cx, tool: &str, args: Value) -> u64 {
         self.chat_turn_call(cx, tool, args, ChatCaller::Outside)
     }
@@ -11774,6 +11989,7 @@ impl ChatHost for App {
         if let (Some(text), true) = (&self.mark_text, fab::tools::annotate::count() > 0) {
             target.context.push_str("\n");
             target.context.push_str(text);
+            target.context.push_str("\nIn the person's line @mark1 stands for mark 1, and so on: the words round it say what they mean there.");
         }
         for (i, notice) in self.state.ui.notices.iter().enumerate() {
             target.context.push_str(if i == 0 { "\nThe views say now: " } else { "; " });
@@ -11807,7 +12023,7 @@ impl ChatHost for App {
     }
 
     fn chat_marks(&mut self, _cx: &mut Cx) -> Option<makepad_app_aichat::MarksUi> {
-        Some(makepad_app_aichat::MarksUi { offered: true, on: self.state.ui.marker, count: fab::tools::annotate::count(), resolving: fab::tools::annotate::resolving() })
+        Some(makepad_app_aichat::MarksUi { offered: true, on: self.state.ui.marker, count: fab::tools::annotate::unsent(), resolving: fab::tools::annotate::resolving() })
     }
 
     fn chat_marker(&mut self, cx: &mut Cx, on: bool) {
@@ -12039,5 +12255,20 @@ mod status_error_tests {
         let partial = merge::seam_cap_message(2.5, "the project would not build, nothing committed: a.cad:10:2: s (Fillet): fits up to 2.51234 mm");
         assert!(partial.starts_with("Intersection fillet held at 2.5 mm:"), "got: {partial}");
         assert!(!partial.contains("a.cad:10:2"), "got: {partial}");
+    }
+
+    #[test]
+    fn unsaved_project_detection_checks_status_fallback_and_code_drafts() {
+        // Clean session with authoritative status: false even if a stale plate card still says modified.
+        assert!(!project_has_unsaved_changes(true, false, true, false, false, false));
+        // Modified session status always prompts.
+        assert!(project_has_unsaved_changes(true, true, false, false, false, false));
+        // Before first status arrives, falls back to the bed plate card's modified flag.
+        assert!(project_has_unsaved_changes(false, false, true, false, false, false));
+        assert!(!project_has_unsaved_changes(false, false, false, false, false, false));
+        // Uncommitted code edits always count as unsaved even when the committed plate is clean.
+        assert!(project_has_unsaved_changes(true, false, false, true, false, false));
+        assert!(project_has_unsaved_changes(true, false, false, false, true, false));
+        assert!(project_has_unsaved_changes(true, false, false, false, false, true));
     }
 }

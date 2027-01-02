@@ -15,7 +15,7 @@
 //! - calibration in the printer's Settings makes the clearance test part, which becomes the
 //!   plate and slices (the slice's layers show), and a result entered for it is stored for the
 //!   printer and filament (`FAB_CALIBRATION_DIR`);
-//! - in another session, every press of the top bar's Print answers: the confirm card opens at
+//! - in another session, every press of Print mode's Prepare print answers: the confirm card opens at
 //!   the top of the Printer panel from each workspace, says how far the slice is and what stops
 //!   Start print as the printer's reports change, and only Cancel closes it; printability errors
 //!   alone stop it until "Print anyway" is ticked, and the tick is off on every opening;
@@ -24,6 +24,8 @@
 //! HAL offscreen (`MAKEPAD_HAL_BACKEND=offscreen`), native GPU, no window.
 
 mod common;
+#[path = "common/prepare_print.rs"]
+mod prepare_print;
 #[path = "common/simulated_profiles.rs"]
 mod simulated_profiles;
 
@@ -507,24 +509,23 @@ const QUESTION: &str = "Print the sliced plate on Simulated printer?";
 fn print_button(app: TestApp, sim: &Path) {
     app.locator(Selector::role(Role::Window)).wait_visible();
     let head = tools_up(&app);
-    let print = Selector::id("print");
     let cancel = Selector::role(Role::Button).name("Cancel");
 
     // An empty plate: the press says so.
-    app.locator(print.clone()).click();
+    prepare_print::press(&app);
     wait_name(&app, "The plate is empty");
     app.locator(cancel.clone()).press();
     wait_no_name(&app, "The plate is empty");
 
     // A plate not sliced: the card opens at once and asks the moment the slice is there.
     place_block(&app, head);
-    app.locator(print.clone()).click();
+    prepare_print::press(&app);
     wait_for_within(&app, Duration::from_secs(120), || named(&app, QUESTION));
     wait_profile_refusal(&app);
     assert!(!names(&app).iter().any(|t| t == "Start print"), "nothing offers Start print while something stops it");
 
     // Another press leaves it open; only Cancel closes it.
-    app.locator(print.clone()).click();
+    prepare_print::press(&app);
     std::thread::sleep(Duration::from_millis(300));
     within(Duration::from_secs(1), || named(&app, QUESTION));
     app.locator(cancel.clone()).press();
@@ -533,7 +534,7 @@ fn print_button(app: TestApp, sim: &Path) {
     // From every workspace.
     for ws in ["Mechanics", "Monitor", "3D modeling"] {
         workspace_row::press(&app, ws);
-        app.locator(print.clone()).click();
+        prepare_print::press(&app);
         wait_name(&app, QUESTION);
         wait_profile_refusal(&app);
         app.locator(cancel.clone()).press();
@@ -541,7 +542,7 @@ fn print_button(app: TestApp, sim: &Path) {
     }
 
     // The card follows the printer's reports: what stops Start print now, as it changes.
-    app.locator(print.clone()).click();
+    prepare_print::press(&app);
     wait_name(&app, QUESTION);
     report(sim, r#"{"print":{"msg":1,"gcode_state":"RUNNING","stg_cur":0,"layer_num":3,"total_layer_num":9}}"#);
     wait_name(&app, "Simulated printer is busy. Queue the sliced plate?");
@@ -577,7 +578,7 @@ fn print_button(app: TestApp, sim: &Path) {
     assert!(names(&app).iter().any(|t| t.starts_with("Not printable: floating island")), "the accepted errors stay named");
     app.locator(cancel.clone()).press();
     wait_no_name(&app, QUESTION);
-    app.locator(print.clone()).click();
+    prepare_print::press(&app);
     wait_name(&app, QUESTION);
     app.locator(tick).wait_visible().assert_checked(false);
     assert!(!next_check(&app), "opened again, the plate is refused again: {:?}", names(&app));
@@ -662,7 +663,7 @@ fn small_plate(app: &TestApp, floating: bool) {
         let batch = format!(r#"{{"request_id":"small-place","expected":{head:?},"edits":"place(\"block\", name: \"Block\")"}}"#);
         call(app, "place", &batch).expect("place");
     }
-    app.locator(Selector::id("print")).click();
+    prepare_print::press(app);
     wait_for_within(app, Duration::from_secs(120), || match common::slice_state(app) == "Sliced" {
         true => Ok(()),
         false => Err(format!("the small plate never sliced: {:?}", names(app))),
@@ -777,7 +778,7 @@ fn ticked_test_prints_commit_as_one_job_named_for_them() {
                 span[1].number().expect("the piece's last layer is numeric") as u32 + 1
             }).max().expect("the test slice contains a ticked piece");
             let expected_name = format!("test prints {}", names.join(", "));
-            app.locator(Selector::id("print")).click();
+            prepare_print::press(&app);
             wait_name(&app, "Start print");
             app.locator(Selector::role(Role::Button).name("Start print")).press();
             let meta = committed_job(&app, &jobs_dir, index + 1);

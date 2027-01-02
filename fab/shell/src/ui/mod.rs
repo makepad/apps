@@ -5,6 +5,7 @@
 //! the file browser, the keymap help, the command palette).
 
 pub mod about;
+pub mod ai_mentions;
 pub mod ai_panel;
 pub mod analysis_panel;
 pub mod analysis_side;
@@ -18,6 +19,7 @@ pub mod dropdown;
 pub mod elec_layouts;
 pub mod editors;
 pub mod icons;
+pub mod infill_browser;
 pub mod camera;
 pub mod code;
 pub mod keymap;
@@ -85,6 +87,7 @@ pub fn script_mod(vm: &mut ScriptVm) {
     overrides::script_mod(vm);
     strength::script_mod(vm);
     test_prints::script_mod(vm);
+    infill_browser::script_mod(vm);
     print_settings::script_mod(vm);
     parts::script_mod(vm);
     plates::script_mod(vm);

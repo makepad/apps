@@ -248,7 +248,7 @@ mod tests {
         let cx = Cx::new(Box::new(|_, _| {}));
         let mut state = AppState::default();
         state.ui.enter(Workspace::Design);
-        state.print.play.active = true;
+        state.apply_core(&ShellAction::SetRenderMode(RenderMode::Slice));
         state.tool = Tool::NoTrees;
         (state.plate.bed_min, state.plate.bed_max) = BED;
         for (object, printed, x) in [("bracket", false, 150.0), ("vase", false, 222.0), ("lattice_cube", true, 80.0)] {

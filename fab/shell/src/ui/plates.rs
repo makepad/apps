@@ -1,10 +1,10 @@
 //! The Plates (Project browser) panel, docked on the right at startup: new-project options
 //! (Design, Print, Electronics) and search in the toolbar, a top AI project-prompt input
-//! (submitting replaces the Project browser in-place with the AI chat), then every plate as a
+//! (submitting unfolds the floating AI chat), then every plate as a
 //! card in a grid (as many columns as the panel's width holds), the most recently edited first,
 //! each with its picture, its name (a `*` while its edits are not in its file), its printer,
 //! when it was last edited and where it came from; then the demos. Selecting a project opens it
-//! on the bed and smoothly closes the Project browser dock; a demo opens as it ships and its
+//! on the bed and leaves the browser where it is; a demo opens as it ships and its
 //! first edit makes the person's own plate. A plate's menu
 //! (right-click or its ⋯) duplicates it, renames it, takes it off the list with its files kept,
 //! or, after a confirm in a dialog at the window's centre (`FabTrashAsk`), moves its files to the
@@ -258,6 +258,61 @@ script_mod! {
         info := mod.widgets.FabLabelSmall{ width: Fill text: "" max_lines: 1 text_overflow: TextOverflow.Ellipsis }
     }
 
+    // Momentary outlined dialog buttons matching the 3D view's Prepare print button:
+    // transparent fill at rest with a crisp 1px border (accent for the primary action, neutral
+    // border for secondary actions) rather than a solid blue active-state fill.
+    let DialogBtn = mod.widgets.FabButton{
+        height: 24
+        padding: Inset{left: 14 right: 14}
+        draw_bg +: {
+            color: vec4(0.0, 0.0, 0.0, 0.0)
+            color_hover: fab.color_button_hover
+            color_down: fab.color_button_down
+            color_focus: vec4(0.0, 0.0, 0.0, 0.0)
+            color_disabled: vec4(0.0, 0.0, 0.0, 0.0)
+            border_radius: fab.radius
+            border_size: 1.0
+            border_color: fab.color_group_border
+            border_color_hover: fab.color_border_light
+            border_color_down: fab.color_border_light
+            border_color_focus: fab.color_focus_ring
+            border_color_disabled: fab.color_group_border
+        }
+        draw_text +: {
+            color: fab.color_flat_ink
+            color_hover: fab.color_flat_ink_hover
+            color_down: fab.color_flat_ink_down
+            color_focus: fab.color_flat_ink_focus
+            color_disabled: fab.color_disabled_ink
+        }
+    }
+
+    let DialogPrimaryBtn = mod.widgets.FabButton{
+        height: 24
+        padding: Inset{left: 14 right: 14}
+        draw_bg +: {
+            color: vec4(0.0, 0.0, 0.0, 0.0)
+            color_hover: fab.color_button_hover
+            color_down: fab.color_button_down
+            color_focus: vec4(0.0, 0.0, 0.0, 0.0)
+            color_disabled: vec4(0.0, 0.0, 0.0, 0.0)
+            border_radius: fab.radius
+            border_size: 1.0
+            border_color: fab.color_accent
+            border_color_hover: fab.color_accent_hover
+            border_color_down: fab.color_accent_hover
+            border_color_focus: fab.color_focus_ring
+            border_color_disabled: fab.color_group_border
+        }
+        draw_text +: {
+            color: fab.color_accent
+            color_hover: fab.color_accent_hover
+            color_down: fab.color_accent_hover
+            color_focus: fab.color_accent
+            color_disabled: fab.color_disabled_ink
+        }
+    }
+
     // Whether to move a plate's files to the Trash: a dialog at the window's centre, over
     // everything (a layer of the shell), its plate named; Esc or a press outside keeps it.
     mod.widgets.FabTrashAskBase = #(FabTrashAsk::register_widget(vm))
@@ -300,8 +355,60 @@ script_mod! {
                         margin: Inset{top: 6}
                         align: Align{x: 0.0 y: 0.5}
                         Filler{}
-                        keep := mod.widgets.FabButton{ text: "Cancel" }
-                        trash := mod.widgets.FabButtonAccent{ text: "Move to Trash" }
+                        keep := DialogBtn{ text: "Cancel" }
+                        trash := DialogPrimaryBtn{ text: "Move to Trash" }
+                    }
+                }
+            }
+        }
+    }
+
+    // Whether to save unsaved changes before creating a new project: a dialog at the window's
+    // centre, over everything (a layer of the shell); Enter / Cmd+S saves, Cmd+D discards,
+    // Esc or a press outside cancels.
+    mod.widgets.FabSaveAskBase = #(FabSaveAsk::register_widget(vm))
+    mod.widgets.FabSaveAsk = set_type_default() do mod.widgets.FabSaveAskBase{
+        width: Fill
+        height: Fill
+        modal := Modal{
+            a11y: {label: "Save changes"}
+            content +: {
+                width: 440
+                height: Fit
+                View{
+                    width: Fill
+                    height: Fit
+                    flow: Down
+                    padding: 16
+                    spacing: 10
+                    show_bg: true
+                    draw_bg +: {
+                        pixel: fn() {
+                            let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                            sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, fab.radius_lg)
+                            sdf.fill_keep(fab.color_popover)
+                            sdf.stroke(fab.color_popover_border, 1.0)
+                            return sdf.result
+                        }
+                    }
+                    title := mod.widgets.FabTitleLabel{ width: Fill text: "" max_lines: 2 }
+                    text := mod.widgets.FabLabel{
+                        width: Fill
+                        height: Fit
+                        flow: Right{wrap: true}
+                        text: ""
+                    }
+                    View{
+                        width: Fill
+                        height: Fit
+                        flow: Right
+                        spacing: 8
+                        margin: Inset{top: 6}
+                        align: Align{x: 0.0 y: 0.5}
+                        discard := DialogBtn{ text: "Don\u{2019}t Save" }
+                        Filler{}
+                        cancel := DialogBtn{ text: "Cancel" }
+                        save := DialogPrimaryBtn{ text: "Save" }
                     }
                 }
             }
@@ -353,7 +460,7 @@ script_mod! {
                 row +: { input +: { empty_text: "Search projects" a11y: {label: "Search projects"} } }
             }
         }
-        // Top AI project prompt: submitting replaces the Project browser with the AI chat.
+        // Top AI project prompt: submitting unfolds the floating AI chat.
         ai_bar := View{
             width: Fill
             height: Fit
@@ -580,7 +687,6 @@ impl FabPlatesPanel {
         if !on_bed {
             cx.action(open_action(card));
         }
-        cx.action(ShellAction::ClosePlates);
     }
 
     fn open_menu_for(&mut self, cx: &mut Cx, card: &PlateCard, anchor: Rect) {
@@ -684,7 +790,6 @@ impl FabPlatesPanel {
         let Some(plate) = self.menu_for.take() else { return };
         if id == id!(plate_open) {
             cx.action(ShellAction::OpenPlate(plate));
-            cx.action(ShellAction::ClosePlates);
         } else if id == id!(plate_duplicate) {
             cx.action(ShellAction::DuplicatePlate(plate));
         } else if id == id!(plate_rename) {
@@ -1110,6 +1215,85 @@ impl Widget for FabTrashAsk {
                     });
                     if self.shown.is_empty() {
                         modal.open(cx);
+                    }
+                }
+                self.shown = ask;
+            }
+        }
+        self.view.draw_walk(cx, scope, walk)
+    }
+}
+
+/// The unsaved-changes confirmation modal for `UiState::save_ask`: Save (`Enter` / `Cmd+S`),
+/// Don't Save (`Cmd+D`), or Cancel (`Esc` / click outside).
+#[derive(Script, ScriptHook, Widget)]
+pub struct FabSaveAsk {
+    #[deref]
+    view: View,
+    /// The prompt the dialog is currently open for.
+    #[rust]
+    shown: Option<SavePrompt>,
+}
+
+impl FabSaveAsk {
+    fn choose(&self, cx: &mut Cx, choice: SavePromptChoice) {
+        cx.action(ShellAction::ResolveSaveChanges(choice));
+    }
+}
+
+impl Widget for FabSaveAsk {
+    fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        self.view.handle_event(cx, event, scope);
+        if let Event::Actions(actions) = event {
+            let modal = self.view.modal(cx, ids!(modal));
+            if self.view.button(cx, ids!(modal.save)).clicked(actions) {
+                self.choose(cx, SavePromptChoice::Save);
+            } else if self.view.button(cx, ids!(modal.discard)).clicked(actions) {
+                self.choose(cx, SavePromptChoice::Discard);
+            } else if modal.dismissed(actions) || self.view.button(cx, ids!(modal.cancel)).clicked(actions) {
+                self.choose(cx, SavePromptChoice::Cancel);
+            }
+        }
+        if let Event::KeyDown(ke) = event {
+            let active = self.shown.is_some()
+                || scope.data.get::<AppState>().is_some_and(|s| s.ui.save_ask.is_some());
+            if active && !ke.is_repeat {
+                if ke.key_code == KeyCode::ReturnKey
+                    || (ke.key_code == KeyCode::KeyS && ke.modifiers.is_primary() && !ke.modifiers.shift)
+                {
+                    self.choose(cx, SavePromptChoice::Save);
+                } else if ke.key_code == KeyCode::KeyD && ke.modifiers.is_primary() && !ke.modifiers.shift {
+                    self.choose(cx, SavePromptChoice::Discard);
+                }
+            }
+        }
+    }
+
+    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        if let Some(state) = scope.data.get::<AppState>() {
+            let ask = state.ui.save_ask.clone();
+            if ask != self.shown {
+                let modal = self.view.modal(cx, ids!(modal));
+                match &ask {
+                    None => modal.close(cx),
+                    Some(prompt) => {
+                        let name = prompt.name.trim();
+                        let title = if name.is_empty() {
+                            "Save changes before creating a new project?".to_string()
+                        } else {
+                            format!("Save changes to \u{201c}{name}\u{201d} before creating a new project?")
+                        };
+                        let body = if prompt.has_file {
+                            "Your changes have not been saved to its file yet. Save them now, or discard them and start a new project."
+                        } else {
+                            "This project has not been saved to a file yet. Choose Save\u{2026} to pick where to save it, or Don\u{2019}t Save to discard it and start a new project."
+                        };
+                        self.view.label(cx, ids!(modal.title)).set_text(cx, &title);
+                        self.view.label(cx, ids!(modal.text)).set_text(cx, body);
+                        self.view.button(cx, ids!(modal.save)).set_text(cx, if prompt.has_file { "Save" } else { "Save\u{2026}" });
+                        if self.shown.is_none() {
+                            modal.open(cx);
+                        }
                     }
                 }
                 self.shown = ask;

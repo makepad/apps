@@ -382,7 +382,7 @@ impl FabMoveSlider {
         let r = self.draw_bar.area().rect(cx);
         let f = ((abs.x - r.pos.x - 7.0) / (r.size.x - 14.0).max(1.0)).clamp(0.0, 1.0);
         let (a, b) = layer_span(pv, shown_top_layer(&state.print, pv));
-        Some(PrintAction::Scrub(a + (b - a) * f))
+        (b > a + 1e-9).then(|| PrintAction::Scrub(a + (b - a) * f))
     }
 }
 
@@ -406,6 +406,7 @@ impl Widget for FabMoveSlider {
         let Some(state) = scope.data.get::<AppState>() else { return ActionResult::Disabled };
         let Some(pv) = state.print.showing().filter(|_| !state.print.making_preview()) else { return ActionResult::Disabled };
         let (a, b) = layer_span(pv, shown_top_layer(&state.print, pv));
+        if b <= a + 1e-9 { return ActionResult::Disabled; }
         cx.action(PrintAction::Scrub(a + (b - a) * value.clamp(0.0, 1.0)));
         ActionResult::Handled
     }
@@ -445,7 +446,11 @@ impl Widget for FabMoveSlider {
             .and_then(|s| s.print.showing().map(|pv| (s, pv)))
             .map(|(s, pv)| {
                 let (a, b) = layer_span(pv, shown_top_layer(&s.print, pv));
-                ((s.print.play.time - a) / (b - a).max(1e-9)) as f32
+                if b > a + 1e-9 {
+                    ((s.print.play.time - a) / (b - a)) as f32
+                } else {
+                    s.print.play.layer_frac as f32
+                }
             })
             .unwrap_or(0.0);
         self.draw_bar.head = head.clamp(0.0, 1.0);
@@ -508,9 +513,14 @@ fn pad_state(state: &AppState) -> Option<PadState> {
     let pv = p.showing()?;
     let top = shown_top_layer(p, pv);
     let (a, b) = layer_span(pv, top);
-    let across = ((p.play.time - a) / (b - a).max(1e-9)) as f32;
+    let across = if b > a + 1e-9 {
+        ((p.play.time - a) / (b - a)) as f32
+    } else {
+        p.play.layer_frac as f32
+    };
     let pauses = pv.pauses.iter().map(|q| (q.layer, q.step())).collect();
-    Some(PadState { max: pv.max_layer(), top, across: Some(across.clamp(0.0, 1.0)), lo: p.play.layer_lo, pauses })
+    let max = pv.max_layer();
+    Some(PadState { max, top, across: Some(across.clamp(0.0, 1.0)), lo: p.play.layer_lo.min(max), pauses })
 }
 
 impl FabSlicePad {
@@ -543,7 +553,9 @@ impl FabSlicePad {
                 cx.action(PrintAction::SetTopLayer(layer));
                 if let (Some(_), Some(pv)) = (ps.across, state.print.showing()) {
                     let (a, b) = layer_span(pv, layer);
-                    cx.action(PrintAction::Scrub(a + (b - a) * fx));
+                    if b > a + 1e-9 {
+                        cx.action(PrintAction::Scrub(a + (b - a) * fx));
+                    }
                 }
             }
         }
@@ -604,6 +616,7 @@ impl Widget for FabSlicePad {
             None => {
                 let Some(pv) = state.print.showing().filter(|_| !state.print.making_preview()) else { return ActionResult::Disabled };
                 let (a, b) = layer_span(pv, shown_top_layer(&state.print, pv));
+                if b <= a + 1e-9 { return ActionResult::Disabled; }
                 cx.action(PrintAction::Scrub(a + (b - a) * value));
             }
         }
@@ -1796,5 +1809,91 @@ mod tests {
         assert!(apply(&mut state, &PrintAction::SelectIssue(3)));
         assert_eq!(state.play.layer_hi, 2, "the layer at its height (0.5 mm in layers 0.2 mm high)");
         assert_eq!(issue_pressed(mid_air, Some(3), RowPart::Prev), Some(*mid_air.last().unwrap()));
+    }
+
+    /// Changing a slicer setting (e.g. infill pattern/density) clears old layers and streams
+    /// untimed live tiles before re-timing: neither the chosen layer range nor the horizontal
+    /// across-layer position in the slice pad may reset during streaming, growing, timing, or
+    /// settling.
+    #[test]
+    fn reslice_preserves_slice_pad_layer_and_horizontal_position() {
+        let untimed = |count: u32| {
+            let mut pv = crate::print::follow::tests::preview_of(count);
+            let m = Arc::get_mut(&mut pv).unwrap();
+            m.total = 0.0;
+            for l in &mut m.layers {
+                l.t_start = 0.0;
+                l.t_end = 0.0;
+            }
+            pv
+        };
+        let timed = |count: u32, sec_per_layer: f64| {
+            let mut pv = crate::print::follow::tests::preview_of(count);
+            let m = Arc::get_mut(&mut pv).unwrap();
+            m.total = count as f64 * sec_per_layer;
+            for (i, l) in m.layers.iter_mut().enumerate() {
+                l.t_start = i as f64 * sec_per_layer;
+                l.t_end = (i + 1) as f64 * sec_per_layer;
+            }
+            pv
+        };
+
+        let mut app = AppState::default();
+        app.print.play.active = true;
+        app.print.time_preview(timed(509, 10.0));
+
+        // Pin Layer 215 (0-based 214), raise floor to layer 30, and scrub 45% across layer 215.
+        assert!(apply(&mut app.print, &PrintAction::SetTopLayer(214)));
+        assert!(apply(&mut app.print, &PrintAction::SetBottomLayer(30)));
+        assert!(apply(&mut app.print, &PrintAction::Scrub(2140.0 + 4.5)));
+        let ps = pad_state(&app).unwrap();
+        assert_eq!((ps.top, ps.lo, ps.max), (214, 30, 508));
+        assert!((ps.across.unwrap() - 0.45).abs() < 1e-4, "initial scrub: {:?}", ps.across);
+
+        // Simulate a settings change (`LiveEvent::Settings`) followed by partial and full untimed
+        // live tile publications, a growing estimate preview, a newly timed preview (different
+        // duration per layer), and finally a settled preview.
+        for partial in [0, 50, 215, 350, 509] {
+            app.print.stream_preview(untimed(partial));
+            assert_eq!(app.print.play.layer_hi, 214, "layer_hi stays pinned at partial count {partial}");
+            assert_eq!(app.print.play.layer_lo, 30, "layer_lo stays pinned at partial count {partial}");
+            let ps = pad_state(&app).unwrap();
+            assert!((ps.across.unwrap() - 0.45).abs() < 1e-4, "horizontal dot does not snap to 0 at partial {partial}: {:?}", ps.across);
+            if partial >= 215 {
+                assert_eq!(ps.top, 214);
+            }
+        }
+
+        // Growing preview arrives (at rest) -> still pinned at layer 214 and 0.45 across.
+        let mut grown = timed(120, 14.0);
+        Arc::get_mut(&mut grown).unwrap().total = 509.0 * 14.0;
+        Arc::get_mut(&mut grown).unwrap().grown = Some(120.0 * 14.0);
+        app.print.grow_preview(grown);
+        let ps = pad_state(&app).unwrap();
+        assert_eq!((ps.top, ps.lo, ps.max), (214, 30, 508));
+        assert!((ps.across.unwrap() - 0.45).abs() < 1e-4, "growing preview keeps across: {:?}", ps.across);
+
+        // Timed preview arrives with new per-layer timing (14 s/layer instead of 10 s/layer).
+        app.print.time_preview(timed(509, 14.0));
+        let ps = pad_state(&app).unwrap();
+        assert_eq!((ps.top, ps.lo, ps.max), (214, 30, 508));
+        assert!((ps.across.unwrap() - 0.45).abs() < 1e-4, "timed preview restores 45% across: {:?}", ps.across);
+
+        // Settled preview arrives with yet another timing (12 s/layer).
+        app.print.set_preview(timed(509, 12.0));
+        let ps = pad_state(&app).unwrap();
+        assert_eq!((ps.top, ps.lo, ps.max), (214, 30, 508));
+        assert!((ps.across.unwrap() - 0.45).abs() < 1e-4, "settled preview keeps 45% across: {:?}", ps.across);
+
+        // Moving back to the full top layer resumes following taller prints and stays at right edge.
+        assert!(apply(&mut app.print, &PrintAction::SetTopLayer(508)));
+        app.print.stream_preview(untimed(509));
+        let ps = pad_state(&app).unwrap();
+        assert_eq!((ps.top, ps.max), (508, 508));
+        assert!((ps.across.unwrap() - 1.0).abs() < 1e-4, "full-layer live tiles stay at right edge: {:?}", ps.across);
+        app.print.time_preview(timed(600, 10.0));
+        let ps = pad_state(&app).unwrap();
+        assert_eq!((ps.top, ps.max), (599, 599));
+        assert!((ps.across.unwrap() - 1.0).abs() < 1e-4);
     }
 }

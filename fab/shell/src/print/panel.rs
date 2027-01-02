@@ -3,7 +3,7 @@
 //! * [`FabSettingsPanel`] — the job: profile source, printer, process and the
 //!   print's colours on the printer's trays (the process's values are the slicer
 //!   panel's, `ui::print_settings`).
-//! * [`FabPrinterPanel`] — the linked printer: the confirm card the top bar's Print opens, the
+//! * [`FabPrinterPanel`] — the linked printer: the confirm card the 3D view's Prepare print opens, the
 //!   printer's card (model, status, nozzles, temperatures), the job in progress, every tray with
 //!   its real colour and the print's colours mapped onto the trays. The confirm card is the only
 //!   way to start a print: Start print shows only while nothing stands in the way, and the card
@@ -294,7 +294,7 @@ script_mod! {
                     spacing: 0
                     padding: Inset{left: theme.prop_pad right: theme.prop_pad top: 0 bottom: 6}
                     link_note := mod.widgets.FabLabelSmall{width: Fill height: Fit margin: Inset{top: 6 bottom: 2} text: "" visible: false}
-                    // the print's question, from the top bar's Print until Start print or Cancel
+                    // the print's question, from Prepare print until Start print or Cancel
                     confirm := Sub{
                         visible: false
                         header +: {hdr +: {icon +: {visible: true draw_icon +: {svg: crate_resource("self://resources/icons/play.svg")}} title +: {text: "Print"}}}

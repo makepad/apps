@@ -54,7 +54,7 @@ pub fn script_mod(vm: &mut ScriptVm) {
     // the printer camera before the print panels: the Printers editor shows it
     ui::camera::script_mod(vm);
     print::script_mod(vm);
-    // Register AiChatPanel before FabAiPanel and FabShell's Dock templates reference it.
+    // Register AiChatPanel before FabAiPanel and FabShell reference it.
     makepad_app_aichat::script_mod(vm);
     ui::script_mod(vm);
 }

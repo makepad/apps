@@ -2177,6 +2177,28 @@ impl NavScheme {
     }
 }
 
+/// Prompt shown over the shell when an action (such as `Cmd+N` / File › New…) would leave a
+/// project with unsaved changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavePrompt {
+    /// Human-readable project name (without the `*` dirty suffix).
+    pub name: String,
+    /// True when the project already has a file on disk (`Save` writes in place); false when it
+    /// has never been saved to a file yet (`Save…` opens the Save As dialog).
+    pub has_file: bool,
+}
+
+/// The person's response to [`SavePrompt`] (`FabSaveAsk`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SavePromptChoice {
+    /// Save changes first (in place or via Save As), then continue with the pending action.
+    Save,
+    /// Continue with the pending action without saving changes.
+    Discard,
+    /// Dismiss the prompt and stay on the current project.
+    Cancel,
+}
+
 /// UI chrome state. Everything a panel needs to draw itself.
 #[derive(Clone, Debug)]
 pub struct UiState {
@@ -2243,6 +2265,8 @@ pub struct UiState {
     pub about_tab: AboutTab,
     /// The plates the Trash question is open for (`FabTrashAsk`); none: it is closed.
     pub trash_ask: Vec<String>,
+    /// Unsaved-changes confirmation dialog (`FabSaveAsk`); `None` when closed.
+    pub save_ask: Option<SavePrompt>,
     /// The page the Model sources editor shows.
     pub sources_page: SourcesPage,
     /// An editor shown alone over the workspace (Edit › 3D Model Sources…), until Back or
@@ -2269,6 +2293,12 @@ pub struct UiState {
     /// Monotonic counter bumped when Frame Selected (`.`) asks the Parts outliner to reveal and
     /// scroll to the currently selected object, feature, or measurement.
     pub parts_reveal_rev: u64,
+    /// The floating AI chat is unfolded; folded it is a pill over the 3D view.
+    pub ai_open: bool,
+    /// How the person sized and moved it.
+    pub ai_card: crate::ui::ai_panel::AiCard,
+    /// The AI chat waits for the person: a call asks before it runs, or for its settings.
+    pub ai_waiting: bool,
     /// True while an AI update submitted from the floating object-prompt toolbar is in flight.
     pub ai_object_busy: bool,
     /// Object IDs being updated by the in-flight floating AI prompt (keeps the spinner anchored).
@@ -2354,18 +2384,9 @@ impl UiState {
         self.workspaces.current().tree.any_instance(&|i| i.editor == Editor::Code)
     }
 
-    /// The shown workspace holds the AI assistant editor (`Editor::Ai`). O(tabs).
-    pub fn ai_shown(&self) -> bool {
-        self.workspaces.current().tree.any_instance(&|i| i.editor == Editor::Ai)
-    }
-
-    /// The AI assistant editor is currently the front, visible tab of an unhidden area in the shown
-    /// workspace. O(areas).
+    /// The floating AI chat is unfolded (folded, it is a pill over the 3D view).
     pub fn ai_visible(&self) -> bool {
-        let ws = self.workspaces.current();
-        ws.tree.areas().into_iter().any(|(area, inst)| {
-            inst.editor == Editor::Ai && ws.maximized.is_none_or(|m| m == area)
-        })
+        self.ai_open
     }
 
     /// The workspace is offered: one holding an experimental family only while View ›
@@ -2501,6 +2522,7 @@ impl Default for UiState {
             about_open: false,
             about_tab: AboutTab::About,
             trash_ask: Vec::new(),
+            save_ask: None,
             sources_page: SourcesPage::Settings,
             page: None,
             document_name: String::new(),
@@ -2513,6 +2535,9 @@ impl Default for UiState {
             analysis_sidebar: true,
             parts_sidebar: true,
             parts_reveal_rev: 0,
+            ai_open: false,
+            ai_card: Default::default(),
+            ai_waiting: false,
             ai_object_busy: false,
             ai_object_targets: Vec::new(),
             parts_side_offered: false,
@@ -3253,12 +3278,16 @@ pub enum PartAction {
     Study { object: String, edit: StudyEdit },
     /// These objects' override of a slicer setting; `None` puts them back on the global one.
     SetPrintSetting { objects: Vec<String>, key: String, value: Option<String> },
+    /// Replace these objects' slicer overrides with `settings` in one undoable step.
+    ApplyPrintSettings { objects: Vec<String>, settings: Vec<(String, String)> },
     /// These objects follow the global settings again.
     ClearPrintSettings { objects: Vec<String> },
     /// The others take this object's overrides.
     CopyPrintSettings { from: String, to: Vec<String> },
     /// The plate's global slicer setting; `None` puts it back on the profile.
     SetPlateSetting { key: String, value: Option<String> },
+    /// Replace the plate's global slicer overrides with `settings` in one undoable step.
+    ApplyPlateSettings { settings: Vec<(String, String)> },
     /// The plate's global set back to the profile.
     ClearPlateSettings,
     /// Its origin to `at` on the bed (mm), turned about it to `rotate` about Z (degrees).
@@ -6363,7 +6392,11 @@ impl AppState {
             self.view.overlays = overlays;
         }
         self.print.play.active = prefs.slice;
+        if self.print.play.active {
+            self.ui.modeling = false;
+        }
         self.print.finish = prefs.surface;
+        self.print.slicer_presets = prefs.slicer_presets;
         self.ui.nav = prefs.nav;
         self.ui.modelling = prefs.modelling;
         self.ui.invert_wheel = prefs.invert_wheel;
@@ -6371,6 +6404,7 @@ impl AppState {
             .part_side_w
             .unwrap_or(crate::ui::stage::PART_SIDE_W)
             .clamp(crate::ui::stage::PART_SIDE_MIN_W, crate::ui::stage::PART_SIDE_MAX_W);
+        self.ui.ai_card = prefs.ai_card;
         self.ui.arm_shown = prefs.arm;
         self.ui.scan_shown = prefs.scan;
         let next_rev = self.ui.workspaces.rev.wrapping_add(1);
@@ -6464,7 +6498,7 @@ impl AppState {
     pub fn render_mode(&self) -> RenderMode {
         if self.force_shown() {
             RenderMode::Force
-        } else if self.print.play.active {
+        } else if self.print.play.active && !self.modeling() {
             RenderMode::Slice
         } else {
             match self.view.look {
@@ -6545,6 +6579,29 @@ impl AppState {
         self.ui.modeling = true;
         self.ui.lay_flat = false;
         self.ui.page = None;
+        self.print.play.active = false;
+        self.print.play.playing = false;
+    }
+
+    /// Prepares the layout for a new Print project: `3D modeling` workspace in the Print workflow
+    /// with the 3D view on the left (floating Parts card visible) and a right-hand dock holding
+    /// `Slicer` and `Printers` tabs (with `Printers` active), with the slicer view active.
+    pub fn open_print_project_view(&mut self) {
+        self.switch_workspace(|ui| {
+            ui.workspaces.open_print_project_view();
+            ui.plate_mode = PlateMode::Design;
+        });
+        self.ui.modeling = false;
+        self.ui.lay_flat = false;
+        self.ui.page = None;
+        self.ui.parts_sidebar = true;
+        self.ui.part_sidebar = true;
+        self.ui.part_side_tab = PartSideTab::Parts;
+        self.ui.tests_sidebar = false;
+        self.force.active = false;
+        self.print.play.active = true;
+        self.print.play.playing = false;
+        self.print.overlay = fab_printability::SurfaceOverlay::None;
     }
 
     /// Close the Project browser (`Editor::Plates`) tab/dock in the current workspace. When
@@ -6565,107 +6622,9 @@ impl AppState {
         done
     }
 
-    /// Replace the Project browser (`Editor::Plates`) in-place with the AI assistant
-    /// (`Editor::Ai`), keeping the exact right-hand dock slot and width. Falls back to opening
-    /// the AI assistant dock if Project browser is not currently shown.
-    pub fn replace_plates_with_ai(&mut self) -> bool {
-        let ws = self.ui.workspaces.current();
-        let Some(plates_area) = ws.tree.showing(Editor::Plates) else {
-            return self.show_ai(true);
-        };
-        let plates_inst = ws
-            .tree
-            .stack_of(plates_area)
-            .and_then(|(tabs, _)| tabs.into_iter().find(|i| i.editor == Editor::Plates));
-        let existing_ai = ws.tree.showing(Editor::Ai);
-        let mut changed = false;
-        if existing_ai.is_some() {
-            if let Some(inst) = plates_inst {
-                changed |= self
-                    .ui
-                    .workspaces
-                    .edit(WorkspaceOp::CloseTab { area: plates_area, instance: inst })
-                    .is_ok();
-            }
-            changed |= self.show_ai(true);
-        } else {
-            if ws.maximized.is_some_and(|m| m != plates_area) {
-                changed |= self.ui.workspaces.edit(WorkspaceOp::Maximize { area: None }).is_ok();
-            }
-            // Select Plates first so SetEditor replaces Plates rather than an unrelated front tab.
-            if let Some(inst) = plates_inst {
-                let _ = self.ui.workspaces.edit(WorkspaceOp::Select { area: plates_area, instance: inst });
-            }
-            changed |= self
-                .ui
-                .workspaces
-                .edit(WorkspaceOp::SetEditor { area: plates_area, editor: Editor::Ai })
-                .is_ok();
-            if changed && !self.ui.workspaces.temp_shown() {
-                self.ui.workspaces.save();
-            }
-        }
-        changed
-    }
-
-    /// Show or hide Fab's docked AI assistant (`Editor::Ai`) in the current workspace. Opening
-    /// brings an existing AI tab to the front (clearing maximize if another area hid it) or splits
-    /// a full-height right-hand dock pane at the remembered width. Closing saves the split width
-    /// and closes the AI tab (leaving the conversation resident in the dock).
+    /// Unfold or fold the floating AI chat ([`crate::ui::ai_panel::FabAiFloat`]).
     pub fn show_ai(&mut self, on: bool) -> bool {
-        if on {
-            let ws = self.ui.workspaces.current();
-            if let Some(area) = ws.tree.showing(Editor::Ai) {
-                let mut changed = false;
-                if ws.maximized.is_some_and(|m| m != area) {
-                    changed |= self.ui.workspaces.edit(WorkspaceOp::Maximize { area: None }).is_ok();
-                }
-                let instance = self.ui.workspaces.current().tree
-                    .stack_of(area)
-                    .and_then(|(tabs, _)| tabs.into_iter().find(|i| i.editor == Editor::Ai))
-                    .unwrap_or_else(|| crate::ui::areas::Instance::first(Editor::Ai));
-                changed |= self.ui.workspaces.edit(WorkspaceOp::Select { area, instance }).is_ok();
-                if changed {
-                    self.ui.workspaces.save();
-                }
-                return changed;
-            }
-            let root = ws.tree.id();
-            if ws.maximized.is_some() {
-                let _ = self.ui.workspaces.edit(WorkspaceOp::Maximize { area: None });
-            }
-            let width = crate::view_prefs::load_ai_width().unwrap_or(crate::workspaces::AI_START_W);
-            let op = WorkspaceOp::Split {
-                area: root,
-                side: crate::ui::areas::Side::Right,
-                editor: Editor::Ai,
-                align: SplitterAlign::FromB(width),
-            };
-            let done = self.ui.workspaces.edit(op).is_ok();
-            if done {
-                self.ui.workspaces.save();
-            }
-            done
-        } else {
-            let tree = &self.ui.workspaces.current().tree;
-            let Some(area) = tree.showing(Editor::Ai) else { return false };
-            let Some(instance) = tree.stack_of(area).and_then(|(tabs, _)| tabs.into_iter().find(|i| i.editor == Editor::Ai)) else {
-                return false;
-            };
-            if let Some((_, SplitterAxis::Horizontal, SplitterAlign::FromB(w), true)) = tree.parent_split(area) {
-                crate::view_prefs::save_ai_width(w);
-            }
-            let done = self.ui.workspaces.edit(WorkspaceOp::CloseTab { area, instance }).is_ok();
-            if done {
-                self.ui.workspaces.save();
-            }
-            done
-        }
-    }
-
-    fn toggle_ai(&mut self) -> bool {
-        let visible = self.ui.ai_visible();
-        self.show_ai(!visible)
+        std::mem::replace(&mut self.ui.ai_open, on) != on
     }
 
     /// What follows the plate mode in force, once it moved from `before` to [`UiState::mode`]
@@ -7496,7 +7455,7 @@ impl AppState {
             ExportRenderExrDialog | ExportRenderPngDialog | LoadEnvironmentExrDialog => false,
             ShowCode(on) => self.show_code(*on),
             ShowAi(on) => self.show_ai(*on),
-            ToggleAi => self.toggle_ai(),
+            ToggleAi => self.show_ai(!self.ui.ai_open),
             // Turning an experimental workspace on also opens it: whoever switches it on wants
             // to see it. Turning it off while it shows goes back to Design.
             ShowArm(on) | ShowScan(on) => {
@@ -7636,15 +7595,6 @@ impl AppState {
                 changed
             }
             EditAreas(op) => {
-                if let WorkspaceOp::CloseTab { area, instance } = *op {
-                    if instance.editor == Editor::Ai {
-                        if let Some((_, SplitterAxis::Horizontal, SplitterAlign::FromB(w), true)) =
-                            self.ui.workspaces.current().tree.parent_split(area)
-                        {
-                            crate::view_prefs::save_ai_width(w);
-                        }
-                    }
-                }
                 let done = self.ui.workspaces.edit(*op).is_ok();
                 if done && !matches!(op, WorkspaceOp::Resize { .. }) && !self.ui.workspaces.temp_shown() {
                     self.ui.workspaces.save();
@@ -7674,13 +7624,7 @@ impl AppState {
             ShowPlates => false,
             ClosePlates => self.close_plates(),
             NewProject(_) => false,
-            StartAiProject(prompt) => {
-                if prompt.trim().is_empty() {
-                    false
-                } else {
-                    self.replace_plates_with_ai()
-                }
-            }
+            StartAiProject(prompt) => !prompt.trim().is_empty() && self.show_ai(true),
             ShowKeymapHelp(open) => {
                 self.ui.keymap_help_open = *open;
                 true
@@ -7701,6 +7645,14 @@ impl AppState {
             }
             AskTrashPlates(plates) => {
                 self.ui.trash_ask = plates.clone();
+                true
+            }
+            AskSaveChanges(prompt) => {
+                self.ui.save_ask = prompt.clone();
+                true
+            }
+            ResolveSaveChanges(_) => {
+                self.ui.save_ask = None;
                 true
             }
             // External Resources and Licences and 3D Model Sources live as tabs of the About dialog.
@@ -7735,9 +7687,14 @@ impl AppState {
                 true
             }
             SetModeling(on) => {
-                let changed = std::mem::replace(&mut self.ui.modeling, *on) != *on;
+                let mut changed = std::mem::replace(&mut self.ui.modeling, *on) != *on;
                 if *on {
                     self.ui.lay_flat = false;
+                    if self.print.play.active {
+                        self.print.play.active = false;
+                        self.print.play.playing = false;
+                        changed = true;
+                    }
                 }
                 changed
             }
@@ -8155,6 +8112,10 @@ pub enum ShellAction {
     /// Ask whether to move plates' files to the Trash (a dialog at the window's centre), or
     /// close the question (none).
     AskTrashPlates(Vec<String>),
+    /// Open or close the unsaved-changes confirmation dialog (`FabSaveAsk`).
+    AskSaveChanges(Option<SavePrompt>),
+    /// The person answered the unsaved-changes confirmation dialog (`Save`, `Don't Save`, or `Cancel`).
+    ResolveSaveChanges(SavePromptChoice),
     /// The progress card of a job that failed was closed.
     CloseProgressCard,
     LoadStarted(PathBuf),
@@ -8233,9 +8194,9 @@ pub enum ShellAction {
     PickOverride(Option<String>),
     /// Design's code split beside the view: shown or hidden.
     ShowCode(bool),
-    /// Fab's docked AI assistant editor (`Editor::Ai`): shown or hidden in the active workspace.
+    /// The floating AI chat unfolded with its composer focused, or folded.
     ShowAi(bool),
-    /// Toggle Fab's docked AI assistant editor (`Editor::Ai`).
+    /// Unfold or fold the floating AI chat.
     ToggleAi,
     /// View › Experimental › Arm: the Arm workspace offered or hidden.
     ShowArm(bool),
@@ -8294,12 +8255,12 @@ pub enum ShellAction {
     ToggleCommandPalette,
     /// Bring the Plates panel forward (File > Browse Plates…).
     ShowPlates,
-    /// Close the Project browser (`Editor::Plates`) dock smoothly (e.g. after selecting a project).
+    /// Close the Project browser (`Editor::Plates`) dock smoothly. Opening a project leaves it open.
     ClosePlates,
     /// Start a new empty project in the chosen workflow (`Design`, `Print`, or `Electronics`).
     NewProject(NewProjectKind),
-    /// Submit a project description from the Project browser's top AI input: replaces the
-    /// Project browser in-place with the AI chat and sends the prompt.
+    /// Submit a project description from the Project browser's top AI input: unfolds the AI
+    /// chat and sends the prompt.
     StartAiProject(String),
     /// The system's open dialog (File > Open…), with Fab's file filters; its answer is `OpenFile`.
     OpenDialog,

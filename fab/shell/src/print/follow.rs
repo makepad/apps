@@ -731,7 +731,11 @@ fn place_on_job(state: &mut PrintState, now: f64) -> bool {
     p.playing = false;
     p.layer_lo = 0;
     p.layer_hi = hi;
+    p.follow_top = hi >= pv.max_layer();
     p.time = time;
+    if let Some(frac) = super::layer_fraction(&pv, hi, time) {
+        p.layer_frac = frac;
+    }
     state.focus_layer = Some(hi);
     // In-layer clock motion only affects the nozzle and playback readouts.
     if changed { state.bump(); }

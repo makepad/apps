@@ -773,6 +773,9 @@ struct Worker {
     taken: Vec<BrepTaken>,
     /// What the step being built noted.
     note: Option<StepNote>,
+    /// Precomputed face names produced alongside a reordered replay (stored into `Kept.names`
+    /// so `names_of` never has to guess names from the non-reordered graph).
+    built_names: Option<Arc<Vec<Names>>>,
 }
 
 /// The body's entity for each of a copy's: `copy` and `body` list them in the same order.
@@ -896,7 +899,7 @@ impl Worker {
             fail_fast_step: None,
             failing: None, kernel: ops::new_kernel(Modelling::Exact), serial: 0,
             bodies: HashMap::new(), body_bytes: 0, over_alone: false, meshes: HashMap::new(), clock: 0,
-            input_names: None, input_seam_origin: None, taken: Vec::new(), note: None,
+            input_names: None, input_seam_origin: None, taken: Vec::new(), note: None, built_names: None,
         }
     }
 
@@ -1033,6 +1036,7 @@ impl Worker {
                 self.failing = Some(step.key);
                 self.taken.clear();
                 self.note = None;
+                self.built_names = None;
                 let built_step = self.step_with_floor(&steps[..=index], step, cancel, mode)?;
                 self.input_names = None;
                 let (body, trust, verdict) = match built_step {
@@ -1071,7 +1075,7 @@ impl Worker {
                 if mode == Modelling::Fast {
                     self.shared.forget_measure((step.key, mode));
                 }
-                self.bodies.insert((step.key, mode), Kept { body, weight, trust, verdict, used: self.clock, bounds: None, measure: None, centroid: None, entities: None, names: None });
+                self.bodies.insert((step.key, mode), Kept { body, weight, trust, verdict, used: self.clock, bounds: None, measure: None, centroid: None, entities: None, names: self.built_names.take() });
                 #[cfg(test)]
                 { self.steps_built += 1; }
                 let flaw = mode == Modelling::Fast && verdict == Some(Verdict::Flawed);
@@ -1649,7 +1653,13 @@ impl Worker {
                 prepare(w)?;
                 let mut k = ops::renewed(&w.kernel, seed, mode);
                 if mode == Modelling::Exact {
-                    return Ok(StepBuild::Body(Rc::new(w.build(&mut k, prefix, step, mode)?), Trust::Exact, None));
+                    let body = match w.build(&mut k, prefix, step, mode) {
+                        Ok(body) => body,
+                        Err(err) => match w.try_replay_around_pinched_fillet(prefix, step, cancel, mode, mode, err)? {
+                            (body, _) => body,
+                        },
+                    };
+                    return Ok(StepBuild::Body(Rc::new(body), Trust::Exact, None));
                 }
                 #[cfg(test)]
                 if w.fail_fast_step == Some(step.key) {
@@ -1658,31 +1668,40 @@ impl Worker {
                 if w.fast != Shortcuts::FAST {
                     set_shortcuts(&mut k, w.fast);
                 }
-                let body = match w.build(&mut k, prefix, step, mode) {
-                    Ok(body) => body,
-                    // A clean geometric blend refusal where zero Fast boolean/trim/line/seam
-                    // shortcuts fired will execute identically in Exact (`certify_fast` only emits
-                    // `NotCertified`/`NotConverged` when true pointwise error already exceeds
-                    // tolerance). Clean `NoRoom` refusals (rolling ball wider than a face or
-                    // neighbour) are purely geometric even on Fast-built ancestors, so skip the
-                    // redundant Exact chain rebuild; keep `!chain` for merge/trim/vertex refusals.
-                    Err(BrepError::Kernel(msg))
-                        if matches!(step.op, BrepOp::Fillet { .. } | BrepOp::Chamfer { .. } | BrepOp::BevelVertex { .. })
-                            && hits(&k) == [0; 4]
-                            && ops::is_blend_geometric_refusal(&msg) =>
-                    {
-                        return Err(BrepError::Input(msg));
+                let (body, gate_hits) = match w.build(&mut k, prefix, step, mode) {
+                    Ok(body) => (body, hits(&k)),
+                    Err(err) => {
+                        match w.try_replay_around_pinched_fillet(prefix, step, cancel, mode, mode, err) {
+                            Ok(replayed) => replayed,
+                            // A clean geometric blend refusal where zero Fast boolean/trim/line/seam
+                            // shortcuts fired will execute identically in Exact (`certify_fast` only emits
+                            // `NotCertified`/`NotConverged` when true pointwise error already exceeds
+                            // tolerance). Clean `NoRoom` refusals (rolling ball wider than a face or
+                            // neighbour) are purely geometric even on Fast-built ancestors, so skip the
+                            // redundant Exact chain rebuild; keep `!chain` for merge/trim/vertex refusals.
+                            Err(BrepError::Kernel(msg))
+                                if matches!(step.op, BrepOp::Fillet { .. } | BrepOp::Chamfer { .. } | BrepOp::BevelVertex { .. })
+                                    && hits(&k) == [0; 4]
+                                    && ops::is_blend_geometric_refusal(&msg) =>
+                            {
+                                return Err(BrepError::Input(msg));
+                            }
+                            Err(e) => return Err(e),
+                        }
                     }
-                    Err(e) => return Err(e),
                 };
-                Ok(StepBuild::Fast(Rc::new(body), hits(&k)))
+                Ok(StepBuild::Fast(Rc::new(body), gate_hits))
             }, |w| {
                 if chain {
                     return w.retry_unchecked_chain_exact(prefix, cancel);
                 }
                 prepare(w)?;
                 let mut k = ops::renewed(&w.kernel, seed, Modelling::Exact);
-                Ok(StepBuild::Body(Rc::new(w.build(&mut k, prefix, step, mode)?), Trust::Unchecked, None))
+                let body = match w.build(&mut k, prefix, step, mode) {
+                    Ok(body) => body,
+                    Err(err) => w.try_replay_around_pinched_fillet(prefix, step, cancel, Modelling::Exact, mode, err)?.0,
+                };
+                Ok(StepBuild::Body(Rc::new(body), Trust::Unchecked, None))
             })
         };
         body.map_err(|e| match e {
@@ -1772,8 +1791,14 @@ impl Worker {
             self.serial = 0;
             self.taken.clear();
             self.note = None;
+            self.built_names = None;
             let mut k = ops::renewed(&self.kernel, seed(&step.key), Modelling::Exact);
-            let res = self.build(&mut k, &prefix[..=idx], step, Modelling::Fast);
+            let res = match self.build(&mut k, &prefix[..=idx], step, Modelling::Fast) {
+                Ok(body) => Ok(body),
+                Err(err) => self
+                    .try_replay_around_pinched_fillet(&prefix[..=idx], step, cancel, Modelling::Exact, Modelling::Fast, err)
+                    .map(|(body, _)| body),
+            };
             self.input_names = None;
             let body = Rc::new(res?);
             if is_last {
@@ -1795,7 +1820,7 @@ impl Worker {
             self.body_bytes += weight;
             if let Some(old) = self.bodies.insert(
                 fast,
-                Kept { body, weight, trust: Trust::Unchecked, verdict: None, used: self.clock, bounds: None, measure: None, centroid: None, entities: None, names: None },
+                Kept { body, weight, trust: Trust::Unchecked, verdict: None, used: self.clock, bounds: None, measure: None, centroid: None, entities: None, names: self.built_names.take() },
             ) {
                 if Rc::strong_count(&old.body) == 1 {
                     self.body_bytes -= old.weight;
@@ -1847,11 +1872,189 @@ impl Worker {
         self.serial = 0;
         self.taken.clear();
         self.note = None;
+        self.built_names = None;
         self.shared.fallbacks.fetch_add(1, Ordering::Relaxed);
         if panicked {
             self.shared.fast_panics.fetch_add(1, Ordering::Relaxed);
         }
         Ok((why, panicked))
+    }
+
+    /// When a `Fillet` or `Chamfer` fails because one of its picked edges terminates at a
+    /// degenerate swept-turn torus vertex created by an earlier `Fillet` step `S` (for example,
+    /// filleting a boss's vertical corner edge after a concave base seam fillet wrapped a pinched
+    /// horn torus around that corner), replay `[between..., step, S]` on `S`'s input body with
+    /// full face-name propagation. Re-applying `S` last rolls the concave seam smoothly around
+    /// the newly beveled corner instead of leaking across a zero-radius torus pole.
+    fn try_replay_around_pinched_fillet(
+        &mut self,
+        prefix: &[BrepStep],
+        step: &BrepStep,
+        cancel: &CancelToken,
+        k_mode: Modelling,
+        lookup_mode: Modelling,
+        orig_err: BrepError,
+    ) -> Result<(Body, [u64; 4]), BrepError> {
+        let edges = match &step.op {
+            BrepOp::Fillet { edges, .. } | BrepOp::Chamfer { edges, .. } => edges,
+            _ => return Err(orig_err),
+        };
+        match &orig_err {
+            BrepError::Cancelled | BrepError::Input(_) | BrepError::Lost { .. } => return Err(orig_err),
+            BrepError::Kernel(msg) if ops::is_blend_no_room_msg(msg) => return Err(orig_err),
+            BrepError::Kernel(_) | BrepError::Internal(_) => {}
+        }
+        let Some(&in_key) = step.inputs.first() else {
+            return Err(orig_err);
+        };
+        let input_names = match &self.input_names {
+            Some(n) => n.clone(),
+            None => match self.names_of(prefix, &in_key, cancel, lookup_mode) {
+                Ok(n) => n,
+                Err(BrepError::Cancelled) => return Err(BrepError::Cancelled),
+                Err(_) => return Err(orig_err),
+            },
+        };
+        let seam_origin = outermost_boolean_key(prefix, in_key);
+        let blocking_origins = {
+            let Some(kept) = self.bodies.get(&(in_key, lookup_mode)) else {
+                return Err(orig_err);
+            };
+            let mut inspect_k = ops::renewed(&self.kernel, seed(&step.key), k_mode);
+            let Ok(mut in_body) = ops::copy_body(&mut inspect_k, &kept.body, 1) else {
+                return Err(orig_err);
+            };
+            let Ok(picked) = select_edges(&inspect_k, &mut in_body, edges, Some(&input_names), seam_origin, &mut Vec::new()) else {
+                return Err(orig_err);
+            };
+            endpoint_pinched_torus_origins(&in_body, &picked, &input_names)
+        };
+        if blocking_origins.is_empty() {
+            return Err(orig_err);
+        }
+        let Some((blocking_step, between)) = find_blocking_fillet_chain(prefix, in_key, &blocking_origins) else {
+            return Err(orig_err);
+        };
+        let Some(&base_key) = blocking_step.inputs.first() else {
+            return Err(orig_err);
+        };
+        if !self.bodies.contains_key(&(base_key, lookup_mode)) {
+            return Err(orig_err);
+        }
+        let base_names = match self.names_of(prefix, &base_key, cancel, lookup_mode) {
+            Ok(n) => n,
+            Err(BrepError::Cancelled) => return Err(BrepError::Cancelled),
+            Err(_) => return Err(orig_err),
+        };
+        let mut replay_k = ops::renewed(&self.kernel, seed(&step.key), k_mode);
+        if k_mode == Modelling::Fast && self.fast != Shortcuts::FAST {
+            set_shortcuts(&mut replay_k, self.fast);
+        }
+        let mut cur_body = {
+            let kept = &self.bodies[&(base_key, lookup_mode)];
+            match ops::copy_body(&mut replay_k, &kept.body, 1) {
+                Ok(b) => b,
+                Err(BrepError::Cancelled) => return Err(BrepError::Cancelled),
+                Err(_) => return Err(orig_err),
+            }
+        };
+        let mut cur_names: Vec<Names> = (*base_names).clone();
+        let mut step_taken: Vec<BrepTaken> = Vec::new();
+        let mut replay_seq: Vec<&BrepStep> = between;
+        replay_seq.push(step);
+        replay_seq.push(blocking_step);
+
+        for (i, s) in replay_seq.iter().enumerate() {
+            cancel.check()?;
+            if identity_place(&s.op) {
+                cur_names = promote_placed_names(prefix, s, &cur_names, s.key);
+                continue;
+            }
+            let s_seam = s.inputs.first().and_then(|&inp| outermost_boolean_key(prefix, inp));
+            let mut local_taken = Vec::new();
+            let domain = 10 + i as u64;
+            let step_res: Result<Body, BrepError> = (|mut body: Body| match &s.op {
+                BrepOp::Fillet { radius, edges: s_edges, mode: fmode, tension } => {
+                    let mut ids = select_edges(&replay_k, &mut body, s_edges, Some(&cur_names), s_seam, &mut local_taken)?;
+                    if s.key == blocking_step.key && !s_edges.any.iter().any(|f| f.seam) {
+                        ids = expand_tangent_chain(&replay_k, &mut body, &cur_names, &ids)?;
+                    }
+                    let mut before = ops::copy_body(&mut replay_k, &body, domain)?;
+                    let picked = names::picked(&replay_k, &mut before, &cur_names, &ids)?;
+                    ops::fillet_with_mode(&mut replay_k, &mut body, &ids, *radius, *fmode, *tension)?;
+                    let rec = names::Step {
+                        key: s.key,
+                        offset: 0.0,
+                        shell: 0.0,
+                        blend: Some((&picked[..], *radius, true)),
+                        vertex_bevel: None,
+                        boolean: false,
+                    };
+                    cur_names = names::carry(&replay_k, &mut body, &mut [before], &[cur_names.clone()], &rec)?;
+                    Ok(body)
+                }
+                BrepOp::Chamfer { size, edges: s_edges } => {
+                    let ids = select_edges(&replay_k, &mut body, s_edges, Some(&cur_names), s_seam, &mut local_taken)?;
+                    let mut before = ops::copy_body(&mut replay_k, &body, domain)?;
+                    let picked = names::picked(&replay_k, &mut before, &cur_names, &ids)?;
+                    ops::chamfer(&mut replay_k, &mut body, &ids, *size)?;
+                    let rec = names::Step {
+                        key: s.key,
+                        offset: 0.0,
+                        shell: 0.0,
+                        blend: Some((&picked[..], *size, false)),
+                        vertex_bevel: None,
+                        boolean: false,
+                    };
+                    cur_names = names::carry(&replay_k, &mut body, &mut [before], &[cur_names.clone()], &rec)?;
+                    Ok(body)
+                }
+                BrepOp::BevelVertex { size, round, vertices } => {
+                    let corners = select_vertices(&replay_k, &mut body, vertices, Some(&cur_names), Some(&mut local_taken))?;
+                    let picked_verts: Vec<names::PickedVertex> = corners
+                        .iter()
+                        .map(|c| names::PickedVertex {
+                            at: c.at,
+                            faces: c.face_indices.iter().filter_map(|&fi| cur_names.get(fi).cloned()).collect(),
+                        })
+                        .collect();
+                    let before = ops::copy_body(&mut replay_k, &body, domain)?;
+                    let mut out_body = ops::bevel_vertices(&mut replay_k, body, &corners, *size, *round)?;
+                    let rec = names::Step {
+                        key: s.key,
+                        offset: 0.0,
+                        shell: 0.0,
+                        blend: None,
+                        vertex_bevel: Some(&picked_verts[..]),
+                        boolean: false,
+                    };
+                    cur_names = names::carry(&replay_k, &mut out_body, &mut [before], &[cur_names.clone()], &rec)?;
+                    Ok(out_body)
+                }
+                _ => Err(BrepError::Kernel(String::new())),
+            })(cur_body);
+            match step_res {
+                Ok(next_body) => {
+                    cur_body = next_body;
+                    if s.key == step.key {
+                        step_taken = local_taken;
+                    }
+                }
+                Err(BrepError::Cancelled) => return Err(BrepError::Cancelled),
+                Err(err) => {
+                    // If `step` itself produced a cleaner geometric fit refusal (e.g. "fits up to
+                    // 4.9 mm" against an earlier top fillet), surface that instead of the
+                    // pinched-torus trim leak error.
+                    if s.key == step.key && matches!(&err, BrepError::Kernel(m) if ops::is_blend_no_room_msg(m)) {
+                        return Err(err);
+                    }
+                    return Err(orig_err);
+                }
+            }
+        }
+        self.taken = step_taken;
+        self.built_names = Some(Arc::new(cur_names));
+        Ok((cur_body, hits(&replay_k)))
     }
 
     fn build(&mut self, k: &mut Kernel, prefix: &[BrepStep], step: &BrepStep, mode: Modelling) -> Result<Body, BrepError> {
@@ -2751,6 +2954,114 @@ pub fn select_edges(k: &Kernel, b: &mut Body, sel: &EdgeSel, names: Option<&[Nam
         return Err(BrepError::Input(format!("no edge matches this selection ({} sharp edges on the body)", edges.len())));
     }
     Ok(out)
+}
+
+/// Origins of earlier `Fillet` steps whose swept-turn torus / corner patch touches an endpoint
+/// vertex of `picked` (excluding `picked`'s own adjacent faces).
+fn endpoint_pinched_torus_origins(b: &Body, picked: &[makepad_csg_brep::EdgeId], names: &[Names]) -> HashSet<Key> {
+    use makepad_csg_brep::surface::surface::SurfaceKind;
+    use makepad_csg_brep::topology::{edge, face::p2 as face2};
+    use makepad_csg_graph::edges::Role;
+
+    let mut picked_verts = HashSet::new();
+    let mut picked_own_faces = HashSet::new();
+    for &e in picked {
+        if let Ok((v0, v1)) = edge::start_end_vertices(b, e) {
+            picked_verts.insert(v0);
+            picked_verts.insert(v1);
+        }
+        if let Ok(fs) = names::edge_faces(b, e) {
+            picked_own_faces.extend(fs);
+        }
+    }
+    if picked_verts.is_empty() {
+        return HashSet::new();
+    }
+    let Ok(body_faces) = names::faces_of(b) else { return HashSet::new() };
+    let face_idx: HashMap<FaceId, usize> = body_faces.iter().enumerate().map(|(i, &f)| (f, i)).collect();
+    let mut origins = HashSet::new();
+    for &e in b.edge_list() {
+        let Ok((v0, v1)) = edge::start_end_vertices(b, e) else { continue };
+        if !picked_verts.contains(&v0) && !picked_verts.contains(&v1) {
+            continue;
+        }
+        let Ok(fs) = names::edge_faces(b, e) else { continue };
+        for f in fs {
+            if picked_own_faces.contains(&f) {
+                continue;
+            }
+            let Some(&idx) = face_idx.get(&f) else { continue };
+            let Some(fnames) = names.get(idx) else { continue };
+            let is_torus = face2::surface(b, f)
+                .ok()
+                .flatten()
+                .is_some_and(|s| matches!(s.kind(), SurfaceKind::Torus(_)));
+            for n in fnames {
+                if matches!(n.role, Role::Corner(..)) || (is_torus && matches!(n.role, Role::Blend(..))) {
+                    origins.insert(n.origin);
+                }
+            }
+        }
+    }
+    origins
+}
+
+/// Walk backward along single-input local bevel/identity-place steps from `start_key` in `prefix`
+/// to locate the blocking earlier `BrepOp::Fillet` step whose key is in `blocking_origins`.
+/// Returns `(blocking_step, intervening_steps_in_forward_order)`.
+fn find_blocking_fillet_chain<'a>(
+    prefix: &'a [BrepStep],
+    start_key: Key,
+    blocking_origins: &HashSet<Key>,
+) -> Option<(&'a BrepStep, Vec<&'a BrepStep>)> {
+    let mut between: Vec<&'a BrepStep> = Vec::new();
+    let mut cur = start_key;
+    for _ in 0..prefix.len() {
+        let s = prefix.iter().find(|p| p.key == cur)?;
+        if blocking_origins.contains(&s.key) && matches!(s.op, BrepOp::Fillet { .. }) && s.inputs.len() == 1 {
+            between.reverse();
+            return Some((s, between));
+        }
+        let allow_between = s.inputs.len() == 1
+            && (matches!(s.op, BrepOp::Fillet { .. } | BrepOp::Chamfer { .. } | BrepOp::BevelVertex { .. })
+                || identity_place(&s.op));
+        if !allow_between {
+            return None;
+        }
+        between.push(s);
+        cur = s.inputs[0];
+    }
+    None
+}
+
+/// Expand `picked` along tangent-continuous sharp edges on `b` (so a deferred non-seam base
+/// fillet automatically includes any newly rounded corner arc bridging two of its edges).
+fn expand_tangent_chain(
+    k: &Kernel,
+    b: &mut Body,
+    names: &[Names],
+    picked: &[makepad_csg_brep::EdgeId],
+) -> Result<Vec<makepad_csg_brep::EdgeId>, BrepError> {
+    if picked.is_empty() {
+        return Ok(Vec::new());
+    }
+    let all = query::edges(k, b)?;
+    let body_faces = names::faces_of(b)?;
+    let face_index: HashMap<FaceId, usize> = body_faces.iter().enumerate().map(|(i, &f)| (f, i)).collect();
+    let sampled: Vec<_> = all
+        .iter()
+        .filter(|e| !e.smooth)
+        .map(|e| {
+            let fnames: Vec<Vec<&makepad_csg_graph::edges::FaceName>> = names::edge_faces(b, e.id)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|fid| face_index.get(&fid).and_then(|&i| names.get(i)))
+                .map(|ns| ns.iter().collect())
+                .collect();
+            (e.id, &e.points[..], fnames)
+        })
+        .collect();
+    Ok(names::bevel_chain(&sampled, picked))
 }
 
 #[cfg(test)]
@@ -4010,6 +4321,148 @@ mod tests {
                 let d_res = evaluated(&mut w, &d_steps, Modelling::Fast)?;
                 assert_eq!(open_edges(&d_res.mesh), 0, "D-shape curved corner (round={round}) must be watertight");
             }
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn boss_vertical_corner_fillet_and_chamfer_succeed_over_base_seam_fillet() {
+        on_kernel_stack(|| {
+            let open_edges = |mesh: &TriMesh| -> usize {
+                let mut directed = std::collections::HashMap::<(u32, u32), i32>::new();
+                for tri in &mesh.triangles {
+                    for (a, c) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                        if a < c {
+                            *directed.entry((a, c)).or_default() += 1;
+                        } else {
+                            *directed.entry((c, a)).or_default() -= 1;
+                        }
+                    }
+                }
+                directed.values().filter(|&&n| n != 0).count()
+            };
+            let mut w = Worker::new(Arc::default());
+            let (k_base0, k_base, k_boss0, k_boss, k_union, k_seam, k_top) = (
+                [180; 32], [181; 32], [182; 32], [183; 32], [184; 32], [185; 32], [186; 32],
+            );
+            let seam_sel = EdgeSel {
+                any: vec![EdgeFilter { seam: true, ..Default::default() }],
+                named: Vec::new(),
+            };
+            let top_sel = EdgeSel {
+                any: vec![EdgeFilter { top: true, ..Default::default() }],
+                named: Vec::new(),
+            };
+            let prefix_base = |seam_r: f64, seam_key: Key, top_key: Key| -> Vec<BrepStep> {
+                vec![
+                    BrepStep { key: k_base0, op: BrepOp::Box { size: [200.0, 30.0, 140.0] }, inputs: vec![] },
+                    BrepStep { key: k_base, op: BrepOp::Place { at: [0.0, 15.0, 0.0], rotate: [0.0; 3], scale: [1.0; 3] }, inputs: vec![k_base0] },
+                    BrepStep { key: k_boss0, op: BrepOp::Box { size: [80.0, 35.0, 50.0] }, inputs: vec![] },
+                    BrepStep { key: k_boss, op: BrepOp::Place { at: [0.0, 47.5, 0.0], rotate: [0.0; 3], scale: [1.0; 3] }, inputs: vec![k_boss0] },
+                    BrepStep { key: k_union, op: BrepOp::Boolean { mode: BoolMode::Union }, inputs: vec![k_base, k_boss] },
+                    BrepStep {
+                        key: seam_key,
+                        op: BrepOp::Fillet { radius: seam_r, edges: seam_sel.clone(), mode: makepad_csg_graph::FilletMode::Round, tension: None },
+                        inputs: vec![k_union],
+                    },
+                    BrepStep {
+                        key: top_key,
+                        op: BrepOp::Fillet { radius: 5.0, edges: top_sel.clone(), mode: makepad_csg_graph::FilletMode::Round, tension: None },
+                        inputs: vec![seam_key],
+                    },
+                ]
+            };
+
+            // 1. Stack all 4 vertical corner chains sequentially over an 8 mm base seam fillet + 5 mm top fillet.
+            let corners = [
+                ([190; 32], [-40.0, 49.0, 25.0]),
+                ([191; 32], [40.0, 49.0, 25.0]),
+                ([192; 32], [40.0, 49.0, -25.0]),
+                ([193; 32], [-40.0, 49.0, -25.0]),
+            ];
+            let mut steps = prefix_base(8.0, k_seam, k_top);
+            let mut prev = k_top;
+            for (ci, (ckey, near_pt)) in corners.into_iter().enumerate() {
+                let sel = EdgeSel {
+                    any: vec![EdgeFilter { near: Some(near_pt), chain: true, ..Default::default() }],
+                    named: Vec::new(),
+                };
+                steps.push(BrepStep {
+                    key: ckey,
+                    op: BrepOp::Fillet { radius: 3.0, edges: sel, mode: makepad_csg_graph::FilletMode::Round, tension: None },
+                    inputs: vec![prev],
+                });
+                let res = evaluated(&mut w, &steps, Modelling::Fast)
+                    .unwrap_or_else(|e| panic!("vertical corner {ci} fillet failed: {e}"));
+                assert_eq!(open_edges(&res.mesh), 0, "corner {ci} mesh must be watertight");
+                let names = w.names_of(&steps, &ckey, &CancelToken::default(), Modelling::Fast)?;
+                assert!(
+                    names.iter().any(|ns| ns.iter().any(|n| n.origin == ckey)),
+                    "corner {ci} blend faces must keep their step origin"
+                );
+                assert!(
+                    names.iter().any(|ns| ns.iter().any(|n| n.origin == k_seam)),
+                    "replayed base seam faces must keep their seam origin"
+                );
+                prev = ckey;
+            }
+
+            // 2. Oversized 6 mm vertical fillet (> 5 mm top fillet) surfaces the exact NoRoom fit hint.
+            let mut over_steps = prefix_base(8.0, k_seam, k_top);
+            over_steps.push(BrepStep {
+                key: [194; 32],
+                op: BrepOp::Fillet {
+                    radius: 6.0,
+                    edges: EdgeSel {
+                        any: vec![EdgeFilter { near: Some([-40.0, 49.0, 25.0]), chain: true, ..Default::default() }],
+                        named: Vec::new(),
+                    },
+                    mode: makepad_csg_graph::FilletMode::Round,
+                    tension: None,
+                },
+                inputs: vec![k_top],
+            });
+            let Err(over_err) = w.run(&over_steps, &Want::Body, &CancelToken::default(), Modelling::Fast) else {
+                panic!("6 mm vertical fillet over 5 mm top fillet should refuse")
+            };
+            assert!(
+                over_err.to_string().contains("fits up to 4.9 mm"),
+                "expected 4.9 mm fit hint, got: {over_err}"
+            );
+
+            // 3. Vertical corner chamfer also succeeds cleanly over the base seam fillet + top fillet.
+            let mut ch_steps = prefix_base(8.0, k_seam, k_top);
+            ch_steps.push(BrepStep {
+                key: [195; 32],
+                op: BrepOp::Chamfer {
+                    size: 2.0,
+                    edges: EdgeSel {
+                        any: vec![EdgeFilter { near: Some([-40.0, 49.0, 25.0]), chain: true, ..Default::default() }],
+                        named: Vec::new(),
+                    },
+                },
+                inputs: vec![k_top],
+            });
+            let ch_res = evaluated(&mut w, &ch_steps, Modelling::Fast)?;
+            assert_eq!(open_edges(&ch_res.mesh), 0, "vertical corner chamfer must be watertight");
+
+            // 4. Changing the base seam radius (8 mm -> 5 mm) with downstream vertical corner fillets rebuilds cleanly.
+            let mut resized = prefix_base(5.0, [196; 32], [197; 32]);
+            resized.push(BrepStep {
+                key: [198; 32],
+                op: BrepOp::Fillet {
+                    radius: 3.0,
+                    edges: EdgeSel {
+                        any: vec![EdgeFilter { near: Some([-40.0, 49.0, 25.0]), chain: true, ..Default::default() }],
+                        named: Vec::new(),
+                    },
+                    mode: makepad_csg_graph::FilletMode::Round,
+                    tension: None,
+                },
+                inputs: vec![[197; 32]],
+            });
+            let resized_res = evaluated(&mut w, &resized, Modelling::Fast)?;
+            assert_eq!(open_edges(&resized_res.mesh), 0, "resized base seam with vertical corner must be watertight");
             Ok(())
         });
     }

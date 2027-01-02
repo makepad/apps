@@ -563,12 +563,22 @@ impl Brain {
     pub(super) fn attach_omni(&mut self, transport: Option<Box<dyn omni::OmniTransport>>, voice: Option<&mut Voice>) {
         let mode = if transport.is_some() { MindMode::OmniDuplex } else { MindMode::LocalFast };
         let was = self.mind.borrow().mode();
-        if was == MindMode::OmniDuplex || transport.is_some() && was == MindMode::LocalFast {
+        // Drop the outgoing worker before cancelling the turn so it never prefills again.
+        if self.omni_attached() {
+            self.omni.detach();
+            self.omni_tools.clear();
+            if was == MindMode::OmniDuplex {
+                self.ears.forget();
+            }
+        }
+        if was == MindMode::OmniDuplex || transport.is_some() {
             let walked = self.cancel(voice);
             self.stand_after(walked);
             self.mind.borrow_mut().choose(mode, self.talk.at);
         }
-        self.omni.attach(transport);
+        if let Some(transport) = transport {
+            self.omni.attach(transport);
+        }
         self.ears.set_omni_active(self.omni_active());
     }
 
@@ -1008,7 +1018,7 @@ impl Brain {
         self.cancel(None);
         // Its pictures go as well.
         self.mind.borrow_mut().choose(MindMode::LocalFast, self.talk.at);
-        self.omni.attach(None);
+        self.omni.detach();
         self.parked = Parked::default();
         self.director.end();
         (self.chat, self.big, self.mouth, self.ears) = (None, None, Mouth::default(), Ears::default());
@@ -1413,6 +1423,7 @@ impl Brain {
     /// What the microphone and the turn are doing, in one line.
     pub fn doing(&self) -> &str {
         match (&self.turn, self.ears.mic) {
+            _ if !self.omni.ready && self.omni_active() => "Loading Omni Voice…",
             _ if self.omni.deep_active() => "Asking the deep brain…",
             (Turn::None, Mic::Open) if self.omni_active() => "Listening",
             _ if !self.ears.partial.is_empty() => &self.ears.partial,

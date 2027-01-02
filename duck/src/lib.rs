@@ -577,7 +577,7 @@ pub struct App {
 }
 
 impl App {
-    /// Installs a ready full-duplex session, or resumes the local voice pipeline.
+    /// Selects a new full-duplex session, or resumes the local voice pipeline.
     pub fn attach_omni(&mut self, transport: Option<Box<dyn omni::OmniTransport>>) {
         self.ai.attach_omni(transport, self.voice.as_mut());
     }
@@ -814,8 +814,13 @@ impl App {
                 }
             }
         }
-        if mode != MindMode::OmniDuplex && self.omni_mic {
-            self.listen(cx, Mic::Off);
+        if mode != MindMode::OmniDuplex {
+            if self.omni_mic {
+                self.listen(cx, Mic::Off);
+            }
+            if self.ai.omni_attached() {
+                self.attach_omni(None);
+            }
         }
         self.ai.choose_mind(mode, self.clock.elapsed().as_secs_f64(), self.voice.as_mut());
         if mode == MindMode::OmniDuplex && self.ai.ears.mic == Mic::Off {

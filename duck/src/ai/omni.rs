@@ -262,6 +262,7 @@ impl DeepTurn {
 
 pub struct OmniBridge {
     transport: Option<Box<dyn OmniTransport>>,
+    pub(super) ready: bool,
     events: Vec<OmniEvent>,
     mic: Vec<f32>,
     mic_sent: usize,
@@ -275,7 +276,7 @@ pub struct OmniBridge {
 impl Default for OmniBridge {
     fn default() -> Self {
         Self {
-            transport: None, events: Vec::new(), mic: Vec::new(), mic_sent: 0, mic_generation: 0,
+            transport: None, ready: false, events: Vec::new(), mic: Vec::new(), mic_sent: 0, mic_generation: 0,
             hushed_through: None, generation: 0, deep: None,
             start_deep: Box::new(|wake| start_chat(wake, false, Part::OmniPlans)),
         }
@@ -283,13 +284,16 @@ impl Default for OmniBridge {
 }
 
 impl OmniBridge {
-    pub(super) fn attach(&mut self, transport: Option<Box<dyn OmniTransport>>) {
+    pub(super) fn attach(&mut self, transport: Box<dyn OmniTransport>) {
+        self.events.reserve(CONTROL_BATCH + 1);
+        self.mic.reserve(super::voice::CAPTURE_SAMPLES);
+        self.transport = Some(transport);
+        self.ready = false;
+    }
+
+    pub(super) fn detach(&mut self) {
+        self.transport = None;
         self.reset();
-        if transport.is_some() {
-            self.events.reserve(CONTROL_BATCH + 1);
-            self.mic.reserve(super::voice::CAPTURE_SAMPLES);
-        }
-        self.transport = transport;
     }
 
     pub fn attached(&self) -> bool {
@@ -297,6 +301,7 @@ impl OmniBridge {
     }
 
     pub(super) fn reset(&mut self) {
+        self.ready = false;
         self.cancel_deep();
         if let Some(transport) = &mut self.transport {
             transport.reset();
@@ -436,6 +441,9 @@ impl Brain {
         if bridge.mic_sent == bridge.mic.len() {
             self.ears.tap_omni_pcm(&mut bridge.mic);
             bridge.mic_sent = 0;
+            if !bridge.ready {
+                bridge.mic.clear();
+            }
         }
         let pending = &bridge.mic[bridge.mic_sent..];
         if !pending.is_empty() {
@@ -458,7 +466,8 @@ impl Brain {
         self.omni.events.reverse();
         while let Some(event) = self.omni.events.pop() {
             match event {
-                OmniEvent::Ready | OmniEvent::SilentUnitDropped | OmniEvent::SilentWindowEvicted => {}
+                OmniEvent::Ready => self.omni.ready = true,
+                OmniEvent::SilentUnitDropped | OmniEvent::SilentWindowEvicted => {}
                 OmniEvent::AudioChunk24k { utterance_id, pcm } => {
                     if self.speaks && self.omni.hushed_through.is_none_or(|id| utterance_id > id) {
                         self.mouth.push_raw_pcm_24k(&pcm);
@@ -470,6 +479,8 @@ impl Brain {
                     }
                     self.omni.hushed_through = Some(utterance_id);
                     self.stop_omni_question(None);
+                    // Stopping the question removed deep calls. The remaining voice IDs expired too.
+                    self.omni_tools.clear();
                     self.mouth.hush(Some(voice));
                     self.acts.push(Act::Send(UiCmd::Hush));
                 }
@@ -539,6 +550,7 @@ impl Brain {
 mod tests {
     use super::*;
     use super::super::tests::{brain, call, done, now, Script, Told};
+    use crate::embodied::{Mind, MindMode};
     use crate::ai::room::{Places, Room};
     use crate::audio::SPEECH_RATE;
     use crate::companion::play_modes::Play;
@@ -632,6 +644,7 @@ mod tests {
         mic: Vec<f32>,
         accepts: Option<usize>,
         credit: usize,
+        resets: usize,
     }
 
     #[derive(Clone, Default)]
@@ -681,7 +694,9 @@ mod tests {
         }
 
         fn reset(&mut self) {
-            self.0.borrow_mut().events.clear();
+            let mut worker = self.0.borrow_mut();
+            worker.resets += 1;
+            worker.events.clear();
         }
     }
 
@@ -697,6 +712,13 @@ mod tests {
 
     impl Elvis {
         fn new() -> Self {
+            let mut elvis = Self::loading();
+            elvis.worker.emit(OmniEvent::Ready);
+            elvis.tick(0.);
+            elvis
+        }
+
+        fn loading() -> Self {
             let (mut brain, quick, duck, mut voice) = brain();
             let (deep, starts) = (Script::default(), Rc::new(Cell::new(0)));
             let (script, count) = (deep.clone(), starts.clone());
@@ -720,6 +742,64 @@ mod tests {
             assert_eq!(self.starts.get(), 0);
             assert!(self.deep.told().is_empty() && self.quick.told().is_empty());
         }
+    }
+
+    #[test]
+    fn microphone_discards_capture_until_ready_on_start_and_reset() {
+        let mut elvis = Elvis::loading();
+        elvis.brain.ears.listen_to_robot_for_test();
+        let mic = [1000; 320];
+        for round in 0..2 {
+            let at = f64::from(round);
+            if round != 0 {
+                elvis.brain.cancel(Some(&mut elvis.voice));
+            }
+            assert_eq!(elvis.brain.doing(), "Loading Omni Voice…");
+            let sent = elvis.worker.0.borrow().mic.len();
+            elvis.brain.ears.feed_robot_pcm_with_mouth(&mic, 1, Instant::now(), &mut elvis.brain.mouth);
+            elvis.tick(at);
+            assert_eq!(elvis.brain.doing(), "Loading Omni Voice…");
+            elvis.worker.emit(OmniEvent::Ready);
+            elvis.brain.ears.feed_robot_pcm_with_mouth(&mic, 1, Instant::now(), &mut elvis.brain.mouth);
+            elvis.tick(at + 0.02);
+            assert_eq!(elvis.worker.0.borrow().mic.len(), sent);
+            assert_eq!(elvis.brain.doing(), "Listening");
+            elvis.brain.ears.feed_robot_pcm_with_mouth(&mic, 1, Instant::now(), &mut elvis.brain.mouth);
+            elvis.tick(at + 0.04);
+            assert_eq!(elvis.worker.0.borrow().mic.len(), sent + mic.len());
+        }
+    }
+
+    #[test]
+    fn detaching_drops_the_worker_and_a_fresh_session_never_repeats_prefill() {
+        let (mut brain, _, duck, mut voice) = brain();
+        let dir = std::env::temp_dir().join(format!("duck-omni-mind-{}", std::process::id()));
+        brain.mind = Rc::new(RefCell::new(Mind::new(dir)));
+        for mode in [MindMode::LocalFast, MindMode::LocalDeep26B, MindMode::EmbodiedAgent] {
+            brain.choose_mind(mode, 1., Some(&mut voice));
+            let worker = Mock::default();
+            worker.emit(OmniEvent::Ready);
+            brain.attach_omni(Some(Box::new(worker.clone())), Some(&mut voice));
+            brain.choose_mind(MindMode::OmniDuplex, 2., Some(&mut voice));
+            assert!(brain.omni_active() && !brain.omni.ready);
+            brain.tick(&now(2., &duck), &mut voice);
+            assert!(brain.omni.ready);
+            brain.attach_omni(None, Some(&mut voice));
+            assert!(!brain.omni_attached() && !brain.omni.ready);
+            assert_eq!(Rc::strong_count(&worker.0), 1);
+            assert_eq!(worker.0.borrow().resets, 0, "from {mode:?}");
+        }
+    }
+
+    #[test]
+    fn returning_to_a_retained_session_resets_it() {
+        let mut elvis = Elvis::new();
+        elvis.brain.choose_mind(MindMode::LocalDeep26B, 1., Some(&mut elvis.voice));
+        assert!(elvis.brain.omni_attached() && !elvis.brain.omni_active());
+        let resets = elvis.worker.0.borrow().resets;
+        elvis.brain.choose_mind(MindMode::OmniDuplex, 2., Some(&mut elvis.voice));
+        assert_eq!(elvis.worker.0.borrow().resets, resets + 1);
+        assert!(elvis.brain.omni_active() && !elvis.brain.omni.ready);
     }
 
     #[test]
@@ -835,6 +915,7 @@ mod tests {
     #[test]
     fn barge_in_hushes_both_speakers_and_stops_the_deep_turn_in_one_frame() {
         let mut elvis = Elvis::new();
+        elvis.worker.call("head", "look_head", &[]);
         elvis.worker.call("one", "ask_deep_brain", &[("query", "How old is the Moon?")]);
         elvis.worker.say(7, &[0.25; 960]);
         elvis.tick(1.);
@@ -844,10 +925,12 @@ mod tests {
         elvis.worker.say(7, &[0.25; 480]);
         elvis.tick(1.02);
         assert_eq!(elvis.voice.unplayed(), 480);
+        assert!(matches!(elvis.brain.omni_tools.as_slice(), [(_, ToolOwner::Voice(id))] if id == "head"));
         elvis.deep.says([ChatEvent::Delta("Too late.".into()), done(0)]);
         elvis.worker.emit(OmniEvent::BargeIn { utterance_id: 7 });
         elvis.worker.say(7, &[0.4; 80]);
         elvis.tick(1.04);
+        assert!(elvis.brain.omni_tools.is_empty());
         assert_eq!(elvis.deep.told(), [Told::Stop]);
         assert!(elvis.brain.acts.contains(&Act::Send(UiCmd::Hush)));
         assert!(elvis.brain.mouth.for_robot.is_empty() && elvis.voice.unplayed() == 0);
@@ -855,6 +938,8 @@ mod tests {
         elvis.worker.say(8, &[0.4; 80]);
         elvis.tick(1.06);
         assert_eq!(elvis.voice.unplayed(), 80);
+        elvis.tick(1.5);
+        assert!(elvis.worker.0.borrow().results.is_empty());
     }
 
     #[test]
